@@ -1,10 +1,10 @@
 use std::time::{Duration, Instant};
 
-use pplx_space_api::public_operations::{
+use pplx_space_postgres_pool::Db;
+use pplx_space_public_operation_engine::public_operations::{
     FEDERATED_OPERATION_PAYLOAD_SCRUB_RULES, PublicOperationGcReport, PublicOperationGcRequest,
     PublicOperationStore, PublicOperationStoreError,
 };
-use sqlx::PgPool;
 use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
 
@@ -176,10 +176,10 @@ where
 
 pub fn run_with_pool(
     config: ReconcilerConfig,
-    pool: PgPool,
+    db: impl Into<Db>,
     shutdown_token: CancellationToken,
 ) -> impl std::future::Future<Output = ()> {
-    run(config, PublicOperationStore::new(pool), shutdown_token)
+    run(config, PublicOperationStore::new(db), shutdown_token)
 }
 
 #[cfg(test)]

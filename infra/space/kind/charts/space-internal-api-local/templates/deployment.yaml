@@ -113,6 +113,21 @@ spec:
               value: {{ join "," .Values.clusterApiAuth.systemPublishers | quote }}
             - name: SPACE_TEMPLATE_PUBLISH_TENANT_SERVICE_ACCOUNTS
               value: {{ join "," .Values.clusterApiAuth.tenantPublishers | quote }}
+            {{- /* Firewall rules delivery, rendered per key and only when set. */}}
+            {{- with .Values.clusterApiAuth.firewallRulesFetchServiceAccounts }}
+            - name: SPACE_CLUSTER_API_AUTH_FIREWALL_RULES_FETCH_SERVICE_ACCOUNTS
+              value: {{ join "," . | quote }}
+            {{- end }}
+            {{- with .Values.clusterApiAuth.firewallRulesReportServiceAccounts }}
+            - name: SPACE_CLUSTER_API_AUTH_FIREWALL_RULES_REPORT_SERVICE_ACCOUNTS
+              value: {{ join "," . | quote }}
+            {{- end }}
+            {{- with .Values.firewallRules }}
+            {{- if and (not (kindIs "invalid" .enrollmentEnabled)) (not (empty (toString .enrollmentEnabled))) }}
+            - name: SPACE_FIREWALL_RULES_ENROLLMENT_ENABLED
+              value: {{ .enrollmentEnabled | quote }}
+            {{- end }}
+            {{- end }}
             {{- with .Values.visibilityCache }}
             {{- /*
                  Rendered per key and only when set, so an unset value leaves the

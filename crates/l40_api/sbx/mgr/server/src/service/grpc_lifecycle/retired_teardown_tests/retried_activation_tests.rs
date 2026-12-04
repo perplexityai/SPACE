@@ -5,10 +5,10 @@
 
 use super::*;
 
-use pplx_space_common_core::types::{RouteGeneration, SandboxActivationAttemptId};
 use pplx_space_node_api_client::proto::{
     ExecutionCurrency, GetExecutionCurrencyRequest, GetExecutionCurrencyResponse,
 };
+use pplx_space_sandbox_model::{RouteGeneration, SandboxActivationAttemptId};
 
 /// A cluster-api stub whose `GetExecutionCurrency` answers `currency` for
 /// every execution.
@@ -68,7 +68,7 @@ fn begun_restore() -> (
     SandboxManagerService,
     String,
     crate::db::route_activation_claims::OpenRouteActivationClaim,
-    pplx_space_common_core::types::SpaceApiRouteIdentity,
+    pplx_space_sandbox_model::SpaceApiRouteIdentity,
 ) {
     let conn = crate::db::test_conn();
     let id = SandboxId::new().to_string();
@@ -90,15 +90,15 @@ fn begin_restore(
 ) -> (
     crate::db::route_activation_claims::OpenRouteActivationClaim,
     crate::db::CleanupEpisode,
-    pplx_space_common_core::types::SpaceApiRouteIdentity,
+    pplx_space_sandbox_model::SpaceApiRouteIdentity,
 ) {
     let attempt = SandboxActivationAttemptId::new();
-    let route = pplx_space_common_core::types::SpaceApiRouteIdentity {
+    let route = pplx_space_sandbox_model::SpaceApiRouteIdentity {
         sandbox_id: Some(id.parse().unwrap()),
         route_generation: Some(RouteGeneration::new(GENERATION as u64).unwrap()),
         execution_generation: Some(generation(GENERATION)),
         current_node_id: Some(crate::service::test_options::test_node_id()),
-        substrate_kind: Some(pplx_space_common_core::types::NodeManagedBy::Kubernetes),
+        substrate_kind: Some(pplx_space_node_model::NodeManagedBy::Kubernetes),
         activation_attempt_id: Some(attempt),
         pod_uid: Some("retried-pod".parse().unwrap()),
     };
@@ -148,7 +148,7 @@ fn rolled_back_restore(
         &conn,
         &id,
         episode.id,
-        pplx_space_common_core::types::SandboxQuarantineReasonCode::RestorePrepareFailed,
+        pplx_space_sandbox_model::SandboxQuarantineReasonCode::RestorePrepareFailed,
         "restore prepare failed",
     )
     .unwrap();
@@ -284,7 +284,7 @@ async fn a_retried_checkpoint_restore_of_a_retired_execution_is_refused_before_s
                 &db,
                 &id,
                 episode.id,
-                pplx_space_common_core::types::SandboxQuarantineReasonCode::RestorePrepareFailed,
+                pplx_space_sandbox_model::SandboxQuarantineReasonCode::RestorePrepareFailed,
                 "restore prepare failed",
             )
             .unwrap();
@@ -423,48 +423,6 @@ async fn a_retried_activation_rolled_back_under_an_operation_attempt_does_not_st
     .await;
 }
 
-/// A rollback receipt for another generation is no record that this claim's
-/// activation was rolled back, so an unanswered question starts the retry as
-/// it would with no receipt at all.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_rollback_receipt_for_another_generation_does_not_hold_a_retry_back() {
-    let unknown = CurrencyClusterApi {
-        currency: ExecutionCurrency::Unspecified,
-    };
-    with_cluster_api(unknown, async || {
-        let (service, id, claim) = rolled_back_restore(None);
-        {
-            let db = service.db.lock().unwrap();
-            let rolled_back = |db: &crate::db::Connection| {
-                crate::db::read::sandbox_view(db, &id)
-                    .route_claim()
-                    .rolled_back(&claim)
-                    .unwrap()
-            };
-            assert!(rolled_back(&db));
-            db.execute_batch(&format!(
-                "UPDATE sandboxes SET transition_receipt_execution_generation = {}
-                  WHERE id = '{id}'",
-                GENERATION - 1
-            ))
-            .unwrap();
-            assert!(!rolled_back(&db), "the receipt names another generation");
-            assert!(
-                crate::db::read::sandbox_view(&db, &id)
-                    .route_claim()
-                    .matches(&claim)
-                    .unwrap(),
-                "the claim still matches, so the retry is asked about"
-            );
-        }
-        service
-            .refuse_retired_activation_retry(&id, Some(&claim))
-            .await
-            .expect("another generation's rollback doesn't hold this retry back");
-    })
-    .await;
-}
-
 /// A retried restore whose first attempt's rollback cleanup is still running
 /// when the retry arrives: the cleanup holds the activation lock, has not yet
 /// written its receipt, and finishes only once the retry waits on that lock.
@@ -475,15 +433,18 @@ async fn a_rollback_receipt_for_another_generation_does_not_hold_a_retry_back() 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_retry_waiting_on_a_rollback_cleanup_sees_its_receipt() {
     use crate::node_manager_transport::fake::FakeNodeManager;
-    use pplx_space_common_core::types::{
-        Arch, AutoLifecyclePolicy, ContentHash, RuntimeKind, SandboxArtifactMetadata, SandboxOwner,
-        SandboxRuntimeLabel, SnapshotExecutionMetadata,
-    };
+    use pplx_space_accounts::SandboxOwner;
+    use pplx_space_artifact_model::SandboxArtifactMetadata;
+    use pplx_space_auto_lifecycle::AutoLifecyclePolicy;
+    use pplx_space_content_digest::ContentHash;
+    use pplx_space_cpu_arch::Arch;
+    use pplx_space_execution_spec::{RuntimeKind, SnapshotExecutionMetadata};
     use pplx_space_node_mgr_client::proto::{
         AllocateRequest, AllocateResponse, ExecutionEnvironmentSelection, NetworkPoolStatusRequest,
         NetworkPoolStatusResponse, ResolveExecutionEnvironmentRequest,
         ResolveExecutionEnvironmentResponse,
     };
+    use pplx_space_sandbox_model::SandboxRuntimeLabel;
     let unknown = CurrencyClusterApi {
         currency: ExecutionCurrency::Unspecified,
     };
@@ -562,7 +523,7 @@ async fn a_retry_waiting_on_a_rollback_cleanup_sees_its_receipt() {
             &conn,
             &id,
             episode.id,
-            pplx_space_common_core::types::SandboxQuarantineReasonCode::RestorePrepareFailed,
+            pplx_space_sandbox_model::SandboxQuarantineReasonCode::RestorePrepareFailed,
             "restore prepare failed",
         )
         .unwrap();

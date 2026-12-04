@@ -1,4 +1,4 @@
-use pplx_space_metrics_emit::{counter, gauge, tag, timing_ms};
+use pplx_space_metrics_emit::{counter, gauge, metric_vocabulary, tag, timing_ms};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AdmissionOperationClass {
@@ -49,6 +49,13 @@ pub enum AdmissionRejectReason {
     RateLimited,
     Disabled,
     EmptyCluster,
+    /// The slot check found every start-eligible node with all its network
+    /// slots held. Accompanies a `Rejected` decision answered with a 503.
+    NoFreeSlot,
+    /// Unscheduled sandbox pods waiting on `kube-scheduler` reached the
+    /// configured backlog ceiling. Accompanies a `Rejected` decision answered
+    /// with a 503.
+    UnscheduledPodBacklog,
     /// The shared token-bucket store (Redis) was reachable but a runtime op
     /// (pool checkout / `EVALSHA`) failed. The cluster limiter fails open, so
     /// this accompanies an `Accepted` decision: admitted despite the store
@@ -74,6 +81,8 @@ impl AdmissionRejectReason {
             Self::RateLimited => "rate_limited",
             Self::Disabled => "disabled",
             Self::EmptyCluster => "empty_cluster",
+            Self::NoFreeSlot => "no_free_slot",
+            Self::UnscheduledPodBacklog => "unscheduled_pod_backlog",
             Self::StoreUnavailable => "store_unavailable",
             Self::Misconfigured => "misconfigured",
             Self::CapacityUnavailable => "capacity_unavailable",
@@ -257,9 +266,99 @@ pub fn cluster_refill_rps(value: f64) {
     );
 }
 
+metric_vocabulary! {
+    /// What the cluster limiter's slot check read for one activation: whether
+    /// an eligible node has a free network slot, or why it couldn't tell.
+    ClusterSlotHeadroom {
+        Available => "available",
+        /// A free slot exists, but some eligible node advertises no slots,
+        /// usually because node-ctl isn't advertising its slot capacity.
+        AvailableWithSlotlessNodes => "available_with_slotless_nodes",
+        Full => "full",
+        /// No free slot, and some eligible node advertises no slots: it can't
+        /// take a sandbox pod, so it counts as full.
+        FullWithSlotlessNodes => "full_with_slotless_nodes",
+        /// The substrate has no slot pool (Direct runs no pods).
+        Unsupported => "unsupported",
+        NodeCacheCold => "node_cache_cold",
+        PodCacheCold => "pod_cache_cold",
+    }
+}
+
+/// Written once per cold create the slot check reads, which needs only the
+/// check on; while the cluster limiter is on, the empty-cluster guard must have
+/// passed first. Direct writes `unsupported`. A `full`
+/// or `full_with_slotless_nodes` reading is also a `no_free_slot` rejection in
+/// [`cluster_decision`]; every other reading leaves the decision to the gates
+/// after it.
+pub fn cluster_slot_headroom(
+    operation_class: AdmissionOperationClass,
+    headroom: ClusterSlotHeadroom,
+) {
+    counter(
+        "cluster.sandbox_admission.slot_headroom",
+        1,
+        &[
+            tag("operation_class", operation_class.as_str()),
+            tag("headroom", headroom),
+        ],
+    );
+}
+
 pub fn cluster_eligible_nodes(value: u64) {
     gauge(
         "cluster.sandbox_admission.rate.eligible_nodes",
+        value as f64,
+        &[tag("bucket", "sandbox_activation")],
+    );
+}
+
+metric_vocabulary! {
+    /// What the unscheduled-pod backlog check observed for one cold create:
+    /// whether the backlog is under its ceiling, over it, held over it across a
+    /// bounded watch outage, or unreadable.
+    ClusterUnscheduledPodBacklog {
+        WithinLimit => "within_limit",
+        OverLimit => "over_limit",
+        /// The sandbox-pod watch errored or is mid-re-list within the bounded
+        /// stale-hold window after observing a backlog at or above the ceiling,
+        /// so cold creates remain shed across a transient apiserver brownout.
+        OverLimitStale => "over_limit_stale",
+        /// The substrate runs no Kubernetes pods (Direct).
+        Unsupported => "unsupported",
+        PodCacheCold => "pod_cache_cold",
+        /// The sandbox-pod watch errored or is mid-re-list and either the last
+        /// snapshot was below the ceiling or the bounded stale-hold window
+        /// expired, so admission fails open rather than wedging cold creates.
+        PodCacheStale => "pod_cache_stale",
+    }
+}
+
+/// Written once per cold create when the unscheduled-pod backlog ceiling is
+/// configured, after the empty-cluster and slot-headroom checks and before the
+/// shared token bucket. `OverLimit` and `OverLimitStale` also emit an
+/// `unscheduled_pod_backlog` rejection in [`cluster_decision`]; every other
+/// reading leaves the decision to the gates after it.
+pub fn cluster_unscheduled_pod_backlog(
+    operation_class: AdmissionOperationClass,
+    backlog: ClusterUnscheduledPodBacklog,
+) {
+    counter(
+        "cluster.sandbox_admission.unscheduled_pod_backlog",
+        1,
+        &[
+            tag("operation_class", operation_class.as_str()),
+            tag("backlog", backlog),
+        ],
+    );
+}
+
+/// Unscheduled sandbox pods waiting on `kube-scheduler`, emitted when the
+/// backlog check reads a fresh reflector snapshot. Omitted while the cache is
+/// cold or stale so a broken watch doesn't flatline at an outdated count.
+pub fn cluster_unscheduled_pods(value: u64) {
+    gauge(
+        "cluster.sandbox_admission.unscheduled_pods",
         value as f64,
         &[tag("bucket", "sandbox_activation")],
     );

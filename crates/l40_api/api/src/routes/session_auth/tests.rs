@@ -1,14 +1,19 @@
-use pplx_space_common_core::types::{OrgId, UserId};
+use pplx_space_accounts::{OrgId, UserId};
+use pplx_space_accounts_store::{
+    FederatedOrganization, NewOrganization, NewSession, NewUser, UserRole, organizations, sessions,
+    users,
+};
 
 use axum::{Router, routing::get};
-use pplx_space_common_core::sql;
 use pplx_space_db_test_fixtures::pg_test_db;
+use pplx_space_postgres_pool::Db;
+use pplx_space_sql_locator::sql;
 use sqlx::PgPool;
 use uuid::Uuid;
 
 use super::{ConsoleSubstrate, SESSION_TTL_SECONDS, create_session_for_password, delete_session};
 use crate::{
-    auth::{hash_password, hash_token},
+    auth::{hash_password_for_tests, hash_token},
     models::LoginRequest,
 };
 
@@ -63,7 +68,7 @@ async fn login_creates_uuid_v7_session_and_delete_revokes_it() -> TestResult {
     let (org_id, user_id) = seed_user(pool, "auth@example.com", &password).await?;
 
     let response = create_session_for_password(
-        pool,
+        &Db::from(pool.clone()),
         LoginRequest {
             email: "auth@example.com".to_owned(),
             password,
@@ -88,7 +93,7 @@ async fn login_creates_uuid_v7_session_and_delete_revokes_it() -> TestResult {
     assert!(ttl_seconds > SESSION_TTL_SECONDS - 60);
     assert!(ttl_seconds <= SESSION_TTL_SECONDS);
 
-    delete_session(pool, &response.token).await?;
+    delete_session(&Db::from(pool.clone()), &response.token).await?;
     let remaining: i64 =
         sqlx::query_scalar(sql!("SELECT COUNT(*) FROM sessions WHERE token_hash = $1"))
             .bind(token_hash)
@@ -110,7 +115,7 @@ async fn disabled_password_markers_reject_login_and_existing_sessions() -> TestR
         let password = Uuid::now_v7().to_string();
         let (_, user_id) = seed_user(&db.pool, &email, &password).await?;
         let login = create_session_for_password(
-            &db.pool,
+            &Db::from(db.pool.clone()),
             LoginRequest {
                 email: email.clone(),
                 password: password.clone(),
@@ -118,21 +123,24 @@ async fn disabled_password_markers_reject_login_and_existing_sessions() -> TestR
         )
         .await?;
 
-        sqlx::query(sql!("UPDATE users SET password_hash = $2 WHERE id = $1"))
-            .bind(user_id)
-            .bind(marker)
-            .execute(&db.pool)
-            .await?;
+        users::set_user_password_hash(&db.pool, user_id, marker).await?;
 
-        let result = create_session_for_password(&db.pool, LoginRequest { email, password }).await;
+        let result = create_session_for_password(
+            &Db::from(db.pool.clone()),
+            LoginRequest { email, password },
+        )
+        .await;
         assert!(matches!(
             result,
             Err(super::AuthRouteError::InvalidCredentials)
         ));
         assert!(
-            crate::auth::get_session_user(&db.pool, &login.token)
-                .await?
-                .is_none()
+            crate::auth::get_session_user(
+                &pplx_space_postgres_pool::Db::from(db.pool.clone()),
+                &login.token
+            )
+            .await?
+            .is_none()
         );
     }
     Ok(())
@@ -141,20 +149,20 @@ async fn disabled_password_markers_reject_login_and_existing_sessions() -> TestR
 #[tokio::test]
 async fn federated_user_rejects_password_login_and_existing_sessions() -> TestResult {
     let db = pg_test_db().await?;
-    let org_id = OrgId::new();
+    let proposed_org_id = OrgId::new();
     let user_id = UserId::new();
     let email = "federated-login@example.invalid";
     let password = Uuid::now_v7().to_string();
-    sqlx::query(sql!(
-        "INSERT INTO organizations (
-             id, name, slug, owner_source, upstream_issuer, upstream_org_id
-         ) VALUES ($1, 'Federated Auth Org', $2, 'federated_identity', $3, $4)"
-    ))
-    .bind(org_id)
-    .bind(format!("federated-auth-{org_id}"))
-    .bind("https://identity.example.invalid")
-    .bind(format!("org-{org_id}"))
-    .execute(&db.pool)
+    let org_id = organizations::upsert_federated_organization(
+        &db.pool,
+        FederatedOrganization {
+            proposed_id: proposed_org_id,
+            name: "Federated Auth Org",
+            slug: &format!("federated-auth-{proposed_org_id}"),
+            upstream_issuer: "https://identity.example.invalid",
+            upstream_org_id: &format!("org-{proposed_org_id}"),
+        },
+    )
     .await?;
     sqlx::query(sql!(
         "INSERT INTO users (
@@ -165,7 +173,7 @@ async fn federated_user_rejects_password_login_and_existing_sessions() -> TestRe
     ))
     .bind(user_id)
     .bind(email)
-    .bind(hash_password(&password)?)
+    .bind(hash_password_for_tests(&password))
     .bind(org_id)
     .bind("https://identity.example.invalid")
     .bind(format!("subject-{user_id}"))
@@ -173,7 +181,7 @@ async fn federated_user_rejects_password_login_and_existing_sessions() -> TestRe
     .await?;
 
     let result = create_session_for_password(
-        &db.pool,
+        &Db::from(db.pool.clone()),
         LoginRequest {
             email: email.to_owned(),
             password,
@@ -186,19 +194,23 @@ async fn federated_user_rejects_password_login_and_existing_sessions() -> TestRe
     ));
 
     let (raw_token, token_hash) = crate::auth::generate_session_token();
-    sqlx::query(sql!(
-        "INSERT INTO sessions (id, user_id, token_hash, expires_at)
-         VALUES ($1, $2, $3, NOW() + INTERVAL '1 hour')"
-    ))
-    .bind(Uuid::now_v7())
-    .bind(user_id)
-    .bind(token_hash)
-    .execute(&db.pool)
+    sessions::create_session(
+        &db.pool,
+        NewSession {
+            id: Uuid::now_v7(),
+            user_id,
+            token_hash: &token_hash,
+            ttl_seconds: 3600,
+        },
+    )
     .await?;
     assert!(
-        crate::auth::get_session_user(&db.pool, &raw_token)
-            .await?
-            .is_none()
+        crate::auth::get_session_user(
+            &pplx_space_postgres_pool::Db::from(db.pool.clone()),
+            &raw_token
+        )
+        .await?
+        .is_none()
     );
     Ok(())
 }
@@ -209,7 +221,7 @@ async fn login_rejects_wrong_password() -> TestResult {
     seed_user(&db.pool, "wrong@example.com", &Uuid::now_v7().to_string()).await?;
 
     let error = create_session_for_password(
-        &db.pool,
+        &Db::from(db.pool.clone()),
         LoginRequest {
             email: "wrong@example.com".to_owned(),
             password: Uuid::now_v7().to_string(),
@@ -229,24 +241,18 @@ async fn concurrent_password_reset_rejects_old_password_login() -> TestResult {
     let old_password = Uuid::now_v7().to_string();
     let new_password = Uuid::now_v7().to_string();
     let (_, user_id) = seed_user(&db.pool, email, &old_password).await?;
-    let new_hash = hash_password(&new_password)?;
+    let new_hash = hash_password_for_tests(&new_password);
     let mut reset = db.pool.begin().await?;
     sqlx::query(sql!("SELECT id FROM users WHERE id = $1 FOR UPDATE"))
         .bind(user_id)
         .fetch_one(&mut *reset)
         .await?;
-    sqlx::query(sql!("UPDATE users SET password_hash = $1 WHERE id = $2"))
-        .bind(new_hash)
-        .bind(user_id)
-        .execute(&mut *reset)
-        .await?;
-    sqlx::query(sql!("DELETE FROM sessions WHERE user_id = $1"))
-        .bind(user_id)
-        .execute(&mut *reset)
-        .await?;
+    users::set_user_password_hash(&mut *reset, user_id, &new_hash).await?;
+    sessions::delete_user_sessions(&mut *reset, user_id).await?;
 
+    let login_db = Db::from(db.pool.clone());
     let login = create_session_for_password(
-        &db.pool,
+        &login_db,
         LoginRequest {
             email: email.to_owned(),
             password: old_password,
@@ -291,7 +297,7 @@ async fn concurrent_password_reset_rejects_old_password_login() -> TestResult {
             .await?;
     assert_eq!(remaining, 0);
     create_session_for_password(
-        &db.pool,
+        &Db::from(db.pool.clone()),
         LoginRequest {
             email: email.to_owned(),
             password: new_password,
@@ -303,28 +309,33 @@ async fn concurrent_password_reset_rejects_old_password_login() -> TestResult {
 
 async fn seed_user(pool: &PgPool, email: &str, password: &str) -> TestResult<(OrgId, UserId)> {
     let org_id = OrgId::new();
-    let user_id = UserId::new();
-    sqlx::query(sql!(
-        "INSERT INTO organizations (id, name, slug)
-         VALUES ($1, 'Auth Org', $2)"
-    ))
-    .bind(org_id)
-    .bind(format!("auth-{}", org_id))
-    .execute(pool)
+    let org = organizations::create_organization(
+        pool,
+        NewOrganization {
+            id: org_id,
+            name: "Auth Org".to_owned(),
+            slug: format!("auth-{org_id}"),
+            parent_id: None,
+            theme_primary: None,
+            theme_secondary: None,
+            logo_url: None,
+        },
+    )
+    .await?;
+    let user = users::create_user(
+        pool,
+        NewUser {
+            id: UserId::new(),
+            email: email.to_owned(),
+            password_hash: hash_password_for_tests(password),
+            display_name: "Auth User".to_owned(),
+            org_id: org.id,
+            role: UserRole::Member,
+        },
+    )
     .await?;
 
-    sqlx::query(sql!(
-        "INSERT INTO users (id, email, password_hash, display_name, org_id, role)
-         VALUES ($1, $2, $3, 'Auth User', $4, 'member')"
-    ))
-    .bind(user_id)
-    .bind(email)
-    .bind(hash_password(password)?)
-    .bind(org_id)
-    .execute(pool)
-    .await?;
-
-    Ok((org_id, user_id))
+    Ok((org.id, user.id))
 }
 
 /// Console login must answer a lost lock race with a paced retryable 503, not
@@ -340,9 +351,9 @@ async fn a_lost_lock_race_on_login_is_a_paced_retryable_503() -> TestResult {
     };
 
     for sqlstate in ["55P03", "40001", "40P01"] {
-        let error = super::AuthRouteError::from(
+        let error = super::AuthRouteError::from(pplx_space_postgres_pool::DbError::from(
             pplx_space_db_test_fixtures::raise_sqlstate(&db.pool, sqlstate).await,
-        );
+        ));
         let response = axum::response::IntoResponse::into_response(error);
         assert_eq!(
             response.status(),
@@ -359,9 +370,9 @@ async fn a_lost_lock_race_on_login_is_a_paced_retryable_503() -> TestResult {
     }
 
     // A real failure keeps the 500 and gains no retry hint.
-    let error = super::AuthRouteError::from(
+    let error = super::AuthRouteError::from(pplx_space_postgres_pool::DbError::from(
         pplx_space_db_test_fixtures::raise_sqlstate(&db.pool, "23505").await,
-    );
+    ));
     let response = axum::response::IntoResponse::into_response(error);
     assert_eq!(
         response.status(),

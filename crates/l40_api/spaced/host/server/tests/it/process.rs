@@ -70,9 +70,7 @@ async fn process_validation_is_terminal_before_guest_connection() {
         .unwrap_err();
     for error in [invalid_start, invalid_connect] {
         assert_eq!(error.code(), tonic::Code::InvalidArgument);
-        assert!(pplx_space_common_grpc::is_terminal_guest_process_error(
-            &error
-        ));
+        assert!(pplx_space_rpc_status_protocol::is_terminal_guest_process_error(&error));
     }
     fixture.stop().await;
 }
@@ -92,14 +90,11 @@ async fn process_start_relays_to_guest_bridge() {
     let mut stream = client
         .start_process_stream_with_options(pplx_space_spaced_host_client::StartProcessOptions {
             idempotency_key: Some(
-                pplx_space_common_core::types::IdempotencyKey::parse("start-key").unwrap(),
+                pplx_space_guest_process::IdempotencyKey::parse("start-key").unwrap(),
             ),
             ..pplx_space_spaced_host_client::StartProcessOptions::new(
-                pplx_space_common_core::types::ProcessCommand::new(vec![
-                    "echo".into(),
-                    "hello".into(),
-                ])
-                .unwrap(),
+                pplx_space_guest_process::ProcessCommand::new(vec!["echo".into(), "hello".into()])
+                    .unwrap(),
             )
         })
         .await
@@ -127,19 +122,16 @@ async fn process_start_forwards_assigned_process_id_to_guest_bridge() {
         .await
         .expect("wait ready response");
 
-    let assigned = pplx_space_common_core::types::ProcessId::parse("assigned-proc").unwrap();
+    let assigned = pplx_space_guest_process::ProcessId::parse("assigned-proc").unwrap();
     let mut stream = client
         .start_process_stream_with_options(pplx_space_spaced_host_client::StartProcessOptions {
             idempotency_key: Some(
-                pplx_space_common_core::types::IdempotencyKey::parse("start-key").unwrap(),
+                pplx_space_guest_process::IdempotencyKey::parse("start-key").unwrap(),
             ),
             process_id: Some(assigned.clone()),
             ..pplx_space_spaced_host_client::StartProcessOptions::new(
-                pplx_space_common_core::types::ProcessCommand::new(vec![
-                    "echo".into(),
-                    "hello".into(),
-                ])
-                .unwrap(),
+                pplx_space_guest_process::ProcessCommand::new(vec!["echo".into(), "hello".into()])
+                    .unwrap(),
             )
         })
         .await
@@ -212,9 +204,9 @@ async fn process_interactive_control_rejects_legacy_guest_version_without_forwar
         assert!(error.message().contains("0.1.1"));
         assert!(error.message().contains("0.1.2 or newer"));
         assert_eq!(
-            pplx_space_common_grpc::GuestCapabilityUnsupported::from_status(&error)
+            pplx_space_guest_capability::GuestCapabilityUnsupported::from_status(&error)
                 .map(|unsupported| unsupported.capability),
-            Some(pplx_space_common_grpc::GuestCapability::InteractiveProcessControl)
+            Some(pplx_space_guest_capability::GuestCapability::InteractiveProcessControl)
         );
     }
 
@@ -300,7 +292,8 @@ async fn readiness_only_guest_cannot_gain_operations_from_its_version() {
         let temp_dir = tempfile::tempdir().unwrap();
         let socket = temp_dir.path().join("bridge.sock");
         let calls = Arc::new(AtomicUsize::new(0));
-        let mut platform = pplx_space_spaced_common::platform::GuestPlatform::linux().wire();
+        let mut platform =
+            pplx_space_spaced_guest_protocol::platform::GuestPlatform::linux().wire();
         platform.operations.clear();
         let task = start_mock_bridge_guest_with_service(
             socket.clone(),
@@ -326,9 +319,9 @@ async fn readiness_only_guest_cannot_gain_operations_from_its_version() {
             .unwrap_err();
         assert_eq!(error.code(), tonic::Code::FailedPrecondition);
         assert_eq!(
-            pplx_space_common_grpc::GuestCapabilityUnsupported::from_status(&error)
+            pplx_space_guest_capability::GuestCapabilityUnsupported::from_status(&error)
                 .map(|unsupported| unsupported.capability),
-            Some(pplx_space_common_grpc::GuestCapability::PlatformOperations)
+            Some(pplx_space_guest_capability::GuestCapability::PlatformOperations)
         );
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         fixture.stop().await;
@@ -345,7 +338,9 @@ async fn operation_connection_does_not_inherit_readiness_capabilities() {
     let task = start_mock_bridge_guest_with_service(
         socket.clone(),
         MockBridgeGuest {
-            platform: Some(pplx_space_spaced_common::platform::GuestPlatform::linux().wire()),
+            platform: Some(
+                pplx_space_spaced_guest_protocol::platform::GuestPlatform::linux().wire(),
+            ),
             platform_withdrawn: Some(withdrawn.clone()),
             interactive_process_control_calls: Some(calls.clone()),
             ..Default::default()
@@ -366,7 +361,7 @@ async fn operation_connection_does_not_inherit_readiness_capabilities() {
         .await
         .unwrap_err();
     assert_eq!(error.code(), tonic::Code::FailedPrecondition);
-    assert!(pplx_space_common_grpc::GuestCapabilityUnsupported::from_status(&error).is_some());
+    assert!(pplx_space_guest_capability::GuestCapabilityUnsupported::from_status(&error).is_some());
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     fixture.stop().await;
     task.abort();

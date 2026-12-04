@@ -71,11 +71,11 @@ fn absent_sqlstate_is_attributed_to_query_failure() {
 fn an_unclassified_failure_neither_serves_nor_erases() {
     for code in ["XX000", "22P02", "42601", "99999", "58P01", "58P02"] {
         assert!(
-            !may_serve_stale(&sqlx::Error::PoolTimedOut, Some(code)),
+            !may_serve_stale(&DbError::from(sqlx::Error::PoolTimedOut), Some(code)),
             "{code}: an unrecognized code must not serve a cached read"
         );
         assert!(
-            !should_invalidate(&sqlx::Error::PoolTimedOut, Some(code)),
+            !should_invalidate(&DbError::from(sqlx::Error::PoolTimedOut), Some(code)),
             "{code}: an unrecognized code must not erase the cached read either"
         );
     }
@@ -87,11 +87,11 @@ fn an_unclassified_failure_neither_serves_nor_erases() {
 fn a_durable_failure_erases_the_cached_read() {
     for code in ["42703", "42P01", "42501", "3D000", "57P04"] {
         assert!(
-            should_invalidate(&sqlx::Error::PoolTimedOut, Some(code)),
+            should_invalidate(&DbError::from(sqlx::Error::PoolTimedOut), Some(code)),
             "{code}: a durable condition must drop the cached read"
         );
         assert!(
-            !may_serve_stale(&sqlx::Error::PoolTimedOut, Some(code)),
+            !may_serve_stale(&DbError::from(sqlx::Error::PoolTimedOut), Some(code)),
             "{code}: and must not serve it"
         );
     }
@@ -121,45 +121,54 @@ fn a_momentary_failure_keeps_and_serves_the_cached_read() {
         "57014", "57P01", "57P03", "08006", "53300", "40001", "58030", "0A000",
     ] {
         assert!(
-            !should_invalidate(&sqlx::Error::PoolTimedOut, Some(code)),
+            !should_invalidate(&DbError::from(sqlx::Error::PoolTimedOut), Some(code)),
             "{code}: a momentary failure must not drop the cached read"
         );
         assert!(
-            may_serve_stale(&sqlx::Error::PoolTimedOut, Some(code)),
+            may_serve_stale(&DbError::from(sqlx::Error::PoolTimedOut), Some(code)),
             "{code}: a momentary failure may serve the cached read"
         );
     }
     // No SQLSTATE at all is the transport shape — a closed or exhausted pool
     // never reaches the server.
-    assert!(may_serve_stale(&sqlx::Error::PoolTimedOut, None));
-    assert!(!should_invalidate(&sqlx::Error::PoolClosed, None));
+    assert!(may_serve_stale(
+        &DbError::from(sqlx::Error::PoolTimedOut),
+        None
+    ));
+    assert!(!should_invalidate(
+        &DbError::from(sqlx::Error::PoolClosed),
+        None
+    ));
 }
 
 /// A row that was read and cannot be decoded is invariant 2's case arriving
 /// through `Err`: it both refuses the fallback and drops the entry, because the
 /// row's answer changed to something the cache must not paper over.
 ///
-/// Every variant in `read_but_unusable` is exercised, not just the reachable
-/// pair. The three refactor-safety members are the ones with no other guard:
-/// deleting any of them from the `matches!` would otherwise leave the suite
-/// green, and `ColumnIndexOutOfBounds` is both the least obvious and the one its
-/// own doc calls "the one a change to *this* statement's column list would
-/// raise" — the most likely to be dropped by someone editing the query.
+/// Every variant `read_but_unusable` accepts is exercised, not just the
+/// reachable pair. The function names no variants: it accepts what
+/// `DbError::kind` reports as `Decode` or `NotFound`, so this test fails if
+/// postgres-pool's mapping stops reporting any of the five that way.
+/// `ColumnIndexOutOfBounds` is the least obvious of them, and the one
+/// `read_but_unusable`'s doc calls "the one a change to *this* statement's
+/// column list would raise".
 #[test]
 fn a_read_but_unusable_row_both_refuses_and_erases() {
-    let decode = sqlx::Error::ColumnDecode {
+    let decode = DbError::from(sqlx::Error::ColumnDecode {
         index: "visibility".to_string(),
         source: "mismatched types".into(),
-    };
-    let plain_decode = sqlx::Error::Decode("mismatched types".into());
-    let index_out_of_bounds = sqlx::Error::ColumnIndexOutOfBounds { index: 2, len: 2 };
-    let column_not_found = sqlx::Error::ColumnNotFound("visibility".to_string());
+    });
+    let plain_decode = DbError::from(sqlx::Error::Decode("mismatched types".into()));
+    let index_out_of_bounds =
+        DbError::from(sqlx::Error::ColumnIndexOutOfBounds { index: 2, len: 2 });
+    let column_not_found = DbError::from(sqlx::Error::ColumnNotFound("visibility".to_string()));
+    let row_not_found = DbError::from(sqlx::Error::RowNotFound);
     for error in [
         &decode,
         &plain_decode,
         &index_out_of_bounds,
         &column_not_found,
-        &sqlx::Error::RowNotFound,
+        &row_not_found,
     ] {
         assert!(!may_serve_stale(error, None));
         assert!(should_invalidate(error, None));
@@ -219,7 +228,8 @@ fn a_pre_execution_failure_does_not_erase_the_cached_read() {
         sqlx::Error::Configuration("bad connection string".into()),
         sqlx::Error::Encode("cannot encode the bind parameter".into()),
         sqlx::Error::Protocol("unexpected backend message".to_string()),
-    ];
+    ]
+    .map(DbError::from);
     for error in &pre_execution {
         assert!(
             !should_invalidate(error, None),

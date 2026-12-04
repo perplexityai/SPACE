@@ -101,3 +101,6 @@ fn guest_capability_unsupported_from_metadata(
         .ok()?;
     Some(GuestCapabilityUnsupported { capability })
 }
+
+#[cfg(test)]
+mod tests;

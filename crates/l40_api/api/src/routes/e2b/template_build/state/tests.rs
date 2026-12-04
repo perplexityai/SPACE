@@ -1,6 +1,23 @@
 use super::*;
 use pplx_space_db_test_fixtures::{TestDbResult, pg_test_db};
+use pplx_space_template_store::build_blobs;
 use rstest::rstest;
+use sqlx::PgPool;
+
+/// The `files` blob of `name` as `owner` reads it, and as an organization
+/// that never uploaded reads it. `(Some(digest), None)` is a row holding
+/// `digest` that is `owner`'s: one with no owner would be visible to both.
+async fn owned_blob(
+    pool: &PgPool,
+    name: &TemplateName,
+    owner: OrgId,
+) -> TestDbResult<(Option<String>, Option<String>)> {
+    let stranger = OrgId::from_uuid(uuid::Uuid::from_u128(3));
+    Ok((
+        build_blobs::blob_sha256(pool, name, "files", owner).await?,
+        build_blobs::blob_sha256(pool, name, "files", stranger).await?,
+    ))
+}
 
 #[rstest]
 #[case::same_owner_retry(1, "original", true)]
@@ -26,11 +43,11 @@ async fn owned_blob_writes_allow_only_the_owner_to_replace_content(
     if !accepted {
         assert!(matches!(result, Err(RecordBlobError::Conflict)));
     }
-    let row: (String, Option<uuid::Uuid>) = sqlx::query_as(sql!(
-        "SELECT blob_sha256, org_id FROM template_build_blobs WHERE template_id = $1 AND files_hash = 'files'"
-    )).bind(name.as_str()).fetch_one(&db.pool).await?;
     let expected_digest = if accepted { digest } else { "original" };
-    assert_eq!(row, (expected_digest.into(), Some(owner.as_uuid())));
+    assert_eq!(
+        owned_blob(&db.pool, &name, owner).await?,
+        (Some(expected_digest.into()), None)
+    );
     Ok(())
 }
 
@@ -41,14 +58,12 @@ async fn insert_unowned_blob(
     files_hash: &str,
     blob_sha256: &str,
 ) -> TestDbResult<()> {
-    sqlx::query(sql!(
-        "INSERT INTO template_build_blobs (template_id, files_hash, blob_sha256, org_id)
-         VALUES ($1, $2, $3, NULL)"
-    ))
-    .bind(name.as_str())
-    .bind(files_hash)
-    .bind(blob_sha256)
-    .execute(pool)
+    pplx_space_template_test_fixtures::other_release::unowned_build_blob(
+        pool,
+        name.as_str(),
+        files_hash,
+        blob_sha256,
+    )
     .await?;
     Ok(())
 }
@@ -65,10 +80,10 @@ async fn owned_upload_claims_an_unowned_legacy_mapping() -> TestDbResult<()> {
 
     state.record_blob(owner, &name, "files", "retry").await?;
 
-    let row: (String, Option<uuid::Uuid>) = sqlx::query_as(sql!(
-        "SELECT blob_sha256, org_id FROM template_build_blobs WHERE template_id = $1 AND files_hash = 'files'"
-    )).bind(name.as_str()).fetch_one(&db.pool).await?;
-    assert_eq!(row, ("retry".into(), Some(owner.as_uuid())));
+    assert_eq!(
+        owned_blob(&db.pool, &name, owner).await?,
+        (Some("retry".into()), None)
+    );
     Ok(())
 }
 
@@ -85,15 +100,15 @@ async fn concurrent_cross_org_blob_writers_cannot_replace_the_winner() -> TestDb
         state.record_blob(second_owner, &name, "files", "b")
     );
 
-    let winner = match (a, b) {
-        (Ok(()), Err(RecordBlobError::Conflict)) => ("a".to_string(), first_owner.as_uuid()),
-        (Err(RecordBlobError::Conflict), Ok(())) => ("b".to_string(), second_owner.as_uuid()),
+    let (digest, winner) = match (a, b) {
+        (Ok(()), Err(RecordBlobError::Conflict)) => ("a", first_owner),
+        (Err(RecordBlobError::Conflict), Ok(())) => ("b", second_owner),
         result => panic!("one organization must retain the mapping: {result:?}"),
     };
-    let row: (String, uuid::Uuid) = sqlx::query_as(sql!(
-        "SELECT blob_sha256, org_id FROM template_build_blobs WHERE template_id = $1 AND files_hash = 'files'"
-    )).bind(name.as_str()).fetch_one(&db.pool).await?;
-    assert_eq!(row, winner);
+    assert_eq!(
+        owned_blob(&db.pool, &name, winner).await?,
+        (Some(digest.into()), None)
+    );
     Ok(())
 }
 

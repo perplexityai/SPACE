@@ -1,7 +1,7 @@
 //! `space-admin-cli runtime env ...`: the cluster's execution environment
 //! policy, through `/admin/api/v1/runtime-environments`. The server validates
 //! every write and enforces the policy rules; this module sends requests and
-//! renders what comes back.
+//! renders what comes back. `runtime campaign ...` lives in [`campaign`].
 
 use std::collections::BTreeMap;
 
@@ -11,7 +11,10 @@ use uuid::Uuid;
 
 use crate::{
     admin_client::{ADMIN_API_PREFIX, AdminClient, CliError},
-    cli::{RuntimeCommands, RuntimeEnvCommands, RuntimeEnvironmentStateArg},
+    cli::{
+        RuntimeCommands, RuntimeEnvCommands, RuntimeEnvironmentMemoryActionArg,
+        RuntimeEnvironmentStateArg,
+    },
 };
 
 #[derive(Debug, Deserialize)]
@@ -26,6 +29,10 @@ struct EnvironmentState {
     environment_ref: String,
     state: String,
     is_default: bool,
+    #[serde(default)]
+    memory_retired: bool,
+    #[serde(default)]
+    memory_last_change: Option<RecordedChange>,
     last_change: Option<RecordedChange>,
 }
 
@@ -49,6 +56,13 @@ struct SetStateResponse {
     generation: u64,
     environment_ref: String,
     state: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct SetMemoryResponse {
+    generation: u64,
+    environment_ref: String,
+    memory_retired: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -134,11 +148,32 @@ struct Population {
     invalid: Counts,
 }
 
+/// The command that shows whether a policy write landed.
+const POLICY_CHECK: &str = "runtime env list";
+
+/// A page of a cursor-paged admin list.
+pub(crate) trait Paged: serde::de::DeserializeOwned {
+    /// Whether pages run newest first, so each cursor is below the last.
+    const NEWEST_FIRST: bool = false;
+
+    /// The cursor for the next page; `None` on the last.
+    fn next_after(&self) -> Option<Uuid>;
+}
+
+impl Paged for NodePage {
+    fn next_after(&self) -> Option<Uuid> {
+        self.next_after
+    }
+}
+
 fn runtime_environments_url(base_url: &str, suffix: &str) -> String {
     format!("{base_url}{ADMIN_API_PREFIX}/runtime-environments{suffix}")
 }
 
-fn decode<T: serde::de::DeserializeOwned>(body: &str, what: &str) -> Result<T, CliError> {
+pub(crate) fn decode<T: serde::de::DeserializeOwned>(
+    body: &str,
+    what: &str,
+) -> Result<T, CliError> {
     serde_json::from_str(body)
         .map_err(|err| CliError::Decode(format!("could not parse the {what} response: {err}")))
 }
@@ -148,7 +183,13 @@ impl AdminClient {
         &self,
         command: RuntimeCommands,
     ) -> Result<String, CliError> {
-        let RuntimeCommands::Env { command } = command;
+        match command {
+            RuntimeCommands::Env { command } => self.env_command(command).await,
+            RuntimeCommands::Campaign { command } => self.campaign_command(command).await,
+        }
+    }
+
+    async fn env_command(&self, command: RuntimeEnvCommands) -> Result<String, CliError> {
         match command {
             RuntimeEnvCommands::List { json } => {
                 let body = self
@@ -174,7 +215,9 @@ impl AdminClient {
                         "reason": reason,
                         "strand": strand,
                     }));
-                let body = self.send_write(request, if_generation).await?;
+                let body = self
+                    .send_write(request, if_generation, POLICY_CHECK)
+                    .await?;
                 if json {
                     return Ok(body);
                 }
@@ -208,7 +251,9 @@ impl AdminClient {
                         "reason": reason,
                         "strand": strand,
                     }));
-                let body = self.send_write(request, if_generation).await?;
+                let body = self
+                    .send_write(request, if_generation, POLICY_CHECK)
+                    .await?;
                 if json {
                     return Ok(body);
                 }
@@ -216,6 +261,36 @@ impl AdminClient {
                 Ok(format!(
                     "{} is now {} (policy generation {}).",
                     response.environment_ref, response.state, response.generation
+                ))
+            }
+            RuntimeEnvCommands::Memory {
+                environment,
+                action,
+                reason,
+                strand,
+                if_generation,
+                json,
+            } => {
+                if strand && action != RuntimeEnvironmentMemoryActionArg::Retire {
+                    return Err(CliError::Argument("--strand applies only to retire".into()));
+                }
+                let path = format!("/{environment}/memory");
+                let url = runtime_environments_url(&self.base_url, &path);
+                let payload = serde_json::json!({"action": action.as_str(), "reason": reason, "strand": strand});
+                let req = self.http.put(url).json(&payload);
+                let body = self.send_write(req, if_generation, POLICY_CHECK).await?;
+                if json {
+                    return Ok(body);
+                }
+                let r: SetMemoryResponse = decode(&body, "set memory")?;
+                let desc = if r.memory_retired {
+                    "retired"
+                } else {
+                    "active"
+                };
+                let (e, g) = (r.environment_ref, r.generation);
+                Ok(format!(
+                    "{e} checkpoint memory is now {desc} (policy generation {g})."
                 ))
             }
             RuntimeEnvCommands::Nodes { after, all, json } => {
@@ -236,13 +311,14 @@ impl AdminClient {
         }
     }
 
-    /// [`AdminClient::send`] for a policy write, conditional on the policy
-    /// generation when one is given. A transport failure may come after the
-    /// server committed, so say so.
-    async fn send_write(
+    /// [`AdminClient::send`] for a write, conditional on the generation when
+    /// one is given. A transport failure may come after the server committed,
+    /// so say so, naming the `check` command that shows whether it did.
+    pub(crate) async fn send_write(
         &self,
         request: reqwest::RequestBuilder,
         if_generation: Option<u64>,
+        check: &str,
     ) -> Result<String, CliError> {
         let request = match if_generation {
             Some(generation) => request.header(reqwest::header::IF_MATCH, generation.to_string()),
@@ -250,8 +326,7 @@ impl AdminClient {
         };
         self.send(request).await.map_err(|error| match error {
             CliError::Transport(message) => CliError::Transport(format!(
-                "{message}; the write may have landed, so check with `runtime env list` before \
-                 retrying"
+                "{message}; the write may have landed, so check with `{check}` before retrying"
             )),
             other => other,
         })
@@ -259,40 +334,25 @@ impl AdminClient {
 
     async fn runtime_nodes(
         &self,
-        mut after: Option<Uuid>,
+        after: Option<Uuid>,
         all: bool,
         json: bool,
     ) -> Result<String, CliError> {
-        // Each page decoded once, kept as JSON for --json and typed to render.
-        let mut pages = Vec::new();
-        loop {
-            // A UUID cursor needs no escaping.
-            let suffix = after.map_or_else(
-                || "/nodes".to_string(),
-                |after| format!("/nodes?after={after}"),
-            );
-            let request = self
-                .http
-                .get(runtime_environments_url(&self.base_url, &suffix));
-            let page: serde_json::Value = decode(&self.send(request).await?, "node status")?;
-            let typed = NodePage::deserialize(&page).map_err(|err| {
-                CliError::Decode(format!("could not parse the node status response: {err}"))
-            })?;
-            // Pages run in node id order, so a cursor that doesn't advance
-            // means the server would serve the same page forever.
-            if let (Some(previous), Some(next)) = (after, typed.next_after)
-                && next <= previous
-            {
-                return Err(CliError::Decode(format!(
-                    "node status paging didn't advance past {previous}"
-                )));
-            }
-            after = typed.next_after;
-            pages.push((page, typed));
-            if !all || after.is_none() {
-                break;
-            }
-        }
+        let pages = self
+            .fetch_pages::<NodePage>(
+                |after| {
+                    // A UUID cursor needs no escaping.
+                    let suffix = after.map_or_else(
+                        || "/nodes".to_string(),
+                        |after| format!("/nodes?after={after}"),
+                    );
+                    runtime_environments_url(&self.base_url, &suffix)
+                },
+                after,
+                all,
+                "node status",
+            )
+            .await?;
         if json {
             let raw: Vec<_> = pages.into_iter().map(|(page, _)| page).collect();
             // Without --all the loop ran once: one page, printed as itself.
@@ -305,6 +365,73 @@ impl AdminClient {
         let typed: Vec<_> = pages.into_iter().map(|(_, typed)| typed).collect();
         Ok(render_nodes(&typed))
     }
+
+    /// GET pages from `url_for(cursor)`, starting at `after` and following
+    /// `next_after` to the end when `follow` is set. Each page is decoded
+    /// once, kept as JSON for `--json` and typed to render.
+    pub(crate) async fn fetch_pages<P: Paged>(
+        &self,
+        url_for: impl Fn(Option<Uuid>) -> String,
+        mut after: Option<Uuid>,
+        follow: bool,
+        what: &str,
+    ) -> Result<Vec<(serde_json::Value, P)>, CliError> {
+        let mut pages = Vec::new();
+        loop {
+            let request = self.http.get(url_for(after));
+            let page: serde_json::Value = decode(&self.send(request).await?, what)?;
+            let typed = P::deserialize(&page).map_err(|err| {
+                CliError::Decode(format!("could not parse the {what} response: {err}"))
+            })?;
+            let next = typed.next_after();
+            // Pages run in id order, so a cursor that doesn't advance means
+            // the server would serve the same page forever.
+            if let (Some(previous), Some(next)) = (after, next)
+                && if P::NEWEST_FIRST {
+                    next >= previous
+                } else {
+                    next <= previous
+                }
+            {
+                return Err(CliError::Decode(format!(
+                    "{what} paging didn't advance past {previous}"
+                )));
+            }
+            after = next;
+            pages.push((page, typed));
+            if !follow || after.is_none() {
+                return Ok(pages);
+            }
+        }
+    }
+}
+
+/// `path` with each parameter that has a value; none needs escaping.
+pub(crate) fn with_query(path: String, params: &[(&str, Option<String>)]) -> String {
+    let query: Vec<_> = params
+        .iter()
+        .filter_map(|(key, value)| value.as_ref().map(|value| format!("{key}={value}")))
+        .collect();
+    if query.is_empty() {
+        path
+    } else {
+        format!("{path}?{}", query.join("&"))
+    }
+}
+
+/// Every page's `key` array in one, shaped as a last page.
+pub(crate) fn merged_pages_json(
+    pages: Vec<serde_json::Value>,
+    key: &str,
+) -> Result<String, CliError> {
+    let mut entries = Vec::new();
+    for mut page in pages {
+        if let Some(serde_json::Value::Array(page_entries)) = page.get_mut(key) {
+            entries.append(page_entries);
+        }
+    }
+    serde_json::to_string_pretty(&serde_json::json!({ key: entries, "next_after": null }))
+        .map_err(|err| CliError::Decode(err.to_string()))
 }
 
 fn describe_change(change: Option<&RecordedChange>) -> (String, String, String) {
@@ -347,6 +474,7 @@ fn render_policy(policy: &Policy) -> String {
     table.set_header(vec![
         "ENVIRONMENT",
         "STATE",
+        "MEMORY",
         "DEFAULT",
         "CHANGED",
         "BY",
@@ -354,9 +482,18 @@ fn render_policy(policy: &Policy) -> String {
     ]);
     for environment in &policy.environments {
         let (changed, by, reason) = describe_change(environment.last_change.as_ref());
+        let memory = match (
+            environment.memory_retired,
+            environment.memory_last_change.as_ref(),
+        ) {
+            (true, Some(change)) => format!("retired ({})", change.reason),
+            (true, None) => "retired".to_string(),
+            (false, _) => String::new(),
+        };
         table.add_row(vec![
             environment.environment_ref.clone(),
             environment.state.clone(),
+            memory,
             if environment.is_default { "*" } else { "" }.to_string(),
             changed,
             by,
@@ -532,5 +669,7 @@ fn render_population(population: &Population) -> String {
     )
 }
 
+mod campaign;
+
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

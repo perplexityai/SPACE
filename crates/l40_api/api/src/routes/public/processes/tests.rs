@@ -1,16 +1,26 @@
 use super::*;
 use axum::{Router, body::Body, http::Method, http::Request, response::IntoResponse as _};
+use pplx_space_accounts::{ApiKeyId, NodeId, OrgId, UserId};
+use pplx_space_accounts_store::{ApiSurface, CreateApiKey, NewUser, UserRole, api_keys, users};
 use pplx_space_api_route::ed25519::{
     SPACE_API_ROUTE_ED25519_ISSUER_ENV, SPACE_API_ROUTE_ED25519_SIGNING_KEY_ID_ENV,
     SPACE_API_ROUTE_ED25519_SIGNING_KEY_PATH_ENV, SpaceApiRouteEd25519Authority,
 };
-use pplx_space_common_core::{
-    sql,
-    types::{NodeId, SandboxId},
-};
+use pplx_space_auto_lifecycle::AutoLifecyclePolicy;
 use pplx_space_db_test_fixtures::{SEED_ORG_ID, SEED_USER_ID, TestDb, TestDbResult, pg_test_db};
+use pplx_space_direct_store::nodes::{self as direct_nodes, NodeDirectWrite};
+use pplx_space_direct_store::route_identities;
+use pplx_space_execution_spec::DiskIoLimits;
 use pplx_space_node_api_sim::{SimProcessSpec, SimWorkerHarness};
+use pplx_space_node_model::{NodeManagedBy, NodeRole};
+use pplx_space_node_registration_store::direct::registry::{self, RegistryNodeWrite};
+use pplx_space_sandbox_model::{
+    ExecutionGeneration, RouteGeneration, SandboxActivationAttemptId, SandboxId,
+    SandboxRouteIdentity,
+};
+use pplx_space_sandbox_store::{SandboxCreate, create::finalize_created, insert_unplaced};
 use serde_json::json;
+use std::collections::BTreeMap;
 use tokio_stream::StreamExt as _;
 use tower::ServiceExt as _;
 
@@ -126,7 +136,7 @@ fn public_process_reports_an_exit_like_process_exited() {
 #[test]
 fn public_process_rejects_an_invalid_runtime_process_id() {
     let error = public_process(spaced_ops::ProcessInfo {
-        process_id: "x".repeat(pplx_space_common_core::types::MAX_PROCESS_ID_BYTES + 1),
+        process_id: "x".repeat(pplx_space_guest_process::MAX_PROCESS_ID_BYTES + 1),
         pid: 42,
         command: vec!["true".to_string()],
         cwd: None,
@@ -251,57 +261,119 @@ fn route_signing_authority() -> std::sync::Arc<SpaceApiRouteEd25519Authority> {
     )
 }
 
+/// A Native key for `KEY` with no creator, as a key whose creating user was
+/// deleted has: `api_keys.created_by` is `ON DELETE SET NULL`.
+async fn insert_creatorless_key(pool: &sqlx::PgPool) -> TestDbResult<()> {
+    let org_id = OrgId::from_uuid(SEED_ORG_ID);
+    let creator = UserId::new();
+    users::create_user(
+        pool,
+        NewUser {
+            id: creator,
+            email: format!("process-routes-test-{creator}@example.com"),
+            password_hash: "x".to_string(),
+            display_name: "Process Routes Test".to_string(),
+            org_id,
+            role: UserRole::Member,
+        },
+    )
+    .await?;
+    api_keys::create_api_key(
+        pool,
+        CreateApiKey {
+            id: ApiKeyId::from_uuid(uuid::Uuid::now_v7()),
+            org_id,
+            name: "process-routes-test",
+            key_hash: &crate::auth::hash_token(KEY),
+            created_by: creator,
+            allowed_surfaces: &[ApiSurface::Native],
+        },
+    )
+    .await?;
+    if !users::delete_user(pool, creator).await? {
+        return Err("the key's creator is missing".into());
+    }
+    Ok(())
+}
+
+/// A sandbox created and then started on `node`, as a create's finalize
+/// leaves it.
+async fn seed_started_sandbox(pool: &sqlx::PgPool, node: NodeId) -> TestDbResult<SandboxId> {
+    let id = SandboxId::new();
+    insert_unplaced(
+        pool,
+        &SandboxCreate {
+            id,
+            name: None,
+            user_id: UserId::from_uuid(SEED_USER_ID),
+            org_id: OrgId::from_uuid(SEED_ORG_ID),
+            managed_by: "space",
+            template: "seed",
+            content_hash: "sha256:seed",
+            vcpu: None,
+            memory_mib: None,
+            disk_mib: None,
+            disk_io_limits: DiskIoLimits::default(),
+            env: &BTreeMap::new(),
+            metadata: &BTreeMap::new(),
+            auto_lifecycle: &AutoLifecyclePolicy::default(),
+            network_policy_override_json: None,
+            egress_profiles: &[],
+            activating_client_id: None,
+        },
+        false,
+        None,
+        0,
+    )
+    .await?;
+    if !finalize_created(pool, id, "started", "on_node", Some(node), true, None).await? {
+        return Err(format!("sandbox {id}: the create's finalize was refused").into());
+    }
+    Ok(id)
+}
+
 /// A started sandbox whose guest is the simulated worker's process table.
 async fn sim_fixture() -> TestDbResult<SimFixture> {
     let db = pg_test_db().await?;
     let node = NodeId::new();
     let worker = SimWorkerHarness::builder(node.to_string()).start().await?;
-    sqlx::query(sql!(
-        "INSERT INTO nodes (id, address, role, managed_by, state)
-         VALUES ($1, '127.0.0.1', 'worker', 'space', 'registered')"
-    ))
-    .bind(node)
-    .execute(&db.pool)
+    registry::register_node(
+        &db.pool,
+        node,
+        &RegistryNodeWrite {
+            address: Some("127.0.0.1"),
+            role: NodeRole::Worker,
+            managed_by: NodeManagedBy::Space,
+            state: Some("registered"),
+            stamp_heartbeat: false,
+        },
+    )
     .await?;
-    sqlx::query(sql!(
-        "INSERT INTO node_direct (node_id, node_api_endpoint) VALUES ($1, $2)"
-    ))
-    .bind(node)
-    .bind(worker.endpoint())
-    .execute(&db.pool)
+    direct_nodes::register(
+        &db.pool,
+        node,
+        &NodeDirectWrite {
+            name: None,
+            node_api_endpoint: worker.endpoint(),
+            metadata: &json!({}),
+        },
+    )
     .await?;
-    sqlx::query(sql!(
-        "INSERT INTO api_keys (id, org_id, name, key_hash, allowed_surfaces)
-         VALUES ($1, $2, 'process-routes-test', $3, ARRAY['native'])"
-    ))
-    .bind(uuid::Uuid::now_v7())
-    .bind(SEED_ORG_ID)
-    .bind(crate::auth::hash_token(KEY))
-    .execute(&db.pool)
-    .await?;
-    let sandbox = SandboxId::new();
-    sqlx::query(sql!(
-        "INSERT INTO sandboxes (id, user_id, org_id, lifecycle, placement, active_node_id,
-             template_id, network_policy_generation)
-         VALUES ($1, $2, $3, 'started', 'on_node', $4, 'seed', 1)"
-    ))
-    .bind(sandbox)
-    .bind(SEED_USER_ID)
-    .bind(SEED_ORG_ID)
-    .bind(node)
-    .execute(&db.pool)
-    .await?;
-    sqlx::query(sql!(
-        "INSERT INTO sandbox_direct_route_identities
-             (sandbox_id, route_generation, current_node_id, substrate_kind,
-              execution_generation, activation_attempt_id)
-         VALUES ($1, 1, $2, 'space', 1, $3)"
-    ))
-    .bind(sandbox)
-    .bind(node)
-    .bind(uuid::Uuid::now_v7())
-    .execute(&db.pool)
-    .await?;
+    insert_creatorless_key(&db.pool).await?;
+    let sandbox = seed_started_sandbox(&db.pool, node).await?;
+    let route = SandboxRouteIdentity::try_new(
+        sandbox,
+        RouteGeneration::new(1)?,
+        node,
+        NodeManagedBy::Space,
+        ExecutionGeneration::new(1)?,
+        SandboxActivationAttemptId::new(),
+        None,
+    )?;
+    route_identities::accept_receipt(&mut *db.pool.acquire().await?, &route)
+        .await?
+        .then_some(())
+        .ok_or("the sandbox's first route is accepted")?;
     worker
         .state()
         .ensure_default_running(&sandbox.to_string())
@@ -313,6 +385,7 @@ async fn sim_fixture() -> TestDbResult<SimFixture> {
         tokio_util::sync::CancellationToken::new(),
         tokio_util::task::TaskTracker::new(),
         Some(route_signing_authority()),
+        None,
     )
     .await?;
     let app = Router::new()
@@ -380,15 +453,15 @@ impl SimFixture {
         let guest_process_id = self
             .start_guest_process(guest_keeps_id.then(|| process_id.clone()))
             .await;
-        sqlx::query(sql!(
-            "UPDATE data_plane_sessions
-             SET backend_process_id = $2, backend_process_bound_at = NOW()
-             WHERE session_id = $1"
-        ))
-        .bind(&session_id)
-        .bind(&guest_process_id)
-        .execute(&self.db.pool)
-        .await?;
+        pplx_space_data_plane_session_store::bind_session_process(
+            &self.db.pool,
+            &session_id,
+            None,
+            &guest_process_id,
+            false,
+        )
+        .await?
+        .ok_or("the command's session binds the guest process")?;
         Ok((process_id, guest_process_id))
     }
 
@@ -513,4 +586,43 @@ async fn processes_of_guests_that_keep_assigned_ids_answer_as_before() -> TestDb
     }
     assert_eq!(fixture.listed().await?, Vec::<String>::new());
     Ok(())
+}
+
+/// A process call refused because the sandbox is at rest and may not be woken
+/// answers as `createCommand` does, with the reason, state and wake request in
+/// `details`; any other conflict keeps none.
+#[tokio::test]
+async fn a_sandbox_at_rest_answers_with_the_command_refusal_details() {
+    use http_body_util::BodyExt;
+    use pplx_space_public_api::{PublicErrorCode, PublicErrorEnvelope};
+    use pplx_space_sandbox_model::{SandboxId, SandboxLifecycle};
+
+    async fn envelope(error: ControllerError) -> PublicErrorEnvelope {
+        let response = controller_error(error).into_response();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        serde_json::from_slice(&body).unwrap()
+    }
+
+    let sandbox_id = SandboxId::new();
+    let refused = envelope(ControllerError::sandbox_not_running(
+        crate::controllers::SandboxNotRunning {
+            sandbox_id,
+            lifecycle: SandboxLifecycle::Paused,
+        },
+        "sandbox is not running",
+    ))
+    .await;
+    assert_eq!(refused.code, PublicErrorCode::Conflict);
+    assert!(!refused.retryable);
+    assert_eq!(
+        refused.details,
+        pplx_space_public_api::sandbox_not_running_details(
+            sandbox_id.into(),
+            &pplx_space_public_api::SandboxLifecycleState::Paused,
+        )
+    );
+
+    let other = envelope(ControllerError::conflict("process is busy")).await;
+    assert!(other.details.is_empty(), "{other:?}");
 }

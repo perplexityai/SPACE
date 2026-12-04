@@ -16,7 +16,7 @@ async fn sandbox_state_batches_preserve_the_census_or_fail_without_partial_outpu
         let mut calls = 0;
         let response = fetch_sandbox_state_batches(&ids, |batch| {
             calls += 1;
-            assert!(batch.len() <= pplx_space_common_core::inventory::READ_BATCH_ITEMS);
+            assert!(batch.len() <= pplx_space_rpc_contracts::inventory::READ_BATCH_ITEMS);
             std::future::ready(if fail_second && calls == 2 {
                 Err(tonic::Status::unavailable("injected middle-batch failure"))
             } else {
@@ -561,7 +561,7 @@ fn terminal_bridge_error() -> SandboxPortExposureApplyError {
     // sbx-manager marks the guest-unreachable precondition terminal; the
     // marker (not the bare code) is what completes the ref.
     SandboxPortExposureApplyError::Bridge(OpenLoopbackBridgeError::Rpc(
-        pplx_space_common_grpc::mark_desired_state_apply_terminal(
+        pplx_space_rpc_status_protocol::mark_desired_state_apply_terminal(
             tonic::Status::failed_precondition(
                 "sandbox is failed; the guest is not reachable for loopback bridge operations",
             ),
@@ -879,7 +879,7 @@ fn local_desired_state_apply_classifies_terminal_codes() {
     assert!(
         LocalDesiredStateApplyError::Rpc {
             operation: LocalDesiredStateRpc::SetAutoLifecyclePolicy,
-            status: pplx_space_common_grpc::mark_desired_state_apply_terminal(
+            status: pplx_space_rpc_status_protocol::mark_desired_state_apply_terminal(
                 tonic::Status::failed_precondition(
                     "cannot update auto lifecycle while sandbox is failed",
                 ),
@@ -924,7 +924,7 @@ fn terminal_local_desired_state_apply_completes_ref() {
     handle_local_desired_state_apply(
         Err(LocalDesiredStateApplyError::Rpc {
             operation: LocalDesiredStateRpc::SetAutoLifecyclePolicy,
-            status: pplx_space_common_grpc::mark_desired_state_apply_terminal(
+            status: pplx_space_rpc_status_protocol::mark_desired_state_apply_terminal(
                 tonic::Status::failed_precondition(
                     "cannot update auto lifecycle while sandbox is failed",
                 ),
@@ -1148,8 +1148,8 @@ fn sandbox_policy_apply_filter_applies_on_stale_gateway_state() {
 #[test]
 fn published_sandbox_state_uses_batched_enrichment() {
     let execution: pplx_space_execution_common::proto::ExecutionMetadata =
-        (&pplx_space_common_core::types::ExecutionMetadata::initial_firecracker(
-            pplx_space_common_core::types::Arch::Aarch64,
+        (&pplx_space_execution_spec::ExecutionMetadata::initial_firecracker(
+            pplx_space_cpu_arch::Arch::Aarch64,
             vec![],
         ))
             .into();
@@ -1190,6 +1190,10 @@ fn published_sandbox_state_uses_batched_enrichment() {
             }),
             last_command_at: Some(prost_types::Timestamp {
                 seconds: 20,
+                nanos: 0,
+            }),
+            next_auto_event_at: Some(prost_types::Timestamp {
+                seconds: 40,
                 nanos: 0,
             }),
             ..Default::default()
@@ -1268,6 +1272,13 @@ fn published_sandbox_state_uses_batched_enrichment() {
         state.last_command_at,
         Some(prost_types::Timestamp {
             seconds: 20,
+            nanos: 0,
+        })
+    );
+    assert_eq!(
+        state.next_auto_event_at,
+        Some(prost_types::Timestamp {
+            seconds: 40,
             nanos: 0,
         })
     );
@@ -1807,9 +1818,10 @@ async fn publish_statuses_from_a_real_channel_retry_only_transport_failures() {
 
 #[test]
 fn template_publication_prefers_each_name_s_legacy_build() {
-    use pplx_space_common_core::types::{Digest, EnvironmentReference};
+    use pplx_space_content_digest::Digest;
+    use pplx_space_execution_spec::EnvironmentReference;
     let initial =
-        || Some(pplx_space_node_runtime_core::catalog::initial_environment_reference().to_string());
+        || Some(pplx_space_execution_catalog::catalog::initial_environment_reference().to_string());
     let other = || Some(EnvironmentReference::new(Digest::sha256([2; 32])).to_string());
     // Each build carries the partition its row is in: another environment's
     // build is in that environment's partition, the rest in the legacy one.

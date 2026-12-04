@@ -56,12 +56,9 @@ from space_smoke.runtime import (
     CommandResult,
     ResourceScope,
     ScenarioContext,
+    ScenarioTimedOut,
     SmokeConfigurationError,
     execute_scenario,
-)
-from space_smoke.scenarios.ecw_authenticated_access_with_public_traffic_disabled import (
-    MARKER as AUTHENTICATED_ACCESS_MARKER,
-    authenticated_access_with_public_traffic_disabled,
 )
 from space_smoke.scenarios.ecw_cold_create_environment import cold_create_environment
 from space_smoke.scenarios.ecw_command_round_trip import MARKER, command_round_trip
@@ -71,7 +68,6 @@ from space_smoke.scenarios.ecw_refresh_keepalive import (
     VERIFY_AFTER_REFRESH_SECONDS,
     refresh_keepalive,
 )
-from space_smoke.scenarios.ecw_sandbox_delete import sandbox_delete
 from space_smoke.scenarios.ecw_timeout_update import (
     EXTENDED_TIMEOUT_SECONDS,
     INITIAL_TIMEOUT_SECONDS,
@@ -121,11 +117,12 @@ class _Kind:
     def bootstrap(self) -> None:
         self.trace.append("kind.bootstrap")
 
-    def seed_api_key(self, api_key: str) -> None:
-        self.trace.append(f"kind.seed:{api_key}")
+    def mint_api_key(self, name: str, **_: str) -> str:
+        self.trace.append(f"kind.mint-key:{name}")
+        return "minted-secret"
 
-    def delete_api_key(self, api_key: str) -> None:
-        self.trace.append(f"kind.delete-key:{api_key}")
+    def revoke_api_key(self, name: str, **_: str) -> None:
+        self.trace.append(f"kind.revoke-key:{name}")
 
     def reclaim_local_sandbox_everywhere(self, sandbox_id: str) -> None:
         self.trace.append(f"kind.reclaim:{sandbox_id}")
@@ -235,6 +232,7 @@ class _Ecw:
         self.last_metadata: Mapping[str, str] | None = None
         self.metadata_history: list[Mapping[str, str]] = []
         self.create_attempt = create_attempt or EcwCreateAttempt(400, "rejected", None)
+        self.created_count = 0
 
     def create(
         self,
@@ -268,7 +266,12 @@ class _Ecw:
             raise EcwCreateNotDelivered("Temporary failure in name resolution")
         if self.fail_create:
             raise TimeoutError("create response lost")
-        return self.sandbox
+        self.created_count += 1
+        if self.created_count == 1:
+            return self.sandbox
+        sandbox = _Sandbox(self.trace, self.sandbox.result)
+        sandbox.sandbox_id = f"sandbox-{self.created_count}"
+        return sandbox
 
     def kill_matching(
         self,
@@ -324,22 +327,15 @@ def _run(
         owns_api_key=owns_api_key,
         template_override=template_override,
     )
-    result = execute_scenario(
-        title=registered.title,
-        body=lambda context: registered.run(context, services),
-    )
+    with mock.patch("space_smoke.services.run_api_key_name", side_effect=["run-key-name"]):
+        result = execute_scenario(
+            title=registered.title,
+            body=lambda context: registered.run(context, services),
+        )
     return result, trace
 
 
 class EcwCommandRoundTripTests(unittest.TestCase):
-    def test_authenticated_access_scenario_requires_authenticated_ports(self) -> None:
-        result, trace = _run(
-            EcwCommandResult(0, AUTHENTICATED_ACCESS_MARKER, ""),
-            registered=authenticated_access_with_public_traffic_disabled,
-        )
-
-        self.assertEqual(result.verdict, Verdict.PASS)
-        self.assertIn("ecw.network:allow-public=False", trace)
 
     def test_scenario_reads_as_one_public_round_trip(self) -> None:
         with mock.patch("space_smoke.services.uuid.uuid4") as run_id:
@@ -353,12 +349,13 @@ class EcwCommandRoundTripTests(unittest.TestCase):
             trace,
             [
                 "kind.bootstrap",
-                "kind.seed:run-key",
+                "kind.mint-key:run-key-name",
                 "ecw.create:seed:300:run-marker",
                 "ecw.lifecycle:pause:False",
                 f"sandbox.run:printf %s {MARKER}:60",
                 "sandbox.kill",
-                "kind.delete-key:run-key",
+                "sandbox.kill",
+                "kind.revoke-key:run-key-name",
             ],
         )
 
@@ -370,7 +367,7 @@ class EcwCommandRoundTripTests(unittest.TestCase):
         self.assertEqual(result.summary, "sandbox command result did not match")
         self.assertEqual(result.evidence["expected"], (0, MARKER))
         self.assertEqual(result.evidence["actual"], (0, "wrong"))
-        self.assertEqual(trace[-2:], ["sandbox.kill", "kind.delete-key:run-key"])
+        self.assertEqual(trace[-2:], ["sandbox.kill", "kind.revoke-key:run-key-name"])
         # Plain `Ecw` scenarios get no worker-row reclaim; only `KindEcw` does.
         self.assertFalse(any(item.startswith("kind.reclaim:") for item in trace))
 
@@ -382,8 +379,8 @@ class EcwCommandRoundTripTests(unittest.TestCase):
             )
 
         self.assertEqual(result.verdict, Verdict.PASS)
-        self.assertEqual(trace.count("sandbox.kill"), 3)
-        self.assertEqual(trace[-1], "kind.delete-key:run-key")
+        self.assertEqual(trace.count("sandbox.kill"), 4)
+        self.assertEqual(trace[-1], "kind.revoke-key:run-key-name")
         self.assertEqual(sleep.call_count, 2)
 
     def test_explicit_delete_retries_conflicts_and_requires_public_absence(
@@ -391,9 +388,9 @@ class EcwCommandRoundTripTests(unittest.TestCase):
     ) -> None:
         with mock.patch("space_smoke.services.time.sleep") as sleep:
             result, trace = _run(
-                EcwCommandResult(0, "", ""),
+                EcwCommandResult(0, MARKER, ""),
                 kill_conflicts=2,
-                registered=sandbox_delete,
+                registered=command_round_trip,
             )
 
         self.assertEqual(result.verdict, Verdict.PASS)
@@ -418,7 +415,7 @@ class EcwCommandRoundTripTests(unittest.TestCase):
             trace,
             [
                 "kind.bootstrap",
-                "kind.seed:run-key",
+                "kind.mint-key:run-key-name",
                 f"ecw.create:seed:{INITIAL_TIMEOUT_SECONDS}:timeout-run",
                 "ecw.lifecycle:pause:False",
                 f"sandbox.set-timeout:{EXTENDED_TIMEOUT_SECONDS}",
@@ -426,7 +423,7 @@ class EcwCommandRoundTripTests(unittest.TestCase):
                 f"sandbox.set-timeout:{SUSPENDED_TIMEOUT_SECONDS}",
                 f"sandbox.run:printf %s {TIMEOUT_MARKER}:60",
                 "sandbox.kill",
-                "kind.delete-key:run-key",
+                "kind.revoke-key:run-key-name",
             ],
         )
 
@@ -459,13 +456,20 @@ class EcwCommandRoundTripTests(unittest.TestCase):
             trace,
             [
                 "kind.bootstrap",
-                "kind.seed:run-key",
+                "kind.mint-key:run-key-name",
                 f"ecw.create:seed:{REFRESH_TIMEOUT_SECONDS}:refresh-run",
                 "ecw.lifecycle:pause:False",
+                f"ecw.create:seed:{REFRESH_TIMEOUT_SECONDS}:refresh-run",
+                "ecw.lifecycle:pause:False",
+                f"sandbox.set-timeout:{REFRESH_TIMEOUT_SECONDS}",
+                f"sandbox.set-timeout:{REFRESH_TIMEOUT_SECONDS}",
                 "sandbox.refresh",
+                f"sandbox.set-timeout:{REFRESH_TIMEOUT_SECONDS}",
+                "sandbox.run:printf %s space-smoke-idle-deadline-reset-ok:60",
                 "sandbox.run:printf %s space-smoke-idle-deadline-reset-ok:60",
                 "sandbox.kill",
-                "kind.delete-key:run-key",
+                "sandbox.kill",
+                "kind.revoke-key:run-key-name",
             ],
         )
 
@@ -670,11 +674,11 @@ class EcwCommandRoundTripTests(unittest.TestCase):
             trace,
             [
                 "kind.bootstrap",
-                "kind.seed:run-key",
+                "kind.mint-key:run-key-name",
                 "ecw.create:seed:3:lifecycle-run",
                 "ecw.lifecycle:pause:True",
                 "sandbox.kill",
-                "kind.delete-key:run-key",
+                "kind.revoke-key:run-key-name",
             ],
         )
 
@@ -691,7 +695,7 @@ class EcwCommandRoundTripTests(unittest.TestCase):
 
         self.assertEqual(result.verdict, Verdict.PASS)
         self.assertEqual(trace.count("ecw.create:seed:300:dns-retry-run"), 3)
-        self.assertEqual(trace.count("sandbox.kill"), 1)
+        self.assertEqual(trace.count("sandbox.kill"), 2)
         self.assertNotIn("ecw.kill-matching:dns-retry-run", trace)
         self.assertEqual(sleep.call_count, 2)
 
@@ -729,11 +733,11 @@ class EcwCommandRoundTripTests(unittest.TestCase):
             trace,
             [
                 "kind.bootstrap",
-                "kind.seed:run-key",
+                "kind.mint-key:run-key-name",
                 "ecw.create:seed:300:ambiguous-run",
                 "ecw.lifecycle:pause:False",
                 "ecw.kill-matching:ambiguous-run",
-                "kind.delete-key:run-key",
+                "kind.revoke-key:run-key-name",
             ],
         )
 
@@ -744,8 +748,8 @@ class EcwCommandRoundTripTests(unittest.TestCase):
         )
 
         self.assertEqual(result.verdict, Verdict.PASS)
-        self.assertFalse(any(item.startswith("kind.seed") for item in trace))
-        self.assertFalse(any(item.startswith("kind.delete-key") for item in trace))
+        self.assertFalse(any(item.startswith("kind.mint-key") for item in trace))
+        self.assertFalse(any(item.startswith("kind.revoke-key") for item in trace))
 
     def test_deployed_fixture_skips_kind_and_uses_the_matrix_template(self) -> None:
         trace: list[str] = []
@@ -774,6 +778,7 @@ class EcwCommandRoundTripTests(unittest.TestCase):
                 "ecw.create:code-runtime:300:deployed-run",
                 "ecw.lifecycle:pause:False",
                 f"sandbox.run:printf %s {MARKER}:60",
+                "sandbox.kill",
                 "sandbox.kill",
             ],
         )
@@ -2373,7 +2378,7 @@ class EcwCommandRoundTripTests(unittest.TestCase):
                 },
             )
 
-    def test_empty_api_key_is_treated_as_an_owned_generated_credential(self) -> None:
+    def test_empty_api_key_is_treated_as_an_owned_minted_credential(self) -> None:
         with (
             mock.patch("space_smoke.services.shutil.which", return_value="kubectl"),
             mock.patch(
@@ -2386,8 +2391,10 @@ class EcwCommandRoundTripTests(unittest.TestCase):
                 {"E2B_API_KEY": ""},
             )
 
+        # The fixture mints the key through the admin API and reads the secret
+        # off that answer, so none is chosen up front.
         self.assertTrue(services.owns_api_key)
-        self.assertRegex(services.api_key, r"^[0-9a-f]{64}$")
+        self.assertEqual(services.api_key, "")
 
     def test_loopback_guard_checks_the_parsed_hostname(self) -> None:
         with self.assertRaisesRegex(SmokeConfigurationError, "not loopback"):
@@ -2396,6 +2403,27 @@ class EcwCommandRoundTripTests(unittest.TestCase):
                 False,
                 scenario_id=command_round_trip.id,
             )
+
+
+class RunKeyRevokeLetsATimeoutThrough(unittest.TestCase):
+    """The scenario and cleanup alarms raise `ScenarioTimedOut` in whatever
+    runs; the revoke must not turn it into a configuration error."""
+
+    def test_a_timeout_during_the_revoke_leaves_it_unchanged(self) -> None:
+        for settled in (True, False):
+            with self.subTest(settled=settled):
+                harness = KindHarness(mock.Mock(), KindConfig())
+                if not settled:
+                    harness._unsettled_api_key_creates.add(
+                        ("00000000-0000-0000-0000-000000000001", "run-key-name")
+                    )
+                timeout = ScenarioTimedOut("cleanup timed out after 1s")
+                with (
+                    mock.patch.object(harness, "_admin_request", side_effect=timeout),
+                    self.assertRaises(ScenarioTimedOut) as raised,
+                ):
+                    harness.revoke_api_key("run-key-name")
+                self.assertIs(raised.exception, timeout)
 
 
 if __name__ == "__main__":

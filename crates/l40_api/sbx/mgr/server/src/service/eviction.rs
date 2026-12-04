@@ -4,12 +4,14 @@
 //! exact machinery the Delete RPC drives so eviction cannot diverge from
 //! normal deletion semantics.
 
-use pplx_space_common_core::types::{LocalArtifactId, SandboxId};
+use pplx_space_sandbox_model::SandboxId;
+use pplx_space_snapshot_model::LocalArtifactId;
 
 use std::time::Duration;
 use tonic::Status;
 
 use super::cleanup_support::{CleanupCompletion, CleanupLockTryResult};
+use super::write_gate::DrainCompatible;
 
 use super::cleanup::{CleanupAdmission, SynchronousCleanupRequest};
 use super::*;
@@ -152,7 +154,7 @@ pub(crate) enum EvictionClaim {
     /// [`Self::TeardownSuspendPermanentlyFailed`], the runtime may still be
     /// resident, and the `DeleteRow` cleanup tears it down.
     TeardownExecutionRetired {
-        execution_generation: pplx_space_common_core::types::ExecutionGeneration,
+        execution_generation: pplx_space_sandbox_model::ExecutionGeneration,
         staged_artifact: LocalArtifactId,
     },
 }
@@ -250,9 +252,9 @@ pub(in crate::service) fn unrecorded_snapshots(
 /// shows it and backup adopts it, so it's the user's data, and the claim's
 /// backup clause can't see it. Every name a user snapshot can have starts with
 /// `d-` or `f-`: sandbox-manager names manual and scheduled captures itself,
-/// and an import's name must carry the prefix of its type; backup adoption
-/// accepts only those prefixes too. Of those, two kinds aren't the user's to
-/// keep:
+/// and a snapshot an earlier release imported carries the prefix of its type;
+/// backup adoption accepts only those prefixes too. Of those, two kinds
+/// aren't the user's to keep:
 /// - internal names (operation captures and their encoded artifacts, a
 ///   runtime upgrade's preserved disk, stopped-disk artifacts and GC
 ///   staging), which users can neither list nor back up;
@@ -401,7 +403,7 @@ impl SandboxManagerService {
     pub(super) async fn release_retired_teardown_execution(
         &self,
         sandbox_id: &str,
-        execution_generation: pplx_space_common_core::types::ExecutionGeneration,
+        execution_generation: pplx_space_sandbox_model::ExecutionGeneration,
         staged_artifact: LocalArtifactId,
     ) -> Result<(), Status> {
         // Ask the cluster only for a release the claim could take: one whose
@@ -707,10 +709,9 @@ impl SandboxManagerService {
             EvictionClaim::SuspendedPinned(_)
             | EvictionClaim::DeletedSuspended(_)
             | EvictionClaim::StaleUpgradeCopy { .. } => Some(
-                self.auto_lifecycle
-                    .artifact_lock(sandbox_id)
-                    .try_lock_owned()
-                    .map_err(|_| artifact_lock_held_status(sandbox_id))?,
+                self.write_gate
+                    .try_lock(sandbox_id, DrainCompatible::Eviction)
+                    .ok_or_else(|| artifact_lock_held_status(sandbox_id))?,
             ),
             EvictionClaim::Stopped
             | EvictionClaim::FailedRestoring
@@ -788,11 +789,34 @@ impl SandboxManagerService {
                     let expected_updated_at = expected_updated_at.ok_or_else(|| {
                         Status::internal("a quarantined eviction claim requires the row version")
                     })?;
-                    crate::db::claim_quarantined_sandbox_for_eviction(
+                    match crate::db::claim_quarantined_sandbox_for_eviction(
                         &db,
                         sandbox_id,
                         expected_updated_at,
-                    )
+                    ) {
+                        Ok(crate::db::QuarantinedEvictionClaim::Claimed) => Ok(true),
+                        Ok(crate::db::QuarantinedEvictionClaim::Moved) => Ok(false),
+                        // The node-local delete's refusal: a cluster delete
+                        // that skipped that delete still can't erase what may
+                        // be the only copy. The row stays for an operator's
+                        // discard; node-ctl defers and retries the eviction.
+                        Ok(crate::db::QuarantinedEvictionClaim::RetainedFilesystemOnlyCopy) => {
+                            tracing::warn!(
+                                sandbox_id,
+                                "refusing cluster-deleted eviction: the retained filesystem may \
+                                 be the sandbox's only copy; discard it explicitly to release it"
+                            );
+                            return Err(
+                                pplx_space_sbx_mgr_client::retained_filesystem_only_copy_status(
+                                    format!(
+                                        "sandbox {sandbox_id}'s retained filesystem may be its \
+                                         only copy; only a discard delete erases it"
+                                    ),
+                                ),
+                            );
+                        }
+                        Err(error) => Err(error),
+                    }
                 }
                 EvictionClaim::TeardownSuspendPermanentlyFailed {
                     staged_artifact,

@@ -27,7 +27,7 @@ pub(super) async fn handle(
             }
 
             // Collect PIDs from the sandbox info
-            let run_dir = pplx_space_common_core::host::linux::paths::sandbox_run_dir(full_id);
+            let run_dir = pplx_space_host_layout::paths::sandbox_run_dir(full_id);
             let processes: Vec<(&str, Option<u32>)> = vec![
                 ("firecracker", sandbox.pid),
                 (
@@ -152,30 +152,6 @@ pub(super) async fn handle(
             println!(
                 "{type_label} snapshot: {short_id} -> {}",
                 resp.snapshot_name
-            );
-        }
-
-        Commands::Wait {
-            sandbox_id,
-            timeout,
-        } => {
-            let short_id = sandbox_label(sandbox_id.as_str());
-            println!("Waiting for {short_id} to reach terminal state...");
-            let resp = client
-                .wait(WaitRequest {
-                    sandbox_id: sandbox_id.to_string(),
-                    timeout_secs: timeout,
-                })
-                .await
-                .unwrap_or_else(|e| exit_error(e))
-                .into_inner();
-
-            println!(
-                "Sandbox {} reached state: {}",
-                sandbox_label(&resp.sandbox_id),
-                resp.observed_status()
-                    .unwrap_or_else(|error| exit_error(error))
-                    .label()
             );
         }
         _ => unreachable!("command routed to wrong dispatch group"),

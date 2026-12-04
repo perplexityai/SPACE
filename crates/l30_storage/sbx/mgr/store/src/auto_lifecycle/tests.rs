@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use pplx_space_common_core::types::{
+use pplx_space_auto_lifecycle::{
     AutoLifecycleConditionSet, AutoLifecycleConditionSetId, AutoLifecycleIdleAction,
     AutoLifecyclePolicy, AutoLifecycleRuntimeState, AutoLifecycleStage,
 };
@@ -86,8 +86,8 @@ fn policy_from_proto_returns_normalized_policy() {
     assert_eq!(
         policy.wake.on,
         vec![
-            pplx_space_common_core::types::AutoLifecycleWakeSource::Access,
-            pplx_space_common_core::types::AutoLifecycleWakeSource::Command,
+            pplx_space_auto_lifecycle::AutoLifecycleWakeSource::Access,
+            pplx_space_auto_lifecycle::AutoLifecycleWakeSource::Command,
         ]
     );
     assert_eq!(
@@ -582,15 +582,16 @@ fn last_wake_completed_records_per_sandbox_and_clears_on_remove() {
 
 #[tokio::test]
 async fn retired_sandbox_keeps_existing_lock_owners_and_waiters_serialized() {
-    use super::AutoLifecycleCoordinator;
+    use super::{AutoLifecycleCoordinator, LifecycleLocks};
 
     let coord = AutoLifecycleCoordinator::default();
+    let artifact_locks = LifecycleLocks::default();
     let sandbox_id = "019e31ec-5633-7111-b27c-1b6ac5cb170a";
 
     for family in 0..3 {
         let acquire = || match family {
             0 => coord.wake_lock(sandbox_id),
-            1 => coord.artifact_lock(sandbox_id),
+            1 => artifact_locks.get(sandbox_id),
             _ => coord.staging_lock(sandbox_id),
         };
         let before = acquire();

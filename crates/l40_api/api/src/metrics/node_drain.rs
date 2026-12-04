@@ -1,8 +1,13 @@
 //! Local snapshot promotion, which the cluster controller's drain reconciler
-//! records and the API server's admin force-upload route records too. The
-//! drain reconciler's other metrics are the controller's `metrics::node_drain`.
+//! records and the API server's admin force-upload route records too, and
+//! the API's view of a v2 drain's seal, which the substrate core's
+//! `metrics::node_drain` owns because the Kubernetes adapter records it too.
+//! The drain reconciler's other metrics are the controller's
+//! `metrics::node_drain`.
 
 use pplx_space_metrics_emit::{counter, tag};
+
+pub use pplx_space_substrate::metrics::node_drain::v2_orphaned_seal_refusal;
 
 /// Reconciler-driven promotion of a local-only suspended snapshot to
 /// S3, so the source node can finish draining. `outcome` is one of:

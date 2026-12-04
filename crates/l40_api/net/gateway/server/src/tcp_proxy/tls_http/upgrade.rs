@@ -11,7 +11,8 @@ use hyper_util::rt::TokioIo;
 use tokio_util::sync::CancellationToken;
 
 use super::super::accounting::{Attempt, Outcome};
-use super::super::relay::{self, RelayFault};
+use super::super::relay;
+use super::super::{relay_closed_by, relay_fault_label};
 use super::SanitizedRequest;
 
 pub(super) enum Handshake {
@@ -185,12 +186,17 @@ pub(super) fn relay(
                         tracing::info!(io_kind = ?error.kind(), raw_os_error = error.raw_os_error(), "HTTP upgrade relay failed");
                         (
                             Outcome::Error,
-                            report.fault.map_or("relay_io", RelayFault::as_str),
+                            report.fault.map_or("relay_io", relay_fault_label),
                         )
                     }
                 };
                 forwarding.finish(status, outcome);
-                (outcome, report.first_eof, report.fault, report.read)
+                (
+                    outcome,
+                    relay_closed_by(report.first_eof),
+                    report.fault,
+                    report.read,
+                )
             }
         };
         crate::metrics::domain_binding("tcp", binding, outcome, None);
@@ -206,7 +212,7 @@ pub(super) fn relay(
             operation = "relay",
             outcome,
             first_eof,
-            fault = fault.map(RelayFault::as_str),
+            fault = fault.map(relay_fault_label),
             guest_bytes = read.0,
             origin_bytes = read.1,
             "HTTP upgrade relay ended"

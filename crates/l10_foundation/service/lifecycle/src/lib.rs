@@ -4,7 +4,10 @@
 //! sit here so the SPACE rollout shape (`terminationGracePeriodSeconds`,
 //! mutex acquire budgets, drain budgets) stays consistent across services.
 
+mod heartbeat;
 pub mod shutdown;
+
+pub use heartbeat::run_heartbeat;
 
 use std::future::IntoFuture;
 use std::sync::{

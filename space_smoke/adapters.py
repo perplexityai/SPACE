@@ -4,20 +4,22 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import contextvars
 import hashlib
 import importlib
+import io
 import ipaddress
 import json
+import math
 import os
 import re
 import secrets
 import shlex
+import socket
 import subprocess
 import sys
 import tempfile
 import threading
-import socket
-import sys
 import time
 import uuid
 from collections import deque
@@ -25,14 +27,18 @@ from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from functools import partial
-from http.client import HTTPException
+from http.client import HTTPConnection, HTTPException, HTTPSConnection
 from pathlib import Path
-from typing import Any, BinaryIO, NoReturn
+from typing import Any, BinaryIO, NoReturn, cast
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, quote, urlencode, urlsplit
-from urllib.request import Request, urlopen
+from urllib.request import HTTPHandler, HTTPSHandler, Request, build_opener, urlopen
 
 from space_smoke.capabilities import (
+    CallAnswer,
+    DrainPreviewRefused,
+    DrainV2Status,
+    NodeCliOutcome,
     ControllerLease,
     ControllerPod,
     NodeContainer,
@@ -41,14 +47,20 @@ from space_smoke.capabilities import (
     TcpProbe,
     TcpTarget,
     AdminNodeGroupView,
+    DEDICATED_NODE_TAINT_KEY,
+    DedicatedOrgToleration,
+    SandboxPodBoundaryRender,
     CensusPublication,
     FencePolicy,
     NodeSnapshot,
     NodeCtlFacetRun,
     NodeCtlIdentity,
+    NodeHolds,
     NodeTemplatePresence,
+    OccupiedNetworkSlot,
     PendingBackupRow,
     SaWriteOutcome,
+    SandboxNodeSlots,
     WhoAmI,
     GuestMetadata,
     TemplateBuildJob,
@@ -57,6 +69,7 @@ from space_smoke.capabilities import (
     SandboxPodRender,
     AdminNodeView,
     SandboxResidency,
+    SandboxRowState,
     StoppedResidency,
     EncryptedSnapshotObservation,
     ExecutionRow,
@@ -66,8 +79,6 @@ from space_smoke.capabilities import (
     ColdCreateSelection,
     ConsoleApiResponse,
     DurableLifecycleSandbox,
-    DrainGateBlocker,
-    TerminateAttempt,
     EcwCommandResult,
     EcwCreateAttempt,
     EcwCreateNotDelivered,
@@ -84,6 +95,7 @@ from space_smoke.capabilities import (
     EcwSandboxDeleteRetryable,
     EcwSandboxInfo,
     EcwSandboxPages,
+    EcwSandboxReconcileUnmatched,
     EcwSandboxState,
     EcwSandboxUnavailable,
     EcwWatchHandle,
@@ -95,6 +107,7 @@ from space_smoke.capabilities import (
     ColdEvictionConfig,
     SnapshotReaperConfig,
     SandboxPodPlacement,
+    ScenarioWarmPoolRow,
     SnapshotRecord,
     StorageExchangeOutcome,
     StorageObject,
@@ -111,11 +124,44 @@ from space_smoke.capabilities import (
     WarmPoolSelection,
 )
 from space_smoke.credmgr_socket import exchange_token, relay_argv
+from space_smoke.drain_v2 import (
+    DRAIN_HOLD_FIELD,
+    DRAIN_V2_API_ENV_KEYS,
+    DRAIN_V2_ENABLED_ENV,
+    DRAIN_V2_ENV_KEYS,
+    DRAIN_V2_HOOK_KEYS,
+    DRAIN_VIEW_FIELD,
+    PREVIEW_BUSY_REASON,
+    PREVIEW_BUSY_RETRY_SECONDS,
+    PREVIEW_BUSY_STATUS,
+    validate_drain_v2_api_keys,
+    validate_drain_v2_api_overrides,
+    validate_drain_v2_keys,
+    validate_drain_v2_overrides,
+    validate_fake_instance_id,
+    validate_fake_provider_id,
+)
+from space_smoke.environment_placement_gate import (
+    GATE_ENV as ENVIRONMENT_PLACEMENT_GATE_ENV,
+    RUNTIME_UPGRADE_ENV as RUNTIME_UPGRADE_AT_ACTIVATION_ENV,
+)
+from space_smoke.execution_environment import (
+    ALLOWED_ENVIRONMENTS_ENV,
+    BUILDER_ROLE,
+    NODE_ROLES,
+    WORKER_ROLE,
+)
 from space_smoke.leader_election import RECONCILER_TICK_ENV
+from space_smoke.native import _NO_PROXY, _NoRedirect, _URL_OPEN
 from space_smoke.reconcile_queue_gc import (
     GC_ENV_KEYS as RECONCILE_QUEUE_GC_ENV_KEYS,
     validate_marker,
     validate_node_name,
+)
+from space_smoke.orphaned_sandbox_lost import (
+    RECONCILER_ENV_KEYS,
+    validate_reconciler_keys,
+    validate_reconciler_overrides,
 )
 from space_smoke.orphaned_restore_pod_gc import (
     GC_ENV_KEYS,
@@ -131,14 +177,209 @@ from space_smoke.stopped_replacement import (
     validate_stopped_replacement_keys,
     validate_stopped_replacement_overrides,
 )
+from space_smoke.warm_pool_worker_readiness import (
+    NODE_SERVICES_READY_LABEL,
+    READINESS_ENV_KEYS as WARM_POOL_READINESS_ENV_KEYS,
+    validate_readiness_keys as validate_warm_pool_readiness_keys,
+    validate_readiness_overrides as validate_warm_pool_readiness_overrides,
+)
 from space_smoke.runtime import (
     background,
     CommandExecutor,
     CommandResult,
     REPO_ROOT,
+    NoWarmPoolPod,
+    ScenarioTimedOut,
     SmokeConfigurationError,
+    cleanup_seconds_left,
     run_concurrently,
 )
+
+_DEFAULT_URL_OPEN = _URL_OPEN
+_KUBECTL_DEADLINE: contextvars.ContextVar[float | None] = contextvars.ContextVar(
+    "space_smoke_kubectl_deadline", default=None
+)
+
+
+class _DeadlineSocketIO(socket.SocketIO):
+    """`SocketIO` that refreshes the raw socket timeout from an absolute monotonic
+    deadline before every `recv_into`, bounding status lines, headers, chunk-size
+    lines, chunk payloads, trailers, and fixed-length bodies alike."""
+
+    def __init__(self, sock: socket.socket, mode: str, deadline: float) -> None:
+        super().__init__(sock, mode)
+        self._deadline = deadline
+
+    def readinto(self, b: Any) -> int | None:
+        remaining = self._deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("HTTP response read exceeded deadline")
+        sock = getattr(self, "_sock", None)
+        if isinstance(sock, socket.socket):
+            sock.settimeout(remaining)
+        return super().readinto(b)
+
+
+class _DeadlineSocket:
+    """Thin socket wrapper that bounds request writes and hands `http.client` a
+    `_DeadlineSocketIO`-backed buffered reader while preserving `_io_refs` so
+    keep-alive responses stay open after `AbstractHTTPHandler.do_open` detaches
+    `HTTPConnection.sock`."""
+
+    def __init__(self, sock: socket.socket, deadline: float) -> None:
+        self._sock = sock
+        self._deadline = deadline
+
+    def _refresh(self, phase: str) -> None:
+        remaining = self._deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError(phase)
+        self._sock.settimeout(remaining)
+
+    def sendall(self, data: Any, flags: int = 0) -> None:
+        view = memoryview(data).cast("B")
+        sent = 0
+        while sent < len(view):
+            self._refresh("HTTP request write exceeded deadline")
+            written = self._sock.send(view[sent : sent + 65536], flags)
+            if written <= 0:
+                raise OSError("socket send returned 0 bytes")
+            sent += written
+
+    def makefile(
+        self, mode: str = "r", buffering: int | None = None, **kwargs: Any
+    ) -> Any:
+        if mode == "rb":
+            setattr(self._sock, "_io_refs", getattr(self._sock, "_io_refs", 0) + 1)
+            bufsize = (
+                io.DEFAULT_BUFFER_SIZE
+                if buffering is None or buffering <= 0
+                else buffering
+            )
+            return io.BufferedReader(
+                _DeadlineSocketIO(self._sock, "rb", self._deadline), bufsize
+            )
+        return self._sock.makefile(mode, buffering, **kwargs)  # type: ignore[call-overload] # socket.makefile requires Literal mode strings, not forwarded str
+
+    def close(self) -> None:
+        self._sock.close()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._sock, name)
+
+
+class _DeadlineHTTPConnection(HTTPConnection):
+    def __init__(self, *args: Any, deadline: float, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._deadline = deadline
+
+    def connect(self) -> None:
+        remaining = self._deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("HTTP connect exceeded deadline")
+        self.timeout = remaining
+        super().connect()
+        self.sock = cast(Any, _DeadlineSocket(self.sock, self._deadline))
+
+
+class _DeadlineHTTPSConnection(HTTPSConnection):
+    def __init__(self, *args: Any, deadline: float, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._deadline = deadline
+
+    def connect(self) -> None:
+        remaining = self._deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("HTTPS connect exceeded deadline")
+        self.timeout = remaining
+        HTTPConnection.connect(self)
+        raw_sock = self.sock
+        try:
+            remaining = self._deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("HTTPS handshake exceeded deadline")
+            raw_sock.settimeout(remaining)
+            tunnel_host: str | None = getattr(self, "_tunnel_host", None)
+            server_hostname = tunnel_host if tunnel_host else self.host
+            tls_sock = self._context.wrap_socket(
+                raw_sock, server_hostname=server_hostname
+            )
+        except BaseException:
+            raw_sock.close()
+            self.sock = cast(Any, None)
+            raise
+        self.sock = cast(Any, _DeadlineSocket(tls_sock, self._deadline))
+
+
+class _DeadlineHTTPHandler(HTTPHandler):
+    def __init__(self, deadline: float) -> None:
+        super().__init__()
+        self._deadline = deadline
+
+    def http_open(self, req: Request) -> Any:
+        return self.do_open(
+            cast(Any, partial(_DeadlineHTTPConnection, deadline=self._deadline)), req
+        )
+
+
+class _DeadlineHTTPSHandler(HTTPSHandler):
+    def __init__(self, deadline: float) -> None:
+        super().__init__()
+        self._deadline = deadline
+
+    def https_open(self, req: Request) -> Any:
+        return self.do_open(
+            cast(Any, partial(_DeadlineHTTPSConnection, deadline=self._deadline)),
+            req,
+            context=getattr(self, "_context", None),
+        )
+
+
+def _open_with_deadline(
+    request: Request, *, timeout: float, deadline: float | None
+) -> Any:
+    """Open `request` with proxy bypass and redirect refusal, enforcing `deadline`
+    across connect, TLS handshake, request write, framing, and body reads unless
+    a unit test monkeypatched `_URL_OPEN`."""
+
+    if deadline is None or _URL_OPEN is not _DEFAULT_URL_OPEN:
+        return _URL_OPEN(request, timeout=timeout)
+    call_deadline = min(time.monotonic() + timeout, deadline)
+    remaining = call_deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("HTTP request exceeded deadline")
+    opener = build_opener(
+        _NO_PROXY,
+        _NoRedirect(),
+        _DeadlineHTTPHandler(call_deadline),
+        _DeadlineHTTPSHandler(call_deadline),
+    )
+    return opener.open(request, timeout=remaining)
+
+def _is_unscheduled_backlog_pod(item: Mapping[str, Any]) -> bool:
+    """Mirror `crates/l40_api/substrate/kubernetes/src/unscheduled_pods.rs::is_unscheduled_backlog_pod`."""
+
+    metadata = item.get("metadata")
+    if isinstance(metadata, Mapping) and metadata.get("deletionTimestamp"):
+        return False
+    spec = item.get("spec")
+    if isinstance(spec, Mapping) and (spec.get("nodeName") or spec.get("schedulingGates")):
+        return False
+    status = item.get("status")
+    if isinstance(status, Mapping):
+        if status.get("phase") in ("Succeeded", "Failed"):
+            return False
+        conditions = status.get("conditions")
+        if isinstance(conditions, list) and any(
+            isinstance(condition, Mapping)
+            and condition.get("type") == "PodScheduled"
+            and condition.get("status") == "False"
+            and condition.get("reason") == "Unschedulable"
+            for condition in conditions
+        ):
+            return False
+    return True
+
 
 KIND_NAMESPACE = "space"
 # The API creates sandbox pods in their own namespace, apart from the control
@@ -150,6 +391,7 @@ KIND_BOOTSTRAP_POST_API_TIMEOUT_SECONDS = 2400
 # Longer than the 30-minute scenario budget plus a full controller rollout.
 # A crashed owner eventually expires, while a live scenario cannot be taken
 # over before its body-level restore and release have had time to finish.
+# A holder with a longer budget asks for a longer Lease.
 RETENTION_MUTATION_LEASE_DURATION_SECONDS = 3600
 
 
@@ -166,6 +408,45 @@ def _serialize_network_config(
     if network.deny_out:
         network_options["deny_out"] = list(network.deny_out)
     return network_options
+
+
+# A sandbox-manager snapshot name, as `space-sbxmgr snapshot` prints it.
+_NODE_SNAPSHOT_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
+
+
+def _preview_busy_retry_after(status: int, headers: Any, detail: str) -> float | None:
+    """Seconds to wait before asking for a drain preview again, when the
+    admin API's answer is the node busy with another drain call; None for
+    any other answer. Classified by the answer's status and `reason`, never
+    its message."""
+
+    if status != PREVIEW_BUSY_STATUS:
+        return None
+    try:
+        body = json.loads(detail)
+    except ValueError:
+        return None
+    if not isinstance(body, dict) or body.get("reason") != PREVIEW_BUSY_REASON:
+        return None
+    value = None if headers is None else headers.get("Retry-After")
+    try:
+        return max(1.0, float(value)) if value is not None else 1.0
+    except ValueError:
+        return 1.0
+
+
+def _call_answer(status: int, headers: Any, raw: bytes) -> CallAnswer:
+    """An HTTP answer as `CallAnswer` carries it."""
+
+    try:
+        body = json.loads(raw) if raw else {}
+    except ValueError:
+        body = {"raw": raw[:2000].decode(errors="replace")}
+    return CallAnswer(
+        status=status,
+        retry_after=None if headers is None else headers.get("Retry-After"),
+        body=body if isinstance(body, dict) else {"value": body},
+    )
 
 
 def _require_ok(result: CommandResult, action: str) -> str:
@@ -272,6 +553,207 @@ def _recorded_limiter_env(recorded: str) -> dict[str, str | None]:
         raise SmokeConfigurationError("the recorded limiter env holds a value a restore cannot write")
     _require_limiter_env_keys(standing)
     return standing
+
+
+def _recorded_paused_scheduler_nodes(recorded: str) -> list[str]:
+    """The paused `kube-scheduler` node list a Lease recorded, deduplicated and DNS-validated."""
+
+    try:
+        parsed_nodes = json.loads(recorded)
+    except ValueError as error:
+        raise SmokeConfigurationError("the recorded paused scheduler node list is not JSON") from error
+    if not isinstance(parsed_nodes, list) or not all(
+        isinstance(item, str) and item for item in parsed_nodes
+    ):
+        raise SmokeConfigurationError(
+            "the recorded paused scheduler node list is not a list of node names"
+        )
+    return list(dict.fromkeys(_kube_node_name(item) for item in parsed_nodes))
+
+
+def _recorded_orphaned_run_metadata(recorded: str) -> list[dict[str, str]]:
+    """The orphaned sandbox metadata list a Lease recorded, validated and deduplicated."""
+
+    try:
+        parsed = json.loads(recorded)
+    except ValueError as error:
+        raise SmokeConfigurationError("the recorded orphaned run metadata is not JSON") from error
+    if not isinstance(parsed, list) or not parsed:
+        raise SmokeConfigurationError(
+            "the recorded orphaned run metadata is not a non-empty list"
+        )
+    deduped: list[dict[str, str]] = []
+    seen: set[tuple[tuple[str, str], ...]] = set()
+    for entry in parsed:
+        if not isinstance(entry, dict) or not entry:
+            raise SmokeConfigurationError(
+                "the recorded orphaned run metadata holds a non-mapping entry"
+            )
+        normalized: dict[str, str] = {}
+        for key, value in entry.items():
+            if (
+                not isinstance(key, str)
+                or not key
+                or len(key) > 128
+                or not isinstance(value, str)
+                or not value
+                or len(value) > 128
+            ):
+                raise SmokeConfigurationError(
+                    "the recorded orphaned run metadata holds an invalid key or value"
+                )
+            normalized[key] = value
+        signature = tuple(sorted(normalized.items()))
+        if signature not in seen:
+            seen.add(signature)
+            deduped.append(normalized)
+    return deduped
+
+
+def _recorded_environment_placement_gate(recorded: str) -> dict[str, str | None]:
+    """The standing gate literals a Lease recorded, refused unless every entry is restorable."""
+
+    try:
+        standing = json.loads(recorded)
+    except json.JSONDecodeError as error:
+        raise SmokeConfigurationError("the recorded environment placement gate is not JSON") from error
+    allowed = {f"{target}:{ENVIRONMENT_PLACEMENT_GATE_ENV}" for target in ("api", "admin-api", "controller")}
+    if (
+        not isinstance(standing, dict)
+        or not standing
+        or not set(standing) <= allowed
+        or not all(value is None or (isinstance(value, str) and value.strip().lower() == "off") for value in standing.values())
+    ):
+        raise SmokeConfigurationError(
+            "the recorded environment placement gate holds an entry a restore cannot write"
+        )
+    return standing
+
+
+def _recorded_template_campaign_env(recorded: str) -> dict[str, str | None]:
+    """The standing campaign settings a Lease recorded, refused unless every entry is restorable."""
+
+    try:
+        standing = json.loads(recorded)
+    except json.JSONDecodeError as error:
+        raise SmokeConfigurationError("the recorded template campaign settings are not JSON") from error
+    if (
+        not isinstance(standing, dict)
+        or not standing
+        or not set(standing) <= set(TEMPLATE_CAMPAIGN_ENV_KEYS)
+        or not all(value is None or value in TEMPLATE_CAMPAIGN_ENV_VALUES for value in standing.values())
+    ):
+        raise SmokeConfigurationError("the recorded template campaign settings hold an entry a restore cannot write")
+    return standing
+
+
+_NETWORK_POOL_MAX_SLOTS_SYNTAX = re.compile(r"\+?[0-9]+")
+
+
+def _network_pool_max_slots_count(value: object) -> int | None:
+    """The count node-manager reads from the env literal, or None if it would refuse it.
+
+    Mirrors `env_u32` in node-manager's `run.rs`: the value is trimmed, an
+    empty one is unset (the default), and the rest is `u32` syntax, so `0300`
+    and `+300` both read as 300. The literal itself is kept for the restore.
+    """
+
+    if value is None:
+        return DEFAULT_NETWORK_POOL_MAX_SLOTS
+    if not isinstance(value, str):
+        return None
+    trimmed = value.strip()
+    if not trimmed:
+        return DEFAULT_NETWORK_POOL_MAX_SLOTS
+    if not _NETWORK_POOL_MAX_SLOTS_SYNTAX.fullmatch(trimmed):
+        return None
+    count = int(trimmed)
+    return count if 1 <= count <= 16_383 else None
+
+
+def _valid_network_pool_max_slots_literal(value: object) -> bool:
+    return _network_pool_max_slots_count(value) is not None
+
+
+def expected_worker_network_pool_capacity(value: str | None) -> int:
+    """The per-worker network-slot capacity `node-manager` advertises for `value`."""
+
+    count = _network_pool_max_slots_count(value)
+    if count is None:
+        raise SmokeConfigurationError(f"invalid worker network-slot literal {value!r}")
+    return count
+
+
+def _recorded_network_pool_max_slots(recorded: str) -> tuple[str | None, dict[str, int]]:
+    """The standing worker slot-pool env and per-node counts a Lease recorded."""
+
+    try:
+        payload = json.loads(recorded)
+    except json.JSONDecodeError as error:
+        raise SmokeConfigurationError("the recorded worker network-slot setting is not JSON") from error
+    if not isinstance(payload, dict) or set(payload) != {"env", "capacities"}:
+        raise SmokeConfigurationError("the recorded worker network-slot setting is malformed")
+    env = payload["env"]
+    capacities = payload["capacities"]
+    if (
+        not _valid_network_pool_max_slots_literal(env)
+        or not isinstance(capacities, dict)
+        or not capacities
+        or not all(
+            isinstance(node, str)
+            and bool(node)
+            and isinstance(count, int)
+            and not isinstance(count, bool)
+            and count > 0
+            for node, count in capacities.items()
+        )
+    ):
+        raise SmokeConfigurationError("the recorded worker network-slot setting holds an invalid value")
+    expected = expected_worker_network_pool_capacity(env)
+    if any(count != expected for count in capacities.values()):
+        raise SmokeConfigurationError(
+            f"the recorded worker network-slot setting disagrees between env {env!r} "
+            f"(produces {expected}) and capacities {capacities!r}"
+        )
+    return env, {str(node): int(count) for node, count in capacities.items()}
+
+
+def _has_lease_holder_marker(document: Mapping[str, object], annotation_key: str) -> bool:
+    # The marker carries the holder that stamped it, so a marker left behind
+    # by a dead holder doesn't vouch for a later holder that kept it.
+    marker = _lease_annotations(document).get(annotation_key)
+    spec = document.get("spec")
+    holder = spec.get("holderIdentity") if isinstance(spec, dict) else None
+    return isinstance(marker, str) and bool(marker) and marker == holder
+
+
+def _is_slot_pool_node_manager_lease(document: Mapping[str, object]) -> bool:
+    return _has_lease_holder_marker(document, NODE_MANAGER_SLOT_POOL_HOLDER_ANNOTATION)
+
+
+def _is_warm_pool_readiness_controller_lease(document: Mapping[str, object]) -> bool:
+    return _has_lease_holder_marker(document, CONTROLLER_WARM_POOL_READINESS_HOLDER_ANNOTATION)
+
+
+def _append_lease_annotation_ops(
+    patch: list[dict[str, object]],
+    metadata: Mapping[str, object],
+    annotations: Mapping[str, str | None] | None,
+) -> None:
+    if not annotations:
+        return
+    existing = metadata.get("annotations")
+    existing = existing if isinstance(existing, dict) else None
+    for key, value in annotations.items():
+        path = f"/metadata/annotations/{_json_pointer_token(key)}"
+        if value is None:
+            if existing is not None and key in existing:
+                patch.append({"op": "remove", "path": path})
+            continue
+        if existing is None:
+            patch.append({"op": "add", "path": "/metadata/annotations", "value": {}})
+            existing = {}
+        patch.append({"op": "add", "path": path, "value": value})
 
 
 def _holder_process_gone(holder: object) -> bool:
@@ -501,7 +983,7 @@ SELECT id FROM snapshots
 
 KIND_CONTROLLER_SELECTOR = "app.kubernetes.io/name=space-cluster-controller"
 # The cluster-controller's leadership Lease, container and readiness marker
-# (crates/l40_api/cluster/controller/server/src/leader_election/mod.rs and the
+# (crates/l40_api/cluster/controller/server/src/leader_election.rs and the
 # space-cluster-controller-local chart).
 CONTROLLER_LEASE_NAME = "cluster-controller"
 CONTROLLER_CONTAINER = "cluster-controller"
@@ -512,7 +994,7 @@ LEADER_ELECTION_ENV = "SPACE_CLUSTER_CONTROLLER_LEADER_ELECTION_ENABLED"
 LEADER_ELECTION_FALSE_VALUES = frozenset({"0", "false", "False", "FALSE"})
 # The liveness-budget and lease-TTL test hooks the brownout scenario scopes to
 # its own run (LEASE_FAILURE_GRACE_TEST_ENV and LEASE_TTL_TEST_ENV in
-# leader_election/mod.rs), the two controller env keys the leader-election
+# leader_election.rs), the two controller env keys the leader-election
 # operations write, always together. Inert unless the `test-hooks` feature is
 # compiled in.
 LIVENESS_BUDGET_ENV = "SPACE_CLUSTER_CONTROLLER_LEADER_ELECTION_LEASE_FAILURE_GRACE_SECS"
@@ -521,6 +1003,35 @@ LEASE_TTL_ENV = "SPACE_CLUSTER_CONTROLLER_LEADER_ELECTION_LEASE_TTL_SECS"
 # plan is in space_smoke/leader_election.py. The mutation Lease's release uses
 # it for every caller: a release request that outlasts it has stalled.
 CLEANUP_REQUEST_SECONDS = 8.0
+# The bound on each admin request that mints, lists or revokes a run-scoped
+# ECW key. The suite runner mints and revokes its key with them, so a stalled
+# request fails the suite's start or end instead of holding it.
+API_KEY_REQUEST_SECONDS = 30.0
+# How long a revoke keeps looking for a key whose create got no reply or a
+# server error. The server may still commit it after the client gave up, and a
+# key nobody holds the secret of is still a live credential until it is
+# revoked.
+API_KEY_CREATE_SETTLE_SECONDS = 30.0
+# The org and user a run-scoped ECW key acts as unless a scenario names its
+# own: the seeded Local organization and its service user.
+SMOKE_API_KEY_ORG_ID = "00000000-0000-0000-0000-000000000001"
+SMOKE_API_KEY_USER_ID = "00000000-0000-0000-0000-000000000010"
+# What `KindHarness.isolation_shortfall` reports.
+REMOTE_API = "remote_api"
+UNPINNED_CLUSTER = "unpinned_cluster"
+_API_KEY_SECRET = re.compile(r"[0-9a-f]{64}")
+
+
+def run_api_key_name(purpose: str) -> str:
+    """A name for one run-scoped ECW key that no other run's key carries.
+
+    Chosen before the key exists, so its revoke can be armed before the
+    create is sent.
+    """
+
+    return f"space-smoke-{purpose}-{secrets.token_hex(8)}"
+
+
 _LIVENESS_BUDGET_VALUE = re.compile(r"[1-9][0-9]{0,3}")
 # A third contender: the controller's own pod template under the API's
 # ServiceAccount, which carries the substrate's pod and node RBAC but no
@@ -528,18 +1039,20 @@ _LIVENESS_BUDGET_VALUE = re.compile(r"[1-9][0-9]{0,3}")
 # gets its own `app.kubernetes.io/name`, so no selector of the healthy
 # Deployment's, nor KIND_CONTROLLER_SELECTOR, overlaps it. It is a bare Pod
 # bound to a healthy replica's node, and an init container holds it until the
-# scenario opens a gate file through the node's CRI. So it can be placed
-# before an apiserver outage and start right after one: once the apiserver is
-# back, kubelets and the controller-manager take a minute or more to watch
-# new pods again, while a CRI exec needs neither.
+# scenario opens a gate file through the node's CRI, so it is placed while the
+# healthy replicas roll and released once one of them has renewed the Lease.
 REFUSED_CONTENDER_NAME = "space-cluster-controller-refused"
+BUDGET_CONTENDER_NAME = "space-cluster-controller-budget"
 REFUSED_CONTENDER_SELECTOR = f"app.kubernetes.io/name={REFUSED_CONTENDER_NAME}"
 REFUSED_CONTENDER_SERVICE_ACCOUNT = "space-api"
 REFUSED_CONTENDER_GATE_CONTAINER = "space-smoke-gate"
 REFUSED_CONTENDER_GATE_DIR = "/space-smoke-gate"
-# Outside kubelet's static-pod directory, which it reads every file of.
-APISERVER_MANIFEST = "/etc/kubernetes/manifests/kube-apiserver.yaml"
-APISERVER_PARKED_MANIFEST = "/etc/kubernetes/kube-apiserver.yaml.space-smoke-parked"
+# The chain that cuts one controller pod off from the apiserver, in that pod's
+# own network namespace: a REJECT with a TCP reset for the `kubernetes`
+# Service's ClusterIP and for each of its endpoints, so the pod's apiserver
+# calls fail as they do through a ClusterIP with no apiserver behind it.
+# Removing it needs nothing but its name.
+APISERVER_CUT_CHAIN = "SPACE-SMOKE-APISERVER-CUT"
 # Node services run one DaemonSet per service per role, as production's do
 # (infra/space/kind/lib/node-services.sh). Every pod carries its node role as
 # `app.kubernetes.io/name` (space-worker or space-builder) and its service as
@@ -564,6 +1077,13 @@ NODE_API = "node-api"
 WORKER_NODE_CTL_DAEMONSET = f"space-{NODE_CTL}"
 UNANSWERED_TEMPLATE_EVICT_AFTER_ENV = "SPACE_NODECTL_UNANSWERED_TEMPLATE_EVICT_AFTER_SECS"
 UNANSWERED_TEMPLATE_EVICT_AFTER_BOUNDS = (10, 600)
+# The node-manager DaemonSets (worker and builder), on which the
+# execution-environment admission may set `ALLOWED_ENVIRONMENTS_ENV`
+# (`space_smoke/execution_environment.py`).
+NODE_MANAGER_DAEMONSETS = (f"space-{NODE_MANAGER}", f"space-builder-{NODE_MANAGER}")
+# Four hours: longer than the longest budget of a scenario that holds the
+# admission (230 minutes, its cleanup included).
+NODE_MANAGER_MUTATION_LEASE_DURATION_SECONDS = 4 * 3600
 NODE_TEMPLATE_PRESENCE_PREFIX = "space.pplx.net/template-build-"
 # The node services that read the object store, by DaemonSet and the
 # container that does: each holds the store's static keys in
@@ -603,7 +1123,31 @@ CORDONED_NODE_ANNOTATION = "space.pplx.net/smoke-cordoned-node"
 # failing mid-fault does not leave later scenarios on smoke-sized caps or
 # without the limiters' store.
 LIMITER_ENV_ANNOTATION = "space.pplx.net/smoke-limiter-env"
+# The gate literals the environment placement gate found standing, recorded
+# before it turns the gate on and cleared once they're back.
+ENVIRONMENT_PLACEMENT_GATE_ANNOTATION = "space.pplx.net/smoke-environment-placement-gate"
+# The template campaign's controller settings a run recorded before writing
+# them, put back by the next holder's repair as the gate's are.
+TEMPLATE_CAMPAIGN_ENV_ANNOTATION = "space.pplx.net/smoke-template-campaign-env"
+NETWORK_POOL_MAX_SLOTS_ANNOTATION = "space.pplx.net/smoke-network-pool-max-slots"
+NETWORK_POOL_MAX_SLOTS_ENV = "SPACE_NODEMGR_NETWORK_POOL_MAX_SLOTS"
+# Mirrors `DEFAULT_MAX_SLOTS` in `crates/l40_api/node/mgr/server/src/net.rs` for
+# the Kind chart's default `networkPoolMaxSlots: null`.
+DEFAULT_NETWORK_POOL_MAX_SLOTS = 300
+_NODE_CTL_SLOT_RECONCILE_NUDGE_SECONDS = 5.0
+NODE_MANAGER_SLOT_POOL_HOLDER_ANNOTATION = "space.pplx.net/smoke-node-manager-slot-pool-holder"
+CONTROLLER_WARM_POOL_READINESS_HOLDER_ANNOTATION = (
+    "space.pplx.net/smoke-controller-warm-pool-readiness-holder"
+)
 REDIS_REPLICAS_ANNOTATION = "space.pplx.net/smoke-redis-replicas"
+# The floor of a strict Redis rollout budget held back for the Lease read and
+# patch that clear the Redis record once the rollout is confirmed. Each takes
+# tens of milliseconds on an idle Kind bench; the floor leaves room for a
+# loaded API server without taking the rollout's time, and the clear also gets
+# whatever the rollout leaves unused.
+REDIS_RECORD_CLEAR_SECONDS = 2.0
+PAUSED_SCHEDULER_ANNOTATION = "space.pplx.net/smoke-paused-scheduler-nodes"
+ORPHANED_RUN_METADATA_ANNOTATION = "space.pplx.net/smoke-orphaned-run-metadata"
 # A rollout a scenario starts only to apply or restore its env
 # (`KindHarness._fast_rollout`) runs with every replacement surged at once and
 # no `minReadySeconds`, and the Deployment carries the `minReadySeconds` and
@@ -616,16 +1160,42 @@ DRAIN_KEEP_ANNOTATION = "space.pplx.net/drain-keep"
 NODE_GROUP_BOUNDARY_LABEL = "node-restriction.kubernetes.io/space-node-group"
 NODE_GROUP_GATE_ENV = "SPACE_SANDBOX_NODE_GROUP_PLACEMENT"
 NODE_GROUP_LABELER_ENV = "SPACE_NODE_GROUP_LABELER_ENABLED"
+NODE_GROUP_MIRROR_ENV = "SPACE_NODE_GROUP_MIRROR_ENABLED"
+# What a template runtime-upgrade campaign needs on the cluster-controller
+# beside the environment placement gate, and no Kind chart sets
+# (`space_smoke/runtime_upgrade_campaign.py`): the campaign loop, and plain
+# `http://` object-store endpoints for the template driver.
+RUNTIME_UPGRADE_RECONCILER_ENABLED_ENV = "SPACE_RUNTIME_UPGRADE_RECONCILER_ENABLED"
+TEMPLATE_STORAGE_ALLOW_PLAINTEXT_ENDPOINTS_ENV = "SPACE_TEMPLATE_STORAGE_ALLOW_PLAINTEXT_ENDPOINTS"
+TEMPLATE_CAMPAIGN_ENV_KEYS = (
+    f"controller:{RUNTIME_UPGRADE_RECONCILER_ENABLED_ENV}",
+    f"controller:{TEMPLATE_STORAGE_ALLOW_PLAINTEXT_ENDPOINTS_ENV}",
+)
+TEMPLATE_CAMPAIGN_ENV_VALUES = frozenset({"", "true", "false"})
 SELECTOR_KEY_ENV = "SPACE_SANDBOX_NODE_SELECTOR_KEY"
 SELECTOR_VALUE_ENV = "SPACE_SANDBOX_NODE_SELECTOR_VALUE"
 SELECTOR_LABELS_ENV = "SPACE_SANDBOX_NODE_SELECTOR_LABELS"
 ADMISSION_ENABLED_ENV = "SPACE_CLUSTER_ACTIVATION_ADMISSION_ENABLED"
 # Non-pool sandbox pods: `build_pool_pod` stamps `pool-role`, a user create does not.
+POOL_ROLE_LABEL = "space.pplx.net/pool-role"
 KIND_SANDBOX_POD_SELECTOR = "app.kubernetes.io/name=space-sandbox,!space.pplx.net/pool-role"
 CONTROL_PLANE_LABEL = "node-role.kubernetes.io/control-plane"
 KIND_WORKER_NODE_SELECTOR = f"!{CONTROL_PLANE_LABEL}"
 SANDBOX_RESIDENCY_SQL = """\
 SELECT lifecycle, coalesce(active_node_id::text, '') FROM sandboxes WHERE id = '{sandbox_id}'::uuid;
+"""
+# Where kubeadm keeps the kubelet's flags on a Kind node, `--provider-id`
+# among them.
+KIND_KUBELET_FLAGS = "/var/lib/kubelet/kubeadm-flags.env"
+# sandbox-manager's SQLite database on a node, and its WAL and shared-memory
+# files (`pplx_space_host_layout::paths::SANDBOX_MANAGER_DB`).
+SANDBOX_MANAGER_DB_FILES = tuple(
+    "/space/run/sandbox-manager/sbx-manager.db" + suffix for suffix in ("", "-wal", "-shm")
+)
+SANDBOX_ROW_STATES_SQL = """\
+SELECT id, lifecycle, placement, coalesce(active_node_id::text, ''),
+       coalesce(target_node_id::text, ''), updated_at
+  FROM sandboxes WHERE id = ANY('{{{sandbox_ids}}}'::uuid[]) ORDER BY id;
 """
 STOPPED_RESIDENCY_SQL = """\
 SELECT lifecycle, coalesce(active_node_id::text, ''), placement, coalesce(evacuation_restore_target, '')
@@ -636,82 +1206,6 @@ SELECT id FROM snapshots
  WHERE sandbox_id = '{sandbox_id}'::uuid AND type = 'disk'
  ORDER BY id;
 """
-# The drain-gate Lease records the node it moved to `drained` and the row it
-# seeded, for the same reason the cordon Lease records its node: SPACE never
-# undoes either, so a takeover of an expired Lease has to.
-DRAIN_GATE_NODE_ANNOTATION = "space.pplx.net/smoke-drain-gate-node"
-DRAIN_GATE_SANDBOX_ANNOTATION = "space.pplx.net/smoke-drain-gate-sandbox"
-# Seeded rows carry the smoke's own org and user, the same pair the ECW key
-# seeding above uses.
-SMOKE_ORG_ID = "00000000-0000-0000-0000-000000000001"
-SMOKE_USER_ID = "00000000-0000-0000-0000-000000000010"
-# A node the guard's resident half cannot see and its drain half has nothing
-# to count yet: that pairing is what makes the scenario's 409 attributable.
-# The drain half also counts an upload still `creating` from the node for a
-# sandbox pinned elsewhere (`drain_gate_blocker_pairs`, by
-# `snapshots.source_node_id`), so a node with any `creating` full upload from
-# it is skipped too, wherever that upload's sandbox is pinned.
-# A sandbox worker only: a builder holds no sandbox rows, so it would always
-# look idle, and draining one would take it out of template builds.
-IDLE_UNPINNED_NODE_SQL = """\
-SELECT n.id
-  FROM nodes n
- WHERE n.state IN ('ready', 'registered')
-   AND n.role = 'worker'
-   AND n.drain_phase IS NULL
-   AND NOT EXISTS (SELECT 1 FROM sandboxes s WHERE s.active_node_id = n.id)
-   AND NOT EXISTS (SELECT 1 FROM sandboxes s WHERE s.target_node_id = n.id)
-   AND NOT EXISTS (
-       SELECT 1 FROM snapshots sn
-        WHERE sn.source_node_id = n.id
-          AND sn.type = 'full'
-          AND sn.state = 'creating'
-   )
- ORDER BY n.address
- LIMIT 1;
-"""
-# `active_node_id` is deliberately left NULL: the row is pinned by
-# `target_node_id` alone, which is exactly the shape the earlier
-# `:terminate` guard was blind to.
-# The id is minted before the row exists so it can be recorded on the Lease
-# first. `space_uuid_v7()` rather than a client-side UUID: `sandboxes.id` is
-# time-ordered by convention across this schema, and a v4 would sort into the
-# distant past among real rows.
-MINT_SANDBOX_ID_SQL = "SELECT space_uuid_v7();\n"
-SEED_DRAIN_GATE_BLOCKER_SQL = """\
-INSERT INTO sandboxes (id, user_id, org_id, lifecycle, placement, managed_by,
-                       target_node_id, placement_changed_at,
-                       lifecycle_changed_at, network_policy_generation)
-VALUES ('{sandbox_id}', '{user_id}', '{org_id}', 'suspending', 'unplaced',
-        'k8s', '{node_id}', NOW(), NOW(), 1)
-RETURNING id;
-"""
-DELETE_DRAIN_GATE_BLOCKER_SQL = """\
-DELETE FROM sandboxes WHERE id = '{sandbox_id}';
-"""
-SET_NODE_DRAINED_SQL = """\
-UPDATE nodes SET drain_phase = 'drained'
- WHERE id = '{node_id}' AND drain_phase IS NULL
-RETURNING id;
-"""
-# One statement, so the phase it reports is the one the reset saw: `reset`
-# when it cleared `drained`, otherwise the node's phase now (`none` for no
-# phase, `gone` for no row).
-CLEAR_NODE_DRAIN_PHASE_SQL = """\
-WITH reset AS (
-    UPDATE nodes SET drain_phase = NULL
-     WHERE id = '{node_id}' AND drain_phase = 'drained'
-    RETURNING id
-)
-SELECT COALESCE(
-    (SELECT 'reset' FROM reset),
-    (SELECT COALESCE(drain_phase, 'none') FROM nodes WHERE id = '{node_id}'),
-    'gone'
-);
-"""
-# What the reset may have found and still let the row go: the node is no longer
-# `drained`, so deleting its blocker can't hand the terminator a node to act on.
-DRAIN_PHASE_RESET_DONE = frozenset({"reset", "none", "gone"})
 POD_CAP_QUOTA_NAME = "space-smoke-pod-cap"
 # The sandbox-isolation smoke's pod that no allow rule selects: the sandbox
 # pods' own image (k8s.sandboxPodImage), already on every sandbox node, run by
@@ -720,11 +1214,17 @@ UNSELECTED_POD_LABEL = "space.pplx.net/smoke-unselected"
 UNSELECTED_POD_IMAGE = "registry.k8s.io/pause:3.10"
 UNSELECTED_POD_READY_SECONDS = 120
 PUBLIC_API_DEPLOYMENT_SELECTOR = "app.kubernetes.io/name=space-api"
+# The dedicated admin API (`admin.enabled` in the space-api-local chart).
+ADMIN_API_DEPLOYMENT_SELECTOR = "app.kubernetes.io/name=space-admin-api"
 # "true" runs the API on the Kubernetes substrate, "false" on the Direct one.
 K8S_CONTROL_PLANE_ENV = "SPACE_K8S_CONTROL_PLANE"
 KIND_REDIS_DEPLOYMENT = "space-redis"
 KIND_OBJECT_STORE_DEPLOYMENT = "space-object-store"
 KIND_OBJECT_STORE_POD_SELECTOR = "app.kubernetes.io/name=space-object-store"
+KIND_NODE_API_PORT = 9800
+# The node-local paths `block_node_traffic` cuts.
+NODE_TRAFFIC_OBJECT_STORE = "object-store"
+NODE_TRAFFIC_NODE_API = "node-api"
 KIND_INTERNAL_API_SELECTOR = "app.kubernetes.io/name=space-internal-api"
 PENDING_BACKUP_QUEUE_SQL = """\
 SELECT artifact_id::text, artifact_kind FROM node_local_backup_pending
@@ -744,7 +1244,76 @@ SELECT state FROM snapshots WHERE sandbox_id = '{sandbox_id}'::uuid AND type = '
 """
 KIND_REDIS_POD_SELECTOR = "app.kubernetes.io/name=space-redis"
 SANDBOX_ID_LABEL = "space.pplx.net/sandbox-id"
+# The label the activating client's id is carried on, and the column it is
+# recorded in. Both are read-only here: the smoke asserts what the API wrote,
+# and writing either from the harness would be asserting its own value back.
+ACTIVATION_CLIENT_LABEL = "space.pplx.net/client-id"
+# The selector the API's own pod reflector watches. The live cap counts from
+# that reflector, so a count taken here has to carry this label too: the
+# client-id label alone would also match a pod the API does not manage, and the
+# whole point of the count is to be the one the cap is working from.
+SANDBOX_MANAGED_BY_SELECTOR = "space.pplx.net/managed-by=space-api"
+# The extended resource every sandbox pod requests one of. Read with `-o json`
+# and parsed here rather than through a jsonpath: the resource key carries dots
+# and a slash, and kubectl answers a malformed jsonpath with empty output
+# instead of an error -- which would read as "no capacity".
+SANDBOX_NETWORK_SLOTS_RESOURCE = "space.pplx.net/network-slots"
+# Whether the sandbox row can hold an activating client at all. Necessary for
+# the capability, never sufficient for it: migrations land in their own change
+# ahead of the code that reads them, so a tree can carry this column and none
+# of the writer. The phase runs unconditionally and uses this only to report
+# a missing column as a precondition rather than as an attribution failure.
+ACTIVATION_ATTRIBUTION_COLUMN_SQL = """
+SELECT count(*)
+  FROM information_schema.columns
+ WHERE table_schema = current_schema()
+   AND table_name = 'sandboxes'
+   AND column_name = 'activating_client_id';
+"""
+# The three references the node terminate check reads, as
+# `node_unreferenced` (crates/l30_storage/sandbox/residency) spells them,
+# for one sandbox and one node.
+SANDBOX_NODE_HOLDS_SQL = """
+SELECT EXISTS (SELECT 1 FROM sandboxes s
+                WHERE s.id = '{sandbox_id}'::uuid AND s.active_node_id = '{node_id}'::uuid
+                  AND s.lifecycle NOT IN ('failed', 'deleted'))
+    || '|' || EXISTS (SELECT 1 FROM sandboxes s
+                WHERE s.id = '{sandbox_id}'::uuid AND s.target_node_id = '{node_id}'::uuid
+                  AND s.lifecycle NOT IN ('failed', 'deleted'))
+    || '|' || EXISTS (SELECT 1 FROM sandbox_k8s_executions e
+                WHERE e.sandbox_id = '{sandbox_id}'::uuid AND e.active
+                  AND e.k8s_node_name = '{node_name}');
+"""
+SANDBOX_OBSERVED_BY_SQL = """
+SELECT 'row:' || node_id FROM sandbox_observed_states WHERE sandbox_id = '{sandbox_id}'::uuid;
+"""
+# The clocks the lost outcome's idle test reads (`lost_idle_sql` in
+# crates/l30_storage/sandbox/store/src/orphan.rs); an unset one counts as
+# idle.
+SANDBOX_IDLE_AGE_SQL = """
+SELECT 'age:' || EXTRACT(EPOCH FROM NOW() - GREATEST(
+           s.lifecycle_changed_at,
+           COALESCE(s.last_command_at, '-infinity'),
+           COALESCE(s.last_access_at, '-infinity'),
+           COALESCE(s.last_used_at, '-infinity'),
+           COALESCE(e.updated_at, '-infinity')))::text
+  FROM sandboxes s
+  LEFT JOIN sandbox_k8s_executions e ON e.sandbox_id = s.id AND e.active
+ WHERE s.id = '{sandbox_id}'::uuid;
+"""
+SANDBOX_LIFECYCLE_SQL = """
+SELECT 'row:' || lifecycle
+  FROM sandboxes
+ WHERE id = '{sandbox_id}'::uuid;
+"""
+SANDBOX_ACTIVATING_CLIENT_SQL = """
+SELECT 'row:' || coalesce(activating_client_id, '')
+  FROM sandboxes
+ WHERE id = '{sandbox_id}';
+"""
 CHECKPOINT_ANNOTATION = "space.pplx.net/checkpoint"
+# The checkpoint value a stopped sandbox's materialization pod carries.
+STOPPED_MATERIALIZATION_CHECKPOINT = "stopped-materialization"
 RESTORE_SOURCE_NODE_ANNOTATION = "space.pplx.net/suspend-restore-source-node"
 RESTORE_STORAGE_URI_ANNOTATION = "space.pplx.net/suspend-restore-storage-uri"
 SANDBOX_EXECUTIONS_SQL = """\
@@ -879,7 +1448,7 @@ done
 true
 """
 # The rootfs object each suspend codec publishes under the snapshot's storage
-# prefix (`SnapshotArtifact` in crates/libs/common/core/src/types/object_store.rs).
+# prefix (`SnapshotArtifact` in crates/l20_domain/artifact/model/src/object_store.rs).
 SUSPEND_ROOTFS_OBJECTS = {BTRFS_SEND_V1: ROOTFS_SEND_FILE, "full": "rootfs"}
 # The AWS CLI's refusal when nothing listens on the endpoint.
 _OBJECT_STORE_UNREACHABLE = "Could not connect to the endpoint URL"
@@ -889,7 +1458,7 @@ _TRANSFER_JOB_ROW = re.compile(r"│\s*([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9
 # A storage URI's query can carry endpoint credentials; log evidence keeps the
 # scheme and drops the rest.
 _STORAGE_URI = re.compile(r"s3://[^\s\"',}\]]*")
-# `SPACE_TEMPLATE_RECEIVED_UUID_NS` (crates/l10_foundation/btrfs/src/lib.rs):
+# `SPACE_TEMPLATE_RECEIVED_UUID_NS` (crates/l20_domain/template/model/src/received_uuid.rs):
 # a template installed from `(name, content_hash)` is stamped with
 # `UUIDv5(NS, "name@content_hash")` so a btrfs-send stream produced against
 # it on one node can be received against an independently installed copy
@@ -940,7 +1509,7 @@ ON CONFLICT (template_release_id, storage_connection_string) DO UPDATE
     SET org_id = COALESCE(template_release_storage_locations.org_id, EXCLUDED.org_id);
 """
 # sandbox-manager's per-sandbox cache root (`SANDBOX_CACHE_DIR` in
-# common-core's linux paths); cold eviction removes `<root>/<sandbox uuid>`.
+# host-layout's paths); cold eviction removes `<root>/<sandbox uuid>`.
 SANDBOX_CACHE_ROOT = "/space/cache/firecracker/sandboxes"
 _COLD_EVICTION_DEFAULT_ENGAGE = 0.75
 _COLD_EVICTION_DEFAULT_TARGET = 0.70
@@ -1044,9 +1613,57 @@ _RETENTION_BOOLEAN_ENV_VALUES = {
 }
 _RETENTION_ENV_VALUE = re.compile(r"[a-z0-9]{1,16}")
 # Limiter values: booleans, small numbers, a redis:// URL, a client id, and
-# a comma-separated list (SPACE_NATIVE_INLINE_KINDS).
-_LIMITER_ENV_VALUE = re.compile(r"[A-Za-z0-9._:/@,-]{1,64}")
+# comma-separated lists — `SPACE_NATIVE_INLINE_KINDS`, and
+# `SPACE_API_CLIENT_CONCURRENCY_KNOWN_CLIENTS`, which is an allowlist by the
+# limiter's own grammar, so any value naming more than one client needs the
+# comma. One class covers every limiter key, so this admits a comma in the
+# others too; that is safe rather than intended — `_apply_public_api_env`
+# hands each value to `kubectl set env` as one `key=value` argv element, and
+# kubectl splits that on the first `=` and never on a comma, with no shell in
+# between. Everything this guard exists to refuse — whitespace, quotes, `$`,
+# backticks, newlines — stays out.
+LIMITER_ENV_VALUE_MAX = 64
+LIMITER_ENV_VALUE = re.compile(rf"[A-Za-z0-9._:/@,-]{{1,{LIMITER_ENV_VALUE_MAX}}}")
+_LIMITER_ENV_VALUE = LIMITER_ENV_VALUE
+CLIENT_LABEL_VALUE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._-]{0,61}[A-Za-z0-9])?")
 _UNSIGNED_INTEGER = re.compile(r"\+?[0-9]+")
+
+
+def _live_cap_counts_pod(pod: Mapping[str, Any]) -> bool:
+    """Whether the live cap's index would count this pod (`client_live_pods.rs`).
+
+    Neither terminal, nor being deleted, nor a stopped-materialization
+    checkpoint pod.
+    """
+
+    metadata = pod.get("metadata") or {}
+    if metadata.get("deletionTimestamp"):
+        return False
+    if (pod.get("status") or {}).get("phase") in ("Succeeded", "Failed"):
+        return False
+    annotations = metadata.get("annotations") or {}
+    return annotations.get(CHECKPOINT_ANNOTATION) != STOPPED_MATERIALIZATION_CHECKPOINT
+
+
+def _live_cap_sandbox_id(pod: Mapping[str, Any]) -> str | None:
+    """The sandbox a qualifying pod counts for, read as the cap's index reads it.
+
+    `annotation_or_label` takes the annotation whenever the key is present,
+    even empty, and the index drops a value that doesn't parse as a
+    `SandboxId` (a UUID), so a census that fell back to the label or kept an
+    unparseable id would count a pod the cap doesn't.
+    """
+
+    metadata = pod.get("metadata") or {}
+    annotations = metadata.get("annotations") or {}
+    if SANDBOX_ID_LABEL in annotations:
+        value = annotations[SANDBOX_ID_LABEL]
+    else:
+        value = (metadata.get("labels") or {}).get(SANDBOX_ID_LABEL)
+    try:
+        return str(uuid.UUID(str(value))) if value is not None else None
+    except ValueError:
+        return None
 
 
 def _env_flag_default(value: str | None, default: bool) -> bool:
@@ -1143,13 +1760,15 @@ NATIVE_OPERATION_READY_ENVS = (
     "SPACE_CREATE_DATA_PLANE_READY_TIMEOUT_SECS",
     "SPACE_CREATE_COMMAND_READY_TIMEOUT_SECS",
 )
-# The data plane's Native upload admission (NativeUploadAdmissionArgs,
-# crates/l40_api/data/plane/server/src/native_files/admission.rs).
-NATIVE_FILE_UPLOAD_ADMISSION_ENVS = (
-    "SPACE_DATA_PLANE_NATIVE_UPLOAD_ADMISSION",
-    "SPACE_DATA_PLANE_MAX_CONCURRENT_NATIVE_UPLOADS_PER_SANDBOX",
-    "SPACE_DATA_PLANE_NATIVE_UPLOAD_ADMISSION_WAIT_MS",
-)
+
+
+class AdminReapIncomplete(SmokeConfigurationError):
+    """A run-metadata admin reap that raised, with the ids whose deletes it
+    queued or left of unknown outcome, for the caller to keep polling."""
+
+    def __init__(self, message: str, pending: Sequence[str]) -> None:
+        super().__init__(message)
+        self.pending = list(pending)
 
 
 class KindHarness:
@@ -1164,18 +1783,28 @@ class KindHarness:
         self.config = config
         self.environment = dict(environment or os.environ)
         self._retention_lease_ownership: _LeaseOwnership | None = None
+        self._held_readiness_workers: dict[str, str] = {}
+        self._recorded_readiness_pool_id: str | None = None
         # The controller Deployment and container the liveness-budget override
         # was written to, so its restore needs no lookup.
         self._liveness_budget_target: tuple[str, str] | None = None
         self._cordon_lease_ownership: _LeaseOwnership | None = None
         self._public_api_lease_ownership: _LeaseOwnership | None = None
-        self._drain_gate_lease_ownership: _LeaseOwnership | None = None
+        self._redis_fault_clear_ready: bool = False
         self._node_ctl_lease_ownership: _LeaseOwnership | None = None
+        self._node_manager_lease_ownership: _LeaseOwnership | None = None
         # The public API autoscaler's bounds before `scale_public_api` pinned
         # them: (name, uid, minReplicas, maxReplicas).
         self._public_api_autoscaler_bounds: tuple[str, str, int, int] | None = None
         # The operator session the console scenarios' API reads and writes use.
         self._console_token: str | None = None
+        # The late probe reap's force-delete per sandbox: the idempotency key
+        # reserved before its first POST and the operation it was accepted
+        # under, so no caller or retry queues a second (`admin_force_delete_sandbox`).
+        self._late_reap_deletes: dict[str, dict[str, str]] = {}
+        self._late_reap_lock = threading.Lock()
+        # (org, name) of each ECW key whose create has not been answered below 500.
+        self._unsettled_api_key_creates: set[tuple[str, str]] = set()
 
     def kubectl(
         self,
@@ -1186,6 +1815,12 @@ class KindHarness:
     ) -> CommandResult:
         if namespace not in (KIND_NAMESPACE, KIND_SANDBOX_NAMESPACE):
             raise ValueError(f"refusing kubectl in namespace {namespace!r}")
+        deadline = _KUBECTL_DEADLINE.get()
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise RuntimeError(f"timed out before kubectl {' '.join(args[:2])}")
+            timeout = remaining if timeout is None else min(timeout, remaining)
         return self.executor.run(
             [
                 "kubectl",
@@ -1211,6 +1846,7 @@ class KindHarness:
         body: dict[str, object] | None = None,
         *,
         expected: tuple[int, ...] = (200, 201, 202, 204),
+        idempotency_key: str | None = None,
     ) -> Any:
         self._require_isolated_kind("admin smoke operations")
         token_file = self.environment.get("SPACE_SMOKE_KIND_ADMIN_TOKEN_FILE")
@@ -1225,13 +1861,13 @@ class KindHarness:
             headers={
                 "Authorization": "Bearer " + token,
                 "Content-Type": "application/json",
-                "Idempotency-Key": str(uuid.uuid4()),
+                "Idempotency-Key": idempotency_key or str(uuid.uuid4()),
             },
             data=json.dumps(body).encode() if body is not None else None,
         )
         try:
             try:
-                response = urlopen(request, timeout=30)
+                response = _URL_OPEN(request, timeout=30)
             except HTTPError as error:
                 response = error
             with response:
@@ -1258,12 +1894,7 @@ class KindHarness:
             self._assert_retention_lease_owned()
 
         assert_lease()
-        if self.config.context != "kind-space-local" or urlsplit(
-            self.config.api_url
-        ).hostname not in {"localhost", "127.0.0.1"}:
-            raise SmokeConfigurationError(
-                "cold setup requires the isolated local Kind API"
-            )
+        self._require_isolated_kind("cold setup")
         token_file = self.environment.get("SPACE_SMOKE_KIND_ADMIN_TOKEN_FILE")
         receipts = self.environment.get("SPACE_SMOKE_KIND_COLD_RECEIPTS")
         if not token_file or not receipts:
@@ -1363,9 +1994,8 @@ class KindHarness:
             if not pod.get("metadata", {}).get("deletionTimestamp")
         ]
         if len(pods) != 1:
-            raise SmokeConfigurationError(
-                "warm-pool proof requires exactly one matching live pod"
-            )
+            error = NoWarmPoolPod if not pods else SmokeConfigurationError
+            raise error("warm-pool proof requires exactly one matching live pod")
         pod = pods[0]
         metadata = pod.get("metadata", {})
         labels = metadata.get("labels", {})
@@ -1417,9 +2047,18 @@ class KindHarness:
         """Bootstrap the stack; whether its image provenance check ran and passed.
 
         A `SKIP_BOOTSTRAP=1` bootstrap skips that check while Tilt is still
-        updating, and the per-scenario recheck never runs it.
+        updating. A scenario the suite runner launched after its own
+        bootstrap passed that check repeats none of it, as Native scenarios
+        never have: what it checks changes only by provisioning the box,
+        recreating the cluster, a Tilt build or another bring-up, none of
+        which a scenario does. The cluster's own port mapping holds the API
+        port for as long as the cluster runs. Kind's v1 drain scenarios set
+        the `drain-keep` override, so their drains stop at `drained` and write
+        no tombstone; the v2 drain scenarios assert that they write none.
         """
 
+        if self.config.skip_bootstrap and self.config.suite_bootstrapped:
+            return True
         script = REPO_ROOT / "scripts/tests/lib/bootstrap-kind-stack.sh"
         environment = dict(self.environment)
         environment.update(
@@ -1433,9 +2072,6 @@ class KindHarness:
             }
         )
         entry = "bootstrap_kind_stack"
-        if self.config.skip_bootstrap and self.config.suite_bootstrapped:
-            # The library's own split of what can change between scenarios.
-            entry = "kind_stack_recheck_for_scenario"
         with tempfile.TemporaryDirectory(prefix="space-smoke-bootstrap-") as scratch:
             passed = Path(scratch) / "provenance-passed"
             environment["KIND_STACK_PROVENANCE_PASSED_FILE"] = str(passed)
@@ -1452,26 +2088,15 @@ class KindHarness:
             return passed.exists()
 
     @staticmethod
-    def api_key_hash(api_key: str) -> str:
-        return hashlib.sha256(api_key.encode()).hexdigest()
-
-    @staticmethod
     def _returned_value(output: str) -> str:
         """The first row of a `RETURNING` result, or `""` if it returned none.
 
         `-t` suppresses the row-count footer for a SELECT but **not** the
-        command tag of a DML statement, so `INSERT … RETURNING id` writes two
-        lines: the id, then `INSERT 0 1`. Comparing the whole stripped output
-        to the id therefore never matches. The shell suite this replaced hid
-        that behind a `| head -1`; carrying the helper over without it is what
-        reintroduced the bug, and only a real database showed it — a fake that
-        answers one clean line cannot.
-
-        Taking the first line is not enough either. A statement that matched
-        **no** row emits the tag alone (`UPDATE 0`), and "first line" would
-        hand that back as if it were a value — turning "the node was already
-        drained by someone else" into a successful read. So a leading command
-        tag reads as no rows, which is what it means.
+        command tag of a DML statement, so `UPDATE … RETURNING id` writes two
+        lines: the id, then `UPDATE 1`. A statement that matched **no** row
+        emits the tag alone (`UPDATE 0`), so reading the output as a whole,
+        or its first line, turns "matched nothing" into a value. A leading
+        command tag therefore reads as no rows, which is what it means.
         """
 
         lines = [line.strip() for line in output.strip().splitlines() if line.strip()]
@@ -1479,7 +2104,7 @@ class KindHarness:
             return ""
         return lines[0]
 
-    def _psql(self, sql: str, *, action: str) -> str:
+    def _psql(self, sql: str, *, action: str, timeout: float | None = None) -> str:
         """Run one statement on the stack's Postgres; tuples-only output."""
 
         result = self.kubectl(
@@ -1501,6 +2126,7 @@ class KindHarness:
             "ON_ERROR_STOP=1",
             "-tA",
             input_text=sql,
+            timeout=timeout,
         )
         _require_ok(result, action)
         return result.stdout.strip()
@@ -1545,6 +2171,7 @@ class KindHarness:
             KIND_CONTROLLER_SELECTOR,
             "-o",
             "jsonpath={.items[0].metadata.name}",
+            timeout=15,
         )
         name = _require_ok(result, "resolve cluster-controller deployment").strip()
         if not name:
@@ -1583,6 +2210,11 @@ class KindHarness:
         subject: str,
         *,
         repair: Callable[[Mapping[str, object], _LeaseOwnership], None] | None = None,
+        reclaim_dead_holder: Callable[[Mapping[str, object]], bool] | None = None,
+        annotations: Mapping[str, str | None] | None = None,
+        holder_annotations: Sequence[str] = (),
+        clear_on_release: Sequence[str] = (),
+        duration_seconds: int = RETENTION_MUTATION_LEASE_DURATION_SECONDS,
     ) -> _LeaseOwnership:
         """Create or take over `name`; refuse while another live holder exists.
 
@@ -1593,38 +2225,48 @@ class KindHarness:
         Lease is no proof that nothing is left to undo. Two contenders can both
         read the same Lease; running repairs before the patch would let the
         loser undo a fault the winner has since started. The callback must
-        fence its own writes on `ownership`. A Lease with a repair may also be
-        taken over from a holder `_holder_process_gone` proves dead, since the
-        repair undoes what that holder left. If the repair fails, the Lease is
-        released with its records for the next holder to retry.
+        fence its own writes on `ownership`. A Lease with a repair (or an
+        explicit `reclaim_dead_holder` predicate) may also be taken over from a
+        holder `_holder_process_gone` proves dead, since the repair undoes what
+        that holder left. If the repair fails, the Lease is released with its
+        records for the next holder to retry.
         """
 
         holder = (
             f"uid={os.getuid()};pid={os.getpid()};host={socket.gethostname()};"
             f"token={secrets.token_hex(16)}"
         )
+        if holder_annotations:
+            # Stamped with this acquisition's holder identity.
+            annotations = {**(annotations or {}), **dict.fromkeys(holder_annotations, holder)}
         acquired_at = datetime.now(UTC)
         spec = {
             "holderIdentity": holder,
-            "leaseDurationSeconds": RETENTION_MUTATION_LEASE_DURATION_SECONDS,
+            "leaseDurationSeconds": duration_seconds,
             "acquireTime": _kube_timestamp(acquired_at),
             "renewTime": _kube_timestamp(acquired_at),
         }
-        observed = self.kubectl("get", "lease", name, "-o", "json")
+        observed = self.kubectl("get", "lease", name, "-o", "json", timeout=15)
         if observed.returncode != 0:
             if "notfound" not in observed.detail().lower():
                 raise SmokeConfigurationError(
                     f"could not inspect the {subject} Lease: "
                     f"{observed.detail() or '<no output>'}"
                 )
+            create_metadata: dict[str, object] = {"name": name, "namespace": KIND_NAMESPACE}
+            initial_annotations = {
+                key: value for key, value in (annotations or {}).items() if value is not None
+            }
+            if initial_annotations:
+                create_metadata["annotations"] = initial_annotations
             document = {
                 "apiVersion": "coordination.k8s.io/v1",
                 "kind": "Lease",
-                "metadata": {"name": name, "namespace": KIND_NAMESPACE},
+                "metadata": create_metadata,
                 "spec": spec,
             }
             created = self.kubectl(
-                "create", "-f", "-", "-o", "json", input_text=json.dumps(document)
+                "create", "-f", "-", "-o", "json", input_text=json.dumps(document), timeout=15
             )
             if created.returncode != 0:
                 detail = created.detail()
@@ -1632,6 +2274,9 @@ class KindHarness:
                     raise SmokeConfigurationError(
                         f"another smoke holds the {subject} Lease on this kind cluster"
                     )
+                self._reconcile_ambiguous_lease_write(
+                    name, holder, subject, restore_annotations=dict.fromkeys(initial_annotations, None)
+                )
                 raise SmokeConfigurationError(
                     f"could not create the {subject} Lease: {detail or '<no output>'}"
                 )
@@ -1649,19 +2294,38 @@ class KindHarness:
                     raise SmokeConfigurationError(
                         f"existing {subject} Lease has an unsafe duration"
                     )
+                can_reclaim = (
+                    reclaim_dead_holder(lease)
+                    if reclaim_dead_holder is not None
+                    else repair is not None
+                )
                 if acquired_at < _parse_kube_timestamp(renewed) + timedelta(
                     seconds=duration
-                ) and not (repair is not None and _holder_process_gone(current_holder)):
+                ) and not (can_reclaim and _holder_process_gone(current_holder)):
                     raise SmokeConfigurationError(
                         f"another smoke holds the {subject} Lease on this kind "
                         f"cluster (owner {current_holder})"
                     )
             previous = lease
-            lease = self._replace_lease_spec(name, metadata, spec, subject=subject)
+            prev_ann = _lease_annotations(previous)
+            try:
+                lease = self._replace_lease_spec(
+                    name, metadata, spec, subject=subject, annotations=annotations, timeout=15
+                )
+            except SmokeConfigurationError:
+                self._reconcile_ambiguous_lease_write(
+                    name, holder, subject, expected_uid=str(metadata["uid"]),
+                    restore_annotations={k: prev_ann.get(k) for k in (annotations or {})},
+                )
+                raise
 
         metadata, _ = _lease_parts(lease)
         ownership = _LeaseOwnership(
-            name=name, uid=metadata["uid"], holder=holder, subject=subject
+            name=name,
+            uid=metadata["uid"],
+            holder=holder,
+            subject=subject,
+            clear_annotations=tuple(clear_on_release),
         )
         if observed.returncode == 0 and repair is not None:
             try:
@@ -1671,6 +2335,25 @@ class KindHarness:
                     self._release_lease(ownership)
                 raise
         return ownership
+
+    def _reconcile_ambiguous_lease_write(
+        self, name: str, holder: str, subject: str, *,
+        expected_uid: str | None = None, restore_annotations: Mapping[str, str | None] | None = None,
+    ) -> None:
+        tok = _KUBECTL_DEADLINE.set(None)
+        try:
+            with contextlib.suppress(Exception):
+                check = self.kubectl("get", "lease", name, "-o", "json", timeout=CLEANUP_REQUEST_SECONDS)
+                if check.returncode != 0:
+                    return
+                chk_meta, chk_spec = _lease_parts(_lease_document(check.stdout))
+                if chk_spec.get("holderIdentity") == holder and (expected_uid is None or chk_meta["uid"] == expected_uid):
+                    self._replace_lease_spec(
+                        name, chk_meta, {**chk_spec, "holderIdentity": ""},
+                        subject=subject, annotations=restore_annotations or None, timeout=CLEANUP_REQUEST_SECONDS,
+                    )
+        finally:
+            _KUBECTL_DEADLINE.reset(tok)
 
     def _release_lease(self, ownership: _LeaseOwnership) -> None:
         # Bounded: it runs in scenario cleanup, after compensations that may
@@ -1693,8 +2376,13 @@ class KindHarness:
             )
         released = dict(spec)
         released["holderIdentity"] = ""
+        clear = dict.fromkeys(ownership.clear_annotations, None) or None
         self._replace_lease_spec(
-            ownership.name, metadata, released, subject=ownership.subject,
+            ownership.name,
+            metadata,
+            released,
+            subject=ownership.subject,
+            annotations=clear,
             timeout=CLEANUP_REQUEST_SECONDS,
         )
 
@@ -1731,6 +2419,8 @@ class KindHarness:
         ownership: _LeaseOwnership,
         action: str,
         annotations: Mapping[str, str | None] | None = None,
+        *,
+        deadline: float | None = None,
     ) -> None:
         """Renew our live Lease and set or clear `annotations` in one guarded patch.
 
@@ -1739,12 +2429,19 @@ class KindHarness:
         and repaired its records; the patch tests uid, resourceVersion and
         holder, so that runner fails here instead of undoing the successor's
         fault or erasing its records, and a renewed Lease cannot expire under
-        the write that follows.
+        the write that follows. With `deadline` (a `time.monotonic()` value),
+        the read and the patch each get only what is left of it.
         """
 
-        metadata, _ = self._assert_lease_owned(ownership, action)
-        existing = metadata.get("annotations")
-        existing = existing if isinstance(existing, dict) else None
+        def request_timeout() -> float:
+            if deadline is None:
+                return 15.0
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise RuntimeError(f"{action} ran out of its budget before the Lease write")
+            return min(15.0, remaining)
+
+        metadata, _ = self._assert_lease_owned(ownership, action, timeout=request_timeout())
         patch: list[dict[str, object]] = [
             {"op": "test", "path": "/metadata/uid", "value": metadata["uid"]},
             {
@@ -1759,18 +2456,15 @@ class KindHarness:
                 "value": _kube_timestamp(datetime.now(UTC)),
             },
         ]
-        for key, value in (annotations or {}).items():
-            path = f"/metadata/annotations/{_json_pointer_token(key)}"
-            if value is None:
-                if existing is not None and key in existing:
-                    patch.append({"op": "remove", "path": path})
-                continue
-            if existing is None:
-                patch.append({"op": "add", "path": "/metadata/annotations", "value": {}})
-                existing = {}
-            patch.append({"op": "add", "path": path, "value": value})
+        _append_lease_annotation_ops(patch, metadata, annotations)
         result = self.kubectl(
-            "patch", "lease", ownership.name, "--type=json", "--patch", json.dumps(patch)
+            "patch",
+            "lease",
+            ownership.name,
+            "--type=json",
+            "--patch",
+            json.dumps(patch),
+            timeout=request_timeout(),
         )
         if result.returncode != 0:
             raise SmokeConfigurationError(
@@ -1792,17 +2486,15 @@ class KindHarness:
         spec: Mapping[str, object],
         *,
         subject: str,
+        annotations: Mapping[str, str | None] | None = None,
         timeout: float | None = None,
     ) -> dict[str, object]:
-        patch = [
+        patch: list[dict[str, object]] = [
             {"op": "test", "path": "/metadata/uid", "value": metadata["uid"]},
-            {
-                "op": "test",
-                "path": "/metadata/resourceVersion",
-                "value": metadata["resourceVersion"],
-            },
+            {"op": "test", "path": "/metadata/resourceVersion", "value": metadata["resourceVersion"]},
             {"op": "replace", "path": "/spec", "value": dict(spec)},
         ]
+        _append_lease_annotation_ops(patch, metadata, annotations)
         result = self.kubectl(
             "patch",
             "lease",
@@ -1823,21 +2515,57 @@ class KindHarness:
 
     # ----- Retention: thin wrappers over the generic Lease -----------------------
 
-    def acquire_retention_sweeper_mutation(self) -> Callable[[], None]:
-        """Hold one cluster-visible Lease per kind context until release."""
-
+    def _acquire_controller_mutation_lease(
+        self,
+        *,
+        holder_annotations: Sequence[str] = (),
+        clear_on_release: Sequence[str] = (),
+    ) -> Callable[[], None]:
         context_hash = hashlib.sha256(self.config.context.encode()).hexdigest()[:16]
+
+        def repair_orphaned_controller_mutations(
+            previous: Mapping[str, object], ownership: _LeaseOwnership
+        ) -> None:
+            prev_ann = _lease_annotations(previous)
+            self._undo_recorded_warm_pool_readiness_writes(ownership, prev_ann)
+            if not holder_annotations and prev_ann.get(CONTROLLER_WARM_POOL_READINESS_HOLDER_ANNOTATION) is not None:
+                self._renew_lease(
+                    ownership,
+                    "clearing the warm-pool readiness holder marker",
+                    {CONTROLLER_WARM_POOL_READINESS_HOLDER_ANNOTATION: None},
+                )
+
         ownership = self._acquire_named_mutation_lease(
-            f"space-smoke-retention-{context_hash}", "retention controller mutation"
+            f"space-smoke-retention-{context_hash}",
+            "retention controller mutation",
+            repair=repair_orphaned_controller_mutations,
+            reclaim_dead_holder=_is_warm_pool_readiness_controller_lease,
+            holder_annotations=holder_annotations,
+            clear_on_release=clear_on_release,
         )
         self._retention_lease_ownership = ownership
+        self._held_readiness_workers = {}
+        self._recorded_readiness_pool_id = None
 
         def release() -> None:
-            self._release_lease(ownership)
-            if self._retention_lease_ownership is ownership:
-                self._retention_lease_ownership = None
+            try:
+                self._release_lease(ownership)
+            finally:
+                if self._retention_lease_ownership is ownership:
+                    self._retention_lease_ownership = None
+                    self._held_readiness_workers = {}
+                    self._recorded_readiness_pool_id = None
 
         return release
+
+    def acquire_retention_sweeper_mutation(self) -> Callable[[], None]:
+        return self._acquire_controller_mutation_lease()
+
+    def acquire_warm_pool_readiness_mutation(self) -> Callable[[], None]:
+        return self._acquire_controller_mutation_lease(
+            holder_annotations=(CONTROLLER_WARM_POOL_READINESS_HOLDER_ANNOTATION,),
+            clear_on_release=(CONTROLLER_WARM_POOL_READINESS_HOLDER_ANNOTATION,),
+        )
 
     def _assert_retention_lease_owned(self) -> None:
         ownership = self._retention_lease_ownership
@@ -1938,7 +2666,7 @@ class KindHarness:
             ),
             action="pin current artifact marker",
         )
-        return bool(updated)
+        return bool(self._returned_value(updated))
 
     def snapshot_exists(self, snapshot_id: str) -> bool:
         return bool(
@@ -2050,7 +2778,7 @@ class KindHarness:
             MARK_SNAPSHOT_DELETING_SQL.format(snapshot_id=_sql_uuid(snapshot_id)),
             action="inject a crash-orphaned prune claim",
         )
-        return bool(updated)
+        return bool(self._returned_value(updated))
 
     def deleting_snapshots(self, sandbox_id: str) -> list[str]:
         rows = self._psql(
@@ -2059,27 +2787,180 @@ class KindHarness:
         )
         return [line for line in rows.splitlines() if line]
 
-    def seed_api_key(
+    def mint_api_key(
         self,
-        api_key: str,
+        name: str,
         *,
-        org_id: str = "00000000-0000-0000-0000-000000000001",
-        user_id: str = "00000000-0000-0000-0000-000000000010",
-    ) -> None:
-        key_hash = self.api_key_hash(api_key)
-        sql = f"""\
-INSERT INTO api_keys (org_id, name, key_hash, created_by)
-VALUES ('{_sql_uuid(org_id)}', 'space-smoke', '{key_hash}', '{_sql_uuid(user_id)}')
-ON CONFLICT (key_hash) DO NOTHING;
-"""
-        self._psql(sql, action="seed run-scoped ECW API key")
+        org_id: str = SMOKE_API_KEY_ORG_ID,
+        user_id: str = SMOKE_API_KEY_USER_ID,
+    ) -> str:
+        """Create an ECW key named `name` through the admin API; its secret.
 
-    def delete_api_key(self, api_key: str) -> None:
-        key_hash = self.api_key_hash(api_key)
-        self._psql(
-            f"DELETE FROM api_keys WHERE key_hash = '{key_hash}';\n",
-            action="delete run-scoped ECW API key",
-        )
+        The server mints the secret and answers it once, so it is read off the
+        create response or not at all. `name` must be unique to the run: it is
+        how `revoke_api_key` finds the key, including one whose create
+        committed though its reply was lost or was a server error. Until a
+        reply below 500 arrives the name is recorded as unsettled, which makes
+        that revoke wait for it.
+        """
+
+        org = _sql_uuid(org_id)
+        unsettled = (org, name)
+        self._unsettled_api_key_creates.add(unsettled)
+        try:
+            status, _, raw = self._admin_request(
+                "POST",
+                f"orgs/{org}/api-keys",
+                body={"name": name, "allowed_surfaces": ["ecw"], "user_id": _sql_uuid(user_id)},
+                timeout=API_KEY_REQUEST_SECONDS,
+            )
+        except SmokeConfigurationError:
+            # Never sent: `_admin_request` raises this type only from the
+            # isolation guard and the admin login, both before it builds the
+            # request; a failure once the request is out is a RuntimeError,
+            # which leaves the name unsettled.
+            self._unsettled_api_key_creates.discard(unsettled)
+            raise
+        # A 201 names the key. Every 4xx this route answers is produced before
+        # its INSERT or by an INSERT that failed, so it stored nothing. A 5xx
+        # does not settle it: the handler answers 500 for a database error after
+        # the INSERT was sent, and the admin audit layer answers 500 for a
+        # committed 201 whose audit write failed.
+        if status < 500:
+            self._unsettled_api_key_creates.discard(unsettled)
+        if status != 201:
+            raise SmokeConfigurationError(f"admin create of ECW API key {name}: HTTP {status}")
+        try:
+            created = json.loads(raw)
+        except ValueError:
+            raise SmokeConfigurationError(f"admin create of ECW API key {name}: body was not JSON") from None
+        key = created.get("api_key") if isinstance(created, dict) else None
+        secret = created.get("secret") if isinstance(created, dict) else None
+        if (
+            not isinstance(key, dict)
+            or key.get("name") != name
+            or key.get("org_id") != org
+            or key.get("allowed_surfaces") != ["ecw"]
+            or not isinstance(secret, str)
+            or not _API_KEY_SECRET.fullmatch(secret)
+        ):
+            # The secret is never quoted: the key may have been stored, and the
+            # caller's revoke finds it by name.
+            raise SmokeConfigurationError(
+                f"admin create of ECW API key {name} answered an unexpected shape"
+            )
+        return secret
+
+    def revoke_api_key(self, name: str, *, org_id: str = SMOKE_API_KEY_ORG_ID) -> None:
+        """Revoke every live key of the org named `name`; idempotent.
+
+        Revocation keeps the row, with `revoked_at` set and its hash replaced:
+        later database-backed lookups of the key reject the secret, while a
+        data-plane route already cached for it stays usable until that cache
+        entry expires (the data plane's `--route-cache-ttl-ms`).
+
+        A create still unsettled is searched for: list requests stop being
+        issued `API_KEY_CREATE_SETTLE_SECONDS` after the revoke starts, and
+        each list request and each pause between them is capped by the time
+        left. The isolation check, and without a token file the admin login,
+        that run before each request keep their own limits. Finding nothing
+        by then is a failure, since whether a live key was left cannot be
+        told, and so is a list that fails or answers anything but 200: the
+        revoke ends there.
+
+        Run as a compensation of the scenario's own scope, whose cleanup has
+        a deadline, every request also stays within that step's remaining
+        time. A caller that sees no cleanup deadline gets the 30 s bounds
+        alone: the suite runner, and a compensation of a `ResourceScope`
+        closed without a timeout, as the private template build's is.
+
+        Every failure names the key, never its secret or a token.
+        """
+
+        org = _sql_uuid(org_id)
+        unsettled = (org, name)
+        started = time.monotonic()
+        cleanup_left = cleanup_seconds_left()
+        budget_end = None if cleanup_left is None else started + cleanup_left
+        settle_end = started + API_KEY_CREATE_SETTLE_SECONDS
+        if budget_end is not None:
+            settle_end = min(settle_end, budget_end)
+
+        def unsettled_failure() -> SmokeConfigurationError:
+            return SmokeConfigurationError(
+                f"the create of ECW API key {name} got no reply or a server error, and no "
+                "key by that name was listed within the settle time; inspect the "
+                "organization's keys by that name"
+            )
+
+        def request_timeout(end: float | None, pending: bool) -> float:
+            if end is None:
+                return API_KEY_REQUEST_SECONDS
+            left = end - time.monotonic()
+            if left <= 0:
+                if pending:
+                    raise unsettled_failure()
+                raise SmokeConfigurationError(f"revoking ECW API key {name} ran out of cleanup time")
+            return min(API_KEY_REQUEST_SECONDS, left)
+
+        def admin(method: str, resource: str, timeout: float) -> tuple[int, bytes]:
+            # The errors `_admin_request` raises name the route, never the
+            # bearer, so they can be carried with the key's name. A scenario or
+            # cleanup timeout is a RuntimeError too, raised by the alarm in
+            # whatever runs, and leaves as it came: the runner and the scope
+            # report a timeout by its type.
+            try:
+                status, _, raw = self._admin_request(method, resource, timeout=timeout)
+            except ScenarioTimedOut:
+                raise
+            except (RuntimeError, SmokeConfigurationError) as error:
+                raise SmokeConfigurationError(
+                    f"revoking ECW API key {name}: {error}"
+                ) from None
+            return status, raw
+
+        while True:
+            pending = unsettled in self._unsettled_api_key_creates
+            end = settle_end if pending else budget_end
+            try:
+                status, raw = admin("GET", f"orgs/{org}/api-keys", request_timeout(end, pending))
+            except SmokeConfigurationError:
+                # A list cut off at the settle deadline ends the search there.
+                if pending and time.monotonic() >= settle_end:
+                    raise unsettled_failure() from None
+                raise
+            if status != 200:
+                raise SmokeConfigurationError(
+                    f"revoking ECW API key {name}: the admin list of the organization's keys "
+                    f"answered HTTP {status}"
+                )
+            try:
+                listing = json.loads(raw)
+            except ValueError:
+                listing = None
+            if not isinstance(listing, list):
+                raise SmokeConfigurationError(
+                    f"revoking ECW API key {name}: the admin list of the organization's keys "
+                    "was not a JSON array"
+                )
+            ids = [
+                _sql_uuid(str(item.get("id")))
+                for item in listing
+                if isinstance(item, dict) and item.get("name") == name
+            ]
+            if ids or not pending:
+                break
+            left = settle_end - time.monotonic()
+            if left <= 0:
+                raise unsettled_failure()
+            time.sleep(min(1.0, left))
+        for key_id in ids:
+            status, _ = admin(
+                "DELETE", f"orgs/{org}/api-keys/{key_id}", request_timeout(budget_end, False)
+            )
+            if status not in (204, 404):
+                raise SmokeConfigurationError(f"admin revoke of ECW API key {name}: HTTP {status}")
+        self._unsettled_api_key_creates.discard(unsettled)
 
     # ----- NodeFaultControl / RestoreStateRead / RestorePodRead -----------------
     #
@@ -2442,19 +3323,7 @@ ON CONFLICT (key_hash) DO NOTHING;
         """
 
         raw = self._node_service_env(node_name, component).get(OTEL_METRIC_EXPORT_INTERVAL_ENV)
-        if raw is None or not raw.strip():
-            return OTEL_METRIC_EXPORT_DEFAULT_SECONDS
-        try:
-            millis = int(raw.strip())
-        except ValueError:
-            raise SmokeConfigurationError(
-                f"{component} on {node_name} sets {OTEL_METRIC_EXPORT_INTERVAL_ENV}={raw!r}, not milliseconds"
-            ) from None
-        if millis <= 0:
-            raise SmokeConfigurationError(
-                f"{component} on {node_name} sets {OTEL_METRIC_EXPORT_INTERVAL_ENV}={raw!r}, not positive"
-            )
-        return millis / 1000
+        return _metric_export_interval_seconds(raw, owner=f"{component} on {node_name}")
 
     def template_cache_gc_config(self, node_name: str) -> TemplateCacheGcConfig:
         return _template_cache_gc_config_from_env(
@@ -2733,65 +3602,15 @@ ON CONFLICT (key_hash) DO NOTHING;
             allocated_bytes=allocated_blocks * 512,
         )
 
-    def clear_completed_sandbox_pods(self, sandbox_id: str) -> tuple[str, ...]:
-        """Clear Kind pods stuck after a successful node-side suspend teardown."""
+    def isolation_shortfall(self) -> str | None:
+        """What this harness's configuration alone shows `_require_isolated_kind`
+        would refuse: `REMOTE_API`, `UNPINNED_CLUSTER`, or None. Reads nothing
+        from the cluster, so a run can refuse before it creates anything."""
 
-        self._require_isolated_kind("completed sandbox pod cleanup")
-        canonical = _sql_uuid(sandbox_id)
-        deadline = time.monotonic() + 10
-        while True:
-            result = self.kubectl(
-                "get",
-                "pods",
-                "-l",
-                f"{SANDBOX_ID_LABEL}={canonical}",
-                "-o",
-                "json",
-                timeout=15,
-                namespace=KIND_SANDBOX_NAMESPACE,
-            )
-            payload = json.loads(_require_ok(result, "list completed sandbox pods"))
-            items = payload.get("items") if isinstance(payload, dict) else None
-            if not isinstance(items, list):
-                raise SmokeConfigurationError(
-                    "sandbox pod listing returned an invalid shape"
-                )
-
-            unsafe = [pod for pod in items if _completed_deleting_pod_name(pod) is None]
-            if not unsafe:
-                break
-            if time.monotonic() >= deadline:
-                raise SmokeConfigurationError(
-                    "refusing to force-clear sandbox pods that did not become deleting "
-                    "with every container terminated successfully"
-                )
-            time.sleep(0.25)
-
-        cleared: list[str] = []
-        for pod in items:
-            name = _completed_deleting_pod_name(pod)
-            assert name is not None
-            _require_ok(
-                self.kubectl(
-                    "delete",
-                    "pod",
-                    _kube_pod_name(name),
-                    "--grace-period=0",
-                    "--force",
-                    "--wait=false",
-                    timeout=15,
-                    namespace=KIND_SANDBOX_NAMESPACE,
-                ),
-                f"force-clear completed sandbox pod {name}",
-            )
-            cleared.append(name)
-        return tuple(cleared)
-
-    def _require_isolated_kind(self, action: str) -> None:
         if urlsplit(self.config.api_url).hostname not in {"localhost", "127.0.0.1"}:
-            raise SmokeConfigurationError(f"{action} require the isolated local Kind API")
+            return REMOTE_API
         if self.config.context == "kind-space-local":
-            return
+            return None
         # Named development benches must be explicitly pinned to their current
         # cluster identity before node-local mutations or admin fixture setup.
         expected_uid = self.environment.get("SPACE_SMOKE_KIND_CLUSTER_UID")
@@ -2799,7 +3618,15 @@ ON CONFLICT (key_hash) DO NOTHING;
             r"kind-(?:space-local-[a-z0-9]+(?:-[a-z0-9]+)*|space-oss-[0-9a-f]{10})",
             self.config.context,
         ):
+            return UNPINNED_CLUSTER
+        return None
+
+    def _require_isolated_kind(self, action: str) -> None:
+        if self.isolation_shortfall() is not None:
             raise SmokeConfigurationError(f"{action} require the isolated local Kind API")
+        if self.config.context == "kind-space-local":
+            return
+        expected_uid = self.environment.get("SPACE_SMOKE_KIND_CLUSTER_UID")
         result = self.kubectl(
             "get", "namespace", "kube-system", "-o", "jsonpath={.metadata.uid}", timeout=15,
         )
@@ -2808,11 +3635,12 @@ ON CONFLICT (key_hash) DO NOTHING;
             raise SmokeConfigurationError(f"{action} refused a changed Kind cluster identity")
 
     def _node_shell_exec(
-        self, node_name: str, script: str, *, timeout: float = 120
+        self, node_name: str, script: str, *args: str, timeout: float = 120
     ) -> CommandResult:
         """Run a script in the node's operator shell, as root on the node."""
 
         self._require_isolated_kind("on-node operations")
+        shell_args = ("space-smoke-node-shell", *args) if args else ()
         return self.kubectl(
             "exec",
             self._node_shell_pod(node_name),
@@ -2822,6 +3650,7 @@ ON CONFLICT (key_hash) DO NOTHING;
             "bash",
             "-c",
             script,
+            *shell_args,
             timeout=timeout,
         )
 
@@ -2855,6 +3684,20 @@ ON CONFLICT (key_hash) DO NOTHING;
             )
         return None
 
+    def template_rootfs_allocated_bytes(
+        self, node_name: str, template: str, content_hash: str
+    ) -> int:
+        name = _template_name(template)
+        digest = _template_digest(content_hash)
+        rootfs = shlex.quote(f"{TEMPLATE_CACHE_ROOT}/{name}/{digest}/rootfs.ext4")
+        output = _require_ok(
+            self._node_shell_exec(node_name, f"stat -c %b {rootfs}", timeout=30),
+            f"read allocated rootfs bytes for {name}@{digest}",
+        ).strip()
+        if not output.isdigit():
+            raise RuntimeError("rootfs allocation did not return a nonnegative block count")
+        return int(output) * 512
+
     def register_unpinned_template(
         self, node_name: str, template: str, size_bytes: int
     ) -> None:
@@ -2878,19 +3721,18 @@ ON CONFLICT (key_hash) DO NOTHING;
                 f"chown {TEMPLATE_CACHE_OWNER}:{TEMPLATE_CACHE_GROUP} {rootfs}",
                 f"chmod 0660 {rootfs}",
                 f"space-tmplmgr register --template {name}",
-                # `register` returns before the daemon's background job has
-                # written `rootfs.ext4.zst`, re-stat'd the rootfs, rewritten
-                # `manifest.json` and re-upserted the build row
-                # (`spawn_template_compressed_rootfs_generation`). Anything a
-                # scenario does to the plant before that lands — drop the row,
-                # truncate the rootfs — would be undone by it. The manifest
-                # listing the compressed sibling is the last file write; the
-                # row upsert follows within the same task, so give it a beat.
+                # The RPC's manifest comes from the committed build row.
+                # Seeing its compressed descriptor proves the compressor's
+                # final upsert, unlike the disk manifest written before it.
+                # This cached-only read still touches LRU and may initialize
+                # missing settings. It is setup only: callers establish their
+                # eviction grace or corrupt the plant after the final lookup.
                 f"d=$(ls -d {shlex.quote(directory)}/*:* | head -n1)",
                 "for _ in $(seq 1 360); do "
-                'if grep -q rootfs.ext4.zst "$d/manifest.json" 2>/dev/null; then sleep 2; exit 0; fi; '
+                f'if space-tmplmgr get --template {name} --content-hash "${{d##*/}}" --manifest '
+                '| grep -q rootfs.ext4.zst; then exit 0; fi; '
                 "sleep 0.5; done",
-                "echo 'register did not settle: manifest.json never listed rootfs.ext4.zst' >&2",
+                "echo 'register did not settle: committed manifest never listed rootfs.ext4.zst' >&2",
                 "exit 1",
             ]
         )
@@ -3328,7 +4170,7 @@ ON CONFLICT (key_hash) DO NOTHING;
         validate_loopback_environment(
             endpoint,
             self.environment.get("SPACE_SMOKE_ALLOW_REMOTE_S3_DELETE", "0") == "1",
-            scenario_id="local.btrfs_send_restore_rejects_corrupted_stream",
+            scenario_id="local.btrfs_send_restore_failures_fail_closed",
             endpoint_name="S3_ENDPOINT",
             remote_override_name="SPACE_SMOKE_ALLOW_REMOTE_S3_DELETE",
         )
@@ -3365,10 +4207,10 @@ ON CONFLICT (key_hash) DO NOTHING;
 
     # --- concurrent restore contention -------------------------------------
 
-    def _public_api_deployment(self) -> str:
+    def _public_api_deployment(self, *, timeout: float = 15) -> str:
         result = self.kubectl(
             "get", "deploy", "-l", PUBLIC_API_DEPLOYMENT_SELECTOR,
-            "-o", "jsonpath={.items[*].metadata.name}", timeout=15,
+            "-o", "jsonpath={.items[*].metadata.name}", timeout=timeout,
         )
         names = _require_ok(result, "find the public API Deployment").split()
         if len(names) != 1:
@@ -3377,15 +4219,22 @@ ON CONFLICT (key_hash) DO NOTHING;
             )
         return names[0]
 
+    def public_api_replicas(self) -> int:
+        return self._public_api_replicas(self._public_api_deployment())
+
+    def _public_api_replicas(self, name: str) -> int:
+        replicas = _require_ok(
+            self.kubectl("get", "deploy", name, "-o", "jsonpath={.spec.replicas}", timeout=15),
+            f"read replicas of {name}",
+        ).strip()
+        return int(replicas) if replicas.isdigit() else 1
+
     def scale_public_api(self, replicas: int) -> int:
         self._require_isolated_kind("public API scaling")
         if replicas < 1 or replicas > 5:
             raise ValueError(f"refusing to scale the public API to {replicas} replicas")
         name = self._public_api_deployment()
-        previous = _require_ok(
-            self.kubectl("get", "deploy", name, "-o", "jsonpath={.spec.replicas}", timeout=15),
-            f"read replicas of {name}",
-        ).strip()
+        previous = self._public_api_replicas(name)
         autoscaler = self._public_api_autoscaler(name)
         if autoscaler is not None:
             # An autoscaler owns the replica count and reconciles a manual
@@ -3403,7 +4252,7 @@ ON CONFLICT (key_hash) DO NOTHING;
             self.kubectl("scale", f"deploy/{name}", f"--replicas={replicas}", timeout=30),
             f"scale {name} to {replicas}",
         )
-        return int(previous) if previous.isdigit() else 1
+        return previous
 
     def restore_public_api_autoscaler(self) -> None:
         if self._public_api_autoscaler_bounds is None:
@@ -3446,23 +4295,59 @@ ON CONFLICT (key_hash) DO NOTHING;
             f"set {name} bounds to {minimum}..{maximum}",
         )
 
-    def wait_public_api_rollout(self, *, timeout: float) -> None:
-        name = self._public_api_deployment()
+    def wait_public_api_rollout(
+        self, *, timeout: float, shared_deadline: bool = False
+    ) -> None:
+        if not shared_deadline:
+            name = self._public_api_deployment()
+            rollout_seconds = max(1, math.ceil(timeout))
+            grace_seconds = min(30.0, max(5.0, timeout * 0.25))
+            _require_ok(
+                self.kubectl(
+                    "rollout",
+                    "status",
+                    f"deploy/{name}",
+                    f"--timeout={rollout_seconds}s",
+                    timeout=rollout_seconds + grace_seconds,
+                ),
+                f"await rollout of {name}",
+            )
+            self._wait_deployment_pods_drained(name, timeout=timeout)
+            return
+
+        deadline = time.monotonic() + timeout
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise RuntimeError(f"public API rollout budget ({timeout:g}s) is already exhausted")
+        name = self._public_api_deployment(timeout=min(15.0, remaining))
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise RuntimeError(
+                f"await rollout of {name} exhausted its {timeout:g}s budget during Deployment lookup"
+            )
+        # kubectl's own `--timeout` takes whole seconds (and 0 means "wait
+        # forever"), so it rounds up; the process timeout is the remaining
+        # budget itself, so no call outlives the shared deadline.
         _require_ok(
             self.kubectl(
-                "rollout", "status", f"deploy/{name}", f"--timeout={int(timeout)}s",
-                timeout=timeout + 30,
+                "rollout",
+                "status",
+                f"deploy/{name}",
+                f"--timeout={max(1, math.ceil(remaining))}s",
+                timeout=remaining,
             ),
             f"await rollout of {name}",
         )
-        self._wait_deployment_pods_drained(name, timeout=timeout)
+        self._wait_deployment_pods_drained(name, timeout=timeout, deadline=deadline)
 
     def wait_public_api_pods_drained(self, *, timeout: float) -> None:
         """Block until only the Deployment's desired API pods exist, none Terminating."""
 
         self._wait_deployment_pods_drained(self._public_api_deployment(), timeout=timeout)
 
-    def _wait_deployment_pods_drained(self, name: str, *, timeout: float) -> None:
+    def _wait_deployment_pods_drained(
+        self, name: str, *, timeout: float, deadline: float | None = None
+    ) -> None:
         """Block until only the Deployment's desired pods exist, none Terminating.
 
         `kubectl rollout status` completes a rolling update, or a scale-down,
@@ -3474,12 +4359,26 @@ ON CONFLICT (key_hash) DO NOTHING;
         connections first.
         """
 
-        deadline = time.monotonic() + timeout
+        strict_deadline = deadline is not None
+        effective_deadline = time.monotonic() + timeout if deadline is None else deadline
+
+        def _read_timeout() -> float:
+            remaining = effective_deadline - time.monotonic()
+            if not strict_deadline:
+                return min(15.0, max(5.0, remaining + 5.0))
+            if remaining <= 0:
+                raise RuntimeError(
+                    f"{name} pods did not drain within {timeout:g}s"
+                )
+            return min(15.0, remaining)
+
         while True:
             # Re-read each poll: an autoscaler may move the desired count.
             deployment = json.loads(
                 _require_ok(
-                    self.kubectl("get", "deploy", name, "-o", "json", timeout=15),
+                    self.kubectl(
+                        "get", "deploy", name, "-o", "json", timeout=_read_timeout()
+                    ),
                     f"read {name}",
                 )
             )
@@ -3490,21 +4389,28 @@ ON CONFLICT (key_hash) DO NOTHING;
             selector = ",".join(f"{key}={value}" for key, value in sorted(match_labels.items()))
             pods = json.loads(
                 _require_ok(
-                    self.kubectl("get", "pods", "-l", selector, "-o", "json", timeout=15),
+                    self.kubectl(
+                        "get", "pods", "-l", selector, "-o", "json", timeout=_read_timeout()
+                    ),
                     f"list {name} pods",
                 )
             ).get("items", [])
             terminating = [
                 pod["metadata"]["name"] for pod in pods if pod["metadata"].get("deletionTimestamp")
             ]
+            status_detail = f"(present={len(pods)}, terminating={terminating})"
+            if strict_deadline and time.monotonic() >= effective_deadline:
+                raise RuntimeError(
+                    f"{name} pods did not drain to {desired} within {timeout:g}s {status_detail}"
+                )
             if not terminating and len(pods) == desired:
                 return
-            if time.monotonic() > deadline:
+            remaining = effective_deadline - time.monotonic()
+            if remaining < 0 or (strict_deadline and remaining <= 0):
                 raise RuntimeError(
-                    f"{name} pods did not drain to {desired} within {timeout:g}s "
-                    f"(present={len(pods)}, terminating={terminating})"
+                    f"{name} pods did not drain to {desired} within {timeout:g}s {status_detail}"
                 )
-            time.sleep(1)
+            time.sleep(min(1.0, remaining) if strict_deadline else 1)
 
     # --- node groups ----------------------------------------------------------
 
@@ -3518,18 +4424,6 @@ ON CONFLICT (key_hash) DO NOTHING;
             expected_uid=expected_uid,
             remove=remove,
             what="controller budget",
-        )
-
-    def set_native_file_upload_admission_env(self, expected: list[dict], desired: list[dict], *, expected_uid: str, remove: bool = False) -> None:
-        """Change only the data plane's upload admission literals."""
-        self._patch_owned_deployment_env(
-            "space-data-plane",
-            set(NATIVE_FILE_UPLOAD_ADMISSION_ENVS),
-            expected,
-            desired,
-            expected_uid=expected_uid,
-            remove=remove,
-            what="data-plane upload admission",
         )
 
     def _patch_owned_deployment_env(
@@ -3626,6 +4520,20 @@ ON CONFLICT (key_hash) DO NOTHING;
         return True
 
     def _await_deployment_rollout(self, name: str, *, timeout: float) -> None:
+        deadline = _KUBECTL_DEADLINE.get()
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise RuntimeError(f"await rollout of {name} exhausted its {timeout:g}s budget")
+            _require_ok(
+                self.kubectl(
+                    "rollout", "status", f"deploy/{name}",
+                    f"--timeout={max(1, math.ceil(remaining))}s", timeout=remaining,
+                ),
+                f"await rollout of {name}",
+            )
+            self._wait_deployment_pods_drained(name, timeout=timeout, deadline=deadline)
+            return
         _require_ok(
             self.kubectl("rollout", "status", f"deploy/{name}", f"--timeout={int(timeout)}s", timeout=timeout + 30),
             f"await rollout of {name}",
@@ -3655,7 +4563,7 @@ ON CONFLICT (key_hash) DO NOTHING;
         """
 
         ownership = ownership or self._held_public_api_lease(f"a fast rollout of {name}")
-        self._assert_lease_owned(ownership, f"a fast rollout of {name}")
+        self._assert_lease_owned(ownership, f"a fast rollout of {name}", timeout=15)
 
         # Armed before the first patch is sent: a patch whose reply is lost,
         # or that a deadline interrupts, may still have committed, and the
@@ -3665,7 +4573,12 @@ ON CONFLICT (key_hash) DO NOTHING;
             self._speed_up_rollout(name, armed.append)
             yield
         except BaseException as error:
-            if armed:
+            if armed and isinstance(error, ScenarioTimedOut):
+                error.add_note(
+                    f"skipping rollout pace restore of {name} after deadline; "
+                    "the next scenario's preflight repair restores it from the Deployment's record"
+                )
+            elif armed:
                 try:
                     self._restore_rollout_pace(name, armed[-1])
                 except Exception as restore_error:  # noqa: BLE001 - attached to the body's error below
@@ -3779,11 +4692,12 @@ ON CONFLICT (key_hash) DO NOTHING;
         raise SmokeConfigurationError(f"could not {action}: {detail or '<no output>'}")
 
     def node_group_env(self) -> dict[str, str | None]:
-        """`api:<key>` / `controller:<key>` literals for the gate and the labeler."""
+        """`api:<key>` / `controller:<key>` literals for the gate, labeler, and membership mirror."""
 
         api = self._deployment_env_literals(self._public_api_deployment(), (NODE_GROUP_GATE_ENV,))
         controller = self._deployment_env_literals(
-            self._controller_deployment(), (NODE_GROUP_GATE_ENV, NODE_GROUP_LABELER_ENV)
+            self._controller_deployment(),
+            (NODE_GROUP_GATE_ENV, NODE_GROUP_LABELER_ENV, NODE_GROUP_MIRROR_ENV),
         )
         return {
             **{f"api:{k}": v for k, v in api.items()},
@@ -3791,16 +4705,28 @@ ON CONFLICT (key_hash) DO NOTHING;
         }
 
     def _apply_node_group_env(
-        self, values: Mapping[str, str | None], *, controller_first: bool
+        self,
+        values: Mapping[str, str | None],
+        *,
+        controller_first: bool,
+        check_values: bool = True,
     ) -> None:
+        # `set_node_group_env` enforces canonical boolean literals (`check_values=True`).
+        # `restore_node_group_env` passes `check_values=False` because it replays verbatim
+        # literals captured from the live Deployments by `node_group_env()` during teardown:
+        # rejecting a pre-existing non-canonical truthy literal (such as `"TRUE"` or `"yes"`)
+        # would abort cleanup mid-unwind and strand mutated cluster flags. Allowlist key
+        # validation and `_require_isolated_kind` in `_apply_renderer_env` still apply on both paths.
         allowed = {
             f"api:{NODE_GROUP_GATE_ENV}",
             f"controller:{NODE_GROUP_GATE_ENV}",
             f"controller:{NODE_GROUP_LABELER_ENV}",
+            f"controller:{NODE_GROUP_MIRROR_ENV}",
         }
-        for value in values.values():
-            if value is not None and value not in {"", "true", "false", "1", "0"}:
-                raise ValueError(f"refusing node-group env value {value!r}")
+        if check_values:
+            for value in values.values():
+                if value is not None and value not in {"", "true", "false", "1", "0"}:
+                    raise ValueError(f"refusing node-group env value {value!r}")
         self._apply_renderer_env(values, allowed=allowed, controller_first=controller_first, what="node-group")
 
     def _apply_renderer_env(
@@ -3810,8 +4736,13 @@ ON CONFLICT (key_hash) DO NOTHING;
         allowed: Collection[str],
         controller_first: bool,
         what: str,
+        ownership: _LeaseOwnership | None = None,
     ) -> None:
-        """Write allowlisted renderer env literals and await every affected rollout."""
+        """Write allowlisted renderer env literals and await every affected rollout.
+
+        `ownership` is the public API Lease of a repair running inside its
+        acquisition; otherwise the caller's held Lease guards the rollouts.
+        """
 
         self._require_isolated_kind(f"{what} env override")
         unknown = sorted(set(values) - set(allowed))
@@ -3828,10 +4759,14 @@ ON CONFLICT (key_hash) DO NOTHING;
         # the default group and the labels anyway). Each runs at the fast pace
         # and ends once the replaced pods are gone; the slowest, the API's,
         # is about 15 s on kind, against about 38 s at the chart's pace.
-        order = [("controller", controller), ("api", api)] if controller_first else [("api", api), ("controller", controller)]
+        # The dedicated admin API serves no creates, so it rolls beside the public one.
+        admin = {k.split(":", 1)[1]: v for k, v in values.items() if k.startswith("admin-api:")}
+        apis = [("api", api), ("admin-api", admin)]
+        order = [("controller", controller), *apis] if controller_first else [*apis, ("controller", controller)]
         order.append(("internal-api", {k.split(":", 1)[1]: v for k, v in values.items() if k.startswith("internal-api:")}))
         deployments = {
             "api": self._public_api_deployment,
+            "admin-api": self._required_admin_api_deployment,
             "controller": self._controller_deployment,
             "internal-api": self._internal_api_deployment,
         }
@@ -3841,20 +4776,24 @@ ON CONFLICT (key_hash) DO NOTHING;
                 if not assignments:
                     continue
                 name = deployments[target]()
-                paces.enter_context(self._fast_rollout(name))
+                paces.enter_context(self._fast_rollout(name, ownership))
                 if self._set_deployment_env_only(name, assignments):
                     rolling.append(name)
             waits = [
-                background(f"rollout of {name}", lambda name=name: self._await_deployment_rollout(name, timeout=300))
+                background(
+                    f"rollout of {name}",
+                    partial(self._await_deployment_rollout, name, timeout=300),
+                )
                 for name in rolling
             ]
             for wait in waits:
                 wait.join(timeout=330)
 
-    def set_node_group_env(self, *, gate: bool, labeler: bool) -> None:
+    def set_node_group_env(self, *, gate: bool, labeler: bool, mirror: bool) -> None:
         self._apply_node_group_env(
             {
                 f"controller:{NODE_GROUP_LABELER_ENV}": "true" if labeler else "false",
+                f"controller:{NODE_GROUP_MIRROR_ENV}": "true" if mirror else "false",
                 f"controller:{NODE_GROUP_GATE_ENV}": "true" if gate else "false",
                 f"api:{NODE_GROUP_GATE_ENV}": "true" if gate else "false",
             },
@@ -3862,7 +4801,141 @@ ON CONFLICT (key_hash) DO NOTHING;
         )
 
     def restore_node_group_env(self, standing: Mapping[str, str | None]) -> None:
-        self._apply_node_group_env(standing, controller_first=False)
+        self._apply_node_group_env(standing, controller_first=False, check_values=False)
+
+    # --- environment placement gate -----------------------------------------
+    #
+    # `SPACE_ENVIRONMENT_PLACEMENT_GATE` on the Deployments whose substrate
+    # reads it (`space_smoke/environment_placement_gate.py`), beside the
+    # resume-time upgrade flag it refuses `on` with. The captured literals go
+    # back verbatim.
+
+    def _admin_api_deployment(self) -> str | None:
+        """The dedicated admin API Deployment, None on a bench that doesn't run one."""
+
+        result = self.kubectl(
+            "get", "deploy", "-l", ADMIN_API_DEPLOYMENT_SELECTOR,
+            "-o", "jsonpath={.items[*].metadata.name}", timeout=15,
+        )
+        names = _require_ok(result, "find the admin API Deployment").split()
+        if len(names) > 1:
+            raise SmokeConfigurationError(
+                f"expected at most one admin API Deployment ({ADMIN_API_DEPLOYMENT_SELECTOR}), found {names}"
+            )
+        return names[0] if names else None
+
+    def _required_admin_api_deployment(self) -> str:
+        name = self._admin_api_deployment()
+        if name is None:
+            raise SmokeConfigurationError("refusing an admin API env write on a bench that runs no admin API")
+        return name
+
+    def environment_placement_env(self) -> dict[str, str | None]:
+        keys = (ENVIRONMENT_PLACEMENT_GATE_ENV, RUNTIME_UPGRADE_AT_ACTIVATION_ENV)
+        deployments: dict[str, str | None] = {
+            "api": self._public_api_deployment(),
+            "admin-api": self._admin_api_deployment(),
+            "controller": self._controller_deployment(),
+        }
+        env: dict[str, str | None] = {}
+        for target, name in deployments.items():
+            if name is None:
+                continue
+            for key, value in self._deployment_env_literals(name, keys).items():
+                env[f"{target}:{key}"] = value
+        return env
+
+    def set_environment_placement_gate(
+        self,
+        values: Mapping[str, str | None],
+        *,
+        api_first: bool,
+        record: Mapping[str, str | None] | None = None,
+    ) -> None:
+        for value in values.values():
+            if value is not None and value.strip().lower() not in {"off", "shadow", "on"}:
+                raise ValueError(f"refusing environment placement gate value {value!r}")
+        action = "an environment placement gate write"
+        ownership = self._held_public_api_lease(action)
+        # Recorded, in the same guarded patch as the renewal, before the
+        # write: a run killed with the gate on leaves the standing literals on
+        # the Lease, and the next holder's repair puts them back.
+        annotations = (
+            {ENVIRONMENT_PLACEMENT_GATE_ANNOTATION: json.dumps(dict(record), sort_keys=True)}
+            if record is not None
+            else None
+        )
+        self._renew_lease(ownership, action, annotations)
+        self._write_environment_placement_gate(values, api_first=api_first, ownership=ownership)
+
+    def clear_environment_placement_gate_record(self) -> None:
+        action = "clearing the environment placement gate record"
+        self._renew_lease(
+            self._held_public_api_lease(action), action, {ENVIRONMENT_PLACEMENT_GATE_ANNOTATION: None}
+        )
+
+    def _write_environment_placement_gate(
+        self, values: Mapping[str, str | None], *, api_first: bool, ownership: _LeaseOwnership
+    ) -> None:
+        self._apply_renderer_env(
+            values,
+            allowed={f"{target}:{ENVIRONMENT_PLACEMENT_GATE_ENV}" for target in ("api", "admin-api", "controller")},
+            controller_first=not api_first,
+            what="environment placement gate",
+            ownership=ownership,
+        )
+
+    # --- template campaign settings -----------------------------------------
+
+    def template_campaign_env(self) -> dict[str, str | None]:
+        """`controller:<key>` literals of the settings a template campaign needs."""
+
+        controller = self._deployment_env_literals(
+            self._controller_deployment(),
+            (RUNTIME_UPGRADE_RECONCILER_ENABLED_ENV, TEMPLATE_STORAGE_ALLOW_PLAINTEXT_ENDPOINTS_ENV),
+        )
+        return {f"controller:{k}": v for k, v in controller.items()}
+
+    def set_template_campaign_env(
+        self, values: Mapping[str, str | None], *, record: Mapping[str, str | None] | None = None
+    ) -> None:
+        """Write the allowlisted campaign settings and await the controller's rollout.
+
+        Only under the public API mutation Lease, which the environment
+        placement gate holds while it's on. `record`, written to the Lease in
+        the same guarded patch as its renewal before the write, is what the
+        next holder's repair puts back if this run is killed.
+        """
+
+        for value in values.values():
+            if value is not None and value not in TEMPLATE_CAMPAIGN_ENV_VALUES:
+                raise ValueError(f"refusing template campaign env value {value!r}")
+        action = "a template campaign settings write"
+        ownership = self._held_public_api_lease(action)
+        annotations = (
+            {TEMPLATE_CAMPAIGN_ENV_ANNOTATION: json.dumps(dict(record), sort_keys=True)}
+            if record is not None
+            else None
+        )
+        self._renew_lease(ownership, action, annotations)
+        self._write_template_campaign_env(values, ownership=ownership)
+
+    def clear_template_campaign_env_record(self) -> None:
+        action = "clearing the template campaign settings record"
+        self._renew_lease(
+            self._held_public_api_lease(action), action, {TEMPLATE_CAMPAIGN_ENV_ANNOTATION: None}
+        )
+
+    def _write_template_campaign_env(
+        self, values: Mapping[str, str | None], *, ownership: _LeaseOwnership
+    ) -> None:
+        self._apply_renderer_env(
+            values,
+            allowed=TEMPLATE_CAMPAIGN_ENV_KEYS,
+            controller_first=True,
+            what="template campaign",
+            ownership=ownership,
+        )
 
     # --- node-ctl admission fence -------------------------------------------
 
@@ -4159,8 +5232,11 @@ ON CONFLICT (key_hash) DO NOTHING;
         _require_ok(result, "list the cluster's nodes")
         return _parse_nodes(result.stdout)
 
-    def nodes_carrying_label(self, key: str) -> list[str]:
-        result = self.kubectl("get", "nodes", "-l", _label_key(key), "-o", "name", timeout=15)
+    def nodes_carrying_label(self, key: str, value: str | None = None) -> list[str]:
+        if value is not None and not re.fullmatch(r"[A-Za-z0-9]([A-Za-z0-9._-]{0,61}[A-Za-z0-9])?", value):
+            raise ValueError(f"refusing label value {value!r}")
+        selector = _label_key(key) if value is None else f"{_label_key(key)}={value}"
+        result = self.kubectl("get", "nodes", "-l", selector, "-o", "name", timeout=15)
         _require_ok(result, f"list nodes carrying {key}")
         return sorted(_kube_node_name(line.split("/", 1)[-1]) for line in result.stdout.split() if line)
 
@@ -4178,14 +5254,23 @@ ON CONFLICT (key_hash) DO NOTHING;
         _require_ok(result, "read the sandbox pod")
         return _newest_pod_render(result.stdout)
 
-    def sandbox_pod_count(self) -> int:
+    def live_sandbox_pods(self) -> tuple[str, ...]:
         result = self.kubectl(
             "get", "pods", "-l", KIND_SANDBOX_POD_SELECTOR, "-o", "json", timeout=15,
             namespace=KIND_SANDBOX_NAMESPACE,
         )
-        _require_ok(result, "count sandbox pods")
+        _require_ok(result, "list live sandbox pods")
         items = json.loads(result.stdout or "{}").get("items", [])
-        return sum(1 for item in items if not (item.get("metadata") or {}).get("deletionTimestamp"))
+        identities = [
+            f"{metadata.get('name', '')}:{metadata.get('uid', '')}"
+            for item in items
+            if isinstance(item, dict)
+            and not (metadata := (item.get("metadata") or {})).get("deletionTimestamp")
+        ]
+        return tuple(sorted(identities))
+
+    def sandbox_pod_count(self) -> int:
+        return len(self.live_sandbox_pods())
 
     def native_create_sandbox(self, *, template: str, metadata: Mapping[str, str]) -> str:
         self._require_isolated_kind("native create")
@@ -4203,7 +5288,7 @@ ON CONFLICT (key_hash) DO NOTHING;
             data=body,
         )
         try:
-            with urlopen(request, timeout=30) as response:
+            with _URL_OPEN(request, timeout=30) as response:
                 payload = json.load(response)
         except HTTPError as error:
             raise RuntimeError(f"native create returned HTTP {error.code}") from None
@@ -4254,21 +5339,43 @@ ON CONFLICT (key_hash) DO NOTHING;
         body: dict[str, object] = {"name": name, "template_policy": "default"}
         if org_id is not None:
             body["org_id"] = _sql_uuid(org_id)
+        url = self.config.api_url.rstrip("/") + "/admin/api/v1/node-groups"
+        if urlsplit(url).scheme not in {"http", "https"}:
+            raise ValueError(f"refusing non-HTTP admin URL {url!r}")
         request = Request(
-            self.config.api_url.rstrip("/") + "/admin/api/v1/node-groups",
+            url,
             method="POST",
             headers={"Authorization": "Bearer " + self._admin_token(), "Content-Type": "application/json"},
             data=json.dumps(body).encode(),
         )
         try:
-            with urlopen(request, timeout=20) as response:
+            with _URL_OPEN(request, timeout=20) as response:
                 return int(response.status), response.read().decode(errors="replace")[:2_000]
         except HTTPError as error:
             return error.code, error.read(2_000).decode(errors="replace")
         except (URLError, OSError):
             raise RuntimeError("admin POST node-groups failed") from None
 
-    def worker_boundary_labels(self) -> dict[str, str | None]:
+    def try_delete_node_group(self, node_group_id: str) -> tuple[int, str]:
+        self._require_isolated_kind("admin node-group deletion")
+        gid = _sql_uuid(node_group_id)
+        url = self.config.api_url.rstrip("/") + f"/admin/api/v1/node-groups/{gid}"
+        if urlsplit(url).scheme not in {"http", "https"}:
+            raise ValueError(f"refusing non-HTTP admin URL {url!r}")
+        request = Request(
+            url,
+            method="DELETE",
+            headers={"Authorization": "Bearer " + self._admin_token()},
+        )
+        try:
+            with _URL_OPEN(request, timeout=20) as response:
+                return int(response.status), response.read().decode(errors="replace")[:2_000]
+        except HTTPError as error:
+            return error.code, error.read(2_000).decode(errors="replace")
+        except (URLError, OSError):
+            raise RuntimeError("admin DELETE node-groups failed") from None
+
+    def _worker_node_label_values(self, label_key: str) -> dict[str, str | None]:
         result = self.kubectl(
             "get", "nodes", "-l", KIND_WORKER_NODE_SELECTOR, "-o", "json", timeout=15,
         )
@@ -4277,19 +5384,93 @@ ON CONFLICT (key_hash) DO NOTHING;
         for item in json.loads(result.stdout or "{}").get("items", []):
             metadata = item.get("metadata", {})
             name = _kube_node_name(str(metadata.get("name", "")))
-            value = (metadata.get("labels") or {}).get(NODE_GROUP_BOUNDARY_LABEL)
+            value = (metadata.get("labels") or {}).get(label_key)
             labels[name] = value if isinstance(value, str) else None
         return labels
 
+    def worker_boundary_labels(self) -> dict[str, str | None]:
+        return self._worker_node_label_values(NODE_GROUP_BOUNDARY_LABEL)
+
+    def worker_service_readiness_labels(self) -> dict[str, str | None]:
+        return self._worker_node_label_values(NODE_SERVICES_READY_LABEL)
+
+    def set_worker_boundary_label(self, node_name: str, group_name: str | None) -> None:
+        self._require_isolated_kind("worker boundary label mutation")
+        node = _kube_node_name(node_name)
+        if group_name is not None and not re.fullmatch(r"[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?", group_name):
+            raise ValueError(f"refusing node group name {group_name!r}")
+        assignment = (
+            f"{NODE_GROUP_BOUNDARY_LABEL}-"
+            if group_name is None
+            else f"{NODE_GROUP_BOUNDARY_LABEL}={group_name}"
+        )
+        _require_ok(
+            self.kubectl("label", "node", node, assignment, "--overwrite", timeout=30),
+            f"set the boundary label on {node}",
+        )
+
     def restore_worker_boundary_labels(self, snapshot: Mapping[str, str | None]) -> None:
         self._require_isolated_kind("worker label restore")
+        errors: list[str] = []
         for node_name, value in snapshot.items():
             node = _kube_node_name(node_name)
-            assignment = f"{NODE_GROUP_BOUNDARY_LABEL}-" if value is None else f"{NODE_GROUP_BOUNDARY_LABEL}={value}"
-            _require_ok(
-                self.kubectl("label", "node", node, assignment, "--overwrite", timeout=30),
-                f"restore the boundary label on {node}",
+            if value is not None and value != "" and not re.fullmatch(
+                r"[A-Za-z0-9]([-._A-Za-z0-9]{0,61}[A-Za-z0-9])?", value
+            ):
+                errors.append(f"{node}: refusing label value {value!r}")
+                continue
+            assignment = (
+                f"{NODE_GROUP_BOUNDARY_LABEL}-"
+                if value is None
+                else f"{NODE_GROUP_BOUNDARY_LABEL}={value}"
             )
+            result = self.kubectl("label", "node", node, assignment, "--overwrite", timeout=30)
+            if result.returncode != 0:
+                errors.append(f"{node}: {result.detail() or '<no output>'}")
+        if errors:
+            raise SmokeConfigurationError("could not restore worker boundary labels: " + "; ".join(errors))
+
+    def worker_dedicated_taints(self) -> dict[str, str | None]:
+        result = self.kubectl(
+            "get", "nodes", "-l", KIND_WORKER_NODE_SELECTOR, "-o", "json", timeout=15,
+        )
+        _require_ok(result, "list worker dedicated-org taints")
+        taints: dict[str, str | None] = {}
+        for item in json.loads(result.stdout or "{}").get("items", []):
+            metadata = item.get("metadata") or {}
+            name = _kube_node_name(str(metadata.get("name", "")))
+            value: str | None = None
+            for taint in ((item.get("spec") or {}).get("taints") or []):
+                if isinstance(taint, dict) and taint.get("key") == DEDICATED_NODE_TAINT_KEY:
+                    raw_value = taint.get("value")
+                    value = raw_value if isinstance(raw_value, str) else ""
+                    break
+            taints[name] = value
+        return taints
+
+    def set_worker_dedicated_taint(self, node_name: str, org_id: str | None) -> None:
+        self._require_isolated_kind("worker dedicated-org taint mutation")
+        node = _kube_node_name(node_name)
+        if org_id is None:
+            result = self.kubectl(
+                "taint", "node", node, f"{DEDICATED_NODE_TAINT_KEY}-", timeout=30,
+            )
+            if result.returncode != 0 and "not found" in (result.stderr + result.stdout).lower():
+                return
+            _require_ok(result, f"clear the dedicated-org taint on {node}")
+            return
+        oid = _sql_uuid(org_id)
+        _require_ok(
+            self.kubectl(
+                "taint",
+                "node",
+                node,
+                f"{DEDICATED_NODE_TAINT_KEY}={oid}:NoSchedule",
+                "--overwrite",
+                timeout=30,
+            ),
+            f"set the dedicated-org taint on {node}",
+        )
 
     def _sandbox_pod_json(self, sandbox_id: str) -> dict[str, Any] | None:
         result = self.kubectl(
@@ -4297,28 +5478,11 @@ ON CONFLICT (key_hash) DO NOTHING;
             namespace=KIND_SANDBOX_NAMESPACE,
         )
         _require_ok(result, "read the sandbox pod")
-        items = json.loads(result.stdout or "{}").get("items", [])
-        return items[0] if items else None
+        return _newest_live_pod_item(result.stdout)
 
-    def sandbox_pod_node_group_terms(self, sandbox_id: str) -> list[str]:
+    def sandbox_pod_boundary(self, sandbox_id: str) -> SandboxPodBoundaryRender | None:
         pod = self._sandbox_pod_json(sandbox_id)
-        if pod is None:
-            return []
-        required = (
-            ((pod.get("spec") or {}).get("affinity") or {}).get("nodeAffinity") or {}
-        ).get("requiredDuringSchedulingIgnoredDuringExecution") or {}
-        values: set[str] = set()
-        for term in required.get("nodeSelectorTerms") or []:
-            for expression in term.get("matchExpressions") or []:
-                if expression.get("key") == NODE_GROUP_BOUNDARY_LABEL:
-                    values.update(str(v) for v in expression.get("values") or [])
-        return sorted(values)
-
-    def sandbox_pod_phase_and_node(self, sandbox_id: str) -> tuple[str | None, str | None]:
-        pod = self._sandbox_pod_json(sandbox_id)
-        if pod is None:
-            return None, None
-        return (pod.get("status") or {}).get("phase"), (pod.get("spec") or {}).get("nodeName")
+        return None if pod is None else _parse_pod_boundary_render(pod)
 
     def admin_org_id(self) -> str:
         """The managing org of the kind admin, read from the admin's own listing route."""
@@ -4379,6 +5543,112 @@ ON CONFLICT (key_hash) DO NOTHING;
             "await the object-store rollout",
         )
 
+    # --- node-local traffic faults (drain v2) -----------------------------------
+    #
+    # A REJECT or DROP rule in one Kind node's own netfilter, tagged so the
+    # unblock removes exactly what the block added: the node's pods and host
+    # processes lose the path, every other node keeps it.
+
+    def block_node_traffic(self, node_name: str, path: str) -> None:
+        self._require_isolated_kind("node traffic faults")
+        for rule in self._node_traffic_rules(node_name, path):
+            if self._docker_exec(node_name, "iptables", "-C", *rule).returncode != 0:
+                _require_ok(
+                    self._docker_exec(node_name, "iptables", "-I", *rule),
+                    f"block {path} on {node_name}",
+                )
+
+    def unblock_node_traffic(self, node_name: str, path: str) -> None:
+        self._require_isolated_kind("node traffic faults")
+        for rule in self._node_traffic_rules(node_name, path):
+            while self._docker_exec(node_name, "iptables", "-C", *rule).returncode == 0:
+                _require_ok(
+                    self._docker_exec(node_name, "iptables", "-D", *rule),
+                    f"unblock {path} on {node_name}",
+                )
+
+    def _node_traffic_rules(self, node_name: str, path: str) -> list[tuple[str, ...]]:
+        tag = ("-m", "comment", "--comment", f"space-smoke-{path}")
+        if path == NODE_TRAFFIC_OBJECT_STORE:
+            # The object store's pod, as the node's pods (FORWARD) and host
+            # processes (OUTPUT) reach it once its Service is translated.
+            listing = self.kubectl(
+                "get", "pods", "-l", KIND_OBJECT_STORE_POD_SELECTOR, "-o", "json", timeout=15
+            )
+            ips = [
+                str((item.get("status") or {}).get("podIP"))
+                for item in json.loads(_require_ok(listing, "list object-store pods") or "{}").get(
+                    "items", []
+                )
+                if (item.get("status") or {}).get("podIP")
+            ]
+            if not ips:
+                raise RuntimeError("the object store has no pod IP to block")
+            return [
+                (chain, "-d", ip, "-p", "tcp", *tag, "-j", "REJECT", "--reject-with", "tcp-reset")
+                for ip in ips
+                for chain in ("FORWARD", "OUTPUT")
+            ]
+        if path == NODE_TRAFFIC_NODE_API:
+            # node-api's host port, unanswered rather than refused: a node
+            # that is up but unreachable.
+            return [("INPUT", "-p", "tcp", "--dport", str(KIND_NODE_API_PORT), *tag, "-j", "DROP")]
+        raise ValueError(f"refusing unknown node traffic path {path!r}")
+
+    def scale_controller(self, replicas: int, *, timeout: float) -> int:
+        """Scale the cluster-controller Deployment and await it; the replicas it had."""
+
+        self._require_isolated_kind("cluster-controller scaling")
+        if not 0 <= replicas <= 2:
+            raise ValueError(f"refusing to scale the cluster-controller to {replicas} replicas")
+        ownership = self._retention_lease_ownership
+        if ownership is None:
+            raise SmokeConfigurationError(
+                "refusing a cluster-controller scale without the caller's live mutation Lease"
+            )
+        self._assert_lease_owned(ownership, "a cluster-controller scale")
+        previous = self.controller_replicas()
+        name = self._controller_deployment()
+        _require_ok(
+            self.kubectl("scale", f"deploy/{name}", f"--replicas={replicas}", timeout=30),
+            f"scale the cluster-controller to {replicas}",
+        )
+        if replicas == 0:
+            deadline = time.monotonic() + timeout
+            while self.controller_pods():
+                if time.monotonic() > deadline:
+                    raise RuntimeError(f"the cluster-controller pods outlived {timeout:.0f}s")
+                time.sleep(2)
+        else:
+            self._await_deployment_rollout(name, timeout=timeout)
+        return previous
+
+    def restart_controller(self, *, timeout: float) -> list[str]:
+        """Kill every cluster-controller pod at once and await its replacements; the killed pods' names."""
+
+        self._require_isolated_kind("cluster-controller restarts")
+        killed = [pod.name for pod in self.controller_pods() if not pod.deleting]
+        _require_ok(
+            self.kubectl(
+                "delete", "pod", "-l", KIND_CONTROLLER_SELECTOR, "--grace-period=1", "--wait=false",
+                timeout=60,
+            ),
+            "delete the cluster-controller pods",
+        )
+        replicas = self.controller_replicas()
+        deadline = time.monotonic() + timeout
+        while True:
+            pods = [pod for pod in self.controller_pods() if not pod.deleting]
+            fresh = [pod for pod in pods if pod.name not in killed and pod.ready]
+            if len(fresh) >= replicas and all(pod.name not in killed for pod in pods):
+                return killed
+            if time.monotonic() > deadline:
+                raise RuntimeError(
+                    f"the cluster-controller did not come back within {timeout:.0f}s "
+                    f"(killed {killed}, now {[(pod.name, pod.ready) for pod in pods]})"
+                )
+            time.sleep(2)
+
     def log_since_time(self) -> str:
         return (datetime.now(UTC) - timedelta(minutes=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -4396,7 +5666,7 @@ ON CONFLICT (key_hash) DO NOTHING;
             data=b"{}",
         )
         try:
-            with urlopen(request, timeout=20) as response:
+            with _URL_OPEN(request, timeout=20) as response:
                 payload = json.load(response)
         except HTTPError as error:
             raise RuntimeError(f"native :suspend returned HTTP {error.code}") from None
@@ -4421,7 +5691,7 @@ ON CONFLICT (key_hash) DO NOTHING;
             headers={"Authorization": "Bearer " + self._admin_token()},
         )
         try:
-            with urlopen(request, timeout=20) as response:
+            with _URL_OPEN(request, timeout=20) as response:
                 return json.load(response)
         except HTTPError as error:
             raise RuntimeError(f"native {method} /v1/{resource} returned HTTP {error.code}") from None
@@ -4602,7 +5872,7 @@ ON CONFLICT (key_hash) DO NOTHING;
             },
         )
         try:
-            with urlopen(request, timeout=20) as response:
+            with _URL_OPEN(request, timeout=20) as response:
                 payload = json.load(response)
         except HTTPError as error:
             if error.code == 404:
@@ -4621,18 +5891,25 @@ ON CONFLICT (key_hash) DO NOTHING;
         context_hash = hashlib.sha256(self.config.context.encode()).hexdigest()[:16]
         return f"space-smoke-public-api-{context_hash}"
 
-    def acquire_public_api_mutation(self) -> Callable[[], None]:
+    def acquire_public_api_mutation(
+        self, *, duration_seconds: int = RETENTION_MUTATION_LEASE_DURATION_SECONDS
+    ) -> Callable[[], None]:
         ownership = self._acquire_named_mutation_lease(
             self._public_api_lease_name(),
             "public API deployment mutation",
             repair=self._repair_recorded_limiter_faults,
+            duration_seconds=duration_seconds,
         )
         self._public_api_lease_ownership = ownership
+        self._redis_fault_clear_ready = False
 
         def release() -> None:
-            self._release_lease(ownership)
-            if self._public_api_lease_ownership is ownership:
-                self._public_api_lease_ownership = None
+            try:
+                self._release_lease(ownership)
+            finally:
+                if self._public_api_lease_ownership is ownership:
+                    self._public_api_lease_ownership = None
+                    self._redis_fault_clear_ready = False
 
         return release
 
@@ -4644,6 +5921,28 @@ ON CONFLICT (key_hash) DO NOTHING;
         # renews the Lease first, so a contender that lost the acquisition
         # never undoes the winner's fault.
         annotations = _lease_annotations(previous)
+        deferred_scheduler_error: Exception | None = None
+        recorded_paused_schedulers = annotations.get(PAUSED_SCHEDULER_ANNOTATION)
+        if isinstance(recorded_paused_schedulers, str) and recorded_paused_schedulers:
+            try:
+                validated_nodes = _recorded_paused_scheduler_nodes(recorded_paused_schedulers)
+                self._require_isolated_kind("orphaned paused kube-scheduler repairs")
+                self._renew_lease(ownership, "an orphaned paused kube-scheduler repair")
+                resumed, resume_errors = self._resume_kube_scheduler_processes(validated_nodes)
+                remaining = [node for node in validated_nodes if node not in set(resumed)]
+                updated_value = json.dumps(remaining) if remaining else None
+                if updated_value != recorded_paused_schedulers:
+                    self._renew_lease(
+                        ownership,
+                        "updating the paused kube-scheduler record",
+                        {PAUSED_SCHEDULER_ANNOTATION: updated_value},
+                    )
+                if resume_errors:
+                    deferred_scheduler_error = resume_errors[0]
+            except ScenarioTimedOut:
+                raise
+            except Exception as error:
+                deferred_scheduler_error = error
         recorded_replicas = annotations.get(REDIS_REPLICAS_ANNOTATION)
         if isinstance(recorded_replicas, str) and recorded_replicas:
             if not recorded_replicas.isdigit():
@@ -4654,9 +5953,27 @@ ON CONFLICT (key_hash) DO NOTHING;
             self._renew_lease(
                 ownership, "clearing the Redis record", {REDIS_REPLICAS_ANNOTATION: None}
             )
+        # The limiter env before the worker slot count, as a scenario's own
+        # unwind does: a worker repair that fails still leaves the API's slot
+        # check restored, and its record keeps later runs refusing to start.
         recorded_env = annotations.get(LIMITER_ENV_ANNOTATION)
         if isinstance(recorded_env, str) and recorded_env:
-            standing = _recorded_limiter_env(recorded_env)
+            try:
+                standing = _recorded_limiter_env(recorded_env)
+            except ValueError as error:
+                # A record a newer runner wrote, naming limiter keys this
+                # checkout doesn't know. The exact recovery goes in the error:
+                # a runner that knows the keys repairs it (restoring the env and
+                # clearing the record); clearing it by hand only unblocks this
+                # one and leaves the env as the aborted run set it.
+                raise ValueError(
+                    f"{error}. The limiter env record on Lease {ownership.name} was written "
+                    "by a newer smoke runner. Run any Kind scenario from a checkout that "
+                    "knows these keys to restore the env and clear the record, or clear "
+                    "the record by hand (the limiter env then stays as that run left it): "
+                    f"kubectl annotate lease {ownership.name} {LIMITER_ENV_ANNOTATION}- "
+                    f"-n {KIND_NAMESPACE} --context {self.config.context}"
+                ) from error
             self._renew_lease(ownership, "an orphaned limiter env repair")
             self._apply_public_api_env(
                 standing, "restore the limiter env a previous smoke Lease holder left", ownership
@@ -4664,14 +5981,177 @@ ON CONFLICT (key_hash) DO NOTHING;
             self._renew_lease(
                 ownership, "clearing the limiter env record", {LIMITER_ENV_ANNOTATION: None}
             )
+        recorded_slots = annotations.get(NETWORK_POOL_MAX_SLOTS_ANNOTATION)
+        if isinstance(recorded_slots, str) and recorded_slots:
+            standing_slots_env, standing_capacities = _recorded_network_pool_max_slots(recorded_slots)
+            self._renew_lease(ownership, "an orphaned worker network-slot setting repair")
+            try:
+                release_nm = self.acquire_worker_network_slots_mutation()
+                try:
+                    self._set_daemonset_env(
+                        {NODE_MANAGER_DAEMONSETS[0]: standing_slots_env},
+                        NODE_MANAGER,
+                        NETWORK_POOL_MAX_SLOTS_ENV,
+                        ownership=self._node_manager_lease_ownership,
+                        what="worker node-manager",
+                    )
+                    self._await_repaired_worker_network_slots(
+                        standing_slots_env, standing_capacities, timeout=120
+                    )
+                finally:
+                    release_nm()
+            except SmokeConfigurationError as error:
+                raise SmokeConfigurationError(
+                    f"could not put back the worker network-slot setting {standing_slots_env!r} an earlier run "
+                    f"recorded: {error}; the record stays on the Lease, so the next preflight retries the repair"
+                ) from error
+            after_slots_env = self.worker_network_pool_max_slots_env()
+            if after_slots_env != standing_slots_env:
+                raise SmokeConfigurationError(
+                    f"worker {NETWORK_POOL_MAX_SLOTS_ENV} reads {after_slots_env!r} after its repair, not the "
+                    f"recorded {standing_slots_env!r}"
+                )
+            self._renew_lease(
+                ownership,
+                "clearing the worker network-slot setting record",
+                {NETWORK_POOL_MAX_SLOTS_ANNOTATION: None},
+            )
+        # Before the gate: a run turns the gate on first and these second.
+        recorded_campaign = annotations.get(TEMPLATE_CAMPAIGN_ENV_ANNOTATION)
+        if isinstance(recorded_campaign, str) and recorded_campaign:
+            standing_campaign = _recorded_template_campaign_env(recorded_campaign)
+            self._renew_lease(ownership, "an orphaned template campaign settings repair")
+            try:
+                self._write_template_campaign_env(standing_campaign, ownership=ownership)
+            except SmokeConfigurationError as error:
+                raise SmokeConfigurationError(
+                    f"could not put back the template campaign settings {standing_campaign} an earlier run "
+                    f"recorded: {error}; the record stays on the Lease, so the next preflight retries the repair"
+                ) from error
+            after_campaign = self.template_campaign_env()
+            if after_campaign != standing_campaign:
+                raise SmokeConfigurationError(
+                    f"the template campaign settings read {after_campaign} after their repair, not the "
+                    f"recorded {standing_campaign}"
+                )
+            self._renew_lease(
+                ownership,
+                "clearing the template campaign settings record",
+                {TEMPLATE_CAMPAIGN_ENV_ANNOTATION: None},
+            )
+        recorded_gate = annotations.get(ENVIRONMENT_PLACEMENT_GATE_ANNOTATION)
+        if isinstance(recorded_gate, str) and recorded_gate:
+            standing_gate = _recorded_environment_placement_gate(recorded_gate)
+            if self._admin_api_deployment() is None:
+                # A Deployment that's gone carries no gate to put back; the
+                # targets that remain are still restored before the record goes.
+                standing_gate = {
+                    key: value for key, value in standing_gate.items() if not key.startswith("admin-api:")
+                }
+            self._renew_lease(ownership, "an orphaned environment placement gate repair")
+            try:
+                self._write_environment_placement_gate(standing_gate, api_first=True, ownership=ownership)
+            except SmokeConfigurationError as error:
+                raise SmokeConfigurationError(
+                    f"could not put back the environment placement gate {standing_gate} an earlier run "
+                    f"recorded: {error}; the record stays on the Lease, so the next preflight retries the repair"
+                ) from error
+            self.wait_public_api_ready(timeout=300)
+            after = {
+                key: value for key, value in self.environment_placement_env().items() if key in standing_gate
+            }
+            if after != standing_gate:
+                raise SmokeConfigurationError(
+                    f"the environment placement gate reads {after} after its repair, not the recorded {standing_gate}"
+                )
+            self._renew_lease(
+                ownership,
+                "clearing the environment placement gate record",
+                {ENVIRONMENT_PLACEMENT_GATE_ANNOTATION: None},
+            )
+        recorded_run_metadata = annotations.get(ORPHANED_RUN_METADATA_ANNOTATION)
+        if isinstance(recorded_run_metadata, str) and recorded_run_metadata:
+            entries = _recorded_orphaned_run_metadata(recorded_run_metadata)
+            self._require_isolated_kind("orphaned smoke sandbox metadata repairs")
+            self._renew_lease(ownership, "an orphaned smoke sandbox metadata repair")
+            self.wait_public_api_ready(timeout=180)
+            last_renew = time.monotonic()
+            remaining_entries: list[dict[str, str]] = []
+            repair_error: Exception | None = None
+            for entry in entries:
+                entry_deadline = time.monotonic() + 60.0
+                known_pending: set[str] = set()
+                converged = False
+                while time.monotonic() < entry_deadline:
+                    if time.monotonic() - last_renew >= 20.0:
+                        self._renew_lease(
+                            ownership, "continuing orphaned smoke sandbox metadata repair"
+                        )
+                        last_renew = time.monotonic()
+                    budget = entry_deadline - time.monotonic()
+                    if budget <= 0:
+                        break
+                    scan_ok = False
+                    try:
+                        matched = self.admin_force_delete_matching(entry, timeout=budget)
+                        known_pending.update(matched)
+                        scan_ok = True
+                    except ScenarioTimedOut:
+                        raise
+                    except Exception as error:  # noqa: BLE001 - retry until entry_deadline
+                        repair_error = error
+                        pending_from_err = getattr(error, "pending", None)
+                        if isinstance(pending_from_err, (list, tuple, set)):
+                            known_pending.update(
+                                sid for sid in pending_from_err if isinstance(sid, str) and sid
+                            )
+                    still_pending: set[str] = set()
+                    for sid in list(known_pending):
+                        budget = entry_deadline - time.monotonic()
+                        if budget <= 0:
+                            still_pending.add(sid)
+                            continue
+                        try:
+                            if not self.admin_force_delete_sandbox(sid, timeout=budget):
+                                still_pending.add(sid)
+                        except ScenarioTimedOut:
+                            raise
+                        except Exception as error:  # noqa: BLE001 - retry until entry_deadline
+                            repair_error = error
+                            still_pending.add(sid)
+                    known_pending = still_pending
+                    if scan_ok and not known_pending:
+                        converged = True
+                        break
+                    sleep_for = min(1.0, max(0.0, entry_deadline - time.monotonic()))
+                    if sleep_for > 0:
+                        time.sleep(sleep_for)
+                if not converged:
+                    remaining_entries.append(entry)
+            updated_metadata = json.dumps(remaining_entries) if remaining_entries else None
+            if updated_metadata != recorded_run_metadata:
+                self._renew_lease(
+                    ownership,
+                    "updating the orphaned smoke sandbox metadata record",
+                    {ORPHANED_RUN_METADATA_ANNOTATION: updated_metadata},
+                )
+            if remaining_entries:
+                detail = f": {repair_error}" if repair_error is not None else ""
+                raise SmokeConfigurationError(
+                    "could not confirm force-delete of every orphaned smoke sandbox "
+                    f"recorded on Lease {ownership.name}{detail}; the record stays on "
+                    "the Lease so the next preflight retries"
+                )
+        if deferred_scheduler_error is not None:
+            raise deferred_scheduler_error
 
     def repair_orphaned_limiter_faults(self) -> bool:
-        """Undo a limiter fault an earlier run left recorded, or refuse to proceed.
+        """Undo a limiter fault or gate an earlier run left recorded, or refuse to proceed.
 
-        Every Kind scenario runs this first: a run killed while Redis was down
-        or the caps were shrunk leaves its records on the public-API mutation
-        Lease, and only the three scenarios that take that Lease would repair
-        them. One Lease read when nothing is recorded. A recorded fault is
+        Every Kind scenario runs this first: a run killed while Redis was down,
+        the caps were shrunk or the environment placement gate was on leaves
+        its records on the public-API mutation Lease, and only the scenarios
+        that take that Lease would repair them. One Lease read when nothing is recorded. A recorded fault is
         repaired by acquiring the Lease, which is possible once it is released,
         expired or held by a holder proven dead; a live holder is a smoke
         mid-fault, and the caller must not run against it. True if a repair ran.
@@ -4689,14 +6169,24 @@ ON CONFLICT (key_hash) DO NOTHING;
             )
         document = _lease_document(observed.stdout)
         annotations = _lease_annotations(document)
-        if not any(annotations.get(key) for key in (LIMITER_ENV_ANNOTATION, REDIS_REPLICAS_ANNOTATION)):
+        recorded_keys = (
+            LIMITER_ENV_ANNOTATION,
+            REDIS_REPLICAS_ANNOTATION,
+            PAUSED_SCHEDULER_ANNOTATION,
+            ORPHANED_RUN_METADATA_ANNOTATION,
+            ENVIRONMENT_PLACEMENT_GATE_ANNOTATION,
+            TEMPLATE_CAMPAIGN_ENV_ANNOTATION,
+            NETWORK_POOL_MAX_SLOTS_ANNOTATION,
+        )
+        if not any(annotations.get(key) for key in recorded_keys):
             return False
         try:
             release = self.acquire_public_api_mutation()
         except SmokeConfigurationError as error:
             _, spec = _lease_parts(document)
             raise SmokeConfigurationError(
-                "refusing to run while the public API mutation Lease records a limiter fault "
+                "refusing to run while the public API mutation Lease records a limiter fault, "
+                "worker network-slot setting, environment placement gate, or template campaign settings "
                 f"(holder {spec.get('holderIdentity') or '<none>'}): {error}"
             ) from error
         release()
@@ -4764,7 +6254,7 @@ ON CONFLICT (key_hash) DO NOTHING;
         return ownership
 
     def _lease_annotation(self, ownership: _LeaseOwnership, key: str) -> str | None:
-        current = self.kubectl("get", "lease", ownership.name, "-o", "json")
+        current = self.kubectl("get", "lease", ownership.name, "-o", "json", timeout=15)
         _require_ok(current, f"read the {ownership.subject} Lease")
         value = _lease_annotations(_lease_document(current.stdout)).get(key)
         return value if isinstance(value, str) and value else None
@@ -4790,8 +6280,21 @@ ON CONFLICT (key_hash) DO NOTHING;
 
         return self._deployment_env_literals(self._public_api_deployment(), keys)
 
+    def public_api_has_env_from(self) -> bool:
+        result = self.kubectl(
+            "get", "deploy", self._public_api_deployment(), "-o",
+            "jsonpath={.spec.template.spec.containers[0].envFrom}", timeout=15,
+        )
+        return bool(json.loads(_require_ok(result, "read the public API envFrom") or "[]"))
+
     def _apply_public_api_env(
-        self, values: Mapping[str, str | None], action: str, ownership: _LeaseOwnership | None = None
+        self,
+        values: Mapping[str, str | None],
+        action: str,
+        ownership: _LeaseOwnership | None = None,
+        *,
+        rollout_timeout: float = 240,
+        shared_deadline: bool = False,
     ) -> None:
         _require_limiter_env_keys(values)
         self._require_isolated_kind("public API env override")
@@ -4807,7 +6310,9 @@ ON CONFLICT (key_hash) DO NOTHING;
                 self.kubectl("set", "env", f"deploy/{name}", "-c", container, *assignments, timeout=30),
                 action,
             )
-            self.wait_public_api_rollout(timeout=240)
+            self.wait_public_api_rollout(
+                timeout=rollout_timeout, shared_deadline=shared_deadline
+            )
 
     def set_public_api_env(self, overrides: Mapping[str, str]) -> None:
         from space_smoke.rate_limiters import LIMITER_ENV_KEYS
@@ -4825,11 +6330,23 @@ ON CONFLICT (key_hash) DO NOTHING;
         record: dict[str, str | None] = {}
         if self._lease_annotation(ownership, LIMITER_ENV_ANNOTATION) is None:
             standing = self.public_api_env(LIMITER_ENV_KEYS)
-            record[LIMITER_ENV_ANNOTATION] = json.dumps(standing, sort_keys=True)
+            recorded = json.dumps(standing, sort_keys=True)
+            # Refused here, before anything is written, if the orphan repair
+            # couldn't restore it: a run that died after the override would
+            # otherwise leave a record the next run refuses, and the
+            # overrides in place.
+            _recorded_limiter_env(recorded)
+            record[LIMITER_ENV_ANNOTATION] = recorded
         self._renew_lease(ownership, action, record)
         self._apply_public_api_env(overrides, "set the public API limiter env")
 
-    def restore_public_api_env(self, standing: Mapping[str, str | None]) -> None:
+    def restore_public_api_env(
+        self,
+        standing: Mapping[str, str | None],
+        *,
+        rollout_timeout: float = 240,
+        shared_deadline: bool = False,
+    ) -> None:
         """Put the standing env back, then clear its record; both only while the Lease is ours.
 
         A runner that lost its Lease refuses: the successor that took it over
@@ -4840,7 +6357,12 @@ ON CONFLICT (key_hash) DO NOTHING;
         action = "restoring the public API limiter env"
         ownership = self._held_public_api_lease(action)
         self._renew_lease(ownership, action)
-        self._apply_public_api_env(standing, "restore the public API limiter env")
+        self._apply_public_api_env(
+            standing,
+            "restore the public API limiter env",
+            rollout_timeout=rollout_timeout,
+            shared_deadline=shared_deadline,
+        )
         self._renew_lease(
             ownership, "clearing the limiter env record", {LIMITER_ENV_ANNOTATION: None}
         )
@@ -4861,6 +6383,236 @@ ON CONFLICT (key_hash) DO NOTHING;
                 raise RuntimeError(f"the public API did not report /readyz=200 within {timeout:g}s")
             time.sleep(1)
 
+    def activation_attribution_available(self) -> bool:
+        """Whether this build records the activating client on the sandbox row.
+
+        Reads `information_schema`, so it answers for the schema the running
+        API is actually against rather than for the source tree the bench was
+        built from -- the two can differ when a rollout is stale.
+        """
+
+        count = self._psql(
+            ACTIVATION_ATTRIBUTION_COLUMN_SQL,
+            action="probe for the activating-client column",
+        )
+        return count.strip() == "1"
+
+    def sandbox_activating_client(self, sandbox_id: str) -> str | None:
+        """The activating client recorded on the sandbox row, empty when unset.
+
+        `None` when there's no row, which an unset column must not read as.
+        """
+
+        value = self._psql(
+            SANDBOX_ACTIVATING_CLIENT_SQL.format(sandbox_id=_sql_uuid(sandbox_id)),
+            action="read the sandbox's activating client",
+        ).strip()
+        return value.removeprefix("row:") if value.startswith("row:") else None
+
+    def sandbox_lifecycle(self, sandbox_id: str) -> str | None:
+        """The lifecycle stored on the sandbox row, `None` when there's no row."""
+
+        value = self._psql(
+            SANDBOX_LIFECYCLE_SQL.format(sandbox_id=_sql_uuid(sandbox_id)),
+            action="read the sandbox's lifecycle",
+        ).strip()
+        return value.removeprefix("row:") if value.startswith("row:") else None
+
+    def sandbox_pod_client_ids(self, sandbox_id: str) -> list[str]:
+        """The activating-client label of each of the sandbox's live pods.
+
+        Live as the live cap counts them: terminal, deleting and
+        stopped-materialization pods are dropped, so an empty list can mean
+        the sandbox has only dead pods.
+
+        A pod carrying no such label contributes an empty string rather than
+        being dropped, so a caller can tell "no pod" from "a pod the API never
+        labelled" -- the second is the defect, and silently filtering it out
+        would make the verdict pass by having nothing to judge.
+        """
+
+        return [
+            str(((pod.get("metadata") or {}).get("labels") or {}).get(ACTIVATION_CLIENT_LABEL, ""))
+            for pod in self._live_sandbox_pods(sandbox_id)
+        ]
+
+    def sandbox_live_pod_phases(self, sandbox_id: str) -> list[str]:
+        """The phase of each of the sandbox's live pods, filtered as above."""
+
+        return [
+            str((pod.get("status") or {}).get("phase") or "")
+            for pod in self._live_sandbox_pods(sandbox_id)
+        ]
+
+    def _live_sandbox_pods(self, sandbox_id: str) -> list[Mapping[str, Any]]:
+        result = self.kubectl(
+            "get",
+            "pods",
+            "-l",
+            f"{SANDBOX_MANAGED_BY_SELECTOR},{SANDBOX_ID_LABEL}={_sql_uuid(sandbox_id)}",
+            "-o",
+            "json",
+            timeout=15,
+            namespace=KIND_SANDBOX_NAMESPACE,
+        )
+        _require_ok(result, "read the sandbox's live pods")
+        # Only the pods the live cap would count: a prior execution's pod that
+        # is terminating or terminal can predate the activation being judged,
+        # and its label or phase would misjudge a build that worked.
+        return [
+            pod
+            for pod in json.loads(result.stdout or "{}").get("items", [])
+            if _live_cap_counts_pod(pod)
+        ]
+
+    def live_client_sandboxes(self, client_id: str) -> list[str]:
+        """The client's live *sandboxes*, as the live cap counts them.
+
+        Not pod names, and not every pod: the cap's index maps a client-id
+        label to "the sandboxes that have at least one qualifying pod
+        carrying it: a sandbox or restore pod that's neither terminal nor
+        being deleted" (`client_live_pods.rs`). Two things follow, and both
+        are easy to get wrong in the direction that breaks a verdict:
+
+        * **Deduplicate by sandbox.** A wake is exactly the case that has a
+          restore pod and a sandbox pod at once, so counting pods would read
+          one capped sandbox as two and red a working cap.
+        * **Drop deleting pods.** The cap excludes them deliberately -- one
+          stuck terminating on a lost node must not hold its client's slot --
+          so counting them lets a leftover satisfy a verdict that is supposed
+          to prove something was placed. Terminal pods and stopped-
+          materialization checkpoint pods are dropped for the same reason.
+        """
+
+        if not CLIENT_LABEL_VALUE.fullmatch(client_id):
+            raise ValueError(
+                f"refusing invalid client_id label value {client_id!r}"
+            )
+        result = self.kubectl(
+            "get",
+            "pods",
+            "-l",
+            f"{SANDBOX_MANAGED_BY_SELECTOR},{ACTIVATION_CLIENT_LABEL}={client_id}",
+            "-o",
+            "json",
+            timeout=15,
+            namespace=KIND_SANDBOX_NAMESPACE,
+        )
+        _require_ok(result, "count the client's live sandboxes")
+        sandboxes: set[str] = set()
+        for pod in json.loads(result.stdout or "{}").get("items", []):
+            if not _live_cap_counts_pod(pod):
+                continue
+            sandbox_id = _live_cap_sandbox_id(pod)
+            if sandbox_id:
+                sandboxes.add(sandbox_id)
+        return sorted(sandboxes)
+
+    def sandbox_node_slots(self) -> dict[str, SandboxNodeSlots]:
+        """Per sandbox-pool node: advertised and allocatable network slots and bound sandbox pods.
+
+        Reads every node in `space.pplx.net/node-pool=sandbox` without copying
+        the API's start-eligibility filters: the scenario judges fullness from
+        the API's own slot-shortage 503 and checks that admitted sandboxes match
+        `status.allocatable`. `allocatable` never falls back to `capacity`, so a
+        kubelet status lag stays visible instead of reading as schedulable.
+
+        `used` counts non-terminating sandbox pods bound to the node, and
+        `terminating` counts deleting ones whose slot request kube-scheduler
+        still charges until the pod is gone.
+        """
+
+        nodes = self.kubectl(
+            "get", "nodes", "-l", KIND_SANDBOX_NODE_SELECTOR, "-o", "json", timeout=15
+        )
+        _require_ok(nodes, "read the sandbox nodes' network-slot capacity")
+        capacities: dict[str, tuple[int, int]] = {}
+        used_by_node: dict[str, int] = {}
+        terminating_by_node: dict[str, int] = {}
+        for node in json.loads(nodes.stdout or "{}").get("items", []):
+            name = (node.get("metadata") or {}).get("name") or ""
+            if not name:
+                continue
+            status = node.get("status") or {}
+            raw_capacity = str((status.get("capacity") or {}).get(SANDBOX_NETWORK_SLOTS_RESOURCE, "0"))
+            raw_allocatable = str((status.get("allocatable") or {}).get(SANDBOX_NETWORK_SLOTS_RESOURCE, "0"))
+            capacity = int(raw_capacity) if raw_capacity.isdigit() else 0
+            allocatable = int(raw_allocatable) if raw_allocatable.isdigit() else 0
+            capacities[name] = (capacity, allocatable)
+            used_by_node[name] = 0
+            terminating_by_node[name] = 0
+        pods = self.kubectl(
+            "get",
+            "pods",
+            "-l",
+            SANDBOX_MANAGED_BY_SELECTOR,
+            "-o",
+            "json",
+            timeout=15,
+            namespace=KIND_SANDBOX_NAMESPACE,
+        )
+        _require_ok(pods, "count the sandbox pods holding network slots")
+        for pod in json.loads(pods.stdout or "{}").get("items", []):
+            node_name = (pod.get("spec") or {}).get("nodeName") or ""
+            if node_name not in capacities:
+                continue
+            phase = (pod.get("status") or {}).get("phase")
+            if phase in ("Succeeded", "Failed"):
+                continue
+            requested = sum(
+                int(raw)
+                for container in (pod.get("spec") or {}).get("containers") or []
+                if (
+                    raw := str(
+                        ((container.get("resources") or {}).get("requests") or {}).get(
+                            SANDBOX_NETWORK_SLOTS_RESOURCE, "0"
+                        )
+                    )
+                ).isdigit()
+            )
+            if requested <= 0:
+                continue
+            if (pod.get("metadata") or {}).get("deletionTimestamp"):
+                terminating_by_node[node_name] += requested
+            else:
+                used_by_node[node_name] += requested
+        return {
+            name: SandboxNodeSlots(
+                capacity=capacity,
+                allocatable=allocatable,
+                used=used_by_node[name],
+                terminating=terminating_by_node[name],
+            )
+            for name, (capacity, allocatable) in capacities.items()
+        }
+
+    def unbound_sandbox_pods(self) -> list[str]:
+        """User sandbox pods no node has been bound to, deleting ones included.
+
+        `sandbox_node_slots` only counts pods bound to a node, so a pod still
+        waiting for a slot is invisible to it -- and that pod takes the next
+        slot to come free. Pool pods are left out: they're the warm pool's,
+        not a create's, and a pool kept short of slots stays unbound.
+        """
+
+        pods = self.kubectl(
+            "get",
+            "pods",
+            "-l",
+            f"{SANDBOX_MANAGED_BY_SELECTOR},!{POOL_ROLE_LABEL}",
+            "-o",
+            "json",
+            timeout=15,
+            namespace=KIND_SANDBOX_NAMESPACE,
+        )
+        _require_ok(pods, "list the unbound sandbox pods")
+        return sorted(
+            (pod.get("metadata") or {}).get("name") or ""
+            for pod in json.loads(pods.stdout or "{}").get("items", [])
+            if not (pod.get("spec") or {}).get("nodeName")
+            and (pod.get("status") or {}).get("phase") not in ("Succeeded", "Failed")
+        )
+
     def redis_replicas(self) -> int:
         previous = _require_ok(
             self.kubectl(
@@ -4875,9 +6627,10 @@ ON CONFLICT (key_hash) DO NOTHING;
 
         Every Kind API, admin API and cluster-controller replica runs its
         limiters against this store, so scaling it to zero is recorded on the
-        Lease first, where the next holder scales it back if this run does
-        not. A runner that lost its Lease refuses either way, so it cannot
-        undo or erase a successor's fault.
+        Lease first, and the record is cleared only once `wait_redis_rollout`
+        confirms the store is back, leaving it for the next holder if this run
+        does not finish recovery. A runner that lost its Lease refuses either
+        way, so it cannot undo or erase a successor's fault.
         """
 
         self._require_isolated_kind("Redis scaling")
@@ -4887,6 +6640,7 @@ ON CONFLICT (key_hash) DO NOTHING;
         ownership = self._held_public_api_lease(action)
         previous = self.redis_replicas()
         if replicas == 0:
+            self._redis_fault_clear_ready = False
             record: dict[str, str | None] = {}
             if self._lease_annotation(ownership, REDIS_REPLICAS_ANNOTATION) is None:
                 record[REDIS_REPLICAS_ANNOTATION] = str(previous)
@@ -4895,9 +6649,7 @@ ON CONFLICT (key_hash) DO NOTHING;
         else:
             self._renew_lease(ownership, action)
             self._scale_redis_deployment(replicas)
-            self._renew_lease(
-                ownership, "clearing the Redis record", {REDIS_REPLICAS_ANNOTATION: None}
-            )
+            self._redis_fault_clear_ready = True
         return previous
 
     def _scale_redis_deployment(self, replicas: int) -> None:
@@ -4942,14 +6694,433 @@ ON CONFLICT (key_hash) DO NOTHING;
                 raise RuntimeError("Redis endpoints did not drain after the pod left")
             time.sleep(1)
 
-    def wait_redis_rollout(self, *, timeout: float) -> None:
+    def wait_redis_rollout(self, *, timeout: float, shared_deadline: bool = False) -> None:
+        """Await the Redis rollout, then clear the Lease's Redis record if it was armed.
+
+        `shared_deadline=True` makes `timeout` a hard bound on the rollout and
+        the record clear together, for a caller whose own budget ends with it:
+        the rollout gets `timeout` less `REDIS_RECORD_CLEAR_SECONDS` when a
+        clear will follow, and the Lease read and patch get what is left. A
+        clear that runs out fails and leaves the record for the orphan repair.
+        Otherwise kubectl gets a grace period past its own `--timeout`, and
+        the clear its usual per-request timeouts.
+        """
+
+        if timeout <= 0:
+            raise RuntimeError(f"Redis rollout budget ({timeout:g}s) is already exhausted")
+        clearing = self._redis_fault_clear_ready and self._public_api_lease_ownership is not None
+        deadline: float | None = None
+        if shared_deadline:
+            deadline = time.monotonic() + timeout
+            process_timeout = timeout - (REDIS_RECORD_CLEAR_SECONDS if clearing else 0.0)
+            if process_timeout <= 0:
+                raise RuntimeError(
+                    f"Redis rollout budget ({timeout:g}s) leaves nothing past the record "
+                    f"clear's {REDIS_RECORD_CLEAR_SECONDS:g}s; the record stays for the repair"
+                )
+            rollout_seconds = max(1, math.ceil(process_timeout))
+        else:
+            rollout_seconds = max(1, math.ceil(timeout))
+            process_timeout = rollout_seconds + min(30.0, max(5.0, timeout * 0.25))
         _require_ok(
             self.kubectl(
-                "rollout", "status", f"deploy/{KIND_REDIS_DEPLOYMENT}",
-                f"--timeout={int(timeout)}s", timeout=timeout + 30,
+                "rollout",
+                "status",
+                f"deploy/{KIND_REDIS_DEPLOYMENT}",
+                f"--timeout={rollout_seconds}s",
+                timeout=process_timeout,
             ),
             "await the Redis rollout",
         )
+        if clearing:
+            ownership = self._held_public_api_lease("clearing the Redis record")
+            self._renew_lease(
+                ownership,
+                "clearing the Redis record",
+                {REDIS_REPLICAS_ANNOTATION: None},
+                deadline=deadline,
+            )
+            self._redis_fault_clear_ready = False
+
+    def control_plane_nodes(self) -> list[str]:
+        result = self.kubectl("get", "nodes", "-l", CONTROL_PLANE_LABEL, "-o", "name", timeout=15)
+        _require_ok(result, "list control-plane nodes")
+        return sorted(_kube_node_name(line.split("/", 1)[-1]) for line in result.stdout.split() if line)
+
+    def public_api_pod_names(self) -> list[str]:
+        name = self._public_api_deployment()
+        deployment = json.loads(
+            _require_ok(
+                self.kubectl("get", "deploy", name, "-o", "json", timeout=15),
+                f"read {name}",
+            )
+            or "{}"
+        )
+        match_labels = ((deployment.get("spec") or {}).get("selector") or {}).get("matchLabels") or {}
+        if not match_labels:
+            raise SmokeConfigurationError(f"{name} has no matchLabels selector to list its pods by")
+        selector = ",".join(f"{key}={value}" for key, value in sorted(match_labels.items()))
+        pods = json.loads(
+            _require_ok(
+                self.kubectl("get", "pods", "-l", selector, "-o", "json", timeout=15),
+                f"list {name} pods",
+            )
+            or "{}"
+        ).get("items", [])
+        names: list[str] = []
+        for pod in pods:
+            metadata = pod.get("metadata") or {}
+            if metadata.get("deletionTimestamp"):
+                continue
+            status = pod.get("status") or {}
+            if status.get("phase") != "Running":
+                continue
+            conditions = status.get("conditions") or []
+            if not any(
+                isinstance(condition, Mapping)
+                and condition.get("type") == "Ready"
+                and condition.get("status") == "True"
+                for condition in conditions
+            ):
+                continue
+            pod_name = metadata.get("name")
+            if isinstance(pod_name, str) and pod_name:
+                names.append(_kube_node_name(pod_name))
+        return sorted(names)
+
+    def _subprocess_env(self) -> dict[str, str] | None:
+        base_env = getattr(self.executor, "base_env", None)
+        if isinstance(base_env, Mapping) and base_env:
+            return dict(base_env)
+        if self.environment:
+            return dict(self.environment)
+        return None
+
+    def open_public_api_pod_forward(self, pod_name: str) -> tuple[str, Callable[[], None]]:
+        self._require_isolated_kind("public API pod port-forward")
+        validated_pod = _kube_node_name(pod_name)
+        command = [
+            "kubectl",
+            "port-forward",
+            "--address=127.0.0.1",
+            f"pod/{validated_pod}",
+            "0:8080",
+            "-n",
+            KIND_NAMESPACE,
+            "--context",
+            self.config.context,
+        ]
+        process: subprocess.Popen[str] | None = None
+        port_box: list[int | None] = [None]
+        output_lines: list[str] = []
+        ready = threading.Event()
+        reader: threading.Thread | None = None
+        closed = False
+        close_lock = threading.Lock()
+
+        def close() -> None:
+            nonlocal closed
+            with close_lock:
+                if closed:
+                    return
+                closed = True
+            if process is not None and process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait(timeout=5)
+            if reader is not None and reader.is_alive():
+                reader.join(timeout=5)
+            if process is not None and process.stdout is not None:
+                process.stdout.close()
+
+        def drain_output() -> None:
+            assert process is not None and process.stdout is not None
+            for line in process.stdout:
+                if len(output_lines) < 20:
+                    output_lines.append(line.rstrip())
+                if port_box[0] is None:
+                    match = re.search(r"Forwarding from 127\.0\.0\.1:(\d+)\s*->", line)
+                    if match is not None:
+                        port_box[0] = int(match.group(1))
+                        ready.set()
+            ready.set()
+
+        try:
+            process = subprocess.Popen(
+                command,
+                env=self._subprocess_env(),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+            )
+            reader = threading.Thread(
+                target=drain_output,
+                name=f"port-forward-{validated_pod}",
+                daemon=True,
+            )
+            reader.start()
+            if not ready.wait(timeout=15) or port_box[0] is None:
+                detail = "; ".join(output_lines) or "<no output>"
+                raise RuntimeError(
+                    f"kubectl port-forward to {validated_pod} did not bind within 15s: {detail}"
+                )
+        except BaseException:
+            close()
+            raise
+        return f"http://127.0.0.1:{port_box[0]}", close
+
+    def pause_kube_scheduler(self, nodes: Sequence[str]) -> None:
+        self._require_isolated_kind("kube-scheduler pause")
+        validated = [
+            self._kind_node_container(node)
+            for node in dict.fromkeys(_kube_node_name(node) for node in nodes)
+        ]
+        if not validated:
+            raise ValueError("refusing to pause kube-scheduler on an empty node list")
+        action = "pausing kube-scheduler"
+        ownership = self._held_public_api_lease(action)
+        existing_raw = self._lease_annotation(ownership, PAUSED_SCHEDULER_ANNOTATION)
+        existing = (
+            _recorded_paused_scheduler_nodes(existing_raw) if existing_raw is not None else []
+        )
+        merged = [
+            self._kind_node_container(node)
+            for node in dict.fromkeys([*existing, *validated])
+        ]
+        record: dict[str, str | None] = {}
+        if merged != existing:
+            record[PAUSED_SCHEDULER_ANNOTATION] = json.dumps(merged)
+        self._renew_lease(ownership, action, record)
+        for node in validated:
+            _require_ok(
+                self._docker_exec(node, "pkill", "-STOP", "-x", "kube-scheduler", timeout=15),
+                f"pause kube-scheduler on {node}",
+            )
+
+    def resume_kube_scheduler(self, nodes: Sequence[str]) -> None:
+        self._require_isolated_kind("kube-scheduler resume")
+        validated = list(dict.fromkeys(_kube_node_name(node) for node in nodes))
+        action = "resuming kube-scheduler"
+        ownership = self._held_public_api_lease(action)
+        existing_raw = self._lease_annotation(ownership, PAUSED_SCHEDULER_ANNOTATION)
+        existing = (
+            _recorded_paused_scheduler_nodes(existing_raw) if existing_raw is not None else []
+        )
+        self._renew_lease(ownership, action)
+        resumed, resume_errors = self._resume_kube_scheduler_processes(validated)
+        resumed_set = set(resumed)
+        remaining = [node for node in existing if node not in resumed_set]
+        updated_value = json.dumps(remaining) if remaining else None
+        if updated_value != existing_raw:
+            self._renew_lease(
+                ownership,
+                "updating the paused kube-scheduler record",
+                {PAUSED_SCHEDULER_ANNOTATION: updated_value},
+            )
+        if resume_errors:
+            raise resume_errors[0]
+
+    def record_orphaned_run_metadata(self, metadata: Mapping[str, str]) -> None:
+        self._require_isolated_kind("orphaned smoke sandbox metadata tracking")
+        normalized = _recorded_orphaned_run_metadata(json.dumps([dict(metadata)]))[0]
+        action = "recording orphaned smoke sandbox metadata"
+        ownership = self._held_public_api_lease(action)
+        existing_raw = self._lease_annotation(ownership, ORPHANED_RUN_METADATA_ANNOTATION)
+        existing = (
+            _recorded_orphaned_run_metadata(existing_raw)
+            if existing_raw is not None
+            else []
+        )
+        merged = _recorded_orphaned_run_metadata(json.dumps([*existing, normalized]))
+        record: dict[str, str | None] = {}
+        if merged != existing:
+            record[ORPHANED_RUN_METADATA_ANNOTATION] = json.dumps(merged)
+        self._renew_lease(ownership, action, record)
+
+    def clear_orphaned_run_metadata(self, metadata: Mapping[str, str]) -> None:
+        self._require_isolated_kind("orphaned smoke sandbox metadata tracking")
+        normalized = _recorded_orphaned_run_metadata(json.dumps([dict(metadata)]))[0]
+        target_sig = tuple(sorted(normalized.items()))
+        action = "clearing orphaned smoke sandbox metadata"
+        ownership = self._held_public_api_lease(action)
+        existing_raw = self._lease_annotation(ownership, ORPHANED_RUN_METADATA_ANNOTATION)
+        existing = (
+            _recorded_orphaned_run_metadata(existing_raw)
+            if existing_raw is not None
+            else []
+        )
+        remaining = [
+            entry for entry in existing if tuple(sorted(entry.items())) != target_sig
+        ]
+        updated_value = json.dumps(remaining) if remaining else None
+        if updated_value != existing_raw:
+            self._renew_lease(
+                ownership,
+                action,
+                {ORPHANED_RUN_METADATA_ANNOTATION: updated_value},
+            )
+
+    def _resume_kube_scheduler_processes(
+        self, nodes: Sequence[str]
+    ) -> tuple[list[str], list[Exception]]:
+        self._require_isolated_kind("kube-scheduler resume")
+        resumed: list[str] = []
+        errors: list[Exception] = []
+        for node in nodes:
+            try:
+                container = self._kind_node_container(node)
+                result = self._docker_exec(
+                    node, "pkill", "-CONT", "-x", "kube-scheduler", timeout=15
+                )
+                if result.returncode == 0:
+                    resumed.append(node)
+                    continue
+                if result.returncode != 1:
+                    _require_ok(result, f"resume kube-scheduler on {node}")
+                    resumed.append(node)
+                    continue
+                # `docker exec` also exits 1 on a paused/stopped container or
+                # daemon error, not only when `pkill` matched zero processes
+                # (kubelet restarting the static pod). Confirm the node
+                # container is running and unpaused, then check `pgrep`'s exact
+                # exit status so error statuses (`2`, `127`) never masquerade as
+                # "absent" and clear `PAUSED_SCHEDULER_ANNOTATION`.
+                inspect = self.executor.run(
+                    [
+                        "docker",
+                        "inspect",
+                        "-f",
+                        "{{.State.Running}} {{.State.Paused}}",
+                        container,
+                    ],
+                    timeout=15,
+                )
+                state = _require_ok(
+                    inspect, f"inspect Kind node container {container}"
+                ).strip()
+                if state != "true false":
+                    raise RuntimeError(
+                        f"cannot confirm kube-scheduler resumed on {node}: "
+                        f"container state is {state!r} "
+                        f"(pkill detail: {result.detail() or '<no output>'})"
+                    )
+                probe = self._docker_exec(
+                    node,
+                    "sh",
+                    "-c",
+                    'pgrep -x kube-scheduler >/dev/null; printf "rc=%d" "$?"',
+                    timeout=15,
+                )
+                probe_status = _require_ok(
+                    probe, f"check kube-scheduler process presence on {node}"
+                ).strip()
+                if probe_status == "rc=1":
+                    resumed.append(node)
+                    continue
+                if probe_status == "rc=0":
+                    _require_ok(
+                        self._docker_exec(
+                            node, "pkill", "-CONT", "-x", "kube-scheduler", timeout=15
+                        ),
+                        f"resume restarted kube-scheduler on {node}",
+                    )
+                    resumed.append(node)
+                    continue
+                raise RuntimeError(
+                    f"kube-scheduler presence check failed on {node} ({probe_status!r}): "
+                    f"{probe.detail() or '<no output>'}"
+                )
+            except (ScenarioTimedOut, SmokeConfigurationError):
+                raise
+            except Exception as error:  # noqa: BLE001 - try every node before reporting
+                errors.append(error)
+        return resumed, errors
+
+    def unscheduled_sandbox_pods(self) -> dict[str, str]:
+        result = self.kubectl(
+            "get",
+            "pods",
+            "-l",
+            SANDBOX_MANAGED_BY_SELECTOR,
+            "-o",
+            "json",
+            timeout=15,
+            namespace=KIND_SANDBOX_NAMESPACE,
+        )
+        _require_ok(result, "list sandbox pods for unscheduled backlog")
+        items = json.loads(result.stdout or "{}").get("items", [])
+        pods: dict[str, str] = {}
+        for item in items:
+            if not isinstance(item, Mapping) or not _is_unscheduled_backlog_pod(item):
+                continue
+            metadata = item.get("metadata") or {}
+            name = metadata.get("name")
+            if isinstance(name, str) and name:
+                labels = metadata.get("labels") or {}
+                sandbox_id = labels.get(SANDBOX_ID_LABEL)
+                pods[name] = sandbox_id if isinstance(sandbox_id, str) else ""
+        return dict(sorted(pods.items()))
+
+    def watch_managed_sandbox_pods(self) -> KubectlPodWatch:
+        selector = quote(SANDBOX_MANAGED_BY_SELECTOR, safe="")
+        path = f"/api/v1/namespaces/{KIND_SANDBOX_NAMESPACE}/pods?labelSelector={selector}"
+        listed = json.loads(
+            _require_ok(
+                self.kubectl("get", "--raw", path, timeout=15, namespace=KIND_SANDBOX_NAMESPACE),
+                "list managed sandbox pods to watch from",
+            )
+            or "{}"
+        )
+        resource_version = str((listed.get("metadata") or {}).get("resourceVersion") or "")
+        if not resource_version:
+            raise RuntimeError("the managed sandbox pod list carried no resourceVersion to watch from")
+        return KubectlPodWatch(
+            [
+                "kubectl",
+                "get",
+                "--raw",
+                f"{path}&watch=true&allowWatchBookmarks=true&resourceVersion={resource_version}&timeoutSeconds=3600",
+                "--context",
+                self.config.context,
+            ],
+            initial=[pod for pod in listed.get("items") or [] if isinstance(pod, dict)],
+            initial_resource_version=resource_version,
+            env=self._subprocess_env(),
+        )
+
+    def fence_managed_sandbox_pod_watch(self, pod_name: str) -> int:
+        self._require_isolated_kind("managed sandbox pod watch fence")
+        pod = _kube_pod_name(pod_name)
+        if not pod.startswith("space-sbx-"):
+            raise ValueError(f"refusing to annotate a pod that is not a sandbox execution pod: {pod}")
+        nonce = secrets.token_hex(8)
+        patched = json.loads(
+            _require_ok(
+                self.kubectl(
+                    "annotate",
+                    "pod",
+                    pod,
+                    f"space.pplx.net/smoke-watch-fence={nonce}",
+                    "--overwrite",
+                    "-o",
+                    "json",
+                    timeout=15,
+                    namespace=KIND_SANDBOX_NAMESPACE,
+                ),
+                f"annotate {pod} to fence managed sandbox pod watch",
+            )
+            or "{}"
+        )
+        rv_raw = str((patched.get("metadata") or {}).get("resourceVersion") or "")
+        if not rv_raw.isdigit():
+            raise RuntimeError(
+                f"annotating {pod} returned non-integer resourceVersion {rv_raw!r}"
+            )
+        return int(rv_raw)
 
     # --- admin console ---------------------------------------------------------
     #
@@ -5004,31 +7175,52 @@ ON CONFLICT (key_hash) DO NOTHING;
         body: Mapping[str, object] | None = None,
         *,
         idempotency_key: str | None = None,
+        if_match: int | None = None,
+        timeout: float | None = None,
     ) -> ConsoleApiResponse:
         self._require_isolated_kind("admin console scenarios")
         if not path.startswith(("/admin/api/v1/", "/auth/v1/")):
             raise ValueError(f"the console API is /admin/api/v1 and /auth/v1, not {path}")
+        deadline = None if timeout is None else time.monotonic() + timeout
         token = self._console_token
         if token is None:
-            token = self._admin_token()
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise SmokeConfigurationError(f"console API {method} {path.split('?', 1)[0]} timed out")
+                token = self._admin_token(timeout=remaining)
+            else:
+                token = self._admin_token()
             self._console_token = token
         headers = {"Authorization": "Bearer " + token}
         if body is not None:
             headers["Content-Type"] = "application/json"
         if idempotency_key is not None:
             headers["Idempotency-Key"] = idempotency_key
+        if if_match is not None:
+            headers["If-Match"] = str(int(if_match))
         request = Request(
             self.config.api_url.rstrip("/") + path,
             method=method,
             headers=headers,
             data=None if body is None else json.dumps(body).encode(),
         )
+        request_timeout = 30.0
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise SmokeConfigurationError(f"console API {method} {path.split('?', 1)[0]} timed out")
+            request_timeout = min(request_timeout, remaining)
         try:
-            with urlopen(request, timeout=30) as response:
-                status, raw = int(response.status), response.read()
-        except HTTPError as error:
-            with error:
-                status, raw = error.code, error.read()
+            try:
+                response = _open_with_deadline(
+                    request, timeout=request_timeout, deadline=deadline
+                )
+            except HTTPError as error:
+                response = error
+            with response:
+                status = int(response.code if isinstance(response, HTTPError) else response.status)
+                raw = cast(bytes, response.read())
         except (OSError, HTTPException):
             # Authentication and transport exceptions may contain the token.
             raise SmokeConfigurationError(f"console API {method} {path.split('?', 1)[0]} failed") from None
@@ -5038,9 +7230,197 @@ ON CONFLICT (key_hash) DO NOTHING;
             parsed = raw.decode(errors="replace")[:500]
         return ConsoleApiResponse(status, parsed)
 
+    # --- late probe cleanup ---------------------------------------------------
+    #
+    # A limiter probe's create can answer after the sweep moved past it, and
+    # after teardown deleted the run's ECW key, so the late reap goes through
+    # the admin API with the bench's admin bearer instead.
+
+    def admin_force_delete_sandbox(
+        self, sandbox_id: str, *, timeout: float | None = None
+    ) -> bool:
+        """Drive the admin `:force-delete` of one sandbox; whether it's done.
+
+        Done is a sandbox already gone or a delete operation that succeeded;
+        a queued or running one answers `False` for the caller to poll again.
+        The admin route queues another delete for each new idempotency key:
+        unlike the ECW DELETE it doesn't join one already active. So one key
+        per sandbox is reserved before the first POST and shared by every
+        caller and by a retry whose reply was lost, which the route answers
+        with the operation already queued under it. Only an operation that
+        ended failed, canceled or expired gets a fresh key and a new delete.
+        """
+
+        deadline = None if timeout is None else time.monotonic() + timeout
+
+        def call_console(
+            method: str, path: str, *, idempotency_key: str | None = None
+        ) -> ConsoleApiResponse:
+            if deadline is None:
+                return self.console_api(method, path, idempotency_key=idempotency_key)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise SmokeConfigurationError(f"admin force-delete timed out on {method} {path}")
+            return self.console_api(
+                method, path, idempotency_key=idempotency_key, timeout=remaining
+            )
+
+        target = _sql_uuid(sandbox_id.removeprefix("sbx_"))
+        with self._late_reap_lock:
+            entry = self._late_reap_deletes.setdefault(
+                target, {"key": str(uuid.uuid4()), "operation": ""}
+            )
+            operation = entry["operation"]
+        if operation:
+            answer = call_console(
+                "GET", f"/admin/api/v1/operations/{quote(operation, safe='')}"
+            )
+            state = answer.body.get("state") if isinstance(answer.body, dict) else None
+            terminal_error_code = (
+                answer.body.get("terminal_error_code")
+                if isinstance(answer.body, dict)
+                else None
+            )
+            if answer.status == 200 and (
+                state == "succeeded"
+                or (state == "failed" and terminal_error_code == "not_found")
+            ):
+                # Kept: a later call answers done from it instead of reserving
+                # a fresh key and queueing a delete the row may not reflect yet;
+                # `:force-delete` on an already-deleted row queues an operation
+                # that fails with `terminal_error_code == "not_found"`.
+                return True
+            if answer.status == 200 and state in ("queued", "running"):
+                return False
+            if answer.status == 200 and state in ("failed", "canceled", "expired"):
+                with self._late_reap_lock:
+                    if self._late_reap_deletes.get(target) is entry:
+                        entry = {"key": str(uuid.uuid4()), "operation": ""}
+                        self._late_reap_deletes[target] = entry
+                    else:
+                        entry = self._late_reap_deletes.setdefault(
+                            target, {"key": str(uuid.uuid4()), "operation": ""}
+                        )
+            elif answer.status != 404:
+                raise SmokeConfigurationError(
+                    f"admin operation read answered HTTP {answer.status}"
+                )
+        answer = call_console(
+            "POST",
+            f"/admin/api/v1/sandboxes/{target}:force-delete",
+            idempotency_key=entry["key"],
+        )
+        if answer.status == 404:
+            with self._late_reap_lock:
+                self._late_reap_deletes.pop(target, None)
+            return True
+        if answer.status not in (200, 202):
+            raise SmokeConfigurationError(f"admin force-delete answered HTTP {answer.status}")
+        operation_id = answer.body.get("operation_id") if isinstance(answer.body, dict) else None
+        if isinstance(operation_id, str) and operation_id:
+            with self._late_reap_lock:
+                entry["operation"] = operation_id
+        return False
+
+    def admin_force_delete_matching(
+        self,
+        metadata: Mapping[str, str],
+        *,
+        max_pages: int = 20,
+        timeout: float | None = None,
+    ) -> list[str]:
+        """Force-delete every live sandbox whose metadata holds each pair, and
+        return those whose delete is queued but not yet confirmed done.
+
+        The admin list has no metadata filter, so each page is matched here, as
+        the ECW list's JSONB containment would: every given key, string-equal.
+        Every match is attempted, including those found before a page failed;
+        an incomplete scan, else the first delete failure, is raised after as
+        `AdminReapIncomplete`, carrying the ids still pending.
+        """
+
+        deadline = None if timeout is None else time.monotonic() + timeout
+        matched: list[str] = []
+        scan_error: SmokeConfigurationError | None = None
+        cursor = ""
+        try:
+            for _ in range(max_pages):
+                query = urlencode({"cursor": cursor, "limit": 1000})
+                if deadline is None:
+                    answer = self.console_api("GET", f"/admin/api/v1/sandboxes?{query}")
+                else:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise SmokeConfigurationError("admin sandbox list timed out")
+                    answer = self.console_api(
+                        "GET", f"/admin/api/v1/sandboxes?{query}", timeout=remaining
+                    )
+                if answer.status != 200 or not isinstance(answer.body, dict):
+                    raise SmokeConfigurationError(
+                        f"admin sandbox list answered HTTP {answer.status}"
+                    )
+                for row in answer.body.get("sandboxes") or []:
+                    if not isinstance(row, dict) or row.get("status") == "deleted":
+                        continue
+                    stored = row.get("metadata")
+                    if isinstance(stored, dict) and all(
+                        stored.get(key) == value for key, value in metadata.items()
+                    ):
+                        matched.append(str(row["id"]))
+                next_cursor = answer.body.get("next_cursor")
+                if not isinstance(next_cursor, str) or not next_cursor:
+                    break
+                cursor = next_cursor
+            else:
+                raise SmokeConfigurationError(
+                    f"admin sandbox list ran past {max_pages} pages while matching run metadata"
+                )
+        except SmokeConfigurationError as error:
+            # The pages already read still name sandboxes of this run: delete
+            # those before reporting, or a page that keeps failing would keep
+            # them alive across every rescan.
+            scan_error = error
+        # Every match is attempted before a failure is reported: one sandbox
+        # whose delete keeps failing must not keep the rest alive. A row whose
+        # delete went through stops matching once it reads deleted, so a
+        # rescan retries only what is still live.
+        first_error: Exception | None = None
+        pending: list[str] = []
+        for index, sandbox_id in enumerate(matched):
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    pending.extend(matched[index:])
+                    first_error = first_error or SmokeConfigurationError(
+                        "admin matched force-delete timed out"
+                    )
+                    break
+            try:
+                done = (
+                    self.admin_force_delete_sandbox(sandbox_id)
+                    if deadline is None
+                    else self.admin_force_delete_sandbox(sandbox_id, timeout=remaining)
+                )
+                if not done:
+                    pending.append(sandbox_id)
+            except Exception as error:  # noqa: BLE001 - finish the other deletes first
+                # Its outcome is unknown, and its reserved key makes a retry safe.
+                pending.append(sandbox_id)
+                first_error = first_error or error
+        # Either failure carries what is still pending, so the caller polls the
+        # deletes this call queued even though it raised.
+        if scan_error is not None:
+            raise AdminReapIncomplete(
+                f"run-metadata scan incomplete after {len(matched)} match(es): {scan_error}",
+                pending,
+            ) from scan_error
+        if first_error is not None:
+            raise AdminReapIncomplete(f"a matched delete failed: {first_error}", pending) from first_error
+        return pending
+
     # --- node drain ----------------------------------------------------------
 
-    def _admin_token(self) -> str:
+    def _admin_token(self, *, timeout: float | None = None) -> str:
         """The kind admin bearer: the CI token file, else the seeded root@local login."""
 
         token_file = self.environment.get("SPACE_SMOKE_KIND_ADMIN_TOKEN_FILE")
@@ -5060,22 +7440,44 @@ ON CONFLICT (key_hash) DO NOTHING;
             headers={"Content-Type": "application/json"},
             method="POST",
         )
+        if timeout is not None and timeout <= 0:
+            raise SmokeConfigurationError("kind admin login timed out")
+        login_timeout = 15.0 if timeout is None else min(15.0, timeout)
+        login_deadline = None if timeout is None else time.monotonic() + login_timeout
         try:
-            with urlopen(request, timeout=15) as response:
-                token = json.load(response).get("token")
-        except (HTTPError, URLError, OSError, ValueError):
+            with _open_with_deadline(
+                request, timeout=login_timeout, deadline=login_deadline
+            ) as response:
+                raw = cast(bytes, response.read())
+            payload = json.loads(raw)
+        except (HTTPError, URLError, OSError, HTTPException, ValueError):
             raise SmokeConfigurationError("kind admin login failed") from None
+        token = payload.get("token") if isinstance(payload, dict) else None
         if not isinstance(token, str) or not token:
             raise SmokeConfigurationError("kind admin login returned no token")
         return token
 
-    def _admin(
-        self, method: str, resource: str, *, expect: Collection[int], body: Any = None
-    ) -> Any:
-        self._require_isolated_kind("admin node operations")
+    def _admin_request(
+        self,
+        method: str,
+        resource: str,
+        *,
+        body: Any = None,
+        idempotency_key: str | None = None,
+        timeout: float = 20,
+    ) -> tuple[int, Any, bytes]:
+        """`method /admin/api/v1/<resource>` on the isolated Kind API: its
+        status, headers and body, whatever the status. The opener bypasses
+        proxies and refuses redirects, so the admin bearer goes only to the
+        loopback API; a redirect is answered as its 3xx. A failed transport
+        raises."""
+
+        self._require_isolated_kind("admin API calls")
         headers = {"Authorization": "Bearer " + self._admin_token()}
         if body is not None:
             headers["Content-Type"] = "application/json"
+        if idempotency_key is not None:
+            headers["Idempotency-Key"] = idempotency_key
         request = Request(
             self.config.api_url.rstrip("/") + "/admin/api/v1/" + resource,
             method=method,
@@ -5083,14 +7485,37 @@ ON CONFLICT (key_hash) DO NOTHING;
             data=None if body is None else json.dumps(body).encode(),
         )
         try:
-            with urlopen(request, timeout=20) as response:
-                if response.status not in expect:
-                    raise RuntimeError(f"admin {method} {resource} returned HTTP {response.status}")
-                raw = response.read()
+            with _URL_OPEN(request, timeout=timeout) as response:
+                return int(response.status), response.headers, response.read()
         except HTTPError as error:
-            raise RuntimeError(f"admin {method} {resource} returned HTTP {error.code}") from None
+            with error:
+                return int(error.code), error.headers, error.read()
         except (URLError, OSError):
             raise RuntimeError(f"admin {method} {resource} failed") from None
+
+    def _admin_answer(
+        self,
+        method: str,
+        resource: str,
+        *,
+        body: Any = None,
+        idempotency_key: str | None = None,
+        timeout: float = 20,
+    ) -> CallAnswer:
+        """An admin call answered as it came, for a caller that judges it."""
+
+        return _call_answer(
+            *self._admin_request(
+                method, resource, body=body, idempotency_key=idempotency_key, timeout=timeout
+            )
+        )
+
+    def _admin(
+        self, method: str, resource: str, *, expect: Collection[int], body: Any = None, timeout: float = 20
+    ) -> Any:
+        status, _, raw = self._admin_request(method, resource, body=body, timeout=timeout)
+        if status not in expect:
+            raise RuntimeError(f"admin {method} {resource} returned HTTP {status}")
         return json.loads(raw) if raw else None
 
     def admin_nodes(self) -> list[AdminNodeView]:
@@ -5104,6 +7529,8 @@ ON CONFLICT (key_hash) DO NOTHING;
             active = item.get("sandboxes_active")
             phase = item.get("drain_phase")
             mode = item.get("drain_mode")
+            engine = item.get("drain_engine")
+            group_id = item.get("node_group_id")
             nodes.append(
                 AdminNodeView(
                     id=str(item.get("id", "")),
@@ -5111,6 +7538,13 @@ ON CONFLICT (key_hash) DO NOTHING;
                     drain_phase=phase if isinstance(phase, str) else None,
                     drain_mode=mode if isinstance(mode, str) else None,
                     sandboxes_active=active if isinstance(active, int) else None,
+                    drain_last_error=(
+                        item["drain_last_error"]
+                        if isinstance(item.get("drain_last_error"), str)
+                        else None
+                    ),
+                    drain_engine=engine if isinstance(engine, str) else None,
+                    node_group_id=group_id if isinstance(group_id, str) and group_id else None,
                 )
             )
         return nodes
@@ -5128,6 +7562,146 @@ ON CONFLICT (key_hash) DO NOTHING;
 
     def undrain_node(self, node_id: str) -> None:
         self._admin("POST", f"nodes/{quote(_sql_uuid(node_id), safe='')}:undrain", expect=(200, 202))
+
+    def drain_node_v2(self, node_id: str, *, hold_seconds: int) -> None:
+        if not 0 <= hold_seconds <= 86400:
+            raise ValueError(f"refusing a drain hold of {hold_seconds}s")
+        self._admin(
+            "POST",
+            f"nodes/{quote(_sql_uuid(node_id), safe='')}:drain",
+            expect=(200, 202),
+            body={"engine": "v2", DRAIN_HOLD_FIELD: hold_seconds},
+        )
+
+    def drain_node_answer(self, node_id: str, body: Mapping[str, object]) -> CallAnswer:
+        return self._admin_answer(
+            "POST", f"nodes/{quote(_sql_uuid(node_id), safe='')}:drain", body=dict(body)
+        )
+
+    def force_upload_answer(self, node_id: str) -> CallAnswer:
+        return self._admin_answer(
+            "POST", f"nodes/{quote(_sql_uuid(node_id), safe='')}:force-upload-local-snapshots"
+        )
+
+    _ADMIN_SANDBOX_ACTIONS = frozenset({"stop", "kill"})
+
+    def admin_sandbox_action_answer(self, sandbox_id: str, action: str) -> CallAnswer:
+        if action not in self._ADMIN_SANDBOX_ACTIONS:
+            raise ValueError(f"unsupported admin sandbox action {action!r}")
+        return self._admin_answer(
+            "POST",
+            f"sandboxes/sbx_{_sql_uuid(sandbox_id.removeprefix('sbx_'))}:force-{action}",
+            idempotency_key=f"space-smoke-force-{action}-{secrets.token_hex(8)}",
+        )
+
+    def admin_operation(self, operation_id: str) -> dict[str, Any]:
+        payload = self._admin("GET", f"operations/{quote(operation_id, safe='')}", expect=(200,))
+        if not isinstance(payload, dict):
+            raise RuntimeError("the admin operation response was not an object")
+        return payload
+
+    def admin_node_drain(self, node_id: str) -> dict[str, Any] | None:
+        node = self._admin("GET", f"nodes/{quote(_sql_uuid(node_id), safe='')}", expect=(200,))
+        if not isinstance(node, dict):
+            raise RuntimeError("the admin node response was not an object")
+        view = node.get(DRAIN_VIEW_FIELD)
+        return view if isinstance(view, dict) else None
+
+    def drain_started_at(self, node_id: str) -> int | None:
+        out = self._psql(
+            "SELECT COALESCE(floor(extract(epoch FROM drain_started_at))::bigint::text, '')"
+            f" FROM nodes WHERE id = '{_sql_uuid(node_id)}';",
+            action="read the node's drain_started_at",
+        ).strip()
+        return int(out) if out else None
+
+    def drain_v2_status(self, node_id: str) -> DrainV2Status | None:
+        row = self._psql(
+            "SELECT COALESCE(drain_engine, ''), COALESCE(drain_status::TEXT, '') "
+            f"FROM nodes WHERE id = '{_sql_uuid(node_id)}'",
+            action="read the node's v2 drain columns",
+        )
+        if not row:
+            return None
+        engine, _, status = row.partition("|")
+        return DrainV2Status(
+            engine=engine.strip() or None,
+            status=json.loads(status) if status.strip() else None,
+        )
+
+    def terminate_node(self, node_id: str) -> int:
+        return self._admin_answer(
+            "POST", f"nodes/{quote(_sql_uuid(node_id), safe='')}:terminate"
+        ).status
+
+    def drain_v2_preview(self, node_id: str) -> dict[str, Any]:
+        resource = f"nodes/{quote(_sql_uuid(node_id), safe='')}/drain-v2-preview"
+        # The API bounds a preview at 60 s once it has authorized the caller,
+        # its reads and the node call together; wait longer, so its own
+        # answer arrives first. A node busy with another drain call is
+        # contention, not an answer: ask again after its `Retry-After`.
+        give_up_at = time.monotonic() + PREVIEW_BUSY_RETRY_SECONDS
+        while True:
+            status, headers, raw = self._admin_request("GET", resource, timeout=75)
+            if status < 300:
+                try:
+                    body = json.loads(raw or b"null")
+                except ValueError:
+                    body = None
+                if not isinstance(body, dict):
+                    raise RuntimeError("the admin drain preview was not an object")
+                return body
+            detail = raw[:2000].decode(errors="replace")
+            retry_after = _preview_busy_retry_after(status, headers, detail)
+            if retry_after is not None and time.monotonic() + retry_after < give_up_at:
+                time.sleep(retry_after)
+                continue
+            try:
+                reason = json.loads(raw or b"null").get("reason")
+            except (ValueError, AttributeError):
+                reason = None
+            raise DrainPreviewRefused(status, reason if isinstance(reason, str) else None, detail)
+
+    def plant_orphan_cache_dir(self, node_name: str, sandbox_id: str) -> str:
+        path = f"{SANDBOX_CACHE_ROOT}/{uuid.UUID(sandbox_id)}"
+        _require_ok(
+            self._docker_exec(node_name, "mkdir", path),
+            f"plant an orphan cache directory on {node_name}",
+        )
+        return path
+
+    def remove_orphan_cache_dir(self, node_name: str, sandbox_id: str) -> None:
+        canonical = str(uuid.UUID(sandbox_id))
+        # sandbox-manager's inventory makes a quarantined row of a cache
+        # directory no row owns; that row is the plant's as well. Refused for
+        # an id the cluster knows, which no planted one is.
+        if self.node_sandbox_state(node_name, canonical) is not None:
+            if self._psql(
+                SANDBOX_LIVE_SQL.format(sandbox_id=canonical), action="probe sandbox liveness"
+            ).strip():
+                raise SmokeConfigurationError(
+                    f"sandbox {canonical} exists on the cluster; its row on {node_name} is not a plant's"
+                )
+            _require_ok(
+                self._node_shell_exec(
+                    node_name, f"space-sbxmgr delete --blocking {canonical}", timeout=180
+                ),
+                f"delete the planted sandbox's quarantined row on {node_name}",
+            )
+        path = shlex.quote(f"{SANDBOX_CACHE_ROOT}/{canonical}")
+        # `rmdir`: only the empty directory the plant made, never a real one.
+        _require_ok(
+            self._docker_exec(node_name, "sh", "-c", f"test ! -e {path} || rmdir {path}"),
+            f"remove the planted cache directory on {node_name}",
+        )
+
+    def node_tombstoned(self, node_id: str) -> bool:
+        out = self._psql(
+            "SELECT count(*) FROM node_k8s_tombstones"
+            f" WHERE node_id = '{_sql_uuid(node_id)}';",
+            action="read the node's tombstone",
+        )
+        return out.strip() != "0"
 
     def set_drain_keep(self, node_name: str, value: str) -> None:
         self._require_isolated_kind("drain-keep override")
@@ -5160,6 +7734,19 @@ ON CONFLICT (key_hash) DO NOTHING;
         node = _kube_node_name(node_name)
         return self.kubectl("get", "node", node, "-o", "name", timeout=15).returncode == 0
 
+    def sandbox_placements(self, sandbox_ids: Sequence[str]) -> dict[str, tuple[str, str | None]]:
+        rows = self._psql(
+            "SELECT id, lifecycle, coalesce(active_node_id::text, '') FROM sandboxes"
+            f" WHERE id IN ({_sql_uuid_list(sandbox_ids)});\n",
+            action="read the sandboxes' lifecycles and nodes",
+        )
+        placements: dict[str, tuple[str, str | None]] = {}
+        for line in rows.splitlines():
+            if line.strip():
+                sandbox_id, lifecycle, node = (part.strip() for part in line.split("|", 2))
+                placements[sandbox_id] = (lifecycle, node or None)
+        return placements
+
     def sandbox_residency(self, sandbox_id: str) -> SandboxResidency:
         row = self._psql(
             SANDBOX_RESIDENCY_SQL.format(sandbox_id=_sql_uuid(sandbox_id)),
@@ -5169,6 +7756,25 @@ ON CONFLICT (key_hash) DO NOTHING;
             raise RuntimeError(f"sandbox {sandbox_id} has no sandboxes row")
         lifecycle, _, node = row.partition("|")
         return SandboxResidency(lifecycle=lifecycle.strip(), active_node_id=node.strip() or None)
+
+    def network_policy_state(self, sandbox_id: str) -> Mapping[str, str]:
+        node = self.sandbox_node_name(sandbox_id)
+        if node is None:
+            return {"error": "sandbox has no active node"}
+        result = self._node_shell_exec(
+            node,
+            f"timeout 10s space-sbxmgr network-state {shlex.quote(_sql_uuid(sandbox_id))}",
+            timeout=15,
+        )
+        if result.returncode != 0:
+            return {"node": node, "error": result.stderr[-1000:], "exit_code": str(result.returncode)}
+        fields = dict(
+            (key.strip(), value.strip())
+            for line in result.stdout.splitlines()
+            for key, separator, value in [line.partition(":")]
+            if separator and key in {"state", "installed_policy_ref", "interception_readiness"}
+        )
+        return {"node": node, **fields}
 
     def sandbox_node_name(self, sandbox_id: str) -> str | None:
         sandbox = self._admin(
@@ -5403,19 +8009,1005 @@ ON CONFLICT (key_hash) DO NOTHING;
         self._apply_orphaned_restore_pod_gc_env(standing)
 
     def _apply_orphaned_restore_pod_gc_env(self, values: Mapping[str, str | None]) -> None:
-        self._require_isolated_kind("orphaned-restore-pod GC env override")
+        self._set_controller_env(values, "an orphaned-restore-pod GC controller deployment write")
+
+    # --- warm-pool worker readiness & SIGTERM handover -----------------------
+
+    _WARM_POOL_READINESS_ENV_ANNOTATION = "space.pplx.net/warm-pool-readiness-standing-env"
+    _WARM_POOL_READINESS_WORKERS_ANNOTATION = "space.pplx.net/warm-pool-readiness-workers"
+    _WARM_POOL_READINESS_POOL_ANNOTATION = "space.pplx.net/warm-pool-readiness-pool-id"
+
+    def _held_controller_lease(self, action: str) -> _LeaseOwnership:
+        ownership = self._retention_lease_ownership
+        if ownership is None:
+            raise SmokeConfigurationError(f"refusing {action} without the caller's live mutation Lease")
+        return ownership
+
+    def warm_pool_worker_readiness_env(self) -> dict[str, str | None]:
+        return self._deployment_env_literals(self._controller_deployment(), WARM_POOL_READINESS_ENV_KEYS)
+
+    def set_warm_pool_worker_readiness_env(self, overrides: Mapping[str, str], *, standing: Mapping[str, str | None]) -> None:
+        validate_warm_pool_readiness_overrides(overrides)
+        validate_warm_pool_readiness_keys(standing)
+        ownership = self._held_controller_lease("warm-pool readiness write")
+        ann = {self._WARM_POOL_READINESS_ENV_ANNOTATION: json.dumps(dict(standing), sort_keys=True)}
+        self._renew_lease(ownership, "record standing warm-pool readiness state", annotations=ann)
+        self._set_controller_env(overrides, "a warm-pool worker readiness controller deployment write")
+
+    def restore_warm_pool_worker_readiness_env(
+        self, standing: Mapping[str, str | None], *, workers: Collection[str],
+        rollout_timeout: float = 180.0, release_held_workers: bool = True, shared_deadline: bool = False,
+    ) -> None:
+        validate_warm_pool_readiness_keys(standing)
+        checked_workers = [_kube_node_name(w) for w in workers]
+        ownership = self._held_controller_lease("restore standing warm-pool worker readiness state")
+        prev_dl = _KUBECTL_DEADLINE.get()
+        raw_dl = time.monotonic() + rollout_timeout if shared_deadline else None
+        deadline = min(prev_dl, raw_dl) if prev_dl is not None and raw_dl is not None else (raw_dl if raw_dl is not None else prev_dl)
+        token = _KUBECTL_DEADLINE.set(deadline) if raw_dl is not None else None
+        try:
+            failed_workers: dict[str, str] = {}
+            first_error: Exception | None = None
+            if release_held_workers:
+                for worker, expected_token in sorted(self._held_readiness_workers.items()):
+                    try:
+                        self._release_worker_template_manager_or_container(worker, ownership, expected_token=expected_token)
+                        self._held_readiness_workers.pop(worker, None)
+                    except ScenarioTimedOut:
+                        raise
+                    except Exception as error:  # noqa: BLE001 - still restore controller env
+                        failed_workers[worker] = expected_token
+                        first_error = first_error or error
+            else:
+                failed_workers = dict(sorted(self._held_readiness_workers.items()))
+            self._set_controller_env(standing, "restore the standing warm-pool worker readiness controller env", timeout=rollout_timeout)
+            restored = self.warm_pool_worker_readiness_env()
+            if restored != dict(standing):
+                raise RuntimeError(f"controller warm-pool readiness env is {restored}, not standing {dict(standing)}")
+            self._finish_warm_pool_readiness_restore(ownership, standing, checked_workers, pending_workers=failed_workers, deadline=deadline)
+            if first_error is not None:
+                raise first_error
+        finally:
+            if token is not None:
+                _KUBECTL_DEADLINE.reset(token)
+
+    def _finish_warm_pool_readiness_restore(
+        self, ownership: _LeaseOwnership, standing: Mapping[str, str | None] | None,
+        workers: Collection[str], *, pending_workers: Mapping[str, str] | None = None,
+        deadline: float | None = None, clear_env: bool = True,
+    ) -> None:
+        pending = dict(sorted((pending_workers or {}).items()))
+        if standing is not None and not _truthy_default(standing.get("SPACE_NODE_SERVICE_READINESS_ENABLED"), False):
+            labeled = {w for w, v in self.worker_service_readiness_labels().items() if v is not None}
+            for worker in sorted((set(workers) | labeled) - set(pending)):
+                self._renew_lease(ownership, f"clear {NODE_SERVICES_READY_LABEL} on {worker}", deadline=deadline)
+                self.admin_label_node(worker, NODE_SERVICES_READY_LABEL, None)
+        annotations: dict[str, str | None] = {self._WARM_POOL_READINESS_WORKERS_ANNOTATION: json.dumps(pending) if pending else None}
+        if clear_env and not pending:
+            annotations[self._WARM_POOL_READINESS_ENV_ANNOTATION] = None
+        self._renew_lease(ownership, "update warm-pool readiness env and worker repair records", annotations=annotations, deadline=deadline)
+
+    def _wait_scenario_warm_pool_open_slots_drained(
+        self, pool_id: str, ownership: _LeaseOwnership, *, deadline: float, disabled_at: float | None = None
+    ) -> None:
+        checked = _sql_uuid(pool_id)
+        pending_adopted: set[str] = set()
+        template_name, checked_template_sandboxes, empty_polls, slot_rows = "", False, 0, -1
+        settle_until = (disabled_at + 15.0) if disabled_at is not None else 0.0
+        row: ScenarioWarmPoolRow | None = None
+        renders: dict[str, SandboxPodRender] = {}
+        last_delete_error: Exception | None = None
+
+        def _budget(cap: float = 15.0) -> float:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                detail = f", last_delete_error={last_delete_error!r}" if last_delete_error is not None else ""
+                raise RuntimeError(
+                    f"scenario warm pool {checked} retained slots, pods, or adopted sandboxes: "
+                    f"row={row}, slot_rows={slot_rows}, pods={sorted(renders)}, "
+                    f"pending_adopted={sorted(pending_adopted)}{detail}"
+                ) from last_delete_error
+            return min(cap, left)
+
+        while True:
+            row = self.scenario_warm_pool_row(checked, timeout=_budget())
+            if row is not None and row.template_name.startswith("space-smoke-parent-"):
+                template_name = row.template_name
+            slot_rows = int(
+                self._psql(
+                    f"SELECT COUNT(*) FROM kubernetes_pool_slots WHERE config_id = '{checked}';",
+                    action="count scenario warm-pool slots", timeout=_budget(),
+                ) or "0"
+            )
+            config_disabled = row is None or (not row.enabled and row.target_ready_slots == 0)
+            open_drained = config_disabled and (row is None or (row.warming_slots + row.ready_slots) == 0)
+            renders = self.warm_pool_pod_renders(checked, include_terminating=True, timeout=_budget())
+            if open_drained:
+                for render in renders.values():
+                    if sandbox_id := render.annotations.get("space.pplx.net/sandbox-id", ""):
+                        pending_adopted.add(sandbox_id)
+                if template_name and (not checked_template_sandboxes or (slot_rows > 0 and not pending_adopted)):
+                    cursor, listed_all = "", True
+                    for _ in range(5):
+                        query = urlencode({"cursor": cursor, "limit": 100, "template": template_name})
+                        listed = self.console_api("GET", f"/admin/api/v1/sandboxes?{query}", timeout=_budget())
+                        if listed.status != 200 or not isinstance(listed.body, dict):
+                            listed_all = False
+                            break
+                        for sbx in listed.body.get("sandboxes") or []:
+                            if isinstance(sbx, dict) and sbx.get("status") != "deleted" and sbx.get("id"):
+                                pending_adopted.add(str(sbx["id"]))
+                        if not (cursor := str(listed.body.get("next_cursor") or "")):
+                            break
+                    checked_template_sandboxes = checked_template_sandboxes or (listed_all and not cursor)
+                for sandbox_id in sorted(pending_adopted):
+                    call_timeout = _budget()
+                    try:
+                        if self.admin_force_delete_sandbox(sandbox_id, timeout=call_timeout):
+                            pending_adopted.discard(sandbox_id)
+                    except ScenarioTimedOut:
+                        raise
+                    except SmokeConfigurationError as error:
+                        if "timed out" in str(error) or time.monotonic() >= deadline:
+                            raise
+                        last_delete_error = error
+                    except Exception as error:  # noqa: BLE001 - try remaining adopted sandboxes before retrying
+                        if time.monotonic() >= deadline:
+                            raise
+                        last_delete_error = error
+            drained_now = (
+                config_disabled and slot_rows == 0 and not renders and not pending_adopted
+                and (not template_name or checked_template_sandboxes)
+            )
+            empty_polls = empty_polls + 1 if drained_now else 0
+            if empty_polls >= 2 and (row is None or time.monotonic() >= settle_until):
+                return
+            sleep_s = _budget(1.0)
+            self._renew_lease(ownership, f"wait for scenario warm pool {checked} to drain", deadline=deadline)
+            time.sleep(sleep_s)
+
+    def _drain_scenario_warm_pool_with_lease(
+        self, checked: str, ownership: _LeaseOwnership, *, timeout_seconds: float = 60.0
+    ) -> None:
+        deadline = time.monotonic() + timeout_seconds
+        self._renew_lease(ownership, f"disable scenario warm pool {checked}", deadline=deadline)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise RuntimeError(f"timed out before disabling scenario warm pool {checked}")
+        existing = self.scenario_warm_pool_row(checked, timeout=min(15.0, remaining))
+        if existing is not None and not existing.template_name.startswith("space-smoke-parent-"):
+            raise SmokeConfigurationError(f"refusing to disable non-smoke warm pool {checked} ({existing.template_name!r})")
+        if (remaining := deadline - time.monotonic()) <= 0:
+            raise RuntimeError(f"timed out before disabling scenario warm pool {checked}")
+        status, _, _ = self._admin_request("DELETE", f"warm-pools/{checked}", timeout=min(20.0, remaining))
+        if status not in (200, 404):
+            raise RuntimeError(f"admin DELETE warm-pools/{checked} returned HTTP {status}")
+        self._wait_scenario_warm_pool_open_slots_drained(checked, ownership, deadline=deadline, disabled_at=time.monotonic())
+        self._renew_lease(
+            ownership, f"clear recorded scenario warm pool {checked}",
+            annotations={self._WARM_POOL_READINESS_POOL_ANNOTATION: None}, deadline=deadline,
+        )
+        if self._recorded_readiness_pool_id == checked:
+            self._recorded_readiness_pool_id = None
+
+    def repair_orphaned_warm_pool_readiness_faults(self) -> bool:
+        if self._kind_context_missing():
+            return False
+        context_hash = hashlib.sha256(self.config.context.encode()).hexdigest()[:16]
+        lease_name = f"space-smoke-retention-{context_hash}"
+        observed = self.kubectl("get", "lease", lease_name, "-o", "json", timeout=15)
+        if observed.returncode != 0:
+            if "notfound" in (observed.stdout + observed.stderr).lower():
+                return False
+            _require_ok(observed, f"read {lease_name}")
+        document = json.loads(observed.stdout or "{}")
+        annotations = _lease_annotations(document)
+        recorded_keys = (self._WARM_POOL_READINESS_ENV_ANNOTATION, self._WARM_POOL_READINESS_WORKERS_ANNOTATION, self._WARM_POOL_READINESS_POOL_ANNOTATION)
+        if not any(annotations.get(key) for key in recorded_keys):
+            return False
+        self._require_isolated_kind("orphaned warm-pool readiness repair")
+        try:
+            release = self.acquire_warm_pool_readiness_mutation()
+        except SmokeConfigurationError as error:
+            _, spec = _lease_parts(document)
+            raise SmokeConfigurationError(
+                f"refusing to run while the controller mutation Lease records warm-pool worker-readiness state (holder {spec.get('holderIdentity') or '<none>'}): {error}"
+            ) from error
+        release()
+        return True
+
+    def _release_container_template_manager(self, worker: str, ownership: _LeaseOwnership, *, expected_token: str = "") -> bool:
+        container = self._kind_worker_container(worker)
+        inspected = self.executor.run(["docker", "inspect", "-f", "{{.State.Running}}", container], timeout=15)
+        if inspected.returncode != 0:
+            if "no such object" in (inspected.stdout + inspected.stderr).lower():
+                return False
+            _require_ok(inspected, f"inspect Kind worker container {container}")
+        if inspected.stdout.strip() == "true":
+            action = f"release template-manager in container {container}"
+            self._renew_lease(ownership, action)
+            cmd = ["docker", "exec", container, "bash", "-c", _RELEASE_TEMPLATE_MANAGER_SCRIPT, "space-smoke-node-shell", expected_token]
+            _require_ok(self.executor.run(cmd, timeout=30), action)
+            return True
+        return False
+
+    def _await_worker_template_manager_ready(
+        self, worker: str, ownership: _LeaseOwnership, *, timeout_seconds: float = 90.0
+    ) -> None:
+        target = _kube_node_name(worker)
+        step_left = cleanup_seconds_left()
+        budget = min(timeout_seconds, max(5.0, step_left - 3.0)) if step_left is not None else timeout_seconds
+        deadline = time.monotonic() + budget
+        selector = _node_service_selector(NODE_TEMPLATE_MANAGER)
+        restarted_backoff = False
+
+        def _left(cap: float = 15.0) -> float:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise RuntimeError(f"template-manager pod on {target} didn't become Ready within {budget:.0f}s")
+            return min(cap, remaining)
+
+        while True:
+            self._renew_lease(ownership, f"wait for template-manager Ready on {target}", deadline=deadline)
+            observed = self.kubectl(
+                "get", "pods", "-l", selector, "--field-selector", f"spec.nodeName={target}", "-o", "json",
+                timeout=_left(),
+            )
+            raw = _require_ok(observed, f"list {NODE_TEMPLATE_MANAGER} pods on {target}")
+            live = [
+                p for p in (json.loads(raw or "{}").get("items") or [])
+                if not (p.get("metadata") or {}).get("deletionTimestamp")
+            ]
+            if sum(
+                any(c.get("type") == "Ready" and c.get("status") == "True" for c in ((p.get("status") or {}).get("conditions") or []))
+                for p in live
+            ) == 1:
+                return
+            if not restarted_backoff:
+                for item in live:
+                    pod_name = str((item.get("metadata") or {}).get("name") or "")
+                    statuses = (item.get("status") or {}).get("containerStatuses") or []
+                    if pod_name and any(
+                        ((st.get("state") or {}).get("waiting") or {}).get("reason") == "CrashLoopBackOff"
+                        for st in statuses
+                    ):
+                        deleted = self.kubectl("delete", "pod", pod_name, "--wait=false", timeout=_left())
+                        if deleted.returncode == 0 or "notfound" in (deleted.stdout + deleted.stderr).lower():
+                            restarted_backoff = True
+                        break
+            time.sleep(_left(1.0))
+
+    def _release_worker_template_manager_or_container(self, worker: str, ownership: _LeaseOwnership, *, expected_token: str = "") -> None:
+        released_live = False
+        if self.node_exists(worker):
+            try:
+                self._release_template_manager_with_lease(worker, ownership, expected_token=expected_token)
+                released_live = True
+            except ScenarioTimedOut:
+                raise
+            except Exception:  # noqa: BLE001 - fall back to container check (e.g. stopped worker with keep_node=True)
+                pass
+        if not released_live:
+            released_live = self._release_container_template_manager(worker, ownership, expected_token=expected_token)
+        if released_live and self.node_exists(worker):
+            self._await_worker_template_manager_ready(worker, ownership)
+
+    def _undo_recorded_warm_pool_readiness_writes(self, ownership: _LeaseOwnership, annotations: Mapping[str, object]) -> None:
+        recorded_env = annotations.get(self._WARM_POOL_READINESS_ENV_ANNOTATION)
+        recorded_workers = annotations.get(self._WARM_POOL_READINESS_WORKERS_ANNOTATION)
+        recorded_pool = annotations.get(self._WARM_POOL_READINESS_POOL_ANNOTATION)
+        if recorded_env is None and recorded_workers is None and recorded_pool is None:
+            return
+        self._require_isolated_kind("an orphaned warm-pool readiness repair")
+        workers: list[str] = []
+        failed_workers: dict[str, str] = {}
+        first_error: Exception | None = None
+        def _parse_json(raw: object) -> object:
+            try:
+                return json.loads(raw) if isinstance(raw, str) else None
+            except ValueError:
+                return None
+
+        def _capture(fn: Callable[[], None], *, failed_worker: tuple[str, str] | None = None) -> bool:
+            nonlocal first_error
+            try:
+                fn()
+                return True
+            except ScenarioTimedOut:
+                raise
+            except Exception as error:  # noqa: BLE001 - continue remaining repair steps
+                if failed_worker is not None:
+                    failed_workers[failed_worker[0]] = failed_worker[1]
+                first_error = first_error or error
+                return False
+
+        if recorded_workers is not None:
+            parsed = _parse_json(recorded_workers)
+            hex_list = re.compile(r"[0-9a-f]+(?:,[0-9a-f]+)*")
+            if isinstance(parsed, dict) and all(isinstance(k, str) and isinstance(v, str) and (v == "" or bool(hex_list.fullmatch(v))) for k, v in parsed.items()):
+                worker_tokens = {_kube_node_name(k): v for k, v in parsed.items()}
+            elif isinstance(parsed, list) and all(isinstance(i, str) for i in parsed):
+                worker_tokens = {_kube_node_name(i): "" for i in parsed}
+            else:
+                raise SmokeConfigurationError("malformed worker list on warm-pool readiness Lease")
+            workers = sorted(worker_tokens)
+            for worker in workers:
+                tok = worker_tokens[worker]
+                _capture(partial(self._release_worker_template_manager_or_container, worker, ownership, expected_token=tok), failed_worker=(worker, tok))
+        if recorded_pool is not None:
+            if not isinstance(recorded_pool, str):
+                raise SmokeConfigurationError("malformed warm-pool ID on warm-pool readiness Lease")
+            _capture(partial(self._drain_scenario_warm_pool_with_lease, _sql_uuid(recorded_pool), ownership))
+        standing: dict[str, str | None] | None = None
+        env_restored = recorded_env is None
+        if recorded_env is not None:
+            loaded = _parse_json(recorded_env)
+            if not isinstance(loaded, dict) or not all(isinstance(k, str) and (v is None or isinstance(v, str)) for k, v in loaded.items()):
+                raise SmokeConfigurationError("malformed standing env on warm-pool readiness Lease")
+            validate_warm_pool_readiness_keys(loaded)
+            standing, env_deadline = loaded, time.monotonic() + 180.0
+
+            def _restore_env() -> None:
+                token = _KUBECTL_DEADLINE.set(env_deadline)
+                try:
+                    self._renew_lease(ownership, "an orphaned warm-pool readiness controller restore", deadline=env_deadline)
+                    self._set_deployment_env(self._controller_deployment(), standing, timeout=180)
+                finally:
+                    _KUBECTL_DEADLINE.reset(token)
+
+            env_restored = _capture(_restore_env)
+        _capture(lambda: self._finish_warm_pool_readiness_restore(ownership, standing if env_restored else None, workers, pending_workers=failed_workers, clear_env=env_restored))
+        if first_error is not None:
+            raise first_error
+
+    def hold_template_manager(self, node_name: str) -> None:
+        target, action = _kube_node_name(node_name), f"hold template-manager on {_kube_node_name(node_name)}"
+        ownership, token = self._held_controller_lease(action), secrets.token_hex(16)
+        prev = self._held_readiness_workers.get(target)
+        next_workers = dict(sorted({**self._held_readiness_workers, target: f"{prev},{token}" if prev else token}.items()))
+        self._renew_lease(ownership, action, annotations={self._WARM_POOL_READINESS_WORKERS_ANNOTATION: json.dumps(next_workers)})
+        self._held_readiness_workers = next_workers
+        _require_ok(self._node_shell_exec(target, _ARM_TEMPLATE_MANAGER_HOLD_SCRIPT, token, timeout=15), f"arm {action}")
+        _require_ok(self._node_shell_exec(target, _HOLD_TEMPLATE_MANAGER_SCRIPT, token, timeout=30), action)
+
+    def release_template_manager(self, node_name: str) -> None:
+        target, action = _kube_node_name(node_name), f"release template-manager on {_kube_node_name(node_name)}"
+        ownership = self._held_controller_lease(action)
+        if (expected_token := self._held_readiness_workers.get(target)) is None:
+            return
+        self._release_worker_template_manager_or_container(target, ownership, expected_token=expected_token)
+        remaining = dict(sorted((w, t) for w, t in self._held_readiness_workers.items() if w != target))
+        self._renew_lease(ownership, f"record released template-manager on {target}", annotations={self._WARM_POOL_READINESS_WORKERS_ANNOTATION: json.dumps(remaining) if remaining else None})
+        self._held_readiness_workers = remaining
+
+    def _release_template_manager_with_lease(self, node_name: str, ownership: _LeaseOwnership, *, expected_token: str = "") -> None:
+        target, action = _kube_node_name(node_name), f"release template-manager on {_kube_node_name(node_name)}"
+        self._renew_lease(ownership, action)
+        _require_ok(self._node_shell_exec(target, _RELEASE_TEMPLATE_MANAGER_SCRIPT, expected_token, timeout=30), action)
+
+    def upsert_scenario_warm_pool(
+        self, template_name: str, *, vcpu: int, memory_mib: int, target_ready_slots: int, enabled: bool
+    ) -> ScenarioWarmPoolRow:
+        alias = _template_alias(template_name)
+        if not alias.startswith("space-smoke-parent-"):
+            raise SmokeConfigurationError(f"refusing scenario warm pool on non-dedicated template {alias!r}")
+        ownership = self._held_controller_lease("upsert scenario warm pool")
+        body = {
+            "template_name": alias, "vcpu": vcpu, "memory_mib": memory_mib,
+            "namespace": KIND_SANDBOX_NAMESPACE, "target_ready_slots": target_ready_slots,
+            "refill_per_tick": 1, "max_warming_slots": 1, "enabled": enabled, "encryptable": False,
+        }
+        if enabled and self._recorded_readiness_pool_id is None:
+            # Seed disabled first so a lost response leaves no enabled pool, and
+            # record the pool ID on the Lease before flipping enabled=True.
+            self._renew_lease(ownership, "seed disabled scenario warm pool")
+            seeded = _scenario_warm_pool_row(self._admin("PUT", "warm-pools", expect=(200,), body={**body, "enabled": False}))
+            self._renew_lease(ownership, f"record scenario warm pool {seeded.id}", annotations={self._WARM_POOL_READINESS_POOL_ANNOTATION: seeded.id})
+            self._recorded_readiness_pool_id = seeded.id
+        self._renew_lease(ownership, "upsert scenario warm pool")
+        row = _scenario_warm_pool_row(self._admin("PUT", "warm-pools", expect=(200,), body=body))
+        if self._recorded_readiness_pool_id != row.id:
+            if self._recorded_readiness_pool_id is not None:
+                self._admin("DELETE", f"warm-pools/{self._recorded_readiness_pool_id}", expect=(200, 404))
+            self._renew_lease(ownership, f"record scenario warm pool {row.id}", annotations={self._WARM_POOL_READINESS_POOL_ANNOTATION: row.id})
+            self._recorded_readiness_pool_id = row.id
+        return row
+
+    def scenario_warm_pool_row(self, pool_id: str, *, timeout: float = 20) -> ScenarioWarmPoolRow | None:
+        checked = _sql_uuid(pool_id)
+        rows = self._admin("GET", "warm-pools", expect=(200,), timeout=timeout)
+        if not isinstance(rows, list):
+            raise RuntimeError("GET /admin/api/v1/warm-pools didn't return a list")
+        for item in rows:
+            if isinstance(item, Mapping) and item.get("id") == checked:
+                return _scenario_warm_pool_row(item)
+        return None
+
+    def drain_scenario_warm_pool(self, pool_id: str, *, timeout_seconds: float = 90.0) -> None:
+        checked = _sql_uuid(pool_id)
+        ownership = self._held_controller_lease(f"drain scenario warm pool {checked}")
+        self._drain_scenario_warm_pool_with_lease(checked, ownership, timeout_seconds=timeout_seconds)
+
+    def warm_pool_pod_renders(
+        self, config_id: str, *, include_terminating: bool = False, timeout: float = 15
+    ) -> dict[str, SandboxPodRender]:
+        checked = _sql_uuid(config_id)
+        selector = f"space.pplx.net/pool-config-id={checked},space.pplx.net/pool-role=warm"
+        result = self.kubectl(
+            "get", "pods", "-l", selector, "-o", "json", timeout=timeout, namespace=KIND_SANDBOX_NAMESPACE
+        )
+        _require_ok(result, "list warm-pool pods by config_id")
+        renders: dict[str, SandboxPodRender] = {}
+        for pod in json.loads(result.stdout or "{}").get("items", []):
+            metadata = pod.get("metadata") or {}
+            uid = str(metadata.get("uid") or "")
+            if uid and (include_terminating or not metadata.get("deletionTimestamp")):
+                renders[uid] = _pod_render_from_item(pod)
+        return renders
+
+    def warm_pool_pod_uids(self, config_id: str) -> tuple[str, ...]:
+        return tuple(sorted(self.warm_pool_pod_renders(config_id)))
+
+    def terminate_controller_pod(self, pod_name: str) -> float:
+        self._require_isolated_kind("terminate a cluster-controller pod")
+        ownership = self._held_controller_lease("terminate a cluster-controller pod")
+        live_names = {pod.name for pod in self.controller_pods()}
+        if pod_name not in live_names:
+            raise SmokeConfigurationError(f"refusing to delete {pod_name!r}; not among cluster-controller pods {sorted(live_names)}")
+        self._renew_lease(ownership, f"terminate cluster-controller pod {pod_name}")
+        started_at = time.monotonic()
+        _require_ok(self.kubectl("delete", "pod", pod_name, "--wait=false", timeout=15), f"send SIGTERM to cluster-controller pod {pod_name}")
+        return started_at
+
+    # --- orphaned-sandbox reconciler -----------------------------------------
+    #
+    # The key/value lists live in `space_smoke.orphaned_sandbox_lost`; the
+    # reads are named, read-only queries.
+
+    def orphaned_sandbox_reconciler_env(self) -> dict[str, str | None]:
+        return self._deployment_env_literals(self._controller_deployment(), RECONCILER_ENV_KEYS)
+
+    def set_orphaned_sandbox_reconciler_env(self, overrides: Mapping[str, str]) -> None:
+        validate_reconciler_overrides(overrides)
+        self._set_controller_env(overrides, "an orphaned-sandbox reconciler controller deployment write")
+
+    def restore_orphaned_sandbox_reconciler_env(self, standing: Mapping[str, str | None]) -> None:
+        # The captured literals go back verbatim, as for the GC's.
+        validate_reconciler_keys(standing)
+        self._set_controller_env(standing, "an orphaned-sandbox reconciler controller deployment write")
+
+    def sandbox_observed_by(self, sandbox_id: str) -> str | None:
+        value = self._psql(
+            SANDBOX_OBSERVED_BY_SQL.format(sandbox_id=_sql_uuid(sandbox_id)),
+            action="read which node reports the sandbox",
+        ).strip()
+        return value.removeprefix("row:") if value.startswith("row:") else None
+
+    def sandbox_idle_age_seconds(self, sandbox_id: str) -> float:
+        value = self._psql(
+            SANDBOX_IDLE_AGE_SQL.format(sandbox_id=_sql_uuid(sandbox_id)),
+            action="read the sandbox's idle age",
+        ).strip()
+        if not value.startswith("age:"):
+            raise RuntimeError(f"sandbox {sandbox_id} has no sandboxes row")
+        return float(value.removeprefix("age:"))
+
+    def sandbox_node_holds(self, sandbox_id: str, node_id: str, k8s_node_name: str) -> NodeHolds:
+        out = self._psql(
+            SANDBOX_NODE_HOLDS_SQL.format(
+                sandbox_id=_sql_uuid(sandbox_id),
+                node_id=_sql_uuid(node_id),
+                node_name=validate_node_name(k8s_node_name),
+            ),
+            action="read the node's terminate-check references to the sandbox",
+        ).strip()
+        fields = out.split("|")
+        if len(fields) != 3 or any(field not in ("true", "false") for field in fields):
+            raise RuntimeError(f"unexpected node-holds read: {out!r}")
+        active, target, execution = (field == "true" for field in fields)
+        return NodeHolds(active=active, target=target, execution=execution)
+
+    def controller_sandbox_events(
+        self, sandbox_id: str, event_type: str, *, since_time: str
+    ) -> list[dict[str, Any]]:
+        canonical = _sql_uuid(sandbox_id)
+        listing = self.kubectl(
+            "get", "pods", "-l", KIND_CONTROLLER_SELECTOR, "-o", "json", timeout=15
+        )
+        _require_ok(listing, "list cluster-controller pods")
+        events: list[dict[str, Any]] = []
+        for pod in json.loads(listing.stdout or "{}").get("items", []):
+            metadata = pod.get("metadata") or {}
+            if (pod.get("status") or {}).get("phase") != "Running":
+                continue
+            name = _kube_pod_name(str(metadata.get("name", "")))
+            logs = self.kubectl(
+                "logs", name, "-c", CONTROLLER_CONTAINER, "--since-time", since_time, timeout=60
+            )
+            _require_ok(logs, f"read cluster-controller logs on {name}")
+            for line in logs.stdout.splitlines():
+                if canonical not in line or f'"{event_type}"' not in line:
+                    continue
+                try:
+                    event = json.loads(line)
+                except ValueError:
+                    continue
+                if (
+                    isinstance(event, dict)
+                    and event.get("event_type") == event_type
+                    and event.get("sandbox_id") == canonical
+                ):
+                    events.append(event)
+        return events
+
+    # --- controller env for the drain ---------------------------------------
+    #
+    # The key/value lists live in `space_smoke.drain_v2`.
+
+    def _set_controller_env(
+        self, values: Mapping[str, str | None], purpose: str, *, timeout: float = 180
+    ) -> None:
+        """Write `values` (None unsets) to the cluster-controller Deployment and
+        await its rollout, under the caller's live controller-mutation Lease.
+
+        At the charts' pace, not `_fast_rollout`'s: the loops these values
+        configure run on the Lease holder, so the rollout's end is when they
+        run under them.
+        """
+
+        self._require_isolated_kind(purpose)
         ownership = self._retention_lease_ownership
         if ownership is None:
             raise SmokeConfigurationError(
-                "refusing an orphaned-restore-pod GC controller deployment write without the "
-                "caller's live mutation Lease"
+                f"refusing {purpose} without the caller's live mutation Lease"
             )
-        self._assert_lease_owned(ownership, "an orphaned-restore-pod GC controller deployment write")
-        # At the charts' pace, not `_fast_rollout`'s, as for the retention
-        # sweeper: the GC runs on the Lease holder, and the fast rollout's
-        # earlier return was spent waiting for the new holder's first reaps
-        # (bench: 125-127 s at this pace, 123-126 s at the fast one).
-        self._set_deployment_env(self._controller_deployment(), values, timeout=180)
+        self._assert_lease_owned(ownership, purpose, timeout=15)
+        self._set_deployment_env(self._controller_deployment(), values, timeout=timeout)
+
+    def drain_v2_switches(self) -> dict[str, str | None]:
+        api = self._deployment_env_literals(self._public_api_deployment(), (DRAIN_V2_ENABLED_ENV,))
+        controller = self._deployment_env_literals(
+            self._controller_deployment(), (DRAIN_V2_ENABLED_ENV,)
+        )
+        return {"api": api[DRAIN_V2_ENABLED_ENV], "controller": controller[DRAIN_V2_ENABLED_ENV]}
+
+    def drain_v2_test_hooks(self) -> dict[str, str | None]:
+        return self._deployment_env_literals(self._controller_deployment(), DRAIN_V2_HOOK_KEYS)
+
+    def drain_v2_env(self) -> dict[str, str | None]:
+        return self._deployment_env_literals(self._controller_deployment(), DRAIN_V2_ENV_KEYS)
+
+    def set_drain_v2_env(self, overrides: Mapping[str, str]) -> None:
+        validate_drain_v2_overrides(overrides)
+        self._apply_drain_v2_env(overrides)
+
+    def restore_drain_v2_env(self, standing: Mapping[str, str | None]) -> None:
+        validate_drain_v2_keys(standing)
+        self._apply_drain_v2_env(standing)
+        restored = self.drain_v2_env()
+        if restored != dict(standing):
+            raise RuntimeError(
+                f"the controller's drain v2 env is {restored}, not the standing {dict(standing)}"
+            )
+
+    def _apply_drain_v2_env(self, values: Mapping[str, str | None]) -> None:
+        self._set_controller_env(values, "a drain v2 controller deployment write")
+
+    # --- public API env for the drain -----------------------------------------
+    #
+    # The evacuation cap is read by the API that answers `:drain`: the shared
+    # surface's Deployment, which the harness's admin calls reach.
+
+    def drain_v2_api_env(self) -> dict[str, str | None]:
+        return self._deployment_env_literals(self._public_api_deployment(), DRAIN_V2_API_ENV_KEYS)
+
+    def set_drain_v2_api_env(self, overrides: Mapping[str, str]) -> None:
+        validate_drain_v2_api_overrides(overrides)
+        self._apply_drain_v2_api_env(overrides, "set the drain v2 public API env")
+
+    def restore_drain_v2_api_env(self, standing: Mapping[str, str | None]) -> None:
+        validate_drain_v2_api_keys(standing)
+        self._apply_drain_v2_api_env(standing, "restore the drain v2 public API env")
+        restored = self.drain_v2_api_env()
+        if restored != dict(standing):
+            raise RuntimeError(
+                f"the public API's drain v2 env is {restored}, not the standing {dict(standing)}"
+            )
+
+    def _apply_drain_v2_api_env(self, values: Mapping[str, str | None], action: str) -> None:
+        """Write `values` (None unsets) to the public API Deployment and await
+        its rollout, under the caller's live public-API mutation Lease."""
+
+        self._require_isolated_kind(action)
+        ownership = self._held_public_api_lease(action)
+        self._renew_lease(ownership, action)
+        assignments = [f"{k}-" if v is None else f"{k}={v}" for k, v in values.items()]
+        if not assignments:
+            return
+        name = self._public_api_deployment()
+        container = self._public_api_container(name)
+        with self._fast_rollout(name, ownership):
+            _require_ok(
+                self.kubectl("set", "env", f"deploy/{name}", "-c", container, *assignments, timeout=30),
+                action,
+            )
+            self.wait_public_api_rollout(timeout=240)
+        self.wait_public_api_ready(timeout=120)
+
+    def kind_node_provider_id(self, node_name: str) -> str:
+        node = _kube_node_name(node_name)
+        listed = self.kubectl("get", "node", node, "-o", "jsonpath={.spec.providerID}", timeout=15)
+        return _require_ok(listed, f"read the providerID of {node}").strip()
+
+    def _kind_provider_id(self, container: str) -> str:
+        """The providerID Kind gives a node, which names no EC2 instance."""
+
+        return f"kind://docker/{self.config.cluster}/{container}"
+
+    def _rewritten_kubelet_flags(self, flags: str, provider_id: str, container: str) -> str:
+        """kubeadm's kubelet flags with `--provider-id` set to `provider_id`:
+        a fake AWS one, or Kind's own for `container`."""
+
+        if provider_id != self._kind_provider_id(container):
+            validate_fake_provider_id(provider_id)
+        rewritten, count = re.subn(r"--provider-id=[^\s\"]*", f"--provider-id={provider_id}", flags)
+        if count != 1:
+            raise RuntimeError(
+                "the Kind worker's kubeadm-flags.env does not set --provider-id exactly once"
+            )
+        return rewritten
+
+    def set_kind_worker_provider_id(
+        self, node_name: str, provider_id: str, labels: Mapping[str, str], *, timeout: float
+    ) -> None:
+        self._require_isolated_kind("re-registering a Kind worker")
+        container = self._kind_worker_container(node_name)
+        read = self.executor.run(
+            ["docker", "exec", container, "cat", KIND_KUBELET_FLAGS], timeout=30
+        )
+        flags = self._rewritten_kubelet_flags(
+            _require_ok(read, f"read the kubelet flags of {container}"), provider_id, container
+        )
+        # A Node's providerID can't change once set, so the kubelet registers
+        # a new Node: delete the old one, then restart the kubelet with the
+        # rewritten flag.
+        _require_ok(
+            self.executor.run(
+                ["docker", "exec", "-i", container, "sh", "-c", f"cat > {KIND_KUBELET_FLAGS}"],
+                timeout=30,
+                input_text=flags,
+            ),
+            f"write the kubelet flags of {container}",
+        )
+        _require_ok(
+            self.kubectl("delete", "node", container, "--wait=true", timeout=120),
+            f"delete the Kubernetes Node {container}",
+        )
+        _require_ok(
+            self.executor.run(
+                ["docker", "exec", container, "systemctl", "restart", "kubelet"], timeout=60
+            ),
+            f"restart the kubelet of {container}",
+        )
+        self._await_reregistered(container, labels, timeout=timeout)
+        registered = self.kind_node_provider_id(container)
+        if registered != provider_id:
+            raise RuntimeError(
+                f"Kind worker {container} registered providerID {registered!r}, "
+                f"not {provider_id!r}"
+            )
+
+    def restore_kind_worker_provider_id(
+        self, node_name: str, labels: Mapping[str, str], *, timeout: float
+    ) -> None:
+        container = self._kind_worker_container(node_name)
+        self.set_kind_worker_provider_id(
+            node_name, self._kind_provider_id(container), labels, timeout=timeout
+        )
+
+    def fake_ec2_terminate(self, instance_id: str) -> None:
+        self._require_isolated_kind("terminating a fake EC2 instance")
+        validate_fake_instance_id(instance_id)
+        _require_ok(
+            self.kubectl(
+                "exec", "deployment/space-kind-fake-ec2", "--",
+                "space-kind-fake-ec2", "terminate", instance_id,
+                timeout=30,
+            ),
+            f"terminate {instance_id} in the fake EC2",
+        )
+
+    def set_fake_ec2_terminate_delay(self, seconds: int) -> None:
+        self._require_isolated_kind("setting the fake EC2's termination delay")
+        if not 0 <= seconds <= 3600:
+            raise ValueError(f"refusing a termination delay of {seconds}s")
+        _require_ok(
+            self.kubectl(
+                "exec", "deployment/space-kind-fake-ec2", "--",
+                "space-kind-fake-ec2", "delay", str(seconds),
+                timeout=30,
+            ),
+            f"set the fake EC2's termination delay to {seconds}s",
+        )
+
+    def release_fake_ec2_instance(self, instance_id: str) -> None:
+        self._require_isolated_kind("releasing a fake EC2 instance")
+        validate_fake_instance_id(instance_id)
+        _require_ok(
+            self.kubectl(
+                "exec", "deployment/space-kind-fake-ec2", "--",
+                "space-kind-fake-ec2", "release", instance_id,
+                timeout=30,
+            ),
+            f"release {instance_id} in the fake EC2",
+        )
+
+    def fake_ec2_instance_state(self, instance_id: str) -> str:
+        self._require_isolated_kind("reading a fake EC2 instance")
+        validate_fake_instance_id(instance_id)
+        result = self.kubectl(
+            "exec", "deployment/space-kind-fake-ec2", "--",
+            "space-kind-fake-ec2", "state", instance_id,
+            timeout=30,
+        )
+        _require_ok(result, f"read {instance_id} in the fake EC2")
+        return result.stdout.strip()
+
+    def _fake_ec2_json(
+        self, args: Sequence[str], what: str, *, input_text: str | None = None
+    ) -> dict[str, Any]:
+        self._require_isolated_kind(what)
+        stdin = ("-i",) if input_text is not None else ()
+        result = self.kubectl(
+            "exec", *stdin, "deployment/space-kind-fake-ec2", "--",
+            "space-kind-fake-ec2", *args,
+            input_text=input_text,
+            timeout=30,
+        )
+        _require_ok(result, what)
+        answer = json.loads(result.stdout)
+        if not isinstance(answer, dict):
+            raise RuntimeError(f"{what}: the fake EC2 answered {result.stdout[:200]!r}")
+        return answer
+
+    def set_fake_asg_groups(self, model: Mapping[str, Any]) -> dict[str, Any]:
+        return self._fake_ec2_json(
+            ("groups", "set"), "set the fake EC2's group model", input_text=json.dumps(model)
+        )
+
+    def reset_fake_asg_groups(self) -> dict[str, Any]:
+        return self._fake_ec2_json(("groups", "reset"), "reset the fake EC2's group model")
+
+    def fake_asg_groups(self) -> dict[str, Any]:
+        return self._fake_ec2_json(("groups", "show"), "read the fake EC2's group model")
+
+    def fake_ec2_requests(self, after: int) -> dict[str, Any]:
+        if after < 0:
+            raise ValueError(f"refusing a request sequence of {after}")
+        return self._fake_ec2_json(
+            ("requests", "-after", str(after)), "read the fake EC2's request log"
+        )
+
+    def set_node_recorded_instance(self, node_id: str, instance_id: str | None) -> None:
+        self._require_isolated_kind("writing a node's recorded instance")
+        if instance_id is not None:
+            validate_fake_instance_id(instance_id)
+        value = "NULL" if instance_id is None else f"'{instance_id}'"
+        self._psql(
+            f"UPDATE node_k8s SET instance_id = {value} WHERE node_id = '{_sql_uuid(node_id)}';",
+            action="write the node's recorded instance",
+        )
+
+    def node_recorded_instance(self, node_id: str) -> str | None:
+        out = self._psql(
+            f"SELECT coalesce(instance_id, '') FROM node_k8s WHERE node_id = '{_sql_uuid(node_id)}';",
+            action="read the node's recorded instance",
+        )
+        return out.strip() or None
+
+    def node_row_exists(self, node_id: str) -> bool:
+        out = self._psql(
+            f"SELECT count(*) FROM nodes WHERE id = '{_sql_uuid(node_id)}';",
+            action="read the node row",
+        )
+        return out.strip() == "1"
+
+    def creating_snapshots_from_node(self, node_id: str) -> list[str]:
+        out = self._psql(
+            "SELECT id FROM snapshots"
+            f" WHERE source_node_id = '{_sql_uuid(node_id)}' AND state = 'creating'"
+            " ORDER BY id;",
+            action="read the node's creating snapshots",
+        )
+        return [line.strip() for line in out.splitlines() if line.strip()]
+
+    def node_created_at(self, node_id: str) -> str | None:
+        out = self._psql(
+            f"SELECT created_at FROM nodes WHERE id = '{_sql_uuid(node_id)}';",
+            action="read the node row's creation time",
+        )
+        return out.strip() or None
+
+    def _kind_worker_container(self, node_name: str) -> str:
+        container = self._kind_node_container(_kube_node_name(node_name))
+        if not re.fullmatch(rf"{re.escape(self.config.cluster)}-worker[0-9]*", container):
+            raise ValueError(f"refusing to stop {container!r}: not a Kind worker")
+        return container
+
+    def kind_node_labels(self, node_name: str) -> dict[str, str]:
+        container = self._kind_worker_container(node_name)
+        listed = self.kubectl("get", "node", container, "-o", "jsonpath={.metadata.labels}", timeout=15)
+        labels = json.loads(_require_ok(listed, f"read the labels of {container}") or "{}")
+        return {str(key): str(value) for key, value in labels.items()}
+
+    def stop_kind_worker(self, node_name: str, *, keep_node: bool = False) -> None:
+        self._require_isolated_kind("stopping a Kind worker")
+        container = self._kind_worker_container(node_name)
+        stopped = self.executor.run(["docker", "stop", container], timeout=120)
+        _require_ok(stopped, f"stop Kind worker container {container}")
+        if keep_node:
+            return
+        _require_ok(
+            self.kubectl("delete", "node", container, "--wait=true", timeout=120),
+            f"delete the Kubernetes Node {container}",
+        )
+
+    def kube_node_uid(self, node_name: str) -> str | None:
+        container = self._kind_worker_container(node_name)
+        listed = self.kubectl(
+            "get", "node", container, "--ignore-not-found", "-o", "jsonpath={.metadata.uid}",
+            timeout=15,
+        )
+        return _require_ok(listed, f"read the uid of {container}").strip() or None
+
+    def delete_kube_node(self, node_name: str, *, uid: str) -> None:
+        self._require_isolated_kind("deleting a Kind worker's Node")
+        container = self._kind_worker_container(node_name)
+        if not re.fullmatch(r"[0-9a-f-]{36}", uid):
+            raise ValueError(f"refusing Node uid {uid!r}")
+        body = json.dumps(
+            {"kind": "DeleteOptions", "apiVersion": "v1", "preconditions": {"uid": uid}}
+        )
+        _require_ok(
+            self.kubectl(
+                "delete", "--raw", f"/api/v1/nodes/{container}", "-f", "-",
+                input_text=body,
+                timeout=60,
+            ),
+            f"delete the Kubernetes Node {container} with uid {uid}",
+        )
+
+    def start_kind_worker(
+        self,
+        node_name: str,
+        labels: Mapping[str, str],
+        *,
+        timeout: float,
+        provider_id: str | None = None,
+    ) -> None:
+        self._require_isolated_kind("starting a Kind worker")
+        container = self._kind_worker_container(node_name)
+        if provider_id is not None:
+            # A same-name replacement: the stopped container's kubelet starts
+            # under a new providerID, so it registers a new instance.
+            with tempfile.TemporaryDirectory() as scratch:
+                local = Path(scratch) / "kubeadm-flags.env"
+                _require_ok(
+                    self.executor.run(
+                        ["docker", "cp", f"{container}:{KIND_KUBELET_FLAGS}", str(local)],
+                        timeout=30,
+                    ),
+                    f"copy the kubelet flags out of {container}",
+                )
+                local.write_text(
+                    self._rewritten_kubelet_flags(local.read_text(), provider_id, container)
+                )
+                _require_ok(
+                    self.executor.run(
+                        ["docker", "cp", str(local), f"{container}:{KIND_KUBELET_FLAGS}"],
+                        timeout=30,
+                    ),
+                    f"copy the kubelet flags into {container}",
+                )
+        _require_ok(
+            self.executor.run(["docker", "start", container], timeout=120),
+            f"start Kind worker container {container}",
+        )
+        if provider_id is not None:
+            # A same-name replacement stands for a new machine, which starts
+            # with an empty sandbox-manager database: the one the stopped
+            # machine left would come back sealed under its drain, holding the
+            # drain's records. Its Node was deleted, and sandbox-manager's
+            # DaemonSet runs only on a Node with the bring-up labels, which go
+            # back on below, so nothing has the database open yet. The cache
+            # it described is reformatted on every start of the node.
+            _require_ok(
+                self.executor.run(
+                    ["docker", "exec", container, "rm", "-f", *SANDBOX_MANAGER_DB_FILES],
+                    timeout=30,
+                ),
+                f"remove the sandbox-manager database the stopped {container} left",
+            )
+        self._await_reregistered(container, labels, timeout=timeout)
+
+    def _await_reregistered(
+        self, container: str, labels: Mapping[str, str], *, timeout: float
+    ) -> None:
+        """Wait for the kubelet to re-register the Node it lost, put back the
+        bring-up's labels, then wait for the Node and its node services."""
+
+        deadline = time.monotonic() + timeout
+        while not self.kube_node_exists(container):
+            if time.monotonic() >= deadline:
+                raise RuntimeError(f"Kind worker {container} did not re-register its Node")
+            time.sleep(2)
+        # The kubelet registers only the labels it was started with; the
+        # bring-up labels the node after that, and the delete took those. Put
+        # them back first, so a wait below that fails leaves them in place.
+        current = self.kind_node_labels(container)
+        missing = [f"{key}={value}" for key, value in labels.items() if key not in current]
+        if missing:
+            _require_ok(
+                self.kubectl("label", "node", container, *missing, timeout=30),
+                f"restore the labels of {container}",
+            )
+        # Each wait has the whole budget.
+        budget = max(int(timeout), 1)
+        _require_ok(
+            self.kubectl(
+                "wait", "--for=condition=Ready", f"node/{container}", f"--timeout={budget}s",
+                timeout=budget + 30,
+            ),
+            f"await Kind worker {container} Ready",
+        )
+        # The node services' DaemonSet pods come back with the Node; a sandbox
+        # on it can't be deleted until they serve.
+        _require_ok(
+            self.kubectl(
+                "wait", "--for=condition=Ready", "pod", "--all",
+                "--field-selector", f"spec.nodeName={container}", f"--timeout={budget}s",
+                timeout=budget + 30,
+            ),
+            f"await the node services on {container}",
+        )
+        # node-ctl advertises the sandbox network slots on the new Node a
+        # moment after its pods are Ready; until then a sandbox pod can't be
+        # scheduled there.
+        while True:
+            listed = self.kubectl(
+                "get", "node", container, "-o",
+                "jsonpath={.status.allocatable.space\\.pplx\\.net/network-slots}",
+                timeout=15,
+            )
+            slots = _require_ok(listed, f"read the network slots of {container}").strip()
+            if slots.isdigit() and int(slots) > 0:
+                break
+            if time.monotonic() >= deadline + budget:
+                raise RuntimeError(f"Kind worker {container} never advertised network slots")
+            time.sleep(2)
+
+    def sandbox_row_states(self, sandbox_ids: Sequence[str]) -> list[SandboxRowState]:
+        ids = ",".join(_sql_uuid(sandbox_id) for sandbox_id in sandbox_ids)
+        out = self._psql(
+            SANDBOX_ROW_STATES_SQL.format(sandbox_ids=ids), action="read sandbox row states"
+        )
+        rows = []
+        for line in out.splitlines():
+            fields = line.strip().split("|")
+            if len(fields) != 6:
+                continue
+            sandbox_id, lifecycle, placement, active, target, updated_at = fields
+            rows.append(
+                SandboxRowState(
+                    sandbox_id=sandbox_id,
+                    lifecycle=lifecycle,
+                    placement=placement,
+                    active_node_id=active or None,
+                    target_node_id=target or None,
+                    updated_at=updated_at,
+                )
+            )
+        return rows
 
     def controller_log_records(self, *, since_time: str) -> list[dict[str, Any]]:
         listing = self.kubectl(
@@ -5522,17 +9114,9 @@ ON CONFLICT (key_hash) DO NOTHING;
         return release
 
     def unanswered_template_evict_env(self) -> str | None:
-        result = self.kubectl(
-            "get", "daemonset", WORKER_NODE_CTL_DAEMONSET, "-o",
-            f"jsonpath={{.spec.template.spec.containers[?(@.name=='{NODE_CTL}')].env}}",
-            timeout=15,
+        return self._daemonset_env_literal(
+            WORKER_NODE_CTL_DAEMONSET, NODE_CTL, UNANSWERED_TEMPLATE_EVICT_AFTER_ENV
         )
-        _require_ok(result, f"read env of {WORKER_NODE_CTL_DAEMONSET}")
-        return _env_literals(
-            json.loads(result.stdout or "[]"), (UNANSWERED_TEMPLATE_EVICT_AFTER_ENV,),
-            owner=WORKER_NODE_CTL_DAEMONSET,
-            value_from_refusal="; refusing to override what a literal restore could not put back",
-        )[UNANSWERED_TEMPLATE_EVICT_AFTER_ENV]
 
     def set_unanswered_template_evict_after(self, seconds: int) -> None:
         low, high = UNANSWERED_TEMPLATE_EVICT_AFTER_BOUNDS
@@ -5544,62 +9128,500 @@ ON CONFLICT (key_hash) DO NOTHING;
         self._apply_unanswered_template_evict_env(standing)
 
     def _apply_unanswered_template_evict_env(self, value: str | None) -> None:
-        self._require_isolated_kind("worker node-ctl env override")
-        ownership = self._node_ctl_lease_ownership
+        self._set_daemonset_env(
+            {WORKER_NODE_CTL_DAEMONSET: value},
+            NODE_CTL,
+            UNANSWERED_TEMPLATE_EVICT_AFTER_ENV,
+            ownership=self._node_ctl_lease_ownership,
+            what="worker node-ctl",
+        )
+
+    def _daemonset_env_literal(self, daemonset: str, container: str, key: str) -> str | None:
+        """The literal `key` holds on a DaemonSet's container, None if unset."""
+
+        result = self.kubectl(
+            "get", "daemonset", daemonset, "-o",
+            f"jsonpath={{.spec.template.spec.containers[?(@.name=='{container}')].env}}",
+            timeout=15,
+        )
+        _require_ok(result, f"read env of {daemonset}")
+        return _env_literals(
+            json.loads(result.stdout or "[]"), (key,),
+            owner=daemonset,
+            value_from_refusal="; refusing to override what a literal restore could not put back",
+        )[key]
+
+    def _set_daemonset_env(
+        self,
+        values: Mapping[str, str | None],
+        container: str,
+        key: str,
+        *,
+        ownership: _LeaseOwnership | None,
+        what: str,
+        rollout_timeout: float = 300,
+        shared_deadline: bool = False,
+    ) -> None:
+        """Set `key` (None unsets) on each DaemonSet under the caller's Lease, then await every rollout."""
+
+        self._require_isolated_kind(f"{what} env override")
         if ownership is None:
             raise SmokeConfigurationError(
-                "refusing a worker node-ctl DaemonSet write without the caller's live mutation Lease"
+                f"refusing a {what} DaemonSet write without the caller's live mutation Lease"
             )
-        self._assert_lease_owned(ownership, "a worker node-ctl DaemonSet write")
-        key = UNANSWERED_TEMPLATE_EVICT_AFTER_ENV
-        _require_ok(
-            self.kubectl(
-                "set", "env", f"daemonset/{WORKER_NODE_CTL_DAEMONSET}", "-c", NODE_CTL,
-                f"{key}-" if value is None else f"{key}={value}", timeout=30,
-            ),
-            f"set env on {WORKER_NODE_CTL_DAEMONSET}",
-        )
-        self._await_daemonset_rollout(WORKER_NODE_CTL_DAEMONSET, timeout=300)
+        deadline = time.monotonic() + rollout_timeout if shared_deadline else None
+        self._renew_lease(ownership, f"a {what} DaemonSet write")
+        for daemonset, value in values.items():
+            set_timeout = (
+                min(30.0, max(1.0, deadline - time.monotonic()))
+                if deadline is not None
+                else 30
+            )
+            _require_ok(
+                self.kubectl(
+                    "set", "env", f"daemonset/{daemonset}", "-c", container,
+                    f"{key}-" if value is None else f"{key}={value}", timeout=set_timeout,
+                ),
+                f"set env on {daemonset}",
+            )
+        for daemonset in values:
+            remaining = (
+                max(0.1, deadline - time.monotonic())
+                if deadline is not None
+                else rollout_timeout
+            )
+            self._await_daemonset_rollout(
+                daemonset, timeout=remaining, shared_deadline=shared_deadline
+            )
 
-    def _await_daemonset_rollout(self, name: str, *, timeout: float) -> None:
+    def _await_daemonset_rollout(
+        self, name: str, *, timeout: float, shared_deadline: bool = False
+    ) -> None:
         """`rollout status`, then until each node runs one pod and none is Terminating.
 
         The node services surge: the replaced pod is still shutting down when
         the rollout reports done, and a per-node read would find two pods.
         """
 
+        shared_end = time.monotonic() + timeout if shared_deadline else None
+        rollout_secs = max(1, math.ceil(timeout)) if shared_deadline else int(timeout)
+        kubectl_timeout = max(2.0, timeout + 2.0) if shared_deadline else timeout + 30
         _require_ok(
             self.kubectl(
-                "rollout", "status", f"daemonset/{name}", f"--timeout={int(timeout)}s",
-                timeout=timeout + 30,
+                "rollout", "status", f"daemonset/{name}", f"--timeout={rollout_secs}s",
+                timeout=kubectl_timeout,
             ),
             f"await rollout of {name}",
         )
-        deadline = time.monotonic() + timeout
+        deadline = shared_end if shared_end is not None else time.monotonic() + timeout
         while True:
+            read_timeout = (
+                min(15.0, max(1.0, deadline - time.monotonic()))
+                if shared_end is not None
+                else 15
+            )
             daemonset = json.loads(
-                _require_ok(self.kubectl("get", "daemonset", name, "-o", "json", timeout=15), f"read {name}")
+                _require_ok(
+                    self.kubectl("get", "daemonset", name, "-o", "json", timeout=read_timeout),
+                    f"read {name}",
+                )
             )
             desired = int((daemonset.get("status") or {}).get("desiredNumberScheduled", 0))
             match_labels = daemonset["spec"]["selector"].get("matchLabels") or {}
             if not match_labels:
                 raise SmokeConfigurationError(f"{name} has no matchLabels selector to list its pods by")
             selector = ",".join(f"{key}={value}" for key, value in sorted(match_labels.items()))
+            pods_timeout = (
+                min(15.0, max(1.0, deadline - time.monotonic()))
+                if shared_end is not None
+                else 15
+            )
             pods = json.loads(
-                _require_ok(self.kubectl("get", "pods", "-l", selector, "-o", "json", timeout=15), f"list {name} pods")
+                _require_ok(
+                    self.kubectl("get", "pods", "-l", selector, "-o", "json", timeout=pods_timeout),
+                    f"list {name} pods",
+                )
             ).get("items", [])
             terminating = [pod["metadata"]["name"] for pod in pods if pod["metadata"].get("deletionTimestamp")]
             if not terminating and len(pods) == desired:
                 return
-            if time.monotonic() > deadline:
+            if time.monotonic() >= deadline:
                 raise RuntimeError(
                     f"{name} pods did not settle to {desired} within {timeout:g}s "
                     f"(present={len(pods)}, terminating={terminating})"
                 )
-            time.sleep(2)
+            sleep_for = (
+                min(2.0, max(0.0, deadline - time.monotonic()))
+                if shared_end is not None
+                else 2
+            )
+            if sleep_for > 0:
+                time.sleep(sleep_for)
 
     def running_unanswered_template_evict_env(self, node_name: str) -> str | None:
         return self._node_service_env(node_name, NODE_CTL).get(UNANSWERED_TEMPLATE_EVICT_AFTER_ENV)
+
+    # --- node-manager's execution allowlist ----------------------------------
+    #
+    # One key, `SPACE_ALLOWED_EXECUTION_ENVIRONMENTS`, on the worker and the
+    # builder node-manager DaemonSets, under its own Lease
+    # (`space_smoke/execution_environment.py`). The captured literals go back
+    # verbatim.
+
+    def _node_manager_lease_name(self) -> str:
+        context_hash = hashlib.sha256(self.config.context.encode()).hexdigest()[:16]
+        return f"space-smoke-node-manager-{context_hash}"
+
+    def _ensure_no_recorded_worker_slots_before_node_manager_takeover(
+        self, previous: Mapping[str, object], ownership: _LeaseOwnership
+    ) -> None:
+        observed = self.kubectl("get", "lease", self._public_api_lease_name(), "-o", "json", timeout=15)
+        if observed.returncode != 0:
+            if "notfound" not in observed.detail().lower():
+                raise SmokeConfigurationError(
+                    "could not inspect the public API mutation Lease while taking over node-manager Lease: "
+                    f"{observed.detail() or '<no output>'}"
+                )
+        elif _lease_annotations(_lease_document(observed.stdout)).get(NETWORK_POOL_MAX_SLOTS_ANNOTATION):
+            raise SmokeConfigurationError(
+                "refusing node-manager Lease takeover while the public API mutation Lease still "
+                "records an un-repaired worker network-slot setting"
+            )
+        if _lease_annotations(previous).get(NODE_MANAGER_SLOT_POOL_HOLDER_ANNOTATION) is not None:
+            self._renew_lease(
+                ownership,
+                "clearing the worker slot-pool holder marker",
+                {NODE_MANAGER_SLOT_POOL_HOLDER_ANNOTATION: None},
+            )
+
+    def acquire_node_manager_mutation(self) -> Callable[[], None]:
+        # Held from admission until the allowlist is back, which can be a
+        # whole scenario and its cleanup, so it outlasts the longest budget.
+        # Only a dead holder stamped by `acquire_worker_network_slots_mutation`
+        # may be reclaimed here: an unannotated execution-allowlist Lease whose
+        # restore failed deliberately blocks the next run until manual cleanup.
+        ownership = self._acquire_named_mutation_lease(
+            self._node_manager_lease_name(),
+            "node-manager DaemonSet mutation",
+            repair=self._ensure_no_recorded_worker_slots_before_node_manager_takeover,
+            reclaim_dead_holder=_is_slot_pool_node_manager_lease,
+            duration_seconds=NODE_MANAGER_MUTATION_LEASE_DURATION_SECONDS,
+        )
+        self._node_manager_lease_ownership = ownership
+
+        def release() -> None:
+            try:
+                self._release_lease(ownership)
+            finally:
+                if self._node_manager_lease_ownership is ownership:
+                    self._node_manager_lease_ownership = None
+
+        return release
+
+    def acquire_worker_network_slots_mutation(self) -> Callable[[], None]:
+        # Stamped atomically on acquisition so a killed slot-pool holder can be
+        # reclaimed by `repair_orphaned_limiter_faults` without ever reclaiming
+        # an unannotated execution-allowlist Lease.
+        ownership = self._acquire_named_mutation_lease(
+            self._node_manager_lease_name(),
+            "node-manager DaemonSet mutation",
+            reclaim_dead_holder=_is_slot_pool_node_manager_lease,
+            holder_annotations=(NODE_MANAGER_SLOT_POOL_HOLDER_ANNOTATION,),
+            clear_on_release=(NODE_MANAGER_SLOT_POOL_HOLDER_ANNOTATION,),
+            duration_seconds=NODE_MANAGER_MUTATION_LEASE_DURATION_SECONDS,
+        )
+        self._node_manager_lease_ownership = ownership
+
+        def release() -> None:
+            try:
+                self._release_lease(ownership)
+            finally:
+                if self._node_manager_lease_ownership is ownership:
+                    self._node_manager_lease_ownership = None
+
+        return release
+
+    def node_manager_allowed_environments(self) -> dict[str, str | None]:
+        return {
+            daemonset: self._daemonset_env_literal(daemonset, NODE_MANAGER, ALLOWED_ENVIRONMENTS_ENV)
+            for daemonset in NODE_MANAGER_DAEMONSETS
+        }
+
+    def set_node_manager_allowed_environments(self, values: Mapping[str, str | None]) -> None:
+        unknown = set(values) - set(NODE_MANAGER_DAEMONSETS)
+        if unknown:
+            raise ValueError(f"refusing to write env on {sorted(unknown)}, not a node-manager DaemonSet")
+        for value in values.values():
+            if value is not None and (not value or "\n" in value):
+                raise ValueError(f"refusing allowlist literal {value!r}")
+        self._set_daemonset_env(
+            values,
+            NODE_MANAGER,
+            ALLOWED_ENVIRONMENTS_ENV,
+            ownership=self._node_manager_lease_ownership,
+            what="node-manager",
+        )
+
+    def worker_network_pool_max_slots_env(self) -> str | None:
+        return self._daemonset_env_literal(NODE_MANAGER_DAEMONSETS[0], NODE_MANAGER, NETWORK_POOL_MAX_SLOTS_ENV)
+
+    def set_worker_network_pool_max_slots_env(
+        self,
+        value: str | None,
+        *,
+        record: tuple[str | None, Mapping[str, int]] | None = None,
+        rollout_timeout: float = 300,
+        shared_deadline: bool = False,
+    ) -> None:
+        """Set `SPACE_NODEMGR_NETWORK_POOL_MAX_SLOTS` on worker node-manager under both mutation Leases."""
+
+        if not _valid_network_pool_max_slots_literal(value):
+            raise ValueError(f"refusing worker network-slot literal {value!r}")
+        action = (
+            "a worker network-slot env override"
+            if record is not None
+            else "a worker network-slot env restore"
+        )
+        public_ownership = self._held_public_api_lease(action)
+        if self._node_manager_lease_ownership is None:
+            raise SmokeConfigurationError(
+                "refusing a worker network-slot write without the caller's live node-manager mutation Lease"
+            )
+        if record is not None:
+            standing_env, standing_capacities = record
+            encoded = json.dumps(
+                {"env": standing_env, "capacities": {str(k): int(v) for k, v in standing_capacities.items()}},
+                sort_keys=True,
+            )
+            _recorded_network_pool_max_slots(encoded)
+            self._renew_lease(
+                public_ownership,
+                action,
+                {NETWORK_POOL_MAX_SLOTS_ANNOTATION: encoded},
+            )
+        else:
+            self._renew_lease(public_ownership, action)
+        self._set_daemonset_env(
+            {NODE_MANAGER_DAEMONSETS[0]: value},
+            NODE_MANAGER,
+            NETWORK_POOL_MAX_SLOTS_ENV,
+            ownership=self._node_manager_lease_ownership,
+            what="worker node-manager",
+            rollout_timeout=rollout_timeout,
+            shared_deadline=shared_deadline,
+        )
+
+    def restore_worker_network_pool_max_slots_env(
+        self,
+        standing_env: str | None,
+        standing_capacities: Mapping[str, int],
+        *,
+        rollout_timeout: float = 300,
+        settle_timeout: float = 120,
+        shared_deadline: bool = False,
+    ) -> None:
+        """Restore `SPACE_NODEMGR_NETWORK_POOL_MAX_SLOTS`, await standing node capacities, and clear record."""
+
+        expected = expected_worker_network_pool_capacity(standing_env)
+        if not standing_capacities or any(
+            not isinstance(node, str)
+            or not node
+            or not isinstance(count, int)
+            or isinstance(count, bool)
+            or count != expected
+            for node, count in standing_capacities.items()
+        ):
+            raise SmokeConfigurationError(
+                f"refusing worker network-slot restore whose standing env {standing_env!r} "
+                f"(produces {expected}) disagrees with capacities {dict(standing_capacities)!r}"
+            )
+        public_ownership = self._held_public_api_lease("a worker network-slot env restore")
+        deadline = time.monotonic() + rollout_timeout if shared_deadline else None
+        self.set_worker_network_pool_max_slots_env(
+            standing_env,
+            rollout_timeout=max(0.1, deadline - time.monotonic()) if deadline is not None else rollout_timeout,
+            shared_deadline=shared_deadline,
+        )
+        remaining_settle = (
+            max(0.0, deadline - time.monotonic())
+            if deadline is not None
+            else settle_timeout
+        )
+        self._await_repaired_worker_network_slots(standing_env, standing_capacities, timeout=remaining_settle)
+        self._renew_lease(
+            public_ownership,
+            "clearing the worker network-slot setting record",
+            {NETWORK_POOL_MAX_SLOTS_ANNOTATION: None},
+        )
+
+    def _await_repaired_worker_network_slots(
+        self, standing_env: str | None, standing_capacities: Mapping[str, int], *, timeout: float
+    ) -> None:
+        # Every current sandbox node, not just the recorded ones: a worker that
+        # joined during the override advertises the shrunk count too. Nodes
+        # that left the pool drop out of the read.
+        expected = expected_worker_network_pool_capacity(standing_env)
+        deadline = time.monotonic() + timeout
+        last_nudge: float | None = None
+        last: dict[str, SandboxNodeSlots] = {}
+        while True:
+            last = self.sandbox_node_slots()
+            pending = [
+                node_name
+                for node_name, slots in last.items()
+                if slots.capacity != expected or slots.allocatable != expected
+            ]
+            if not pending:
+                return
+            now = time.monotonic()
+            if now >= deadline:
+                raise SmokeConfigurationError(
+                    f"worker network-slot capacity did not return to {expected} on every sandbox node "
+                    f"(standing record {dict(standing_capacities)}) within {timeout:g}s (last read: {last})"
+                )
+            if last_nudge is None or now - last_nudge >= _NODE_CTL_SLOT_RECONCILE_NUDGE_SECONDS:
+                for node_name in pending:
+                    self.publish_node_ctl_facet(node_name, "template-inventory")
+                last_nudge = time.monotonic()
+            remaining = deadline - time.monotonic()
+            if remaining > 0:
+                time.sleep(min(1.0, remaining))
+
+    def occupied_worker_network_slots_at_or_above(
+        self, min_slot_id: int
+    ) -> dict[str, tuple[OccupiedNetworkSlot, ...]]:
+        """Per worker node: persisted `network_slots` rows at or above `min_slot_id` that block shrink.
+
+        Mirrors `validate_startup_ownership` in `slot_pool/db.rs`: shrinking
+        `SPACE_NODEMGR_NETWORK_POOL_MAX_SLOTS` to `min_slot_id` fails startup
+        with `UnsafeShrink` if any persisted slot `>= min_slot_id` still carries
+        ownership fields or non-torn-down interface state.
+        """
+
+        if min_slot_id < 1:
+            raise ValueError(f"min_slot_id must be >= 1, got {min_slot_id}")
+        occupied: dict[str, tuple[OccupiedNetworkSlot, ...]] = {}
+        for node_name in self.node_manager_nodes(roles=(WORKER_ROLE,)):
+            rows = self._query_worker_occupied_slots(node_name, min_slot_id)
+            if rows:
+                occupied[node_name] = rows
+        return occupied
+
+    def _query_worker_occupied_slots(
+        self, node_name: str, min_slot_id: int
+    ) -> tuple[OccupiedNetworkSlot, ...]:
+        self._require_isolated_kind("on-node operations")
+        script = (
+            "import contextlib, json, os, sqlite3, sys, time\n"
+            "db_path = '/space/run/node-manager/node-manager.db'\n"
+            "min_slot_id = int(sys.argv[1])\n"
+            "query = (\n"
+            "    \"SELECT slot_id, NULLIF(sandbox_id, ''), state, health, (\"\n"
+            "    \"COALESCE(sandbox_id, '') != '' \"\n"
+            "    \"OR COALESCE(sandbox_uid, 0) != 0 \"\n"
+            "    \"OR pid IS NOT NULL \"\n"
+            "    \"OR pod_netns_path IS NOT NULL \"\n"
+            "    \"OR memory_reservation_mib IS NOT NULL\"\n"
+            "    \") FROM network_slots \"\n"
+            "    \"WHERE slot_id >= ? AND (\"\n"
+            "    \"COALESCE(sandbox_id, '') != '' \"\n"
+            "    \"OR COALESCE(sandbox_uid, 0) != 0 \"\n"
+            "    \"OR pid IS NOT NULL \"\n"
+            "    \"OR pod_netns_path IS NOT NULL \"\n"
+            "    \"OR memory_reservation_mib IS NOT NULL \"\n"
+            "    \"OR state != 'missing' \"\n"
+            "    \"OR health != 'unknown'\"\n"
+            "    \") ORDER BY slot_id\"\n"
+            ")\n"
+            "last_error = None\n"
+            "for attempt in range(3):\n"
+            "    if not os.path.exists(db_path):\n"
+            "        print('[]')\n"
+            "        raise SystemExit(0)\n"
+            "    try:\n"
+            "        with contextlib.closing(\n"
+            "            sqlite3.connect(f'file:{db_path}?mode=ro', uri=True, timeout=5.0, isolation_level=None)\n"
+            "        ) as conn:\n"
+            "            conn.execute('PRAGMA busy_timeout = 5000')\n"
+            "            conn.execute('BEGIN DEFERRED')\n"
+            "            try:\n"
+            "                rows = conn.execute(query, (min_slot_id,)).fetchall()\n"
+            "            finally:\n"
+            "                with contextlib.suppress(sqlite3.Error):\n"
+            "                    conn.execute('ROLLBACK')\n"
+            "        print(json.dumps(rows))\n"
+            "        raise SystemExit(0)\n"
+            "    except sqlite3.OperationalError as error:\n"
+            "        message = str(error).lower()\n"
+            "        if 'no such table' in message or (\n"
+            "            'unable to open database file' in message and not os.path.exists(db_path)\n"
+            "        ):\n"
+            "            print('[]')\n"
+            "            raise SystemExit(0) from None\n"
+            "        last_error = error\n"
+            "    except sqlite3.DatabaseError as error:\n"
+            "        last_error = error\n"
+            "    if attempt + 1 < 3:\n"
+            "        time.sleep(0.2)\n"
+            "print(f'sqlite read failed after 3 attempts: {last_error}', file=sys.stderr)\n"
+            "raise SystemExit(1)\n"
+        )
+        # Run in the Kind node container (`kindest/node` ships `/usr/bin/python3`
+        # with stdlib `sqlite3` and shares the `/space/run` hostPath inode with
+        # `space-node-manager`); `_node_shell_exec` uses `space-worker`, which
+        # carries neither `python3` nor `sqlite3`.
+        result = self._docker_exec(node_name, "python3", "-c", script, str(min_slot_id), timeout=30)
+        if result.returncode != 0:
+            raise SmokeConfigurationError(
+                f"could not read {node_name}'s node-manager.db: {result.detail() or '<no output>'}"
+            )
+        try:
+            raw_rows = json.loads(result.stdout or "[]")
+        except json.JSONDecodeError as error:
+            raise SmokeConfigurationError(
+                f"could not decode {node_name}'s node-manager.db slot rows: {result.stdout!r}"
+            ) from error
+        if not isinstance(raw_rows, list) or not all(
+            isinstance(row, list) and len(row) == 5 for row in raw_rows
+        ):
+            raise SmokeConfigurationError(
+                f"unexpected {node_name} node-manager.db slot row payload: {raw_rows!r}"
+            )
+        return tuple(
+            OccupiedNetworkSlot(
+                slot_id=int(slot_id),
+                sandbox_id=str(sandbox_id) if sandbox_id is not None else None,
+                state=str(state),
+                health=str(health),
+                owned=bool(owned),
+            )
+            for slot_id, sandbox_id, state, health, owned in raw_rows
+        )
+
+    def node_manager_daemonsets(self) -> Mapping[str, str]:
+        return dict(zip((WORKER_ROLE, BUILDER_ROLE), NODE_MANAGER_DAEMONSETS))
+
+    def node_manager_nodes(self, roles: Collection[str] = NODE_ROLES) -> tuple[str, ...]:
+        kind_roles = {WORKER_ROLE: KIND_WORKER_ROLE, BUILDER_ROLE: KIND_BUILDER_ROLE}
+        unknown = sorted(set(roles) - set(kind_roles))
+        if unknown:
+            raise ValueError(f"no node-manager role {unknown}; known: {sorted(kind_roles)}")
+        nodes: set[str] = set()
+        for role in (kind_roles[role] for role in NODE_ROLES if role in roles):
+            result = self.kubectl(
+                "get", "pods", "-l", _node_service_selector(NODE_MANAGER, role=role),
+                "-o", "jsonpath={.items[*].spec.nodeName}", timeout=15,
+            )
+            nodes.update(_require_ok(result, f"list {role} node-manager pods").split())
+        return tuple(sorted(_kube_node_name(node) for node in nodes))
+
+    def install_runtime_release(self, node_name: str, release: str) -> str:
+        if not re.fullmatch(r"[a-z]+-[0-9]+\.[0-9]+\.[0-9]+", release):
+            raise ValueError(f"refusing runtime release {release!r}")
+        result = self._node_shell_exec(
+            node_name, f"space-rtmgr runtimes install {shlex.quote(release)}", timeout=600
+        )
+        return _require_ok(result, f"install runtime {release} on {node_name}")
 
     def local_template_names(self, node_name: str) -> frozenset[str]:
         result = self._node_shell_exec(node_name, "space-tmplmgr list", timeout=60)
@@ -5664,6 +9686,15 @@ ON CONFLICT (key_hash) DO NOTHING;
         )
 
     def running_controller_stopped_replacement_envs(self) -> list[dict[str, str | None]]:
+        return self._running_controller_env_literals(
+            STOPPED_REPLACEMENT_ENV_KEYS, value_from_refusal="; the scenario reads only literal flags"
+        )
+
+    def _running_controller_env_literals(
+        self, keys: Sequence[str], *, value_from_refusal: str
+    ) -> list[dict[str, str | None]]:
+        """The literals of `keys` on every running, not-terminating controller pod."""
+
         listing = self.kubectl(
             "get", "pods", "-l", KIND_CONTROLLER_SELECTOR, "-o", "json", timeout=15
         )
@@ -5679,9 +9710,9 @@ ON CONFLICT (key_hash) DO NOTHING;
             envs.append(
                 _env_literals(
                     containers[0].get("env") or [],
-                    STOPPED_REPLACEMENT_ENV_KEYS,
+                    keys,
                     owner=str(metadata.get("name", "a cluster-controller pod")),
-                    value_from_refusal="; the scenario reads only literal flags",
+                    value_from_refusal=value_from_refusal,
                 )
             )
         return envs
@@ -5876,6 +9907,156 @@ ON CONFLICT (key_hash) DO NOTHING;
             )
         return state
 
+    def node_disk_snapshot(self, node_name: str, sandbox_id: str) -> str:
+        canonical = _sql_uuid(sandbox_id)
+        result = self._node_shell_exec(
+            node_name, f"space-sbxmgr snapshot --disk {canonical}", timeout=120
+        )
+        out = _require_ok(result, f"take a disk snapshot of {canonical} on {node_name}")
+        # `Disk snapshot: <label> -> <name>`
+        name = out.strip().rsplit("->", 1)[-1].strip()
+        if not _NODE_SNAPSHOT_NAME.fullmatch(name):
+            raise RuntimeError(f"space-sbxmgr snapshot printed no snapshot name: {out.strip()!r}")
+        return name
+
+    def node_rollback(self, node_name: str, sandbox_id: str, snapshot: str) -> NodeCliOutcome:
+        canonical = _sql_uuid(sandbox_id)
+        if not _NODE_SNAPSHOT_NAME.fullmatch(snapshot):
+            raise ValueError(f"refusing snapshot name {snapshot!r}")
+        result = self._node_shell_exec(
+            node_name, f"space-sbxmgr rollback {canonical} {shlex.quote(snapshot)}", timeout=180
+        )
+        return NodeCliOutcome(
+            exit_code=result.returncode, stdout=result.stdout, stderr=result.stderr
+        )
+
+    def pause_in_memory(self, sandbox_id: str) -> None:
+        """Native `:pause`: keep the VM resident, paused. Returns once accepted."""
+
+        self._require_isolated_kind("native pause")
+        public_id = f"sbx_{_sql_uuid(sandbox_id)}"
+        request = Request(
+            self.config.api_url.rstrip("/") + f"/v1/sandboxes/{quote(public_id, safe='')}:pause",
+            method="POST",
+            headers={
+                "Authorization": "Bearer " + self._admin_token(),
+                "Content-Type": "application/json",
+                "Idempotency-Key": f"space-smoke-pause-{secrets.token_hex(8)}",
+            },
+            data=b"{}",
+        )
+        try:
+            with _URL_OPEN(request, timeout=20) as response:
+                response.read()
+        except HTTPError as error:
+            raise RuntimeError(f"native :pause returned HTTP {error.code}") from None
+        except (URLError, OSError):
+            raise RuntimeError("native :pause failed") from None
+
+    def native_sandbox_state(self, sandbox_id: str) -> str:
+        """The sandbox's control-plane `state` from the native `/v1` read."""
+
+        payload = self._admin_v1("GET", f"sandboxes/sbx_{quote(_sql_uuid(sandbox_id), safe='')}")
+        state = payload.get("state") if isinstance(payload, dict) else None
+        return str(state) if isinstance(state, str) else ""
+
+    def native_sandbox_present(self, sandbox_id: str) -> bool:
+        """Whether the native `/v1` read still finds the sandbox (False on 404)."""
+
+        self._require_isolated_kind("native sandbox read")
+        public_id = f"sbx_{_sql_uuid(sandbox_id)}"
+        request = Request(
+            self.config.api_url.rstrip("/") + f"/v1/sandboxes/{quote(public_id, safe='')}",
+            method="GET",
+            headers={"Authorization": "Bearer " + self._admin_token()},
+        )
+        try:
+            with _URL_OPEN(request, timeout=20) as response:
+                response.read()
+                return True
+        except HTTPError as error:
+            if error.code == 404:
+                return False
+            raise RuntimeError(f"native sandbox read returned HTTP {error.code}") from None
+        except (URLError, OSError):
+            raise RuntimeError("native sandbox read failed") from None
+
+    def api_delete(self, sandbox_id: str) -> str:
+        """The public delete (`DELETE /v1/sandboxes/{id}`); returns its operation id."""
+
+        self._require_isolated_kind("native delete")
+        public_id = f"sbx_{_sql_uuid(sandbox_id)}"
+        request = Request(
+            self.config.api_url.rstrip("/") + f"/v1/sandboxes/{quote(public_id, safe='')}",
+            method="DELETE",
+            headers={
+                "Authorization": "Bearer " + self._admin_token(),
+                "Idempotency-Key": f"space-smoke-delete-{secrets.token_hex(8)}",
+            },
+        )
+        try:
+            with _URL_OPEN(request, timeout=60) as response:
+                payload = json.load(response)
+        except HTTPError as error:
+            raise RuntimeError(f"native delete returned HTTP {error.code}") from None
+        except (URLError, OSError, ValueError):
+            raise RuntimeError("native delete failed") from None
+        operation_id = payload.get("operation_id") if isinstance(payload, dict) else None
+        if not isinstance(operation_id, str) or not operation_id:
+            raise RuntimeError("native delete returned no operation_id")
+        return operation_id
+
+    def operation(self, operation_id: str) -> dict[str, Any]:
+        """The public operation's record (`GET /v1/operations/{id}`)."""
+
+        payload = self._admin_v1("GET", f"operations/{quote(operation_id, safe='')}")
+        return payload if isinstance(payload, dict) else {}
+
+    def hold_node_manager(self, node_name: str) -> None:
+        """Stop node-manager on the node (SIGSTOP), so its RPCs wait."""
+
+        result = self._node_shell_exec(node_name, _HOLD_NODE_MANAGER_SCRIPT, timeout=30)
+        _require_ok(result, f"hold node-manager on {node_name}")
+
+    def release_node_manager(self, node_name: str) -> None:
+        """Continue every node-manager on the node (SIGCONT)."""
+
+        result = self._node_shell_exec(node_name, _RELEASE_NODE_MANAGER_SCRIPT, timeout=30)
+        _require_ok(result, f"release node-manager on {node_name}")
+
+    def kill_sandbox_runtime(self, node_name: str, sandbox_id: str) -> str:
+        """SIGKILL the sandbox's Firecracker, found through its own `fc.pid` link, and
+        wait until it is reaped. Returns the script's report (pid, parent, reap time)."""
+
+        script = _KILL_SANDBOX_RUNTIME_SCRIPT.replace("__SANDBOX__", _sql_uuid(sandbox_id))
+        result = self._node_shell_exec(node_name, script, timeout=30)
+        return _require_ok(result, f"kill sandbox {sandbox_id}'s runtime on {node_name}").strip()
+
+    def node_sandbox_delete(
+        self, node_name: str, sandbox_id: str, *, discard_reason: str | None
+    ) -> CommandResult:
+        """`space-sbxmgr delete --blocking`, as root on the node; a discard with a reason."""
+
+        command = f"space-sbxmgr delete --blocking {_sql_uuid(sandbox_id)}"
+        if discard_reason is not None:
+            command += f" --discard-retained-filesystem --reason {shlex.quote(discard_reason)}"
+        return self._node_shell_exec(node_name, command, timeout=180)
+
+    def discard_attempt_window_seconds(self, node_name: str) -> int:
+        """The window the node's discard refuses within (`SPACE_SBX_DISCARD_ATTEMPT_WINDOW_SECS`).
+
+        Unset or unparsable is the six-hour recovery window, which no smoke can
+        wait out.
+        """
+
+        raw = str(
+            self._node_service_env(node_name, NODE_SANDBOX_MANAGER).get(
+                "SPACE_SBX_DISCARD_ATTEMPT_WINDOW_SECS"
+            )
+            or ""
+        ).strip()
+        return int(raw) if raw.isdigit() else 6 * 60 * 60
+
     def startup_recovery_log(self, node_name: str) -> list[str]:
         pod = self._node_service_pod(node_name, NODE_TEMPLATE_MANAGER)
         # Oldest attempt first: a failed startup restarts the container, and
@@ -5933,6 +10114,14 @@ ON CONFLICT (key_hash) DO NOTHING;
             raise SmokeConfigurationError(f"the bench runs no single Rust build: {result.detail()}")
         return result.stdout.strip()
 
+    def drain_v2_enabled(self) -> bool:
+        # The public API Deployment's SPACE_DRAIN_V2_ENABLED, which is what
+        # refuses a v1 `:drain`, read with the API's own flag vocabulary
+        # (`pplx_space_env_vars::parse_env_flag`).
+        name = self._public_api_deployment()
+        value = self._read_deployment_env(name, ("SPACE_DRAIN_V2_ENABLED",))["SPACE_DRAIN_V2_ENABLED"]
+        return (value or "").strip().lower() in {"1", "true", "yes", "on", "enabled"}
+
     def substrate(self) -> str:
         # The API Deployment's SPACE_K8S_CONTROL_PLANE, which the bring-up
         # reads too (space_kind_deployed_substrate, infra/space/kind/lib/substrate.sh).
@@ -5947,11 +10136,12 @@ ON CONFLICT (key_hash) DO NOTHING;
 
     # --- cluster-controller leader election ------------------------------------
     #
-    # The two faults behind `local.leader_election_brownout_keeps_one_leader`:
-    # a refused third contender, and the apiserver's static pod taken away. The
-    # node reads go through `docker exec` and the node's CRI rather than
-    # kubectl, because they are the only reads that answer while the apiserver
-    # is down.
+    # The faults behind `local.leader_election_brownout_keeps_one_leader`: a
+    # refused third contender, an unreachable budget control, and the two
+    # healthy replicas cut off from the apiserver in their own network
+    # namespaces.
+    # Container exits and readiness markers are read through `docker exec` and
+    # the node's CRI, which see an exit kubelet has already cleaned up.
 
     def controller_replicas(self) -> int:
         result = self.kubectl(
@@ -5969,6 +10159,12 @@ ON CONFLICT (key_hash) DO NOTHING;
     def controller_reconciler_tick_env(self) -> dict[str, str | None]:
         return self._deployment_env_literals(self._controller_deployment(), tuple(RECONCILER_TICK_ENV))
 
+    def controller_metric_export_interval_seconds(self) -> float:
+        raw = self._deployment_env_literals(
+            self._controller_deployment(), (OTEL_METRIC_EXPORT_INTERVAL_ENV,)
+        )[OTEL_METRIC_EXPORT_INTERVAL_ENV]
+        return _metric_export_interval_seconds(raw, owner="the cluster-controller")
+
     def controller_liveness_budget_env(self, *, refused_contender: bool = False) -> str | None:
         if not refused_contender:
             return self._deployment_env_literals(
@@ -5985,9 +10181,8 @@ ON CONFLICT (key_hash) DO NOTHING;
         )[LIVENESS_BUDGET_ENV]
 
     def set_controller_liveness_budget_env(self, seconds: str, *, lease_ttl: str) -> None:
-        for name, value in (("liveness-budget", seconds), ("lease-TTL", lease_ttl)):
-            if _LIVENESS_BUDGET_VALUE.fullmatch(value) is None:
-                raise ValueError(f"refusing {name} value {value!r}")
+        # Refuses either value as a contender's placement would.
+        _contender_timings(seconds, lease_ttl)
         # Resolved here, in setup, so the restore in cleanup looks nothing up.
         deployment = self._controller_deployment()
         # The restore removes the TTL key rather than writing a captured
@@ -6059,9 +10254,12 @@ ON CONFLICT (key_hash) DO NOTHING;
         if wait:
             self._await_deployment_rollout(deployment, timeout=180)
 
-    def controller_lease(self) -> ControllerLease | None:
+    def await_controller_rollout(self, *, timeout: float = 180) -> None:
+        self._await_deployment_rollout(self._controller_deployment(), timeout=timeout)
+
+    def controller_lease(self, *, timeout: float = 15) -> ControllerLease | None:
         result = self.kubectl(
-            "get", "lease", CONTROLLER_LEASE_NAME, "-o", "json", timeout=15
+            "get", "lease", CONTROLLER_LEASE_NAME, "-o", "json", timeout=timeout
         )
         if result.returncode != 0 and "notfound" in result.detail().lower().replace(" ", ""):
             return None
@@ -6082,16 +10280,12 @@ ON CONFLICT (key_hash) DO NOTHING;
             ]
         )
 
-    def watch_controller_lease(self) -> KubectlLeaseWatch:
-        return KubectlLeaseWatch(
-            [
-                "kubectl", "--context", self.config.context, "-n", KIND_NAMESPACE,
-                "get", "lease", CONTROLLER_LEASE_NAME, "--watch", "-o", "json",
-            ]
-        )
-
-    def controller_pods(self, *, refused_contender: bool = False) -> list[ControllerPod]:
+    def controller_pods(
+        self, *, refused_contender: bool = False, budget_contender: bool = False
+    ) -> list[ControllerPod]:
         selector = REFUSED_CONTENDER_SELECTOR if refused_contender else KIND_CONTROLLER_SELECTOR
+        if budget_contender:
+            selector = f"app.kubernetes.io/name={BUDGET_CONTENDER_NAME}"
         result = self.kubectl("get", "pods", "-l", selector, "-o", "json", timeout=15)
         pods = []
         for item in json.loads(_require_ok(result, "list cluster-controller pods") or "{}").get(
@@ -6106,16 +10300,25 @@ ON CONFLICT (key_hash) DO NOTHING;
                 ),
                 {},
             )
-            terminated = (container.get("lastState") or {}).get("terminated") or {}
+            terminated = (
+                (container.get("state") or {}).get("terminated")
+                or (container.get("lastState") or {}).get("terminated") or {}
+            )
+            ready = next(
+                (
+                    condition
+                    for condition in status.get("conditions") or []
+                    if condition.get("type") == "Ready"
+                ),
+                {},
+            )
             pods.append(
                 ControllerPod(
                     name=str(metadata.get("name", "")),
                     uid=str(metadata.get("uid", "")),
                     node=str((item.get("spec") or {}).get("nodeName") or ""),
-                    ready=any(
-                        condition.get("type") == "Ready" and condition.get("status") == "True"
-                        for condition in status.get("conditions") or []
-                    ),
+                    ready=ready.get("status") == "True",
+                    ready_changed_at=_kube_epoch(ready.get("lastTransitionTime")),
                     deleting=bool(metadata.get("deletionTimestamp")),
                     restart_count=int(container.get("restartCount") or 0),
                     started_at=_kube_epoch(
@@ -6127,8 +10330,53 @@ ON CONFLICT (key_hash) DO NOTHING;
             )
         return sorted(pods, key=lambda pod: pod.name)
 
-    def place_refused_contender(self) -> None:
+    def place_budget_contender(self, *, liveness_budget: str, lease_ttl: str) -> None:
+        """Run the same controller against an unreachable, pod-local API endpoint."""
+        self._require_isolated_kind("placing a leader-election budget control")
+        result = self.kubectl("get", "deploy", self._controller_deployment(), "-o", "json", timeout=15)
+        deployment = json.loads(_require_ok(result, "read the cluster-controller Deployment"))
+        nodes = sorted({pod.node for pod in self.controller_pods() if pod.node})
+        if not nodes:
+            raise SmokeConfigurationError("no controller node for the budget control")
+        document = refused_contender_pod(
+            deployment, node=nodes[0], env=_contender_timings(liveness_budget, lease_ttl)
+        )
+        document["metadata"]["name"] = BUDGET_CONTENDER_NAME
+        document["metadata"]["labels"]["app.kubernetes.io/name"] = BUDGET_CONTENDER_NAME
+        spec = document["spec"]
+        if spec.get("hostNetwork"):
+            raise SmokeConfigurationError("budget control requires a pod-local network namespace")
+        spec["restartPolicy"] = "Never"
+        spec["initContainers"] = [
+            container for container in spec["initContainers"]
+            if container["name"] != REFUSED_CONTENDER_GATE_CONTAINER
+        ]
+        spec["volumes"] = [volume for volume in spec["volumes"] if volume["name"] != REFUSED_CONTENDER_GATE_CONTAINER]
+        controller = next(container for container in spec["containers"] if container["name"] == CONTROLLER_CONTAINER)
+        # Config::infer builds its client lazily. The caches' bounded startup
+        # wait is shared with the refused contender; the election loop then
+        # classifies actual connection failures and must spend its budget.
+        overrides = {"KUBERNETES_SERVICE_HOST": "127.0.0.1", "KUBERNETES_SERVICE_PORT": "1"}
+        controller["env"] = [env for env in controller.get("env", []) if env["name"] not in overrides]
+        controller["env"].extend({"name": name, "value": value} for name, value in overrides.items())
+        self.remove_budget_contender(wait=True)
+        _require_ok(self.kubectl("create", "-f", "-", input_text=json.dumps(document), timeout=30),
+                    "create the leader-election budget control")
+
+    def remove_budget_contender(self, *, wait: bool = False) -> None:
+        _require_ok(self.kubectl("delete", "pod", BUDGET_CONTENDER_NAME,
+                                "--ignore-not-found", "--wait=false", timeout=CLEANUP_REQUEST_SECONDS),
+                    "delete the leader-election budget control")
+        if wait:
+            deadline = time.monotonic() + 120
+            while self.controller_pods(budget_contender=True):
+                if time.monotonic() >= deadline:
+                    raise SmokeConfigurationError("the old budget control outlived its deletion")
+                time.sleep(2)
+
+    def place_refused_contender(self, *, liveness_budget: str, lease_ttl: str) -> None:
         self._require_isolated_kind("placing a refused leader-election contender")
+        timings = _contender_timings(liveness_budget, lease_ttl)
         account = f"system:serviceaccount:{KIND_NAMESPACE}:{REFUSED_CONTENDER_SERVICE_ACCOUNT}"
         for verb in ("get", "update"):
             allowed = self.kubectl(
@@ -6154,7 +10402,7 @@ ON CONFLICT (key_hash) DO NOTHING;
         _require_ok(
             self.kubectl(
                 "create", "-f", "-",
-                input_text=json.dumps(refused_contender_pod(deployment, node=nodes[0])),
+                input_text=json.dumps(refused_contender_pod(deployment, node=nodes[0], env=timings)),
                 timeout=30,
             ),
             "create the refused leader-election contender",
@@ -6166,8 +10414,7 @@ ON CONFLICT (key_hash) DO NOTHING;
             time.sleep(2)
 
     def release_refused_contender(self) -> None:
-        # Read right after the apiserver answers again, while kubectl may still
-        # be reconnecting.
+        # A plain retry of the read, which kubectl can briefly fail.
         deadline = time.monotonic() + 60
         while True:
             result = self.kubectl(
@@ -6200,9 +10447,9 @@ ON CONFLICT (key_hash) DO NOTHING;
     def remove_refused_contender(self, *, wait: bool = True) -> None:
         # The Deployment is the shape earlier versions of the scenario ran the
         # contender as; one a killed run left behind would keep a pod under the
-        # contender's selector. Not `--wait`: right after an apiserver outage
-        # the node's kubelet can take a minute or more to see the deletion,
-        # which the poll below outlasts.
+        # contender's selector. Not `--wait`, so cleanup can bound the request
+        # at CLEANUP_REQUEST_SECONDS; with `wait`, the poll below outlasts the
+        # contender's teardown.
         _require_ok(
             self.kubectl(
                 "delete", f"pod/{REFUSED_CONTENDER_NAME}", f"deployment/{REFUSED_CONTENDER_NAME}",
@@ -6219,46 +10466,108 @@ ON CONFLICT (key_hash) DO NOTHING;
                 raise RuntimeError("the refused contender's pod outlived its deletion")
             time.sleep(2)
 
-    def control_plane_node(self) -> str:
-        result = self.kubectl(
-            "get", "nodes", "-l", "node-role.kubernetes.io/control-plane", "-o",
-            "jsonpath={.items[*].metadata.name}", timeout=15,
-        )
-        names = _require_ok(result, "find the Kind control-plane node").split()
-        if len(names) != 1:
-            raise SmokeConfigurationError(
-                f"expected one Kind control-plane node, found {names or 'none'}"
+    def cut_controllers_off_from_apiserver(
+        self, pod_names: Sequence[str], targets: Sequence[str], *, timeout: float
+    ) -> dict[str, tuple[float, float]]:
+        self._require_isolated_kind("cutting a cluster-controller pod off from the apiserver")
+        for target in targets:
+            if _APISERVER_TARGET.fullmatch(target) is None:
+                raise ValueError(f"refusing apiserver target {target!r}")
+        # Every lookup comes first, so the cuts follow one another.
+        nodes = {}
+        for pod_name in pod_names:
+            result = self.kubectl("get", "pod", _kube_pod_name(pod_name), "-o", "json", timeout=15)
+            spec = json.loads(_require_ok(result, f"read pod {pod_name}") or "{}").get("spec") or {}
+            if spec.get("hostNetwork"):
+                raise SmokeConfigurationError(
+                    f"{pod_name} shares its node's network namespace; cutting it off would cut the node off"
+                )
+            nodes[pod_name] = str(spec.get("nodeName") or "")
+        cuts = {}
+        for pod_name in pod_names:
+            started = time.time()
+            _require_ok(
+                self._docker_exec(
+                    nodes[pod_name], "sh", "-c", _APISERVER_CUT_SCRIPT, "sh",
+                    KIND_NAMESPACE, pod_name, APISERVER_CUT_CHAIN, "cut", *targets,
+                    timeout=timeout,
+                ),
+                f"cut {pod_name} off from the apiserver",
             )
-        return self._kind_node_container(names[0])
+            cuts[pod_name] = (started, time.time())
+        return cuts
 
-    def apiserver_answers(self) -> bool:
-        result = self.executor.run(
-            ["kubectl", "--context", self.config.context, "get", "--raw", "/readyz",
-             "--request-timeout=3s"],
-            timeout=10,
-        )
-        return result.returncode == 0 and result.stdout.strip() == "ok"
-
-    def park_apiserver(self, node_name: str) -> None:
-        self._require_isolated_kind("taking the Kind apiserver down")
+    def reconnect_controller_to_apiserver(
+        self, node_name: str, pod_name: str, *, timeout: float | None = None
+    ) -> None:
+        # One exec, which looks nothing up through the apiserver, so cleanup
+        # can bound it; a pod whose sandbox is gone has no cut left to remove.
         _require_ok(
             self._docker_exec(
-                node_name, "sh", "-c",
-                f"test ! -e {APISERVER_PARKED_MANIFEST} && mv {APISERVER_MANIFEST} {APISERVER_PARKED_MANIFEST}",
+                node_name, "sh", "-c", _APISERVER_CUT_SCRIPT, "sh",
+                KIND_NAMESPACE, _kube_pod_name(pod_name), APISERVER_CUT_CHAIN, "reconnect",
+                timeout=CLEANUP_REQUEST_SECONDS if timeout is None else timeout,
             ),
-            "park the apiserver manifest",
+            f"reconnect {pod_name} to the apiserver",
         )
 
-    def restore_apiserver(self, node_name: str, *, timeout: float = 30) -> None:
-        _require_ok(
-            self._docker_exec(
-                node_name, "sh", "-c",
-                f"if test -e {APISERVER_PARKED_MANIFEST}; then "
-                f"mv {APISERVER_PARKED_MANIFEST} {APISERVER_MANIFEST}; fi",
-                timeout=timeout,
-            ),
-            "restore the apiserver manifest",
+    def apiserver_cut_targets(self) -> list[str]:
+        """`ip:port` of each of the `kubernetes` Service's ClusterIPs and of each of its endpoints."""
+
+        service = json.loads(
+            _require_ok(
+                self.kubectl("-n", "default", "get", "service", "kubernetes", "-o", "json", timeout=15),
+                "read the kubernetes Service",
+            )
+            or "{}"
+        ).get("spec") or {}
+        slices = json.loads(
+            _require_ok(
+                self.kubectl(
+                    "-n", "default", "get", "endpointslices",
+                    "-l", "kubernetes.io/service-name=kubernetes", "-o", "json", timeout=15,
+                ),
+                "read the kubernetes Service's endpoints",
+            )
+            or "{}"
+        ).get("items") or []
+        # A dual-stack Service lists a second ClusterIP and a second slice of
+        # endpoints; a pod could reach the apiserver through either, and the
+        # cut covers IPv4 only, so either refuses the bench.
+        for item in slices:
+            address_type = item.get("addressType")
+            if address_type != "IPv4":
+                raise SmokeConfigurationError(
+                    f"the apiserver cut supports IPv4 only; the kubernetes Service has an "
+                    f"EndpointSlice of addressType {address_type!r}"
+                )
+        cluster_ips = [str(ip) for ip in service.get("clusterIPs") or [service.get("clusterIP") or ""]]
+        pairs = {
+            (cluster_ip, int(port["port"]))
+            for cluster_ip in cluster_ips
+            for port in service.get("ports") or []
+        }
+        pairs.update(
+            (str(address), int(port["port"]))
+            for item in slices
+            for endpoint in item.get("endpoints") or []
+            for address in endpoint.get("addresses") or []
+            for port in item.get("ports") or []
         )
+        targets = []
+        for address, port in sorted(pairs):
+            try:
+                ipaddress.IPv4Address(address)
+            except ValueError:
+                raise SmokeConfigurationError(
+                    f"the apiserver cut supports IPv4 only; the kubernetes Service names {address!r}"
+                ) from None
+            if not 0 < port < 65536:
+                raise ValueError(f"refusing apiserver port {port}")
+            targets.append(f"{address}:{port}")
+        if len(targets) < 2:
+            raise SmokeConfigurationError(f"expected the apiserver's ClusterIP and an endpoint, found {targets}")
+        return targets
 
     def node_controller_containers(self, node_name: str, pod_name: str) -> list[NodeContainer]:
         listing = self._docker_exec(
@@ -6305,7 +10614,7 @@ ON CONFLICT (key_hash) DO NOTHING;
 
     def _kind_node_container(self, node_name: str) -> str:
         if not re.fullmatch(
-            rf"{re.escape(self.config.cluster)}-(control-plane|worker[0-9]*)", node_name
+            rf"{re.escape(self.config.cluster)}-(control-plane[0-9]*|worker[0-9]*)", node_name
         ):
             raise ValueError(f"refusing node {node_name!r} outside Kind cluster {self.config.cluster}")
         return node_name
@@ -6701,234 +11010,11 @@ ON CONFLICT (key_hash) DO NOTHING;
             )
         return values
 
-    # ----- DrainGateControl -----------------------------------------------------
-    #
-    # The admin `:terminate` occupancy guard is the only consumer of
-    # `drain_gate_blockers_for_node` that answers over HTTP, and the store-level
-    # tests cannot see the response. Driving it needs two real writes — one
-    # `nodes` row to `drained`, one pinned `suspending` row — so both are fenced
-    # on their own mutation Lease and recorded on it for orphan repair.
-
-    def _admin_bearer_token(self) -> str:
-        token = self.environment.get("SPACE_API_TOKEN", "").strip()
-        if not token:
-            token_file = self.environment.get("SPACE_SMOKE_KIND_ADMIN_TOKEN_FILE")
-            if token_file:
-                token = Path(token_file).read_text().strip()
-        if not token:
-            raise SmokeConfigurationError(
-                "admin routes need SPACE_API_TOKEN or SPACE_SMOKE_KIND_ADMIN_TOKEN_FILE"
-            )
-        return token
-
-    def acquire_drain_gate_mutation(self) -> Callable[[], None]:
-        context_hash = hashlib.sha256(self.config.context.encode()).hexdigest()[:16]
-        name = f"space-smoke-drain-gate-{context_hash}"
-
-        def repair_orphaned_seed(
-            previous: Mapping[str, object], ownership: _LeaseOwnership
-        ) -> None:
-            self._undo_recorded_drain_gate_writes(
-                ownership, _lease_annotations(previous), "an orphaned drain-gate repair"
-            )
-
-        ownership = self._acquire_named_mutation_lease(
-            name, "drain gate mutation", repair=repair_orphaned_seed
-        )
-        self._drain_gate_lease_ownership = ownership
-
-        def release() -> None:
-            self._release_lease(ownership)
-            if self._drain_gate_lease_ownership is ownership:
-                self._drain_gate_lease_ownership = None
-
-        return release
-
-    def _owned_drain_gate_lease(self, action: str) -> _LeaseOwnership:
-        ownership = self._drain_gate_lease_ownership
-        if ownership is None:
-            raise SmokeConfigurationError(
-                f"refusing {action} without the caller's live mutation Lease "
-                "(drain gate mutation)"
-            )
-        self._assert_lease_owned(ownership, action)
-        return ownership
-
-    def seed_drain_gate_blocker(self) -> DrainGateBlocker:
-        self._require_isolated_kind("seeding a drain-gate blocker")
-        ownership = self._owned_drain_gate_lease("seeding a drain-gate blocker")
-        node_id = self._returned_value(
-            self._psql(IDLE_UNPINNED_NODE_SQL, action="select an idle registered node")
-        )
-        if not node_id:
-            raise SmokeConfigurationError(
-                "no node is free of a drain phase and of every "
-                "sandbox pin; the drain-gate refusal would not be attributable"
-            )
-        node_id = _sql_uuid(node_id)
-        # Row first, then the drain. A node that is `drained` with no blocker is
-        # the shape `drained_node_terminator` acts on, and on this bench it runs
-        # with the kube-delete backend, so that shape must never exist — not
-        # between two statements and not after a death between them. Pinned to
-        # an undrained node, the row only matters to a drain someone else starts
-        # in that window, which it would hold, never release.
-        #
-        # Record before each write: dying between a write and its annotation
-        # must leave the next holder over-cleaning, never under-cleaning.
-        #
-        # Mint the row's id before inserting it, so the annotation can precede
-        # the write. Letting the INSERT allocate it leaves a window where the
-        # row is committed and the Lease cannot name it, and a `suspending` row
-        # nobody can name is a permanent drain blocker for every later run on
-        # this bench. Minting is a read, so dying right after it leaves nothing
-        # behind.
-        sandbox_id = _sql_uuid(
-            self._returned_value(
-                self._psql(
-                    MINT_SANDBOX_ID_SQL, action="mint the drain-gate blocker's id"
-                )
-            )
-        )
-        self._annotate_lease(ownership.name, DRAIN_GATE_SANDBOX_ANNOTATION, sandbox_id)
-        inserted = self._returned_value(
-            self._psql(
-                SEED_DRAIN_GATE_BLOCKER_SQL.format(
-                    sandbox_id=sandbox_id,
-                    node_id=node_id,
-                    org_id=SMOKE_ORG_ID,
-                    user_id=SMOKE_USER_ID,
-                ),
-                action="seed a suspending sandbox pinned to the idle node",
-            )
-        )
-        if inserted != sandbox_id:
-            raise SmokeConfigurationError("the drain-gate blocker row was not seeded")
-        self._annotate_lease(ownership.name, DRAIN_GATE_NODE_ANNOTATION, node_id)
-        drained = self._returned_value(
-            self._psql(
-                SET_NODE_DRAINED_SQL.format(node_id=node_id),
-                action="move the pinned node to drained",
-            )
-        )
-        if not drained:
-            # Someone else gave the node a drain phase between the read and
-            # this write, so it is not ours to undo: drop the record before
-            # failing, or the cleanup would undrain a node this run never
-            # drained.
-            self._assert_lease_owned(ownership, "dropping an unearned drain record")
-            self._annotate_lease(ownership.name, DRAIN_GATE_NODE_ANNOTATION, None)
-            raise SmokeConfigurationError(
-                "the selected node acquired a drain phase between the read and "
-                "the write"
-            )
-        return DrainGateBlocker(node_id=node_id, sandbox_id=sandbox_id)
-
-    def _undo_recorded_drain_gate_writes(
-        self,
-        ownership: _LeaseOwnership,
-        annotations: Mapping[str, object],
-        action: str,
-    ) -> None:
-        """Undo what the Lease records: the drain phase first, then the row.
-
-        That order is not cosmetic. An undrained node still holding a blocker
-        is a live cluster's ordinary state; a node left `drained` whose
-        blocker has already gone is the shape `drained_node_terminator` acts
-        on. Each write is re-fenced on the Lease immediately before it, and
-        the annotation is cleared only after its write commits, so a death
-        anywhere in here leaves the next holder over-cleaning.
-
-        The row goes only once the node is out of `drained` by this undo or
-        already was. A node in another phase, `terminating` after an accepted
-        `:terminate` above all, keeps its row and both records, and the undo
-        raises.
-        """
-
-        recorded_node = annotations.get(DRAIN_GATE_NODE_ANNOTATION)
-        if isinstance(recorded_node, str) and recorded_node:
-            self._assert_lease_owned(ownership, action)
-            found = self._returned_value(
-                self._psql(
-                    CLEAR_NODE_DRAIN_PHASE_SQL.format(
-                        node_id=_sql_uuid(recorded_node)
-                    ),
-                    action="return the seeded node to no drain phase",
-                )
-            )
-            if found not in DRAIN_PHASE_RESET_DONE:
-                # Most likely `terminating`: `:terminate` accepted the node, the
-                # regression this scenario exists to catch. The row is then the
-                # only thing the terminator's gate still sees, so keep it and the
-                # Lease's record of both writes, and fail loudly instead.
-                raise RuntimeError(
-                    f"the seeded node is {found or 'unreadable'}, not drained; "
-                    "keeping its blocker row and the Lease record so the node "
-                    "stays held and a later run can repair it"
-                )
-            self._annotate_lease(ownership.name, DRAIN_GATE_NODE_ANNOTATION, None)
-        recorded_sandbox = annotations.get(DRAIN_GATE_SANDBOX_ANNOTATION)
-        if isinstance(recorded_sandbox, str) and recorded_sandbox:
-            self._assert_lease_owned(ownership, action)
-            self._psql(
-                DELETE_DRAIN_GATE_BLOCKER_SQL.format(
-                    sandbox_id=_sql_uuid(recorded_sandbox)
-                ),
-                action="delete the seeded drain-gate row",
-            )
-            self._annotate_lease(
-                ownership.name, DRAIN_GATE_SANDBOX_ANNOTATION, None
-            )
-
-    def clear_drain_gate_residue(self) -> None:
-        ownership = self._owned_drain_gate_lease("clearing drain-gate residue")
-        current = self.kubectl("get", "lease", ownership.name, "-o", "json")
-        _require_ok(current, "read the drain-gate Lease before clearing residue")
-        self._undo_recorded_drain_gate_writes(
-            ownership,
-            _lease_annotations(_lease_document(current.stdout)),
-            "clearing drain-gate residue",
-        )
-
-    def attempt_terminate(self, node_id: str) -> TerminateAttempt:
-        self._require_isolated_kind("an admin :terminate")
-        self._owned_drain_gate_lease("an admin :terminate")
-        request = Request(
-            self.config.api_url.rstrip("/")
-            + f"/admin/api/v1/nodes/{_sql_uuid(node_id)}:terminate",
-            method="POST",
-            headers={
-                "Authorization": "Bearer " + self._admin_bearer_token(),
-                "Content-Type": "application/json",
-            },
-            data=b"{}",
-        )
-        try:
-            with urlopen(request, timeout=30) as response:
-                return TerminateAttempt(response.status, _json_object(response.read()))
-        except HTTPError as error:
-            # A refusal is the expected answer, so the error carries the body.
-            return TerminateAttempt(error.code, _json_object(error.read()))
-        except (OSError, ValueError, HTTPException):
-            # Authentication and transport failures may quote the token.
-            raise SmokeConfigurationError("the admin :terminate request failed") from None
-
 
 def _node_service_selector(component: str, *, role: str = KIND_WORKER_ROLE) -> str:
     """Label selector for one node service's pods of one role."""
 
     return f"app.kubernetes.io/name={role},app.kubernetes.io/component={component}"
-
-
-def _json_object(payload: bytes) -> dict[str, object]:
-    """A JSON object body, or a typed failure — never a silently empty dict."""
-
-    try:
-        decoded = json.loads(payload.decode() or "null")
-    except ValueError:
-        raise SmokeConfigurationError("admin response body was not JSON") from None
-    if not isinstance(decoded, dict):
-        raise SmokeConfigurationError("admin response body was not a JSON object")
-    return decoded
 
 
 def _ready_pod_names(pod_list_json: str, *, excluding: str) -> list[str]:
@@ -7167,7 +11253,11 @@ def _routing_value(value: str) -> str:
 def _template_alias(value: str) -> str:
     """Only the scenario's own throwaway aliases reach a shell or a URL."""
 
-    if not re.fullmatch(r"space-smoke-(oci|parent)-[0-9a-f]{8}", value):
+    # One category per scenario that builds a run-owned template: `oci` and
+    # `parent` (`space_smoke/template_build.py`) and `policy`
+    # (`space_smoke/warm_pool_policy.py`). Each alias is a fixed prefix and a
+    # random 8-hex suffix, so the guard still admits only throwaway names.
+    if not re.fullmatch(r"space-smoke-(oci|parent|policy)-[0-9a-f]{8}", value):
         raise ValueError(f"refusing template alias {value!r}")
     return value
 
@@ -7227,6 +11317,129 @@ sandboxes="$(/space/bin/space-sbxmgr list)"
 row="$(printf '%s\n' "$sandboxes" | grep -F '__SHORT_ID__' || true)"
 [ -n "$row" ] || exit 3
 printf '%s\n' "$row" | grep -oE '┆ *(__STATES__) *┆' | head -n 1 | tr -d '┆ '
+"""
+
+# Stops the node's one node-manager. Its RPCs then wait, so a suspend that
+# reached `suspending` can't capture while the scenario faults its runtime.
+_HOLD_NODE_MANAGER_SCRIPT = r"""set -eu
+pids=""
+for d in /proc/[0-9]*; do
+  [ "$(cat "$d/comm" 2>/dev/null)" = space-nodemgr-s ] && pids="$pids ${d#/proc/}"
+done
+set -- $pids
+[ "$#" -eq 1 ] || { echo "expected one node-manager, found [$pids]" >&2; exit 3; }
+kill -STOP "$1"
+"""
+_RELEASE_NODE_MANAGER_SCRIPT = r"""set -eu
+for d in /proc/[0-9]*; do
+  [ "$(cat "$d/comm" 2>/dev/null)" = space-nodemgr-s ] && kill -CONT "${d#/proc/}"
+done
+true
+"""
+_ARM_TEMPLATE_MANAGER_HOLD_SCRIPT = r"""set -eu
+exec 9>/space/run/space-smoke-hold-tmplmgr.lock
+flock 9
+printf "%s\n" "$1" > /space/run/space-smoke-hold-tmplmgr.token
+[ -f /space/run/space-smoke-hold-tmplmgr.held ] && printf "%s\n" "$1" > /space/run/space-smoke-hold-tmplmgr.held || true
+"""
+_HOLD_TEMPLATE_MANAGER_SCRIPT = r"""set -eu
+token="$1"
+pids=""
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+  pids=""
+  for d in /proc/[0-9]*; do [ "$(cat "$d/comm" 2>/dev/null || true)" = space-tmplmgr-s ] && pids="$pids ${d#/proc/}"; done
+  [ -n "$pids" ] && break
+  sleep 0.5
+done
+set -- $pids
+[ "$#" -ge 1 ] || { echo "expected at least one template-manager, found [$pids]" >&2; exit 3; }
+exec 9>/space/run/space-smoke-hold-tmplmgr.lock
+flock 9
+tag="space-smoke-hold-tmplmgr-keeper"
+[ "$(cat /space/run/space-smoke-hold-tmplmgr.token 2>/dev/null || true)" = "$token" ] || exit 0
+for d in /proc/[0-9]*; do
+  kpid="${d#/proc/}"
+  [ "$kpid" != "$$" ] && [ "$(cat "$d/cmdline" 2>/dev/null | tr '\0' '\n' | tail -n 1 || true)" = "$tag" ] && kill "$kpid" 2>/dev/null || true
+done
+printf "%s\n" "$token" > /space/run/space-smoke-hold-tmplmgr.held
+for pid in "$@"; do kill -STOP "$pid" 2>/dev/null || true; done
+nohup bash -c 'trap "exit 0" TERM INT; tok="$1"; n=0; while [ "$n" -lt 4500 ]; do
+  flock -s /space/run/space-smoke-hold-tmplmgr.lock bash -c '\''
+    [ "$(cat /space/run/space-smoke-hold-tmplmgr.token 2>/dev/null || true)" = "$1" ] || exit 3
+    for d in /proc/[0-9]*; do [ "$(cat "$d/comm" 2>/dev/null || true)" = space-tmplmgr-s ] && kill -STOP "${d#/proc/}" 2>/dev/null || true; done
+  '\'' keeper "$tok" || exit 0
+  sleep 0.2; n=$((n + 1))
+done' _ "$token" "$tag" </dev/null >/dev/null 2>&1 9>&- &
+"""
+_RELEASE_TEMPLATE_MANAGER_SCRIPT = r"""set -eu
+expected="${1:-}"
+exec 9>/space/run/space-smoke-hold-tmplmgr.lock
+flock 9
+owner="$(cat /space/run/space-smoke-hold-tmplmgr.token 2>/dev/null || cat /space/run/space-smoke-hold-tmplmgr.held 2>/dev/null || true)"
+if [ -n "$expected" ]; then
+  case ",$expected," in *",$owner,"*) [ -n "$owner" ] || exit 0 ;; *) exit 0 ;; esac
+fi
+tag="space-smoke-hold-tmplmgr-keeper"
+was_held=0
+[ -f /space/run/space-smoke-hold-tmplmgr.held ] && was_held=1
+rm -f /space/run/space-smoke-hold-tmplmgr.token
+keepers=""
+for d in /proc/[0-9]*; do
+  kpid="${d#/proc/}"
+  if [ "$kpid" != "$$" ] && [ "$(cat "$d/cmdline" 2>/dev/null | tr '\0' '\n' | tail -n 1 || true)" = "$tag" ]; then
+    kill "$kpid" 2>/dev/null || true; keepers="$keepers $kpid"; was_held=1
+  fi
+done
+for kpid in $keepers; do
+  for _ in 1 2 3 4 5 6 7 8 9 10; do [ -d "/proc/$kpid" ] || break; sleep 0.05; done
+  if [ -d "/proc/$kpid" ]; then
+    kill -KILL "$kpid" 2>/dev/null || true
+    for _ in 1 2 3 4 5 6 7 8 9 10; do [ -d "/proc/$kpid" ] || break; sleep 0.05; done
+  fi
+done
+if [ "$was_held" -eq 1 ]; then
+  for d in /proc/[0-9]*; do [ "$(cat "$d/comm" 2>/dev/null || true)" = space-tmplmgr-s ] && kill -CONT "${d#/proc/}" 2>/dev/null || true; done
+  for d in /proc/[0-9]*; do
+    if [ "$(cat "$d/comm" 2>/dev/null || true)" = space-tmplmgr-s ] && grep -q '^State:[[:space:]]*T' "$d/status" 2>/dev/null; then
+      echo "template-manager ${d#/proc/} remained stopped after SIGCONT" >&2; exit 4
+    fi
+  done
+fi
+rm -f /space/run/space-smoke-hold-tmplmgr.held
+"""
+
+
+def _scenario_warm_pool_row(payload: Any) -> ScenarioWarmPoolRow:
+    if not isinstance(payload, Mapping):
+        raise RuntimeError(f"warm-pool admin response isn't an object: {payload!r}")
+    return ScenarioWarmPoolRow(
+        id=str(payload["id"]),
+        template_name=str(payload["template_name"]),
+        enabled=bool(payload["enabled"]),
+        target_ready_slots=int(payload["target_ready_slots"]),
+        warming_slots=int(payload.get("warming_slots") or 0),
+        ready_slots=int(payload.get("ready_slots") or 0),
+        claimed_slots=int(payload.get("claimed_slots") or 0),
+    )
+# Kills only the process the sandbox's own `fc.pid` link names, and only if it
+# is Firecracker.
+_KILL_SANDBOX_RUNTIME_SCRIPT = r"""set -eu
+target="$(readlink /space/run/firecracker/sandboxes/__SANDBOX__/fc.pid)"
+pid="${target#/proc/}"
+case "$pid" in ''|*[!0-9]*) echo "fc.pid isn't a /proc link: $target" >&2; exit 3 ;; esac
+exe="$(basename "$(readlink "/proc/$pid/exe")")"
+[ "$exe" = firecracker ] || { echo "pid $pid is $exe, not firecracker" >&2; exit 4; }
+ppid="$(awk '/^PPid/{print $2}' "/proc/$pid/status")"
+echo "pid=$pid parent=$ppid:$(cat "/proc/$ppid/comm" 2>/dev/null)"
+kill -KILL "$pid"
+# Wait for the process to be reaped: until then `/proc/$pid` exists and the
+# sandbox's `fc.pid` link still resolves, which reads as a live runtime.
+for i in $(seq 100); do
+  [ -e "/proc/$pid" ] || { echo "reaped_after_ms=$((i * 100))"; exit 0; }
+  sleep 0.1
+done
+echo "not reaped after 10s, state $(awk '/^State/{print $2}' "/proc/$pid/status" 2>/dev/null)" >&2
+exit 5
 """
 
 _SANDBOX_MANAGER_ROW_STATES = (
@@ -7375,30 +11588,115 @@ def _parse_nodes(node_list_json: str) -> list[NodeSnapshot]:
     return nodes
 
 
-def _newest_pod_render(pod_list_json: str) -> SandboxPodRender | None:
-    """The newest non-terminating pod: a generation bump can leave two for one sandbox."""
+def _newest_live_pod_item(pod_list_json: str) -> dict[str, Any] | None:
+    """The newest non-terminating pod item: a generation bump can leave two for one sandbox."""
 
-    try:
-        document = json.loads(pod_list_json)
-    except ValueError:
-        return None
+    document = json.loads(pod_list_json or "{}")
     live = [
         item
         for item in ((document.get("items") or []) if isinstance(document, dict) else [])
-        if not (item.get("metadata") or {}).get("deletionTimestamp")
+        if isinstance(item, dict) and not (item.get("metadata") or {}).get("deletionTimestamp")
     ]
     if not live:
         return None
-    newest = max(live, key=lambda item: str((item.get("metadata") or {}).get("creationTimestamp", "")))
-    metadata = newest.get("metadata") or {}
-    spec = newest.get("spec") or {}
+    return max(
+        live,
+        key=lambda item: (
+            str((item.get("metadata") or {}).get("creationTimestamp", "")),
+            str((item.get("metadata") or {}).get("name", "")),
+        ),
+    )
+
+
+def _matches_dedicated_taint(tol: Mapping[str, Any]) -> bool:
+    key = tol.get("key")
+    if key == DEDICATED_NODE_TAINT_KEY:
+        return True
+    if not key and tol.get("operator") == "Exists":
+        effect = tol.get("effect")
+        return effect is None or effect in ("", "NoSchedule")
+    return False
+
+
+def _parse_pod_boundary_render(pod: dict[str, Any]) -> SandboxPodBoundaryRender:
+    metadata = pod.get("metadata") or {}
+    spec = pod.get("spec") or {}
+    status = pod.get("status") or {}
+    node_affinity = ((spec.get("affinity") or {}).get("nodeAffinity")) or {}
+    required = node_affinity.get("requiredDuringSchedulingIgnoredDuringExecution") or {}
+    preferred = node_affinity.get("preferredDuringSchedulingIgnoredDuringExecution") or []
+    required_sets: list[tuple[str, ...]] = []
+    any_terms: list[str] = []
+    for term in required.get("nodeSelectorTerms") or []:
+        in_values: set[str] = set()
+        for expr in (term or {}).get("matchExpressions") or []:
+            if expr.get("key") != NODE_GROUP_BOUNDARY_LABEL:
+                continue
+            operator = str(expr.get("operator") or "")
+            values = sorted(str(v) for v in (expr.get("values") or []))
+            any_terms.append(f"required:{operator}:{','.join(values)}")
+            if operator == "In":
+                in_values.update(values)
+        required_sets.append(tuple(sorted(in_values)))
+    for pref in preferred:
+        preference = (pref or {}).get("preference") or {}
+        for expr in preference.get("matchExpressions") or []:
+            if expr.get("key") != NODE_GROUP_BOUNDARY_LABEL:
+                continue
+            operator = str(expr.get("operator") or "")
+            values = sorted(str(v) for v in (expr.get("values") or []))
+            any_terms.append(f"preferred:{operator}:{','.join(values)}")
+    tolerations = tuple(
+        DedicatedOrgToleration(
+            operator=str(tol["operator"]) if tol.get("operator") is not None else None,
+            value=str(tol["value"]) if tol.get("value") is not None else None,
+            effect=str(tol["effect"]) if tol.get("effect") is not None else None,
+        )
+        for tol in (spec.get("tolerations") or [])
+        if isinstance(tol, dict) and _matches_dedicated_taint(tol)
+    )
+    annotations = metadata.get("annotations") or {}
+    node_name = spec.get("nodeName")
+    phase = status.get("phase")
+    return SandboxPodBoundaryRender(
+        pod_name=str(metadata.get("name") or ""),
+        phase=str(phase) if isinstance(phase, str) and phase else None,
+        node_name=str(node_name) if isinstance(node_name, str) and node_name else None,
+        required_node_group_sets=tuple(required_sets),
+        any_node_group_terms=tuple(any_terms),
+        dedicated_org_tolerations=tolerations,
+        has_restore_storage_uri=bool(
+            annotations.get("space.pplx.net/suspend-restore-storage-uri")
+        ),
+    )
+
+
+def _pod_render_from_item(item: Mapping[str, Any]) -> SandboxPodRender:
+    metadata = item.get("metadata") or {}
+    spec = item.get("spec") or {}
     return SandboxPodRender(
         pod_name=str(metadata.get("name", "")),
         node_selector={str(k): str(v) for k, v in (spec.get("nodeSelector") or {}).items()},
-        phase=(newest.get("status") or {}).get("phase"),
+        phase=(item.get("status") or {}).get("phase"),
         node_name=spec.get("nodeName") or None,
         pool_role=(metadata.get("labels") or {}).get("space.pplx.net/pool-role"),
+        annotations={str(k): str(v) for k, v in (metadata.get("annotations") or {}).items()},
+        required_node_terms=tuple(
+            tuple(dict(expression) for expression in (term.get("matchExpressions") or ()))
+            for term in (
+                (((spec.get("affinity") or {}).get("nodeAffinity") or {})
+                 .get("requiredDuringSchedulingIgnoredDuringExecution") or {})
+                .get("nodeSelectorTerms") or ()
+            )
+        ),
     )
+
+
+def _newest_pod_render(pod_list_json: str) -> SandboxPodRender | None:
+    """The newest non-terminating pod: a generation bump can leave two for one sandbox."""
+
+    newest = _newest_live_pod_item(pod_list_json)
+    return None if newest is None else _pod_render_from_item(newest)
 
 
 def _smoke_template_name(value: str) -> str:
@@ -7437,27 +11735,6 @@ def _ecw_sandbox_id(value: str) -> str:
     if not value or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}", value):
         raise ValueError(f"refusing ECW sandbox id {value!r}")
     return value
-
-
-def _completed_deleting_pod_name(pod: object) -> str | None:
-    metadata = pod.get("metadata", {}) if isinstance(pod, dict) else {}
-    status = pod.get("status", {}) if isinstance(pod, dict) else {}
-    name = metadata.get("name")
-    statuses = status.get("containerStatuses")
-    completed = (
-        isinstance(name, str)
-        and bool(metadata.get("deletionTimestamp"))
-        and isinstance(statuses, list)
-        and bool(statuses)
-        and all(
-            isinstance(container, dict)
-            and isinstance(container.get("state"), dict)
-            and isinstance(container["state"].get("terminated"), dict)
-            and container["state"]["terminated"].get("exitCode") == 0
-            for container in statuses
-        )
-    )
-    return name if completed else None
 
 
 _PROBE_NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,62}")
@@ -7591,26 +11868,47 @@ class KubectlPodWatch:
 
     STDERR_LIMIT = 4_000
 
-    def __init__(self, command: Sequence[str], *, initial: Sequence[Mapping[str, Any]]) -> None:
+    def __init__(
+        self,
+        command: Sequence[str],
+        *,
+        initial: Sequence[Mapping[str, Any]],
+        initial_resource_version: str = "",
+        env: Mapping[str, str] | None = None,
+    ) -> None:
         self._versions: list[tuple[SandboxPodView, Mapping[str, Any]]] = [
             (_sandbox_pod_view(pod), pod) for pod in initial
         ]
         self._listed_uids = frozenset(
             str(uid) for pod in initial if (uid := (pod.get("metadata") or {}).get("uid"))
         )
+        self._latest_rv = int(initial_resource_version) if initial_resource_version.isdigit() else 0
+        for pod in initial:
+            rv = str((pod.get("metadata") or {}).get("resourceVersion") or "")
+            if rv.isdigit():
+                self._latest_rv = max(self._latest_rv, int(rv))
         self._error: str | None = None
         self._stderr = ""
         self._stopping = False
         self._lock = threading.Lock()
+        self._reader: threading.Thread | None = None
+        self._stderr_reader: threading.Thread | None = None
         self._process = subprocess.Popen(
-            list(command), stdout=subprocess.PIPE, stderr=subprocess.PIPE
+            list(command),
+            env=dict(env) if env is not None else None,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
         )
-        self._reader = threading.Thread(target=self._read, name="pod-watch", daemon=True)
-        self._reader.start()
-        self._stderr_reader = threading.Thread(
-            target=self._read_stderr, name="pod-watch-stderr", daemon=True
-        )
-        self._stderr_reader.start()
+        try:
+            self._reader = threading.Thread(target=self._read, name="pod-watch", daemon=True)
+            self._reader.start()
+            self._stderr_reader = threading.Thread(
+                target=self._read_stderr, name="pod-watch-stderr", daemon=True
+            )
+            self._stderr_reader.start()
+        except BaseException:
+            self.stop()
+            raise
 
     def _read(self) -> None:
         assert self._process.stdout is not None
@@ -7637,11 +11935,20 @@ class KubectlPodWatch:
                 if not isinstance(event, dict):
                     continue
                 pod = event.get("object")
-                if event.get("type") == "ERROR":
+                event_type = event.get("type")
+                if event_type == "ERROR":
                     with self._lock:
                         self._error = self._error or f"watch error event: {json.dumps(pod)[:500]}"
+                elif event_type == "BOOKMARK" and isinstance(pod, dict):
+                    rv = str((pod.get("metadata") or {}).get("resourceVersion") or "")
+                    if rv.isdigit():
+                        with self._lock:
+                            self._latest_rv = max(self._latest_rv, int(rv))
                 elif isinstance(pod, dict) and (pod.get("metadata") or {}).get("name"):
+                    rv = str((pod.get("metadata") or {}).get("resourceVersion") or "")
                     with self._lock:
+                        if rv.isdigit():
+                            self._latest_rv = max(self._latest_rv, int(rv))
                         self._versions.append((_sandbox_pod_view(pod), pod))
 
     def _read_stderr(self) -> None:
@@ -7656,6 +11963,10 @@ class KubectlPodWatch:
 
     def listed_uids(self) -> frozenset[str]:
         return self._listed_uids
+
+    def latest_resource_version(self) -> int:
+        with self._lock:
+            return self._latest_rv
 
     def failure(self) -> str | None:
         code = self._process.poll()
@@ -7676,61 +11987,14 @@ class KubectlPodWatch:
             except subprocess.TimeoutExpired:
                 self._process.kill()
                 self._process.wait(timeout=5)
-        self._reader.join(timeout=5)
-        self._stderr_reader.join(timeout=5)
-
-
-class KubectlLeaseWatch:
-    """`kubectl get lease --watch`, keeping the newest renewal it delivered.
-
-    The stream is a sequence of JSON documents, one per change; a reader
-    thread decodes them as they arrive. It ends by itself when the apiserver
-    goes away, and `stop` ends it otherwise.
-    """
-
-    def __init__(self, command: Sequence[str]) -> None:
-        self._process = subprocess.Popen(
-            list(command), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL
-        )
-        self._latest: ControllerLease | None = None
-        self._lock = threading.Lock()
-        self._reader = threading.Thread(target=self._read, name="lease-watch", daemon=True)
-        self._reader.start()
-
-    def _read(self) -> None:
-        assert self._process.stdout is not None
-        decoder = json.JSONDecoder()
-        buffer = ""
-        for chunk in iter(lambda: self._process.stdout.read1(65536), b""):  # type: ignore[union-attr]
-            buffer += chunk.decode(errors="replace")
-            while True:
-                buffer = buffer.lstrip()
-                try:
-                    document, end = decoder.raw_decode(buffer)
-                except ValueError:
-                    break
-                buffer = buffer[end:]
-                try:
-                    lease = _controller_lease(document)
-                except (RuntimeError, ValueError, AttributeError):
-                    continue
-                with self._lock:
-                    if self._latest is None or lease.renew_time >= self._latest.renew_time:
-                        self._latest = lease
-
-    def latest(self) -> ControllerLease | None:
-        with self._lock:
-            return self._latest
-
-    def stop(self) -> None:
-        if self._process.poll() is None:
-            self._process.terminate()
-            try:
-                self._process.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                self._process.kill()
-                self._process.wait(timeout=5)
-        self._reader.join(timeout=5)
+        if self._reader is not None and self._reader.is_alive():
+            self._reader.join(timeout=5)
+        if self._stderr_reader is not None and self._stderr_reader.is_alive():
+            self._stderr_reader.join(timeout=5)
+        if self._process.stdout is not None:
+            self._process.stdout.close()
+        if self._process.stderr is not None:
+            self._process.stderr.close()
 
 
 class CtrExitWatch:
@@ -7836,14 +12100,16 @@ def task_exit(line: str) -> tuple[str, int, float] | None:
         return None
 
 
-def refused_contender_pod(deployment: Mapping[str, Any], *, node: str) -> dict[str, Any]:
+def refused_contender_pod(
+    deployment: Mapping[str, Any], *, node: str, env: Mapping[str, str] | None = None
+) -> dict[str, Any]:
     """The live controller Deployment's pod template as one refused pod under another identity.
 
     Derived rather than written out, so the contender runs the image and env
-    of the replicas it is compared against. Only the name, the selector label
-    and the ServiceAccount change; the pod is bound to `node`, and an init
-    container on the controller's image waits for a gate file in a volume of
-    its own before the unchanged controller container starts.
+    of the replicas it is compared against. Only the name, the selector label,
+    the ServiceAccount and the controller's `env` entries change; the pod is
+    bound to `node`, and an init container on the controller's image waits for
+    a gate file in a volume of its own before the controller container starts.
     """
 
     template = json.loads(json.dumps((deployment.get("spec") or {}).get("template") or {}))
@@ -7856,6 +12122,11 @@ def refused_contender_pod(deployment: Mapping[str, Any], *, node: str) -> dict[s
     spec.pop("serviceAccount", None)
     spec["nodeName"] = node
     controller = (spec.get("containers") or [{}])[0]
+    if env:
+        controller["env"] = [
+            *(entry for entry in controller.get("env") or [] if entry.get("name") not in env),
+            *({"name": name, "value": value} for name, value in env.items()),
+        ]
     spec["initContainers"] = [
         *(spec.get("initContainers") or []),
         {
@@ -7888,6 +12159,103 @@ def refused_contender_pod(deployment: Mapping[str, Any], *, node: str) -> dict[s
         "spec": spec,
     }
 
+
+def _contender_timings(liveness_budget: str, lease_ttl: str) -> dict[str, str]:
+    """The budget and TTL hooks a contender is placed with, as the healthy replicas get them.
+
+    Refuses either value unless it is 1 to 9999 whole seconds; the healthy
+    replicas' env write checks its values here too.
+    """
+
+    for name, value in (("liveness-budget", liveness_budget), ("lease-TTL", lease_ttl)):
+        if _LIVENESS_BUDGET_VALUE.fullmatch(value) is None:
+            raise ValueError(f"refusing {name} value {value!r}")
+    return {LIVENESS_BUDGET_ENV: liveness_budget, LEASE_TTL_ENV: lease_ttl}
+
+
+# Run on the pod's node: `sh -c SCRIPT sh NAMESPACE POD CHAIN cut|reconnect
+# [IP:PORT...]`. The pod sandbox's network namespace outlives its containers,
+# so a container kubelet restarts stays cut off; the pause process's pid
+# names it. Each mode is one `iptables-restore --noflush` transaction, which
+# applies whole or not at all and waits at most 4 s for the xtables lock, so
+# the exec's 8 s holds it with the lookups and the lock-free `iptables-save`
+# reads around it. Either mode first deletes every jump to the chain the read
+# found, so a cut is never doubled; `cut` needs exactly one ready sandbox and
+# (re)creates the chain empty, adds a rule per target and one jump, and
+# `reconnect` deletes the chain and then checks that it is gone from a read
+# that must itself succeed, so an iptables that cannot run is a failure
+# rather than a removed cut. The local exec's timeout does not stop the
+# script on the node, so a transaction that waits on the lock long enough can
+# still land after its exec gave up; the next run's preflight removes it.
+_APISERVER_CUT_SCRIPT = r"""set -eu
+namespace=$1 pod=$2 chain=$3 mode=$4
+shift 4
+ids=$(crictl pods -q --state ready --namespace "$namespace" --label "io.kubernetes.pod.name=$pod")
+count=$(printf '%s\n' $ids | grep -c . || true)
+if [ "$mode" = cut ] && [ "$count" -ne 1 ]; then
+  echo "expected one ready sandbox for $pod, found $count" >&2
+  exit 1
+fi
+for id in $ids; do
+  pid=$(crictl inspectp -o go-template --template '{{.info.pid}}' "$id")
+  rules=$(nsenter -t "$pid" -n iptables-save -t filter)
+  jumps=$(printf '%s\n' "$rules" | grep -cx -- "-A OUTPUT -j $chain" || true)
+  exists=$(printf '%s\n' "$rules" | grep -c -- "^:$chain " || true)
+  if [ "$mode" = reconnect ] && [ "$jumps" -eq 0 ] && [ "$exists" -eq 0 ]; then
+    continue
+  fi
+  {
+    echo '*filter'
+    i=0
+    while [ "$i" -lt "$jumps" ]; do echo "-D OUTPUT -j $chain"; i=$((i + 1)); done
+    if [ "$mode" = cut ]; then
+      echo ":$chain - [0:0]"
+      for target in "$@"; do
+        echo "-A $chain -p tcp -d ${target%:*} --dport ${target##*:} -j REJECT --reject-with tcp-reset"
+      done
+      echo "-I OUTPUT -j $chain"
+    elif [ "$exists" -ne 0 ]; then
+      echo "-F $chain"
+      echo "-X $chain"
+    fi
+    echo COMMIT
+  } | nsenter -t "$pid" -n iptables-restore --noflush -w 4
+  if [ "$mode" = reconnect ]; then
+    rules=$(nsenter -t "$pid" -n iptables-save -t filter)
+    if printf '%s\n' "$rules" | grep -q -- "$chain"; then
+      echo "the cut on $pod outlived its removal" >&2
+      exit 1
+    fi
+  fi
+done
+"""
+
+
+def _metric_export_interval_seconds(raw: str | None, *, owner: str) -> float:
+    """`OTEL_METRIC_EXPORT_INTERVAL` as the Rust producers read it.
+
+    Unset or blank keeps the SDKs' 10 s; anything but a positive whole number
+    of milliseconds is refused, since such a producer exports no metrics at
+    all (`export_interval_from_value` in
+    crates/l10_foundation/observability/src/sink/otlp.rs).
+    """
+
+    if raw is None or not raw.strip():
+        return OTEL_METRIC_EXPORT_DEFAULT_SECONDS
+    try:
+        millis = int(raw.strip())
+    except ValueError:
+        raise SmokeConfigurationError(
+            f"{owner} sets {OTEL_METRIC_EXPORT_INTERVAL_ENV}={raw!r}, not milliseconds"
+        ) from None
+    if millis <= 0:
+        raise SmokeConfigurationError(
+            f"{owner} sets {OTEL_METRIC_EXPORT_INTERVAL_ENV}={raw!r}, not positive"
+        )
+    return millis / 1000
+
+
+_APISERVER_TARGET = re.compile(r"\d{1,3}(?:\.\d{1,3}){3}:\d{1,5}")
 
 _RFC3339 = re.compile(r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d+))?(Z|[+-]\d{2}:\d{2})")
 
@@ -7927,6 +12295,7 @@ class _LeaseOwnership:
     uid: object
     holder: str
     subject: str
+    clear_annotations: tuple[str, ...] = ()
 
 
 def _kube_node_name(value: str) -> str:
@@ -8824,6 +13193,7 @@ class EcwSdk:
         client_id: str,
         timeout: float,
         gate: Callable[[], None] | None = None,
+        api_url: str | None = None,
     ) -> LimiterProbeOutcome:
         """One raw request for `client_id`, classified with its Retry-After and body."""
 
@@ -8834,7 +13204,12 @@ class EcwSdk:
             headers.pop("Content-Type", None)
         else:
             data = json.dumps(dict(body)).encode()
-        request = Request(self.config.api_endpoint(path), data=data, headers=headers, method=method)
+        endpoint = (
+            f"{api_url.rstrip('/')}/{path.lstrip('/')}"
+            if api_url is not None
+            else self.config.api_endpoint(path)
+        )
+        request = Request(endpoint, data=data, headers=headers, method=method)
         if gate is not None:
             gate()
         try:
@@ -8879,33 +13254,216 @@ class EcwSdk:
         *,
         attempts: int = 10,
         interval_seconds: float = 1.0,
+        scan_whole_window: bool = False,
+        deadline: float | None = None,
     ) -> None:
+        """Kill what matches `metadata`, polling until something does.
+
+        By default the first scan that matches ends it. `scan_whole_window`
+        keeps scanning for every attempt instead, for a caller with several
+        creates of unknown outcome under the same metadata: one becoming
+        visible says nothing about the others, which may commit later. In
+        that mode a failed DELETE doesn't stop the others: the sandbox stays
+        eligible for the next scan, and a failure no later DELETE cleared is
+        raised once the window ends.
+
+        `deadline` (a `time.monotonic()` value) bounds every list and DELETE
+        call by the time left. It stops at the first match, so it can't be
+        combined with `scan_whole_window`.
+        """
+
         if attempts <= 0:
             raise ValueError("reconciliation attempts must be positive")
+        if deadline is not None:
+            if scan_whole_window:
+                raise ValueError("deadline-bounded reconciliation stops at the first match")
+            self._kill_matching_before_deadline(
+                metadata,
+                attempts=attempts,
+                interval_seconds=interval_seconds,
+                deadline=deadline,
+            )
+            return
         e2b = importlib.import_module("e2b")
+        matched_any = False
+        unresolved: dict[str, Exception] = {}
+        def kill(sandbox_id: str) -> None:
+            try:
+                _kill_with_sdk(e2b.Sandbox.kill, sandbox_id, **self.config.sdk_options())
+            except ScenarioTimedOut:
+                raise
+            except Exception as error:
+                if not scan_whole_window:
+                    raise
+                unresolved[sandbox_id] = error
+            else:
+                unresolved.pop(sandbox_id, None)
+
+        incomplete: EcwSandboxDeleteRetryable | None = None
         for attempt in range(attempts):
             matched = False
-            paginator = e2b.Sandbox.list(
-                query=e2b.SandboxQuery(metadata=dict(metadata)),
-                limit=100,
-                **self.config.sdk_options(),
-            )
-            while paginator.has_next:
-                for sandbox in paginator.next_items():
-                    matched = True
-                    _kill_with_sdk(
-                        e2b.Sandbox.kill,
-                        sandbox.sandbox_id,
+            seen: set[str] = set()
+            incomplete = None
+            paginator = None
+            try:
+                paginator = _sdk_reconcile_call(
+                    e2b,
+                    lambda: e2b.Sandbox.list(
+                        query=e2b.SandboxQuery(metadata=dict(metadata)),
+                        limit=100,
                         **self.config.sdk_options(),
-                    )
-            if matched:
+                    ),
+                )
+            except EcwSandboxDeleteRetryable as error:
+                incomplete = error
+            while paginator is not None and incomplete is None and paginator.has_next:
+                try:
+                    items = _sdk_reconcile_call(e2b, paginator.next_items)
+                except EcwSandboxDeleteRetryable as error:
+                    # The pages after this one are unchecked, so this scan
+                    # can't end the call; the next attempt lists from the start.
+                    incomplete = error
+                    break
+                for sandbox in items:
+                    matched = True
+                    seen.add(sandbox.sandbox_id)
+                    kill(sandbox.sandbox_id)
+            # A DELETE whose reply was lost may have committed, so its sandbox
+            # can drop out of the list: retry it by id, which counts a gone
+            # sandbox as done, rather than report it as a failure.
+            for sandbox_id in [sid for sid in unresolved if sid not in seen]:
+                kill(sandbox_id)
+            matched_any = matched_any or matched
+            if matched and not scan_whole_window and incomplete is None:
                 return
             if attempt + 1 < attempts:
                 time.sleep(interval_seconds)
-        raise RuntimeError(
+        if unresolved:
+            raise next(iter(unresolved.values()))
+        if incomplete is not None:
+            raise incomplete
+        if matched_any:
+            return
+        raise EcwSandboxReconcileUnmatched(
             "sandbox create may have committed, but no sandbox became visible "
             "during run-metadata reconciliation"
         )
+
+    def _kill_matching_before_deadline(
+        self,
+        metadata: Mapping[str, str],
+        *,
+        attempts: int,
+        interval_seconds: float,
+        deadline: float,
+    ) -> None:
+        # The pinned E2B SDK ignores `request_timeout` on `Sandbox.list` and
+        # `Sandbox.kill`, so deadline-bounded reaping drives `/v2/sandboxes` and
+        # `DELETE /sandboxes/{id}` over `urlopen(..., timeout=remaining)`.
+        encoded_metadata = urlencode({quote(k): quote(v) for k, v in metadata.items()})
+        headers = dict(self.config.api_headers())
+        headers.pop("Content-Type", None)
+        for attempt in range(attempts):
+            matched = False
+            next_token: str | None = None
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise EcwSandboxDeleteRetryable(
+                        "reconciliation deadline expired before listing matching sandboxes"
+                    )
+                params: dict[str, object] = {"limit": 100}
+                if encoded_metadata:
+                    params["metadata"] = encoded_metadata
+                if next_token:
+                    params["nextToken"] = next_token
+                list_url = f"{self.config.api_endpoint('/v2/sandboxes')}?{urlencode(params)}"
+                payload, next_token = self._reconcile_http_list(
+                    Request(list_url, headers=headers, method="GET"),
+                    timeout=remaining,
+                )
+                for item in payload:
+                    raw_id = item.get("sandboxID") if isinstance(item, dict) else None
+                    if not isinstance(raw_id, str) or not raw_id:
+                        raise RuntimeError(f"ECW listed sandbox omitted sandboxID: {item!r}")
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise EcwSandboxDeleteRetryable(
+                            "reconciliation deadline expired before deleting every matching sandbox"
+                        )
+                    matched = True
+                    delete_url = self.config.api_endpoint(f"/sandboxes/{quote(raw_id, safe='')}")
+                    # A 202 is a durable delete still running, which can yet
+                    # fail. A repeat DELETE joins it (or starts a new one after
+                    # a failure), so repeat until 204 or 404, or the deadline
+                    # leaves this probe pending for the next sweep.
+                    while not self._reconcile_http_delete(
+                        Request(delete_url, headers=headers, method="DELETE"),
+                        timeout=remaining,
+                    ):
+                        time.sleep(min(interval_seconds, max(0.0, deadline - time.monotonic())))
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise EcwSandboxDeleteRetryable(
+                                f"reconciliation deadline expired while the delete of {raw_id} was still in progress"
+                            )
+                if not next_token:
+                    break
+            if matched:
+                return
+            if attempt + 1 < attempts:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise EcwSandboxDeleteRetryable(
+                        "reconciliation deadline expired before completing run-metadata reconciliation"
+                    )
+                time.sleep(min(interval_seconds, remaining))
+        raise EcwSandboxReconcileUnmatched(
+            "sandbox create may have committed, but no sandbox became visible "
+            "during run-metadata reconciliation"
+        )
+
+    @staticmethod
+    def _reconcile_http_list(request: Request, *, timeout: float) -> tuple[list[Any], str | None]:
+        # `_URL_OPEN` refuses redirects, so `X-API-Key` never follows one off the Kind API.
+        try:
+            with _URL_OPEN(request, timeout=timeout) as response:
+                next_token = response.headers.get("x-next-token") or None
+                body = response.read().decode(errors="replace")
+        except HTTPError as error:
+            detail = error.read(4_000).decode(errors="replace")
+            if error.code in _ECW_TRANSIENT_STATUSES:
+                raise EcwSandboxDeleteRetryable(f"HTTP {error.code}: {detail[:300]}") from error
+            raise RuntimeError(f"ECW sandbox list failed with HTTP {error.code}: {detail[:300]}") from error
+        except (URLError, TimeoutError, HTTPException, OSError) as error:
+            raise EcwSandboxDeleteRetryable(str(error)) from error
+        try:
+            payload = json.loads(body)
+        except json.JSONDecodeError as error:
+            raise RuntimeError("ECW sandbox list returned a non-JSON response") from error
+        if not isinstance(payload, list):
+            raise RuntimeError(f"ECW sandbox list returned a non-list JSON body: {payload!r}")
+        return payload, next_token
+
+    @staticmethod
+    def _reconcile_http_delete(request: Request, *, timeout: float) -> bool:
+        """True once the sandbox is gone (204 or 404); False for a 202, a delete still running."""
+
+        try:
+            with _URL_OPEN(request, timeout=timeout) as response:
+                response.read()
+                return int(response.status) != 202
+        except HTTPError as error:
+            detail = error.read(4_000).decode(errors="replace")
+            if error.code == 404:
+                return True
+            if error.code == 409:
+                raise EcwSandboxBusy(f"HTTP 409: {detail[:300]}") from error
+            if error.code in _ECW_TRANSIENT_STATUSES:
+                raise EcwSandboxDeleteRetryable(f"HTTP {error.code}: {detail[:300]}") from error
+            raise RuntimeError(f"ECW sandbox delete failed with HTTP {error.code}: {detail[:300]}") from error
+        except (URLError, TimeoutError, HTTPException, OSError) as error:
+            raise EcwSandboxDeleteRetryable(str(error)) from error
 
     def list_pages(
         self,
@@ -8932,6 +13490,28 @@ class EcwSdk:
         return EcwSandboxPages(tuple(pages), bool(paginator.has_next))
 
 
+def _is_retryable_sdk_reconcile_error(error: Exception, e2b: Any) -> bool:
+    sandbox_exc = getattr(e2b, "SandboxException", ())
+    timeout_exc = getattr(e2b, "TimeoutException", ())
+    rate_limit_exc = getattr(e2b, "RateLimitException", ())
+    # The pinned SDK lets an HTTPX transport timeout (`httpx.ReadTimeout` on a
+    # page read) escape unwrapped, and it is neither `TimeoutError` nor `OSError`.
+    httpx = sys.modules.get("httpx")
+    httpx_timeout_exc = getattr(httpx, "TimeoutException", ()) if httpx is not None else ()
+    if isinstance(error, (timeout_exc, rate_limit_exc, httpx_timeout_exc, TimeoutError, OSError)):
+        return True
+    return isinstance(error, sandbox_exc) and _sdk_http_status(error) in _ECW_TRANSIENT_STATUSES
+
+
+def _sdk_reconcile_call(e2b: Any, operation: Callable[[], Any]) -> Any:
+    try:
+        return operation()
+    except Exception as error:
+        if _is_retryable_sdk_reconcile_error(error, e2b):
+            raise EcwSandboxDeleteRetryable(str(error)) from error
+        raise
+
+
 def _kill_with_sdk(
     kill: Callable[..., object],
     *args: object,
@@ -8946,16 +13526,10 @@ def _kill_with_sdk(
         if deleted is False:
             return
     except Exception as error:
-        status = _sdk_http_status(error)
-        if isinstance(error, e2b.SandboxException) and status == 409:
+        sandbox_exc = getattr(e2b, "SandboxException", ())
+        if isinstance(error, sandbox_exc) and _sdk_http_status(error) == 409:
             raise EcwSandboxBusy(str(error)) from error
-        if isinstance(error, e2b.SandboxException) and status in {
-            408,
-            429,
-            502,
-            503,
-            504,
-        }:
+        if _is_retryable_sdk_reconcile_error(error, e2b):
             raise EcwSandboxDeleteRetryable(str(error)) from error
         raise
 

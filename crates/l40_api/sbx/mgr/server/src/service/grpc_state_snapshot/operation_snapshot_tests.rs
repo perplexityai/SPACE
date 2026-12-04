@@ -25,13 +25,47 @@ fn operation_snapshot_accepts_the_current_sandbox_source() {
 }
 
 #[test]
-fn operation_snapshot_rejects_an_empty_source_union() {
-    let request = crate::proto::CreateSnapshotRequest {
-        source: Some(crate::proto::CreateSnapshotSource { source: None }),
+fn operation_snapshot_rejects_a_classed_source_dropped_by_an_old_forwarder() {
+    use crate::proto::{
+        ClassedDurableArtifactSnapshotSource, CreateSnapshotRequest, CreateSnapshotSource,
+        ForkDiskStorageClass, SnapshotCreationIdentity, create_snapshot_source::Source,
+    };
+    use prost::Message;
+
+    // The old decoder knows the outer request and source messages, but not
+    // the third source variant. Simulate decoding and forwarding that wire.
+    #[derive(Clone, PartialEq, Message)]
+    struct OldCreateSnapshotSource {}
+    #[derive(Clone, PartialEq, Message)]
+    struct OldCreateSnapshotRequest {
+        #[prost(message, optional, tag = "6")]
+        creation_identity: Option<SnapshotCreationIdentity>,
+        #[prost(message, optional, tag = "8")]
+        source: Option<OldCreateSnapshotSource>,
+    }
+    let request = CreateSnapshotRequest {
+        creation_identity: Some(SnapshotCreationIdentity {
+            request_id: Uuid::now_v7().to_string(),
+        }),
+        source: Some(CreateSnapshotSource {
+            source: Some(Source::ClassedDurableArtifact(
+                ClassedDurableArtifactSnapshotSource {
+                    artifact: Some(Default::default()),
+                    storage_class: ForkDiskStorageClass::Cold as i32,
+                },
+            )),
+        }),
         ..Default::default()
     };
 
-    let error = current_snapshot_precondition(&request).unwrap_err();
+    let old = OldCreateSnapshotRequest::decode(request.encode_to_vec().as_slice()).unwrap();
+    let forwarded = CreateSnapshotRequest::decode(old.encode_to_vec().as_slice()).unwrap();
+    assert_eq!(forwarded.creation_identity, request.creation_identity);
+    assert_eq!(
+        forwarded.source,
+        Some(CreateSnapshotSource { source: None })
+    );
+    let error = current_snapshot_precondition(&forwarded).unwrap_err();
 
     assert_eq!(error.code(), tonic::Code::InvalidArgument);
 }
@@ -55,7 +89,7 @@ fn operation_snapshot_plan_keeps_started_and_paused_sources_in_place() {
 fn operation_snapshot_replay_uses_the_server_generated_artifact_identity() {
     let sandbox_id = SandboxId::new().to_string();
     let request_id = Uuid::now_v7();
-    let execution_generation = pplx_space_common_core::types::ExecutionGeneration::new(7).unwrap();
+    let execution_generation = pplx_space_sandbox_model::ExecutionGeneration::new(7).unwrap();
     let local_artifact_id = disk_operation_snapshot_artifact_id(
         &sandbox_id,
         request_id,
@@ -63,12 +97,16 @@ fn operation_snapshot_replay_uses_the_server_generated_artifact_identity() {
         SandboxState::Started,
     );
     let snapshot_name = disk_operation_snapshot_name(request_id).expect("generated name is valid");
-    let paths = disk_operation_snapshot_paths(&sandbox_id, &snapshot_name);
+    let paths = disk_operation_snapshot_paths(
+        pplx_space_host_layout::paths::SANDBOX_CACHE_DIR,
+        &sandbox_id,
+        &snapshot_name,
+    );
     let artifact = crate::db::LocalArtifactRow {
         local_artifact_id,
         sandbox_id: sandbox_id.clone(),
-        artifact_kind: pplx_space_common_core::types::ArtifactKind::Disk,
-        artifact_origin: pplx_space_common_core::types::ArtifactOrigin::Snapshot,
+        artifact_kind: pplx_space_snapshot_model::ArtifactKind::Disk,
+        artifact_origin: pplx_space_snapshot_model::ArtifactOrigin::Snapshot,
         snapshot_name: Some(snapshot_name.clone()),
         local_path: paths.artifact.clone(),
     };
@@ -85,7 +123,7 @@ fn operation_snapshot_replay_uses_the_server_generated_artifact_identity() {
         disk_operation_snapshot_artifact_id(
             &sandbox_id,
             request_id,
-            pplx_space_common_core::types::ExecutionGeneration::new(8).unwrap(),
+            pplx_space_sandbox_model::ExecutionGeneration::new(8).unwrap(),
             SandboxState::Paused,
         ),
         &sandbox_id,
@@ -200,7 +238,11 @@ fn operation_snapshot_paths_separate_capture_from_encoded_artifact() {
     let snapshot_name =
         disk_operation_snapshot_name(Uuid::now_v7()).expect("disk operation snapshot name");
 
-    let paths = disk_operation_snapshot_paths(&sandbox_id, &snapshot_name);
+    let paths = disk_operation_snapshot_paths(
+        pplx_space_host_layout::paths::SANDBOX_CACHE_DIR,
+        &sandbox_id,
+        &snapshot_name,
+    );
 
     assert_eq!(
         paths.capture,
@@ -214,4 +256,102 @@ fn operation_snapshot_paths_separate_capture_from_encoded_artifact() {
         ),
         "the encoded stream needs a writable directory separate from the read-only capture",
     );
+}
+
+/// A retry of an operation snapshot that already completed is answered with
+/// its earlier result before the write gate admits anything, so a node sealed
+/// since answers it too, though the sandbox it captured has been suspended
+/// and a new snapshot of it is refused.
+#[tokio::test]
+async fn a_completed_operation_snapshot_is_replayed_on_a_sealed_node() {
+    let scratch = tempfile::tempdir().unwrap();
+    let conn = crate::db::test_conn();
+    let sandbox_id = pplx_space_sandbox_model::SandboxId::new().to_string();
+    // An encrypted volume skips the plaintext-COW probe of the host cache.
+    crate::service::reconcile::tests::insert_encrypted_test_sandbox(
+        &conn,
+        &sandbox_id,
+        SandboxState::Started,
+    );
+    let service = SandboxManagerService::new_with_options(
+        conn,
+        crate::service::SandboxManagerServiceOptions::for_test_in(scratch.path()),
+    );
+    let request_id = Uuid::now_v7();
+    let generation = pplx_space_sandbox_model::ExecutionGeneration::new(3).unwrap();
+    let request = |request_id: Uuid| {
+        crate::service::activation_support::internal_request(crate::proto::CreateSnapshotRequest {
+            sandbox_id: sandbox_id.clone(),
+            r#type: crate::proto::SnapshotType::Disk as i32,
+            creation_identity: Some(crate::proto::SnapshotCreationIdentity {
+                request_id: request_id.to_string(),
+            }),
+            source: Some(crate::proto::CreateSnapshotSource {
+                source: Some(
+                    crate::proto::create_snapshot_source::Source::CurrentSandbox(
+                        crate::proto::CurrentSandboxSnapshotSource {
+                            execution_generation: generation.get(),
+                            lifecycle: crate::proto::SnapshotSourceLifecycle::Started as i32,
+                        },
+                    ),
+                ),
+            }),
+            ..Default::default()
+        })
+    };
+    // The snapshot the first call published, of the running sandbox.
+    let name = disk_operation_snapshot_name(request_id).unwrap();
+    let artifact_id = disk_operation_snapshot_artifact_id(
+        &sandbox_id,
+        request_id,
+        generation,
+        SandboxState::Started,
+    );
+    let paths =
+        disk_operation_snapshot_paths(&service.cache_root().to_string_lossy(), &sandbox_id, &name);
+    std::fs::create_dir_all(&paths.artifact).unwrap();
+    crate::db::publish_named_local_artifact(
+        &service.db.lock().unwrap(),
+        &sandbox_id,
+        artifact_id,
+        pplx_space_snapshot_model::ArtifactKind::Disk,
+        &name,
+        &paths.artifact,
+    )
+    .unwrap();
+    // A drain seals the node and suspends the sandbox.
+    service.activation_seal.seal(&service.db, 7).unwrap();
+    crate::db::test_fixtures::state_write_fixtures::write_status(
+        &service.db.lock().unwrap(),
+        &sandbox_id,
+        SandboxState::Suspended,
+    );
+
+    let replayed = service
+        .create_snapshot(request(request_id))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(
+        replayed
+            .published_artifact
+            .map(|artifact| artifact.local_artifact_id),
+        Some(artifact_id.to_string())
+    );
+    let refused = service
+        .create_snapshot(request(Uuid::now_v7()))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        refused.code(),
+        tonic::Code::FailedPrecondition,
+        "{refused:?}"
+    );
+    assert!(
+        refused
+            .message()
+            .starts_with(crate::activation_seal::ACTIVATIONS_SEALED_MARKER),
+        "{refused:?}"
+    );
+    service.activation_seal.assert_quiesced();
 }

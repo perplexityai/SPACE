@@ -7,7 +7,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use nix::sys::socket::{AddressFamily, SockFlag, SockType, socketpair};
-use pplx_space_common_core::types::{CLUSTER_ID_ENV, GuestUserName};
+use pplx_space_cluster_id::CLUSTER_ID_ENV;
+use pplx_space_guest_process::GuestUserName;
 use pplx_space_spaced_guest_protocol::proto::worker::worker_filesystem_client::WorkerFilesystemClient as FilesystemClient;
 use pplx_space_spaced_guest_protocol::proto::worker::worker_filesystem_server::WorkerFilesystemServer as FilesystemServer;
 use tokio::process::{Child, Command as ChildCommand};
@@ -33,7 +34,7 @@ const SPACE_SERVICE_NAME_ENV: &str = "SPACE_SERVICE_NAME";
 /// Whether the forwarded environment would give the worker its launcher's
 /// service name. Only the OTel settings outrank the worker's own default, and
 /// `DD_SERVICE` is not forwarded.
-fn inherits_parent_service_name(env: &dyn pplx_space_common_core::env::Environment) -> bool {
+fn inherits_parent_service_name(env: &dyn pplx_space_env_vars::Environment) -> bool {
     if env
         .var("OTEL_SERVICE_NAME")
         .is_ok_and(|value| !value.trim().is_empty())
@@ -709,11 +710,13 @@ impl WorkerPool {
             })
             .map(Arc::new);
         let stop_token = self.shutdown.child_token();
+        let exited = CancellationToken::new();
         let supervisor = Arc::new(Mutex::new(Some(supervise_worker(
             child,
             stop_token.clone(),
             user.clone(),
             process_slot,
+            exited.clone(),
         ))));
         let channel = match tokio::time::timeout(
             IDENTITY_WORKER_CONNECT_TIMEOUT,
@@ -753,12 +756,20 @@ impl WorkerPool {
         };
 
         let mut ready_client = FilesystemClient::new(channel.clone());
-        let ready = tokio::time::timeout(
-            IDENTITY_WORKER_CONNECT_TIMEOUT,
-            ready_client.ready(pplx_space_spaced_guest_protocol::proto::worker::ReadyRequest {}),
-        )
+        // A worker that exits while Ready is being dispatched can leave the
+        // request queued on a connection that is already gone, so its reply
+        // never resolves. The reaped child is the definitive answer: stop
+        // waiting for one. A reply that is already in wins.
+        let ready = tokio::time::timeout(IDENTITY_WORKER_CONNECT_TIMEOUT, async {
+            tokio::select! {
+                biased;
+                ready = ready_client
+                    .ready(pplx_space_spaced_guest_protocol::proto::worker::ReadyRequest {}) => Some(ready),
+                () = exited.cancelled() => None,
+            }
+        })
         .await;
-        if !matches!(ready, Ok(Ok(ref response)) if response.get_ref().protocol_version == WORKER_PROTOCOL_VERSION)
+        if !matches!(ready, Ok(Some(Ok(ref response))) if response.get_ref().protocol_version == WORKER_PROTOCOL_VERSION)
         {
             stop_token.cancel();
             return Err(Status::unavailable(
@@ -789,7 +800,7 @@ fn worker_command(
         user,
         worker_raw_fd,
         identity_policy,
-        &pplx_space_common_core::env::ProcessEnvironment,
+        &pplx_space_env_vars::ProcessEnvironment,
     )
 }
 fn worker_command_from_environment(
@@ -797,7 +808,7 @@ fn worker_command_from_environment(
     user: &GuestUserName,
     worker_raw_fd: RawFd,
     identity_policy: crate::IdentityPolicy,
-    env: &dyn pplx_space_common_core::env::Environment,
+    env: &dyn pplx_space_env_vars::Environment,
 ) -> ChildCommand {
     let mut command = ChildCommand::new(executable);
     // Executing /proc/self/fd/N otherwise exposes the descriptor as argv[0].
@@ -874,9 +885,12 @@ fn supervise_worker(
     stop_token: CancellationToken,
     user: GuestUserName,
     process_slot: tokio::sync::OwnedSemaphorePermit,
+    exited: CancellationToken,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let _process_slot = process_slot;
+        // Cancelled once the child is reaped, by either arm below.
+        let _exited = exited.drop_guard();
         tokio::select! {
             result = child.wait() => {
                 if let Err(error) = result {
@@ -910,7 +924,7 @@ pub(crate) enum FilesystemWorkerError {
     #[error("filesystem worker user is missing: {0}")]
     MissingUser(#[source] std::env::VarError),
     #[error("filesystem worker user is invalid: {0}")]
-    InvalidUser(#[source] pplx_space_common_core::types::ProcessParseError),
+    InvalidUser(#[source] pplx_space_guest_process::ProcessParseError),
     #[error("filesystem worker fd is missing: {0}")]
     MissingFd(#[source] std::env::VarError),
     #[error("filesystem worker fd is invalid: {0}")]

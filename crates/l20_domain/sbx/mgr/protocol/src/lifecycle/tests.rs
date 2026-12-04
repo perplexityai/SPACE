@@ -27,15 +27,9 @@ fn lifecycle_observation_requires_a_known_present_enum() {
             lifecycle: Some(raw),
             ..Default::default()
         };
-        let wait = WaitResponse {
-            sandbox_id: String::new(),
-            lifecycle: Some(raw),
-            cleanup: None,
-        };
         let unowned = ObservedStatus::Unowned(state);
         assert_eq!(info.observed_status().unwrap(), unowned);
         assert_eq!(list.observed_status().unwrap(), unowned);
-        assert_eq!(wait.observed_status().unwrap(), unowned);
         assert!(unowned.is_unowned(state));
         assert_eq!(unowned.label(), state.label());
     }
@@ -88,18 +82,12 @@ fn an_owning_cleanup_is_observed_beside_its_lifecycle_and_passes_no_lifecycle_ch
                 cleanup: Some(cleanup(owner)),
                 ..Default::default()
             };
-            let wait = WaitResponse {
-                sandbox_id: String::new(),
-                lifecycle: Some(lifecycle as i32),
-                cleanup: Some(cleanup(owner)),
-            };
             let status = ObservedStatus::Owned {
                 teardown,
                 cleanup: observed,
             };
             assert_eq!(info.observed_status().unwrap(), status, "{lifecycle:?}");
             assert_eq!(list.observed_status().unwrap(), status, "{lifecycle:?}");
-            assert_eq!(wait.observed_status().unwrap(), status, "{lifecycle:?}");
             assert!(!status.is_unowned(lifecycle));
             assert_eq!(status.lifecycle(), lifecycle);
             assert_eq!(status.unowned(), None);

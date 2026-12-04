@@ -13,6 +13,37 @@ expression: paths_by_method
   "/debug/sandbox/{sandbox_id}": [
     "get"
   ],
+  "/firewall-rollouts": [
+    "get",
+    "post"
+  ],
+  "/firewall-rollouts/{rollout_id}": [
+    "get"
+  ],
+  "/firewall-rollouts/{rollout_id}/items": [
+    "get"
+  ],
+  "/firewall-rollouts/{rollout_id}:abort": [
+    "post"
+  ],
+  "/firewall-rollouts/{rollout_id}:pause": [
+    "post"
+  ],
+  "/firewall-rollouts/{rollout_id}:promote": [
+    "post"
+  ],
+  "/firewall-rollouts/{rollout_id}:resume": [
+    "post"
+  ],
+  "/firewall-rollouts:rollback": [
+    "post"
+  ],
+  "/firewall-rules": [
+    "get"
+  ],
+  "/firewall-rules/revisions/{revision_id}": [
+    "get"
+  ],
   "/nodes": [
     "get",
     "post"
@@ -25,7 +56,13 @@ expression: paths_by_method
     "get",
     "patch"
   ],
+  "/nodes/{node_id}/drain-v2-preview": [
+    "get"
+  ],
   "/nodes/{node_id}/health": [
+    "get"
+  ],
+  "/nodes/{node_id}/holds": [
     "get"
   ],
   "/nodes/{node_id}/network-policy:reconcile": [
@@ -105,8 +142,27 @@ expression: paths_by_method
   "/runtime-environments/population": [
     "get"
   ],
+  "/runtime-environments/{environment_ref}/memory": [
+    "put"
+  ],
   "/runtime-environments/{environment_ref}/state": [
     "put"
+  ],
+  "/runtime-upgrade-campaigns": [
+    "get",
+    "post"
+  ],
+  "/runtime-upgrade-campaigns/{campaign_id}": [
+    "get"
+  ],
+  "/runtime-upgrade-campaigns/{campaign_id}:abort": [
+    "post"
+  ],
+  "/runtime-upgrade-campaigns/{campaign_id}:pause": [
+    "post"
+  ],
+  "/runtime-upgrade-campaigns/{campaign_id}:resume": [
+    "post"
   ],
   "/sandboxes": [
     "get",
@@ -123,6 +179,9 @@ expression: paths_by_method
     "get"
   ],
   "/sandboxes/{sandbox_id}/terminal-sessions": [
+    "post"
+  ],
+  "/sandboxes/{sandbox_id}:drop-memory": [
     "post"
   ],
   "/sandboxes/{sandbox_id}:force-{action}": [

@@ -1,6 +1,8 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use pplx_space_common_core::types::MasterKeyIdentifier;
+use pplx_space_accounts_store::organizations::{NewOrganization, create_organization};
+use pplx_space_byok_model::MasterKeyIdentifier;
+use pplx_space_byok_store::{active_master_key, branching_key};
 use pplx_space_db_test_fixtures::{try_pg_test_db, try_pg_test_db_with_max_connections};
 use zeroize::Zeroizing;
 
@@ -78,12 +80,18 @@ impl IntermediateKeyBrokerApi for FakeIssuer {
 
 async fn seed_org(pool: &sqlx::PgPool) -> TestResult<OrgId> {
     let org = OrgId::new();
-    sqlx::query(sql!(
-        "INSERT INTO organizations (id, name, slug) VALUES ($1, $2, $2)"
-    ))
-    .bind(org.as_uuid())
-    .bind(org.as_uuid().to_string())
-    .execute(pool)
+    create_organization(
+        pool,
+        NewOrganization {
+            id: org,
+            name: org.as_uuid().to_string(),
+            slug: org.as_uuid().to_string(),
+            parent_id: None,
+            theme_primary: None,
+            theme_secondary: None,
+            logo_url: None,
+        },
+    )
     .await?;
     Ok(org)
 }
@@ -95,14 +103,14 @@ async fn provisions_kek_row_and_readable_blob() -> TestResult {
     };
     let org = seed_org(&db.pool).await?;
     let issuer = Arc::new(FakeIssuer::new(false));
-    let provisioner = IntermediateKeyProvisioner::new(db.pool.clone(), issuer.clone());
+    let provisioner = IntermediateKeyProvisioner::new(Db::from(db.pool.clone()), issuer.clone());
 
     let record = provisioner.provision_active_kek(org, None).await?;
     assert_eq!(record.provider, KekProvider::IntermediateKeyBroker);
     assert!(!record.retired);
 
     // The blob round-trips through the read path the unwrap flow uses.
-    let store = PgWrappedIntermediateKeyStore::new(db.pool.clone());
+    let store = PgWrappedIntermediateKeyStore::new(Db::from(db.pool.clone()));
     let blob = store
         .wrapped_key(org, &record.key_identifier)
         .await?
@@ -127,7 +135,7 @@ async fn second_call_adopts_the_existing_kek_without_issuing() -> TestResult {
     };
     let org = seed_org(&db.pool).await?;
     let issuer = Arc::new(FakeIssuer::new(false));
-    let provisioner = IntermediateKeyProvisioner::new(db.pool.clone(), issuer.clone());
+    let provisioner = IntermediateKeyProvisioner::new(Db::from(db.pool.clone()), issuer.clone());
 
     let first = provisioner.provision_active_kek(org, None).await?;
     let second = provisioner.provision_active_kek(org, None).await?;
@@ -152,7 +160,7 @@ async fn concurrent_provisioners_converge_on_one_active_kek() -> TestResult {
     const RACERS: usize = 8;
     let issuer = Arc::new(FakeIssuer::with_barrier(RACERS));
     let provisioner = Arc::new(IntermediateKeyProvisioner::new(
-        db.pool.clone(),
+        Db::from(db.pool.clone()),
         issuer.clone(),
     ));
 
@@ -175,20 +183,19 @@ async fn concurrent_provisioners_converge_on_one_active_kek() -> TestResult {
         "every racer must have issued before any could commit"
     );
 
-    let active: i64 = sqlx::query_scalar(sql!(
-        "SELECT COUNT(*) FROM org_master_keys WHERE org_id = $1 AND retired_at IS NULL"
-    ))
-    .bind(org.as_uuid())
-    .fetch_one(&db.pool)
-    .await?;
-    assert_eq!(active, 1);
-    // Losers' issued keys are orphaned at the broker, never persisted.
-    let blobs: i64 = sqlx::query_scalar(sql!(
-        "SELECT COUNT(*) FROM org_branching_keys WHERE org_id = $1"
-    ))
-    .bind(org.as_uuid())
-    .fetch_one(&db.pool)
-    .await?;
+    // The partial unique index on active keys allows at most one, so the
+    // active-key read finding one is the count of one.
+    assert!(active_master_key(&db.pool, org).await?.is_some());
+    // Losers' issued keys are orphaned at the broker, never persisted. Every
+    // branching key of `org` belongs to one of its KEKs, and each KEK here
+    // carries one of the identifiers the racers were issued, one per call.
+    let mut blobs = 0;
+    for n in 0..RACERS {
+        let key_id = MasterKeyIdentifier::parse(format!("bk/{}/v{n}", org.as_uuid()))?;
+        if branching_key(&db.pool, org, &key_id).await?.is_some() {
+            blobs += 1;
+        }
+    }
     assert_eq!(blobs, 1);
     Ok(())
 }
@@ -200,7 +207,7 @@ async fn issue_denial_provisions_nothing() -> TestResult {
     };
     let org = seed_org(&db.pool).await?;
     let issuer = Arc::new(FakeIssuer::new(true));
-    let provisioner = IntermediateKeyProvisioner::new(db.pool.clone(), issuer);
+    let provisioner = IntermediateKeyProvisioner::new(Db::from(db.pool.clone()), issuer);
 
     let err = provisioner
         .provision_active_kek(org, None)
@@ -213,13 +220,11 @@ async fn issue_denial_provisions_nothing() -> TestResult {
         ),
         "got {err:?}"
     );
-    let rows: i64 = sqlx::query_scalar(sql!(
-        "SELECT COUNT(*) FROM org_master_keys WHERE org_id = $1"
-    ))
-    .bind(org.as_uuid())
-    .fetch_one(&db.pool)
-    .await?;
-    assert_eq!(rows, 0, "denied issue must persist nothing");
+    // No writer retires a KEK, so the active-key read sees every KEK of `org`.
+    assert!(
+        active_master_key(&db.pool, org).await?.is_none(),
+        "denied issue must persist nothing"
+    );
     Ok(())
 }
 
@@ -230,7 +235,7 @@ async fn in_memory_provisioning_is_authority_owned_and_idempotent() -> TestResul
     };
     let org = seed_org(&db.pool).await?;
     let identifier = MasterKeyIdentifier::parse("local-development-key")?;
-    let provisioner = InMemoryKekProvisioner::new(db.pool.clone(), identifier.clone());
+    let provisioner = InMemoryKekProvisioner::new(Db::from(db.pool.clone()), identifier.clone());
 
     let first = provisioner.provision_active_kek(org, None).await?;
     let second = provisioner.provision_active_kek(org, None).await?;
@@ -238,12 +243,8 @@ async fn in_memory_provisioning_is_authority_owned_and_idempotent() -> TestResul
     assert_eq!(first.cmk_id, second.cmk_id);
     assert_eq!(first.provider, KekProvider::InMemory);
     assert_eq!(first.key_identifier, identifier);
-    let rows: i64 = sqlx::query_scalar(sql!(
-        "SELECT COUNT(*) FROM org_master_keys WHERE org_id = $1 AND retired_at IS NULL"
-    ))
-    .bind(org.as_uuid())
-    .fetch_one(&db.pool)
-    .await?;
-    assert_eq!(rows, 1);
+    // At most one active key exists (the partial unique index), so finding
+    // one is the count of one.
+    assert!(active_master_key(&db.pool, org).await?.is_some());
     Ok(())
 }

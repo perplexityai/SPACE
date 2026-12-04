@@ -1,0 +1,23 @@
+[package]
+name = "pplx-space-pty"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+libc = { workspace = true }
+nix = { workspace = true, features = ["fs"] }
+rustix = { workspace = true, features = ["termios"] }
+tokio = { workspace = true, features = ["net"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { workspace = true, features = ["pty"] }
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+nix = { workspace = true, features = ["term"] }

@@ -1,5 +1,10 @@
 use super::*;
 use std::os::unix::fs::{PermissionsExt, symlink};
+use std::path::Path;
+
+fn mode(path: &Path) -> u32 {
+    fs::symlink_metadata(path).unwrap().permissions().mode() & 0o7777
+}
 
 #[test]
 fn execution_store_recovers_atomic_writes_and_rejects_unsafe_entries() {
@@ -13,10 +18,13 @@ fn execution_store_recovers_atomic_writes_and_rejects_unsafe_entries() {
     store.write(sandbox, first).unwrap();
     let successor = ExecutionStore::at(root.clone());
     assert_eq!(successor.read(sandbox).unwrap(), Some(first));
-    fs::write(root.join(format!(".{sandbox}.new")), "interrupted").unwrap();
+    let staging = root.join(format!(".{sandbox}.new"));
+    fs::write(&staging, "interrupted").unwrap();
     successor.write(sandbox, second).unwrap();
     assert_eq!(store.read(sandbox).unwrap(), Some(second));
+    assert!(!staging.exists());
     let path = root.join(sandbox.to_string());
+    assert_eq!(mode(&path), 0o600);
     for unsafe_entry in ["malformed", "symlink", "hardlink", "fifo"] {
         fs::remove_file(&path).unwrap();
         match unsafe_entry {
@@ -79,16 +87,19 @@ fn cpu_budget_survives_restart_and_lower_retry_but_not_replacement() {
             .is_err()
     );
     // An interrupted staging write is replaced without authorizing its contents.
-    fs::write(root.join(format!(".{sandbox}.cpu.new")), b"interrupted").unwrap();
+    let staging = root.join(format!(".{sandbox}.cpu.new"));
+    fs::write(&staging, b"interrupted").unwrap();
     restarted
         .record_cpu_budget(sandbox, second, count(2))
         .unwrap();
+    assert!(!staging.exists());
     assert_eq!(restarted.cpu_budget(sandbox, first).unwrap(), None);
     assert_eq!(
         restarted.cpu_budget(sandbox, second).unwrap(),
         Some(count(2))
     );
     let path = root.join(format!("{sandbox}.cpu"));
+    assert_eq!(mode(&path), 0o600);
     for corruption in [
         b"bad".to_vec(),
         [
@@ -110,10 +121,56 @@ fn cpu_budget_survives_restart_and_lower_retry_but_not_replacement() {
             std::io::ErrorKind::InvalidData
         );
     }
-    let staging = root.join(format!(".{sandbox}.cpu.new"));
     fs::write(&staging, b"interrupted").unwrap();
     restarted.remove(sandbox).unwrap();
     assert!(!path.exists());
     assert!(!staging.exists());
     assert_eq!(restarted.read(sandbox).unwrap(), None);
+}
+
+#[test]
+fn a_failed_rename_returns_its_error_and_leaves_no_staging_file() {
+    let temp = tempfile::tempdir().unwrap();
+    // The write returns the error a path-based rename of a file onto a
+    // directory returns, unchanged.
+    let (file, directory) = (temp.path().join("file"), temp.path().join("directory"));
+    fs::write(&file, "").unwrap();
+    fs::create_dir(&directory).unwrap();
+    let expected = fs::rename(&file, &directory).unwrap_err();
+    let root = temp.path().join("executions");
+    let store = ExecutionStore::at(root.clone());
+    let sandbox = SandboxId::new();
+    store.directory(true).unwrap();
+    fs::create_dir(root.join(sandbox.to_string())).unwrap();
+    let error = store
+        .write(sandbox, SandboxActivationAttemptId::new())
+        .unwrap_err();
+    assert_eq!(error.kind(), expected.kind());
+    assert_eq!(error.to_string(), expected.to_string());
+    assert!(root.join(sandbox.to_string()).is_dir());
+    assert!(!root.join(format!(".{sandbox}.new")).exists());
+}
+
+#[test]
+fn a_directory_at_the_staging_name_fails_with_the_unlink_error_and_stays() {
+    let temp = tempfile::tempdir().unwrap();
+    // The write returns the error a path-based unlink of a directory
+    // returns, unchanged: `EISDIR` on Linux, `EPERM` on macOS.
+    let directory = temp.path().join("directory");
+    fs::create_dir(&directory).unwrap();
+    let expected = fs::remove_file(&directory).unwrap_err();
+    let root = temp.path().join("executions");
+    let store = ExecutionStore::at(root.clone());
+    let sandbox = SandboxId::new();
+    let execution = SandboxActivationAttemptId::new();
+    store.write(sandbox, execution).unwrap();
+    let staging = root.join(format!(".{sandbox}.cpu.new"));
+    fs::create_dir(&staging).unwrap();
+    let error = store
+        .record_cpu_budget(sandbox, execution, VcpuCount::try_from_u32(2).unwrap())
+        .unwrap_err();
+    assert_eq!(error.kind(), expected.kind());
+    assert_eq!(error.to_string(), expected.to_string());
+    assert!(staging.is_dir());
+    assert!(!root.join(format!("{sandbox}.cpu")).exists());
 }

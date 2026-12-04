@@ -16,21 +16,30 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use pplx_space_api::controllers::substrate::{AbandonedRestoreRetirement, Substrate};
-use pplx_space_common_core::sql;
-use pplx_space_common_core::types::{PositiveDuration, SandboxId, SandboxLifecycle};
 use pplx_space_db_test_fixtures::{pg_test_db, pg_test_db_with_max_connections};
+use pplx_space_durations::PositiveDuration;
+use pplx_space_postgres_pool::Executor;
+use pplx_space_sandbox_model::{SandboxActivationAttemptId, SandboxId, SandboxLifecycle};
+use pplx_space_sandbox_store::debug_reads::executions;
+use pplx_space_sandbox_store::k8s_executions::materialize::record_node_name;
+use pplx_space_sandbox_store::k8s_executions::pod_placement::refresh_selected_route_pod_ip;
+use pplx_space_sandbox_store::restore_lease::claim_markerless_restoring_lease;
+use pplx_space_sandbox_test_fixtures::aged;
 use pplx_space_test_env::{TestEnv, TestResult};
 use sqlx::PgPool;
+use uuid::Uuid;
 
 use super::super::lifecycle_writer_tests::{age, direct_sink};
 use super::super::{
     DEFAULT_RESTORING_EPISODE_DEADLINE_SECS, FailGuard, ReconcilerConfig, SubstrateSweepSink,
     SweepSink,
 };
-use super::activation_owner::{RETIREMENT_MODES, lifecycle_of, recorded_fence};
+use super::activation_owner::{
+    RETIREMENT_MODES, claim_attempt_and_route, lifecycle_of, recorded_fence,
+};
 use crate::lifecycle_writer_test_support::{
     ExecutionSeed, SandboxSeed, bounded, insert_execution, insert_node, insert_sandbox,
-    insert_snapshot, kubernetes_substrate,
+    insert_snapshot, kubernetes_substrate, pod_name, pod_uid,
 };
 
 /// The deadline the fixtures bracket. Their ages derive from it, so they
@@ -66,8 +75,11 @@ impl Retried {
 
 /// Insert `shape`: a placed `restoring` row whose restore lease a retry just
 /// renewed, and whose `creating` execution carries that retry's live
-/// activation attempt.
-async fn insert_retried(pool: &PgPool, shape: Retried) -> TestResult<SandboxId> {
+/// activation attempt, which it returns.
+async fn insert_retried(
+    pool: &PgPool,
+    shape: Retried,
+) -> TestResult<(SandboxId, SandboxActivationAttemptId)> {
     let sandbox_id = SandboxId::new();
     let node_id = insert_node(pool, None, None).await?;
     let mut seed = SandboxSeed::new("restoring", shape.managed_by).on_node(node_id);
@@ -82,34 +94,45 @@ async fn insert_retried(pool: &PgPool, shape: Retried) -> TestResult<SandboxId> 
         },
     )
     .await?;
-    sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions
-            SET activation_attempt_id = attempt.id,
-                route_activation_id = attempt.id,
-                activation_attempt_expires_at = NOW() + INTERVAL '300 seconds',
-                activation_attempt_target_state = 'started',
-                k8s_node_name = 'node-a',
-                pod_ip = CASE WHEN $2 THEN '100.64.0.9'::inet END
-           FROM (SELECT space_uuid_v7() AS id) attempt
-          WHERE sandbox_id = $1 AND active"
-    ))
-    .bind(sandbox_id)
-    .bind(shape.pod_ip)
-    .execute(pool)
-    .await?;
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-            SET restore_lease_expires_at = NOW() + INTERVAL '150 seconds',
-                restore_lease_token = space_uuid_v7()
-          WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .execute(pool)
-    .await?;
+    // The retry takes the markerless row's restore lease, then its wake's
+    // attempt on the execution, whose pod landed on `node-a`.
+    claim_markerless_restoring_lease(pool, sandbox_id, 150, Uuid::now_v7(), 300)
+        .await?
+        .ok_or("the restore lease claim matched no row")?;
+    let attempt = claim_attempt_and_route(pool, sandbox_id).await?;
+    if !record_node_name(pool, sandbox_id, "node-a").await? {
+        return Err("the node name matched no execution".into());
+    }
+    if shape.pod_ip {
+        record_pod_ip(pool, sandbox_id, attempt).await?;
+    }
     if shape.snapshot {
         insert_snapshot(pool, sandbox_id, "ready", -60).await?;
     }
-    Ok(sandbox_id)
+    Ok((sandbox_id, attempt))
+}
+
+/// Record the pod IP on the active execution `attempt` routes, as the pod
+/// placement's refresh of a selected route does.
+async fn record_pod_ip(
+    executor: impl Executor<'_>,
+    sandbox_id: SandboxId,
+    attempt: SandboxActivationAttemptId,
+) -> TestResult {
+    if !refresh_selected_route_pod_ip(
+        executor,
+        sandbox_id,
+        1,
+        &pod_name(sandbox_id, 1),
+        attempt,
+        &pod_uid(sandbox_id, 1),
+        "100.64.0.9",
+    )
+    .await?
+    {
+        return Err("the pod IP matched no execution".into());
+    }
+    Ok(())
 }
 
 /// A Kubernetes sink whose deadline is `deadline` and whose revert retires or
@@ -127,14 +150,10 @@ fn sink(
 }
 
 async fn execution_active(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<bool> {
-    Ok(sqlx::query_scalar(sql!(
-        "SELECT EXISTS (
-             SELECT 1 FROM sandbox_k8s_executions WHERE sandbox_id = $1 AND active
-         )"
-    ))
-    .bind(sandbox_id)
-    .fetch_one(pool)
-    .await?)
+    Ok(executions(pool, sandbox_id)
+        .await?
+        .iter()
+        .any(|execution| execution.active))
 }
 
 /// Whether the select lists `sandbox_id`, and if so whether as overdue.
@@ -160,7 +179,7 @@ async fn an_overdue_retried_restore_without_a_pod_ip_is_reverted() -> TestResult
 
     for retirement in RETIREMENT_MODES {
         let sink = sink(pool, Some(deadline()), retirement)?;
-        let id = insert_retried(pool, Retried::OVERDUE).await?;
+        let (id, _) = insert_retried(pool, Retried::OVERDUE).await?;
 
         assert_eq!(listed(&sink, id).await?, Some(true), "{retirement:?}");
         let fence = recorded_fence(pool, id).await?;
@@ -241,7 +260,7 @@ async fn a_retried_restore_the_deadline_is_not_about_keeps_its_guards() -> TestR
                     .with_abandoned_restore_retirement(retirement)
                     .with_restoring_episode_deadline(deadline),
             };
-            let id = insert_retried(pool, shape).await?;
+            let (id, _) = insert_retried(pool, shape).await?;
             let listing = listed(&sink, id).await?;
             let fence = recorded_fence(pool, id).await?;
             let reverted = sink
@@ -271,7 +290,7 @@ async fn an_overdue_restore_is_never_failed_under_a_live_owner() -> TestResult {
     let pool = &db.pool;
     let sink = sink(pool, Some(deadline()), AbandonedRestoreRetirement::Enabled)?;
 
-    let id = insert_retried(pool, Retried::OVERDUE).await?;
+    let (id, _) = insert_retried(pool, Retried::OVERDUE).await?;
     assert_eq!(listed(&sink, id).await?, Some(true));
     for guard in [FailGuard::Aged, FailGuard::NoPendingReceipt] {
         let failed = sink
@@ -295,7 +314,7 @@ async fn an_overdue_restore_nobody_owns_is_not_reported_as_overdue() -> TestResu
     let pool = &db.pool;
     let sink = sink(pool, Some(deadline()), AbandonedRestoreRetirement::Enabled)?;
 
-    let id = insert_retried(pool, Retried::OVERDUE).await?;
+    let (id, _) = insert_retried(pool, Retried::OVERDUE).await?;
     end_owners(pool, id).await?;
     assert_eq!(listed(&sink, id).await?, Some(false));
     Ok(())
@@ -312,7 +331,7 @@ async fn a_direct_row_nobody_owns_is_still_reverted() -> TestResult {
     let pool = &db.pool;
     let sink = direct_sink(pool).with_restoring_episode_deadline(Some(deadline()));
 
-    let id = insert_retried(
+    let (id, _) = insert_retried(
         pool,
         Retried {
             managed_by: "space",
@@ -334,35 +353,17 @@ async fn a_direct_row_nobody_owns_is_still_reverted() -> TestResult {
 /// End the row's restore lease and its activation attempt an hour ago, well
 /// past any age window: whoever owned the restore is gone.
 async fn end_owners(pool: &PgPool, sandbox_id: SandboxId) -> TestResult {
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-            SET restore_lease_expires_at = NOW() - INTERVAL '1 hour'
-          WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .execute(pool)
-    .await?;
-    sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions
-            SET activation_attempt_expires_at = NOW() - INTERVAL '1 hour'
-          WHERE sandbox_id = $1 AND active"
-    ))
-    .bind(sandbox_id)
-    .execute(pool)
-    .await?;
+    aged::restore_lease_lapsed_an_hour_ago(pool, sandbox_id).await?;
+    aged::activation_attempt_lapsed_an_hour_ago(pool, sandbox_id).await?;
     Ok(())
 }
 
 /// Whether the row still carries a restore lease or its token.
 async fn restore_lease_held(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<bool> {
-    Ok(sqlx::query_scalar(sql!(
-        "SELECT restore_lease_expires_at IS NOT NULL OR restore_lease_token IS NOT NULL
-           FROM sandboxes
-          WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .fetch_one(pool)
-    .await?)
+    let stored = pplx_space_sandbox_store::get(pool, sandbox_id)
+        .await?
+        .ok_or("sandbox row")?;
+    Ok(stored.restore_lease_expires_at.is_some() || stored.restore_lease_token.is_some())
 }
 
 /// A pod-IP writer locks the active execution, not the sandbox, so the revert
@@ -378,20 +379,13 @@ async fn a_revert_defers_while_a_pod_ip_writer_holds_the_execution() -> TestResu
 
     for retirement in RETIREMENT_MODES {
         for commit in [true, false] {
-            let id = insert_retried(pool, Retried::OVERDUE).await?;
+            let (id, attempt) = insert_retried(pool, Retried::OVERDUE).await?;
             let fence = recorded_fence(pool, id).await?;
             let sink = sink(pool, Some(deadline()), retirement)?;
             let case = format!("{retirement:?}, pod IP commits: {commit}");
 
             let mut writer = pool.begin().await?;
-            sqlx::query(sql!(
-                "UPDATE sandbox_k8s_executions
-                    SET pod_ip = '100.64.0.9'::inet
-                  WHERE sandbox_id = $1 AND active"
-            ))
-            .bind(id)
-            .execute(&mut *writer)
-            .await?;
+            record_pod_ip(&mut *writer, id, attempt).await?;
 
             let held = bounded(async {
                 Ok(sink

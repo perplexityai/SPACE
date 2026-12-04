@@ -30,9 +30,8 @@ use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
 use async_trait::async_trait;
 use dashmap::DashMap;
-use pplx_space_common_core::{
-    types::KekProvider, types::MasterKeyIdentifier, types::OrgId, types::SandboxId,
-};
+use pplx_space_accounts::OrgId;
+use pplx_space_byok_model::{KekProvider, MasterKeyIdentifier};
 use pplx_space_credential_provider_client::v2::issue_intermediate_key_response::Outcome as IssueOutcome;
 use pplx_space_credential_provider_client::v2::unwrap_intermediate_key_response::Outcome as UnwrapOutcome;
 use pplx_space_credential_provider_client::v2::{
@@ -43,6 +42,9 @@ use pplx_space_credential_provider_client::{
     BearerTokenFileInterceptor, IntermediateKeyBrokerGrpcClient,
     traced_intermediate_key_broker_client,
 };
+use pplx_space_keyed_lock::KeyedLock;
+use pplx_space_postgres_pool::DbError;
+use pplx_space_sandbox_model::SandboxId;
 use tokio::time::Instant;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -194,7 +196,7 @@ pub trait IntermediateKeyBrokerApi: Send + Sync + 'static {
 #[derive(Debug, thiserror::Error)]
 pub enum WrappedKeyStoreError {
     #[error("wrapped intermediate-key lookup failed: {0}")]
-    Lookup(#[source] sqlx::Error),
+    Lookup(#[source] DbError),
 }
 
 /// Source of the persisted broker-wrapped intermediate-key blobs, keyed by
@@ -270,26 +272,6 @@ impl Default for IntermediateKeyCacheConfig {
 type CacheKey = (OrgId, MasterKeyIdentifier);
 type IntermediateKeyCache = DashMap<CacheKey, Slot>;
 
-/// RAII retirement of a single-flight gate. Runs on every drop — including
-/// a refresh future canceled mid-flight — so gates for keys that never
-/// cache (failed lookups, canceled requests) cannot accumulate.
-struct GateGuard<'a> {
-    map: &'a DashMap<CacheKey, Arc<tokio::sync::Mutex<()>>>,
-    key: &'a CacheKey,
-    gate: Arc<tokio::sync::Mutex<()>>,
-}
-
-impl Drop for GateGuard<'_> {
-    fn drop(&mut self) {
-        // map(1) + ours(1) = 2 when no waiter holds a clone. ptr_eq keeps a
-        // replacement gate (installed after an earlier removal) safe from
-        // this retirement.
-        self.map.remove_if(self.key, |_, gate| {
-            Arc::ptr_eq(gate, &self.gate) && Arc::strong_count(gate) <= 2
-        });
-    }
-}
-
 enum Slot {
     Key {
         key: Arc<Zeroizing<[u8; 32]>>,
@@ -332,7 +314,7 @@ pub struct IntermediateKeyWrapper {
     expiry_task: OnceLock<tokio::task::JoinHandle<()>>,
     /// Per-key single-flight gates: concurrent misses coalesce into one
     /// provider round-trip.
-    refresh: DashMap<CacheKey, Arc<tokio::sync::Mutex<()>>>,
+    refresh: KeyedLock<CacheKey>,
 }
 
 impl IntermediateKeyWrapper {
@@ -349,7 +331,7 @@ impl IntermediateKeyWrapper {
             cache: Arc::new(DashMap::new()),
             expiry_changed,
             expiry_task: OnceLock::new(),
-            refresh: DashMap::new(),
+            refresh: KeyedLock::new(),
         }
     }
 
@@ -424,16 +406,8 @@ impl IntermediateKeyWrapper {
             return Ok(key);
         }
 
-        let gate = GateGuard {
-            gate: self
-                .refresh
-                .entry(cache_key.clone())
-                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-                .clone(),
-            map: &self.refresh,
-            key: &cache_key,
-        };
-        let _refreshing = gate.gate.lock().await;
+        let gate = self.refresh.gate(&cache_key);
+        let _refreshing = gate.lock().await;
         // Concurrent misses coalesce: the gate winner's request context is
         // presented to the broker and all waiters share the cached result.
         self.refresh_locked(&cache_key, org, requesting_sandbox, key_id)
@@ -637,7 +611,7 @@ fn wrap_resolve_error(error: ResolveError) -> WrapError {
     // lock on that table would otherwise become a fast permanent-looking
     // credential failure instead of the slow success it used to be.
     if let ResolveError::Store(WrappedKeyStoreError::Lookup(sql)) = &error
-        && pplx_space_postgres_pool::contention::is_lock_contention(sql)
+        && sql.is_lock_contention()
     {
         return WrapError::Unavailable(error.to_string());
     }
@@ -657,7 +631,7 @@ fn wrap_resolve_error(error: ResolveError) -> WrapError {
 fn unwrap_resolve_error(error: ResolveError) -> UnwrapError {
     // As in `wrap_resolve_error`: contention is retryable, not a backend fault.
     if let ResolveError::Store(WrappedKeyStoreError::Lookup(sql)) = &error
-        && pplx_space_postgres_pool::contention::is_lock_contention(sql)
+        && sql.is_lock_contention()
     {
         return UnwrapError::Unavailable(error.to_string());
     }

@@ -11,11 +11,21 @@
 //! The same freshness fragment shows up in two decision-points with subtly
 //! different lifecycle scopes:
 //!
-//! * **Drain-completion** — admin `:terminate` guard, drain reconciler
-//!   blocker count, drain reconciler mark-failed atomic re-check. Only
-//!   `lifecycle = 'suspended'` rows can be portable here: `suspending` /
-//!   `restoring` rows are mid-flight and don't yet have a snapshot to
-//!   promote, so they always block drain.
+//! * **Source release**: may a draining node let go of its sandboxes? The
+//!   drain gate holds the node while a row pinned to it (`target_node_id`) is
+//!   `suspending`, `restoring` for a restore that isn't an evacuation, or
+//!   `suspended` without a durable snapshot, and while a suspend upload from
+//!   the node is still in flight for a row that isn't durable yet. "Durable"
+//!   is [`snapshot_durable_for_source_release`]: [`latest_full_snapshot_ready`]
+//!   for an evacuation-marked row, the freshness fragment
+//!   ([`fresh_ready_snapshot_exists`]) for an unmarked one. For a row with
+//!   `current_local_artifact_id` both require a `ready` full backup of that
+//!   exact artifact on a storage location that isn't orphaned, so the
+//!   evacuation mark changes the test only for a row whose
+//!   `current_local_artifact_id` is NULL. Production asks
+//!   [`drain_gate_blockers_for_node`] or [`drain_gate_blocker_pairs`];
+//!   `drain_gate_blocks_source_release` writes the gate down as the reference
+//!   definition the tests compare them with.
 //! * **Restore fallback selection** — the API drain gate's portable-bypass and
 //!   the initial Kubernetes user-restore fallback selection. The scope widens
 //!   to `lifecycle IN ('suspended', 'restoring')` because
@@ -51,7 +61,7 @@
 //! it directly. Enumerated rather than counted, because an earlier revision of
 //! this paragraph undercounted them:
 //!
-//! 1. [`matching_ready_backup_exists`], in this file.
+//! 1. `matching_ready_backup_exists`, in this file.
 //! 2. [`snapshot_is_live_restore_source`], in this file — the deletion guard.
 //! 3. The snapshot-retention store's marked-restore-breach reporting query,
 //!    which composes the fragment directly rather than through (2).
@@ -98,7 +108,8 @@
 //! that earlier versions of this module documented are both closed by the
 //! immutable-row design.
 
-use pplx_space_common_core::types::{ArtifactOrigin, SandboxLifecycle};
+use pplx_space_sandbox_model::SandboxLifecycle;
+use pplx_space_snapshot_model::ArtifactOrigin;
 
 /// Returns a self-contained `EXISTS(...)` SQL fragment evaluating to TRUE iff
 /// the sandbox row aliased as `sandbox_alias` has a `state='ready'` full
@@ -194,6 +205,31 @@ pub fn fresh_ready_snapshot_exists(sandbox_alias: &str) -> String {
          )"
     );
     artifact_identity_or_legacy(sandbox_alias, &exact, &legacy)
+}
+
+/// [`fresh_ready_snapshot_exists`] evaluated on its own for `sandbox_id`'s
+/// `sandboxes` row; `None` when the row is absent. No production read
+/// returns it for a given sandbox: the transient sweeper's candidate list
+/// returns it as `ready_snapshot` only for aged rows of one lifecycle, and
+/// every other caller composes it into a larger predicate. This is for
+/// tests, here and, under the `test-support` feature, in other crates.
+#[cfg(any(test, feature = "test-support"))]
+pub async fn eval_fresh_ready_snapshot_exists(
+    executor: impl pplx_space_postgres_pool::Executor<'_>,
+    sandbox_id: pplx_space_sandbox_model::SandboxId,
+) -> Result<Option<bool>, pplx_space_postgres_pool::DbError> {
+    static QUERY: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        let predicate = fresh_ready_snapshot_exists("s");
+        pplx_space_sql_locator::sql!(format!(
+            "SELECT {predicate} FROM sandboxes s WHERE s.id = $1"
+        ))
+    });
+    Ok(
+        sqlx::query_scalar::<_, bool>(sqlx::AssertSqlSafe(QUERY.as_str()))
+            .bind(sandbox_id)
+            .fetch_optional(executor.into_sqlx())
+            .await?,
+    )
 }
 
 /// Returns a SQL fragment evaluating to TRUE iff the snapshot aliased as
@@ -326,8 +362,8 @@ pub fn snapshot_has_durable_copy(snapshot_alias: &str) -> String {
 /// rather than NULL, so a caller may safely negate it.
 ///
 /// **Only safe as a filter on an already-joined row.** `orphaned_nodes`
-/// deliberately does *not* use this shape: its comment
-/// (`orphaned_nodes/store.rs`) explains that driving a scan from
+/// deliberately does *not* use this shape: the docs of
+/// `pplx_space_node_registration_store::orphaned_nodes::candidates` explain that driving a scan from
 /// `(active_node_id = n.id OR target_node_id = n.id)` can make the planner
 /// BitmapOr both partial indexes and materialize every sandbox pinned to the
 /// node, so it splits the question into two `NOT EXISTS` probes. Use this
@@ -462,7 +498,7 @@ pub fn sandbox_attached_anywhere(sandbox_alias: &str) -> String {
 ///   a real relocation (`target_node_id = placed.node_id`), so a genuine
 ///   restore elsewhere satisfies them.
 ///
-///   Deliberately **not** [`matching_ready_backup_exists`], which looks like
+///   Deliberately **not** `matching_ready_backup_exists`, which looks like
 ///   exactly this and filters `sn.type = 'full'`. `begin_artifact_backup`
 ///   derives `snapshots.type` from the artifact kind, so that filter means
 ///   `artifact_kind = 'full'`, and a `stopped` sandbox's marker is a `disk`
@@ -544,7 +580,7 @@ pub fn sandbox_attached_anywhere(sandbox_alias: &str) -> String {
 ///
 /// Three of the paths that write a route pin it to the placement columns,
 /// each differently. All live in
-/// `crates/l40_api/api/src/controllers/substrate/direct.rs`:
+/// `crates/l40_api/substrate/direct/src/lib.rs`:
 ///
 /// * `persist_route_identity_receipt` moves `current_node_id` to a different
 ///   node only under an `EXISTS` requiring `sandboxes.active_node_id` to
@@ -714,7 +750,7 @@ pub fn snapshot_is_live_restore_source(sandbox_alias: &str, snapshot_alias: &str
 /// When the newest full snapshot is `failed` (the current evacuation upload
 /// failed), this makes [`latest_full_snapshot_ready`] false, so the sandbox is
 /// not restore-pending and keeps blocking source release. It does **not**
-/// wedge: the node-drain reupload queue (`pinned_local_only_sandboxes_query`)
+/// wedge: the node-drain reupload queue (`pplx_space_sandbox_store::pinned_local_only::page`)
 /// uses [`snapshot_durable_for_source_release`] — also marker-aware — so a
 /// marked sandbox whose newest snapshot is `failed` is enumerated, reuploaded
 /// from the on-disk artifacts (still present, since the source can't terminate
@@ -1481,7 +1517,8 @@ pub fn failed_repair_revert_eligibility(sandbox_alias: &str) -> SuspendRevertEli
 /// **Faithfulness to the restore selector.** After the marker is cleared, the
 /// markerless suspend-restore selector picks the newest `type='full'
 /// state='ready'` snapshot **with no `artifact_origin` filter** (`ORDER BY
-/// sn.timestamp DESC LIMIT 1` in `kubernetes/store/restore_source.rs`). So
+/// sn.timestamp DESC LIMIT 1` in
+/// `crates/l40_api/substrate/kubernetes/src/store/restore_source.rs`). So
 /// this predicate must vouch for *that* snapshot, not merely for the existence
 /// of some current suspend snapshot: it requires a current suspend/null-origin
 /// snapshot that no concretely-non-suspend full-ready snapshot ties or beats by
@@ -1514,6 +1551,37 @@ pub fn newest_suspend_snapshot_current(sandbox_alias: &str) -> String {
          )"
     );
     newest_suspend_snapshot_current_with_guards(sandbox_alias, "", &selection_guard)
+}
+
+/// Returns a SQL conjunction that is TRUE when the snapshot aliased
+/// `snapshot_alias` is an unfinished suspend upload that, once ready, started
+/// recovery of the `started` sandbox aliased `sandbox_alias` could accept: a
+/// `creating` full `suspend` snapshot from the sandbox's active node that
+/// covers `last_command_at` and `last_access_at`.
+///
+/// This is the evidence that a wake is racing the node's own suspend: the
+/// marker still names the previous cycle until the upload finalizes. It
+/// authorizes only waiting, never restoring. A checkpoint upload, an upload
+/// from another node, or a suspend older than the last command or access
+/// can never become the source, so it doesn't count.
+pub fn pending_suspend_upload_may_become_source(
+    sandbox_alias: &str,
+    snapshot_alias: &str,
+) -> String {
+    let suspend = ArtifactOrigin::Suspend.as_str();
+    format!(
+        "{snapshot_alias}.sandbox_id = {sandbox_alias}.id\n\
+         AND {sandbox_alias}.lifecycle = 'started'\n\
+         AND {snapshot_alias}.source_node_id = {sandbox_alias}.active_node_id\n\
+         AND {snapshot_alias}.type = 'full'\n\
+         AND {snapshot_alias}.artifact_kind = 'full'\n\
+         AND {snapshot_alias}.artifact_origin = '{suspend}'\n\
+         AND {snapshot_alias}.state = 'creating'\n\
+         AND ({sandbox_alias}.last_command_at IS NULL\n\
+              OR {snapshot_alias}.timestamp >= {sandbox_alias}.last_command_at)\n\
+         AND ({sandbox_alias}.last_access_at IS NULL\n\
+              OR {snapshot_alias}.timestamp >= {sandbox_alias}.last_access_at)"
+    )
 }
 
 fn newest_suspend_snapshot_current_from_active_node(sandbox_alias: &str) -> String {
@@ -1720,7 +1788,7 @@ fn inflight_snapshot_matches_current_suspend(sandbox_alias: &str) -> String {
 ///   disk in practice, but nothing here requires it.
 ///
 /// Deliberately **not** placement-gated, following the exact-identity branch
-/// of [`fresh_ready_snapshot_exists`] — [`matching_ready_backup_exists`] omits
+/// of [`fresh_ready_snapshot_exists`] — `matching_ready_backup_exists` omits
 /// `placement_changed_at`, and only the markerless legacy branch beside it
 /// compares timestamps. Matching the pin is this module's currency test, so a
 /// re-place must not revoke the exemption.
@@ -1801,7 +1869,8 @@ fn inflight_snapshot_matches_current_suspend(sandbox_alias: &str) -> String {
 /// `managed_by` to the Space substrate, so neither reaches those rows.
 ///
 /// Every current Postgres writer of a non-NULL marker is a suspend path, and
-/// four write `'suspend'` whenever they write an origin at all: `kubernetes/store/suspend.rs`'s
+/// four write `'suspend'` whenever they write an origin at all:
+/// `crates/l40_api/substrate/kubernetes/src/store/suspend.rs`'s
 /// suspend-commit `UPDATE` and the cluster controller's quarantine recovery to
 /// `suspended`
 /// (`pplx_space_sandbox_store::repair::recover_quarantined_publication_to_suspended`,
@@ -1894,6 +1963,48 @@ pub fn current_disk_artifact_backup_ready(sandbox_alias: &str) -> String {
     matching_ready_backup_of_type_exists(sandbox_alias, "disk")
 }
 
+/// Two-valued (`TRUE` / `FALSE`) SQL fragment evaluating to TRUE iff
+/// `sandbox_alias` has any ready `full` or `disk` snapshot with a non-orphaned
+/// storage location ([`snapshot_has_durable_copy`]), regardless of artifact pin
+/// or placement freshness.
+pub fn any_durable_snapshot_exists(sandbox_alias: &str) -> String {
+    let durable = snapshot_has_durable_copy("sn");
+    format!(
+        "EXISTS (SELECT 1 FROM snapshots sn WHERE sn.sandbox_id = {sandbox_alias}.id \
+         AND sn.type IN ('full', 'disk') AND {durable})"
+    )
+}
+
+/// Two-valued (`TRUE` / `FALSE`) SQL fragment evaluating to TRUE iff the
+/// `stopped` resident `sandbox_alias` must be spared by a gone-node resident
+/// give-up on `node_placeholder` ([`any_durable_snapshot_exists`] holds, so
+/// older durable `full` or `disk` bytes park for an operator just like
+/// superseded-pin `suspended` rows, or a non-fork `full` / `disk` upload is
+/// `creating` within `settle_param` seconds or current-placement `creating`
+/// from another node).
+pub fn gone_node_stopped_resident_spared(
+    sandbox_alias: &str,
+    node_placeholder: &str,
+    settle_param: &str,
+) -> String {
+    let any_durable = any_durable_snapshot_exists(sandbox_alias);
+    let matches = inflight_snapshot_matches_current_suspend(sandbox_alias);
+    let stopped = SandboxLifecycle::Stopped.as_str();
+    format!(
+        "({sandbox_alias}.lifecycle = '{stopped}' \
+          AND ({any_durable} \
+               OR EXISTS (SELECT 1 FROM snapshots sn \
+                           WHERE sn.sandbox_id = {sandbox_alias}.id \
+                             AND sn.type IN ('full', 'disk') AND sn.state = 'creating' \
+                             AND sn.artifact_origin IS DISTINCT FROM 'fork' \
+                             AND (COALESCE(sn.last_attempt_at, sn.timestamp) \
+                                      >= NOW() - make_interval(secs => {settle_param}::BIGINT) \
+                                  OR (sn.source_node_id IS NOT NULL \
+                                      AND sn.source_node_id IS DISTINCT FROM {node_placeholder} \
+                                      AND {matches})))))"
+    )
+}
+
 /// Returns a self-contained `EXISTS(...)` SQL fragment evaluating to TRUE iff
 /// the sandbox row aliased as `sandbox_alias` has **any** suspend snapshot
 /// whose durable upload is still in flight — a `type='full'` snapshot in
@@ -1939,7 +2050,7 @@ pub fn current_disk_artifact_backup_ready(sandbox_alias: &str) -> String {
 ///
 /// The two branches are nested *inside* a single correlated `EXISTS`, the same
 /// shape [`snapshot_durable_for_source_release`] uses, rather than composed
-/// through [`artifact_identity_or_legacy`] as two sibling `EXISTS`
+/// through `artifact_identity_or_legacy` as two sibling `EXISTS`
 /// expressions. The two forms are logically identical — the branch key
 /// `current_local_artifact_id IS [NOT] NULL` reads only the outer row, so
 /// distributing it inside the `EXISTS` preserves truth for every row — but they
@@ -2132,20 +2243,6 @@ pub fn started_restore_source_absent(sandbox_alias: &str, settle_param: &str) ->
 }
 
 /// SQL fragment evaluating to TRUE iff the sandbox aliased as `sandbox_alias`
-/// is **portable for drain-completion**:
-///
-/// `{alias}.lifecycle = 'suspended' AND <fresh ready snapshot exists>`.
-///
-/// Use this at decision points that gate the source node's drain on the
-/// absence of local-only snapshots. `suspending` / `restoring` rows are
-/// deliberately excluded — their state isn't yet uploadable so they always
-/// block drain regardless of any prior snapshot.
-pub fn portable_for_drain_completion(sandbox_alias: &str) -> String {
-    let snapshot_exists = fresh_ready_snapshot_exists(sandbox_alias);
-    format!("{sandbox_alias}.lifecycle = 'suspended' AND {snapshot_exists}")
-}
-
-/// SQL fragment evaluating to TRUE iff the sandbox aliased as `sandbox_alias`
 /// is **portable for restore-affinity drop**:
 ///
 /// `{alias}.lifecycle IN ('suspended', 'restoring') AND <fresh ready snapshot exists>`.
@@ -2211,11 +2308,12 @@ pub fn portable_for_restore_affinity(sandbox_alias: &str) -> String {
 /// — `pplx_space_sandbox_residency`'s docs point here for it — and it is the
 /// oracle the executed forms are differentially tested against in
 /// `drain_gate_differential_tests`. Neither of those needs `pub`, since that
-/// test is in this crate; what does is `pplx-space-api`'s
-/// `live_residents_tests`, which uses it cross-crate as the same oracle. So it
-/// stays the definition of the question; it is just not how the question gets
-/// asked. Reach for [`drain_gate_blockers_for_node`] instead, always: this
-/// form's access path does not survive a production-sized `sandboxes`.
+/// test is in this crate; it is also behind the `test-support` feature, though
+/// no other crate's tests use it today. So it stays the definition of the
+/// question; it is just not how the question gets asked. Reach for
+/// [`drain_gate_blockers_for_node`] instead, always: this form's access path
+/// does not survive a production-sized `sandboxes`.
+#[cfg(any(test, feature = "test-support"))]
 pub fn drain_gate_blocks_source_release(sandbox_alias: &str, node_expr: &str) -> String {
     let target_pinned = drain_gate_target_pinned_blocks(sandbox_alias, node_expr);
     let durable = snapshot_durable_for_source_release(sandbox_alias);
@@ -2228,7 +2326,7 @@ pub fn drain_gate_blocks_source_release(sandbox_alias: &str, node_expr: &str) ->
     )
 }
 
-/// The `target_node_id`-attributed half of [`drain_gate_blocks_source_release`]:
+/// The `target_node_id`-attributed half of `drain_gate_blocks_source_release`:
 /// the mid-flight and not-yet-portable lifecycles pinned to the node, without
 /// the in-flight-upload disjunct.
 ///
@@ -2253,7 +2351,7 @@ fn drain_gate_target_pinned_blocks(sandbox_alias: &str, node_expr: &str) -> Stri
     )
 }
 
-/// Batched counterpart of [`drain_gate_blocks_source_release`]: a complete
+/// Batched counterpart of `drain_gate_blocks_source_release`: a complete
 /// `SELECT` yielding one `(node_id, sandbox_id)` pair per sandbox that blocks a
 /// node's drain gate, for an entire set of nodes in one pass.
 ///
@@ -2269,7 +2367,7 @@ fn drain_gate_target_pinned_blocks(sandbox_alias: &str, node_expr: &str) -> Stri
 /// is what this module's `drain_gate_differential_tests` assert against a live
 /// Postgres:
 ///
-/// * The first branch applies [`drain_gate_target_pinned_blocks`] with the node
+/// * The first branch applies `drain_gate_target_pinned_blocks` with the node
 ///   expression bound to `s.target_node_id`, so the lifecycle vocabulary and the
 ///   durability rules are never restated here — only pre-filtered by an
 ///   indexable equality so the planner has a driver. It carries the
@@ -2320,7 +2418,7 @@ pub fn drain_gate_blocker_pairs(node_ids_param: &str) -> String {
 
 /// Complete `SELECT` of the sandbox ids blocking **one** node's drain gate.
 ///
-/// Same rows as [`drain_gate_blocks_source_release`] evaluated for that node,
+/// Same rows as `drain_gate_blocks_source_release` evaluated for that node,
 /// but reached through [`drain_gate_blocker_pairs`] so each of the gate's two
 /// attributions drives off its own indexable column. Use this anywhere a
 /// statement needs one node's blockers — as a `COUNT(*)` source, or inside a
@@ -2356,5 +2454,7 @@ pub mod execution_supersession;
 mod drain_gate_differential_tests;
 #[cfg(test)]
 mod inflight_upload_shape_differential_tests;
+#[cfg(test)]
+mod portable_predicate_tests;
 #[cfg(test)]
 mod queued_artifact_recoverable_tests;

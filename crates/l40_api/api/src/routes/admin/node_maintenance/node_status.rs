@@ -1,17 +1,12 @@
 //! Admin node status, health and reconcile routes, and the cached node status they read.
 
 use super::*;
+use pplx_space_postgres_pool::Db;
 
-#[derive(Debug, Clone, FromRow)]
-pub(super) struct NodeStatusRow {
-    pub(super) node_id: NodeId,
-    pub(super) stale_after: OffsetDateTime,
-    pub(super) reachable: bool,
-    pub(super) error: Option<String>,
-    pub(super) health_healthy: Option<bool>,
-    pub(super) services: sqlx::types::Json<Vec<ServiceHealthResponse>>,
-    pub(super) node_ctl: Option<sqlx::types::Json<NodeCtlStatusResponse>>,
-}
+pub(super) type NodeStatusRow = pplx_space_node_status_store::NodeStatusSummary<
+    Vec<ServiceHealthResponse>,
+    NodeCtlStatusResponse,
+>;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct ServiceHealthResponse {
@@ -154,32 +149,19 @@ pub(super) async fn fetch_inventory_node(
 }
 
 pub(super) async fn fetch_node_status_map(
-    pool: &sqlx::PgPool,
+    db: &Db,
     node_ids: &[NodeId],
-) -> Result<Vec<NodeStatusRow>, sqlx::Error> {
+) -> Result<Vec<NodeStatusRow>, DbError> {
     if node_ids.is_empty() {
         return Ok(Vec::new());
     }
-    sqlx::query_as::<_, NodeStatusRow>(sql!(
-        "SELECT node_id,
-                stale_after,
-                reachable,
-                error,
-                health_healthy,
-                services,
-                node_ctl
-         FROM node_status_snapshots
-         WHERE node_id = ANY($1)"
-    ))
-    .bind(node_ids)
-    .fetch_all(pool)
-    .await
+    pplx_space_node_status_store::status_summaries(db, node_ids).await
 }
 
 pub(super) async fn node_status_refresh_needed(
-    pool: &sqlx::PgPool,
+    db: &Db,
     nodes: &[NodeRow],
-) -> Result<bool, sqlx::Error> {
+) -> Result<bool, DbError> {
     let node_ids = nodes
         .iter()
         .filter(|node| node_supports_state_reconciliation(node.role))
@@ -188,7 +170,7 @@ pub(super) async fn node_status_refresh_needed(
     if node_ids.is_empty() {
         return Ok(false);
     }
-    let statuses = fetch_node_status_map(pool, &node_ids).await?;
+    let statuses = fetch_node_status_map(db, &node_ids).await?;
     let now = OffsetDateTime::now_utc();
     Ok(node_ids.iter().any(|node_id| {
         statuses
@@ -199,10 +181,7 @@ pub(super) async fn node_status_refresh_needed(
     }))
 }
 
-pub(super) async fn fetch_cached_node_health(
-    pool: &sqlx::PgPool,
-    node: &NodeRow,
-) -> NodeHealthStatusResponse {
+pub(super) async fn fetch_cached_node_health(db: &Db, node: &NodeRow) -> NodeHealthStatusResponse {
     if !node_supports_state_reconciliation(node.role) {
         return NodeHealthStatusResponse {
             reachable: false,
@@ -213,7 +192,7 @@ pub(super) async fn fetch_cached_node_health(
         };
     }
 
-    match fetch_node_status_map(pool, &[node.id]).await {
+    match fetch_node_status_map(db, &[node.id]).await {
         Ok(statuses) => {
             let Some(status) = statuses
                 .into_iter()
@@ -231,8 +210,8 @@ pub(super) async fn fetch_cached_node_health(
                 reachable: status.reachable,
                 healthy: status.health_healthy.unwrap_or(false),
                 error: status.error,
-                services: status.services.0,
-                node_ctl: status.node_ctl.map(|node_ctl| node_ctl.0),
+                services: status.services,
+                node_ctl: status.node_ctl,
             }
         }
         Err(err) => NodeHealthStatusResponse {

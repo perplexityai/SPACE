@@ -1,17 +1,21 @@
+use pplx_space_sql_locator::sql;
+use sqlx::PgPool;
 use std::{collections::BTreeMap, fmt};
 use uuid::Uuid;
 
-use pplx_space_common_core::types::{
-    NodeId, OrgId, RuntimeKind, SnapshotId, TemplateReference, UpstreamIssuer, UpstreamOrgId,
-    UpstreamSubjectId, UserId,
+use pplx_space_accounts::{
+    NodeId, OrgId, UpstreamIssuer, UpstreamOrgId, UpstreamSubjectId, UserId,
 };
 use pplx_space_db_test_fixtures::{
     insert_suspended_sandbox, insert_uploading_snapshot, pg_test_db,
 };
+use pplx_space_execution_spec::RuntimeKind;
 use pplx_space_public_api::{
-    OperationId, OperationTargetType, PublicSandboxMetadataValue,
+    OperationId, OperationState, OperationTargetType, PublicSandboxMetadataValue,
     SandboxResources as PublicSandboxResources,
 };
+use pplx_space_snapshot_model::SnapshotId;
+use pplx_space_template_model::TemplateReference;
 
 use super::*;
 
@@ -93,11 +97,11 @@ async fn native_create_executor_preserves_operator_policy_across_replacements(
 ) -> TestResult {
     use std::sync::{Arc, Mutex};
 
-    use crate::controllers::substrate::kubernetes::tests::{
+    use crate::controllers::substrate::kubernetes::test_fixtures::{
         running_pod_kubernetes_client, substrate_with_store_client_proxy_port_and_pod,
     };
-    use crate::tls_interception_exemptions::TlsInterceptionExemptions;
     use pplx_space_net_common::NetworkPolicyV1;
+    use pplx_space_net_common::tls_interception_exemptions::TlsInterceptionExemptions;
 
     // The fully instrumented native create path needs more than libtest's
     // default stack, and its readiness wait calls the sim worker.
@@ -118,29 +122,23 @@ async fn native_create_executor_preserves_operator_policy_across_replacements(
         },
         "tls_interception": "on"
     }))?;
-    sqlx::query(sql!(
-        "INSERT INTO templates (id, name, org_id, visibility, network_policy_json)
-         VALUES ($1, 'seed', NULL, 'generic', $2)"
-    ))
-    .bind(Uuid::now_v7())
-    .bind(serde_json::to_value(&policy)?)
-    .execute(&db.pool)
-    .await?;
-    let release_id = Uuid::now_v7();
-    sqlx::query(sql!(
-        "INSERT INTO template_releases (id, template_name, type, hash)
-         VALUES ($1, 'seed', 'fc', 'sha256:native-policy-test')"
-    ))
-    .bind(release_id)
-    .execute(&db.pool)
-    .await?;
-    sqlx::query(sql!(
-        "INSERT INTO template_release_tags (template_release_id, template_name, tag)
-         VALUES ($1, 'seed', 'latest')"
-    ))
-    .bind(release_id)
-    .execute(&db.pool)
-    .await?;
+    pplx_space_template_store::templates::insert_if_absent(
+        &db.pool,
+        pplx_space_template_store::templates::NewTemplate {
+            id: pplx_space_template_model::TemplateId::new(),
+            name: "seed",
+            description: None,
+            org_id: None,
+            visibility: pplx_space_template_model::TemplateVisibility::Generic,
+            network_policy: &policy,
+            desired_state: pplx_space_template_model::TemplateDesiredState::Present,
+        },
+    )
+    .await?
+    .ok_or("the seed template is already registered")?;
+    let release_id =
+        crate::test_support::insert_release(&db.pool, "seed", "sha256:native-policy-test").await?;
+    crate::test_support::insert_tag(&db.pool, "seed", release_id, "latest").await?;
 
     let exemptions =
         TlsInterceptionExemptions::from_config(r#"[{"wildcard_domain":"*.relay.example.test"}]"#)?;
@@ -150,13 +148,17 @@ async fn native_create_executor_preserves_operator_policy_across_replacements(
                   "tls_interception_exemptions":[{"domain":"sensor.example.test"}]}
     }"#,
     )?;
-    let owner = crate::federated_identity::FederatedOwner {
+    let owner = pplx_space_federated_identity_resolver::FederatedOwner {
         issuer: UpstreamIssuer::parse("example-issuer")?,
         org_id: UpstreamOrgId::parse("profile-org")?,
         subject_id: UpstreamSubjectId::parse("profile-subject")?,
     };
-    let effective_owner = crate::federated_identity::materialize_owner(&db.pool, &owner).await?;
-    let grant = crate::federated_identity::FederatedServiceGrant::new(
+    let effective_owner = pplx_space_federated_identity_resolver::materialize_owner(
+        &pplx_space_postgres_pool::Db::from(db.pool.clone()),
+        &owner,
+    )
+    .await?;
+    let grant = pplx_space_federated_identity_resolver::FederatedServiceGrant::new(
         b"test-profile-grant".to_vec(),
         time::OffsetDateTime::now_utc() + time::Duration::hours(1),
     )?;
@@ -165,6 +167,7 @@ async fn native_create_executor_preserves_operator_policy_across_replacements(
     // proxy port answers for.
     let worker = pplx_space_node_api_sim::SimWorkerHarness::builder(NodeId::new().to_string())
         .with_internal_api()
+        .as_sandbox_pod()
         .start()
         .await?;
     let substrate = crate::controllers::substrate::Substrate::from_kubernetes(
@@ -231,19 +234,23 @@ async fn native_create_executor_preserves_operator_policy_across_replacements(
         let result = Box::pin(executor.execute(&operation)).await;
         assert_eq!(result.state, OperationState::Succeeded, "{result:?}");
         assert_eq!(
-            crate::egress_profiles::load(&db.pool, sandbox_id)
-                .await?
-                .as_names(),
+            crate::egress_profiles::load(
+                &pplx_space_postgres_pool::Db::from(db.pool.clone()),
+                sandbox_id
+            )
+            .await?
+            .as_names(),
             if selected { vec!["sensor"] } else { vec![] },
         );
-        let persisted: Option<sqlx::types::Json<NetworkPolicyV1>> = sqlx::query_scalar(sql!(
-            "SELECT network_policy_override_json FROM sandboxes WHERE id = $1"
-        ))
-        .bind(sandbox_id)
-        .fetch_one(&db.pool)
-        .await?;
+        let persisted: Option<NetworkPolicyV1> =
+            pplx_space_sandbox_store::debug_reads::record(&db.pool, sandbox_id)
+                .await?
+                .ok_or("the sandbox row exists")?
+                .network_policy_override_json
+                .map(serde_json::from_value)
+                .transpose()?;
         assert_eq!(persisted.is_some(), configured || !inherit_template);
-        let effective = persisted.as_ref().map(|value| &value.0).unwrap_or(&policy);
+        let effective = persisted.as_ref().unwrap_or(&policy);
         let mut expected = policy.clone();
         if configured {
             expected.tls_interception_exemptions = serde_json::from_value(serde_json::json!([
@@ -270,12 +277,17 @@ async fn native_create_executor_preserves_operator_policy_across_replacements(
                     .await?
                     .expect("created sandbox");
                 updated_controller
-                    .set_network_policy(&db.pool, &sandbox, patch, None)
+                    .set_network_policy(
+                        &pplx_space_postgres_pool::Db::from(db.pool.clone()),
+                        &sandbox,
+                        patch,
+                        None,
+                    )
                     .await?;
                 let updated = fetch_sandbox(&db.pool, sandbox_id)
                     .await?
                     .expect("updated sandbox");
-                let effective = updated.network_policy.expect("profile remains composed").0;
+                let effective = updated.network_policy.expect("profile remains composed");
                 assert!(effective.allows_domain("updated.example.test"));
                 assert!(!effective.allows_domain("sensor.example.test"));
                 assert!(!effective.allows_domain("retired.example.test"));
@@ -291,7 +303,7 @@ async fn native_create_executor_preserves_operator_policy_across_replacements(
                     .clone()
                     .with_egress_profiles(Default::default())
                     .set_network_policy(
-                        &db.pool,
+                        &pplx_space_postgres_pool::Db::from(db.pool.clone()),
                         &sandbox,
                         ControllerSandboxNetworkPolicyPatch::Set {
                             policy: NetworkPolicyV1::deny_all(),
@@ -322,30 +334,28 @@ async fn native_create_executor_preserves_operator_policy_across_replacements(
     Ok(())
 }
 
-async fn seed_org(pool: &PgPool) -> Result<OrgId, sqlx::Error> {
+async fn seed_org(pool: &PgPool) -> TestResult<OrgId> {
     let id = OrgId::new();
-    sqlx::query(sql!(
-        "INSERT INTO organizations (id, name, slug, byok_enabled)
-         VALUES ($1, $2, $3, false)"
-    ))
-    .bind(id)
-    .bind(format!("Org {id}"))
-    .bind(format!("org-{}", id.as_uuid().simple()))
-    .execute(pool)
+    crate::test_support::create_organization(
+        pool,
+        id,
+        &format!("Org {id}"),
+        &format!("org-{}", id.as_uuid().simple()),
+    )
     .await?;
     Ok(id)
 }
 
-async fn seed_user(pool: &PgPool, org_id: OrgId) -> Result<UserId, sqlx::Error> {
+async fn seed_user(pool: &PgPool, org_id: OrgId) -> TestResult<UserId> {
     let id = UserId::new();
-    sqlx::query(sql!(
-        "INSERT INTO users (id, email, password_hash, display_name, org_id, role)
-         VALUES ($1, $2, 'hash', 'Test User', $3, 'member')"
-    ))
-    .bind(id)
-    .bind(format!("{id}@example.test"))
-    .bind(org_id)
-    .execute(pool)
+    crate::test_support::create_member(
+        pool,
+        id,
+        org_id,
+        &format!("{id}@example.test"),
+        "hash",
+        "Test User",
+    )
     .await?;
     Ok(id)
 }
@@ -386,22 +396,45 @@ struct SandboxSeed {
     placement: SeedSandboxPlacement,
 }
 
-async fn seed_sandbox(pool: &PgPool, seed: SandboxSeed) -> Result<SandboxId, sqlx::Error> {
+async fn seed_sandbox(pool: &PgPool, seed: SandboxSeed) -> TestResult<SandboxId> {
     let id = SandboxId::new();
-    sqlx::query(sql!(
-        "INSERT INTO sandboxes (
-             id, user_id, org_id, managed_by, lifecycle, placement,
-             active_node_id, network_policy_generation
-         )
-         VALUES ($1, $2, $3, 'k8s', $4, $5, $6, 1)"
-    ))
-    .bind(id)
-    .bind(seed.user_id)
-    .bind(seed.org_id)
-    .bind(seed.lifecycle.as_str())
-    .bind(seed.placement.as_str())
-    .bind(seed.placement.active_node_id())
-    .execute(pool)
+    crate::test_support::seed_sandbox(
+        pool,
+        crate::test_support::SandboxSeed {
+            managed_by: pplx_space_node_model::SubstrateKind::Kubernetes,
+            placement: match seed.placement {
+                SeedSandboxPlacement::Unplaced => crate::test_support::SeedPlacement::Unplaced,
+                SeedSandboxPlacement::OnNode(node_id) => {
+                    crate::test_support::SeedPlacement::OnNode(Some(node_id))
+                }
+            },
+            ..crate::test_support::SandboxSeed::new(id, seed.user_id, seed.org_id, seed.lifecycle)
+        },
+    )
+    .await?;
+    Ok(id)
+}
+
+/// A row an older release left in a lifecycle no writer stores today
+/// (`starting`, `pausing`, `resuming`, `stopping` or `checkpointing`; see
+/// `pplx_space_sandbox_store::action_stamp` and the transient-lifecycle
+/// sweeper). Such rows can remain in the database.
+async fn seed_left_by_older_writer(pool: &PgPool, seed: SandboxSeed) -> TestResult<SandboxId> {
+    use pplx_space_sandbox_test_fixtures::other_release::{LegacyLifecycle, LegacyRow, legacy_row};
+
+    let id = SandboxId::new();
+    let lifecycle = LegacyLifecycle::from_stored(seed.lifecycle.as_str())
+        .ok_or_else(|| format!("production writes {}", seed.lifecycle))?;
+    legacy_row(
+        pool,
+        LegacyRow {
+            id,
+            user_id: seed.user_id,
+            org_id: seed.org_id,
+            lifecycle,
+            active_node_id: seed.placement.active_node_id(),
+        },
+    )
     .await?;
     Ok(id)
 }
@@ -453,12 +486,16 @@ async fn unconfirmed_creating_row_retries_through_executor() -> TestResult {
 async fn existing_row_create_persists_the_renewed_grant() -> TestResult {
     let db = pg_test_db().await?;
     let controller = direct_sandbox_controller(&db.pool);
-    let owner = crate::federated_identity::FederatedOwner {
+    let owner = pplx_space_federated_identity_resolver::FederatedOwner {
         issuer: UpstreamIssuer::parse("example-issuer")?,
         org_id: UpstreamOrgId::parse("renewal-org")?,
         subject_id: UpstreamSubjectId::parse("renewal-subject")?,
     };
-    let effective = crate::federated_identity::materialize_owner(&db.pool, &owner).await?;
+    let effective = pplx_space_federated_identity_resolver::materialize_owner(
+        &pplx_space_postgres_pool::Db::from(db.pool.clone()),
+        &owner,
+    )
+    .await?;
     let org_id = effective.org_id;
     let user_id = effective.user_id;
     let now = time::OffsetDateTime::now_utc().unix_timestamp();
@@ -480,15 +517,20 @@ async fn existing_row_create_persists_the_renewed_grant() -> TestResult {
             },
         )
         .await?;
-        let stored = crate::federated_identity::FederatedServiceGrant::new(
+        let stored = pplx_space_federated_identity_resolver::FederatedServiceGrant::new(
             b"first-attempt-grant".to_vec(),
             expires_at,
         )?
         .with_issued_at_unix(now - 600)?;
         controller
-            .upsert_federated_service_grant(&db.pool, sandbox_id, &owner, &stored)
+            .upsert_federated_service_grant(
+                &pplx_space_postgres_pool::Db::from(db.pool.clone()),
+                sandbox_id,
+                &owner,
+                &stored,
+            )
             .await?;
-        let renewed = crate::federated_identity::FederatedServiceGrant::new(
+        let renewed = pplx_space_federated_identity_resolver::FederatedServiceGrant::new(
             b"renewed-grant".to_vec(),
             expires_at,
         )?
@@ -518,13 +560,18 @@ async fn existing_row_create_persists_the_renewed_grant() -> TestResult {
             _ => OperationState::Succeeded,
         };
         assert_eq!(result.state, expected_state, "{lifecycle}");
-        let blob: Vec<u8> = sqlx::query_scalar(sql!(
-            "SELECT grant_blob FROM sandbox_federated_service_grants WHERE sandbox_id = $1"
-        ))
-        .bind(sandbox_id)
-        .fetch_one(&db.pool)
-        .await?;
-        assert_eq!(blob, b"renewed-grant", "{lifecycle}");
+        // Its grant is live, so the read that prefers it returns it.
+        let stored = pplx_space_federated_grant_store::live_federated_grant_prefer_sandbox(
+            &db.pool,
+            org_id,
+            pplx_space_federated_identity_resolver::DEFAULT_FEDERATED_GRANT_AUDIENCE,
+            pplx_space_federated_identity_resolver::FEDERATED_OWNER_GRANT_PURPOSE,
+            sandbox_id,
+        )
+        .await?
+        .filter(|grant| grant.sandbox_id == sandbox_id)
+        .ok_or("the sandbox's grant is stored")?;
+        assert_eq!(stored.grant_blob, b"renewed-grant", "{lifecycle}");
     }
 
     Ok(())
@@ -646,6 +693,13 @@ async fn existing_rows_are_classified_exhaustively_through_executor() -> TestRes
             SeedSandboxPlacement::OnNode(NodeId::new()),
             OperationState::Succeeded,
         ),
+        // A quarantine hold is its node's report.
+        (
+            SandboxLifecycle::Quarantined,
+            SeedSandboxPlacement::OnNode(NodeId::new()),
+            OperationState::Queued,
+        ),
+        // The orphan reconciler's quarantine leaves the row unplaced.
         (
             SandboxLifecycle::Quarantined,
             SeedSandboxPlacement::Unplaced,
@@ -659,16 +713,24 @@ async fn existing_rows_are_classified_exhaustively_through_executor() -> TestRes
     ];
 
     for (lifecycle, placement, expected_state) in cases {
-        let sandbox_id = seed_sandbox(
-            &db.pool,
-            SandboxSeed {
-                org_id,
-                user_id,
-                lifecycle,
-                placement,
-            },
-        )
-        .await?;
+        let seed = SandboxSeed {
+            org_id,
+            user_id,
+            lifecycle,
+            placement,
+        };
+        let sandbox_id = if matches!(
+            lifecycle,
+            SandboxLifecycle::Starting
+                | SandboxLifecycle::Pausing
+                | SandboxLifecycle::Resuming
+                | SandboxLifecycle::Stopping
+                | SandboxLifecycle::Checkpointing
+        ) {
+            seed_left_by_older_writer(&db.pool, seed).await?
+        } else {
+            seed_sandbox(&db.pool, seed).await?
+        };
         let result = executor
             .execute(&claimed_create_operation_for(sandbox_id, org_id, user_id))
             .await;
@@ -697,7 +759,7 @@ fn generic_429_is_not_marked_admission_backpressure() {
     // re-queue it forever without ever exhausting the transient-error
     // budget. Backpressure keys off the admission cause, not the status.
     let op = claimed_create_operation();
-    let err = crate::controllers::ControllerError::rate_limited("slow down")
+    let err = ControllerError::rate_limited("slow down")
         .with_retry_after_header(std::time::Duration::from_secs(1));
     let result = controller_error_result(&op, err);
     assert_eq!(
@@ -706,59 +768,285 @@ fn generic_429_is_not_marked_admission_backpressure() {
     );
 }
 
+/// A node drain's refusal, from each place that builds it, defers the retry:
+/// it spends no attempt, and carries the drain's error for the driver to
+/// record if the deferral window or the age deadline ends the wait.
+#[test]
+fn a_node_drain_refusal_defers_without_spending_an_attempt() {
+    use pplx_space_substrate::SubstrateError;
+    let op = claimed_create_operation();
+    for (producer, error) in [
+        (
+            "drain gate",
+            ControllerError::node_draining("sandbox cannot wake yet: under a node drain"),
+        ),
+        (
+            "sealed node, substrate",
+            ControllerError::from(SubstrateError::NodeSealed {
+                message: "sandbox cannot be woken yet: its node is draining".to_owned(),
+                orphaned: false,
+            }),
+        ),
+    ] {
+        let message = error.to_string();
+        let result = controller_error_result(&op, error);
+        assert_eq!(result.state, OperationState::Queued, "{producer}");
+        assert_eq!(
+            result.requeue_reason,
+            PublicOperationRequeueReason::RetryDeferred,
+            "{producer}"
+        );
+        assert!(result.requeue_reason.preserves_retry_budget(), "{producer}");
+        assert_eq!(
+            result.retry_after,
+            Some(crate::controllers::NODE_DRAIN_RETRY_AFTER),
+            "{producer}"
+        );
+        assert_eq!(
+            result.terminal_error_code,
+            Some(PublicErrorCode::ServiceUnavailable),
+            "{producer}"
+        );
+        let terminal = result.terminal_error_json.expect("a carried error");
+        assert_eq!(terminal["cause"], NODE_DRAINING_V2_CAUSE, "{producer}");
+        assert_eq!(terminal["message"], message, "{producer}");
+    }
+}
+
+/// A 503 with a `Retry-After` that isn't a drain's still spends the retry
+/// budget and carries no error of its own.
+#[test]
+fn a_non_drain_503_with_retry_after_still_spends_an_attempt() {
+    use pplx_space_substrate::SubstrateError;
+    let op = claimed_create_operation();
+    for (case, error) in [
+        (
+            "header-only 503",
+            ControllerError::service_unavailable("busy")
+                .with_retry_after_header(crate::controllers::NODE_DRAIN_RETRY_AFTER),
+        ),
+        ("lock contention", ControllerError::lock_contention()),
+        (
+            "unschedulable",
+            ControllerError::from(SubstrateError::Unschedulable {
+                message: "no node fits".to_owned(),
+            }),
+        ),
+    ] {
+        assert_eq!(error.status(), StatusCode::SERVICE_UNAVAILABLE, "{case}");
+        assert!(error.retry_after_header().is_some(), "{case}");
+        let result = controller_error_result(&op, error);
+        assert_eq!(result.state, OperationState::Queued, "{case}");
+        assert_eq!(
+            result.requeue_reason,
+            PublicOperationRequeueReason::TransientFailure,
+            "{case}"
+        );
+        assert!(!result.requeue_reason.preserves_retry_budget(), "{case}");
+        assert_eq!(result.terminal_error_code, None, "{case}");
+        assert_eq!(result.terminal_error_json, None, "{case}");
+    }
+}
+
+/// A drain's refusal until the node is undrained (a stop, a kill or a
+/// rollback without restart, a call on a stopped sandbox, a wake an
+/// orphaned seal refuses, or a sealed node's own refusal of a call past the
+/// drain gate) is not deferred: it spends an attempt, and still carries the
+/// drain's error for the driver to record when the budget runs out.
+#[test]
+fn a_refusal_until_the_undrain_spends_an_attempt_with_the_drains_error() {
+    use pplx_space_substrate::SubstrateError;
+    let op = claimed_create_operation();
+    let sealed_status = tonic::Status::failed_precondition(format!(
+        "{}: synthetic node",
+        pplx_space_rpc_contracts::wake_signals::ACTIVATIONS_SEALED_MARKER
+    ));
+    for (producer, error) in [
+        (
+            "orphaned seal, substrate",
+            ControllerError::from(SubstrateError::NodeSealed {
+                message: "sandbox cannot be woken yet: its node is draining".to_owned(),
+                orphaned: true,
+            }),
+        ),
+        (
+            "stop gate",
+            ControllerError::node_draining_until_undrained(
+                "sandbox cannot stop yet: retry once the node is undrained",
+            ),
+        ),
+        (
+            "rollback gate",
+            crate::controllers::sandbox::lifecycle::drain_refusal(
+                crate::controllers::sandbox::lifecycle::SandboxAction::Rollback,
+                pplx_space_node_model::NodeDrain::V2 {
+                    phase: pplx_space_node_drain::V2DrainPhase::Draining,
+                },
+                false,
+                true,
+            ),
+        ),
+        ("sealed node, worker", ControllerError::from(sealed_status)),
+    ] {
+        let message = error.to_string();
+        let result = controller_error_result(&op, error);
+        assert_eq!(result.state, OperationState::Queued, "{producer}");
+        assert_eq!(
+            result.requeue_reason,
+            PublicOperationRequeueReason::TransientFailure,
+            "{producer}"
+        );
+        assert!(
+            !result.requeue_reason.preserves_retry_budget(),
+            "{producer}"
+        );
+        assert_eq!(
+            result.retry_after,
+            Some(crate::controllers::NODE_DRAIN_RETRY_AFTER),
+            "{producer}"
+        );
+        assert_eq!(
+            result.terminal_error_code,
+            Some(PublicErrorCode::ServiceUnavailable),
+            "{producer}"
+        );
+        let terminal = result.terminal_error_json.expect("a carried error");
+        assert_eq!(terminal["cause"], NODE_DRAINING_V2_CAUSE, "{producer}");
+        assert_eq!(terminal["message"], message, "{producer}");
+    }
+}
+
+/// The retry-deferral switch governs a drain's deferred refusal as it does
+/// every deferral: on, the refusal is requeued without spending an attempt;
+/// off, it spends one, and with the budget spent the operation fails with
+/// the drain's code and cause, not the driver's `internal`.
+#[tokio::test]
+async fn with_retry_deferral_off_a_drain_refusal_spends_an_attempt() -> TestResult {
+    use crate::public_operation_driver::{
+        OperationExecutionConfig, OperationExecutor, drive_deferrable_operation,
+    };
+    use crate::public_operations::{
+        ClaimLimits, ClaimPublicOperations, CreatePublicOperation, CreatePublicOperationResult,
+        PublicOperationStore,
+    };
+
+    let db = pg_test_db().await?;
+    let org_id = seed_org(&db.pool).await?;
+    let store = PublicOperationStore::new(db.pool.clone());
+    for defer_retry_waits in [true, false] {
+        // A start has no age deadline, and a single attempt means a requeue
+        // that spent one fails.
+        let config = OperationExecutionConfig {
+            max_retry_attempts: 1,
+            defer_retry_waits,
+            ..OperationExecutionConfig::default()
+        };
+        let created = store
+            .create_operation(CreatePublicOperation {
+                org_id,
+                actor_user_id: None,
+                api_product: ApiProduct::Native,
+                kind: OperationKind::StartSandbox,
+                target_type: Some(OperationTargetType::Sandbox),
+                target_id: Some(&format!("sbx_drain_wait_{defer_retry_waits}")),
+                payload_json: serde_json::json!({}),
+                idempotency: None,
+                traceparent: None,
+            })
+            .await?;
+        let CreatePublicOperationResult::Created(operation_id) = created else {
+            return Err(format!("the start was not admitted: {created:?}").into());
+        };
+        let mut claim = store
+            .claim_operations(ClaimPublicOperations {
+                limits: ClaimLimits::any(1),
+                claim_stale_after: config.claim_stale_after,
+                claimable_kinds: &[OperationKind::StartSandbox],
+            })
+            .await?;
+        let operation = claim.operations.pop().ok_or("the start is claimable")?;
+        assert_eq!(operation.id, operation_id);
+        let result = controller_error_result(
+            &operation,
+            ControllerError::node_draining("sandbox cannot start yet: under a node drain"),
+        );
+        drive_deferrable_operation(
+            store.clone(),
+            claim.claim_token,
+            config,
+            operation,
+            OperationExecutor::Dispatcher,
+            std::future::ready(result.into()),
+        )
+        .await?;
+        let operation = store
+            .fetch_operation(org_id, operation_id)
+            .await?
+            .ok_or("the start is still recorded")?;
+        let error = operation.terminal_error;
+        if defer_retry_waits {
+            assert_eq!(operation.state, OperationState::Queued, "{error:?}");
+            continue;
+        }
+        assert_eq!(operation.state, OperationState::Failed);
+        assert_eq!(
+            operation.terminal_error_code,
+            Some(PublicErrorCode::ServiceUnavailable)
+        );
+        let error = error.ok_or("a failed operation carries its error envelope")?;
+        assert_eq!(error["cause"], NODE_DRAINING_V2_CAUSE, "{error}");
+        assert_eq!(error["reason"], "retry_attempts_exhausted", "{error}");
+        assert_eq!(error["retry_reason"], "executor_requested_retry", "{error}");
+    }
+    Ok(())
+}
+
 /// A create operation for a fresh sandbox of an org, user and `seed` release
 /// seeded in `pool`, unpinned to any node.
 async fn seed_unpinned_create_operation(pool: &PgPool) -> ClaimedPublicOperation {
     let org_id = OrgId::new();
     let actor_user_id = UserId::new();
-    sqlx::query(sql!(
-        "INSERT INTO organizations (id, name, slug)
-         VALUES ($1, 'Create operation retry test', $2)"
-    ))
-    .bind(org_id)
-    .bind(format!("create-operation-retry-{org_id}"))
-    .execute(pool)
+    crate::test_support::create_organization(
+        pool,
+        org_id,
+        "Create operation retry test",
+        &format!("create-operation-retry-{org_id}"),
+    )
     .await
     .expect("organization insert");
-    sqlx::query(sql!(
-        "INSERT INTO users (id, email, password_hash, display_name, org_id, role)
-         VALUES ($1, $2, 'unused', 'Create operation retry test', $3, 'member')"
-    ))
-    .bind(actor_user_id)
-    .bind(format!(
-        "create-operation-retry-{actor_user_id}@example.com"
-    ))
-    .bind(org_id)
-    .execute(pool)
+    crate::test_support::create_member(
+        pool,
+        actor_user_id,
+        org_id,
+        &format!("create-operation-retry-{actor_user_id}@example.com"),
+        "unused",
+        "Create operation retry test",
+    )
     .await
     .expect("user insert");
 
-    let template_release_id = Uuid::now_v7();
-    sqlx::query(sql!(
-        "INSERT INTO templates (id, name, description, org_id)
-         VALUES ($1, 'seed', NULL, NULL)
-         ON CONFLICT (name) DO NOTHING"
-    ))
-    .bind(Uuid::now_v7())
-    .execute(pool)
+    // A `seed` template already registered is kept.
+    pplx_space_template_store::templates::insert_if_absent(
+        pool,
+        pplx_space_template_store::templates::NewTemplate {
+            id: pplx_space_template_model::TemplateId::new(),
+            name: "seed",
+            description: None,
+            org_id: None,
+            visibility: pplx_space_template_model::TemplateVisibility::Generic,
+            network_policy: &pplx_space_net_common::NetworkPolicyV1::default(),
+            desired_state: pplx_space_template_model::TemplateDesiredState::Present,
+        },
+    )
     .await
     .expect("template insert");
-    sqlx::query(sql!(
-        "INSERT INTO template_releases (id, template_name, type, hash)
-         VALUES ($1, 'seed', 'fc', 'sha256:create-operation-retry')"
-    ))
-    .bind(template_release_id)
-    .execute(pool)
-    .await
-    .expect("template release insert");
-    sqlx::query(sql!(
-        "INSERT INTO template_release_tags (template_release_id, template_name, tag)
-         VALUES ($1, 'seed', 'latest')"
-    ))
-    .bind(template_release_id)
-    .execute(pool)
-    .await
-    .expect("template release tag insert");
+    let template_release_id =
+        crate::test_support::insert_release(pool, "seed", "sha256:create-operation-retry")
+            .await
+            .expect("template release insert");
+    crate::test_support::insert_tag(pool, "seed", template_release_id, "latest")
+        .await
+        .expect("template release tag insert");
 
     let sandbox_id = PublicSandboxId::new();
     ClaimedPublicOperation {
@@ -805,16 +1093,60 @@ async fn create_executor_retries_unpinned_transient_substrate_failure() {
 #[test]
 fn cluster_admission_429_is_marked_backpressure() {
     let op = claimed_create_operation();
-    let err = crate::controllers::ControllerError::rate_limited("cluster admission rate limited")
+    let err = ControllerError::rate_limited("cluster admission rate limited")
         .with_retry_after_header(std::time::Duration::from_secs(1))
-        .with_retry_after_cause(
-            crate::controllers::ControllerRetryAfterCause::ClusterActivationAdmission,
-        );
+        .with_retry_after_cause(ControllerRetryAfterCause::ClusterActivationAdmission);
     let result = controller_error_result(&op, err);
     assert_eq!(
         result.requeue_reason,
         PublicOperationRequeueReason::ActivationBackpressure
     );
+}
+
+/// Each activation-admission refusal requeues the create the way its kind
+/// says: only the shared bucket is backpressure, and the capacity refusals
+/// spend the transient-error budget. The hint is the admission's own.
+#[test]
+fn activation_rejection_kinds_requeue_as_their_kind_says() {
+    use pplx_space_substrate::ActivationRejectionKind;
+    let op = claimed_create_operation();
+    let hint = std::time::Duration::from_secs(4);
+    for (kind, reason) in [
+        (
+            ActivationRejectionKind::RateLimited,
+            PublicOperationRequeueReason::ActivationBackpressure,
+        ),
+        (
+            ActivationRejectionKind::EmptyCluster,
+            PublicOperationRequeueReason::TransientFailure,
+        ),
+        (
+            ActivationRejectionKind::NoFreeSlot,
+            PublicOperationRequeueReason::TransientFailure,
+        ),
+        (
+            ActivationRejectionKind::UnscheduledPodBacklog,
+            PublicOperationRequeueReason::TransientFailure,
+        ),
+        (
+            ActivationRejectionKind::LiveCap,
+            PublicOperationRequeueReason::TransientFailure,
+        ),
+    ] {
+        match kind {
+            ActivationRejectionKind::RateLimited
+            | ActivationRejectionKind::EmptyCluster
+            | ActivationRejectionKind::NoFreeSlot
+            | ActivationRejectionKind::UnscheduledPodBacklog
+            | ActivationRejectionKind::LiveCap => {}
+        }
+        let result = controller_error_result(
+            &op,
+            kind.controller_error("refused".to_string(), Some(hint)),
+        );
+        assert_eq!(result.requeue_reason, reason, "{kind:?}");
+        assert_eq!(result.retry_after, Some(hint), "{kind:?}");
+    }
 }
 
 #[test]
@@ -1160,11 +1492,9 @@ fn firecracker_snapshot_restore_incompatibility_is_terminal() {
 fn create_precondition_is_terminal_with_controller_evidence() {
     let operation = claimed_create_operation();
     let evidence = "federated service grant is required";
-    let error = ControllerError::from(
-        crate::controllers::substrate::SubstrateError::FailedPrecondition {
-            message: evidence.to_string(),
-        },
-    );
+    let error = ControllerError::from(pplx_space_substrate::SubstrateError::FailedPrecondition {
+        message: evidence.to_string(),
+    });
 
     let result = controller_error_result(&operation, error);
 
@@ -1188,7 +1518,7 @@ fn create_precondition_is_terminal_with_controller_evidence() {
 /// a reason per cause; any other not-found keeps the generic dependency answer.
 #[test]
 fn create_from_a_template_with_no_release_fails_with_its_own_reason() {
-    use crate::controllers::TemplateReleaseMiss;
+    use pplx_space_substrate::controller_error::TemplateReleaseMiss;
     let operation = claimed_create_operation();
     let message = "no release found for template 'synthetic' runtime 'fc' tag 'latest'";
     for (error, code, progress, reason) in [
@@ -1357,9 +1687,9 @@ fn create_operation_payload_pool_claim_is_optional_on_the_wire() {
 #[test]
 fn pool_slot_release_wait_is_workflow_progress() {
     let op = claimed_create_operation();
-    let err = crate::controllers::ControllerError::service_unavailable("slot still held")
+    let err = ControllerError::service_unavailable("slot still held")
         .with_retry_after_header(std::time::Duration::from_secs(15))
-        .with_retry_after_cause(crate::controllers::ControllerRetryAfterCause::PoolSlotRelease);
+        .with_retry_after_cause(ControllerRetryAfterCause::PoolSlotRelease);
     let result = controller_error_result(&op, err);
     assert_eq!(result.state, OperationState::Queued);
     assert_eq!(
@@ -1398,17 +1728,15 @@ async fn admitted_create_re_execution_after_success_does_not_create_again() -> T
         assert_eq!(result.state, OperationState::Succeeded);
     }
 
-    let sandboxes: i64 = sqlx::query_scalar(sql!("SELECT COUNT(*) FROM sandboxes WHERE id = $1"))
-        .bind(sandbox_id)
-        .fetch_one(&db.pool)
-        .await?;
+    let sandboxes = i64::from(
+        pplx_space_sandbox_store::get(&db.pool, sandbox_id)
+            .await?
+            .is_some(),
+    );
     assert_eq!(sandboxes, 1);
-    let executions: i64 = sqlx::query_scalar(sql!(
-        "SELECT COUNT(*) FROM sandbox_k8s_executions WHERE sandbox_id = $1"
-    ))
-    .bind(sandbox_id)
-    .fetch_one(&db.pool)
-    .await?;
+    let executions = pplx_space_sandbox_store::debug_reads::executions(&db.pool, sandbox_id)
+        .await?
+        .len();
     assert_eq!(
         executions, 0,
         "re-execution must not start another execution"
@@ -1518,7 +1846,7 @@ async fn pause_of_a_sandbox_without_a_runtime_fails_as_a_conflict() -> TestResul
     // A checkpoint returns the sandbox to the state it left, with its runtime,
     // so a pause during one is not refused, though its public state reads as
     // suspending.
-    let sandbox_id = seed_sandbox(
+    let sandbox_id = seed_left_by_older_writer(
         &db.pool,
         SandboxSeed {
             org_id,
@@ -1547,11 +1875,18 @@ async fn pause_of_a_sandbox_without_a_runtime_fails_as_a_conflict() -> TestResul
 
 const UPLOAD_CONFLICT_MESSAGE: &str = "sandbox has a suspend-snapshot upload in flight; retry the DELETE after the snapshot finalizes";
 
-async fn finalize_snapshot(pool: &PgPool, snapshot_id: SnapshotId) -> Result<(), sqlx::Error> {
-    sqlx::query(sql!("UPDATE snapshots SET state = 'ready' WHERE id = $1"))
-        .bind(snapshot_id)
-        .execute(pool)
-        .await?;
+/// Mark `snapshot_id`'s upload `ready` through the upload's finalize, failing
+/// when no snapshot `snapshot_id` is `creating` or already `ready`.
+async fn finalize_snapshot(pool: &PgPool, snapshot_id: SnapshotId) -> TestResult {
+    pplx_space_snapshot_store::upload::finalize_attempt(
+        pool,
+        snapshot_id,
+        pplx_space_snapshot_model::SnapshotState::Ready,
+        None,
+        None,
+    )
+    .await?
+    .ok_or("the upload's snapshot is creating")?;
     Ok(())
 }
 
@@ -1601,9 +1936,12 @@ async fn native_delete_waits_behind_an_in_flight_snapshot_upload_then_succeeds()
     );
     let operation = claimed_delete_operation(sandbox_id, org_id, Some(user_id), ApiProduct::Native);
 
-    let deferral = crate::retry_deferral::RetryDeferral::new();
-    let deferring =
-        crate::retry_deferral::scope(Some(deferral.clone()), executor.execute(&operation)).await;
+    let deferral = pplx_space_substrate::retry_deferral::RetryDeferral::new();
+    let deferring = pplx_space_substrate::retry_deferral::scope(
+        Some(deferral.clone()),
+        executor.execute(&operation),
+    )
+    .await;
     assert_waits_for_the_upload("under a deferral scope", &deferring);
     assert!(
         !deferral.deferred(),
@@ -1752,33 +2090,55 @@ async fn a_delete_that_cannot_wait_fails_with_its_conflict() -> TestResult {
             .await?;
         }
         if fork_active {
-            sqlx::query(sql!(
-                "INSERT INTO public_operations (operation_id, org_id, kind, target_type, target_id)
-                 VALUES ($1, $2, 'fork_sandbox', 'sandbox', $3)"
-            ))
-            .bind(Uuid::now_v7())
-            .bind(org_id)
-            .bind(sandbox_id.to_string())
-            .execute(&db.pool)
+            pplx_space_public_operation_store::operations::insert(
+                &db.pool,
+                pplx_space_public_operation_store::operations::NewOperation {
+                    operation_id: OperationId::new(),
+                    org_id,
+                    actor_user_id: None,
+                    api_product: "native",
+                    kind: OperationKind::ForkSandbox,
+                    target_type: Some(&OperationTargetType::Sandbox),
+                    target_id: Some(&sandbox_id.to_string()),
+                    payload_json: serde_json::json!({}),
+                    gc_after_days: 7,
+                    traceparent: None,
+                },
+            )
             .await?;
         }
         let operation = claimed_delete_operation(sandbox_id, org_id, actor, api_product);
         if let Some(waited_secs) = waited_secs {
-            // The operation's row, first claimed `waited_secs` ago.
-            sqlx::query(sql!(
-                "INSERT INTO public_operations (
-                     operation_id, org_id, kind, target_type, target_id, state, started_at
-                 )
-                 VALUES (
-                     $1, $2, 'delete_sandbox', 'sandbox', $3, 'running',
-                     NOW() - make_interval(secs => $4::BIGINT)
-                 )"
-            ))
-            .bind(operation.id.as_uuid())
-            .bind(org_id)
-            .bind(operation.target_id.as_deref())
-            .bind(i64::try_from(waited_secs)?)
-            .execute(&db.pool)
+            // The operation's row, recorded and claimed, ...
+            pplx_space_public_operation_store::operations::insert(
+                &db.pool,
+                pplx_space_public_operation_store::operations::NewOperation {
+                    operation_id: operation.id,
+                    org_id,
+                    actor_user_id: None,
+                    api_product: "native",
+                    kind: OperationKind::DeleteSandbox,
+                    target_type: Some(&OperationTargetType::Sandbox),
+                    target_id: operation.target_id.as_deref(),
+                    payload_json: serde_json::json!({}),
+                    gc_after_days: 7,
+                    traceparent: None,
+                },
+            )
+            .await?;
+            pplx_space_public_operation_store::operations::claim_created(
+                &mut *db.pool.acquire().await?,
+                operation.id,
+                &format!("test-execution-{}", operation.id),
+            )
+            .await?;
+            // ... first `waited_secs` ago: backdated, since only time passing
+            // ages a claim.
+            pplx_space_public_operation_test_fixtures::aged::operation_first_claimed_secs_ago(
+                &db.pool,
+                operation.id,
+                i64::try_from(waited_secs)?,
+            )
             .await?;
         }
 
@@ -1863,12 +2223,12 @@ async fn an_upload_caught_at_the_locked_check_requeues_the_delete() -> TestResul
         "the prior lifecycle is restored"
     );
 
-    let snapshot_id: SnapshotId = sqlx::query_scalar(sql!(
-        "SELECT id FROM snapshots WHERE sandbox_id = $1 AND state = 'creating'"
-    ))
-    .bind(sandbox_id)
-    .fetch_one(&db.pool)
-    .await?;
+    let snapshot_id = pplx_space_snapshot_store::listing::stored_for_sandbox(&db.pool, sandbox_id)
+        .await?
+        .into_iter()
+        .find(|snapshot| snapshot.state == "creating")
+        .ok_or("the upload's snapshot is creating")?
+        .id;
     finalize_snapshot(&db.pool, snapshot_id).await?;
     let finished = executor.execute(&operation).await;
     assert_eq!(finished.state, OperationState::Succeeded);

@@ -21,6 +21,9 @@ struct ReceivedUpload {
     part_number: Option<i32>,
     content_md5: Option<String>,
     body: Bytes,
+    /// `Content-MD5` value of `body`, computed once on receipt for both the
+    /// stand-in's `BadDigest` check and the tests' assertions.
+    body_md5: String,
 }
 
 /// In-process S3 stand-in that records every upload body off the wire and,
@@ -90,8 +93,15 @@ async fn handle(
             let content_md5 = headers
                 .get("content-md5")
                 .map(|value| value.to_str().expect("ASCII Content-MD5").to_string());
-            let digest_matches =
-                content_md5.as_deref() == Some(BASE64_STANDARD.encode(Md5::digest(&body)).as_str());
+            // Off the runtime thread, as the client hashes, so the parts that
+            // arrive together are hashed in parallel.
+            let digest_body = body.clone();
+            let body_md5 = tokio::task::spawn_blocking(move || {
+                BASE64_STANDARD.encode(Md5::digest(&digest_body))
+            })
+            .await
+            .expect("digest received body");
+            let digest_matches = content_md5.as_deref() == Some(body_md5.as_str());
             s3.uploads
                 .lock()
                 .expect("uploads lock")
@@ -99,6 +109,7 @@ async fn handle(
                     part_number,
                     content_md5,
                     body,
+                    body_md5,
                 });
             if s3.reject_every_upload || !digest_matches {
                 return xml(
@@ -135,17 +146,21 @@ fn target(endpoint: &str) -> ObjectTarget<'_> {
 }
 
 /// Pseudo-random bytes, so a digest over the wrong range cannot match by
-/// accident.
+/// accident: a shifted range, another part's range or the whole file digests
+/// different bytes. Each xorshift64 step supplies eight of them, its whole
+/// 64-bit state, which recurs only after 2^64 − 1 steps, so, unlike a payload
+/// with a short period, no word repeats at another word offset.
 fn test_bytes(len: usize) -> Vec<u8> {
     let mut state = 0x9e37_79b9_7f4a_7c15_u64;
-    (0..len)
-        .map(|_| {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            state as u8
-        })
-        .collect()
+    let mut bytes = vec![0; len.next_multiple_of(8)];
+    for word in bytes.as_chunks_mut::<8>().0 {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        *word = state.to_le_bytes();
+    }
+    bytes.truncate(len);
+    bytes
 }
 
 fn write_source(dir: &tempfile::TempDir, bytes: &[u8]) -> std::path::PathBuf {
@@ -158,7 +173,7 @@ fn write_source(dir: &tempfile::TempDir, bytes: &[u8]) -> std::path::PathBuf {
 fn assert_digest_matches_body(upload: &ReceivedUpload) {
     assert_eq!(
         upload.content_md5.as_deref(),
-        Some(BASE64_STANDARD.encode(Md5::digest(&upload.body)).as_str()),
+        Some(upload.body_md5.as_str()),
         "part {:?} ({} bytes) must carry the Content-MD5 of its body",
         upload.part_number,
         upload.body.len(),
@@ -240,10 +255,11 @@ async fn every_multipart_part_sends_content_md5_of_its_range() {
     for upload in &uploads {
         assert_digest_matches_body(upload);
     }
-    let reassembled: Vec<u8> = uploads
+    let reassembled = uploads
         .iter()
-        .flat_map(|upload| upload.body.iter().copied())
-        .collect();
+        .map(|upload| upload.body.as_ref())
+        .collect::<Vec<_>>()
+        .concat();
     assert!(reassembled == source, "parts must reassemble the source");
 }
 

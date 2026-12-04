@@ -69,3 +69,22 @@ where
     )
     .await
 }
+
+/// A loopback address, at port 0, that a test can listen at again after it
+/// stops its peer there, or dial after freeing it and expect a refusal. Linux
+/// routes all of `127.0.0.0/8` to loopback, so there it is a random address
+/// other than `127.0.0.1`, whose freed port no test binding `127.0.0.1:0` can
+/// take; only a wildcard bind on that port still can. Other platforms
+/// configure only `127.0.0.1`.
+pub fn rebindable_loopback() -> std::net::SocketAddr {
+    #[cfg(target_os = "linux")]
+    let ip = std::net::Ipv4Addr::new(
+        127,
+        rand::random_range(1..=254),
+        rand::random(),
+        rand::random(),
+    );
+    #[cfg(not(target_os = "linux"))]
+    let ip = std::net::Ipv4Addr::LOCALHOST;
+    (ip, 0).into()
+}

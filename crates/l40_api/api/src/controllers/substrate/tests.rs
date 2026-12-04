@@ -1,7 +1,10 @@
 use super::*;
-use pplx_space_common_core::types::SandboxId;
+use pplx_space_node_api_client::proto::worker_api_client::WorkerApiClient;
 use pplx_space_node_api_sim::SimWorkerHarness;
+use pplx_space_node_model::{NodeManagedBy, NodeRole};
+use pplx_space_sandbox_model::SandboxId;
 use pplx_space_sbx_mgr_client::proto as sbx_proto;
+use pplx_space_snapshot_model::LocalArtifactId;
 
 #[test]
 fn unknown_lifecycle_cannot_become_dead_or_missing_probe_evidence() {
@@ -109,33 +112,6 @@ fn blocking_budget_sits_below_node_rpc_timeout_which_sits_below_alb_idle() {
     const { assert!(NODE_RPC_TIMEOUT_SECS < ALB_IDLE_TIMEOUT_SECS) };
 }
 
-#[test]
-fn node_api_endpoint_is_scheme_aware() {
-    if !pplx_space_test_env::enter_test_process(&[("SPACE_INTERNAL_RPC_INSECURE_DEV", None)]) {
-        return;
-    }
-
-    let connect = Duration::from_secs(3);
-    let request = Duration::from_secs(10);
-
-    // Bare host/port inputs advertise the secure default.
-    let bare = node_api_endpoint("worker-1:9800", connect, request).unwrap();
-    assert_eq!(bare.uri().scheme_str(), Some("https"));
-    assert_eq!(bare.uri().host(), Some("worker-1"));
-    assert_eq!(bare.uri().port_u16(), Some(9800));
-
-    // An `http://`-qualified input is not double-prefixed.
-    let http = node_api_endpoint("http://worker-1:9800", connect, request).unwrap();
-    assert_eq!(http.uri().scheme_str(), Some("http"));
-    assert_eq!(http.uri().host(), Some("worker-1"));
-    assert_eq!(http.uri().port_u16(), Some(9800));
-
-    // Endpoint construction handles addressing; the shared TLS tests own
-    // connection policy and server-identity validation.
-    let https = node_api_endpoint("https://worker-1:9800", connect, request).unwrap();
-    assert_eq!(https.uri().scheme_str(), Some("https"));
-}
-
 async fn start_local_worker_server()
 -> Result<(SimWorkerHarness, String), Box<dyn std::error::Error + Send + Sync>> {
     // No bearer-token env option requested: the raw client built by
@@ -172,34 +148,6 @@ async fn node_api_endpoint_connects_to_local_worker_node_api()
         })
         .await?;
 
-    Ok(())
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn kept_worker_channels_serve_every_call_to_a_worker()
--> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    if !crate::test_support::enter_sim_worker_process() {
-        return Ok(());
-    }
-
-    let (server, addr) = start_local_worker_server().await?;
-    let channels =
-        worker_channels::WorkerChannels::new(Duration::from_secs(3), Duration::from_secs(10));
-    for sandbox in ["kept-channel-first", "kept-channel-second"] {
-        let mut client = channels.client(&addr).await?;
-        client
-            .spaced_wait_ready(SpacedWaitReadyRequest {
-                sandbox_id: sandbox.to_string(),
-                timeout: None,
-            })
-            .await?;
-    }
-    assert_eq!(
-        channels.len(),
-        1,
-        "the second call reuses the first channel"
-    );
-    drop(server);
     Ok(())
 }
 
@@ -404,6 +352,34 @@ fn api_boot_mode_accepts_explicit_warm_modes_without_custom_shape() {
 }
 
 #[test]
+fn shaped_default_create_tries_the_pool_only_with_a_full_shape_and_no_disk() {
+    let shape = |vcpu, memory_mib, disk_mib| SandboxResources {
+        vcpu,
+        memory_mib,
+        disk_mib,
+    };
+    let full = shape(Some(2), Some(1024), None);
+    assert_eq!(
+        CreateBootMode::Cold.for_pool_attempt(None, &full),
+        CreateBootMode::Fallthrough
+    );
+    assert_eq!(
+        CreateBootMode::Cold.for_pool_attempt(Some("cold"), &full),
+        CreateBootMode::Cold
+    );
+    for partial in [
+        shape(Some(2), Some(1024), Some(4096)),
+        shape(Some(2), None, None),
+        shape(None, Some(1024), None),
+    ] {
+        assert_eq!(
+            CreateBootMode::Cold.for_pool_attempt(None, &partial),
+            CreateBootMode::Cold
+        );
+    }
+}
+
+#[test]
 fn committed_suspend_response_keeps_valid_artifact_identity() {
     let sandbox_id = SandboxId::new();
     let local_artifact_id = LocalArtifactId::new();
@@ -435,14 +411,45 @@ fn committed_suspend_response_downgrades_unusable_artifact_identity() {
     );
 }
 
+/// Both `DbContext` methods classify a freshly raised `sqlstate` as
+/// `expected`, the caller's own `db_context` result, so `db_context_with`
+/// cannot drift from `db_context`. That a `DbError` displays as the driver's
+/// error it wraps, and converts back to it intact, is postgres-pool's
+/// `display_and_the_conversion_back_are_the_drivers`.
+async fn assert_db_error_classifies_alike(
+    db: &pplx_space_db_test_fixtures::TestDb,
+    sqlstate: &str,
+    expected: &SubstrateError,
+) {
+    let what = "failed to lock the sandbox row";
+    let raise = || pplx_space_db_test_fixtures::raise_sqlstate(&db.pool, sqlstate);
+    let through = Err::<(), _>(pplx_space_postgres_pool::DbError::from(raise().await))
+        .db_context(what)
+        .expect_err("the statement failed");
+    assert_eq!(
+        format!("{through:?}"),
+        format!("{expected:?}"),
+        "{sqlstate}"
+    );
+    let through = Err::<(), _>(pplx_space_postgres_pool::DbError::from(raise().await))
+        .db_context_with(|| what.to_string())
+        .expect_err("the statement failed");
+    assert_eq!(
+        format!("{through:?}"),
+        format!("{expected:?}"),
+        "{sqlstate}"
+    );
+}
+
 /// The producer half of the substrate's contention classification: what
-/// `db_context` turns each SQLSTATE into.
+/// `db_context` turns each SQLSTATE into, raised through the driver and
+/// wrapped in a `DbError`.
 ///
 /// Every `sqlx` statement in the substrate reaches this one function, so its
 /// two dispositions are asserted here rather than at each call site. The
 /// consumer halves are asserted separately —
 /// `a_lost_lock_race_reaches_the_surface_as_a_marked_retryable_503` below for
-/// the HTTP disposition, `controllers::sandbox::reconnect_metrics_tests` for
+/// the HTTP disposition, `pplx_space_sandbox_lifecycle::reconnect::tests` for
 /// the reconnect metric — because a mapper can classify correctly into a
 /// variant nothing downstream reads.
 #[tokio::test(flavor = "current_thread")]
@@ -453,28 +460,32 @@ async fn db_context_separates_a_lost_lock_race_from_a_real_failure()
     };
 
     for sqlstate in ["55P03", "40001", "40P01"] {
-        let error =
-            Err::<(), _>(pplx_space_db_test_fixtures::raise_sqlstate(&db.pool, sqlstate).await)
-                .db_context("failed to lock the sandbox row")
-                .expect_err("the statement failed");
+        let error = Err::<(), _>(pplx_space_postgres_pool::DbError::from(
+            pplx_space_db_test_fixtures::raise_sqlstate(&db.pool, sqlstate).await,
+        ))
+        .db_context("failed to lock the sandbox row")
+        .expect_err("the statement failed");
         assert!(
             matches!(error, SubstrateError::LockContention { .. }),
             "{sqlstate} must classify as contention, got {error:?}"
         );
+        assert_db_error_classifies_alike(&db, sqlstate, &error).await;
     }
 
     // `57014` is a statement timeout, not a lock race: the statement was too
     // slow once and is likely to be too slow again, so it is not folded in.
     // `23505` is a real conflict — retrying repeats it.
     for sqlstate in ["57014", "23505"] {
-        let error =
-            Err::<(), _>(pplx_space_db_test_fixtures::raise_sqlstate(&db.pool, sqlstate).await)
-                .db_context("failed to lock the sandbox row")
-                .expect_err("the statement failed");
+        let error = Err::<(), _>(pplx_space_postgres_pool::DbError::from(
+            pplx_space_db_test_fixtures::raise_sqlstate(&db.pool, sqlstate).await,
+        ))
+        .db_context("failed to lock the sandbox row")
+        .expect_err("the statement failed");
         assert!(
             matches!(error, SubstrateError::Failed { .. }),
             "{sqlstate} must stay a failure, got {error:?}"
         );
+        assert_db_error_classifies_alike(&db, sqlstate, &error).await;
         // The failure keeps its context so the log names the statement.
         assert!(error.to_string().contains("failed to lock the sandbox row"));
     }
@@ -508,15 +519,25 @@ fn a_lost_lock_race_reaches_the_surface_as_a_marked_retryable_503() {
         "the SQLSTATE leaked into the response: {contended}"
     );
 
-    // The other direction: a genuine fleet 503 must not be mistaken for a
-    // lock race, or the translators would attribute an out-of-capacity
-    // rejection to Postgres.
-    let fleet: ControllerError = SubstrateError::Unavailable {
-        message: "no worker has capacity".to_string(),
+    // The other direction: unmarked 503 variants (`Unavailable` and
+    // `KubeApiUnavailable`) must not be mistaken for a lock race or carry a
+    // capacity `Retry-After` header.
+    for unmarked_503 in [
+        SubstrateError::Unavailable {
+            message: "no worker has capacity".to_string(),
+        },
+        SubstrateError::KubeApiUnavailable {
+            message: "Kubernetes API readiness fallback pod read failed: 429".to_string(),
+        },
+    ] {
+        let controller_err: ControllerError = unmarked_503.into();
+        assert_eq!(
+            controller_err.status(),
+            axum::http::StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert!(!controller_err.is_lock_contention());
+        assert!(controller_err.retry_after_header().is_none());
     }
-    .into();
-    assert_eq!(fleet.status(), axum::http::StatusCode::SERVICE_UNAVAILABLE);
-    assert!(!fleet.is_lock_contention());
 
     let failed: ControllerError = SubstrateError::Failed {
         message: "failed to parse sandbox execution lifecycle".to_string(),
@@ -540,9 +561,11 @@ async fn pool_store_contention_crosses_the_store_boundary() -> pplx_space_test_e
     };
     let sql = pplx_space_db_test_fixtures::raise_sqlstate(&db.pool, "55P03").await;
     let rendered = sql.to_string();
-    let error = Err::<(), _>(pplx_space_cluster_pool::PoolError::Sql(sql))
-        .db_context("failed to delete claimed pool slot")
-        .expect_err("the statement failed");
+    let error = Err::<(), _>(pplx_space_cluster_pool::PoolError::Sql(
+        pplx_space_postgres_pool::DbError::from(sql),
+    ))
+    .db_context("failed to delete claimed pool slot")
+    .expect_err("the statement failed");
     assert!(
         matches!(error, SubstrateError::LockContention { .. }),
         "got {error:?}"
@@ -625,7 +648,7 @@ async fn a_contended_node_group_catalog_read_is_retryable() -> pplx_space_test_e
     for sqlstate in ["55P03", "40001", "40P01"] {
         let sql = pplx_space_db_test_fixtures::raise_sqlstate(&db.pool, sqlstate).await;
         let mapped = SubstrateError::from(NodeGroupPlacementResolveError::Catalog(
-            NodeGroupCatalogError::Database(sql),
+            NodeGroupCatalogError::Database(sql.into()),
         ));
         assert!(
             matches!(mapped, SubstrateError::LockContention { .. }),
@@ -636,7 +659,7 @@ async fn a_contended_node_group_catalog_read_is_retryable() -> pplx_space_test_e
     // A real database failure keeps the 500. `RowNotFound` is not a contention
     // SQLSTATE, so the guard must not claim it.
     let mapped = SubstrateError::from(NodeGroupPlacementResolveError::Catalog(
-        NodeGroupCatalogError::Database(sqlx::Error::RowNotFound),
+        NodeGroupCatalogError::Database(sqlx::Error::RowNotFound.into()),
     ));
     assert!(
         matches!(mapped, SubstrateError::Failed { .. }),
@@ -673,7 +696,7 @@ async fn node_drain_capability_matches_set_node_schedulability() {
     ))];
     #[cfg(feature = "kubernetes")]
     substrates.push(Substrate::from_kubernetes(
-        kubernetes::tests::substrate_with_store(pool),
+        kubernetes::test_fixtures::substrate_with_store(pool),
     ));
 
     for substrate in substrates {
@@ -718,13 +741,13 @@ async fn node_addressing_names_the_field_endpoint_resolution_reads() {
     #[cfg(feature = "kubernetes")]
     {
         let mut node_api_pod =
-            kubernetes::tests::node_api_pod_on_node("space-worker-node-a", k8s_node_name);
+            kubernetes::test_fixtures::node_api_pod_on_node("space-worker-node-a", k8s_node_name);
         node_api_pod
             .status
             .as_mut()
             .expect("fixture pod has a status")
             .pod_ip = Some("192.0.2.20".to_string());
-        let substrate = kubernetes::tests::substrate_with_inventory_caches_and_pool(
+        let substrate = kubernetes::test_fixtures::substrate_with_inventory_caches_and_pool(
             vec![node_api_pod],
             Vec::new(),
             pool,
@@ -1025,4 +1048,94 @@ fn the_node_answer_is_never_a_false_all_clear() {
         "a stub whose pin, liveness and lifecycle are defaults must be marked, or it reads as \
          the one shape an evacuation may open on"
     );
+}
+
+/// What a refused `EnqueueArtifactBackup` answers on both enqueue paths.
+/// `Aborted`, a sandbox not yet stopped or suspended, is the `Conflict`
+/// `FailedPrecondition` is: the retire and the drain's promotion key on
+/// `Conflict` and its markers. `Unavailable`, node-manager's busy refusal
+/// that sandbox-manager passes through, stays retryable.
+#[test]
+fn a_not_yet_stopped_backup_refusal_is_the_conflict_it_was() {
+    let sandbox_id = SandboxId::new();
+    for (code, expected) in [
+        (tonic::Code::FailedPrecondition, "conflict"),
+        (tonic::Code::Aborted, "conflict"),
+        (tonic::Code::Unavailable, "unavailable"),
+        (tonic::Code::Internal, "failed"),
+    ] {
+        let error = artifact_backup_refusal(
+            &tonic::Status::new(code, "sandbox is started"),
+            sandbox_id,
+            "node-a",
+        );
+        let answered = match &error {
+            SubstrateError::Conflict { message } if message.contains("sandbox is started") => {
+                "conflict"
+            }
+            SubstrateError::Unavailable { .. } => "unavailable",
+            SubstrateError::Failed { .. } => "failed",
+            _ => "other",
+        };
+        assert_eq!(answered, expected, "{code:?}: {error:?}");
+    }
+}
+
+/// The same refusal, sent by a node over gRPC, through the two enqueue paths
+/// the api's callers take: the teardown retire's (a worker client) and the
+/// admin upload's (the retrying node-api client the adapter builds). Both
+/// answer `Conflict` for `Aborted` as for `FailedPrecondition`.
+#[tokio::test]
+async fn a_not_yet_stopped_backup_refusal_is_a_conflict_on_each_api_path()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    if !crate::test_support::enter_sim_worker_process() {
+        return Ok(());
+    }
+    let server = SimWorkerHarness::builder("not-yet-stopped-backup-node")
+        .start()
+        .await?;
+    for code in [tonic::Code::FailedPrecondition, tonic::Code::Aborted] {
+        let sandbox_id = SandboxId::new();
+        server
+            .state()
+            .refuse_next_artifact_backup(sandbox_id.to_string(), code)
+            .await;
+        let channel = node_api_endpoint(
+            server.endpoint(),
+            Duration::from_secs(3),
+            Duration::from_secs(10),
+        )?
+        .connect()
+        .await?;
+        let mut client = RuntimeClient::new(channel, server.endpoint());
+        let retire = enqueue_artifact_backup_with_client(
+            &mut client,
+            server.endpoint(),
+            sandbox_id,
+            ArtifactKind::Disk,
+            BackupSource::CurrentInstance,
+        )
+        .await;
+        assert!(
+            matches!(&retire, Err(SubstrateError::Conflict { message }) if message.contains("isn't stopped")),
+            "{code:?}: {retire:?}"
+        );
+
+        server
+            .state()
+            .refuse_next_artifact_backup(sandbox_id.to_string(), code)
+            .await;
+        let upload = enqueue_artifact_backup_via_retrying_node_api(
+            server.endpoint(),
+            sandbox_id,
+            ArtifactKind::Full,
+            BackupSource::CurrentInstance,
+        )
+        .await;
+        assert!(
+            matches!(&upload, Err(SubstrateError::Conflict { message }) if message.contains("isn't stopped")),
+            "{code:?}: {upload:?}"
+        );
+    }
+    Ok(())
 }

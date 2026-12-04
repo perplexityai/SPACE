@@ -1,0 +1,56 @@
+# Re-include the main-tier node-selector scenario in PR CI when its placement
+# contract can change. Read by the existing kind-pull-needed.sh selector; a
+# match also requires Kind when no routine path matched. Patterns cover both
+# renderers, shared selector parsing, eligibility and chart configuration.
+crates/l40_api/sandbox/pod/src/**
+crates/l40_api/api/src/controllers/substrate.rs
+crates/l40_api/api/src/controllers/substrate/**
+crates/l40_api/substrate/core/src/**
+# The sandbox admission model (live counts, admission classes and the pending-set port), moved out of substrate/core.
+crates/l20_domain/sandbox/admission/model/**
+crates/l40_api/substrate/direct/src/**
+crates/l40_api/substrate/kubernetes/src/**
+crates/l40_api/substrate/placement/src/**
+crates/l40_api/api/src/cluster_admission.rs
+crates/l40_api/api/src/cluster_admission/**
+# Cluster admission and the substrate signals it reads, moved out of the api crate.
+crates/l40_api/sandbox/admission/src/cluster_admission/**
+crates/l40_api/sandbox/admission/src/signals.rs
+# The activation bucket's script and wrapper, moved out of cluster_admission/:
+# local.node_selector_extras_render_and_enforce enables cluster admission, so
+# each create it lets through spends a token from that bucket.
+crates/l10_foundation/redis/limiter/**
+crates/l30_storage/sandbox/admission/store/**
+crates/l40_api/cluster/controller/server/src/pod.rs
+crates/l40_api/cluster/controller/server/src/pod/**
+crates/l40_api/cluster/controller/server/src/warm_pool.rs
+crates/l40_api/cluster/controller/server/src/warm_pool/**
+crates/l40_api/cluster/controller/server/src/node_group*
+crates/l40_api/cluster/controller/server/src/node_group*/**
+crates/l40_api/cluster/controller/server/src/node_service_readiness.rs
+crates/l40_api/cluster/controller/server/src/node_service_readiness/**
+crates/l40_api/cluster/controller/server/src/public_operation_dispatcher.rs
+crates/l40_api/cluster/controller/server/src/public_operation_dispatcher/**
+crates/l50_app/cluster/controller/**
+infra/space/kind/charts/**
+Tiltfile
+space_smoke/node_selector_extras.py
+space_smoke/scenarios/local_node_selector_extras_render_and_enforce.py
+space_smoke/registry.py
+space_smoke/__main__.py
+.github/workflows/kind-ci.yml
+.github/workflows/pull-ci.yml
+.github/workflows/main-ci.yml
+ci/kind-placement-paths.txt
+ci/scripts/kind-pull-needed.sh
+# Test-only Rust files, excluded as in ci/kind-pull-paths.txt, which says why.
+!crates/**/tests/**/*.rs
+!crates/**/tests.rs
+!crates/**/*_tests.rs
+!crates/**/*.snap
+!crates/**/benches/**/*.rs
+!crates/**/*_test_fixture.rs
+!crates/**/*_test_fixtures.rs
+!crates/**/*_test_support.rs
+!crates/l40_api/api/src/controllers/test_fixtures.rs
+!crates/l40_api/api/src/routes/admin/test_fixtures.rs

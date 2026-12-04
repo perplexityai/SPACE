@@ -1,63 +1,10 @@
 use super::{JailerArgs, direct_jailer_command, firecracker_api_socket_path, jailer_args};
-use super::{
-    ProcessHandle, process_state_from_status, validate_process_pid, validate_raw_process_pid,
-};
 use crate::cgroup::CgroupLimits;
+use crate::launch::{
+    ProcessHandle, ProcessOwnership, sandbox_ownership, signal_if_owned, signal_process,
+    signal_raw_process,
+};
 use std::os::unix::process::ExitStatusExt;
-
-#[test]
-fn reject_process_group_pids() {
-    validate_process_pid(0).unwrap_err();
-    validate_raw_process_pid(0).unwrap_err();
-    validate_raw_process_pid(-1).unwrap_err();
-}
-
-#[test]
-fn reject_own_process_pids() {
-    let pid = std::process::id();
-    validate_process_pid(pid).unwrap_err();
-    validate_raw_process_pid(pid as i32).unwrap_err();
-}
-
-#[test]
-fn accept_positive_process_pids() {
-    let pid = if std::process::id() == 1 { 2 } else { 1 };
-    assert_eq!(validate_process_pid(pid).unwrap(), pid as libc::pid_t);
-    assert_eq!(
-        validate_raw_process_pid(pid as i32).unwrap(),
-        pid as libc::pid_t
-    );
-}
-
-#[test]
-fn process_handle_rejects_process_group_pid() {
-    assert!(ProcessHandle::open(0).is_err());
-}
-
-#[test]
-fn process_handle_signals_opened_process() {
-    // Include the protocol's upper real-time signal: named-only signal enums
-    // would reject it even though the kernel accepts it.
-    for signal in [libc::SIGTERM, 64] {
-        let mut child = std::process::Command::new("sleep")
-            .arg("10")
-            .spawn()
-            .unwrap();
-        let handle = ProcessHandle::open(child.id()).unwrap();
-
-        assert!(handle.signal(signal).unwrap());
-        let status = child.wait().unwrap();
-        assert_eq!(status.signal(), Some(signal));
-        assert!(
-            !handle.signal(signal).unwrap(),
-            "a reaped process is never signaled again"
-        );
-        assert_eq!(
-            handle.sandbox_ownership("anything").unwrap(),
-            crate::launch::ProcessOwnership::Gone,
-        );
-    }
-}
 
 struct KillAndReapChild(std::process::Child);
 
@@ -102,97 +49,57 @@ fn sandbox_signal_preserves_foreign_process_and_skips_reaped_owner() {
     ready.read_exact(&mut ack).unwrap();
     assert_eq!(ack, *b"r");
     let handle = ProcessHandle::open(child.0.id()).unwrap();
-    assert!(
-        !handle
-            .signal_if_owned("foreign-sandbox", libc::SIGKILL)
-            .unwrap()
-    );
+    assert!(!signal_if_owned(&handle, "foreign-sandbox", libc::SIGKILL).unwrap());
     assert!(child.0.try_wait().unwrap().is_none());
-    assert!(handle.signal_if_owned(sandbox, libc::SIGTERM).unwrap());
+    assert!(signal_if_owned(&handle, sandbox, libc::SIGTERM).unwrap());
     assert_eq!(child.0.wait().unwrap().signal(), Some(libc::SIGTERM));
-    assert!(!handle.signal_if_owned(sandbox, libc::SIGKILL).unwrap());
+    assert_eq!(
+        sandbox_ownership(&handle, "anything").unwrap(),
+        ProcessOwnership::Gone,
+    );
+    assert!(!signal_if_owned(&handle, sandbox, libc::SIGKILL).unwrap());
 }
 
 #[test]
-fn process_exit_check_survives_signal_interruption() {
-    use nix::sys::signal::{SaFlags, SigAction, SigHandler, SigSet, Signal, sigaction};
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use std::time::{Duration, Instant};
+fn signal_number_checks_match_process_signal() {
+    use pplx_space_guest_process::ProcessSignal;
 
-    // The supervisor's SIGCHLD handler runs whenever a child exits, and poll(2)
-    // is never restarted after a handler, whatever SA_RESTART says.
-    static HANDLED: AtomicUsize = AtomicUsize::new(0);
-    extern "C" fn count_signal(_: libc::c_int) {
-        HANDLED.fetch_add(1, Ordering::Relaxed);
-    }
-    const SIGNALS: usize = 2_000;
-
-    let child = KillAndReapChild(
+    // The handle pins a child that is already reaped, so no signal the check
+    // lets through can reach any process.
+    let mut child = KillAndReapChild(
         std::process::Command::new("sleep")
-            .arg("30")
+            .arg("10")
             .spawn()
             .unwrap(),
     );
     let handle = ProcessHandle::open(child.0.id()).unwrap();
-    let action = SigAction::new(
-        SigHandler::Handler(count_signal),
-        SaFlags::empty(),
-        SigSet::empty(),
+    child.0.kill().unwrap();
+    child.0.wait().unwrap();
+    for signal in (-1..=65).chain([i32::MIN, i32::MAX]) {
+        let expected = ProcessSignal::try_from_i32(signal)
+            .map(|_| ())
+            .map_err(|error| format!("invalid process signal: {error}"));
+        let actual = handle
+            .signal(signal)
+            .map(|_| ())
+            .map_err(|error| error.to_string());
+        assert_eq!(actual, expected, "signal {signal}");
+    }
+
+    // The free functions get rejected values only, aimed at a child this test
+    // owns.
+    let child = KillAndReapChild(
+        std::process::Command::new("sleep")
+            .arg("10")
+            .spawn()
+            .unwrap(),
     );
-    // SAFETY: the handler only touches an atomic, and the previous action is
-    // restored before the test returns.
-    let previous = unsafe { sigaction(Signal::SIGCHLD, &action) }.unwrap();
-    let process = rustix::process::getpid();
-    let thread = rustix::thread::gettid();
-    let done = AtomicBool::new(false);
-    let deadline = Instant::now() + Duration::from_secs(20);
-    let result = std::thread::scope(|scope| {
-        scope.spawn(|| {
-            while !done.load(Ordering::Relaxed) {
-                // SAFETY: tgkill signals only this test's own polling thread.
-                unsafe {
-                    libc::syscall(
-                        libc::SYS_tgkill,
-                        process.as_raw_nonzero().get(),
-                        thread.as_raw_nonzero().get(),
-                        libc::SIGCHLD,
-                    );
-                }
-                std::thread::yield_now();
-            }
-        });
-        let result = (|| {
-            while HANDLED.load(Ordering::Relaxed) < SIGNALS {
-                if Instant::now() >= deadline {
-                    return Err(format!(
-                        "only {} signals arrived",
-                        HANDLED.load(Ordering::Relaxed)
-                    ));
-                }
-                match handle.has_exited() {
-                    Ok(false) => {}
-                    other => return Err(format!("live child observed as {other:?}")),
-                }
-            }
-            Ok(())
-        })();
-        done.store(true, Ordering::Relaxed);
-        result
-    });
-    // SAFETY: restores the action this test replaced.
-    unsafe { sigaction(Signal::SIGCHLD, &previous) }.unwrap();
-    result.unwrap();
-}
-
-#[test]
-fn parses_proc_status_state() {
-    let status = "Name:\tfirecracker\nState:\tZ (zombie)\nPid:\t123\n";
-    assert_eq!(process_state_from_status(status), Some('Z'));
-
-    let status = "Name:\tfirecracker\nState:\tS (sleeping)\nPid:\t123\n";
-    assert_eq!(process_state_from_status(status), Some('S'));
-
-    assert_eq!(process_state_from_status("Name:\tfirecracker\n"), None);
+    let pid = child.0.id();
+    for signal in [0, -1, 65] {
+        let expected = ProcessSignal::try_from_i32(signal).unwrap_err().to_string();
+        assert_eq!(signal_process(pid, signal), Err(expected.clone()));
+        assert_eq!(signal_raw_process(pid.cast_signed(), signal), Err(expected));
+    }
 }
 
 #[test]
@@ -470,5 +377,27 @@ fn jailer_timeout_reports_its_output_without_waiting_for_its_descendants() {
         error.len() < 2 * super::JAILER_OUTPUT_TAIL_BYTES + 200,
         "output tail is unbounded: {} bytes",
         error.len()
+    );
+}
+
+#[test]
+fn launcher_keeps_an_inherited_socket_instead_of_binding_its_address() {
+    use std::os::fd::AsRawFd;
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let cfg = super::PreExecSocket {
+        bind_addr: socket.local_addr().unwrap(),
+        tcp: false,
+        transparent: false,
+        recvorigdstaddr: false,
+        fd_arg: "--udp-fd".to_string(),
+        inherited_fd: Some(socket.as_raw_fd()),
+    };
+    // The address is in use, so binding it again would fail.
+    assert_eq!(super::pre_exec_socket_fd(&cfg).unwrap(), socket.as_raw_fd());
+    let flags = nix::fcntl::fcntl(&socket, nix::fcntl::FcntlArg::F_GETFD).unwrap();
+    assert_eq!(
+        flags & libc::FD_CLOEXEC,
+        0,
+        "the sidecar keeps the socket across exec"
     );
 }

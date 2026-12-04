@@ -224,15 +224,140 @@ pub async fn connect_uds_channel_with_endpoint_with_retry(
     .await
 }
 
+/// Connect a Unix-socket channel meant to be kept. Like
+/// [`connect_uds_channel_with_endpoint_with_retry`] it retries the first dial,
+/// and the channel retries every later redial, after its connection drops,
+/// with the same policy, spans and metrics: a call that arrives while the
+/// local server restarts waits for its successor to listen, as a call on a
+/// freshly dialed channel would, instead of failing at once with the refused
+/// dial. Only the socket dial is retried, so no request is ever sent twice.
+/// A redial whose attempts all fail fails its call with the last dial's
+/// [`std::io::Error`], which [`crate::is_client_connect_failure`] still reads
+/// as proof that the call was never sent.
+///
+/// The redial runs while the channel gets ready, before tonic starts a call's
+/// `grpc-timeout`, so that timeout does not count the wait: a call can take
+/// up to the policy's `max_elapsed` longer than it, and only while nothing
+/// listens on the socket. A caller that needs a hard deadline bounds the call
+/// future itself, with [`tokio::time::timeout`]; a call dropped while it waits
+/// for the redial is never sent.
+pub async fn connect_uds_channel_with_retrying_redials(
+    service_name: &'static str,
+    socket_path: &Path,
+    endpoint: tonic::transport::Endpoint,
+    retry_policy: GrpcRetryPolicy,
+) -> Result<tonic::transport::Channel, UdsConnectError> {
+    let connector = RetryingUdsConnector {
+        service_name,
+        socket_path: std::sync::Arc::from(socket_path),
+        retry_policy,
+    };
+    retry_uds_connect(service_name, socket_path, retry_policy, || {
+        let connector = connector.clone();
+        let endpoint = endpoint.clone();
+        async move {
+            endpoint
+                .connect_with_connector(connector)
+                .await
+                .map_err(|source| UdsConnectError::Transport {
+                    service_name,
+                    path: socket_path.to_path_buf(),
+                    source,
+                })
+        }
+    })
+    .await
+}
+
+#[derive(Clone)]
+struct RetryingUdsConnector {
+    service_name: &'static str,
+    socket_path: std::sync::Arc<Path>,
+    retry_policy: GrpcRetryPolicy,
+}
+
+impl tower::Service<http::Uri> for RetryingUdsConnector {
+    type Response = hyper_util::rt::TokioIo<tokio::net::UnixStream>;
+    type Error = std::io::Error;
+    type Future = std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Self::Response, Self::Error>> + Send>,
+    >;
+
+    fn poll_ready(
+        &mut self,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, _uri: http::Uri) -> Self::Future {
+        let Self {
+            service_name,
+            socket_path,
+            retry_policy,
+        } = self.clone();
+        Box::pin(async move {
+            let stream = retry_uds_attempts(
+                service_name,
+                &socket_path,
+                retry_policy,
+                || {
+                    std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!(
+                            "connecting to {service_name} at {} exceeded the {:?} total connect \
+                             budget",
+                            socket_path.display(),
+                            retry_policy.max_elapsed
+                        ),
+                    )
+                },
+                || tokio::net::UnixStream::connect(&*socket_path),
+            )
+            .await?;
+            Ok(hyper_util::rt::TokioIo::new(stream))
+        })
+    }
+}
+
 async fn retry_uds_connect<F, Fut>(
     service_name: &'static str,
     socket_path: &Path,
     retry_policy: GrpcRetryPolicy,
-    mut connect: F,
+    connect: F,
 ) -> Result<tonic::transport::Channel, UdsConnectError>
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = Result<tonic::transport::Channel, UdsConnectError>>,
+{
+    retry_uds_attempts(
+        service_name,
+        socket_path,
+        retry_policy,
+        || UdsConnectError::Timeout {
+            service_name,
+            path: socket_path.to_path_buf(),
+            budget: retry_policy.max_elapsed,
+        },
+        connect,
+    )
+    .await
+}
+
+/// Run `connect` until it succeeds or `retry_policy` is spent, with the span,
+/// retry metric and logs every UDS connect shares. An attempt still running
+/// when the policy's `max_elapsed` ends fails with `timed_out()`.
+async fn retry_uds_attempts<T, E, F, Fut>(
+    service_name: &'static str,
+    socket_path: &Path,
+    retry_policy: GrpcRetryPolicy,
+    timed_out: impl Fn() -> E,
+    mut connect: F,
+) -> Result<T, E>
+where
+    E: std::fmt::Display,
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, E>>,
 {
     let started_at = tokio::time::Instant::now();
     let mut retry_index = 0;
@@ -250,17 +375,11 @@ where
             .saturating_sub(started_at.elapsed());
         let result = tokio::time::timeout(remaining, connect().instrument(connect_span.span()))
             .await
-            .unwrap_or_else(|_| {
-                Err(UdsConnectError::Timeout {
-                    service_name,
-                    path: socket_path.to_path_buf(),
-                    budget: retry_policy.max_elapsed,
-                })
-            });
+            .unwrap_or_else(|_| Err(timed_out()));
         match result {
-            Ok(channel) => {
+            Ok(connected) => {
                 connect_span.record_ok();
-                return Ok(channel);
+                return Ok(connected);
             }
             Err(error) => {
                 connect_span.record_error(&error);
@@ -321,6 +440,26 @@ pub async fn connect_uds_channel_with_endpoint(
     socket_path: &Path,
     endpoint: tonic::transport::Endpoint,
 ) -> Result<tonic::transport::Channel, UdsConnectError> {
+    connect_uds_endpoint(socket_path, endpoint)
+        .await
+        .map_err(|source| UdsConnectError::Transport {
+            service_name,
+            path: socket_path.to_path_buf(),
+            source,
+        })
+}
+
+/// Make one attempt to connect `endpoint` over the Unix socket at
+/// `socket_path`, and return tonic's transport error as it is. Use it where
+/// the failure is reported under the caller's own error type or message, or
+/// from a [`crate::GrpcClient`] connect closure, which names the service in
+/// its own message; [`connect_uds_channel_with_endpoint`] is the same
+/// attempt with the service name and the socket path added to the error.
+/// The endpoint's URI is not dialed: every dial opens `socket_path`.
+pub async fn connect_uds_endpoint(
+    socket_path: &Path,
+    endpoint: tonic::transport::Endpoint,
+) -> Result<tonic::transport::Channel, tonic::transport::Error> {
     let path = socket_path.to_path_buf();
     endpoint
         .connect_with_connector(tower::service_fn(move |_| {
@@ -331,11 +470,6 @@ pub async fn connect_uds_channel_with_endpoint(
             }
         }))
         .await
-        .map_err(|source| UdsConnectError::Transport {
-            service_name,
-            path: socket_path.to_path_buf(),
-            source,
-        })
 }
 
 /// Build a channel that opens the Unix socket when an RPC needs it.
@@ -878,6 +1012,23 @@ pub(crate) fn lazy_tcp_channel(
     endpoint.connect_with_connector_lazy(connector)
 }
 
+/// [`lazy_tcp_channel`] whose dials go through a [`HoldFailedDials`] that
+/// holds dialing for `hold` after one fails.
+#[cfg(any(all(test, target_os = "linux"), feature = "internal-tls"))]
+pub(crate) fn lazy_tcp_channel_holding_failed_dials(
+    endpoint: tonic::transport::Endpoint,
+    tls_handshake_timeout: Option<std::time::Duration>,
+    hold: std::time::Duration,
+) -> tonic::transport::Channel {
+    let (endpoint, connector) = tcp_connector(
+        endpoint,
+        tls_handshake_timeout,
+        ConnectAllowances::DEFAULT,
+        hyper_util::client::legacy::connect::HttpConnector::new(),
+    );
+    endpoint.connect_with_connector_lazy(HoldFailedDials::new(connector, hold))
+}
+
 /// SPACE's TCP connector over `http`, configured from `endpoint`, and the
 /// endpoint to hand tonic with it: see [`connect_tcp_channel`].
 fn tcp_connector<R>(
@@ -980,6 +1131,92 @@ where
     }
 }
 
+/// SPACE's TCP connector `tcp` for a lazy channel, failing every dial asked
+/// for within `hold` of one that failed at once, without dialing, with a
+/// [`ConnectPhaseError`] as that one did. The first dial asked for once
+/// `hold` has passed dials again.
+///
+/// A lazy tonic channel dials for the call at the head of its queue and hands
+/// a failed dial's error to that call alone; the next queued call then waits
+/// for a dial of its own. While the peer drops the dials unanswered, the
+/// calls queued behind one therefore fail a dial bound apart, the last of N
+/// after about N bounds. Holding dials fails all of them with the first, and
+/// the channel reaches a peer that answers again within `hold` plus a dial.
+#[cfg(any(all(test, target_os = "linux"), feature = "internal-tls"))]
+#[derive(Clone)]
+struct HoldFailedDials<C> {
+    tcp: C,
+    hold: std::time::Duration,
+    failed_at: std::sync::Arc<std::sync::Mutex<Option<tokio::time::Instant>>>,
+}
+
+#[cfg(any(all(test, target_os = "linux"), feature = "internal-tls"))]
+impl<C> HoldFailedDials<C> {
+    fn new(tcp: C, hold: std::time::Duration) -> Self {
+        Self {
+            tcp,
+            hold,
+            failed_at: Default::default(),
+        }
+    }
+}
+
+#[cfg(any(all(test, target_os = "linux"), feature = "internal-tls"))]
+fn lock_failed_at(
+    failed_at: &std::sync::Mutex<Option<tokio::time::Instant>>,
+) -> std::sync::MutexGuard<'_, Option<tokio::time::Instant>> {
+    failed_at
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// A dial [`HoldFailedDials`] did not make, since one failed within its hold.
+#[cfg(any(all(test, target_os = "linux"), feature = "internal-tls"))]
+#[derive(Debug, thiserror::Error)]
+#[error("not dialing: a dial failed within the last {hold:?}")]
+struct DialHeld {
+    hold: std::time::Duration,
+}
+
+#[cfg(any(all(test, target_os = "linux"), feature = "internal-tls"))]
+impl<C> tower::Service<http::Uri> for HoldFailedDials<C>
+where
+    C: tower::Service<http::Uri, Error = ConnectPhaseError>,
+    C::Response: Send + 'static,
+    C::Future: Send + 'static,
+{
+    type Response = C::Response;
+    type Error = ConnectPhaseError;
+    type Future = std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Self::Response, Self::Error>> + Send>,
+    >;
+
+    fn poll_ready(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
+        self.tcp.poll_ready(cx)
+    }
+
+    fn call(&mut self, uri: http::Uri) -> Self::Future {
+        let hold = self.hold;
+        if lock_failed_at(&self.failed_at).is_some_and(|failed_at| failed_at.elapsed() < hold) {
+            return Box::pin(std::future::ready(Err(ConnectPhaseError::new(DialHeld {
+                hold,
+            }))));
+        }
+        let dialing = self.tcp.call(uri);
+        let failed_at = self.failed_at.clone();
+        Box::pin(async move {
+            let dialed = dialing.await;
+            if dialed.is_err() {
+                *lock_failed_at(&failed_at) = Some(tokio::time::Instant::now());
+            }
+            dialed
+        })
+    }
+}
+
 /// One connect attempt's `grpc.client.connect` span.
 ///
 /// An attempt made inside a traced span is that span's child. A background
@@ -1069,7 +1306,7 @@ fn log_uds_connect_exhausted(
     socket_path: &Path,
     started_at: tokio::time::Instant,
     attempts: usize,
-    error: &UdsConnectError,
+    error: &dyn std::fmt::Display,
 ) {
     pplx_space_observability::with_peer_service!(tracing::warn!(
         peer.service = service_name,

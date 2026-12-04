@@ -69,10 +69,19 @@
 //! naming *any* node as presence when `active_node_id IS NULL`. Both suit a
 //! sweeper whose action is deleting a sandbox row rather than releasing a node,
 //! and changing them would change what that sweeper deletes. Porting it onto
-//! these fragments is its own change, not a cleanup — until then, this module
-//! is the definition for node-release decisions only.
+//! these fragments is its own change, not a cleanup. The sweeper's plan and
+//! its recovery to `suspended` do use [`node_observes_sandbox`], to defer to a
+//! node whose report lands after that candidate listing; otherwise this
+//! module is the definition for node-release decisions.
+//!
+//! # What still names a node
+//!
+//! [`node_unreferenced`] is the stricter question node drain's guarded delete
+//! (`pplx_space_node_registration_store::guarded_delete::delete_unreferenced_stale_node`)
+//! asks before a v2 drain's terminate deletes the node's row: any row outside `failed` and `deleted` that names the node, and any active
+//! execution on its Kubernetes name, holds it, with no census discount.
 
-use pplx_space_common_core::types::SandboxLifecycle;
+use pplx_space_sandbox_model::SandboxLifecycle;
 use std::time::Duration;
 
 /// Env var selecting [`ResidencyEvidence`], read **once** by the
@@ -292,6 +301,22 @@ pub fn resident_lifecycle_strs() -> Vec<&'static str> {
         .collect()
 }
 
+/// Wire forms of the lifecycles `node_drain`'s gone-node bulk-fail may flip to
+/// `failed` once both Kubernetes and EC2 confirm the worker is terminated:
+/// [`RESIDENT_LIFECYCLES`], plus [`SandboxLifecycle::Stopped`] when
+/// `include_stopped` (`SPACE_NODE_DRAIN_FAIL_GONE_NODE_STOPPED_RESIDENTS`) is
+/// enabled. `created` holds no bytes on the worker and is released back to
+/// `unplaced` instead of failed; `suspended`, `deleting`, `quarantined`, and
+/// `failed` stay excluded too.
+pub fn gone_node_failable_resident_lifecycle_strs(include_stopped: bool) -> Vec<&'static str> {
+    RESIDENT_LIFECYCLES
+        .iter()
+        .copied()
+        .chain(include_stopped.then_some(SandboxLifecycle::Stopped))
+        .map(SandboxLifecycle::as_str)
+        .collect()
+}
+
 /// Boolean SQL fragment: TRUE iff `{sandbox_alias}.lifecycle` is one of
 /// [`RESIDENT_LIFECYCLES`].
 ///
@@ -383,9 +408,9 @@ pub fn non_resident_lifecycle_exclusion(sandbox_alias: &str) -> String {
 /// destructive: the drained-node terminator's `drained → terminating` flip, the
 /// admin `POST :terminate` 409, and node-drain's pre-terminate recheck all
 /// refuse on a match, and the terminator's KubeNodeGone reap **deletes** the
-/// `nodes` row behind the same `resident_blocking_clause`. Two ungated readers
+/// `nodes` row behind the same resident guard. Two ungated readers
 /// refuse nothing at all — node-drain's per-lifecycle gauge and the terminator's
-/// `delete_refusal_diagnostics_query`, which exist so an environment can measure
+/// refusal diagnosis (`pplx_space_node_registration_store::orphan_reap_refusal::diagnose`), which exist so an environment can measure
 /// this population before it holds anything on it. So neither "it refuses" nor
 /// "the flag governs it" generalizes across the set; grep the callers rather
 /// than trusting this list, which has grown before.
@@ -426,7 +451,7 @@ pub fn non_resident_lifecycle_exclusion(sandbox_alias: &str) -> String {
 ///   node to preserve either way.
 ///
 /// **Which phase the node is held in decides whether those exits are reachable.**
-/// `NodeDrainState::blocks_placement` 409s a `start` on a node in `drained` or
+/// `NodeDrain::blocks_placement` 409s a `start` on a node in `drained` or
 /// `terminating` in either mode, and on a `draining` node only in forced mode. A
 /// `stopped` or `created` resident whose node parked in `drained` is therefore
 /// unreachable to its owner for as long as the node parks — which, since this
@@ -501,7 +526,7 @@ pub const CENSUS_PLACEMENT_SETTLE: Duration = Duration::from_mins(10);
 /// A NULL `placement_changed_at` is treated as not-settled: unknown placement
 /// age is not evidence, and the fail-closed reading of no evidence is "keep
 /// counting".
-pub fn placement_settled(sandbox_alias: &str, settle: Duration) -> String {
+fn placement_settled(sandbox_alias: &str, settle: Duration) -> String {
     format!(
         "(\n\
              {sandbox_alias}.placement_changed_at IS NOT NULL\n\
@@ -598,10 +623,10 @@ const _: () = assert!(
 /// NULL and therefore not-TRUE on a NULL timestamp. It is spelled out because
 /// the fail-closed reading of a never-published census must be intentional
 /// rather than a by-product of three-valued logic — the same reason
-/// [`placement_settled`] spells its own out.
+/// `placement_settled` spells its own out.
 ///
 /// See [`node_heartbeat_fresh`] on why `node_expr` wants a bound parameter.
-pub fn node_census_fresh(node_expr: &str) -> String {
+fn node_census_fresh(node_expr: &str) -> String {
     format!(
         "EXISTS (\n\
              SELECT 1\n\
@@ -619,7 +644,7 @@ pub fn node_census_fresh(node_expr: &str) -> String {
 /// for an **empty** set to mean "nothing is pending" rather than "nobody
 /// asked".
 ///
-/// Sibling of [`node_census_fresh`] in every respect — same table, the column
+/// Sibling of `node_census_fresh` in every respect — same table, the column
 /// beside it, the same [`CENSUS_INVENTORY_MAX_AGE`] window, the same
 /// uncorrelated `node_expr`-only key so Postgres hoists it into a
 /// once-per-execution InitPlan instead of a per-row SubPlan. It is a separate
@@ -648,7 +673,7 @@ pub fn node_census_fresh(node_expr: &str) -> String {
 /// accepted from it — the state of every row when the column shipped), and
 /// when that timestamp is older than the window. The explicit `IS NOT NULL` is
 /// redundant against the comparison for the same reason it is in
-/// [`node_census_fresh`]: the fail-closed reading of a never-reported
+/// `node_census_fresh`: the fail-closed reading of a never-reported
 /// inventory should be intentional, not a by-product of three-valued logic.
 pub fn node_backup_inventory_fresh(node_expr: &str) -> String {
     format!(
@@ -706,7 +731,7 @@ pub fn node_observes_sandbox(sandbox_alias: &str, node_expr: &str) -> String {
 ///
 /// Four conjuncts, each removable only in the data-loss direction: the node
 /// answered recently ([`node_heartbeat_fresh`]), the census it answered with is
-/// itself recent ([`node_census_fresh`]), the row has been placed long enough
+/// itself recent (`node_census_fresh`), the row has been placed long enough
 /// for that census to mean something ([`CENSUS_PLACEMENT_SETTLE`]), and the
 /// census omitted the sandbox.
 ///
@@ -729,6 +754,85 @@ pub fn node_proves_sandbox_absent(sandbox_alias: &str, node_expr: &str) -> Strin
              AND NOT {observed}\n\
          )"
     )
+}
+
+/// Boolean SQL fragment: TRUE iff nothing names the node `node_param` (a
+/// node id) with Kubernetes name `name_param`: no row outside `failed` and
+/// `deleted` whose `active_node_id` or `target_node_id` is the node, and no
+/// active execution on the name. A NULL name matches no execution. Both are
+/// placeholders or expressions of the caller's statement.
+/// `pplx_space_sandbox_store::drain_terminate::node_references` reads the
+/// same three guards.
+///
+/// Unlike the residency fragments above, it reads no census: it is a v2
+/// drain's require-empty check before the node's row goes, and any row that
+/// still names the node refuses it.
+pub fn node_unreferenced(node_param: &str, name_param: &str) -> String {
+    let active = active_node_reference("s", node_param);
+    let target = target_node_reference("s", node_param);
+    let execution = k8s_execution_reference("e", name_param);
+    format!(
+        "NOT EXISTS (
+             SELECT 1 FROM sandboxes s WHERE {active}
+         )
+         AND NOT EXISTS (
+             SELECT 1 FROM sandboxes s WHERE {target}
+         )
+         AND NOT EXISTS (
+             SELECT 1 FROM sandbox_k8s_executions e WHERE {execution}
+         )"
+    )
+}
+
+/// Boolean SQL fragment: TRUE iff `sandbox_alias` has an active Kubernetes
+/// execution bound (`k8s_node_name IS NOT NULL`) to a worker other than `node_id_param`.
+pub fn active_execution_bound_elsewhere(sandbox_alias: &str, node_id_param: &str) -> String {
+    format!(
+        "EXISTS (
+            SELECT 1 FROM sandbox_k8s_executions e
+             WHERE e.sandbox_id = {sandbox_alias}.id AND e.active AND e.k8s_node_name IS NOT NULL
+               AND NOT EXISTS (
+                   SELECT 1 FROM node_k8s nk
+                    WHERE nk.node_id = {node_id_param} AND nk.k8s_node_name = e.k8s_node_name
+               )
+        )"
+    )
+}
+
+/// Boolean SQL fragment: TRUE iff `sandbox_alias` has an `active` Kubernetes
+/// execution holding an unexpired non-`'created'` `activation_attempt_id`
+/// (sparing a live start or wake while releasing cold-create `'created'`
+/// claims and expired or unleased legacy attempts).
+pub fn active_inflight_start_execution_exists(sandbox_alias: &str) -> String {
+    let created = SandboxLifecycle::Created.as_str();
+    format!(
+        "EXISTS (
+            SELECT 1 FROM sandbox_k8s_executions e
+             WHERE e.sandbox_id = {sandbox_alias}.id AND e.active
+               AND e.activation_attempt_id IS NOT NULL
+               AND e.activation_attempt_target_state IS DISTINCT FROM '{created}'
+               AND e.activation_attempt_expires_at > NOW()
+        )"
+    )
+}
+
+/// Placement sides of the terminate fence. A terminal row does not hold a
+/// placement reference, but an active execution on that row still holds.
+pub fn active_node_reference(alias: &str, node: &str) -> String {
+    placement_node_reference(alias, "active_node_id", node)
+}
+
+pub fn target_node_reference(alias: &str, node: &str) -> String {
+    placement_node_reference(alias, "target_node_id", node)
+}
+
+fn placement_node_reference(alias: &str, column: &str, node: &str) -> String {
+    format!("{alias}.{column} = {node} AND {alias}.lifecycle NOT IN ('failed', 'deleted')")
+}
+
+/// Execution side of the terminate fence; a NULL name matches nothing.
+pub fn k8s_execution_reference(alias: &str, name: &str) -> String {
+    format!("{alias}.active AND {alias}.k8s_node_name = {name}")
 }
 
 #[cfg(test)]

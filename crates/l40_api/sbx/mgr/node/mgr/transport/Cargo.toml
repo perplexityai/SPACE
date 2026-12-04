@@ -1,0 +1,49 @@
+[package]
+name = "pplx-space-sbx-mgr-node-mgr-transport"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+# Exposes the in-process node-manager in `fake` to sbx-mgr's tests, with the
+# dependencies only it uses. sbx-mgr enables this feature only as a
+# dev-dependency.
+test-support = [
+    "dep:futures-util",
+    "dep:http",
+    "dep:prost",
+    "dep:tempfile",
+    "dep:tokio",
+    "dep:tokio-stream",
+    "dep:tokio-util",
+    "dep:tonic",
+    "dep:tonic-prost",
+    "dep:tower",
+    "dep:uuid",
+    "dep:pplx-space-common-grpc",
+]
+
+[dependencies]
+async-trait = { workspace = true }
+futures-util = { workspace = true, optional = true }
+http = { workspace = true, optional = true }
+prost = { workspace = true, optional = true }
+tempfile = { workspace = true, optional = true }
+tokio = { workspace = true, features = ["net", "rt"], optional = true }
+tokio-stream = { workspace = true, features = ["net"], optional = true }
+tokio-util = { workspace = true, optional = true }
+tonic = { workspace = true, optional = true }
+tonic-prost = { workspace = true, optional = true }
+tower = { workspace = true, features = ["util"], optional = true }
+uuid = { workspace = true, features = ["v7"], optional = true }
+
+# internal
+pplx-space-common-grpc = { workspace = true, optional = true }
+pplx-space-node-mgr-client = { workspace = true }

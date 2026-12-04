@@ -1,4 +1,5 @@
 use super::*;
+use std::io::ErrorKind;
 use tokio_stream::wrappers::UnixListenerStream;
 
 #[test]
@@ -290,71 +291,6 @@ fn builder_does_not_require_sandbox_manager_capabilities() {
 }
 
 #[test]
-fn missing_node_id_file_generates_uuid_v7() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("node-id");
-
-    let (node_id, source) = resolve_node_id_with_env(&path, None).unwrap();
-    let persisted = std::fs::read_to_string(&path).unwrap();
-
-    assert_eq!(persisted.trim(), node_id);
-    assert_eq!(source, path.display().to_string());
-    assert_eq!(node_id.chars().nth(14), Some('7'));
-}
-
-#[test]
-fn existing_node_id_file_is_reused() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("node-id");
-    let expected = uuid::Uuid::now_v7();
-    std::fs::write(&path, format!("  {expected}\n")).unwrap();
-
-    let (node_id, source) = resolve_node_id_with_env(&path, None).unwrap();
-
-    assert_eq!(node_id, expected.to_string());
-    assert_eq!(source, path.display().to_string());
-}
-
-#[test]
-fn empty_node_id_file_is_replaced() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("node-id");
-    std::fs::write(&path, "\n").unwrap();
-
-    let (node_id, source) = resolve_node_id_with_env(&path, None).unwrap();
-    let persisted = std::fs::read_to_string(&path).unwrap();
-
-    assert_eq!(persisted.trim(), node_id);
-    assert_eq!(source, path.display().to_string());
-    assert_eq!(node_id.chars().nth(14), Some('7'));
-}
-
-#[test]
-fn invalid_node_id_file_fails() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("node-id");
-    std::fs::write(&path, "not-a-uuid\n").unwrap();
-
-    let err = resolve_node_id_with_env(&path, None).unwrap_err();
-
-    assert!(err.to_string().contains("invalid node-id"));
-}
-
-#[test]
-fn env_node_id_takes_precedence_over_file() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("node-id");
-    std::fs::write(&path, "not-a-uuid\n").unwrap();
-
-    let (node_id, source) =
-        resolve_node_id_with_env(&path, Some("  ip-192-0-2-94.ec2.internal\n".to_string()))
-            .unwrap();
-
-    assert_eq!(node_id, "ip-192-0-2-94.ec2.internal");
-    assert_eq!(source, SPACE_NODE_ID_ENV);
-}
-
-#[test]
 fn builder_node_id_preserves_direct_node_uuid() {
     let expected = NodeId::new();
 
@@ -484,7 +420,7 @@ async fn shutdown_releases_listener_while_accepted_connections_drain() {
     let server_shutdown = shutdown_token.clone();
     let (_, health_service) = pplx_space_grpc_server::grpc_health_service();
     struct PlaintextDev;
-    impl pplx_space_common_core::env::Environment for PlaintextDev {
+    impl pplx_space_env_vars::Environment for PlaintextDev {
         fn var_os(&self, name: &str) -> Option<std::ffi::OsString> {
             (name == pplx_space_common_grpc::internal_transport::INSECURE_DEV_ENV)
                 .then(|| "true".into())
@@ -546,4 +482,40 @@ async fn shutdown_releases_listener_while_accepted_connections_drain() {
         .await
         .unwrap()
         .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn open_stream_drain_starts_its_grace_at_shutdown() {
+    let shutdown_token = CancellationToken::new();
+    let grace = std::time::Duration::from_secs(10);
+    let drain = open_stream_drain_token(&shutdown_token, Some(grace));
+
+    tokio::time::sleep(grace * 2).await;
+    assert!(
+        !drain.is_cancelled(),
+        "the grace runs from shutdown, not from start"
+    );
+
+    shutdown_token.cancel();
+    tokio::time::sleep(grace - std::time::Duration::from_millis(1)).await;
+    assert!(
+        !drain.is_cancelled(),
+        "streams keep their grace after shutdown"
+    );
+    tokio::time::timeout(std::time::Duration::from_millis(2), drain.cancelled())
+        .await
+        .expect("the drain fires once the grace has passed");
+}
+
+#[tokio::test(start_paused = true)]
+async fn open_streams_keep_the_whole_drain_without_a_grace() {
+    let shutdown_token = CancellationToken::new();
+    let drain = open_stream_drain_token(&shutdown_token, None);
+
+    shutdown_token.cancel();
+    tokio::time::sleep(std::time::Duration::from_secs(
+        DEFAULT_SHUTDOWN_GRACE_SECS * 2,
+    ))
+    .await;
+    assert!(!drain.is_cancelled());
 }

@@ -3,6 +3,8 @@ use std::time::Duration;
 
 use anyhow::Context as _;
 use clap::Parser;
+#[cfg(feature = "test-hooks")]
+use pplx_space_node_ctl_server::shutdown_events::{self, ShutdownEvent};
 use pplx_space_node_ctl_server::{
     DEFAULT_NODE_CTL_CONFIG_PATH, DEFAULT_NODE_CTL_SOCKET_GROUP, NodeCtlRunConfig, SERVICE_NAME,
 };
@@ -26,7 +28,7 @@ struct Cli {
 
     /// Production node-ctl Unix socket. Bound only after the service mutex
     /// beside it, `service.mutex` in the same directory, is acquired.
-    #[arg(long, default_value = pplx_space_common_core::host::linux::paths::NODE_CTL_SOCKET)]
+    #[arg(long, default_value = pplx_space_host_layout::paths::NODE_CTL_SOCKET)]
     socket: PathBuf,
 
     /// Instance-local health Unix socket. When supplied, it is bound from
@@ -50,7 +52,7 @@ struct Cli {
     #[arg(long, default_value = DEFAULT_NODE_CTL_SOCKET_GROUP)]
     socket_group: String,
 
-    #[arg(long, default_value = pplx_space_common_core::host::linux::paths::NODE_CTL_DB)]
+    #[arg(long, default_value = pplx_space_host_layout::paths::NODE_CTL_DB)]
     db: PathBuf,
 
     #[arg(long)]
@@ -89,7 +91,11 @@ fn main() -> anyhow::Result<()> {
             let telemetry = pplx_space_service_host::init_service(SERVICE_NAME)?;
             let shutdown_token = pplx_space_service_lifecycle::shutdown::shutdown_token();
             let result = pplx_space_node_ctl_server::run(cli.into(), shutdown_token).await;
+            #[cfg(feature = "test-hooks")]
+            shutdown_events::record(ShutdownEvent::TelemetryShutdownStarted);
             pplx_space_service_host::shutdown_telemetry(telemetry).await;
+            #[cfg(feature = "test-hooks")]
+            shutdown_events::record(ShutdownEvent::TelemetryShutdownFinished);
             Ok(result?)
         })
 }

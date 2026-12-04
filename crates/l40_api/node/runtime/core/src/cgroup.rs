@@ -5,10 +5,16 @@
 /// The parent `/sys/fs/cgroup/space/` is created at provisioning time
 /// (06-sysctl.sh) with controllers already enabled.
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use pplx_space_common_core::types::{SandboxId, VcpuCount};
+use pplx_space_cgroup_v2::cpuset::read_cpu_list_count;
+use pplx_space_cgroup_v2::occupancy::{
+    cgroup_is_quiescent, cgroup_populated, cgroup_process_ids, cgroup_process_ids_result,
+    cgroup_task_ids_result, read_cgroup_populated,
+};
+use pplx_space_cgroup_v2::removal::{remove_child_cgroups, request_cgroup_kill};
+use pplx_space_execution_spec::VcpuCount;
+use pplx_space_sandbox_model::SandboxId;
 
 use crate::cgroup_paths::{CGROUP_BASE, jailer_cgroup_path};
 pub const DEFAULT_VCPU_COUNT: u32 = 2;
@@ -16,6 +22,7 @@ pub const DEFAULT_SANDBOX_GUEST_MEMORY_MAX_MIB: u64 = 8192;
 pub const DEFAULT_SANDBOX_MEMORY_HEADROOM_MIB: u64 = 128;
 pub const DEFAULT_MEMORY_MAX_MIB: u64 =
     DEFAULT_SANDBOX_GUEST_MEMORY_MAX_MIB + DEFAULT_SANDBOX_MEMORY_HEADROOM_MIB;
+pub const MIN_PARENT_MEMORY_RESERVE_MIB: u64 = 1024;
 pub const DEFAULT_PARENT_CPU_RESERVED_COUNT: u32 = 2;
 const MIB_BYTES: u64 = 1024 * 1024;
 const CGROUP_CPU_PERIOD_US: u64 = 100_000;
@@ -176,6 +183,7 @@ pub struct ParentCpuLimit {
 
 pub struct ParentMemoryLimit {
     pub host_memory_bytes: u64,
+    pub reserve_bytes: u64,
     pub memory_max: String,
     pub memory_swap_max: String,
 }
@@ -186,6 +194,15 @@ pub enum ParentMemoryLimitError {
     ReadMeminfo(#[source] std::io::Error),
     #[error("/proc/meminfo has a missing, invalid, or too small MemTotal in kB")]
     InvalidMemTotal,
+    #[error("parent memory reserve {reserve_mib} MiB must be at least {min_mib} MiB")]
+    ReserveBelowMinimum { reserve_mib: u64, min_mib: u64 },
+    #[error(
+        "parent memory reserve {reserve_mib} MiB leaves less than 1 MiB of {host_memory_bytes} bytes host memory"
+    )]
+    ReserveExceedsHostMemory {
+        reserve_mib: u64,
+        host_memory_bytes: u64,
+    },
     #[error("failed to write {path}: {source}")]
     Write {
         path: PathBuf,
@@ -211,6 +228,17 @@ pub enum CgroupUpdateError {
         path: String,
         #[source]
         source: std::io::Error,
+    },
+    /// The update would put a running VM's memory limit below the one it
+    /// runs under. The guest keeps the memory it booted with and can touch
+    /// all of it, so the lower limit would get the VM's process killed.
+    #[error(
+        "memory.max of {requested_mib} MiB is below the running VM's {current_mib} MiB; \
+         a running sandbox's memory can only be raised"
+    )]
+    MemoryBelowCurrentLimit {
+        requested_mib: u64,
+        current_mib: u64,
     },
 }
 
@@ -311,18 +339,33 @@ pub fn sandbox_cgroup_total_memory_mib(
     sandbox_cgroup_memory_mib.checked_mul(u64::from(max_slots))
 }
 
-/// Cap aggregate sandbox memory at 90% of host RAM, rounded down to MiB,
+/// Cap aggregate sandbox memory below host RAM, rounded down to MiB,
 /// independently of slot count and individual limits so overcommit remains possible.
-pub fn apply_parent_memory_limit() -> Result<ParentMemoryLimit, ParentMemoryLimitError> {
+///
+/// When `reserve_mib` is `None`, reserves 10% of host RAM (rounded up).
+/// When `Some`, reserves that exact amount in MiB after enforcing
+/// [`MIN_PARENT_MEMORY_RESERVE_MIB`].
+pub fn apply_parent_memory_limit(
+    reserve_mib: Option<u64>,
+) -> Result<ParentMemoryLimit, ParentMemoryLimitError> {
     let meminfo =
         fs::read_to_string("/proc/meminfo").map_err(ParentMemoryLimitError::ReadMeminfo)?;
-    apply_parent_memory_limit_at(Path::new(CGROUP_BASE), &meminfo)
+    apply_parent_memory_limit_at(Path::new(CGROUP_BASE), &meminfo, reserve_mib)
 }
 
 fn apply_parent_memory_limit_at(
     cgroup_path: &Path,
     meminfo: &str,
+    reserve_mib: Option<u64>,
 ) -> Result<ParentMemoryLimit, ParentMemoryLimitError> {
+    if let Some(reserve_mib) = reserve_mib
+        && reserve_mib < MIN_PARENT_MEMORY_RESERVE_MIB
+    {
+        return Err(ParentMemoryLimitError::ReserveBelowMinimum {
+            reserve_mib,
+            min_mib: MIN_PARENT_MEMORY_RESERVE_MIB,
+        });
+    }
     let host_memory_bytes = meminfo
         .lines()
         .find_map(|line| line.strip_prefix("MemTotal:"))
@@ -335,13 +378,36 @@ fn apply_parent_memory_limit_at(
             kib.checked_mul(1024).filter(|bytes| *bytes > 0)
         })
         .ok_or(ParentMemoryLimitError::InvalidMemTotal)?;
-    // Reserve a rounded-up tenth to floor the 90% cap without overflowing.
-    let memory_max_bytes =
-        (host_memory_bytes - host_memory_bytes.div_ceil(10)) / MIB_BYTES * MIB_BYTES;
-    // MiB alignment avoids the kernel rounding an unaligned limit upward.
-    if memory_max_bytes == 0 {
-        return Err(ParentMemoryLimitError::InvalidMemTotal);
-    }
+    let (reserve_bytes, memory_max_bytes) = match reserve_mib {
+        None => {
+            // Reserve a rounded-up tenth to floor the 90% cap without overflowing.
+            let reserve_bytes = host_memory_bytes.div_ceil(10);
+            let memory_max_bytes = (host_memory_bytes - reserve_bytes) / MIB_BYTES * MIB_BYTES;
+            // MiB alignment avoids the kernel rounding an unaligned limit upward.
+            if memory_max_bytes == 0 {
+                return Err(ParentMemoryLimitError::InvalidMemTotal);
+            }
+            (reserve_bytes, memory_max_bytes)
+        }
+        Some(reserve_mib) => {
+            let reserve_bytes = reserve_mib.checked_mul(MIB_BYTES).ok_or(
+                ParentMemoryLimitError::ReserveExceedsHostMemory {
+                    reserve_mib,
+                    host_memory_bytes,
+                },
+            )?;
+            // MiB alignment avoids the kernel rounding an unaligned limit upward.
+            let memory_max_bytes = host_memory_bytes
+                .checked_sub(reserve_bytes)
+                .map(|remaining| remaining / MIB_BYTES * MIB_BYTES)
+                .filter(|bytes| *bytes > 0)
+                .ok_or(ParentMemoryLimitError::ReserveExceedsHostMemory {
+                    reserve_mib,
+                    host_memory_bytes,
+                })?;
+            (reserve_bytes, memory_max_bytes)
+        }
+    };
     let memory_max = memory_max_bytes.to_string();
     let memory_swap_max = "0".to_string();
 
@@ -355,6 +421,7 @@ fn apply_parent_memory_limit_at(
 
     Ok(ParentMemoryLimit {
         host_memory_bytes,
+        reserve_bytes,
         memory_max,
         memory_swap_max,
     })
@@ -380,39 +447,6 @@ fn parent_effective_cpu_count() -> Option<u32> {
                 .ok()
                 .and_then(|count| u32::try_from(count.get()).ok())
         })
-}
-
-fn read_cpu_list_count(path: &str) -> Option<u32> {
-    let contents = fs::read_to_string(path).ok()?;
-    parse_cpu_list_count(contents.trim())
-}
-
-fn parse_cpu_list_count(value: &str) -> Option<u32> {
-    if value.is_empty() {
-        return None;
-    }
-
-    let mut count = 0u32;
-    for part in value.split(',') {
-        let part = part.trim();
-        if part.is_empty() {
-            return None;
-        }
-        if let Some((start, end)) = part.split_once('-') {
-            let start = start.trim().parse::<u32>().ok()?;
-            let end = end.trim().parse::<u32>().ok()?;
-            if end < start {
-                return None;
-            }
-            let range_count = end.checked_sub(start)?.checked_add(1)?;
-            count = count.checked_add(range_count)?;
-        } else {
-            part.parse::<u32>().ok()?;
-            count = count.checked_add(1)?;
-        }
-    }
-
-    Some(count)
 }
 
 /// Create a cgroup for a sandbox and set resource limits.
@@ -569,6 +603,10 @@ fn update_cgroup_at(
     if !cgroup_path.exists() {
         return Err(CgroupUpdateError::NotFound(cgroup_path.to_owned()));
     }
+    // Checked before any limit is written, so a refused update changes none.
+    if let Some(memory_mib) = memory_mib {
+        refuse_memory_below_current_limit(cgroup_path, memory_mib)?;
+    }
 
     if let Some(vcpu_count) = vcpu_count {
         let cpu_max = format!("{} 100000", vcpu_count as u64 * 100_000);
@@ -584,6 +622,32 @@ fn update_cgroup_at(
         write_cgroup_file_typed(cgroup_path, "pids.max", &pids_max.to_string())?;
     }
 
+    Ok(())
+}
+
+/// Refuse a `memory.max` below the one the VM runs under. Launch sets it from
+/// the guest's memory plus headroom, and a live update cannot shrink the
+/// guest, so only a raise, or the same limit again, is safe.
+fn refuse_memory_below_current_limit(
+    cgroup_path: &Path,
+    memory_mib: u64,
+) -> Result<(), CgroupUpdateError> {
+    let path = cgroup_path.join("memory.max");
+    let current =
+        fs::read_to_string(&path).map_err(|source| CgroupUpdateError::Read { path, source })?;
+    // An unlimited VM ("max") has no safe lower limit.
+    let current_bytes = match current.trim() {
+        "max" => u64::MAX,
+        value => value
+            .parse()
+            .map_err(|_| CgroupUpdateError::Invalid("invalid current memory.max".into()))?,
+    };
+    if memory_mib * MIB_BYTES < current_bytes {
+        return Err(CgroupUpdateError::MemoryBelowCurrentLimit {
+            requested_mib: memory_mib,
+            current_mib: current_bytes / MIB_BYTES,
+        });
+    }
     Ok(())
 }
 
@@ -635,54 +699,6 @@ pub fn sandbox_is_quiescent(sandbox_id: &str) -> std::io::Result<bool> {
 /// VM-only occupancy check; sidecars can start concurrently with Firecracker.
 pub fn firecracker_is_quiescent(sandbox_id: &str) -> std::io::Result<bool> {
     cgroup_is_quiescent(&jailer_cgroup_path(sandbox_id))
-}
-
-fn cgroup_is_quiescent(path: &Path) -> std::io::Result<bool> {
-    match read_cgroup_populated(path) {
-        Ok(populated) => Ok(!populated),
-        Err(error)
-            if error.kind() == std::io::ErrorKind::NotFound
-                && matches!(fs::symlink_metadata(path), Err(error) if error.kind() == std::io::ErrorKind::NotFound) =>
-        {
-            Ok(true)
-        }
-        Err(error) => Err(error),
-    }
-}
-
-fn read_cgroup_populated(path: &Path) -> std::io::Result<bool> {
-    let events = fs::read_to_string(path.join("cgroup.events"))?;
-    for line in events.lines() {
-        let fields: Vec<_> = line.split_whitespace().collect();
-        match fields.as_slice() {
-            ["populated", "0"] => return Ok(false),
-            ["populated", "1"] => return Ok(true),
-            _ => {}
-        }
-    }
-    Err(std::io::Error::new(
-        std::io::ErrorKind::InvalidData,
-        "missing or invalid cgroup populated field",
-    ))
-}
-
-/// Reads the cgroup-v2 `populated` flag from `cgroup.events`.
-///
-/// `cgroup.procs` lists only thread-group leaders, so a lingering non-leader
-/// thread (e.g. a Firecracker vCPU thread finishing VM teardown after the
-/// leader has exited) does not appear there even though it still holds the
-/// cgroup. The kernel `populated` flag accounts for any live task in the
-/// cgroup or its descendants, so it is the authoritative "is this cgroup still
-/// occupied?" signal. A missing/unreadable `cgroup.events` is treated as not
-/// populated.
-fn cgroup_populated(cgroup_path: &Path) -> bool {
-    let Ok(contents) = fs::read_to_string(cgroup_path.join("cgroup.events")) else {
-        return false;
-    };
-    contents.lines().any(|line| {
-        let mut fields = line.split_whitespace();
-        fields.next() == Some("populated") && fields.next() == Some("1")
-    })
 }
 
 /// Returns the sandbox cgroup paths that still report `populated 1`.
@@ -814,46 +830,6 @@ fn remove_cgroup_path(cgroup_path: &Path) -> Result<CgroupPathCleanupReport, Cgr
     })
 }
 
-fn request_cgroup_kill(cgroup_path: &Path) -> bool {
-    let mut file = match fs::OpenOptions::new()
-        .write(true)
-        .open(cgroup_path.join("cgroup.kill"))
-    {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return false,
-        Err(_) => return false,
-    };
-    file.write_all(b"1").is_ok()
-}
-
-/// Recursively removes descendant cgroup directories bottom-up, returning the
-/// count removed.
-///
-/// Best-effort per call: a child that still has live tasks fails its `rmdir`
-/// and is retried on the parent's next attempt. Control files inside a cgroup
-/// are not directories and are reclaimed by the kernel when the cgroup `rmdir`
-/// succeeds, so only subdirectories are descended into.
-fn remove_child_cgroups(cgroup_path: &Path) -> usize {
-    let mut removed = 0;
-    let Ok(entries) = fs::read_dir(cgroup_path) else {
-        return removed;
-    };
-    for entry in entries.flatten() {
-        let Ok(file_type) = entry.file_type() else {
-            continue;
-        };
-        if !file_type.is_dir() {
-            continue;
-        }
-        let child = entry.path();
-        removed += remove_child_cgroups(&child);
-        if fs::remove_dir(&child).is_ok() {
-            removed += 1;
-        }
-    }
-    removed
-}
-
 fn kill_cgroup_processes(cgroup_path: &Path) -> usize {
     let mut killed = 0;
     for pid in cgroup_process_ids(cgroup_path) {
@@ -868,21 +844,6 @@ fn kill_cgroup_processes(cgroup_path: &Path) -> usize {
         }
     }
     killed
-}
-
-fn cgroup_process_ids(cgroup_path: &Path) -> Vec<u32> {
-    cgroup_process_ids_result(cgroup_path).unwrap_or_default()
-}
-
-fn cgroup_process_ids_result(cgroup_path: &Path) -> Result<Vec<u32>, std::io::Error> {
-    cgroup_task_ids_result(cgroup_path, "cgroup.procs")
-}
-
-fn cgroup_task_ids_result(cgroup_path: &Path, task_file: &str) -> Result<Vec<u32>, std::io::Error> {
-    Ok(fs::read_to_string(cgroup_path.join(task_file))?
-        .lines()
-        .filter_map(|line| line.trim().parse::<u32>().ok())
-        .collect())
 }
 
 fn write_cgroup_file(cgroup_path: &str, file: &str, value: &str) -> Result<(), String> {

@@ -31,12 +31,15 @@
 //! - `t14_rate_limited_rows_visited_on_next_tick_not_after_wrap`
 //! - `t15_concurrency_bounds_parallel_deletes`
 //! - `t16_short_rate_limited_page_advances_cursor`
+//!
+//! ## D — `SnapshotStorageDbStore`
+//! - `d1_db_store_expires_abandoned_staged_locations_only_in_scoped_bucket_on_wrap`
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use pplx_space_common_core::types::StorageUri;
+use pplx_space_artifact_model::StorageUri;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -91,11 +94,12 @@ impl SweeperSink for Arc<FakeSink> {
         limit: i64,
         after: Option<Uuid>,
         _min_age: Option<Duration>,
-    ) -> Result<Vec<SweepCandidate>, sqlx::Error> {
-        // The fake doesn't model `min_age` — the postgres-integration
-        // tests cover the SQL-level grace filter. Unit tests here
-        // assert that the reconciler *threads* `min_age` through to
-        // the sink call site via the helper below.
+    ) -> Result<Vec<SweepCandidate>, DbError> {
+        // The fake doesn't model `min_age` —
+        // `pplx-space-snapshot-store`'s `orphan_locations` tests cover the
+        // SQL-level grace filter. Unit tests here assert that the
+        // reconciler *threads* `min_age` through to the sink call site via
+        // the helper below.
         self.last_min_age.lock().unwrap().replace(_min_age);
         let all = self.candidates.lock().unwrap().clone();
         let limit = usize::try_from(limit).unwrap_or(usize::MAX);
@@ -106,10 +110,10 @@ impl SweeperSink for Arc<FakeSink> {
             .collect())
     }
 
-    async fn delete_storage_location_if_orphan(&self, id: Uuid) -> Result<bool, sqlx::Error> {
+    async fn delete_storage_location_if_orphan(&self, id: Uuid) -> Result<bool, DbError> {
         self.delete_calls.lock().unwrap().push(id);
         if self.fail_delete.lock().unwrap().contains(&id) {
-            return Err(sqlx::Error::PoolClosed);
+            return Err(DbError::from(sqlx::Error::PoolClosed));
         }
         if self.refuse_delete.lock().unwrap().contains(&id) {
             return Ok(false);
@@ -657,8 +661,8 @@ async fn t12_cross_bucket_row_skipped_with_metric() {
 
 /// Verify that the reconciler threads `config.min_age` through to
 /// the sink's `list_candidates(min_age=...)`. The in-process fake
-/// captures the value; the real SQL filter coverage lives with the
-/// `SnapshotStorageDbStore` postgres-integration tests.
+/// captures the value; the real SQL filter coverage lives in
+/// `pplx-space-snapshot-store`'s `orphan_locations` tests.
 #[tokio::test(flavor = "current_thread")]
 async fn t13_min_age_is_threaded_through_to_sink() {
     let sink = FakeSink::new();
@@ -792,4 +796,71 @@ async fn t16_short_rate_limited_page_advances_cursor() {
         "short pages with rate-limited rows must resume after the selected prefix"
     );
     assert_eq!(sink.delete_calls(), vec![orphan]);
+}
+
+#[tokio::test]
+async fn d1_db_store_expires_abandoned_staged_locations_only_in_scoped_bucket_on_wrap()
+-> pplx_space_test_env::TestResult {
+    use pplx_space_accounts::OrgId;
+    use pplx_space_artifact_model::ExactStorageUri;
+    use pplx_space_db_test_fixtures::{SEED_ORG_ID, try_pg_test_db};
+    use pplx_space_snapshot_model::SnapshotId;
+    use pplx_space_snapshot_store::orphan_locations::stage_unowned_location;
+    use pplx_space_sql_locator::sql;
+
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    const BUCKET: &str = "test-snapshots";
+    let org_id = OrgId::from_uuid(SEED_ORG_ID);
+    let stale_id = SnapshotId::from_uuid(Uuid::now_v7());
+    let fresh_id = SnapshotId::from_uuid(Uuid::now_v7());
+    let other_bucket_id = SnapshotId::from_uuid(Uuid::now_v7());
+    let stale_uri =
+        ExactStorageUri::parse(&format!("s3://{BUCKET}/staged/{stale_id}?region=us-east-1"))
+            .unwrap();
+    let fresh_uri =
+        ExactStorageUri::parse(&format!("s3://{BUCKET}/staged/{fresh_id}?region=us-east-1"))
+            .unwrap();
+    let other_uri = ExactStorageUri::parse(&format!(
+        "s3://other-bucket/staged/{other_bucket_id}?region=us-east-1"
+    ))
+    .unwrap();
+
+    for (id, uri) in [
+        (stale_id, &stale_uri),
+        (fresh_id, &fresh_uri),
+        (other_bucket_id, &other_uri),
+    ] {
+        assert!(
+            stage_unowned_location(&db.pool, id, uri, org_id)
+                .await?
+                .is_some()
+        );
+    }
+    sqlx::query(sql!(
+        "UPDATE snapshot_storage_locations
+            SET created_at = NOW() - INTERVAL '2 hours'
+          WHERE id = ANY($1)"
+    ))
+    .bind(vec![stale_id.as_uuid(), other_bucket_id.as_uuid()])
+    .execute(&db.pool)
+    .await?;
+
+    let store =
+        SnapshotStorageDbStore::with_scoped_bucket(db.pool.clone(), Some(BUCKET.to_string()));
+    // Mid-sweep pages (`after.is_some()`) don't re-run expiry.
+    let mid_page = store.list_candidates(10, Some(Uuid::nil()), None).await?;
+    assert!(!mid_page.iter().any(|row| row.id == stale_id.as_uuid()));
+
+    // Wrap (`after = None`) expires the stale row in BUCKET alone.
+    let candidates = store.list_candidates(10, None, None).await?;
+    assert!(candidates.iter().any(|row| row.id == stale_id.as_uuid()));
+    assert!(!candidates.iter().any(|row| row.id == fresh_id.as_uuid()));
+    assert!(
+        !candidates
+            .iter()
+            .any(|row| row.id == other_bucket_id.as_uuid())
+    );
+    Ok(())
 }

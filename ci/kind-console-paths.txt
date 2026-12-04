@@ -32,3 +32,14 @@ space_smoke/services.py
 space_smoke/adapters.py
 space_smoke/capabilities.py
 space_smoke/fixtures.py
+# Test-only Rust files, excluded as in ci/kind-pull-paths.txt, which says why.
+!crates/**/tests/**/*.rs
+!crates/**/tests.rs
+!crates/**/*_tests.rs
+!crates/**/*.snap
+!crates/**/benches/**/*.rs
+!crates/**/*_test_fixture.rs
+!crates/**/*_test_fixtures.rs
+!crates/**/*_test_support.rs
+!crates/l40_api/api/src/controllers/test_fixtures.rs
+!crates/l40_api/api/src/routes/admin/test_fixtures.rs

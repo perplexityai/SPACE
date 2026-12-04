@@ -14,10 +14,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use futures_util::future::join_all;
-use pplx_space_common_core::{
-    host::linux::identities::group_names, host::linux::identities::user_names,
-    host::linux::identities::users,
-};
+use pplx_space_host_layout::{identities::group_names, identities::user_names, identities::users};
 use pplx_space_local_health::LocalHealthServer;
 use pplx_space_node_api_client::node_status_freshness::{
     DEFAULT_NODE_CTL_POLL_INTERVAL, MAX_NODE_CTL_POLL_INTERVAL, NODE_STATUS_OUTBOUND_RECONCILER,
@@ -34,14 +31,16 @@ use pplx_space_node_api_client::proto::{
     SetFacetSyncDisabledResponse, TriggerStateReconciliationRequest,
     TriggerStateReconciliationResponse,
 };
+use pplx_space_node_ctl_store::database::{self, Connection, SharedConnection, Transaction};
+use pplx_space_node_ctl_store::reconciliation_status;
 use pplx_space_node_mgr_client::{
     CacheDiskSchedulingEffect, NetworkPoolStatusReader, NodeManagerGrpcClient,
-    NodeResourceStatusReader,
+    NodeResourceStatusReader, local_manager_request,
 };
 use pplx_space_service_lifecycle::DEFAULT_DRAIN_TIMEOUT;
 use pplx_space_service_mutex::{AcquireOutcome, ServiceMutex};
+use pplx_space_state_reconciliation::ReconcileReason;
 use pplx_space_uds_peer_auth::{LocalRole, UdsPeerAccount, UdsPeerAuthorizer, UdsPeerPrincipal};
-use rusqlite::{Connection, params};
 use serde::Deserialize;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::UnixListenerStream;
@@ -52,14 +51,20 @@ use tracing::Instrument as _;
 mod cluster_reconcile_trigger;
 mod dirty_state;
 mod facets;
+mod firewall_rules;
 #[cfg(feature = "kubernetes")]
-mod kubernetes_controller;
+use pplx_space_node_ctl_kubernetes as kubernetes_controller;
 pub mod metrics;
 mod orphan_inventory;
 mod outbound_retry;
+#[cfg(feature = "test-hooks")]
+pub mod shutdown_events;
+mod twin_metadata_report;
 mod util;
 
 use cluster_reconcile_trigger::{ClusterReconcileTrigger, trigger_request_reason};
+#[cfg(any(test, feature = "test-support"))]
+pub use firewall_rules::serve_firewall_wake_for_test;
 use outbound_retry::{OutboundOutcome, OutboundPass, OutboundRetry};
 
 /// The group node-ctl's clients reach its production socket through.
@@ -158,8 +163,6 @@ const SPACE_INTERNAL_API_ENDPOINT_ENV: &str = "SPACE_INTERNAL_API_ENDPOINT";
 const SPACE_NODE_ID_ENV: &str = "SPACE_NODE_ID";
 const SPACE_NODE_ROLE_ENV: &str = "SPACE_NODE_ROLE";
 const NODE_ID_PATH: &str = "/space/etc/node-id";
-const SKIP_CLUSTER_SYNC_METADATA: &str = "x-space-skip-cluster-sync";
-static NODE_CTL_MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("../../../../../db/node-ctl");
 static CLUSTER_NODE_API_ENDPOINT: OnceLock<Option<String>> = OnceLock::new();
 const ALLOW_NODE_CTL_OBSERVER: &[UdsPeerPrincipal] = &[
     UdsPeerPrincipal::Root,
@@ -183,6 +186,18 @@ const ALLOW_NODE_CTL_OPERATOR: &[UdsPeerPrincipal] = &[
     UdsPeerPrincipal::Root,
     UdsPeerPrincipal::Role(LocalRole::Operator),
 ];
+
+fn peer_authorizer() -> UdsPeerAuthorizer {
+    UdsPeerAuthorizer::new_with_default_local_roles(
+        SERVICE_NAME,
+        [
+            UdsPeerAccount::with_fallback_uid(users::SPACE_NODEAPI.name, users::SPACE_NODEAPI.uid),
+            UdsPeerAccount::with_fallback_uid(users::SPACE_SBXMGR.name, users::SPACE_SBXMGR.uid),
+            UdsPeerAccount::with_fallback_uid(users::SPACE_TMPLMGR.name, users::SPACE_TMPLMGR.uid),
+            UdsPeerAccount::with_fallback_uid(users::SPACE_NODECTL.name, users::SPACE_NODECTL.uid),
+        ],
+    )
+}
 
 fn facet_scope_span_fields(scope: &facets::FacetScope) -> (&'static str, usize) {
     match scope {
@@ -249,16 +264,16 @@ pub enum RunNodeCtlError {
     EmptyNodeId { path: PathBuf },
     #[error("unsupported node role {role:?}; expected cluster, worker, or builder")]
     UnsupportedNodeRole { role: String },
-    #[error("failed to bind the node-ctl health socket: {0}")]
-    HealthSocket(#[source] pplx_space_unix_socket_bind::BindUnixSocketError),
+    #[error("failed to start the node-ctl health server: {0}")]
+    HealthSocket(#[source] pplx_space_local_health::LocalHealthServerError),
     #[error("failed to acquire the node-ctl service mutex: {0}")]
     ServiceMutex(#[source] pplx_space_service_mutex::AcquireError),
     #[error("failed to migrate node-ctl's SQLite database: {0}")]
-    Migrate(#[source] pplx_space_sqlite::SqliteError),
+    Migrate(#[source] pplx_space_node_ctl_store::database::SqliteError),
     #[error("failed to open node-ctl's SQLite database: {0}")]
-    OpenDatabase(#[source] pplx_space_sqlite::SqliteError),
+    OpenDatabase(#[source] pplx_space_node_ctl_store::database::SqliteError),
     #[error("failed to seed reconciliation status rows: {0}")]
-    InitReconciliationStatus(#[source] rusqlite::Error),
+    InitReconciliationStatus(#[source] database::Error),
     #[error("failed to bind the node-ctl socket: {0}")]
     BindSocket(#[source] pplx_space_unix_socket_bind::BindUnixSocketError),
     /// The worker returned before shutdown was requested: a dead per-node loop.
@@ -293,8 +308,27 @@ struct NodeCtlReconciliationConfig {
 struct NodeCtlService {
     tx: mpsc::Sender<WorkItem>,
     cluster_reconcile_trigger: cluster_reconcile_trigger::ClusterReconcileTrigger,
-    db: Arc<Mutex<Connection>>,
+    db: SharedConnection,
     peer_authorizer: UdsPeerAuthorizer,
+    /// Firewall rule delivery, on only for a worker that enables it.
+    firewall_rules: Option<firewall_rules::Wake>,
+}
+
+impl NodeCtlService {
+    fn new(
+        tx: mpsc::Sender<WorkItem>,
+        cluster_reconcile_trigger: ClusterReconcileTrigger,
+        db: SharedConnection,
+        firewall_rules: Option<firewall_rules::Wake>,
+    ) -> Self {
+        Self {
+            tx,
+            cluster_reconcile_trigger,
+            db,
+            peer_authorizer: peer_authorizer(),
+            firewall_rules,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -411,7 +445,7 @@ struct SchedulingSnapshot {
 }
 
 struct NodeCtlWorker {
-    db: Arc<Mutex<Connection>>,
+    db: SharedConnection,
     node_id: String,
     node_role: Option<NodeRole>,
     /// The resolved reconciliation poll, as `spawn_poll_loop` runs it.
@@ -475,8 +509,8 @@ impl OutboundPublisher for ClusterApiPublisher {
 }
 
 /// The node's Kubernetes object reconciles: template-presence node metadata,
-/// network-slot status capacity, the SSD placement labels and the host-CPU
-/// label. They ride the template-inventory publication (see
+/// network-slot status capacity, the SSD placement labels, the host-CPU
+/// label and the environment labels. They ride the template-inventory publication (see
 /// `NodeCtlWorker::run_outbound_sync`). A trait so a test can stand in for the
 /// Kubernetes controller.
 #[tonic::async_trait]
@@ -515,7 +549,29 @@ impl NodeObjectReconciles for kubernetes_controller::Controller {
         if let Err(error) = self.reconcile_host_cpu().await {
             tracing::warn!(%error, "local Kubernetes host-cpu reconcile failed");
         }
+        if let Err(error) = self.reconcile_environment_labels().await {
+            tracing::warn!(%error, "local Kubernetes environment-label reconcile failed");
+        }
     }
+}
+
+/// The node-status facet's bounded read
+/// (`facets::execution_inventory::collect`): `None` when it's unavailable.
+#[cfg(feature = "kubernetes")]
+fn read_execution_inventory() -> futures_util::future::BoxFuture<
+    'static,
+    Option<pplx_space_execution_common::proto::NodeExecutionInventory>,
+> {
+    Box::pin(async {
+        match facets::execution_inventory::collect(None).await {
+            Some(facets::execution_inventory::CollectedExecutionInventory::Complete(inventory)) => {
+                Some(inventory)
+            }
+            Some(facets::execution_inventory::CollectedExecutionInventory::Unavailable) | None => {
+                None
+            }
+        }
+    })
 }
 
 #[derive(Debug, Default)]
@@ -597,17 +653,14 @@ pub async fn run(
     );
     health_server.mark_starting();
 
-    pplx_space_sqlite::migrate("node-ctl", &cli.db_path, &NODE_CTL_MIGRATOR)
+    pplx_space_node_ctl_store::database::migrate(&cli.db_path)
         .await
         .map_err(RunNodeCtlError::Migrate)?;
-    let db = pplx_space_sqlite::open_rusqlite(
-        &cli.db_path,
-        pplx_space_sqlite::RusqliteOpenOptions::default(),
-    )
-    .map_err(RunNodeCtlError::OpenDatabase)?;
+    let db = pplx_space_node_ctl_store::database::open(&cli.db_path)
+        .map_err(RunNodeCtlError::OpenDatabase)?;
     init_reconciliation_status(&db, poll_interval_secs)
         .map_err(RunNodeCtlError::InitReconciliationStatus)?;
-    let db = Arc::new(Mutex::new(db));
+    let db = SharedConnection::new(db);
 
     let (tx, rx) = mpsc::channel(WORK_QUEUE_CAPACITY);
     let cluster_reconcile_trigger = ClusterReconcileTrigger::new(tx.clone(), &node_id);
@@ -618,6 +671,7 @@ pub async fn run(
     let kubernetes_controller = match kubernetes_controller::Controller::from_env(
         shutdown_token.child_token(),
         resource_status_reader.clone(),
+        read_execution_inventory,
     )
     .await
     {
@@ -627,6 +681,7 @@ pub async fn run(
             None
         }
     };
+    let node_manager = pplx_space_node_mgr_client::lazy();
     let worker = NodeCtlWorker {
         db: db.clone(),
         node_id: node_id.clone(),
@@ -635,7 +690,7 @@ pub async fn run(
         cluster_reconcile_trigger: cluster_reconcile_trigger.clone(),
         resource_status_reader,
         network_pool_status_reader,
-        node_manager: pplx_space_node_mgr_client::lazy(),
+        node_manager: node_manager.clone(),
         orphan_inventory: Box::new(orphan_inventory::Observer::default()),
         runtime_provisioning: Arc::default(),
         #[cfg(feature = "kubernetes")]
@@ -658,6 +713,13 @@ pub async fn run(
         ),
     )
     .map_err(RunNodeCtlError::BindSocket)?;
+    // Started after the last early return, so `stop` below always runs.
+    let mut firewall_rules = firewall_rules::Delivery::start(
+        &pplx_space_env_vars::ProcessEnvironment,
+        node_role,
+        &node_id,
+        node_manager,
+    );
     tracing::info!(
         socket_path = %cli.socket_path.display(),
         db_path = %cli.db_path.display(),
@@ -680,36 +742,19 @@ pub async fn run(
         .layer(pplx_space_grpc_rate_limiter::conservative_uds_grpc_rate_limiter_layer(SERVICE_NAME))
         .layer(pplx_space_grpc_server::grpc_trace_layer())
         .add_service(health_service)
-        .add_service(NodeCtlServer::new(NodeCtlService {
+        .add_service(NodeCtlServer::new(NodeCtlService::new(
             tx,
             cluster_reconcile_trigger,
             db,
-            peer_authorizer: UdsPeerAuthorizer::new_with_default_local_roles(
-                SERVICE_NAME,
-                [
-                    UdsPeerAccount::with_fallback_uid(
-                        users::SPACE_NODEAPI.name,
-                        users::SPACE_NODEAPI.uid,
-                    ),
-                    UdsPeerAccount::with_fallback_uid(
-                        users::SPACE_SBXMGR.name,
-                        users::SPACE_SBXMGR.uid,
-                    ),
-                    UdsPeerAccount::with_fallback_uid(
-                        users::SPACE_TMPLMGR.name,
-                        users::SPACE_TMPLMGR.uid,
-                    ),
-                    UdsPeerAccount::with_fallback_uid(
-                        users::SPACE_NODECTL.name,
-                        users::SPACE_NODECTL.uid,
-                    ),
-                ],
-            ),
-        }))
+            firewall_rules.wake(),
+        )))
         .serve_with_incoming_shutdown(UnixListenerStream::new(listener), shutdown);
 
+    // Records when the flock is released, for the handoff test.
+    #[cfg(feature = "test-hooks")]
+    let service_mutex = shutdown_events::ObservedServiceMutex::new(service_mutex);
     let mut service_mutex = Some(service_mutex);
-    tokio::select! {
+    let outcome = tokio::select! {
         result = server => {
             shutdown_token.cancel();
             if let Err(error) = result {
@@ -740,17 +785,30 @@ pub async fn run(
                         .hard_exit(1, "node-ctl worker did not stop within the drain budget");
                 }
             }
+            Ok(())
+        }
+        // Only a panic ends it: fail as a server error does, for the same reason.
+        ended = firewall_rules.ended() => {
+            shutdown_token.cancel();
+            tracing::error!(?ended, "node-ctl firewall rules delivery ended");
+            service_mutex
+                .take()
+                .expect("service mutex held until shutdown")
+                .hard_exit(1, "node-ctl firewall rules delivery ended unexpectedly");
         }
         result = &mut worker_task => {
             let shutting_down = shutdown_token.is_cancelled();
             shutdown_token.cancel();
             match result {
-                Ok(()) if shutting_down => {}
-                Ok(()) => return Err(RunNodeCtlError::WorkerExited),
-                Err(error) => return Err(RunNodeCtlError::WorkerTaskFailed(error)),
+                Ok(()) if shutting_down => Ok(()),
+                Ok(()) => Err(RunNodeCtlError::WorkerExited),
+                Err(error) => Err(RunNodeCtlError::WorkerTaskFailed(error)),
             }
         }
-    }
+    };
+    // Stopped before ownership is released, so no hop runs beside a successor.
+    firewall_rules.stop().await;
+    outcome?;
 
     health_server.join().await;
     drop(service_mutex.take());
@@ -824,7 +882,7 @@ fn non_empty(value: &str) -> Option<String> {
     (!value.is_empty()).then(|| value.to_string())
 }
 
-fn init_reconciliation_status(conn: &Connection, poll_interval_secs: u64) -> rusqlite::Result<()> {
+fn init_reconciliation_status(conn: &Connection, poll_interval_secs: u64) -> database::Result<()> {
     let now = now_secs();
     for name in [
         NETWORK_POLICY_RECONCILER,
@@ -838,21 +896,7 @@ fn init_reconciliation_status(conn: &Connection, poll_interval_secs: u64) -> rus
         TEMPLATE_INVENTORY_OUTBOUND_RECONCILER,
         NODE_STATUS_OUTBOUND_RECONCILER,
     ] {
-        conn.execute(
-            "INSERT INTO reconciliation_status
-                 (name, poll_interval_secs, next_due_at, running, updated_at)
-             VALUES (?1, ?2, ?3, 0, ?3)
-             ON CONFLICT(name) DO UPDATE
-             SET poll_interval_secs = excluded.poll_interval_secs,
-                 next_due_at = CASE
-                     WHEN reconciliation_status.running != 0
-                     THEN ?3
-                     ELSE reconciliation_status.next_due_at
-                 END,
-                 running = 0,
-                 updated_at = ?3",
-            params![name, poll_interval_secs.cast_signed(), now],
-        )?;
+        reconciliation_status::register(conn, name, poll_interval_secs.cast_signed(), now)?;
     }
     Ok(())
 }
@@ -1066,6 +1110,11 @@ impl NodeCtl for NodeCtlService {
             ALLOW_NODE_CTL_REFRESH,
         )?;
         let reason = trigger_request_reason(request.into_inner());
+        if let Some(firewall_rules) = &self.firewall_rules
+            && reason.includes(ReconcileReason::FirewallRulesChanged)
+        {
+            firewall_rules.wake();
+        }
         self.cluster_reconcile_trigger.trigger(reason).await?;
         Ok(Response::new(TriggerStateReconciliationResponse {}))
     }
@@ -1091,11 +1140,11 @@ impl NodeCtl for NodeCtlService {
         }
         facets::validate_refs(&refs).map_err(Status::invalid_argument)?;
         {
-            let mut db = self
+            let db = self
                 .db
                 .lock()
                 .map_err(|_poisoned| Status::internal("node-ctl database lock poisoned"))?;
-            dirty_state::mark_refs(&mut db, &refs)
+            dirty_state::mark_refs(&db, &refs)
                 .map_err(|error| Status::internal(format!("mark facet dirty: {error}")))?;
         }
         match self.tx.try_send(WorkItem::SyncDirty) {
@@ -1679,12 +1728,12 @@ impl NodeCtlWorker {
         outcome
     }
 
-    fn mark_next_due(&self, next_due_at: i64) -> rusqlite::Result<()> {
-        let mut db = self
+    fn mark_next_due(&self, next_due_at: i64) -> database::Result<()> {
+        let db = self
             .db
             .lock()
-            .map_err(|_poisoned| rusqlite::Error::InvalidQuery)?;
-        let tx = db.transaction()?;
+            .map_err(|_poisoned| database::Error::invalid_query())?;
+        let tx = Transaction::deferred(&db)?;
         for name in [
             NETWORK_POLICY_RECONCILER,
             SANDBOX_DESIRED_STATE_RECONCILER,
@@ -1697,13 +1746,7 @@ impl NodeCtlWorker {
             TEMPLATE_INVENTORY_OUTBOUND_RECONCILER,
             NODE_STATUS_OUTBOUND_RECONCILER,
         ] {
-            tx.execute(
-                "UPDATE reconciliation_status
-                 SET next_due_at = ?1,
-                     updated_at = ?2
-                 WHERE name = ?3",
-                params![next_due_at, now_secs(), name],
-            )?;
+            reconciliation_status::set_next_due(&tx, name, next_due_at, now_secs())?;
         }
         tx.commit()
     }
@@ -1720,7 +1763,7 @@ impl NodeCtlWorker {
             network_slots_total: scheduling.total,
             network_slots_leased: scheduling.leased,
             network_pool_max_slots: scheduling.max_slots,
-            node_ctl: Some(self.node_ctl_status_for_publish()),
+            node_ctl: Some(self.node_ctl_status_for_publish(twin_metadata_report::read().await)),
         })
     }
 
@@ -1892,7 +1935,9 @@ impl NodeCtlWorker {
         }
     }
 
-    fn node_ctl_status_for_publish(&self) -> NodeCtlStatus {
+    /// `reads_twin_metadata` is this node's template-manager's own report
+    /// ([`twin_metadata_report::read`]), carried in every outcome.
+    fn node_ctl_status_for_publish(&self, reads_twin_metadata: Option<bool>) -> NodeCtlStatus {
         let reconciliations = match read_reconciliation_statuses(&self.db) {
             Ok(reconciliations) => reconciliations,
             Err(error) => {
@@ -1902,6 +1947,7 @@ impl NodeCtlWorker {
                     error: Some(format!("read reconciliation status failed: {error}")),
                     reconciliations: Vec::new(),
                     sync_overrides: Vec::new(),
+                    reads_twin_metadata,
                 };
             }
         };
@@ -1914,6 +1960,7 @@ impl NodeCtlWorker {
                     error: Some(format!("read sync overrides failed: {error}")),
                     reconciliations: Vec::new(),
                     sync_overrides: Vec::new(),
+                    reads_twin_metadata,
                 };
             }
         };
@@ -1922,24 +1969,17 @@ impl NodeCtlWorker {
             error: None,
             reconciliations,
             sync_overrides,
+            reads_twin_metadata,
         }
     }
 
-    fn mark_reconcile_started_for(&self, name: &str) -> rusqlite::Result<()> {
+    fn mark_reconcile_started_for(&self, name: &str) -> database::Result<()> {
         let now = now_secs();
         let db = self
             .db
             .lock()
-            .map_err(|_poisoned| rusqlite::Error::InvalidQuery)?;
-        db.execute(
-            "UPDATE reconciliation_status
-             SET last_started_at = ?1,
-                 running = 1,
-                 updated_at = ?1
-             WHERE name = ?2",
-            params![now, name],
-        )?;
-        Ok(())
+            .map_err(|_poisoned| database::Error::invalid_query())?;
+        reconciliation_status::mark_started(&db, name, now)
     }
 
     async fn claim_cluster_reconcile_refs(&self) -> Option<ClusterReconcileClaim> {
@@ -2093,79 +2133,53 @@ impl NodeCtlWorker {
         name: &str,
         stats: &ReconcileStats,
         error: Option<&str>,
-    ) -> rusqlite::Result<()> {
+    ) -> database::Result<()> {
         let now = now_secs();
         let success = error.is_none();
         let db = self
             .db
             .lock()
-            .map_err(|_poisoned| rusqlite::Error::InvalidQuery)?;
-        db.execute(
-            "UPDATE reconciliation_status
-             SET last_completed_at = ?1,
-                 last_success_at = CASE WHEN ?2 != 0 THEN ?1 ELSE last_success_at END,
-                 running = 0,
-                 templates_seen = ?3,
-                 sandboxes_seen = ?4,
-                 templates_applied = ?5,
-                 sandboxes_applied = ?6,
-                 last_error = ?7,
-                 updated_at = ?1
-             WHERE name = ?8",
-            params![
-                now,
-                i64::from(success),
-                stats.templates_seen.cast_signed(),
-                stats.sandboxes_seen.cast_signed(),
-                stats.templates_applied.cast_signed(),
-                stats.sandboxes_applied.cast_signed(),
-                error.unwrap_or(""),
-                name,
-            ],
-        )?;
-        Ok(())
+            .map_err(|_poisoned| database::Error::invalid_query())?;
+        reconciliation_status::mark_finished(
+            &db,
+            name,
+            &reconciliation_status::FinishedRun {
+                completed_at: now,
+                success,
+                templates_seen: stats.templates_seen.cast_signed(),
+                sandboxes_seen: stats.sandboxes_seen.cast_signed(),
+                templates_applied: stats.templates_applied.cast_signed(),
+                sandboxes_applied: stats.sandboxes_applied.cast_signed(),
+                last_error: error.unwrap_or(""),
+            },
+        )
     }
 }
 
 fn read_reconciliation_statuses(
-    db: &Arc<Mutex<Connection>>,
-) -> rusqlite::Result<Vec<ReconciliationStatus>> {
+    db: &SharedConnection,
+) -> database::Result<Vec<ReconciliationStatus>> {
     let db = db
         .lock()
-        .map_err(|_poisoned| rusqlite::Error::InvalidQuery)?;
-    let mut stmt = db.prepare(
-        "SELECT name,
-                poll_interval_secs,
-                last_started_at,
-                last_completed_at,
-                last_success_at,
-                next_due_at,
-                running,
-                templates_seen,
-                sandboxes_seen,
-                templates_applied,
-                sandboxes_applied,
-                last_error
-         FROM reconciliation_status
-         ORDER BY name ASC",
-    )?;
-    let rows = stmt.query_map([], |row| {
-        Ok(ReconciliationStatus {
-            name: row.get(0)?,
-            poll_interval_secs: i64_to_u64(row.get(1)?),
-            last_started_at_unix_secs: i64_to_u64(row.get(2)?),
-            last_completed_at_unix_secs: i64_to_u64(row.get(3)?),
-            last_success_at_unix_secs: i64_to_u64(row.get(4)?),
-            next_due_at_unix_secs: i64_to_u64(row.get(5)?),
-            running: row.get::<_, i64>(6)? != 0,
-            templates_seen: i64_to_u64(row.get(7)?),
-            sandboxes_seen: i64_to_u64(row.get(8)?),
-            templates_applied: i64_to_u64(row.get(9)?),
-            sandboxes_applied: i64_to_u64(row.get(10)?),
-            last_error: row.get(11)?,
+        .map_err(|_poisoned| database::Error::invalid_query())?;
+    let rows = reconciliation_status::list(&db)?;
+    Ok(rows
+        .into_iter()
+        .map(|row| ReconciliationStatus {
+            name: row.name,
+            poll_interval_secs: i64_to_u64(row.poll_interval_secs),
+            last_started_at_unix_secs: i64_to_u64(row.last_started_at),
+            last_completed_at_unix_secs: i64_to_u64(row.last_completed_at),
+            last_success_at_unix_secs: i64_to_u64(row.last_success_at),
+            next_due_at_unix_secs: i64_to_u64(row.next_due_at),
+            running: row.running,
+            templates_seen: i64_to_u64(row.templates_seen),
+            sandboxes_seen: i64_to_u64(row.sandboxes_seen),
+            templates_applied: i64_to_u64(row.templates_applied),
+            sandboxes_applied: i64_to_u64(row.sandboxes_applied),
+            last_error: row.last_error,
         })
-    })?;
-    rows.collect()
+        .collect())
 }
 
 fn group_refs(refs: Vec<dirty_state::FacetRef>) -> BTreeMap<facets::FacetKind, facets::FacetScope> {
@@ -2220,7 +2234,7 @@ fn claimed_ref_sandbox_id(reference: &ProtoFacetRef) -> Option<String> {
         facet_ref::Element::Template(_) => return None,
     };
     sandbox_id
-        .parse::<pplx_space_common_core::types::SandboxId>()
+        .parse::<pplx_space_sandbox_model::SandboxId>()
         .ok()
         .map(|sandbox_id| sandbox_id.to_string())
 }
@@ -2514,17 +2528,6 @@ async fn build_cluster_api_client(
         ClusterApiClient::new(pplx_space_common_grpc::trace_grpc_client_transport(channel))
     };
     Ok(client)
-}
-
-fn local_manager_request<T>(message: T, sync_cluster: bool) -> Request<T> {
-    let mut request = Request::new(message);
-    if !sync_cluster {
-        request.metadata_mut().insert(
-            SKIP_CLUSTER_SYNC_METADATA,
-            "true".parse().expect("static metadata value must parse"),
-        );
-    }
-    request
 }
 
 #[cfg(test)]

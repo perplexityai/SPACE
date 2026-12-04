@@ -3,9 +3,9 @@
 
 use super::*;
 use crate::db::TemplateCachePartition;
-use pplx_space_common_core::types::{
-    Arch, EnvironmentReference, ExecutionMetadata, TemplateManifest,
-};
+use pplx_space_cpu_arch::Arch;
+use pplx_space_execution_spec::{EnvironmentReference, ExecutionMetadata};
+use pplx_space_template_manifest::TemplateManifest;
 
 const NAME: &str = "seed";
 
@@ -14,7 +14,7 @@ fn hash() -> String {
 }
 
 fn initial() -> EnvironmentReference {
-    pplx_space_node_runtime_core::catalog::initial_environment_reference()
+    pplx_space_execution_catalog::catalog::initial_environment_reference()
 }
 
 fn twin_environment() -> EnvironmentReference {
@@ -25,7 +25,31 @@ fn twin() -> TemplateCachePartition {
     TemplateCachePartition::Environment(twin_environment())
 }
 
-fn insert_bound_build(conn: &rusqlite::Connection, environment: EnvironmentReference) {
+fn insert_bound_build(conn: &crate::db::Connection, environment: EnvironmentReference) {
+    let cache_partition =
+        pplx_space_execution_catalog::catalog::template_cache_partition(Some(environment));
+    upsert_bound_build_in(conn, environment, cache_partition);
+    crate::db::upsert_snapshot(
+        conn,
+        crate::db::SnapshotKey {
+            name: NAME,
+            content_hash: &hash(),
+            cache_partition,
+            vcpu: 2,
+            memory_mib: 1024,
+        },
+        &cache_partition.to_string(),
+    )
+    .unwrap();
+}
+
+/// Records the build bound to `environment` in `cache_partition`, without a
+/// base snapshot.
+fn upsert_bound_build_in(
+    conn: &crate::db::Connection,
+    environment: EnvironmentReference,
+    cache_partition: TemplateCachePartition,
+) {
     let mut manifest = TemplateManifest {
         runtime: "fc".to_string(),
         arch: "x86_64".to_string(),
@@ -35,8 +59,6 @@ fn insert_bound_build(conn: &rusqlite::Connection, environment: EnvironmentRefer
         ExecutionMetadata::initial_firecracker(Arch::X86_64, vec![]).with_environment(environment),
     );
     let hash = hash();
-    let cache_partition =
-        pplx_space_node_runtime_core::catalog::template_cache_partition(Some(environment));
     crate::db::upsert_build(
         conn,
         &crate::db::BuildUpsert {
@@ -50,18 +72,6 @@ fn insert_bound_build(conn: &rusqlite::Connection, environment: EnvironmentRefer
             artifact_size_bytes: 1,
             state: "ready",
         },
-    )
-    .unwrap();
-    crate::db::upsert_snapshot(
-        conn,
-        crate::db::SnapshotKey {
-            name: NAME,
-            content_hash: &hash,
-            cache_partition,
-            vcpu: 2,
-            memory_mib: 1024,
-        },
-        &cache_partition.to_string(),
     )
     .unwrap();
 }
@@ -87,6 +97,7 @@ fn lookup(environment: Option<EnvironmentReference>) -> Request<crate::proto::Ge
         vcpu: Some(2),
         memory_mib: Some(1024),
         cached_only: false,
+        environment_required: false,
     })
 }
 
@@ -140,24 +151,11 @@ async fn get_template_resolves_each_environment_build_of_one_rootfs(
 #[tokio::test]
 async fn a_lookup_touches_only_the_build_it_serves() {
     let (_root, service) = twin_fixture();
-    let last_used = |partition: TemplateCachePartition| -> String {
-        service
-            .db
-            .lock()
-            .unwrap()
-            .query_row(
-                "SELECT last_used_at FROM template_builds WHERE cache_partition = ?1",
-                [partition.key()],
-                |row| row.get(0),
-            )
-            .unwrap()
+    let last_used = |partition: TemplateCachePartition| {
+        crate::db::last_used_at_for_test(&service.db.lock().unwrap(), NAME, &hash(), partition)
     };
-    service
-        .db
-        .lock()
-        .unwrap()
-        .execute("UPDATE template_builds SET last_used_at = '0'", [])
-        .unwrap();
+    // Plant 1, not 0: `last_used_at_for_test` reads an unparseable value as 0.
+    crate::db::set_last_used_at_for_test(&service.db.lock().unwrap(), NAME, &hash(), 1).unwrap();
     let mut request = lookup(Some(twin_environment()));
     // Without snapshot dimensions, the lookup also reads the template's
     // base-snapshot policy.
@@ -172,8 +170,8 @@ async fn a_lookup_touches_only_the_build_it_serves() {
         .await
         .unwrap();
 
-    assert_eq!(last_used(TemplateCachePartition::Legacy), "0");
-    assert_ne!(last_used(twin()), "0");
+    assert_eq!(last_used(TemplateCachePartition::Legacy), 1);
+    assert!(last_used(twin()) > 1);
 }
 
 #[tokio::test]
@@ -218,6 +216,7 @@ async fn an_uncached_digest_pulls_without_a_partition_selector() {
                     hash: hash(),
                     storage_uris: vec![],
                     visibility: pplx_space_node_api_client::proto::TemplateVisibility::Generic,
+                    environment: None,
                 })
             },
             async |_, _, _| {
@@ -424,7 +423,7 @@ fn base_snapshot_capture_boots_a_twin_under_its_environment() {
         &hash(),
         TemplateCachePartition::Legacy,
         Some(4),
-        pplx_space_common_core::types::RuntimeKind::Firecracker,
+        pplx_space_execution_spec::RuntimeKind::Firecracker,
     );
     assert_eq!(legacy.environment, None);
     assert_eq!(legacy.template, NAME);
@@ -435,7 +434,7 @@ fn base_snapshot_capture_boots_a_twin_under_its_environment() {
         &hash(),
         twin(),
         Some(4),
-        pplx_space_common_core::types::RuntimeKind::Firecracker,
+        pplx_space_execution_spec::RuntimeKind::Firecracker,
     );
     let input = twin
         .environment
@@ -628,7 +627,7 @@ fn imports_target_the_partition_their_manifest_binds() {
 
     // A manifest without execution metadata takes the header metadata's
     // binding, which registration copies into it.
-    let mut metadata = pplx_space_common_core::types::TemplateMetadata::default();
+    let mut metadata = pplx_space_template_manifest::TemplateMetadata::default();
     metadata.set_execution_metadata(
         ExecutionMetadata::initial_firecracker(Arch::X86_64, vec![])
             .with_environment(twin_environment()),
@@ -654,13 +653,8 @@ async fn base_snapshot_reconcile_resolves_an_adopted_legacy_build() {
     {
         let conn = service.db.lock().unwrap();
         crate::db::delete_build(&conn, NAME, &hash(), TemplateCachePartition::Legacy).unwrap();
-        conn.execute("DELETE FROM template_snapshots WHERE name = ?1", [NAME])
-            .unwrap();
-        conn.execute(
-            "UPDATE template_builds SET cache_partition = '' WHERE name = ?1",
-            [NAME],
-        )
-        .unwrap();
+        crate::db::delete_build(&conn, NAME, &hash(), twin()).unwrap();
+        upsert_bound_build_in(&conn, twin_environment(), TemplateCachePartition::Legacy);
     }
     let service = service.without_sbx_connect_retries();
 
@@ -750,25 +744,12 @@ async fn a_deferred_partition_reconcile_leaves_the_build_s_lru_clock_alone() {
     let (root, service) = twin_fixture();
     let service = service.without_sbx_connect_retries();
     let reset = || {
-        service
-            .db
-            .lock()
-            .unwrap()
-            .execute("UPDATE template_builds SET last_used_at = '0'", [])
+        // Plant 1, not 0: `last_used_at_for_test` reads an unparseable value as 0.
+        crate::db::set_last_used_at_for_test(&service.db.lock().unwrap(), NAME, &hash(), 1)
             .unwrap();
     };
-    let last_used = || -> String {
-        service
-            .db
-            .lock()
-            .unwrap()
-            .query_row(
-                "SELECT last_used_at FROM template_builds WHERE cache_partition = ?1",
-                [twin().key()],
-                |row| row.get(0),
-            )
-            .unwrap()
-    };
+    let last_used =
+        || crate::db::last_used_at_for_test(&service.db.lock().unwrap(), NAME, &hash(), twin());
 
     reset();
     // The capture starts, touching its build, and stops at its rootfs check:
@@ -779,7 +760,7 @@ async fn a_deferred_partition_reconcile_leaves_the_build_s_lru_clock_alone() {
     let error = started.outcome.error.unwrap_or_default();
     assert!(error.contains("template rootfs not found"), "{error}");
     assert!(error.contains(&*root.path().to_string_lossy()), "{error}");
-    assert_ne!(last_used(), "0");
+    assert!(last_used() > 1);
 
     reset();
     let deferred = service
@@ -787,7 +768,7 @@ async fn a_deferred_partition_reconcile_leaves_the_build_s_lru_clock_alone() {
         .await;
     let error = deferred.outcome.error.unwrap_or_default();
     assert!(error.contains("retry deferred"), "{error}");
-    assert_eq!(last_used(), "0");
+    assert_eq!(last_used(), 1);
 }
 
 fn cached_only_lookup() -> Request<crate::proto::GetTemplateRequest> {
@@ -799,7 +780,7 @@ fn cached_only_lookup() -> Request<crate::proto::GetTemplateRequest> {
     request
 }
 
-/// A delta-transfer base comes from a ready catalog row, never from a build
+/// A `cached_only` answer comes from a ready catalog row, never from a build
 /// dir that merely exists. A rowless partial legacy dir next to a verified
 /// twin resolves to the twin; alone, it's NOT_FOUND, and nothing is pulled.
 #[tokio::test]
@@ -878,4 +859,303 @@ async fn a_cached_only_lookup_takes_an_exact_digest_and_no_org(
         .await
         .unwrap_err();
     assert_eq!(status.code(), tonic::Code::InvalidArgument, "{status}");
+}
+
+/// A lookup that requires `environment`'s build, as sandbox-manager sends for
+/// a Kubernetes pod the environment placement gate requires it for.
+fn required_lookup(environment: EnvironmentReference) -> Request<crate::proto::GetTemplateRequest> {
+    let mut request = lookup(Some(environment));
+    request.get_mut().environment_required = true;
+    request
+}
+
+/// [`required_lookup`] on the path whose release resolution and pull the test
+/// supplies: a tenant lookup resolves its release before reading the cache.
+fn resolved_required_lookup(
+    environment: EnvironmentReference,
+) -> Request<crate::proto::GetTemplateRequest> {
+    let mut request = required_lookup(environment);
+    request.get_mut().caller_org_id = Some(OrgId::new().to_string());
+    request
+}
+
+fn generic_release() -> crate::volume::ResolvedRelease {
+    crate::volume::ResolvedRelease {
+        hash: hash(),
+        storage_uris: vec![],
+        visibility: pplx_space_node_api_client::proto::TemplateVisibility::Generic,
+        environment: None,
+    }
+}
+
+/// A fixture holding only the legacy build of the digest.
+fn legacy_only_fixture() -> (tempfile::TempDir, TemplateManagerService) {
+    let root = tempfile::tempdir().unwrap();
+    let conn = crate::db::test_conn();
+    insert_bound_build(&conn, initial());
+    let service = TemplateManagerService::new_with_template_root(conn, root.path()).unwrap();
+    (root, service)
+}
+
+/// A required lookup answers with the required environment's build of the
+/// digest, from whichever builds the node holds.
+#[rstest::rstest]
+#[case::twin(twin_environment(), twin())]
+#[case::initial(initial(), TemplateCachePartition::Legacy)]
+#[tokio::test]
+async fn a_required_lookup_answers_with_the_environment_s_own_build(
+    #[case] required: EnvironmentReference,
+    #[case] partition: TemplateCachePartition,
+) {
+    let (root, service) = twin_fixture();
+    let response = service
+        .get_template_resolving(
+            required_lookup(required),
+            async |_, _, _, _| panic!("cached exact digests resolve offline"),
+            async |_, _, _| panic!("cached builds are not pulled"),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(
+        response.template_dir,
+        root.path()
+            .join(NAME)
+            .join(partition.build_dir_name(&hash()))
+            .to_string_lossy()
+    );
+    assert_eq!(
+        response.template.unwrap().environment,
+        Some(required.to_string())
+    );
+}
+
+/// Unlike a preference, which falls back to the legacy build, a required
+/// lookup of a digest the node holds only under another environment pulls
+/// the release, which lands in the required environment's partition here.
+#[tokio::test]
+async fn a_required_lookup_pulls_the_environment_s_build_of_a_digest_held_under_another() {
+    let (root, service) = legacy_only_fixture();
+    let materialized = std::cell::Cell::new(false);
+    let response = service
+        .get_template_resolving(
+            resolved_required_lookup(twin_environment()),
+            async |_, _, _, _| Ok(generic_release()),
+            async |spec, _, _| {
+                assert_eq!(spec.required, Some(twin()), "the pull knows the partition");
+                assert_eq!(
+                    spec.environment,
+                    Some(twin_environment()),
+                    "the pull resolves the release bound to the required environment"
+                );
+                insert_bound_build(&service.db.lock().unwrap(), twin_environment());
+                materialized.set(true);
+                crate::volume::PullOutcome::Materialized
+            },
+        )
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(materialized.get(), "the legacy build must not answer");
+    assert_eq!(
+        response.template_dir,
+        root.path()
+            .join(NAME)
+            .join(twin().build_dir_name(&hash()))
+            .to_string_lossy()
+    );
+}
+
+/// A release that doesn't land in the required partition leaves the lookup
+/// unanswered, rather than answered with the build that's there.
+#[tokio::test]
+async fn a_required_lookup_whose_release_lands_elsewhere_is_not_found() {
+    let (_root, service) = legacy_only_fixture();
+    let error = service
+        .get_template_resolving(
+            resolved_required_lookup(twin_environment()),
+            async |_, _, _, _| Ok(generic_release()),
+            // The release is the legacy build the node already holds.
+            async |_, _, _| crate::volume::PullOutcome::Materialized,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::NotFound, "{error}");
+}
+
+/// The path sandbox-manager's creates take, an exact digest with no caller
+/// org, resolves the release inside the puller, which is told the partition
+/// too.
+#[tokio::test]
+async fn a_required_lookup_on_the_default_path_pulls_rather_than_answer_with_the_legacy_build() {
+    let (root, service) = legacy_only_fixture();
+    let pulled = std::cell::Cell::new(false);
+    let response = service
+        .get_template_with(
+            required_lookup(twin_environment()),
+            async |_, _, _, _| panic!("exact digests aren't resolved before the cache"),
+            async |_, _, _| panic!("the default path pulls through the puller"),
+            async |spec, _| {
+                assert_eq!(spec.required, Some(twin()), "the pull knows the partition");
+                assert_eq!(
+                    spec.environment,
+                    Some(twin_environment()),
+                    "the pull resolves the release bound to the required environment"
+                );
+                insert_bound_build(&service.db.lock().unwrap(), twin_environment());
+                pulled.set(true);
+                crate::volume::PullOutcome::Materialized
+            },
+        )
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(pulled.get(), "the legacy build must not answer");
+    assert_eq!(
+        response.template_dir,
+        root.path()
+            .join(NAME)
+            .join(twin().build_dir_name(&hash()))
+            .to_string_lossy()
+    );
+}
+
+/// A legacy row bound to the required environment, as startup recovery
+/// adopts a legacy-layout build in place, is that environment's build.
+#[tokio::test]
+async fn a_required_lookup_answers_with_an_adopted_legacy_build_bound_to_it() {
+    let (root, service) = twin_fixture();
+    {
+        let conn = service.db.lock().unwrap();
+        crate::db::delete_build(&conn, NAME, &hash(), TemplateCachePartition::Legacy).unwrap();
+        crate::db::delete_build(&conn, NAME, &hash(), twin()).unwrap();
+        upsert_bound_build_in(&conn, twin_environment(), TemplateCachePartition::Legacy);
+    }
+    let mut request = required_lookup(twin_environment());
+    request.get_mut().vcpu = None;
+    request.get_mut().memory_mib = None;
+    let response = service
+        .get_template_resolving(
+            request,
+            async |_, _, _, _| panic!("cached exact digests resolve offline"),
+            async |_, _, _| panic!("cached builds are not pulled"),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(
+        response.template_dir,
+        root.path().join(NAME).join(hash()).to_string_lossy()
+    );
+    assert_eq!(
+        response.template.unwrap().environment,
+        Some(twin_environment().to_string())
+    );
+}
+
+#[tokio::test]
+async fn a_required_lookup_needs_an_environment_and_an_exact_digest_and_isn_t_cached_only() {
+    let (_root, service) = twin_fixture();
+    let without_environment = {
+        let mut request = lookup(None);
+        request.get_mut().environment_required = true;
+        request
+    };
+    let without_digest = {
+        let mut request = required_lookup(twin_environment());
+        request.get_mut().template.as_mut().unwrap().content_hash = None;
+        request
+    };
+    let cached_only = {
+        let mut request = required_lookup(twin_environment());
+        request.get_mut().cached_only = true;
+        request.get_mut().vcpu = None;
+        request.get_mut().memory_mib = None;
+        request
+    };
+    for (name, request) in [
+        ("without environment", without_environment),
+        ("without digest", without_digest),
+        ("cached only", cached_only),
+    ] {
+        let error = service
+            .get_template_resolving(
+                request,
+                async |_, _, _, _| panic!("{name}: refused before resolution"),
+                async |_, _, _| panic!("{name}: refused before any pull"),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.code(),
+            tonic::Code::InvalidArgument,
+            "{name}: {error}"
+        );
+    }
+}
+
+/// A required lookup's base-snapshot policy read takes the template's
+/// settings by name and resolves no build, so another environment's build of
+/// the digest isn't touched and kept from eviction by lookups it doesn't
+/// serve.
+#[tokio::test]
+async fn a_required_lookup_touches_no_other_environment_s_build() {
+    let (_root, service) = legacy_only_fixture();
+    let legacy_last_used = || {
+        crate::db::last_used_at_for_test(
+            &service.db.lock().unwrap(),
+            NAME,
+            &hash(),
+            TemplateCachePartition::Legacy,
+        )
+    };
+    // Plant 1, not 0: `last_used_at_for_test` reads an unparseable value as 0.
+    crate::db::set_last_used_at_for_test(&service.db.lock().unwrap(), NAME, &hash(), 1).unwrap();
+    let mut request = required_lookup(twin_environment());
+    // Without snapshot dimensions, the lookup also reads the template's
+    // base-snapshot policy.
+    request.get_mut().vcpu = None;
+    request.get_mut().memory_mib = None;
+    service
+        .get_template_with(
+            request,
+            async |_, _, _, _| panic!("exact digests aren't resolved before the cache"),
+            async |_, _, _| panic!("the default path pulls through the puller"),
+            async |_, _| {
+                insert_bound_build(&service.db.lock().unwrap(), twin_environment());
+                crate::volume::PullOutcome::Materialized
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(legacy_last_used(), 1);
+}
+
+/// An authorized lookup that requires its environment's build resolves the
+/// release bound to it, so its resolution names the environment; one that
+/// only prefers it, or names none, resolves as before twins.
+#[test]
+fn a_required_lookup_resolves_with_its_environment() {
+    use super::lookup::required_lookup_environment;
+    let request =
+        |environment: Option<String>, environment_required| crate::proto::GetTemplateRequest {
+            template: Some(crate::proto::TemplateRef {
+                name: "base".into(),
+                content_hash: Some(hash()),
+                tag: None,
+                environment,
+            }),
+            environment_required,
+            ..Default::default()
+        };
+    let twin = twin_environment();
+    assert_eq!(
+        required_lookup_environment(&request(Some(twin.to_string()), true)),
+        Some(twin)
+    );
+    assert_eq!(
+        required_lookup_environment(&request(Some(twin.to_string()), false)),
+        None
+    );
+    assert_eq!(required_lookup_environment(&request(None, true)), None);
 }

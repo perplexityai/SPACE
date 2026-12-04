@@ -79,22 +79,6 @@ UUID: CRYPT-LUKS2-0123-sbxvol-x-snapshot
     assert_eq!(parse_open_count("Device does not exist."), None);
 }
 
-/// `/proc/<pid>/maps` prints the superblock device in hex.
-#[test]
-fn parses_maps_device_in_hex() {
-    let line = "7f0000000000-7f0200000000 rw-p 00000000 00:38 257 /encsnap/memory";
-    assert_eq!(parse_maps_line(line), Some(((0, 0x38), "/encsnap/memory")));
-    let anonymous = "7ffd1000-7ffd2000 rw-p 00000000 00:00 0 ";
-    assert_eq!(parse_maps_line(anonymous), Some(((0, 0), "")));
-}
-
-#[test]
-fn parses_fdinfo_mount_id() {
-    let fdinfo = "pos:\t0\nflags:\t02100000\nmnt_id:\t1234\nino:\t257\n";
-    assert_eq!(parse_fdinfo_mount_id(fdinfo), Some(1234));
-    assert_eq!(parse_fdinfo_mount_id("pos:\t0\n"), None);
-}
-
 /// Command lines and file names come from other processes; a newline or an
 /// escape sequence in one must not reach the log as a control character.
 #[test]

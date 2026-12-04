@@ -1,0 +1,37 @@
+[package]
+name = "pplx-space-net-gateway-reserved-dns"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+test-support = []
+
+[dependencies]
+futures-util = { workspace = true }
+hickory-resolver = { workspace = true }
+metrics = { workspace = true }
+parking_lot = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["macros", "net", "rt", "sync", "time"] }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+
+# internal
+pplx-space-metrics-emit = { workspace = true }
+pplx-space-net-common = { workspace = true }
+pplx-space-observability = { workspace = true, default-features = false }
+pplx-space-transparent-proxy-socket = { workspace = true }
+
+[dev-dependencies]
+pplx-space-metrics-emit = { workspace = true, features = ["test-capture"] }
+rcgen = { workspace = true, features = ["aws_lc_rs"] }
+rustls = { workspace = true, features = ["aws_lc_rs", "std"] }
+tokio = { workspace = true, features = ["io-util"] }
+tokio-rustls = { workspace = true, features = ["aws_lc_rs"] }

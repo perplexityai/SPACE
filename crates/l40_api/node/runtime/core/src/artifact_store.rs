@@ -35,7 +35,8 @@ use std::os::unix::fs::{
 };
 use std::path::{Path, PathBuf};
 
-use pplx_space_common_core::types::{ArtifactVersion, Digest, RuntimeIdentity, RuntimeKind};
+use pplx_space_content_digest::Digest;
+use pplx_space_execution_spec::{ArtifactVersion, RuntimeIdentity, RuntimeKind};
 use rustix::fs::{Mode, OFlags};
 use sha2::{Digest as _, Sha256};
 
@@ -259,7 +260,7 @@ pub enum VerifyError {
 
 impl VerifyError {
     pub fn is_transient(&self) -> bool {
-        matches!(self, Self::Io { source, .. } if pplx_space_common_core::host::path_errors::host_path_io_error_is_transient(source))
+        matches!(self, Self::Io { source, .. } if pplx_space_host_linux::path_errors::host_path_io_error_is_transient(source))
     }
 }
 
@@ -338,7 +339,7 @@ impl PublishError {
         match self {
             Self::ExistingArtifact(error) => error.is_transient(),
             Self::Io { source, .. } | Self::Source { source, .. } => {
-                pplx_space_common_core::host::path_errors::host_path_io_error_is_transient(source)
+                pplx_space_host_linux::path_errors::host_path_io_error_is_transient(source)
             }
             _ => false,
         }
@@ -370,7 +371,7 @@ impl RemoveError {
     /// Whether the same request can succeed later without anyone changing
     /// the store: only an I/O failure can.
     pub fn is_transient(&self) -> bool {
-        matches!(self, Self::Io { source, .. } if pplx_space_common_core::host::path_errors::host_path_io_error_is_transient(source))
+        matches!(self, Self::Io { source, .. } if pplx_space_host_linux::path_errors::host_path_io_error_is_transient(source))
     }
 }
 
@@ -486,14 +487,44 @@ impl ArtifactStore {
         )
     }
 
+    /// Validate a staged SHA-256-pinned custom kernel in the execution cache.
+    pub fn verify_custom_kernel_at(
+        &self,
+        sha256: Digest,
+        image: &Path,
+    ) -> Result<VerifiedArtifact, VerifyError> {
+        let f = [PlannedFile {
+            path: KERNEL_IMAGE,
+            sha256,
+            size: None,
+            mode: 0o644,
+        }];
+        let dir = kernel_image_directory(image)?;
+        self.verify_files(dir, &f, sha256, RootProtection::ExecutionAncestors)
+    }
+
     /// Reuse a historical cache copy instead of publishing a duplicate. The
     /// selected locator still requires full authentication before execution.
     pub fn execution_kernel_path(
         parent: &Path,
         pin: &PinnedKernel,
     ) -> Result<PathBuf, PublishError> {
+        Self::execution_custom_kernel_path(parent, &pin.version, pin.sha256)
+    }
+
+    /// Execution-cache path for a kernel identified by version and SHA-256.
+    pub fn execution_custom_kernel_path(
+        parent: &Path,
+        version: &ArtifactVersion,
+        sha256: Digest,
+    ) -> Result<PathBuf, PublishError> {
+        if !store_version(version) {
+            return Err(PublishError::InvalidVersion {
+                version: version.clone(),
+            });
+        }
         let root = Self::execution_cache_root(parent);
-        existing_artifact_path(&root, &kernel_directory_names(&pin.version, pin.sha256))
+        existing_artifact_path(&root, &kernel_directory_names(version, sha256))
             .map(|directory| directory.join(KERNEL_IMAGE))
             .map_err(|error| io_publish("locate execution kernel", &root, error))
     }
@@ -1186,7 +1217,7 @@ mod tests;
 
 // ArtifactVersion is descriptive metadata; the store additionally requires a
 // visible single directory component and reserves dot names for its own work.
-fn store_version(version: &ArtifactVersion) -> bool {
+pub(crate) fn store_version(version: &ArtifactVersion) -> bool {
     !version.as_str().starts_with('.')
         && matches!(
             std::path::Path::new(version.as_str())

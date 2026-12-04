@@ -44,6 +44,39 @@ async fn retained_writer_capacity_preserves_cleanup_progress_and_releases_slots(
 }
 
 #[tokio::test]
+async fn stats_is_served_while_lifecycle_writers_hold_every_slot() {
+    let manager = test_service();
+    let mut service =
+        manager
+            .restart_admission_layer()
+            .layer(tower::service_fn(|_request: Request<()>| async {
+                Ok::<_, Infallible>(Response::new(tonic::body::Body::default()))
+            }));
+    let _slow_writers = (0..super::super::drain::MAX_ACTIVE_STATE_WRITERS)
+        .map(|_| manager.state_writer_lease("SlowWriter").unwrap())
+        .collect::<Vec<_>>();
+    let mut statuses = Vec::new();
+    for path in [
+        "/space.sandbox.manager.v1.SandboxManager/Create",
+        "/space.sandbox.manager.v1.SandboxManager/Stats",
+    ] {
+        let response = service
+            .call(Request::builder().uri(path).body(()).unwrap())
+            .await
+            .unwrap();
+        statuses.push(
+            response
+                .headers()
+                .get("grpc-status")
+                .map(|value| value.to_str().unwrap().to_string()),
+        );
+    }
+    // A lifecycle call gets RESOURCE_EXHAUSTED; a stats poll still reaches
+    // its handler.
+    assert_eq!(statuses, [Some("8".to_string()), None]);
+}
+
+#[tokio::test]
 async fn critical_worker_exit_preserves_failure_status_through_shutdown() {
     for (expected_exit, panic) in [(true, false), (false, false), (false, true)] {
         let manager = test_service();
@@ -137,23 +170,33 @@ async fn unclassified_rpc_cannot_serve_before_restart_drain() {
         }
     }));
 
-    let response = service
-        .call(
-            Request::builder()
-                .uri("/space.sandbox.manager.v1.SandboxManager/FutureMethod")
-                .body(())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    // A removed RPC is unclassified too, so an older caller gets UNIMPLEMENTED.
+    for method in [
+        "FutureMethod",
+        "ExportSnapshot",
+        "ImportSnapshot",
+        "ExportSandbox",
+        "ImportSandbox",
+    ] {
+        let response = service
+            .call(
+                Request::builder()
+                    .uri(format!("/space.sandbox.manager.v1.SandboxManager/{method}"))
+                    .body(())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
 
-    assert_eq!(
-        response
-            .headers()
-            .get("grpc-status")
-            .and_then(|value| value.to_str().ok()),
-        Some("12")
-    );
+        assert_eq!(
+            response
+                .headers()
+                .get("grpc-status")
+                .and_then(|value| value.to_str().ok()),
+            Some("12"),
+            "{method}"
+        );
+    }
     assert!(!called.load(Ordering::Acquire));
 }
 
@@ -173,6 +216,9 @@ async fn restart_drain_rejects_writers_but_serves_both_read_classes() {
     for path in [
         "/space.sandbox.manager.v1.SandboxManager/List",
         "/space.sandbox.manager.v1.SandboxManager/SpacedStat",
+        // A drain preview only reads, so a restart drain still serves it.
+        "/space.sandbox.manager.v1.SandboxManager/PreviewDrainNode",
+        "/space.sandbox.manager.v1.SandboxManager/Stats",
     ] {
         let response = service
             .call(Request::builder().uri(path).body(()).unwrap())
@@ -187,7 +233,6 @@ async fn restart_drain_rejects_writers_but_serves_both_read_classes() {
         );
     }
     for path in [
-        "/space.sandbox.manager.v1.SandboxManager/Stats",
         "/space.sandbox.manager.v1.SandboxManager/EvictClusterDeletedSandbox",
         "/space.spaced.host.control.v1.HostControl/SetActivityState",
         "/space.spaced.host.control.v1.HostControl/IssueGatewayIntermediateCertificate",
@@ -211,7 +256,7 @@ async fn restart_drain_rejects_writers_but_serves_both_read_classes() {
             Some("true")
         );
     }
-    assert_eq!(calls.load(Ordering::Acquire), 2);
+    assert_eq!(calls.load(Ordering::Acquire), 4);
 }
 
 #[tokio::test]
@@ -312,7 +357,8 @@ async fn cancelled_activation_retries_release_admission_without_releasing_the_lo
     use crate::service::activation_support::internal_request;
     use crate::service::tests::service_tests::insert_test_sandbox;
     use crate::state::SandboxState;
-    use pplx_space_common_core::types::{NodeId, SandboxActivationAttemptId, SandboxId};
+    use pplx_space_accounts::NodeId;
+    use pplx_space_sandbox_model::{SandboxActivationAttemptId, SandboxId};
 
     enum LockSite {
         Staging,
@@ -345,12 +391,43 @@ async fn cancelled_activation_retries_release_admission_without_releasing_the_lo
         if let Some(state) = state {
             insert_test_sandbox(&manager.db.lock().unwrap(), &sandbox_id, state);
         }
-        let lock = match site {
-            LockSite::Staging => manager.auto_lifecycle.staging_lock(&sandbox_id),
-            LockSite::Artifact => manager.auto_lifecycle.artifact_lock(&sandbox_id),
-            LockSite::Wake => manager.auto_lifecycle.wake_lock(&sandbox_id),
+        let held: Box<dyn Send> = match site {
+            LockSite::Staging => Box::new(
+                manager
+                    .auto_lifecycle
+                    .staging_lock(&sandbox_id)
+                    .lock()
+                    .await,
+            ),
+            LockSite::Artifact => Box::new(
+                manager
+                    .write_gate
+                    .lock_for_read(&sandbox_id, crate::service::write_gate::Reader::Test)
+                    .await,
+            ),
+            LockSite::Wake => Box::new(manager.auto_lifecycle.wake_lock(&sandbox_id).lock().await),
         };
-        let held = lock.lock().await;
+        // The site's lock, taken now if it is free.
+        let try_lock = || -> Option<Box<dyn Send>> {
+            match site {
+                LockSite::Staging => manager
+                    .auto_lifecycle
+                    .staging_lock(&sandbox_id)
+                    .try_lock()
+                    .ok()
+                    .map(|guard| Box::new(guard) as Box<dyn Send>),
+                LockSite::Artifact => manager
+                    .write_gate
+                    .try_lock_for_read(&sandbox_id, crate::service::write_gate::Reader::Test)
+                    .map(|guard| Box::new(guard) as Box<dyn Send>),
+                LockSite::Wake => manager
+                    .auto_lifecycle
+                    .wake_lock(&sandbox_id)
+                    .try_lock()
+                    .ok()
+                    .map(|guard| Box::new(guard) as Box<dyn Send>),
+            }
+        };
         let identity = SpaceApiRouteIdentity {
             sandbox_id: Some(sandbox_id.clone()),
             route_generation: Some(8),
@@ -439,8 +516,10 @@ async fn cancelled_activation_retries_release_admission_without_releasing_the_lo
             assert_eq!(error.code(), tonic::Code::Cancelled);
             manager.wait_for_state_transitions_drained().await;
             assert_eq!(manager.active_state_transition_count(), 0);
-            lock.try_lock()
-                .expect_err("cancelling a waiter must not release its owner");
+            assert!(
+                try_lock().is_none(),
+                "cancelling a waiter must not release its owner"
+            );
             match state {
                 Some(state) => {
                     assert_eq!(
@@ -455,10 +534,7 @@ async fn cancelled_activation_retries_release_admission_without_releasing_the_lo
             }
         }
         drop(held);
-        drop(
-            lock.try_lock()
-                .expect("the original owner can release normally"),
-        );
+        drop(try_lock().expect("the original owner can release normally"));
     }
 }
 
@@ -492,19 +568,6 @@ async fn activation_admission_bounds_live_waiters_and_rejects_cancelled_ready_wo
             .expect("cancelled admission must not acquire"),
     );
 
-    let child_lock = Arc::new(tokio::sync::Mutex::new(()));
-    let cancelled = CancellationToken::new();
-    let child = CALLER_CANCELLED.sync_scope(cancelled.clone(), || {
-        tokio::spawn(inherit_admission_cancellation(async move {
-            wait_for_activation_admission("owned_child", child_lock.lock_owned()).await
-        }))
-    });
-    cancelled.cancel();
-    assert_eq!(
-        child.await.unwrap().unwrap_err().code(),
-        tonic::Code::Cancelled
-    );
-
     let held = lock.lock().await;
     let mut admission = Box::pin(wait_for_activation_admission("briefly_busy", lock.lock()));
     assert!(futures_util::poll!(&mut admission).is_pending());
@@ -517,7 +580,7 @@ async fn activation_admission_bounds_live_waiters_and_rejects_cancelled_ready_wo
 async fn blocking_wake_without_client_deadline_has_bounded_passive_wait() {
     use crate::service::tests::service_tests::insert_test_sandbox;
     use crate::state::SandboxState;
-    use pplx_space_common_core::types::SandboxId;
+    use pplx_space_sandbox_model::SandboxId;
 
     let conn = crate::db::test_conn();
     let sandbox_id = SandboxId::new().to_string();
@@ -563,7 +626,7 @@ async fn admitted_finalizer_inherits_ownership_after_drain_closes_admission() {
                 started.notify_one();
                 spawn_child.notified().await;
                 manager
-                    .spawn_state_writer("TestFinalizer", async move {
+                    .spawn_detached_state_writer("TestFinalizer", "test-sandbox", async move {
                         finish_child.notified().await;
                     })
                     .unwrap();

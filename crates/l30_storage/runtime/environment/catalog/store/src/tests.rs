@@ -1,10 +1,11 @@
 use std::collections::BTreeSet;
 
-use pplx_space_common_core::sql;
-use pplx_space_common_core::types::{Digest, EnvironmentReference, NodeId, VersionSortKey};
-use pplx_space_db_test_fixtures::{
-    insert_ready_worker_node, try_pg_test_db, try_pg_test_db_with_max_connections,
-};
+use pplx_space_accounts::NodeId;
+use pplx_space_content_digest::Digest;
+use pplx_space_db_test_fixtures::{try_pg_test_db, try_pg_test_db_with_max_connections};
+use pplx_space_execution_spec::{EnvironmentReference, VersionSortKey};
+use pplx_space_node_test_fixtures::insert_ready_worker_node;
+use pplx_space_sql_locator::sql;
 use pplx_space_test_env::TestResult;
 use sqlx::PgPool;
 
@@ -88,9 +89,15 @@ async fn a_node_is_assigned_the_unretired_environments_it_knows() -> TestResult 
     // unretired catalog, as before nodes reported.
     let unreported = node(&db.pool).await?;
     let all = vec![environment(0), environment(2), environment(3)];
-    assert_eq!(list_unretired_for_node(&db.pool, unreported).await?, all);
+    assert_eq!(
+        list_unretired_for_node(&Db::from(db.pool.clone()), unreported).await?,
+        all
+    );
     insert_status(&db.pool, unreported, None).await?;
-    assert_eq!(list_unretired_for_node(&db.pool, unreported).await?, all);
+    assert_eq!(
+        list_unretired_for_node(&Db::from(db.pool.clone()), unreported).await?,
+        all
+    );
 
     // A known set narrows it, and a known retired environment stays out.
     let reporting = node(&db.pool).await?;
@@ -101,14 +108,18 @@ async fn a_node_is_assigned_the_unretired_environments_it_knows() -> TestResult 
     )
     .await?;
     assert_eq!(
-        list_unretired_for_node(&db.pool, reporting).await?,
+        list_unretired_for_node(&Db::from(db.pool.clone()), reporting).await?,
         vec![environment(2)]
     );
 
     // An empty known set is a build that certifies nothing.
     let empty = node(&db.pool).await?;
     insert_status(&db.pool, empty, Some(&[])).await?;
-    assert!(list_unretired_for_node(&db.pool, empty).await?.is_empty());
+    assert!(
+        list_unretired_for_node(&Db::from(db.pool.clone()), empty)
+            .await?
+            .is_empty()
+    );
 
     assert_eq!(list_unretired_within(&db.pool, None).await?, all);
     assert_eq!(
@@ -139,7 +150,7 @@ async fn an_unparseable_reference_fails_the_read() -> TestResult {
     insert(&db.pool, "sha256:not-a-digest", false).await?;
 
     let node_id = node(&db.pool).await?;
-    let error = list_unretired_for_node(&db.pool, node_id)
+    let error = list_unretired_for_node(&Db::from(db.pool.clone()), node_id)
         .await
         .expect_err("a malformed reference must fail the whole read");
     assert!(
@@ -183,7 +194,7 @@ async fn record(
     certified: &[CertifiedEnvironment],
 ) -> TestResult<CertificationOutcome> {
     let mut tx = pool.begin().await?;
-    let changed = record_node_certifications(&mut tx, node_id, certified).await?;
+    let changed = record_node_certifications(&mut *tx, node_id, certified).await?;
     tx.commit().await?;
     Ok(changed)
 }
@@ -343,7 +354,7 @@ async fn an_unchanged_report_writes_nothing_and_takes_no_lock() -> TestResult {
     // node's change still records rather than deferring.
     let mut unchanged = db.pool.begin().await?;
     assert_eq!(
-        record_node_certifications(&mut unchanged, node_id, &report).await?,
+        record_node_certifications(&mut *unchanged, node_id, &report).await?,
         CertificationOutcome::Unchanged
     );
     assert_eq!(
@@ -431,7 +442,7 @@ async fn a_change_while_another_holds_the_aggregate_waits_for_a_later_publicatio
     // A's build vetoes it too, uncommitted, holding the aggregate lock.
     let mut veto = db.pool.begin().await?;
     assert_eq!(
-        record_node_certifications(&mut veto, a, &vetoes).await?,
+        record_node_certifications(&mut *veto, a, &vetoes).await?,
         CertificationOutcome::Recorded
     );
     // B withdraws meanwhile. It doesn't wait: it writes nothing, so it can't
@@ -442,7 +453,7 @@ async fn a_change_while_another_holds_the_aggregate_waits_for_a_later_publicatio
         .execute(&mut *withdrawal)
         .await?;
     assert_eq!(
-        record_node_certifications(&mut withdrawal, b, &[]).await?,
+        record_node_certifications(&mut *withdrawal, b, &[]).await?,
         CertificationOutcome::Deferred
     );
     withdrawal.commit().await?;
@@ -521,12 +532,12 @@ async fn deleting_the_last_vetoing_node_brings_the_edge_back_on_recompute() -> T
 
     // The periodic recompute brings the edge back.
     assert_eq!(
-        recompute_all_edges(&db.pool).await?,
+        recompute_all_edges(&Db::from(db.pool.clone())).await?,
         RecomputeOutcome::Recomputed { changed: 1 }
     );
     assert_eq!(edges(&db.pool, a).await?, (set(&[b]), set(&[])));
     assert_eq!(
-        recompute_all_edges(&db.pool).await?,
+        recompute_all_edges(&Db::from(db.pool.clone())).await?,
         RecomputeOutcome::Recomputed { changed: 0 }
     );
     Ok(())
@@ -541,19 +552,170 @@ async fn a_recompute_while_a_publication_holds_the_aggregate_is_deferred() -> Te
     let node_id = node(&db.pool).await?;
     let mut held = db.pool.begin().await?;
     record_node_certifications(
-        &mut held,
+        &mut *held,
         node_id,
         &[certified(a, &[b], &[]), certified(b, &[], &[])],
     )
     .await?;
     assert_eq!(
-        recompute_all_edges(&db.pool).await?,
+        recompute_all_edges(&Db::from(db.pool.clone())).await?,
         RecomputeOutcome::Deferred
     );
     held.commit().await?;
     assert_eq!(
-        recompute_all_edges(&db.pool).await?,
+        recompute_all_edges(&Db::from(db.pool.clone())).await?,
         RecomputeOutcome::Recomputed { changed: 0 }
     );
+    Ok(())
+}
+
+async fn certifies_upgrade(
+    pool: &PgPool,
+    node_id: NodeId,
+    source: EnvironmentReference,
+    target: EnvironmentReference,
+) -> TestResult<bool> {
+    let statement = sql!(format!(
+        "SELECT {}",
+        node_certifies_upgrade("$1::UUID", "$2::TEXT", "$3::TEXT")
+    ));
+    Ok(
+        sqlx::query_scalar::<_, bool>(sqlx::AssertSqlSafe(statement))
+            .bind(node_id)
+            .bind(source.to_string())
+            .bind(target.to_string())
+            .fetch_one(pool)
+            .await?,
+    )
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_catalog_edge_counts_on_a_node_only_when_its_own_build_certifies_it() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let (e0, e1, e2) = (environment(0), environment(1), environment(2));
+    let (certifying, abstaining, unreported) = (
+        node(&db.pool).await?,
+        node(&db.pool).await?,
+        node(&db.pool).await?,
+    );
+    record(
+        &db.pool,
+        certifying,
+        &[certified(e0, &[e1], &[]), certified(e1, &[], &[])],
+    )
+    .await?;
+    // This build doesn't know E1, so it abstains on E0 to E1 and the catalog
+    // keeps the edge.
+    record(
+        &db.pool,
+        abstaining,
+        &[certified(e0, &[e2], &[]), certified(e2, &[], &[])],
+    )
+    .await?;
+    assert!(edges(&db.pool, e0).await?.0.contains(&e1));
+
+    assert!(certifies_upgrade(&db.pool, certifying, e0, e1).await?);
+    assert!(
+        !certifies_upgrade(&db.pool, abstaining, e0, e1).await?,
+        "the catalog edge doesn't stand for a build that abstained on it"
+    );
+    assert!(certifies_upgrade(&db.pool, abstaining, e0, e2).await?);
+    assert!(
+        !certifies_upgrade(&db.pool, certifying, e1, e0).await?,
+        "an edge has a direction"
+    );
+    assert!(
+        !certifies_upgrade(&db.pool, certifying, e2, e1).await?,
+        "the edge must start at the source, not at another environment the node certifies"
+    );
+    assert!(
+        !certifies_upgrade(&db.pool, unreported, e0, e1).await?,
+        "a node with no certifications certifies nothing"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn the_upgrade_predicate_is_never_null_so_it_negates_safely() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let node_id = node(&db.pool).await?;
+    record(&db.pool, node_id, &[certified(environment(0), &[], &[])]).await?;
+    let statement = sql!(format!(
+        "SELECT NOT {}",
+        node_certifies_upgrade("$1::UUID", "$2::TEXT", "NULL::TEXT")
+    ));
+    let negated = sqlx::query_scalar::<_, Option<bool>>(sqlx::AssertSqlSafe(statement))
+        .bind(node_id)
+        .bind(environment(0).to_string())
+        .fetch_one(&db.pool)
+        .await?;
+    assert_eq!(negated, Some(true));
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn an_upgrade_edge_is_certified_only_from_an_unretired_source_that_lists_it() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let (source, target, other) = (environment(0), environment(1), environment(2));
+    insert(&db.pool, &source.to_string(), false).await?;
+    sqlx::query(sql!(
+        "UPDATE runtime_environments SET upgrade_edges = ARRAY[$2] WHERE environment_ref = $1"
+    ))
+    .bind(source.to_string())
+    .bind(target.to_string())
+    .execute(&db.pool)
+    .await?;
+
+    assert_eq!(
+        upgrade_edges_certified(&db.pool, &[]).await?,
+        Vec::<bool>::new()
+    );
+    // Answered in the order asked, a certified edge between uncertified ones
+    // and repeated.
+    assert_eq!(
+        upgrade_edges_certified(
+            &db.pool,
+            &[
+                (source, other),
+                (source, target),
+                // Edges are directed, and the target has no row.
+                (target, source),
+                (source, target),
+            ],
+        )
+        .await?,
+        [false, true, false, true]
+    );
+    retire(&db.pool, source).await?;
+    assert_eq!(
+        upgrade_edges_certified(&db.pool, &[(source, target)]).await?,
+        [false]
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn hold_certified_edges_shared_defers_concurrent_edge_recomputation() -> TestResult {
+    let Some(db) = try_pg_test_db_with_max_connections(3).await? else {
+        return Ok(());
+    };
+    let mut reader = db.pool.begin().await?;
+    hold_certified_edges_shared(&mut *reader).await?;
+    let pool_db = pplx_space_postgres_pool::Db::from(db.pool.clone());
+    assert_eq!(
+        recompute_all_edges(&pool_db).await?,
+        RecomputeOutcome::Deferred
+    );
+    reader.commit().await?;
+    assert!(matches!(
+        recompute_all_edges(&pool_db).await?,
+        RecomputeOutcome::Recomputed { .. }
+    ));
     Ok(())
 }

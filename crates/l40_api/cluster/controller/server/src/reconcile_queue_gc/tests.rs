@@ -1,4 +1,4 @@
-use pplx_space_common_core::types::{NodeId, SandboxId};
+use pplx_space_accounts::NodeId;
 
 use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -30,11 +30,7 @@ impl FakeSink {
 }
 
 impl QueueGcSink for Arc<FakeSink> {
-    async fn prune_dead(
-        &self,
-        retention: Duration,
-        limit: u32,
-    ) -> Result<PruneCounts, sqlx::Error> {
+    async fn prune_dead(&self, retention: Duration, limit: u32) -> Result<PruneCounts, DbError> {
         self.dead_calls.lock().unwrap().push((retention, limit));
         let configured = *self.dead.lock().unwrap();
         let queue = configured.queue.min(u64::from(limit));
@@ -49,7 +45,7 @@ impl QueueGcSink for Arc<FakeSink> {
         retention: Duration,
         limit: u32,
         after: Option<NodeId>,
-    ) -> Result<Vec<GoneCandidate>, sqlx::Error> {
+    ) -> Result<Vec<GoneCandidate>, DbError> {
         self.candidate_calls
             .lock()
             .unwrap()
@@ -73,7 +69,7 @@ impl QueueGcSink for Arc<FakeSink> {
         _claim_active_grace: Duration,
         limit: u32,
         mode: QueueGcMode,
-    ) -> Result<GoneNodeEvaluation, sqlx::Error> {
+    ) -> Result<GoneNodeEvaluation, DbError> {
         self.gone_calls
             .lock()
             .unwrap()
@@ -774,10 +770,18 @@ async fn disabled_loop_never_touches_the_sink() {
 
 mod postgres {
 
-    use pplx_space_common_core::types::NodeId;
-    use pplx_space_db_test_fixtures::{
-        SEED_ORG_ID as SEEDED_ORG_ID, SEED_USER_ID as SEEDED_USER_ID, try_pg_test_db,
+    use pplx_space_accounts::NodeId;
+    use pplx_space_cluster_trigger_queue::ref_claims::{claim_node_refs, dead_letter_claimed_ref};
+    use pplx_space_cluster_trigger_queue::test_support::node_refs;
+    use pplx_space_cluster_trigger_queue::{
+        QueuedRefConflict, claim_triggers, dead_letter_claim, enqueue_triggers,
+        queue_node_reconcile_refs, queued_triggers,
     };
+    use pplx_space_db_test_fixtures::try_pg_test_db;
+    use pplx_space_node_model::NodeRole;
+    use pplx_space_node_registration_store::{K8sNodeRegistration, register_k8s_node};
+    use pplx_space_postgres_pool::Db;
+    use pplx_space_state_reconciliation::{NODE_RECONCILE_CLAIM_STALE_SECS, ReconcileReason};
     use sqlx::PgPool;
 
     use super::*;
@@ -786,27 +790,29 @@ mod postgres {
 
     async fn insert_node(pool: &PgPool, state: &str, uid: &str) -> TestResult<NodeId> {
         let node_id = NodeId::new();
-        let name = format!("ip-{node_id}.ec2.internal");
-        sqlx::query(
-            "INSERT INTO nodes (id, address, role, managed_by, state)
-             VALUES ($1, '127.0.0.1', 'worker', 'k8s', $2)",
+        let mut tx = pool.begin().await?;
+        register_k8s_node(
+            &mut *tx,
+            K8sNodeRegistration {
+                node_id,
+                name: &format!("ip-{node_id}.ec2.internal"),
+                uid,
+                role: NodeRole::Worker,
+                address: Some("127.0.0.1"),
+                state,
+                manage_state: false,
+                instance_id: None,
+            },
+            |_| {},
         )
-        .bind(node_id)
-        .bind(state)
-        .execute(pool)
         .await?;
-        sqlx::query(
-            "INSERT INTO node_k8s (node_id, k8s_node_name, k8s_node_uid)
-             VALUES ($1, $2, $3)",
-        )
-        .bind(node_id)
-        .bind(name)
-        .bind(uid)
-        .execute(pool)
-        .await?;
+        tx.commit().await?;
         Ok(node_id)
     }
 
+    /// Queue `node_id`'s `sandbox-desired-state` ref for `element`, requested
+    /// `age` ago. A `dead` ref is claimed and dead-lettered first, which needs
+    /// it to be the node's only claimable ref.
     async fn insert_queue(
         pool: &PgPool,
         node_id: NodeId,
@@ -814,257 +820,202 @@ mod postgres {
         age: Duration,
         dead: bool,
     ) -> TestResult {
-        sqlx::query(
-            "INSERT INTO node_reconcile_queue (
-                 node_id, facet, element, requested_at, updated_at, dead_at
-             ) VALUES (
-                 $1, 'sandbox-desired-state', $2,
-                 NOW() - ($3 * INTERVAL '1 second'),
-                 NOW() - ($3 * INTERVAL '1 second'),
-                 CASE WHEN $4 THEN NOW() - ($3 * INTERVAL '1 second') ELSE NULL END
-             )",
+        let queued = queue_node_reconcile_refs(
+            pool,
+            &[node_id],
+            &[("sandbox-desired-state".to_owned(), element.to_owned())],
+            QueuedRefConflict::RetryNow,
+        )
+        .await?;
+        if queued.iter().map(|refs| refs.queued).sum::<u64>() != 1 {
+            return Err(format!("queued {queued:?}, not the one ref").into());
+        }
+        if dead {
+            claim_ref(pool, node_id, element, "dead-letter").await?;
+            if dead_letter_claimed_ref(
+                pool,
+                node_id,
+                "sandbox-desired-state",
+                Some(element),
+                "dead-letter",
+                "test",
+            )
+            .await?
+                != 1
+            {
+                return Err("the dead-letter matched no ref".into());
+            }
+        }
+        // The GC compares the request and the dead-letter against their ages.
+        let backdated = sqlx::query(
+            "UPDATE node_reconcile_queue
+                SET requested_at = NOW() - ($3 * INTERVAL '1 second'),
+                    dead_at = CASE
+                        WHEN dead_at IS NULL THEN NULL
+                        ELSE NOW() - ($3 * INTERVAL '1 second')
+                    END
+              WHERE node_id = $1 AND facet = 'sandbox-desired-state' AND element = $2",
         )
         .bind(node_id)
         .bind(element)
         .bind(i64::try_from(age.as_secs()).unwrap_or(i64::MAX))
-        .bind(dead)
         .execute(pool)
-        .await?;
+        .await?
+        .rows_affected();
+        if backdated != 1 {
+            return Err("the queued ref is gone".into());
+        }
         Ok(())
     }
 
+    /// Queue `node_id`'s trigger, requested `age` ago. A `dead` trigger is
+    /// claimed and dead-lettered first, which needs it to be the only
+    /// claimable trigger.
     async fn insert_trigger(
         pool: &PgPool,
         node_id: NodeId,
         age: Duration,
         dead: bool,
     ) -> TestResult {
-        sqlx::query(
-            "INSERT INTO node_reconcile_triggers (
-                 node_id, reason, requested_at, updated_at, dead_at
-             ) VALUES (
-                 $1, 'test',
-                 NOW() - ($2 * INTERVAL '1 second'),
-                 NOW() - ($2 * INTERVAL '1 second'),
-                 CASE WHEN $3 THEN NOW() - ($2 * INTERVAL '1 second') ELSE NULL END
-             )",
+        if enqueue_triggers(pool, [node_id], ReconcileReason::NodeUpdated).await? != 1 {
+            return Err("the trigger was not queued".into());
+        }
+        if dead {
+            let claim = claim_triggers(pool, 1).await?;
+            let claimed: Vec<NodeId> = claim
+                .triggers
+                .iter()
+                .map(|trigger| trigger.node_id)
+                .collect();
+            if claimed != [node_id] {
+                return Err(format!("claimed {claimed:?}, not {node_id}").into());
+            }
+            dead_letter_claim(
+                &Db::from(pool.clone()),
+                &claim.claim_token,
+                &[(node_id, "test".to_owned())],
+            )
+            .await?;
+            let dead_lettered = queued_triggers(pool, &[node_id])
+                .await?
+                .iter()
+                .any(|trigger| trigger.dead_at.is_some());
+            if !dead_lettered {
+                return Err("the dead-letter matched no trigger".into());
+            }
+        }
+        // The GC compares the request, the last touch and the dead-letter
+        // against their ages.
+        let backdated = sqlx::query(
+            "UPDATE node_reconcile_triggers
+                SET requested_at = NOW() - ($2 * INTERVAL '1 second'),
+                    updated_at = NOW() - ($2 * INTERVAL '1 second'),
+                    dead_at = CASE
+                        WHEN dead_at IS NULL THEN NULL
+                        ELSE NOW() - ($2 * INTERVAL '1 second')
+                    END
+              WHERE node_id = $1",
         )
         .bind(node_id)
         .bind(i64::try_from(age.as_secs()).unwrap_or(i64::MAX))
-        .bind(dead)
         .execute(pool)
-        .await?;
+        .await?
+        .rows_affected();
+        if backdated != 1 {
+            return Err("the trigger is gone".into());
+        }
         Ok(())
     }
 
+    /// Claim `node_id`'s ref for `element` for `claim_token`, which needs it
+    /// to be the node's oldest claimable ref.
+    async fn claim_ref(
+        pool: &PgPool,
+        node_id: NodeId,
+        element: &str,
+        claim_token: &str,
+    ) -> TestResult {
+        let claimed = claim_node_refs(
+            pool,
+            node_id,
+            1,
+            NODE_RECONCILE_CLAIM_STALE_SECS,
+            claim_token,
+        )
+        .await?;
+        let elements: Vec<Option<&str>> = claimed
+            .iter()
+            .map(|claim| claim.element.as_deref())
+            .collect();
+        if elements != [Some(element)] {
+            return Err(format!("claimed {elements:?}, not {element}").into());
+        }
+        Ok(())
+    }
+
+    /// node-ctl claims `node_id`'s ref for `element`, `claimed_ago`.
     async fn claim_queue_ref(
         pool: &PgPool,
         node_id: NodeId,
         element: &str,
         claimed_ago: Duration,
     ) -> TestResult {
-        sqlx::query(
+        claim_ref(pool, node_id, element, "node-ctl").await?;
+        // The GC compares the claim against its grace.
+        let backdated = sqlx::query(
             "UPDATE node_reconcile_queue
-                SET claim_token = 'node-ctl',
-                    claimed_at = NOW() - ($3 * INTERVAL '1 second')
+                SET claimed_at = NOW() - ($3 * INTERVAL '1 second')
               WHERE node_id = $1 AND element = $2",
         )
         .bind(node_id)
         .bind(element)
         .bind(i64::try_from(claimed_ago.as_secs()).unwrap_or(i64::MAX))
         .execute(pool)
-        .await?;
+        .await?
+        .rows_affected();
+        if backdated != 1 {
+            return Err("the claimed ref is gone".into());
+        }
+        Ok(())
+    }
+
+    /// The controller claims `node_id`'s trigger, `claimed_ago`, which needs it
+    /// to be the only claimable trigger.
+    async fn claim_trigger(pool: &PgPool, node_id: NodeId, claimed_ago: Duration) -> TestResult {
+        let claim = claim_triggers(pool, 1).await?;
+        let claimed: Vec<NodeId> = claim
+            .triggers
+            .iter()
+            .map(|trigger| trigger.node_id)
+            .collect();
+        if claimed != [node_id] {
+            return Err(format!("claimed {claimed:?}, not {node_id}").into());
+        }
+        // The GC compares the claim against its grace.
+        let backdated = sqlx::query(
+            "UPDATE node_reconcile_triggers
+                SET claimed_at = NOW() - ($2 * INTERVAL '1 second')
+              WHERE node_id = $1",
+        )
+        .bind(node_id)
+        .bind(i64::try_from(claimed_ago.as_secs()).unwrap_or(i64::MAX))
+        .execute(pool)
+        .await?
+        .rows_affected();
+        if backdated != 1 {
+            return Err("the claimed trigger is gone".into());
+        }
         Ok(())
     }
 
     async fn live_queue_count(pool: &PgPool, node_id: NodeId) -> TestResult<i64> {
-        Ok(sqlx::query_scalar(
-            "SELECT COUNT(*)::BIGINT FROM node_reconcile_queue
-             WHERE node_id = $1 AND dead_at IS NULL",
-        )
-        .bind(node_id)
-        .fetch_one(pool)
-        .await?)
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn dead_prune_honors_retention_and_combined_limit() -> TestResult {
-        let Some(db) = try_pg_test_db().await? else {
-            return Ok(());
-        };
-        let node = insert_node(&db.pool, "ready", "uid-dead").await?;
-        insert_queue(&db.pool, node, "old-a", Duration::from_secs(120), true).await?;
-        insert_queue(&db.pool, node, "old-b", Duration::from_secs(120), true).await?;
-        insert_queue(&db.pool, node, "recent", Duration::from_secs(10), true).await?;
-        insert_trigger(&db.pool, node, Duration::from_secs(120), true).await?;
-        let store = QueueDbStore::new(db.pool.clone());
-
-        let first = store.prune_dead(Duration::from_secs(60), 2).await?;
-        assert_eq!(first.total(), 2);
-        let second = store.prune_dead(Duration::from_secs(60), 10).await?;
-        assert_eq!(second.total(), 1);
-        let remaining: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*)::BIGINT FROM node_reconcile_queue WHERE node_id = $1",
-        )
-        .bind(node)
-        .fetch_one(&db.pool)
-        .await?;
-        assert_eq!(remaining, 1, "recent dead ref must be retained");
-        Ok(())
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn candidate_scan_excludes_ready_draining_and_fresh() -> TestResult {
-        let Some(db) = try_pg_test_db().await? else {
-            return Ok(());
-        };
-        let offline = insert_node(&db.pool, "offline", "uid-offline").await?;
-        let registered = insert_node(&db.pool, "registered", "uid-registered").await?;
-        let ready = insert_node(&db.pool, "ready", "uid-ready").await?;
-        let draining = insert_node(&db.pool, "offline", "uid-draining").await?;
-        let fresh = insert_node(&db.pool, "offline", "uid-fresh").await?;
-        sqlx::query("UPDATE nodes SET drain_phase = 'draining' WHERE id = $1")
-            .bind(draining)
-            .execute(&db.pool)
-            .await?;
-        insert_queue(&db.pool, offline, "a", Duration::from_secs(120), false).await?;
-        insert_queue(&db.pool, registered, "a", Duration::from_secs(120), false).await?;
-        insert_queue(&db.pool, ready, "a", Duration::from_secs(120), false).await?;
-        insert_queue(&db.pool, draining, "a", Duration::from_secs(120), false).await?;
-        insert_queue(&db.pool, fresh, "a", Duration::from_secs(10), false).await?;
-        let store = QueueDbStore::new(db.pool.clone());
-
-        let mut ids: Vec<NodeId> = store
-            .list_gone_candidates(Duration::from_secs(60), 100, None)
-            .await?
-            .into_iter()
-            .map(|candidate| candidate.node_id)
-            .collect();
-        ids.sort();
-        let mut expected = vec![offline, registered];
-        expected.sort();
-        assert_eq!(ids, expected, "ready + draining + fresh excluded");
-        Ok(())
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn gone_prune_rechecks_uid_state_and_drain_without_touching_desired_state() -> TestResult
-    {
-        let Some(db) = try_pg_test_db().await? else {
-            return Ok(());
-        };
-        let node = insert_node(&db.pool, "offline", "uid-old").await?;
-        insert_queue(&db.pool, node, "old", Duration::from_secs(120), false).await?;
-        insert_trigger(&db.pool, node, Duration::from_secs(120), false).await?;
-        insert_queue(&db.pool, node, "recent", Duration::from_secs(10), false).await?;
-        let sandbox_id = SandboxId::new();
-        sqlx::query(
-            "INSERT INTO sandboxes (
-                 id, user_id, org_id, lifecycle, active_node_id,
-                 network_policy_generation
-             ) VALUES ($1, $2::UUID, $3::UUID, 'started', $4, 1)",
-        )
-        .bind(sandbox_id)
-        .bind(SEEDED_USER_ID)
-        .bind(SEEDED_ORG_ID)
-        .bind(node)
-        .execute(&db.pool)
-        .await?;
-        let store = QueueDbStore::new(db.pool.clone());
-        let grace = Duration::from_secs(60);
-
-        // UID drift preserves refs.
-        sqlx::query("UPDATE node_k8s SET k8s_node_uid = 'uid-new' WHERE node_id = $1")
-            .bind(node)
-            .execute(&db.pool)
-            .await?;
-        let drifted = store
-            .evaluate_gone_node(
-                node,
-                Some("uid-old".to_string()),
-                Duration::from_secs(60),
-                grace,
-                10,
-                QueueGcMode::Live,
-            )
-            .await?;
-        assert_eq!(
-            drifted,
-            GoneNodeEvaluation::default(),
-            "UID drift must preserve refs"
-        );
-        sqlx::query("UPDATE node_k8s SET k8s_node_uid = 'uid-old' WHERE node_id = $1")
-            .bind(node)
-            .execute(&db.pool)
-            .await?;
-
-        // A `ready` node is preserved (state re-checked under the lock).
-        sqlx::query("UPDATE nodes SET state = 'ready' WHERE id = $1")
-            .bind(node)
-            .execute(&db.pool)
-            .await?;
-        let ready = store
-            .evaluate_gone_node(
-                node,
-                Some("uid-old".to_string()),
-                Duration::from_secs(60),
-                grace,
-                10,
-                QueueGcMode::Live,
-            )
-            .await?;
-        assert_eq!(
-            ready,
-            GoneNodeEvaluation::default(),
-            "ready node must be preserved"
-        );
-        sqlx::query("UPDATE nodes SET state = 'offline' WHERE id = $1")
-            .bind(node)
-            .execute(&db.pool)
-            .await?;
-
-        let evaluation = store
-            .evaluate_gone_node(
-                node,
-                Some("uid-old".to_string()),
-                Duration::from_secs(60),
-                grace,
-                10,
-                QueueGcMode::Live,
-            )
-            .await?;
-        assert_eq!(
-            evaluation,
-            GoneNodeEvaluation {
-                eligible: PruneCounts {
-                    queue: 1,
-                    triggers: 1
-                },
-                deleted: PruneCounts {
-                    queue: 1,
-                    triggers: 1
-                },
-            }
-        );
-
-        let desired: (String, Option<NodeId>) =
-            sqlx::query_as("SELECT lifecycle, active_node_id FROM sandboxes WHERE id = $1")
-                .bind(sandbox_id)
-                .fetch_one(&db.pool)
-                .await?;
-        assert_eq!(desired, ("started".to_string(), Some(node)));
-        assert_eq!(
-            live_queue_count(&db.pool, node).await?,
-            1,
-            "fresh ref retained"
-        );
-        let node_still_exists: bool =
-            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM nodes WHERE id = $1)")
-                .bind(node)
-                .fetch_one(&db.pool)
-                .await?;
-        assert!(node_still_exists);
-        Ok(())
+        let queued = node_refs(pool, node_id).await?;
+        Ok(i64::try_from(
+            queued
+                .iter()
+                .filter(|queued| queued.dead_at.is_none())
+                .count(),
+        )?)
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -1098,13 +1049,13 @@ mod postgres {
             }
         );
         assert_eq!(live_queue_count(&db.pool, node).await?, 1);
-        let live_trigger_count: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*)::BIGINT FROM node_reconcile_triggers
-             WHERE node_id = $1 AND dead_at IS NULL",
-        )
-        .bind(node)
-        .fetch_one(&db.pool)
-        .await?;
+        let live_trigger_count = i64::try_from(
+            queued_triggers(&db.pool, &[node])
+                .await?
+                .into_iter()
+                .filter(|trigger| trigger.dead_at.is_none())
+                .count(),
+        )?;
         assert_eq!(live_trigger_count, 1);
 
         let live = store
@@ -1122,95 +1073,121 @@ mod postgres {
         Ok(())
     }
 
+    /// Retention and claim grace for the two tests below. `BETWEEN` is past
+    /// retention but within the grace, `PAST_GRACE` is past both, and
+    /// `RETENTION / 2` is within retention, so passing either in
+    /// milliseconds, or swapping them in `evaluate_gone_node`, changes an
+    /// outcome.
+    const RETENTION: Duration = Duration::from_secs(60);
+    const CLAIM_GRACE: Duration = Duration::from_secs(600);
+    /// Older than `RETENTION`, younger than `CLAIM_GRACE`.
+    const BETWEEN: Duration = Duration::from_secs(300);
+    /// Older than both.
+    const PAST_GRACE: Duration = Duration::from_secs(1200);
+
+    /// `prune_dead` and `list_gone_candidates` reach the store with the
+    /// retention in seconds and the caller's limit.
     #[tokio::test(flavor = "current_thread")]
-    async fn active_queue_claim_preserves_all_node_refs() -> TestResult {
+    async fn queue_db_store_prunes_dead_and_lists_candidates_by_retention_and_limit() -> TestResult
+    {
         let Some(db) = try_pg_test_db().await? else {
             return Ok(());
         };
-        let node = insert_node(&db.pool, "offline", "uid-node").await?;
-        insert_queue(
-            &db.pool,
-            node,
-            "fresh-claim",
-            Duration::from_secs(300),
-            false,
-        )
-        .await?;
-        insert_queue(
-            &db.pool,
-            node,
-            "stale-claim",
-            Duration::from_secs(300),
-            false,
-        )
-        .await?;
-        insert_queue(&db.pool, node, "unclaimed", Duration::from_secs(300), false).await?;
-        claim_queue_ref(&db.pool, node, "fresh-claim", Duration::from_secs(5)).await?;
-        claim_queue_ref(&db.pool, node, "stale-claim", Duration::from_secs(600)).await?;
         let store = QueueDbStore::new(db.pool.clone());
 
-        for mode in [QueueGcMode::DryRun, QueueGcMode::Live] {
-            let evaluation = store
-                .evaluate_gone_node(
-                    node,
-                    Some("uid-node".to_string()),
-                    Duration::from_secs(60),
-                    Duration::from_secs(60),
-                    10,
-                    mode,
-                )
-                .await?;
-            assert_eq!(
-                evaluation,
-                GoneNodeEvaluation::default(),
-                "a fresh node-ctl queue claim vetoes pruning for the entire node in {mode}"
-            );
+        let ready = insert_node(&db.pool, "ready", "uid-dead").await?;
+        insert_queue(&db.pool, ready, "old-a", BETWEEN, true).await?;
+        insert_queue(&db.pool, ready, "old-b", BETWEEN, true).await?;
+        insert_queue(&db.pool, ready, "recent", RETENTION / 2, true).await?;
+        insert_trigger(&db.pool, ready, BETWEEN, true).await?;
+        assert_eq!(store.prune_dead(RETENTION, 2).await?.total(), 2);
+        assert_eq!(store.prune_dead(RETENTION, 10).await?.total(), 1);
+        let remaining = node_refs(&db.pool, ready).await?.len();
+        assert_eq!(remaining, 1, "the dead ref within retention is kept");
+
+        let mut listed = Vec::new();
+        for (state, uid) in [("offline", "uid-offline"), ("registered", "uid-registered")] {
+            let node = insert_node(&db.pool, state, uid).await?;
+            insert_queue(&db.pool, node, "stale", BETWEEN, false).await?;
+            listed.push(candidate(node, &format!("ip-{node}.ec2.internal"), uid));
         }
-        assert_eq!(live_queue_count(&db.pool, node).await?, 3);
+        let fresh = insert_node(&db.pool, "offline", "uid-fresh").await?;
+        insert_queue(&db.pool, fresh, "fresh", RETENTION / 2, false).await?;
+        listed.sort_by_key(|candidate| candidate.node_id);
+
+        let page = store.list_gone_candidates(RETENTION, 1, None).await?;
+        assert_eq!(page, listed[..1]);
+        let rest = store
+            .list_gone_candidates(RETENTION, 10, Some(page[0].node_id))
+            .await?;
+        assert_eq!(rest, listed[1..], "the fresh node is not a candidate");
         Ok(())
     }
 
-    /// The candidate scan and the gone-node evaluation both bind the
-    /// Kubernetes substrate: a direct node with the same stale refs is neither
-    /// listed nor evaluated eligible, and keeps its refs.
+    /// `evaluate_gone_node` binds the retention to the request age and the
+    /// claim grace to the claim age, each in seconds, with the caller's limit.
     #[tokio::test(flavor = "current_thread")]
-    async fn direct_nodes_are_neither_listed_nor_pruned() -> TestResult {
+    async fn queue_db_store_binds_retention_and_claim_grace_to_their_own_checks() -> TestResult {
         let Some(db) = try_pg_test_db().await? else {
             return Ok(());
         };
-        let k8s = insert_node(&db.pool, "offline", "uid-k8s").await?;
-        let direct = insert_node(&db.pool, "offline", "uid-direct").await?;
-        sqlx::query("UPDATE nodes SET managed_by = 'space' WHERE id = $1")
-            .bind(direct)
-            .execute(&db.pool)
-            .await?;
-        for node in [k8s, direct] {
-            insert_queue(&db.pool, node, "old", Duration::from_secs(120), false).await?;
-        }
         let store = QueueDbStore::new(db.pool.clone());
+        let evaluate = |node: NodeId, uid: &'static str, limit: u32| {
+            store.evaluate_gone_node(
+                node,
+                Some(uid.to_owned()),
+                RETENTION,
+                CLAIM_GRACE,
+                limit,
+                QueueGcMode::Live,
+            )
+        };
+        let counts = |queue, triggers| PruneCounts { queue, triggers };
 
-        let ids: Vec<NodeId> = store
-            .list_gone_candidates(Duration::from_secs(60), 100, None)
-            .await?
-            .into_iter()
-            .map(|candidate| candidate.node_id)
-            .collect();
-        assert_eq!(ids, vec![k8s]);
+        // Requested past retention, within the grace: both are pruned, one per
+        // call under a limit of one.
+        let requested = insert_node(&db.pool, "offline", "uid-requested").await?;
+        insert_queue(&db.pool, requested, "ref", BETWEEN, false).await?;
+        insert_trigger(&db.pool, requested, BETWEEN, false).await?;
+        let first = evaluate(requested, "uid-requested", 1).await?;
+        assert_eq!(first.deleted.total(), 1);
+        assert_eq!(first.deleted, first.eligible);
+        let second = evaluate(requested, "uid-requested", 1).await?;
+        assert_eq!(second.deleted.total(), 1);
+        assert_eq!(
+            counts(
+                first.deleted.queue + second.deleted.queue,
+                first.deleted.triggers + second.deleted.triggers
+            ),
+            counts(1, 1)
+        );
 
-        for (node, uid, expected) in [(k8s, "uid-k8s", 1), (direct, "uid-direct", 0)] {
-            let evaluation = store
-                .evaluate_gone_node(
-                    node,
-                    Some(uid.to_string()),
-                    Duration::from_secs(60),
-                    Duration::from_secs(60),
-                    10,
-                    QueueGcMode::Live,
-                )
-                .await?;
-            assert_eq!(evaluation.deleted.queue, expected);
-            assert_eq!(live_queue_count(&db.pool, node).await?, 1 - expected as i64);
-        }
+        // A ref claimed within the grace, but past retention, is not pruned.
+        let claimed = insert_node(&db.pool, "offline", "uid-claimed").await?;
+        insert_queue(&db.pool, claimed, "ref", PAST_GRACE, false).await?;
+        claim_queue_ref(&db.pool, claimed, "ref", BETWEEN).await?;
+        assert_eq!(
+            evaluate(claimed, "uid-claimed", 10).await?,
+            GoneNodeEvaluation::default()
+        );
+        assert_eq!(live_queue_count(&db.pool, claimed).await?, 1);
+
+        // A ref claimed past the grace is pruned and vetoes nothing; the
+        // trigger's own claim, within the grace, keeps only the trigger.
+        let stale = insert_node(&db.pool, "offline", "uid-stale-claim").await?;
+        insert_queue(&db.pool, stale, "ref", PAST_GRACE, false).await?;
+        insert_trigger(&db.pool, stale, PAST_GRACE, false).await?;
+        claim_queue_ref(&db.pool, stale, "ref", PAST_GRACE).await?;
+        claim_trigger(&db.pool, stale, BETWEEN).await?;
+        assert_eq!(
+            evaluate(stale, "uid-stale-claim", 10).await?,
+            GoneNodeEvaluation {
+                eligible: counts(1, 0),
+                deleted: counts(1, 0),
+            }
+        );
+        assert_eq!(live_queue_count(&db.pool, stale).await?, 0);
+        assert_eq!(queued_triggers(&db.pool, &[stale]).await?.len(), 1);
         Ok(())
     }
 }

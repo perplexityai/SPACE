@@ -6,7 +6,7 @@ import base64
 import json
 import time
 import uuid
-from collections.abc import Collection, Iterator, Mapping
+from collections.abc import Callable, Collection, Iterator, Mapping
 from dataclasses import dataclass, replace
 from typing import BinaryIO, cast
 from urllib.error import HTTPError
@@ -14,6 +14,7 @@ from urllib.parse import quote, urlencode, urljoin, urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 from space_smoke.capabilities import (
+    CallAnswer,
     CommandResult,
     CommandSandbox,
     DurableLifecycleSandbox,
@@ -22,6 +23,7 @@ from space_smoke.capabilities import (
     SandboxInfo,
     SandboxPages,
 )
+from space_smoke.runtime import cancellation_point
 
 _TERMINAL_OPERATION_STATES = frozenset({"canceled", "expired", "failed", "succeeded"})
 _TERMINAL_CREATE_STATES = frozenset({"deleted", "deleting", "failed"})
@@ -67,7 +69,9 @@ class NativeConfig:
     template: str
     ready_timeout_seconds: float = 180
     request_timeout_seconds: float = 15
-    poll_interval_seconds: float = 1
+    # One operation or sandbox read per poll; most of what it waits for
+    # settles in well under a second.
+    poll_interval_seconds: float = 0.2
     # Templates built from this tree retain a finished command's exit.
     reports_exited_processes: bool = True
 
@@ -121,20 +125,36 @@ class NativeSandboxFactory:
         return sandbox
 
     def create(
-        self, metadata: Mapping[str, str] | None = None
+        self,
+        metadata: Mapping[str, str] | None = None,
+        *,
+        idle_timeout: str | None = None,
+        auto_lifecycle: Mapping[str, object] | None = None,
+        accepted: Callable[[DurableLifecycleSandbox], None] | None = None,
     ) -> DurableLifecycleSandbox:
+        """Create a sandbox and wait until it runs. `accepted` is handed it as
+        soon as the API accepts the create, before the wait, so a caller can
+        own its cleanup even if the wait is interrupted."""
+
+        body: dict[str, object] = {
+            "template": self._config.template,
+            "metadata": dict(metadata or {}),
+        }
+        if idle_timeout is not None:
+            body["idle_timeout"] = idle_timeout
+        if auto_lifecycle is not None:
+            body["auto_lifecycle"] = dict(auto_lifecycle)
         response = self._json_request(
             "POST",
             "/v1/sandboxes",
-            body={
-                "template": self._config.template,
-                "metadata": dict(metadata or {}),
-            },
+            body=body,
             mutation="create",
             expected_status=202,
         )
         sandbox_id = _required_string(response, "sandbox_id")
         sandbox = _NativeSandbox(self, sandbox_id)
+        if accepted is not None:
+            accepted(sandbox)
         try:
             self._wait_operation(_required_string(response, "operation_id"))
             self._wait_sandbox_running(sandbox_id)
@@ -145,6 +165,35 @@ class NativeSandboxFactory:
                 error.add_note(f"Native create cleanup failed: {cleanup_error}")
             raise
         return sandbox
+
+    def sandbox_labelled(
+        self, key: str, value: str, *, limit: int = 100, max_pages: int = 50
+    ) -> DurableLifecycleSandbox | None:
+        """The caller's sandbox whose metadata sets `key` to `value`, read
+        from the list, or None: how cleanup finds a sandbox it labelled
+        before its create answered. The label is unique per create, so the
+        search ends at the first match, and a later page's error or the page
+        bound can't lose it; only a search that found nothing reads to the
+        end, and one past `max_pages` raises."""
+
+        cursor: str | None = None
+        for _ in range(max_pages):
+            query = {"limit": str(limit)}
+            if cursor is not None:
+                query["cursor"] = cursor
+            response = self._json_request("GET", f"/v1/sandboxes?{urlencode(query)}", expected_status=200)
+            data = response.get("data")
+            if not isinstance(data, list):
+                raise TypeError("Native sandbox page field 'data' was not an array")
+            for index, item in enumerate(data):
+                entry = _page_item(item, index)
+                metadata = entry.get("metadata")
+                if isinstance(metadata, Mapping) and metadata.get(key) == value:
+                    return _NativeSandbox(self, _required_string(entry, "id"))
+            cursor = _optional_string(response, "next_cursor")
+            if cursor is None:
+                return None
+        raise RuntimeError(f"more than {max_pages} pages of sandboxes to search for {key}={value}")
 
     def delete(self, sandbox: CommandSandbox) -> None:
         deadline = time.monotonic() + self._config.ready_timeout_seconds
@@ -181,7 +230,9 @@ class NativeSandboxFactory:
                     raise TimeoutError(
                         "Native delete snapshot upload conflict did not clear"
                     ) from error
-                time.sleep(min(max(self._config.poll_interval_seconds, 0.1), remaining))
+                # At most once a second, as before the faster poll: each try
+                # is a fresh delete operation, not a read.
+                time.sleep(min(max(self._config.poll_interval_seconds, 1.0), remaining))
 
     def register_credential_reference(self, secret_arn: str) -> str:
         """Register an AWS secret by reference through the public API."""
@@ -451,6 +502,89 @@ class NativeSandboxFactory:
         )
         self._wait_sandbox_running(sandbox_id)
 
+    _LIFECYCLE_VERBS = frozenset(
+        {"wake", "resume", "restore", "start", "pause", "suspend", "stop", "kill"}
+    )
+
+    def request_lifecycle(self, sandbox_id: str, verb: str) -> str:
+        if verb not in self._LIFECYCLE_VERBS:
+            raise ValueError(f"unsupported lifecycle verb {verb!r}")
+        response = self._json_request(
+            "POST",
+            f"/v1/sandboxes/{quote(sandbox_id, safe='')}:{verb}",
+            mutation=verb,
+            expected_status=202,
+        )
+        return _required_string(response, "operation_id")
+
+    def lifecycle_answer(self, sandbox_id: str, verb: str) -> CallAnswer:
+        if verb not in self._LIFECYCLE_VERBS:
+            raise ValueError(f"unsupported lifecycle verb {verb!r}")
+        return self._answer(
+            "POST", f"/v1/sandboxes/{quote(sandbox_id, safe='')}:{verb}", mutation=verb
+        )
+
+    def command_answer(self, sandbox_id: str, command: str) -> CallAnswer:
+        return self._answer(
+            "POST",
+            f"/v1/sandboxes/{quote(sandbox_id, safe='')}/commands",
+            body={"command": ["sh", "-c", command], "timeout": "60s"},
+            mutation="command",
+        )
+
+    def stats_answer(self, sandbox_id: str) -> CallAnswer:
+        return self._answer("GET", f"/v1/sandboxes/{quote(sandbox_id, safe='')}/stats")
+
+    def _answer(
+        self,
+        method: str,
+        path: str,
+        *,
+        body: Mapping[str, object] | None = None,
+        mutation: str | None = None,
+    ) -> CallAnswer:
+        """One request, its status, `Retry-After` and JSON body kept as they came."""
+
+        headers = {"Accept": "application/json", "Authorization": f"Bearer {self._config.token}"}
+        if mutation is not None:
+            headers["Idempotency-Key"] = f"space-smoke-{mutation}-{uuid.uuid4().hex}"
+        data = None
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+            data = json.dumps(body, separators=(",", ":")).encode()
+        request = Request(
+            f"{self._config.api_url.rstrip('/')}{path}", data=data, headers=headers, method=method
+        )
+        try:
+            with _URL_OPEN(request, timeout=self._config.request_timeout_seconds) as response:
+                status, response_headers, raw = response.status, response.headers, response.read()
+        except HTTPError as error:
+            status, response_headers, raw = error.code, error.headers, error.read()
+        try:
+            payload = json.loads(raw) if raw else {}
+        except ValueError:
+            payload = {"raw": raw[:2000].decode(errors="replace")}
+        return CallAnswer(
+            status=int(status),
+            retry_after=None if response_headers is None else response_headers.get("Retry-After"),
+            body=payload if isinstance(payload, dict) else {"value": payload},
+        )
+
+    def operation(self, operation_id: str) -> dict[str, object]:
+        return self._json_request(
+            "GET",
+            f"/v1/operations/{quote(operation_id, safe='')}",
+            expected_status=200,
+        )
+
+    def state(self, sandbox_id: str) -> str:
+        response = self._json_request(
+            "GET",
+            f"/v1/sandboxes/{quote(sandbox_id, safe='')}",
+            expected_status=200,
+        )
+        return _required_string(response, "state")
+
     def _wait_operation(
         self,
         operation_id: str,
@@ -592,6 +726,9 @@ class NativeSandboxFactory:
         timeout: float | None = None,
         authenticated: bool = True,
     ) -> dict[str, object]:
+        # A call of an interrupted `run_concurrently` group sends nothing more:
+        # its polls sleep a second at most, so it ends at its next request.
+        cancellation_point()
         headers = {"Accept": "application/json"}
         if authenticated:
             headers["Authorization"] = f"Bearer {self._config.token}"
@@ -674,6 +811,24 @@ class _NativeSandbox:
 
     def start(self) -> None:
         self._factory.start(self.sandbox_id)
+
+    def request_lifecycle(self, verb: str) -> str:
+        return self._factory.request_lifecycle(self.sandbox_id, verb)
+
+    def lifecycle_answer(self, verb: str) -> CallAnswer:
+        return self._factory.lifecycle_answer(self.sandbox_id, verb)
+
+    def command_answer(self, command: str) -> CallAnswer:
+        return self._factory.command_answer(self.sandbox_id, command)
+
+    def stats_answer(self) -> CallAnswer:
+        return self._factory.stats_answer(self.sandbox_id)
+
+    def operation(self, operation_id: str) -> dict[str, object]:
+        return self._factory.operation(operation_id)
+
+    def state(self) -> str:
+        return self._factory.state(self.sandbox_id)
 
     def start_background(self, command: str, *, timeout: int = 60) -> ProcessHandle:
         return self._factory.start_background(self.sandbox_id, command, timeout=timeout)

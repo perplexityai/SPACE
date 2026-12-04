@@ -1,8 +1,20 @@
-use pplx_space_common_core::types::NodeGroupId;
-use pplx_space_common_core::types::{NodeId, OrgId};
+use std::collections::BTreeMap;
 
-use pplx_space_common_core::sql;
-use pplx_space_common_core::types::{NodeGroupName, NodeGroupTemplatePolicy};
+use pplx_space_accounts::{NodeId, OrgId, UserId};
+use pplx_space_auto_lifecycle::AutoLifecyclePolicy;
+use pplx_space_execution_spec::DiskIoLimits;
+use pplx_space_node_model::{NodeDrainMode, NodeGroupId, NodeRole};
+use pplx_space_sandbox_model::{SandboxId, SandboxLifecycle};
+use pplx_space_sandbox_store::{
+    SandboxCreate, create, drain, ingest, insert_unplaced, restore_lease, wake,
+};
+use pplx_space_snapshot_model::{SnapshotId, SnapshotKind, SnapshotState};
+use pplx_space_snapshot_store::NewSnapshot;
+
+use pplx_space_net_common::NetworkPolicyV1;
+use pplx_space_node_model::{NodeGroupName, NodeGroupTemplatePolicy};
+use pplx_space_template_model::{TemplateDesiredState, TemplateId, TemplateVisibility};
+use pplx_space_template_store::templates::NewTemplate;
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -19,28 +31,43 @@ fn group_name(value: &str) -> NodeGroupName {
     NodeGroupName::parse(value).expect("test group name is a valid slug")
 }
 
+/// Register a ready Kubernetes worker and, given a group, mirror it into the
+/// node's row as the node-group label sync does.
 async fn insert_node_in_group(
     pool: &PgPool,
     group_id: impl Into<Option<NodeGroupId>>,
 ) -> TestResult<NodeId> {
-    insert_node_with_role(pool, group_id, "worker").await
-}
+    use pplx_space_node_registration_store::{
+        K8sNodeRegistration, node_group::mirror_worker_node_groups, register_k8s_node,
+    };
 
-async fn insert_node_with_role(
-    pool: &PgPool,
-    group_id: impl Into<Option<NodeGroupId>>,
-    role: &str,
-) -> TestResult<NodeId> {
     let node_id = NodeId::new();
-    sqlx::query(
-        "INSERT INTO nodes (id, address, role, managed_by, state, node_group_id)
-         VALUES ($1, '10.0.0.1'::INET, $2, 'k8s', 'ready', $3)",
+    let name = format!("node-{node_id}");
+    let mut tx = pool.begin().await?;
+    let registered = register_k8s_node(
+        &mut *tx,
+        K8sNodeRegistration {
+            node_id,
+            name: &name,
+            uid: &format!("uid-{node_id}"),
+            role: NodeRole::Worker,
+            address: Some("10.0.0.1"),
+            state: "ready",
+            manage_state: true,
+            instance_id: None,
+        },
+        |_| {},
     )
-    .bind(node_id)
-    .bind(role)
-    .bind(group_id.into())
-    .execute(pool)
     .await?;
+    tx.commit().await?;
+    if !registered {
+        return Err(format!("{node_id} wasn't registered").into());
+    }
+    if let Some(group_id) = group_id.into()
+        && mirror_worker_node_groups(pool, &[name], &[Some(group_id)]).await? != 1
+    {
+        return Err(format!("{node_id} didn't join {group_id}").into());
+    }
     Ok(node_id)
 }
 
@@ -50,38 +77,89 @@ async fn insert_template(
     visibility: &str,
     org_id: Option<OrgId>,
 ) -> TestResult {
-    sqlx::query("INSERT INTO templates (id, name, org_id, visibility) VALUES ($1, $2, $3, $4)")
-        .bind(Uuid::now_v7())
-        .bind(name)
-        .bind(org_id)
-        .bind(visibility)
-        .execute(pool)
-        .await?;
+    // Deny-all egress and `present`, as the column defaults mean them; the stored JSON also lists empty `allow` and `deny`.
+    pplx_space_template_store::templates::insert_if_absent(
+        pool,
+        NewTemplate {
+            id: TemplateId::new(),
+            name,
+            description: None,
+            org_id,
+            visibility: TemplateVisibility::parse(visibility)?,
+            network_policy: &NetworkPolicyV1::deny_all(),
+            desired_state: TemplateDesiredState::Present,
+        },
+    )
+    .await?
+    .ok_or("a template with that name exists")?;
     Ok(())
 }
 
-async fn insert_sandbox(
-    pool: &PgPool,
-    lifecycle: &str,
-    active_node_id: Option<NodeId>,
-    target_node_id: Option<NodeId>,
-) -> TestResult {
-    sqlx::query(
-        "INSERT INTO sandboxes (
-             id, user_id, org_id, lifecycle, placement, managed_by,
-             active_node_id, target_node_id, placement_changed_at,
-             network_policy_generation
-         )
-         VALUES ($1, $2, $3, $4, 'on_node', 'k8s', $5, $6, NOW() - INTERVAL '1 hour', 1)",
+/// Create a sandbox as a create does and start it on `node`; return its id.
+async fn start_on(pool: &PgPool, node: NodeId) -> TestResult<SandboxId> {
+    let id = SandboxId::new();
+    let env = BTreeMap::new();
+    let metadata = BTreeMap::new();
+    let auto_lifecycle = AutoLifecyclePolicy::default();
+    insert_unplaced(
+        pool,
+        &SandboxCreate {
+            id,
+            name: None,
+            user_id: UserId::from_uuid(SEEDED_USER),
+            org_id: OrgId::from_uuid(ORG_A),
+            managed_by: "k8s",
+            template: "base",
+            content_hash: "sha256:base",
+            vcpu: None,
+            memory_mib: None,
+            disk_mib: None,
+            disk_io_limits: DiskIoLimits::default(),
+            env: &env,
+            metadata: &metadata,
+            auto_lifecycle: &auto_lifecycle,
+            network_policy_override_json: None,
+            egress_profiles: &[],
+            activating_client_id: None,
+        },
+        false,
+        None,
+        0,
     )
-    .bind(Uuid::now_v7())
-    .bind(SEEDED_USER)
-    .bind(ORG_A)
-    .bind(lifecycle)
-    .bind(active_node_id)
-    .bind(target_node_id)
-    .execute(pool)
     .await?;
+    create::record_created_placement(pool, id, node).await?;
+    if !create::finalize_created(pool, id, "started", "on_node", Some(node), true, None).await? {
+        return Err(format!("{id} didn't start on {node}").into());
+    }
+    Ok(id)
+}
+
+/// Finish `id`'s suspend as a node's report of it does: `suspended` and
+/// unplaced, targeting the node it ran on.
+async fn finish_suspend(pool: &PgPool, id: SandboxId) -> TestResult {
+    let mut tx = pool.begin().await?;
+    let finalized = ingest::finalize_suspended(
+        &mut *tx,
+        &[ingest::SuspendedFinalizationCandidate {
+            sandbox_id: id,
+            clear_marker: false,
+            published_artifact: None,
+            published_execution_identity: None,
+        }],
+    )
+    .await?;
+    tx.commit().await?;
+    if finalized.len() != 1 {
+        return Err(format!("{id} wasn't finalized suspended").into());
+    }
+    Ok(())
+}
+
+/// Claim a user restore of the suspended `id`.
+async fn claim_user_restore(pool: &PgPool, id: SandboxId) -> TestResult {
+    restore_lease::claim_user_restore(pool, id, 300, Uuid::now_v7(), 60, None)
+        .await?
+        .ok_or_else(|| format!("{id}'s user restore claim lost"))?;
     Ok(())
 }
 
@@ -96,7 +174,7 @@ async fn create_conflicts_and_default_move() -> TestResult {
     let pool = &fixture.pool;
 
     let shared = insert_node_group(
-        pool,
+        &Db::from(pool.clone()),
         &group_name("workers-shared"),
         None,
         NodeGroupTemplatePolicy::Default,
@@ -105,7 +183,7 @@ async fn create_conflicts_and_default_move() -> TestResult {
     .await?;
 
     let dup_name = insert_node_group(
-        pool,
+        &Db::from(pool.clone()),
         &group_name("workers-shared"),
         None,
         NodeGroupTemplatePolicy::Default,
@@ -119,7 +197,7 @@ async fn create_conflicts_and_default_move() -> TestResult {
     );
 
     let second_default = insert_node_group(
-        pool,
+        &Db::from(pool.clone()),
         &group_name("workers-second"),
         None,
         NodeGroupTemplatePolicy::Default,
@@ -134,16 +212,16 @@ async fn create_conflicts_and_default_move() -> TestResult {
 
     // Move the default onto a fresh generic group.
     let other = insert_node_group(
-        pool,
+        &Db::from(pool.clone()),
         &group_name("workers-other"),
         None,
         NodeGroupTemplatePolicy::Default,
         false,
     )
     .await?;
-    let mut tx = pool.begin().await?;
+    let mut tx = Db::from(pool.clone()).begin().await?;
     assert_eq!(
-        lock_current_default_for_update(&mut tx).await?,
+        pplx_space_node_group_store::locks::lock_default_node_group(&mut tx).await?,
         Some(shared)
     );
     move_default_in_tx(&mut tx, other).await?;
@@ -165,7 +243,7 @@ async fn check_constraints_backstop_handler_validation() -> TestResult {
     let pool = &fixture.pool;
 
     let restricted_generic = insert_node_group(
-        pool,
+        &Db::from(pool.clone()),
         &group_name("bad-generic"),
         None,
         NodeGroupTemplatePolicy::Restricted,
@@ -179,7 +257,7 @@ async fn check_constraints_backstop_handler_validation() -> TestResult {
     );
 
     let org_default = insert_node_group(
-        pool,
+        &Db::from(pool.clone()),
         &group_name("bad-default"),
         Some(OrgId::from_uuid(ORG_A)),
         NodeGroupTemplatePolicy::Default,
@@ -204,7 +282,7 @@ async fn group_occupancy_counts_active_and_pinned() -> TestResult {
     };
     let pool = &fixture.pool;
     let group = insert_node_group(
-        pool,
+        &Db::from(pool.clone()),
         &group_name("org-a-dedicated"),
         Some(OrgId::from_uuid(ORG_A)),
         NodeGroupTemplatePolicy::Default,
@@ -213,15 +291,16 @@ async fn group_occupancy_counts_active_and_pinned() -> TestResult {
     .await?;
     let node = insert_node_in_group(pool, group).await?;
 
-    let mut tx = pool.begin().await?;
+    let mut tx = Db::from(pool.clone()).begin().await?;
     let empty = group_occupancy_in_tx(&mut tx, group).await?;
     tx.commit().await?;
     assert_eq!((empty.active, empty.local_snapshots), (0, 0));
 
-    insert_sandbox(pool, "started", Some(node), None).await?;
-    insert_sandbox(pool, "suspended", None, Some(node)).await?;
+    start_on(pool, node).await?;
+    let suspended = start_on(pool, node).await?;
+    finish_suspend(pool, suspended).await?;
 
-    let mut tx = pool.begin().await?;
+    let mut tx = Db::from(pool.clone()).begin().await?;
     let occupied = group_occupancy_in_tx(&mut tx, group).await?;
     tx.commit().await?;
     assert_eq!(occupied.active, 1, "live placement counts");
@@ -244,7 +323,7 @@ async fn group_occupancy_counts_restoring_target_pins() -> TestResult {
     };
     let pool = &fixture.pool;
     let group = insert_node_group(
-        pool,
+        &Db::from(pool.clone()),
         &group_name("org-a-dedicated"),
         Some(OrgId::from_uuid(ORG_A)),
         NodeGroupTemplatePolicy::Default,
@@ -255,8 +334,10 @@ async fn group_occupancy_counts_restoring_target_pins() -> TestResult {
 
     // Non-evacuation restore: active_node_id NULL, target_node_id pins the
     // group node. Must count as active occupancy.
-    insert_sandbox(pool, "restoring", None, Some(node)).await?;
-    let mut tx = pool.begin().await?;
+    let restoring = start_on(pool, node).await?;
+    finish_suspend(pool, restoring).await?;
+    claim_user_restore(pool, restoring).await?;
+    let mut tx = Db::from(pool.clone()).begin().await?;
     let occ = group_occupancy_in_tx(&mut tx, group).await?;
     tx.commit().await?;
     assert_eq!(
@@ -265,15 +346,51 @@ async fn group_occupancy_counts_restoring_target_pins() -> TestResult {
     );
 
     // An evacuation restore (marker set) reads from S3 and does not pin the
-    // group for reassignment purposes — matches the drain blocker.
-    sqlx::query(
-        "UPDATE sandboxes SET evacuation_restore_target = 'started'
-          WHERE lifecycle = 'restoring'",
+    // group for reassignment purposes — matches the drain blocker. A forced
+    // drain of another group's node evacuates its resident the same way:
+    // suspended off the node, then claimed for restore under the marker.
+    let evacuating_group = insert_node_group(
+        &Db::from(pool.clone()),
+        &group_name("org-a-evacuating"),
+        Some(OrgId::from_uuid(ORG_A)),
+        NodeGroupTemplatePolicy::Default,
+        false,
     )
-    .execute(pool)
     .await?;
-    let mut tx = pool.begin().await?;
-    let occ = group_occupancy_in_tx(&mut tx, group).await?;
+    let draining = insert_node_in_group(pool, evacuating_group).await?;
+    let drain_started = pplx_space_node_registration_store::drain_write::update_drain_columns(
+        pool,
+        draining,
+        pplx_space_node_registration_store::drain_write::DrainColumnsUpdate {
+            phase: Some("draining"),
+            set_started_at: true,
+            clear_started_at: false,
+            terminate_decrement_capacity: None,
+            drain_mode: Some(NodeDrainMode::Forced),
+        },
+    )
+    .await?;
+    if !drain_started {
+        return Err("the node's drain wasn't recorded".into());
+    }
+    let evacuated = start_on(pool, draining).await?;
+    if !drain::claim_evacuation_suspend(pool, evacuated, draining, SandboxLifecycle::Started)
+        .await?
+    {
+        return Err("the forced drain didn't claim its resident".into());
+    }
+    finish_suspend(pool, evacuated).await?;
+    restore_lease::claim_evacuation_restore(
+        pool,
+        evacuated,
+        300,
+        60,
+        Some(SandboxLifecycle::Started),
+    )
+    .await?
+    .ok_or("the evacuation restore claim lost")?;
+    let mut tx = Db::from(pool.clone()).begin().await?;
+    let occ = group_occupancy_in_tx(&mut tx, evacuating_group).await?;
     tx.commit().await?;
     assert_eq!(
         occ.active, 0,
@@ -294,7 +411,7 @@ async fn concurrent_set_default_loser_hits_identifiable_conflict() -> TestResult
     };
     let pool = &fixture.pool;
     let group_a = insert_node_group(
-        pool,
+        &Db::from(pool.clone()),
         &group_name("workers-a"),
         None,
         NodeGroupTemplatePolicy::Default,
@@ -302,7 +419,7 @@ async fn concurrent_set_default_loser_hits_identifiable_conflict() -> TestResult
     )
     .await?;
     let group_b = insert_node_group(
-        pool,
+        &Db::from(pool.clone()),
         &group_name("workers-b"),
         None,
         NodeGroupTemplatePolicy::Default,
@@ -313,14 +430,20 @@ async fn concurrent_set_default_loser_hits_identifiable_conflict() -> TestResult
     // tx1 sets A default but hasn't committed; tx2's move scans no
     // committed default (nothing to clear), then blocks on the single-default
     // unique index until tx1 commits — and loses with a violation.
-    let mut tx1 = pool.begin().await?;
-    assert_eq!(lock_current_default_for_update(&mut tx1).await?, None);
+    let mut tx1 = Db::from(pool.clone()).begin().await?;
+    assert_eq!(
+        pplx_space_node_group_store::locks::lock_default_node_group(&mut tx1).await?,
+        None
+    );
     move_default_in_tx(&mut tx1, group_a).await?;
 
     let loser_pool = pool.clone();
     let loser = tokio::spawn(async move {
-        let mut tx2 = loser_pool.begin().await?;
-        assert_eq!(lock_current_default_for_update(&mut tx2).await?, None);
+        let mut tx2 = Db::from(loser_pool.clone()).begin().await?;
+        assert_eq!(
+            pplx_space_node_group_store::locks::lock_default_node_group(&mut tx2).await?,
+            None
+        );
         move_default_in_tx(&mut tx2, group_b).await?;
         tx2.commit().await
     });
@@ -348,7 +471,7 @@ async fn group_occupancy_counts_inflight_uploads_from_group_nodes() -> TestResul
     };
     let pool = &fixture.pool;
     let group = insert_node_group(
-        pool,
+        &Db::from(pool.clone()),
         &group_name("org-a-dedicated"),
         Some(OrgId::from_uuid(ORG_A)),
         NodeGroupTemplatePolicy::Default,
@@ -358,93 +481,44 @@ async fn group_occupancy_counts_inflight_uploads_from_group_nodes() -> TestResul
     let group_node = insert_node_in_group(pool, group).await?;
     let off_group_node = insert_node_in_group(pool, None).await?;
 
-    // Suspended sandbox pinned to an off-group node, but its (fresh)
-    // full-snapshot upload is still in flight from the group node.
-    let sandbox = Uuid::now_v7();
-    sqlx::query(
-        "INSERT INTO sandboxes (
-             id, user_id, org_id, lifecycle, placement, managed_by,
-             target_node_id, placement_changed_at, network_policy_generation
-         )
-         VALUES ($1, $2, $3, 'suspended', 'unplaced', 'k8s', $4,
-                 NOW() - INTERVAL '1 hour', 1)",
+    // Suspended sandbox pinned to an off-group node, while its full-snapshot
+    // upload is still in flight from the group node: it suspended off the
+    // group node, and a restore that placed its pod on the off-group node
+    // was abandoned back to `suspended`, which clears its placement clock.
+    let sandbox = start_on(pool, group_node).await?;
+    crate::test_support::insert_snapshot(
+        pool,
+        &NewSnapshot::new(
+            SnapshotId::new(),
+            sandbox,
+            SnapshotKind::Full,
+            SnapshotState::Creating,
+            OrgId::from_uuid(ORG_A),
+            "s3://group-residue/upload?region=us-east-1".parse()?,
+        )
+        .with_source_node_id(Some(group_node)),
     )
-    .bind(sandbox)
-    .bind(SEEDED_USER)
-    .bind(ORG_A)
-    .bind(off_group_node)
-    .execute(pool)
     .await?;
-    sqlx::query(
-        "INSERT INTO snapshots (id, sandbox_id, type, state, source_node_id, timestamp)
-         VALUES ($1, $2, 'full', 'creating', $3, NOW())",
-    )
-    .bind(Uuid::now_v7())
-    .bind(sandbox)
-    .bind(group_node)
-    .execute(pool)
-    .await?;
-
+    finish_suspend(pool, sandbox).await?;
+    claim_user_restore(pool, sandbox).await?;
     let mut tx = pool.begin().await?;
+    wake::record_pod_node_placement(&mut *tx, sandbox, off_group_node).await?;
+    restore_lease::revert_restore_claim_retiring_placement(&mut *tx, sandbox).await?;
+    tx.commit().await?;
+    let row = pplx_space_sandbox_store::get(pool, sandbox)
+        .await?
+        .ok_or("the drifted sandbox's row is gone")?;
+    if (row.lifecycle.as_str(), row.target_node_id) != ("suspended", Some(off_group_node)) {
+        return Err(format!("{sandbox} didn't drift off the group").into());
+    }
+
+    let mut tx = Db::from(pool.clone()).begin().await?;
     let occupancy = group_occupancy_in_tx(&mut tx, group).await?;
     tx.commit().await?;
     assert_eq!(
         occupancy.local_snapshots, 1,
         "in-flight upload from a group node is group residue"
     );
-    Ok(())
-}
-
-/// The cached-rootfs guard strands only org-specific templates whose
-/// owner differs from the new assignment; generic rootfs never blocks.
-#[tokio::test(flavor = "current_thread")]
-async fn stranded_cached_templates_respects_owner_and_visibility() -> TestResult {
-    let Some(fixture) = postgres_fixture().await? else {
-        return Ok(());
-    };
-    let pool = &fixture.pool;
-    let group = insert_node_group(
-        pool,
-        &group_name("org-a-dedicated"),
-        Some(OrgId::from_uuid(ORG_A)),
-        NodeGroupTemplatePolicy::Default,
-        false,
-    )
-    .await?;
-    let node = insert_node_in_group(pool, group).await?;
-    insert_template(
-        pool,
-        "a-secret",
-        "org_specific",
-        Some(OrgId::from_uuid(ORG_A)),
-    )
-    .await?;
-    insert_template(pool, "base-generic", "generic", None).await?;
-    for template in ["a-secret", "base-generic"] {
-        sqlx::query("INSERT INTO node_template_inventory (node_id, template_name) VALUES ($1, $2)")
-            .bind(node)
-            .bind(template)
-            .execute(pool)
-            .await?;
-    }
-
-    let mut tx = pool.begin().await?;
-    // Releasing to generic strands A's org-specific rootfs.
-    assert_eq!(
-        stranded_cached_templates_in_tx(&mut tx, group, None).await?,
-        1
-    );
-    // Re-assigning to the same owner strands nothing.
-    assert_eq!(
-        stranded_cached_templates_in_tx(&mut tx, group, Some(OrgId::from_uuid(ORG_A))).await?,
-        0
-    );
-    // Handing the group to another org strands A's rootfs.
-    assert_eq!(
-        stranded_cached_templates_in_tx(&mut tx, group, Some(OrgId::from_uuid(ORG_B))).await?,
-        1
-    );
-    tx.commit().await?;
     Ok(())
 }
 
@@ -457,7 +531,7 @@ async fn releasing_restricted_group_resets_policy_and_clears_compat() -> TestRes
     };
     let pool = &fixture.pool;
     let group = insert_node_group(
-        pool,
+        &Db::from(pool.clone()),
         &group_name("org-a-restricted"),
         Some(OrgId::from_uuid(ORG_A)),
         NodeGroupTemplatePolicy::Restricted,
@@ -465,11 +539,11 @@ async fn releasing_restricted_group_resets_policy_and_clears_compat() -> TestRes
     )
     .await?;
     insert_template(pool, "base-generic", "generic", None).await?;
-    let mut tx = pool.begin().await?;
+    let mut tx = Db::from(pool.clone()).begin().await?;
     replace_compat_in_tx(&mut tx, group, &["base-generic".to_string()]).await?;
     tx.commit().await?;
 
-    let mut tx = pool.begin().await?;
+    let mut tx = Db::from(pool.clone()).begin().await?;
     update_group_org_in_tx(&mut tx, group, None, true).await?;
     tx.commit().await?;
 
@@ -496,7 +570,7 @@ async fn compat_replace_and_policy_switch_clear() -> TestResult {
     };
     let pool = &fixture.pool;
     let group = insert_node_group(
-        pool,
+        &Db::from(pool.clone()),
         &group_name("org-a-restricted"),
         Some(OrgId::from_uuid(ORG_A)),
         NodeGroupTemplatePolicy::Restricted,
@@ -512,8 +586,8 @@ async fn compat_replace_and_policy_switch_clear() -> TestResult {
     )
     .await?;
 
-    let mut tx = pool.begin().await?;
-    let known = templates_by_names_in_tx(
+    let mut tx = Db::from(pool.clone()).begin().await?;
+    let known = pplx_space_template_store::templates::share_lock_visibilities(
         &mut tx,
         &["a-secret".to_string(), "base-generic".to_string()],
     )
@@ -528,7 +602,7 @@ async fn compat_replace_and_policy_switch_clear() -> TestResult {
     tx.commit().await?;
 
     // Replace shrinks to one row.
-    let mut tx = pool.begin().await?;
+    let mut tx = Db::from(pool.clone()).begin().await?;
     replace_compat_in_tx(&mut tx, group, &["a-secret".to_string()]).await?;
     tx.commit().await?;
     let store = AdminNodeGroupStore::new(pool.clone());
@@ -542,7 +616,7 @@ async fn compat_replace_and_policy_switch_clear() -> TestResult {
     );
 
     // Switching to `default` clears the rows.
-    let mut tx = pool.begin().await?;
+    let mut tx = Db::from(pool.clone()).begin().await?;
     set_template_policy_in_tx(&mut tx, group, NodeGroupTemplatePolicy::Default).await?;
     tx.commit().await?;
     assert!(
@@ -561,16 +635,14 @@ async fn compat_replace_and_policy_switch_clear() -> TestResult {
 /// hard cross-org rule violated with no database constraint to catch it.
 #[tokio::test(flavor = "current_thread")]
 async fn compat_validation_serializes_against_concurrent_narrowing() -> TestResult {
-    use pplx_space_common_core::types::TemplateVisibility;
-
-    use crate::routes::admin::template_store;
+    use pplx_space_template_model::TemplateVisibility;
 
     let Some(fixture) = postgres_fixture().await? else {
         return Ok(());
     };
     let pool = &fixture.pool;
     let group = insert_node_group(
-        pool,
+        &Db::from(pool.clone()),
         &group_name("org-a-restricted"),
         Some(OrgId::from_uuid(ORG_A)),
         NodeGroupTemplatePolicy::Restricted,
@@ -581,11 +653,15 @@ async fn compat_validation_serializes_against_concurrent_narrowing() -> TestResu
 
     // Compat transaction: lock the group, validate the allowlist. At
     // validation time the template is still generic, so it passes.
-    let mut compat_tx = pool.begin().await?;
-    lock_group_for_update(&mut compat_tx, group)
+    let mut compat_tx = Db::from(pool.clone()).begin().await?;
+    pplx_space_node_group_store::groups::lock_node_group(&mut compat_tx, group)
         .await?
         .expect("group row");
-    let known = templates_by_names_in_tx(&mut compat_tx, &["victim".to_string()]).await?;
+    let known = pplx_space_template_store::templates::share_lock_visibilities(
+        &mut compat_tx,
+        &["victim".to_string()],
+    )
+    .await?;
     assert!(
         known
             .iter()
@@ -602,16 +678,20 @@ async fn compat_validation_serializes_against_concurrent_narrowing() -> TestResu
     let flip_pool = pool.clone();
     let flip = tokio::spawn(async move {
         let mut tx = flip_pool.begin().await?;
-        template_store::lock_template_for_update(&mut tx, "victim").await?;
-        template_store::update_template_visibility_in_tx(
-            &mut tx,
+        pplx_space_template_store::templates::lock_visibility(&mut *tx, "victim").await?;
+        pplx_space_template_store::templates::update_visibility(
+            &mut *tx,
             "victim",
             TemplateVisibility::OrgSpecific,
             Some(OrgId::from_uuid(ORG_B)),
         )
         .await?;
-        template_store::prune_cross_org_compat_in_tx(&mut tx, "victim", OrgId::from_uuid(ORG_B))
-            .await?;
+        pplx_space_node_group_store::prune_cross_org_template_compat(
+            &mut *tx,
+            "victim",
+            OrgId::from_uuid(ORG_B),
+        )
+        .await?;
         tx.commit().await?;
         Ok::<_, sqlx::Error>(())
     });
@@ -624,67 +704,25 @@ async fn compat_validation_serializes_against_concurrent_narrowing() -> TestResu
 
     // Invariant: no group's allowlist may name another org's
     // org-specific template, regardless of interleaving.
-    let cross_org: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*)::BIGINT
-           FROM node_group_template_compat c
-           JOIN node_groups g ON g.id = c.node_group_id
-           JOIN templates t ON t.name = c.template_name
-          WHERE t.visibility = 'org_specific'
-            AND t.org_id IS DISTINCT FROM g.org_id",
-    )
-    .fetch_one(pool)
-    .await?;
+    let store = AdminNodeGroupStore::new(pool.clone());
+    let groups = store.list().await?;
+    let ids: Vec<_> = groups.iter().map(|group| group.id).collect();
+    let mut compat = store.compat_templates_for(&ids).await?;
+    let mut cross_org = 0;
+    for group in &groups {
+        for name in compat.remove(&group.id).unwrap_or_default() {
+            if let Some(template) =
+                pplx_space_template_store::templates::access(pool, &name).await?
+                && template.visibility == "org_specific"
+                && template.org_id.map(OrgId::from_uuid) != group.org_id
+            {
+                cross_org += 1;
+            }
+        }
+    }
     assert_eq!(
         cross_org, 0,
         "allowlist must never retain another org's org-specific template"
-    );
-    Ok(())
-}
-
-/// `nodes_count` must include NULL-membership nodes for the singleton
-/// default group: unlabeled (or unknown-label) nodes mirror as NULL,
-/// which everywhere else resolves to the default generic group. Other
-/// groups count only explicit membership.
-#[tokio::test(flavor = "current_thread")]
-async fn default_group_nodes_count_includes_null_membership() -> TestResult {
-    let Some(fixture) = postgres_fixture().await? else {
-        return Ok(());
-    };
-    let pool = &fixture.pool;
-    let default_group = insert_node_group(
-        pool,
-        &group_name("workers-shared"),
-        None,
-        NodeGroupTemplatePolicy::Default,
-        true,
-    )
-    .await?;
-    let dedicated = insert_node_group(
-        pool,
-        &group_name("org-a-dedicated"),
-        Some(OrgId::from_uuid(ORG_A)),
-        NodeGroupTemplatePolicy::Default,
-        false,
-    )
-    .await?;
-    insert_node_in_group(pool, default_group).await?;
-    insert_node_in_group(pool, None).await?; // unlabeled worker — resolves to default
-    insert_node_in_group(pool, dedicated).await?;
-    // Non-worker rows always sit at NULL (the mirror stamps workers
-    // only); they are not members of the default *worker* pool.
-    insert_node_with_role(pool, None, "builder").await?;
-    insert_node_with_role(pool, None, "cluster").await?;
-
-    let store = AdminNodeGroupStore::new(pool.clone());
-    assert_eq!(
-        store.fetch(default_group).await?.expect("row").nodes_count,
-        2,
-        "default group counts explicit + NULL worker membership, not builder/cluster rows"
-    );
-    assert_eq!(
-        store.fetch(dedicated).await?.expect("row").nodes_count,
-        1,
-        "non-default groups count only explicit membership"
     );
     Ok(())
 }
@@ -699,7 +737,7 @@ async fn delete_blocked_by_node_fk() -> TestResult {
     };
     let pool = &fixture.pool;
     let group = insert_node_group(
-        pool,
+        &Db::from(pool.clone()),
         &group_name("org-a-dedicated"),
         Some(OrgId::from_uuid(ORG_A)),
         NodeGroupTemplatePolicy::Default,
@@ -712,75 +750,12 @@ async fn delete_blocked_by_node_fk() -> TestResult {
     assert_eq!(store.fetch(group).await?.expect("row").nodes_count, 1);
 
     let mut tx = pool.begin().await?;
-    let err = delete_group_in_tx(&mut tx, group).await.unwrap_err();
+    let err = pplx_space_node_group_store::delete_node_group(&mut *tx, group)
+        .await
+        .unwrap_err();
     assert_eq!(
         violated_constraint(&err).as_deref(),
         Some("nodes_node_group_id_fkey")
-    );
-    Ok(())
-}
-
-/// The predicate behind the create handler's provisioning-order guard.
-///
-/// Worth its own test because the state it prevents is a **latch**, not a
-/// transient: the labeler's `ensure_default_group` seeds the default generic
-/// group only while no non-default group exists, so a dedicated group created
-/// on an empty table blocks that seeding permanently — and the default can be
-/// neither deleted nor un-defaulted, so no admin route clears it. One unguarded
-/// call would leave the cluster with dedicated capacity and no generic group,
-/// where every org without dedicated capacity resolves an empty candidate set,
-/// renders no boundary, and is held off the dedicated nodes only by the taint.
-#[tokio::test(flavor = "current_thread")]
-async fn generic_group_existence_gates_dedicated_creation() -> TestResult {
-    let Some(fixture) = postgres_fixture().await? else {
-        return Ok(());
-    };
-    let pool = &fixture.pool;
-
-    // Empty table: nothing to host a generic template, so a dedicated group
-    // must be refused by the caller.
-    assert!(
-        !generic_node_group_exists(pool).await?,
-        "an empty table has no generic group"
-    );
-
-    // A dedicated group alone does not satisfy it — this is the case the guard
-    // exists for, and asserting it is what keeps the predicate from being
-    // written as a bare row count.
-    let org_id = OrgId::new();
-    sqlx::query(sql!(
-        "INSERT INTO organizations (id, name, slug) VALUES ($1, 'Guard Org', $2)"
-    ))
-    .bind(org_id)
-    .bind(format!("guard-org-{org_id}"))
-    .execute(pool)
-    .await?;
-    insert_node_group(
-        pool,
-        &group_name("org-dedicated"),
-        Some(org_id),
-        NodeGroupTemplatePolicy::Default,
-        false,
-    )
-    .await?;
-    assert!(
-        !generic_node_group_exists(pool).await?,
-        "a dedicated group is not a generic one, however many exist"
-    );
-
-    // A generic group satisfies it whether or not it is the cluster default,
-    // because compatibility does not read `is_default`.
-    insert_node_group(
-        pool,
-        &group_name("workers-extra"),
-        None,
-        NodeGroupTemplatePolicy::Default,
-        false,
-    )
-    .await?;
-    assert!(
-        generic_node_group_exists(pool).await?,
-        "a non-default generic group still hosts generic templates"
     );
     Ok(())
 }

@@ -491,13 +491,13 @@ fn network_policy_retirement_forgets_only_the_retired_obligation() {
     let queue = NetworkPolicyReconcileQueue::default();
     for id in ["retired", "retained"] {
         for _ in 0..NETWORK_POLICY_RECONCILE_MAX_ATTEMPTS {
-            queue.enqueue_retry(id.into(), Duration::from_secs(1), "unavailable");
+            queue.enqueue_retry(id.into(), Duration::from_secs(1));
         }
     }
     queue.retire("retired");
     let state = queue.inner.lock().unwrap();
-    assert!(!state.dead.contains_key("retired"));
-    assert!(state.dead.contains_key("retained"));
+    assert!(!state.dead.contains("retired"));
+    assert!(state.dead.contains("retained"));
     drop(state);
     queue.enqueue("retired");
     queue.retire("retired");
@@ -542,16 +542,12 @@ fn network_policy_reconcile_queue_retries_without_duplicates() {
     let queue = NetworkPolicyReconcileQueue::default();
 
     queue.enqueue("sandbox-1");
-    queue.enqueue_retry(
-        "sandbox-1".to_string(),
-        std::time::Duration::from_secs(10),
-        "failed",
-    );
+    queue.enqueue_retry("sandbox-1".to_string(), std::time::Duration::from_secs(10));
     assert_eq!(queue.pending_len(), 0);
     assert_eq!(queue.retry_len(), 1);
 
-    queue.enqueue_retry("sandbox-1".to_string(), std::time::Duration::ZERO, "failed");
-    queue.enqueue_retry("sandbox-1".to_string(), std::time::Duration::ZERO, "failed");
+    queue.enqueue_retry("sandbox-1".to_string(), std::time::Duration::ZERO);
+    queue.enqueue_retry("sandbox-1".to_string(), std::time::Duration::ZERO);
     assert_eq!(queue.pending_len(), 0);
     assert_eq!(queue.retry_len(), 1);
 
@@ -568,11 +564,7 @@ fn network_policy_reconcile_queue_retries_without_duplicates() {
 fn network_policy_reconcile_queue_direct_enqueue_clears_retry() {
     let queue = NetworkPolicyReconcileQueue::default();
 
-    queue.enqueue_retry(
-        "sandbox-1".to_string(),
-        std::time::Duration::from_secs(10),
-        "failed",
-    );
+    queue.enqueue_retry("sandbox-1".to_string(), std::time::Duration::from_secs(10));
     assert_eq!(queue.retry_len(), 1);
 
     queue.enqueue("sandbox-1");
@@ -586,7 +578,7 @@ fn network_policy_reconcile_queue_dead_letters_and_direct_enqueue_recovers() {
     let queue = NetworkPolicyReconcileQueue::default();
 
     for _ in 0..NETWORK_POLICY_RECONCILE_MAX_ATTEMPTS {
-        queue.enqueue_retry("sandbox-1".to_string(), std::time::Duration::ZERO, "failed");
+        queue.enqueue_retry("sandbox-1".to_string(), std::time::Duration::ZERO);
     }
 
     assert_eq!(queue.retry_len(), 0);

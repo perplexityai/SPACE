@@ -11,14 +11,15 @@
 //! rows whose source-of-truth row is either gone or old enough that local-node
 //! observation is no longer part of the wake contract.
 
-use pplx_space_common_core::types::NodeId;
+use pplx_space_accounts::NodeId;
 
-use pplx_space_common_core::sql;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use pplx_space_common_core::types::PositiveDuration;
-use sqlx::PgPool;
+use pplx_space_durations::PositiveDuration;
+use pplx_space_postgres_pool::{Db, DbError};
+use pplx_space_sandbox_teardown::observed_gc;
+use pplx_space_sandbox_teardown::observed_status::{self, ObservedStatusKey};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -116,11 +117,11 @@ pub trait ProjectionGcSink: Send + Sync + 'static {
     fn prune_observed_projections(
         &self,
         request: PruneRequest,
-    ) -> impl std::future::Future<Output = Result<TickReport, sqlx::Error>> + Send;
+    ) -> impl std::future::Future<Output = Result<TickReport, DbError>> + Send;
 }
 
 pub struct ObservedProjectionDbStore {
-    pool: PgPool,
+    db: Db,
     /// Cross-tick sweep positions; see [`DEFAULT_SCAN_WINDOW`]. Reset to the
     /// table start on process restart, which only shortens the current lap.
     laps: Mutex<GcLaps>,
@@ -157,23 +158,16 @@ struct FacetLap {
     high_water: FacetKey,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct FacetKey {
-    node_id: NodeId,
-    facet: String,
-    element: String,
-}
+type FacetKey = ObservedStatusKey;
 
-impl FacetKey {
-    /// Sorts at or before every real key: `node_id` is a FK to `nodes`, so a
-    /// live row with the nil UUID (let alone empty facet and element) cannot
-    /// exist.
-    fn origin() -> Self {
-        Self {
-            node_id: NodeId::from_uuid(Uuid::nil()),
-            facet: String::new(),
-            element: String::new(),
-        }
+/// Sorts at or before every real key: `node_id` is a FK to `nodes`, so a
+/// live row with the nil UUID (let alone empty facet and element) cannot
+/// exist.
+fn facet_key_origin() -> FacetKey {
+    FacetKey {
+        node_id: NodeId::from_uuid(Uuid::nil()),
+        facet: String::new(),
+        element: String::new(),
     }
 }
 
@@ -183,9 +177,9 @@ struct WindowRange<K> {
 }
 
 impl ObservedProjectionDbStore {
-    pub fn new(pool: PgPool) -> Self {
+    pub fn new(db: impl Into<Db>) -> Self {
         Self {
-            pool,
+            db: db.into(),
             laps: Mutex::new(GcLaps::default()),
         }
     }
@@ -210,19 +204,6 @@ impl ObservedProjectionDbStore {
         self.laps.lock().expect("gc lap mutex poisoned").facet = lap;
     }
 
-    /// The newest observed-row id, used as a lap's high-water bound. `None`
-    /// means the table is empty and there is nothing to sweep.
-    async fn newest_observed_sandbox_id(&self) -> Result<Option<Uuid>, sqlx::Error> {
-        sqlx::query_scalar(sql!(
-            "SELECT sandbox_id
-             FROM sandbox_observed_states
-             ORDER BY sandbox_id DESC
-             LIMIT 1"
-        ))
-        .fetch_optional(&self.pool)
-        .await
-    }
-
     /// Measure the next sweep window over `sandbox_observed_states`: the id
     /// closing the half-open range `(cursor, last]` containing at most
     /// `window` rows inside `(cursor, through]`, from a primary-key range
@@ -234,19 +215,13 @@ impl ObservedProjectionDbStore {
         cursor: Uuid,
         through: Uuid,
         window: i64,
-    ) -> Result<Option<WindowRange<Uuid>>, sqlx::Error> {
-        let ids: Vec<Uuid> = sqlx::query_scalar(sql!(
-            "SELECT sandbox_id
-             FROM sandbox_observed_states
-             WHERE sandbox_id > $1
-               AND sandbox_id <= $2
-             ORDER BY sandbox_id
-             LIMIT $3"
-        ))
-        .bind(cursor)
-        .bind(through)
-        .bind(window.max(0))
-        .fetch_all(&self.pool)
+    ) -> Result<Option<WindowRange<Uuid>>, DbError> {
+        let ids = pplx_space_sandbox_teardown::observed_states::window(
+            &self.db,
+            cursor,
+            through,
+            window.max(0),
+        )
         .await?;
 
         let Some(last) = ids.last().copied() else {
@@ -258,22 +233,6 @@ impl ObservedProjectionDbStore {
         }))
     }
 
-    async fn newest_facet_key(&self) -> Result<Option<FacetKey>, sqlx::Error> {
-        let row: Option<(NodeId, String, String)> = sqlx::query_as(sql!(
-            "SELECT node_id, facet, element
-             FROM node_facet_observed_status
-             ORDER BY node_id DESC, facet DESC, element DESC
-             LIMIT 1"
-        ))
-        .fetch_optional(&self.pool)
-        .await?;
-        Ok(row.map(|(node_id, facet, element)| FacetKey {
-            node_id,
-            facet,
-            element,
-        }))
-    }
-
     /// Facet-table counterpart of [`Self::observed_window_range`], row-wise
     /// over the composite primary key.
     async fn facet_window_range(
@@ -281,37 +240,15 @@ impl ObservedProjectionDbStore {
         cursor: &FacetKey,
         through: &FacetKey,
         window: i64,
-    ) -> Result<Option<WindowRange<FacetKey>>, sqlx::Error> {
-        let rows: Vec<(NodeId, String, String)> = sqlx::query_as(sql!(
-            "SELECT node_id, facet, element
-             FROM node_facet_observed_status
-             WHERE (node_id, facet, element) > ROW($1, $2, $3)
-               AND (node_id, facet, element) <= ROW($4, $5, $6)
-             ORDER BY node_id, facet, element
-             LIMIT $7"
-        ))
-        .bind(cursor.node_id)
-        .bind(&cursor.facet)
-        .bind(&cursor.element)
-        .bind(through.node_id)
-        .bind(&through.facet)
-        .bind(&through.element)
-        .bind(window.max(0))
-        .fetch_all(&self.pool)
-        .await?;
+    ) -> Result<Option<WindowRange<FacetKey>>, DbError> {
+        let rows =
+            observed_status::keys_in_window(&self.db, cursor, through, window.max(0)).await?;
 
         let exhausted = (rows.len() as i64) < window;
-        let Some((node_id, facet, element)) = rows.into_iter().last() else {
+        let Some(last) = rows.into_iter().last() else {
             return Ok(None);
         };
-        Ok(Some(WindowRange {
-            last: FacetKey {
-                node_id,
-                facet,
-                element,
-            },
-            exhausted,
-        }))
+        Ok(Some(WindowRange { last, exhausted }))
     }
 }
 
@@ -329,7 +266,7 @@ impl ProjectionGcSink for ObservedProjectionDbStore {
     async fn prune_observed_projections(
         &self,
         request: PruneRequest,
-    ) -> Result<TickReport, sqlx::Error> {
+    ) -> Result<TickReport, DbError> {
         let mut stale_deleted: i64 = 0;
         let mut orphaned_deleted: i64 = 0;
         let mut facet_status_deleted: i64 = 0;
@@ -344,17 +281,19 @@ impl ProjectionGcSink for ObservedProjectionDbStore {
             }
             let lap = match self.observed_lap() {
                 Some(lap) => lap,
-                None => match self.newest_observed_sandbox_id().await? {
-                    Some(high_water) => {
-                        let lap = ObservedLap {
-                            cursor: Uuid::nil(),
-                            high_water,
-                        };
-                        self.store_observed_lap(Some(lap));
-                        lap
+                None => {
+                    match pplx_space_sandbox_teardown::observed_states::newest(&self.db).await? {
+                        Some(high_water) => {
+                            let lap = ObservedLap {
+                                cursor: Uuid::nil(),
+                                high_water,
+                            };
+                            self.store_observed_lap(Some(lap));
+                            lap
+                        }
+                        None => break,
                     }
-                    None => break,
-                },
+                }
             };
             let Some(range) = self
                 .observed_window_range(lap.cursor, lap.high_water, request.scan_window)
@@ -365,21 +304,16 @@ impl ProjectionGcSink for ObservedProjectionDbStore {
             };
 
             let stale = delete_stale_suspended_observed(
-                &self.pool,
+                &self.db,
                 request,
                 stale_budget,
                 lap.cursor,
                 range.last,
             )
             .await?;
-            let orphaned = delete_orphaned_observed(
-                &self.pool,
-                request,
-                orphan_budget,
-                lap.cursor,
-                range.last,
-            )
-            .await?;
+            let orphaned =
+                delete_orphaned_observed(&self.db, request, orphan_budget, lap.cursor, range.last)
+                    .await?;
             stale_deleted += stale.0;
             orphaned_deleted += orphaned.0;
             facet_status_deleted += stale.1.saturating_add(orphaned.1);
@@ -409,10 +343,10 @@ impl ProjectionGcSink for ObservedProjectionDbStore {
             }
             let lap = match self.facet_lap() {
                 Some(lap) => lap,
-                None => match self.newest_facet_key().await? {
+                None => match observed_status::greatest_key(&self.db).await? {
                     Some(high_water) => {
                         let lap = FacetLap {
-                            cursor: FacetKey::origin(),
+                            cursor: facet_key_origin(),
                             high_water,
                         };
                         self.store_facet_lap(Some(lap.clone()));
@@ -430,7 +364,7 @@ impl ProjectionGcSink for ObservedProjectionDbStore {
             };
 
             let facets =
-                delete_orphaned_facets(&self.pool, request, facet_budget, &lap.cursor, &range.last)
+                delete_orphaned_facets(&self.db, request, facet_budget, &lap.cursor, &range.last)
                     .await?;
             facet_lap_deleted += facets.1;
             facet_status_deleted += facets.1;
@@ -456,181 +390,47 @@ impl ProjectionGcSink for ObservedProjectionDbStore {
 }
 
 /// One windowed sweep of stale-suspended observed rows over the primary-key
-/// range `(from, to]`. Candidate selection is deliberately unordered and
-/// window-bounded: eligibility is a per-row probe (a `sandboxes` PK join plus
-/// a facet existence check), so an unwindowed pass paid one probe per
-/// candidate row per tick even when it found nothing new; the previous
-/// ORDER BY + MATERIALIZED candidate CTE additionally forced the full
-/// eligible set to be evaluated and sorted before LIMIT applied. Pick order
-/// cannot matter for a GC: each window deletes what it selects, and the lap
-/// cursor guarantees every row is revisited within one lap.
+/// range `(from, to]`, with their sandboxes' facet rows, through
+/// [`observed_gc::delete_stale_suspended`]. Candidate selection is
+/// deliberately unordered and window-bounded: eligibility is a per-row probe
+/// (a `sandboxes` PK join plus a facet existence check), so an unwindowed
+/// pass paid one probe per candidate row per tick even when it found nothing
+/// new; the previous ORDER BY + MATERIALIZED candidate CTE additionally
+/// forced the full eligible set to be evaluated and sorted before LIMIT
+/// applied. Pick order cannot matter for a GC: each window deletes what it
+/// selects, and the lap cursor guarantees every row is revisited within one
+/// lap.
 async fn delete_stale_suspended_observed(
-    pool: &PgPool,
+    db: &Db,
     request: PruneRequest,
     limit: i64,
     from: Uuid,
     to: Uuid,
-) -> Result<DeleteReportRow, sqlx::Error> {
-    sqlx::query_as(sql!(
-        // `stale` keeps MATERIALIZED for its multiple downstream references;
-        // its own LIMIT still evaluates lazily.
-        "WITH stale AS MATERIALIZED (
-             SELECT sos.sandbox_id, sos.node_id
-             FROM sandbox_observed_states sos
-             JOIN sandboxes s ON s.id = sos.sandbox_id
-             WHERE sos.sandbox_id > $4
-               AND sos.sandbox_id <= $5
-               AND s.lifecycle = 'suspended'
-               AND s.updated_at < NOW() - make_interval(secs => $1::BIGINT)
-               AND NOT EXISTS (
-                   SELECT 1
-                   FROM node_facet_observed_status nfos
-                   WHERE nfos.node_id = sos.node_id
-                     AND nfos.facet = 'sandbox-desired-state'
-                     AND nfos.element = sos.sandbox_id::TEXT
-                     AND nfos.observed_payload ? 'quarantine_recovery'
-                     AND nfos.observed_at
-                         >= NOW() - make_interval(secs => $3::BIGINT)
-               )
-             LIMIT $2
-         ),
-         stale_refs AS MATERIALIZED (
-             SELECT
-                 stale.node_id,
-                 'network-policy'::TEXT AS facet,
-                 'sandbox:' || stale.sandbox_id::TEXT AS element
-             FROM stale
-             UNION ALL
-             SELECT
-                 stale.node_id,
-                 sandbox_facets.facet,
-                 stale.sandbox_id::TEXT AS element
-             FROM stale
-             CROSS JOIN (
-                 VALUES
-                     ('sandbox-inventory'::TEXT),
-                     ('sandbox-desired-state'::TEXT)
-             ) AS sandbox_facets(facet)
-         ),
-         deleted_conditions AS (
-             DELETE FROM node_facet_conditions nfc
-             USING stale_refs
-             WHERE nfc.node_id = stale_refs.node_id
-               AND nfc.facet = stale_refs.facet
-               AND nfc.element = stale_refs.element
-             RETURNING 1
-         ),
-         deleted_status AS (
-             DELETE FROM node_facet_observed_status nfos
-             USING stale_refs
-             WHERE nfos.node_id = stale_refs.node_id
-               AND nfos.facet = stale_refs.facet
-               AND nfos.element = stale_refs.element
-             RETURNING 1
-         ),
-         deleted_observed AS (
-             DELETE FROM sandbox_observed_states sos
-             USING stale
-             WHERE sos.sandbox_id = stale.sandbox_id
-             RETURNING 1
-         )
-         SELECT
-             (SELECT COUNT(*)::BIGINT FROM deleted_observed),
-             (SELECT COUNT(*)::BIGINT FROM deleted_status),
-             (SELECT COUNT(*)::BIGINT FROM deleted_conditions)"
-    ))
-    .bind(secs_i64(request.stale_suspended_age))
-    .bind(limit)
-    .bind(secs_i64(request.orphan_age))
-    .bind(from)
-    .bind(to)
-    .fetch_one(pool)
+) -> Result<DeleteReportRow, DbError> {
+    observed_gc::delete_stale_suspended(
+        db,
+        secs_i64(request.stale_suspended_age),
+        limit,
+        secs_i64(request.orphan_age),
+        from,
+        to,
+    )
     .await
 }
 
 /// One windowed sweep of orphaned observed rows (source-of-truth sandbox row
-/// gone) over the primary-key range `(from, to]`. Windowed and unordered for
+/// gone) over the primary-key range `(from, to]`, with their sandboxes' facet
+/// rows, through [`observed_gc::delete_orphaned`]. Windowed and unordered for
 /// the reasons on [`delete_stale_suspended_observed`]; shares that sweep's
 /// lap windows since both scan `sandbox_observed_states`.
 async fn delete_orphaned_observed(
-    pool: &PgPool,
+    db: &Db,
     request: PruneRequest,
     limit: i64,
     from: Uuid,
     to: Uuid,
-) -> Result<DeleteReportRow, sqlx::Error> {
-    sqlx::query_as(sql!(
-        "WITH stale AS MATERIALIZED (
-             SELECT sos.sandbox_id, sos.node_id
-             FROM sandbox_observed_states sos
-             LEFT JOIN sandboxes s ON s.id = sos.sandbox_id
-             WHERE sos.sandbox_id > $3
-               AND sos.sandbox_id <= $4
-               AND s.id IS NULL
-               AND sos.updated_at < NOW() - make_interval(secs => $1::BIGINT)
-               AND NOT EXISTS (
-                   SELECT 1
-                   FROM node_facet_observed_status nfos
-                   WHERE nfos.node_id = sos.node_id
-                     AND nfos.facet = 'sandbox-desired-state'
-                     AND nfos.element = sos.sandbox_id::TEXT
-                     AND nfos.observed_payload ? 'quarantine_recovery'
-                     AND nfos.observed_at
-                         >= NOW() - make_interval(secs => $1::BIGINT)
-               )
-             LIMIT $2
-         ),
-         stale_refs AS MATERIALIZED (
-             SELECT
-                 stale.node_id,
-                 'network-policy'::TEXT AS facet,
-                 'sandbox:' || stale.sandbox_id::TEXT AS element
-             FROM stale
-             UNION ALL
-             SELECT
-                 stale.node_id,
-                 sandbox_facets.facet,
-                 stale.sandbox_id::TEXT AS element
-             FROM stale
-             CROSS JOIN (
-                 VALUES
-                     ('sandbox-inventory'::TEXT),
-                     ('sandbox-desired-state'::TEXT)
-             ) AS sandbox_facets(facet)
-         ),
-         deleted_conditions AS (
-             DELETE FROM node_facet_conditions nfc
-             USING stale_refs
-             WHERE nfc.node_id = stale_refs.node_id
-               AND nfc.facet = stale_refs.facet
-               AND nfc.element = stale_refs.element
-             RETURNING 1
-         ),
-         deleted_status AS (
-             DELETE FROM node_facet_observed_status nfos
-             USING stale_refs
-             WHERE nfos.node_id = stale_refs.node_id
-               AND nfos.facet = stale_refs.facet
-               AND nfos.element = stale_refs.element
-             RETURNING 1
-         ),
-         deleted_observed AS (
-             DELETE FROM sandbox_observed_states sos
-             USING stale
-             WHERE sos.sandbox_id = stale.sandbox_id
-             RETURNING 1
-         )
-         SELECT
-             (SELECT COUNT(*)::BIGINT FROM deleted_observed),
-             (SELECT COUNT(*)::BIGINT FROM deleted_status),
-             (SELECT COUNT(*)::BIGINT FROM deleted_conditions)"
-    ))
-    .bind(secs_i64(request.orphan_age))
-    .bind(limit)
-    .bind(from)
-    .bind(to)
-    .fetch_one(pool)
-    .await
+) -> Result<DeleteReportRow, DbError> {
+    observed_gc::delete_orphaned(db, secs_i64(request.orphan_age), limit, from, to).await
 }
 
 /// One windowed sweep of orphaned facet rows over the composite-primary-key
@@ -639,96 +439,14 @@ async fn delete_orphaned_observed(
 /// eligibility branches are each a per-row existence probe, which is what an
 /// unwindowed pass paid for every aged row every tick.
 async fn delete_orphaned_facets(
-    pool: &PgPool,
+    db: &Db,
     request: PruneRequest,
     limit: i64,
     from: &FacetKey,
     to: &FacetKey,
-) -> Result<DeleteReportRow, sqlx::Error> {
-    sqlx::query_as(sql!(
-        "WITH stale AS MATERIALIZED (
-             SELECT nfos.node_id, nfos.facet, nfos.element
-             FROM node_facet_observed_status nfos
-             WHERE (nfos.node_id, nfos.facet, nfos.element) > ROW($3, $4, $5)
-               AND (nfos.node_id, nfos.facet, nfos.element) <= ROW($6, $7, $8)
-               AND nfos.updated_at < NOW() - make_interval(secs => $1::BIGINT)
-               AND (
-                   (
-                       nfos.facet = 'network-policy'
-                       AND nfos.element LIKE 'sandbox:%'
-                       AND NOT EXISTS (
-                           SELECT 1
-                           FROM sandbox_observed_states sos
-                           WHERE sos.node_id = nfos.node_id
-                             AND nfos.element = 'sandbox:' || sos.sandbox_id::TEXT
-                       )
-                   )
-                   OR (
-                       nfos.facet = 'network-policy'
-                       AND nfos.element LIKE 'template:%'
-                       AND NOT EXISTS (
-                           SELECT 1
-                           FROM node_template_inventory nti
-                           WHERE nti.node_id = nfos.node_id
-                             AND nfos.element = 'template:' || nti.template_name
-                       )
-                   )
-                   OR (
-                       nfos.facet IN ('sandbox-inventory', 'sandbox-desired-state')
-                       AND NOT EXISTS (
-                           SELECT 1
-                           FROM sandbox_observed_states sos
-                           WHERE sos.node_id = nfos.node_id
-                             AND nfos.element = sos.sandbox_id::TEXT
-                       )
-                   )
-                   OR (
-                       nfos.facet IN (
-                           'template-inventory',
-                           'template-desired-state',
-                           'template-base-snapshot-policy'
-                       )
-                       AND NOT EXISTS (
-                           SELECT 1
-                           FROM node_template_inventory nti
-                           WHERE nti.node_id = nfos.node_id
-                             AND nfos.element = nti.template_name
-                       )
-                   )
-               )
-             LIMIT $2
-         ),
-         deleted_conditions AS (
-             DELETE FROM node_facet_conditions nfc
-             USING stale
-             WHERE nfc.node_id = stale.node_id
-               AND nfc.facet = stale.facet
-               AND nfc.element = stale.element
-             RETURNING 1
-         ),
-         deleted_status AS (
-             DELETE FROM node_facet_observed_status nfos
-             USING stale
-             WHERE nfos.node_id = stale.node_id
-               AND nfos.facet = stale.facet
-               AND nfos.element = stale.element
-             RETURNING 1
-         )
-         SELECT
-             0::BIGINT,
-             (SELECT COUNT(*)::BIGINT FROM deleted_status),
-             (SELECT COUNT(*)::BIGINT FROM deleted_conditions)"
-    ))
-    .bind(secs_i64(request.orphan_age))
-    .bind(limit)
-    .bind(from.node_id)
-    .bind(&from.facet)
-    .bind(&from.element)
-    .bind(to.node_id)
-    .bind(&to.facet)
-    .bind(&to.element)
-    .fetch_one(pool)
-    .await
+) -> Result<DeleteReportRow, DbError> {
+    observed_status::delete_orphaned_in_window(db, secs_i64(request.orphan_age), limit, from, to)
+        .await
 }
 
 pub struct Reconciler<S: ProjectionGcSink> {
@@ -816,7 +534,7 @@ pub async fn run<S: ProjectionGcSink>(
 
 pub fn run_with_pool(
     config: ReconcilerConfig,
-    pool: PgPool,
+    pool: impl Into<Db>,
     shutdown_token: CancellationToken,
 ) -> impl std::future::Future<Output = ()> {
     run(config, ObservedProjectionDbStore::new(pool), shutdown_token)

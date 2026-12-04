@@ -1,4 +1,4 @@
 //! The metrics node-ctl records.
 
-pub mod node_disk;
+pub mod orphan_inventory;
 pub mod reconcile;

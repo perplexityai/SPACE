@@ -1,187 +1,11 @@
 use std::net::SocketAddr;
-use std::os::fd::OwnedFd;
 use std::os::fd::{AsFd, AsRawFd, IntoRawFd};
 use std::time::{Duration, Instant};
 
 use nix::fcntl::{FcntlArg, FdFlag, fcntl};
 use nix::sys::resource::{Resource, setrlimit as nix_setrlimit};
-use pplx_space_common_core::types::{LinuxPid, ProcessSignal};
+use pplx_space_pidfd_process::validate_process_pid;
 use serde::{Deserialize, Serialize};
-
-/// Check if a PID is alive.
-pub fn is_pid_alive(pid: u32) -> bool {
-    if validate_process_pid(pid).is_err() {
-        return false;
-    }
-    let proc_dir = format!("/proc/{pid}");
-    if !std::path::Path::new(&proc_dir).exists() {
-        return false;
-    }
-
-    !matches!(read_process_state(pid), Some('Z' | 'X' | 'x'))
-}
-
-fn read_process_state(pid: u32) -> Option<char> {
-    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
-    process_state_from_status(&status)
-}
-
-fn process_state_from_status(status: &str) -> Option<char> {
-    status
-        .lines()
-        .find_map(|line| line.strip_prefix("State:"))
-        .and_then(|state| state.trim_start().chars().next())
-}
-
-/// Validate a host process PID before using it with kill(2).
-///
-/// POSIX gives pid 0 and negative values process-group semantics. Node-manager
-/// only ever intends to address a single process, so reject values that could
-/// signal more broadly than the sandbox process.
-pub fn validate_process_pid(pid: u32) -> Result<libc::pid_t, String> {
-    let pid = LinuxPid::try_from_u32(pid).map_err(|error| error.to_string())?;
-    let raw = pid.get().get();
-    if raw == std::process::id() {
-        return Err(format!("refusing to signal node-manager pid {raw}"));
-    }
-    if raw > i32::MAX as u32 {
-        return Err(format!("pid {raw} exceeds libc::pid_t range"));
-    }
-    Ok(raw as libc::pid_t)
-}
-
-pub fn validate_raw_process_pid(pid: i32) -> Result<libc::pid_t, String> {
-    let pid = u32::try_from(pid)
-        .map_err(|error| format!("refusing to signal invalid pid {pid}: {error}"))?;
-    validate_process_pid(pid)
-}
-
-pub fn signal_process(pid: u32, signal: i32) -> Result<bool, String> {
-    let pid = validate_process_pid(pid)?;
-    let signal = ProcessSignal::try_from_i32(signal).map_err(|error| error.to_string())?;
-    Ok(kill_single_process(pid, signal))
-}
-
-pub fn signal_raw_process(pid: i32, signal: i32) -> Result<bool, String> {
-    let pid = validate_raw_process_pid(pid)?;
-    let signal = ProcessSignal::try_from_i32(signal).map_err(|error| error.to_string())?;
-    Ok(kill_single_process(pid, signal))
-}
-
-fn kill_single_process(pid: libc::pid_t, signal: ProcessSignal) -> bool {
-    // SAFETY: `pid` and `signal` were validated above and target a single
-    // process, avoiding kill(2)'s process-group semantics.
-    unsafe { libc::kill(pid, signal.as_i32()) == 0 }
-}
-
-#[derive(Debug, thiserror::Error)]
-pub enum ProcessHandleError {
-    #[error("invalid pid: {0}")]
-    InvalidPid(String),
-    #[error("process {pid} not found")]
-    NotFound { pid: u32 },
-    #[error("pidfd_open({pid}) failed: {source}")]
-    Open {
-        pid: u32,
-        #[source]
-        source: std::io::Error,
-    },
-    #[error("invalid process signal: {0}")]
-    InvalidSignal(String),
-    #[error("pidfd_send_signal({pid}) failed: {source}")]
-    Signal {
-        pid: u32,
-        #[source]
-        source: std::io::Error,
-    },
-}
-
-impl ProcessHandleError {
-    pub fn is_not_found(&self) -> bool {
-        matches!(self, Self::NotFound { .. })
-    }
-}
-
-pub struct ProcessHandle {
-    pid: u32,
-    pidfd: OwnedFd,
-}
-
-impl ProcessHandle {
-    pub fn open(pid: u32) -> Result<Self, ProcessHandleError> {
-        let raw_pid = validate_process_pid(pid).map_err(ProcessHandleError::InvalidPid)?;
-        open_process_handle(pid, raw_pid)
-    }
-
-    pub fn pid(&self) -> u32 {
-        self.pid
-    }
-
-    /// Observe the pinned process, including an unreaped zombie; never a reused PID.
-    pub fn has_exited(&self) -> std::io::Result<bool> {
-        use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
-        let mut descriptors = [PollFd::new(self.pidfd.as_fd(), PollFlags::POLLIN)];
-        // poll(2) is never restarted after a signal handler, and the
-        // supervisor handles SIGCHLD for every child it reaps. A zero-timeout
-        // poll has no side effects, so retrying it is always safe.
-        loop {
-            match poll(&mut descriptors, PollTimeout::ZERO) {
-                Ok(_) => break,
-                Err(nix::errno::Errno::EINTR) => {}
-                Err(error) => return Err(error.into()),
-            }
-        }
-        let [descriptor] = descriptors;
-        let events = descriptor
-            .revents()
-            .ok_or_else(|| std::io::Error::other("unknown process poll events"))?;
-        if events.intersects(PollFlags::POLLERR | PollFlags::POLLNVAL) {
-            return Err(std::io::Error::other("cannot observe pinned process exit"));
-        }
-        Ok(events.intersects(PollFlags::POLLIN | PollFlags::POLLHUP))
-    }
-
-    pub fn signal(&self, signal: i32) -> Result<bool, ProcessHandleError> {
-        let signal = ProcessSignal::try_from_i32(signal)
-            .map_err(|error| ProcessHandleError::InvalidSignal(error.to_string()))?;
-        signal_process_handle(self, signal)
-    }
-}
-
-pub(super) fn pin_current_process() -> Result<ProcessHandle, ProcessHandleError> {
-    let pid = nix::unistd::getpid().as_raw();
-    open_process_handle(pid.cast_unsigned(), pid)
-}
-
-fn open_process_handle(
-    pid: u32,
-    raw_pid: libc::pid_t,
-) -> Result<ProcessHandle, ProcessHandleError> {
-    let process_pid = rustix::process::Pid::from_raw(raw_pid)
-        .ok_or_else(|| ProcessHandleError::InvalidPid("pid must be positive".into()))?;
-    match rustix::process::pidfd_open(process_pid, rustix::process::PidfdFlags::empty()) {
-        Ok(pidfd) => Ok(ProcessHandle { pid, pidfd }),
-        Err(rustix::io::Errno::SRCH) => Err(ProcessHandleError::NotFound { pid }),
-        Err(source) => Err(ProcessHandleError::Open {
-            pid,
-            source: source.into(),
-        }),
-    }
-}
-
-fn signal_process_handle(
-    handle: &ProcessHandle,
-    signal: ProcessSignal,
-) -> Result<bool, ProcessHandleError> {
-    match pplx_space_common_core::host::linux::signal_pidfd(&handle.pidfd, signal) {
-        Ok(()) => Ok(true),
-        Err(source) if source.raw_os_error() == Some(libc::ESRCH) => Ok(false),
-        Err(source) => Err(ProcessHandleError::Signal {
-            pid: handle.pid,
-            source,
-        }),
-    }
-}
 
 const FIRECRACKER_READINESS_POLL: Duration = Duration::from_millis(5);
 const FIRECRACKER_LAUNCH_READINESS_POLL: Duration = Duration::from_millis(1);
@@ -263,6 +87,12 @@ pub struct PreExecSocket {
     pub recvorigdstaddr: bool,
     /// CLI arg name to pass the FD number (e.g., "--tcp-fd")
     pub fd_arg: String,
+    /// An already-bound socket the launcher inherited for this entry, used
+    /// instead of binding a fresh one. A replacement takes over its
+    /// predecessor's socket this way, so what is queued on it while neither
+    /// process reads it is delivered rather than dropped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inherited_fd: Option<i32>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -341,6 +171,7 @@ pub fn prepare_sidecar_launch(
     use nix::unistd::{Gid, Uid};
     use std::ffi::CString;
 
+    super::validate_sidecar_launch_strings(&program, &args, &env)?;
     let ns_file = std::fs::File::open(&ns_path)
         .map_err(|e| format!("failed to open namespace {ns_path}: {e}"))?;
     let c_program =
@@ -349,9 +180,6 @@ pub fn prepare_sidecar_launch(
     let c_env: Vec<(CString, CString)> = env
         .into_iter()
         .map(|(key, value)| {
-            if key.is_empty() || key.contains('=') {
-                return Err("invalid env key: must be nonempty and contain no '='".into());
-            }
             Ok((
                 CString::new(key).map_err(|e| format!("invalid env key: {e}"))?,
                 CString::new(value).map_err(|e| format!("invalid env value: {e}"))?,
@@ -366,7 +194,7 @@ pub fn prepare_sidecar_launch(
     crate::cgroup::join_cgroup(&cgroup_path)?;
 
     for sock_cfg in &pre_exec_sockets {
-        let fd = create_pre_exec_socket(sock_cfg)
+        let fd = pre_exec_socket_fd(sock_cfg)
             .map_err(|e| format!("sidecar socket creation failed: {e}"))?;
         full_args.push(sock_cfg.fd_arg.clone());
         full_args.push(fd.to_string());
@@ -385,7 +213,7 @@ pub fn prepare_sidecar_launch(
 
     // Before setuid: an unprivileged, non-dumpable process cannot open its own
     // /proc/self/oom_score_adj.
-    pplx_space_common_core::host::linux::prefer_for_oom_kill()
+    pplx_space_host_linux::prefer_for_oom_kill()
         .map_err(|error| format!("set oom_score_adj failed: {error}"))?;
     nix::unistd::setgroups(&[]).map_err(|e| format!("setgroups([]) failed: {e}"))?;
     nix::unistd::setgid(Gid::from_raw(gid)).map_err(|e| format!("setgid failed: {e}"))?;
@@ -433,8 +261,8 @@ fn apply_child_hardening() -> Result<(), String> {
     set_child_rlimit(
         "RLIMIT_NOFILE",
         Resource::RLIMIT_NOFILE,
-        pplx_space_common_core::host::linux::SANDBOX_PROCESS_NOFILE_LIMIT,
-        pplx_space_common_core::host::linux::SANDBOX_PROCESS_NOFILE_LIMIT,
+        pplx_space_host_layout::SANDBOX_PROCESS_NOFILE_LIMIT,
+        pplx_space_host_layout::SANDBOX_PROCESS_NOFILE_LIMIT,
     )?;
     set_child_rlimit("RLIMIT_NPROC", Resource::RLIMIT_NPROC, 512, 512)?;
 
@@ -475,6 +303,31 @@ fn grant_ambient_cap_net_admin() -> Result<(), String> {
     Ok(())
 }
 
+/// The descriptor the sidecar receives for `cfg`: its inherited socket when
+/// it has one, otherwise a freshly bound one.
+/// Called in the child process after setns() but before setuid().
+fn pre_exec_socket_fd(cfg: &PreExecSocket) -> Result<i32, String> {
+    match cfg.inherited_fd {
+        Some(fd) => adopt_inherited_socket(fd, cfg),
+        None => create_pre_exec_socket(cfg),
+    }
+}
+
+/// Keep a socket the supervisor passed for `cfg`, reapplying its options.
+fn adopt_inherited_socket(fd: i32, cfg: &PreExecSocket) -> Result<i32, String> {
+    if fd < 0 {
+        return Err(format!("invalid inherited socket fd {fd}"));
+    }
+    // SAFETY: the supervisor passes this launcher the descriptor for this
+    // entry alone, and it stays open until the sidecar's exec. Borrowing it
+    // takes no ownership.
+    let socket = unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) };
+    fcntl(socket, FcntlArg::F_GETFD)
+        .map_err(|error| format!("inherited socket fd {fd} is not open: {error}"))?;
+    configure_pre_exec_socket(&socket, cfg)?;
+    Ok(fd)
+}
+
 /// Create a socket with the specified options. Returns the raw FD.
 /// Called in the child process after setns() but before setuid().
 fn create_pre_exec_socket(cfg: &PreExecSocket) -> Result<i32, String> {
@@ -500,11 +353,11 @@ fn configure_pre_exec_socket(
     cfg: &PreExecSocket,
 ) -> Result<(), String> {
     if cfg.transparent {
-        pplx_space_net_common::orig_dst::set_ip_transparent(socket)
+        pplx_space_transparent_proxy_socket::set_ip_transparent(socket)
             .map_err(|e| format!("IP_TRANSPARENT: {e}"))?;
     }
     if cfg.recvorigdstaddr {
-        pplx_space_net_common::orig_dst::set_recvorigdstaddr(socket)
+        pplx_space_transparent_proxy_socket::set_recvorigdstaddr(socket)
             .map_err(|e| format!("IP_RECVORIGDSTADDR: {e}"))?;
     }
     clear_cloexec(socket)
@@ -674,7 +527,7 @@ fn jailer_args(config: JailerArgs<'_>) -> Vec<String> {
         "--resource-limit".to_string(),
         format!(
             "no-file={}",
-            pplx_space_common_core::host::linux::SANDBOX_PROCESS_NOFILE_LIMIT
+            pplx_space_host_layout::SANDBOX_PROCESS_NOFILE_LIMIT
         ),
         "--new-pid-ns".to_string(),
     ];
@@ -720,12 +573,14 @@ fn direct_jailer_command(
     let mut cmd = std::process::Command::new(&program);
     cmd.env_clear().env("PATH", JAILER_PATH);
     cmd.args(jailer_args);
-    // Jailer and the Firecracker process it daemonizes inherit this score.
+    // Firecracker and sandbox sidecars run with the maximum OOM score so host
+    // memory pressure kills sandboxes before node services. Jailer and the
+    // Firecracker process it daemonizes inherit this score.
     // Registered first: the sealed-executable hook below never returns.
     // SAFETY: `prefer_for_oom_kill` is async-signal-safe.
     unsafe {
         use std::os::unix::process::CommandExt;
-        cmd.pre_exec(pplx_space_common_core::host::linux::prefer_for_oom_kill);
+        cmd.pre_exec(pplx_space_host_linux::prefer_for_oom_kill);
     }
     if let JailerExecutable::Sealed(file) = jailer {
         bind_jailer_descriptor(&mut cmd, file.file().try_clone()?, &program, jailer_args)?;

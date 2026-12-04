@@ -1,4 +1,6 @@
 use super::*;
+#[cfg(feature = "serde")]
+use pplx_space_execution_spec::SnapshotExecutionMetadata;
 
 fn observed(definition: &EnvironmentDefinition) -> ExecutionMetadata {
     let spec = definition.descriptor().spec();
@@ -123,4 +125,31 @@ fn cold_boot_source_ignores_producer_version_and_format_but_not_platform_or_kern
         };
         assert_eq!(found, expected, "{name}");
     }
+
+    let mut e1_spec = definition.descriptor().spec().clone();
+    let RuntimeBinding::ManagedRelease(release) = &mut e1_spec.runtime;
+    release.runtime.version = "1.17.0".parse().unwrap();
+    let e1_raw = EnvironmentDefinition::new(e1_spec.try_into().unwrap());
+    let e1 = e1_raw.into_runtime_neutral().unwrap();
+    assert!(!definition.allows_pinned_guest_kernel() && e1.allows_pinned_guest_kernel());
+    let stock = e1.execution_requirements().unwrap();
+    let with_dig = |d| {
+        let mut c = stock.components()[0].clone();
+        c.digest = Some(d);
+        c
+    };
+    let sha_c = with_dig(Digest::sha256([0x42; 32]));
+    let custom_sha = e1.execution_requirements_with_boot_component(&sha_c);
+    e1.check_execution(&custom_sha.unwrap()).unwrap();
+    let blake3 = with_dig(Digest::blake3([0x42; 32]));
+    assert_eq!(
+        e1.execution_requirements_with_boot_component(&blake3),
+        Err(EnvironmentBindingError::BootComponents)
+    );
+    let (rt, st) = (stock.runtime().clone(), stock.state_format().cloned());
+    let b3_raw = ExecutionMetadata::new(rt, stock.guest(), st, vec![blake3]).unwrap();
+    assert_eq!(
+        e1.check_execution(&b3_raw.with_environment(e1.reference())),
+        Err(EnvironmentBindingError::BootComponents)
+    );
 }

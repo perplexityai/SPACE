@@ -24,8 +24,8 @@ fn request(disk_io_limits: Option<DiskIoLimits>) -> WarmPoolPolicyRequest {
     }
 }
 
-fn row(disk_io_limits: Option<DiskIoLimits>) -> WarmPoolPolicyRow {
-    WarmPoolPolicyRow {
+fn row(disk_io_limits: Option<DiskIoLimits>) -> WarmPoolPolicyRecord {
+    WarmPoolPolicyRecord {
         template_name: "custom-runtime".to_string(),
         runtime: "fc".to_string(),
         vcpu: 4,
@@ -139,18 +139,27 @@ async fn legacy_upsert_preserves_disk_capacity_and_explicit_reset_clears_it() ->
     let mut configured = request(None);
     configured.disk_mib = Some(32768);
     assert_eq!(
-        store_policy(&db.pool, &configured).await?.disk_mib,
+        store_policy(&Db::from(db.pool.clone()), &configured)
+            .await?
+            .disk_mib,
         Some(32768)
     );
 
     assert_eq!(
-        store_policy(&db.pool, &request(None)).await?.disk_mib,
+        store_policy(&Db::from(db.pool.clone()), &request(None))
+            .await?
+            .disk_mib,
         Some(32768)
     );
 
     let mut reset = request(None);
     reset.reset_disk_to_template_default = true;
-    assert!(store_policy(&db.pool, &reset).await?.disk_mib.is_none());
+    assert!(
+        store_policy(&Db::from(db.pool.clone()), &reset)
+            .await?
+            .disk_mib
+            .is_none()
+    );
     Ok(())
 }
 
@@ -170,7 +179,8 @@ async fn deprecated_retain_shape_on_miss_is_accepted_and_ignored() -> TestResult
         }))?;
         assert_eq!(request.retain_shape_on_miss, Some(legacy_value));
 
-        let response = WarmPoolPolicyResponse::from(store_policy(&db.pool, &request).await?);
+        let response =
+            WarmPoolPolicyResponse::from(store_policy(&Db::from(db.pool.clone()), &request).await?);
         assert!(
             response.retain_shape_on_miss,
             "cold misses always retain the policy shape"
@@ -184,17 +194,17 @@ async fn legacy_upsert_preserves_limits_and_explicit_reset_clears_them() -> Test
     let db = pg_test_db().await?;
     let limits = DiskIoLimits::try_new(5_000, 200).unwrap();
 
-    let inserted = store_policy(&db.pool, &request(Some(limits))).await?;
+    let inserted = store_policy(&Db::from(db.pool.clone()), &request(Some(limits))).await?;
     assert_eq!(inserted.disk_io_max_operations_per_sec, Some(5_000));
     assert_eq!(inserted.disk_io_max_bandwidth_mib_per_sec, Some(200));
 
-    let preserved = store_policy(&db.pool, &request(None)).await?;
+    let preserved = store_policy(&Db::from(db.pool.clone()), &request(None)).await?;
     assert_eq!(preserved.disk_io_max_operations_per_sec, Some(5_000));
     assert_eq!(preserved.disk_io_max_bandwidth_mib_per_sec, Some(200));
 
     let mut reset = request(None);
     reset.reset_disk_io_to_default = true;
-    let cleared = store_policy(&db.pool, &reset).await?;
+    let cleared = store_policy(&Db::from(db.pool.clone()), &reset).await?;
     assert!(cleared.disk_io_max_operations_per_sec.is_none());
     assert!(cleared.disk_io_max_bandwidth_mib_per_sec.is_none());
     Ok(())

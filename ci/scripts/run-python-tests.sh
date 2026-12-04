@@ -47,17 +47,21 @@ wait_for_docker() {
     done
 }
 
+# The server is started like the Rust tests' shared server
+# (space_start_test_postgres in lib/test-deps.sh): its data directory is a
+# tmpfs and it runs with fsync, synchronous_commit and full_page_writes off. It
+# lives for one run and is deleted with its data, so crash durability buys
+# nothing. The firewall rules tests replay the migrations into a new database
+# per test, a commit per file; with fsync on a busy disk that replay stretches
+# from seconds to minutes, long enough to trip a migration's own
+# statement_timeout. A full run peaked at 80 MiB of data with 4 workers and at
+# 107 MiB with 32.
 start_postgres() {
     postgres_container="space-python-tests-${BUILDKITE_BUILD_ID:-$$}"
-    postgres_image="$(space_test_dependency_postgres_image)"
-    space_pull_docker_image "${postgres_image}"
-    docker run \
-        --detach \
-        --pull=never \
+    space_pull_docker_image "$(space_test_dependency_postgres_image)"
+    space_start_test_postgres \
         --name "${postgres_container}" \
-        --env POSTGRES_HOST_AUTH_METHOD=trust \
         --publish 127.0.0.1::5432 \
-        "${postgres_image}" \
         >/dev/null
     cleanup() {
         docker rm --force "${postgres_container}" >/dev/null 2>&1 || true
@@ -102,6 +106,15 @@ if [ -n "${CI:-}" ]; then
 else
     uv_lock_mode=--frozen
 fi
+
+# Generated coverage documentation is part of the scenario declaration contract.
+echo "--- :python: Checking the generated smoke scenario index"
+"${uv_bin}" run \
+    "${uv_lock_mode}" \
+    --project "${REPO_ROOT}" \
+    --python 3.11 \
+    --group test \
+    python -m space_smoke.inventory --check
 
 # One worker per CPU (pytest-xdist): one at a time, the 1,978 tests took
 # 163 s. --dist loadfile keeps a file's tests on one worker, so tests that

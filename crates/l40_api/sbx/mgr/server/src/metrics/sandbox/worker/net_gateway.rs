@@ -3,34 +3,15 @@
 
 use super::*;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum RouteVerificationBundleReloadResult {
-    Updated,
-    Unchanged,
-    Absent,
-    Missing,
-    Invalid,
-    Stale,
-    Conflict,
-}
-
-impl RouteVerificationBundleReloadResult {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Updated => "updated",
-            Self::Unchanged => "unchanged",
-            Self::Absent => "absent",
-            Self::Missing => "missing",
-            Self::Invalid => "invalid",
-            Self::Stale => "stale",
-            Self::Conflict => "conflict",
-        }
-    }
-}
-
-impl fmt::Display for RouteVerificationBundleReloadResult {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
+metric_vocabulary! {
+    RouteVerificationBundleReloadResult {
+        Updated => "updated",
+        Unchanged => "unchanged",
+        Absent => "absent",
+        Missing => "missing",
+        Invalid => "invalid",
+        Stale => "stale",
+        Conflict => "conflict",
     }
 }
 
@@ -50,34 +31,16 @@ pub fn route_verification_bundle_generation(generation: u64) {
     );
 }
 
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub enum NetGatewayRouteVerificationStatus {
-    Disabled,
-    Matched,
-    Probing,
-    Converging,
-    Mismatched,
-    Unsupported,
-    Unknown,
-}
-
-impl NetGatewayRouteVerificationStatus {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Disabled => "disabled",
-            Self::Matched => "matched",
-            Self::Probing => "probing",
-            Self::Converging => "converging",
-            Self::Mismatched => "mismatched",
-            Self::Unsupported => "unsupported",
-            Self::Unknown => "unknown",
-        }
-    }
-}
-
-impl fmt::Display for NetGatewayRouteVerificationStatus {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
+metric_vocabulary! {
+    #[derive(Hash)]
+    NetGatewayRouteVerificationStatus {
+        Disabled => "disabled",
+        Matched => "matched",
+        Probing => "probing",
+        Converging => "converging",
+        Mismatched => "mismatched",
+        Unsupported => "unsupported",
+        Unknown => "unknown",
     }
 }
 
@@ -89,52 +52,21 @@ pub fn net_gateway_route_verification(value: usize, status: NetGatewayRouteVerif
     );
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum NetGatewayRouteSecurityPushOperation {
-    Identity,
-    VerificationKeys,
-}
-
-impl NetGatewayRouteSecurityPushOperation {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Identity => "identity",
-            Self::VerificationKeys => "verification_keys",
-        }
+metric_vocabulary! {
+    NetGatewayRouteSecurityPushOperation {
+        Identity => "identity",
+        VerificationKeys => "verification_keys",
     }
 }
 
-impl fmt::Display for NetGatewayRouteSecurityPushOperation {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum NetGatewayRouteSecurityPushOutcome {
-    Applied,
-    /// There is no local route identity to push at all.
-    Absent,
-    Diverged,
-    Unsupported,
-    Failed,
-}
-
-impl NetGatewayRouteSecurityPushOutcome {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Applied => "applied",
-            Self::Absent => "absent",
-            Self::Diverged => "diverged",
-            Self::Unsupported => "unsupported",
-            Self::Failed => "failed",
-        }
-    }
-}
-
-impl fmt::Display for NetGatewayRouteSecurityPushOutcome {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
+metric_vocabulary! {
+    NetGatewayRouteSecurityPushOutcome {
+        Applied => "applied",
+        /// There is no local route identity to push at all.
+        Absent => "absent",
+        Diverged => "diverged",
+        Unsupported => "unsupported",
+        Failed => "failed",
     }
 }
 
@@ -168,20 +100,12 @@ pub fn net_gateway_live(value: usize, gateway_sha: &str, lifecycle: &str) {
     );
 }
 
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub enum NetGatewayTlsInterceptionMode {
-    Off,
-    On,
-    Unknown,
-}
-
-impl NetGatewayTlsInterceptionMode {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Off => "off",
-            Self::On => "on",
-            Self::Unknown => "unknown",
-        }
+metric_vocabulary! {
+    #[derive(Hash)]
+    NetGatewayTlsInterceptionMode {
+        Off => "off",
+        On => "on",
+        Unknown => "unknown",
     }
 }
 
@@ -206,25 +130,11 @@ pub fn net_gateway_inventory(
     );
 }
 
-/// Terminal outcome of one deliberate operator-triggered net-gateway cycle.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum NetGatewayCycleResult {
-    Ok,
-    Error,
-}
-
-impl NetGatewayCycleResult {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Ok => "ok",
-            Self::Error => "error",
-        }
-    }
-}
-
-impl fmt::Display for NetGatewayCycleResult {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
+metric_vocabulary! {
+    /// Terminal outcome of one deliberate operator-triggered net-gateway cycle.
+    NetGatewayCycleResult {
+        Ok => "ok",
+        Error => "error",
     }
 }
 

@@ -51,8 +51,10 @@ impl CleanupState {
 }
 
 impl SandboxState {
-    /// Wait completion is not evidence that a VM or its resources were removed.
-    /// Quarantine completes the wait while preserving uncertain resources.
+    /// Stopped, failed, suspended or quarantined. Not evidence that a VM or its
+    /// resources were removed: a quarantined row keeps its uncertain resources.
+    /// Sandbox manager publishes no external address for a row in one of these
+    /// lifecycles.
     pub const fn completes_wait(self) -> bool {
         matches!(
             self,
@@ -649,7 +651,9 @@ impl SandboxStatus {
         }
     }
 
-    /// Wait completes for a failed cleanup, never a required one.
+    /// A row no cleanup owns in a lifecycle [`SandboxState::completes_wait`]
+    /// names, or one whose cleanup failed; never one whose cleanup is still
+    /// required. Runtime upgrade reads it to tell when a boot has come to rest.
     pub const fn completes_wait(self) -> bool {
         match self {
             Self::Unowned(lifecycle) => lifecycle.completes_wait(),
@@ -727,7 +731,7 @@ impl SandboxStatus {
 
     /// The cleanup as sandbox events carry it in
     /// `from_cleanup_state`/`to_cleanup_state`.
-    pub fn event_cleanup_state(self) -> &'static str {
+    pub(crate) fn event_cleanup_state(self) -> &'static str {
         self.cleanup().map_or("none", CleanupState::as_str)
     }
 

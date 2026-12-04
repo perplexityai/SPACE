@@ -22,7 +22,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use pplx_space_common_core::types::SandboxId;
+use pplx_space_sandbox_model::SandboxId;
 use pplx_space_uds_peer_auth::PeerIdentity;
 use tonic::Request;
 
@@ -68,7 +68,8 @@ async fn shutdown(service: SandboxManagerService) {
         .expect("cleanup tasks stop within 30 seconds of shutdown");
 }
 
-/// A row in `state`, with a local restore's columns when it is `restoring`.
+/// A row in `state`; a `restoring` row is begun as a local restore of a
+/// suspended row.
 /// Cleanup over deleting or suspending carries the corresponding intent;
 /// cleanup over stopping retains the intent-less recovery case.
 fn insert_row(conn: &crate::db::Connection, state: impl Into<SandboxStatus>) -> SandboxId {
@@ -80,10 +81,13 @@ fn insert_row(conn: &crate::db::Connection, state: impl Into<SandboxStatus>) -> 
         (SandboxState::Suspending, Some(_)) => Some(CleanupCompletion::MarkSuspended),
         _ => None,
     };
+    let restoring = state.is_unowned(SandboxState::Restoring);
     insert_test_sandbox(
         conn,
         &id,
-        if intent.is_some() {
+        if restoring {
+            SandboxState::Suspended.into()
+        } else if intent.is_some() {
             state.lifecycle().into()
         } else {
             state
@@ -115,13 +119,18 @@ fn insert_row(conn: &crate::db::Connection, state: impl Into<SandboxStatus>) -> 
         assert_eq!(row.state, state);
         assert_eq!(row.cleanup_completion, Some(completion));
     }
-    if state.is_unowned(SandboxState::Restoring) {
-        conn.execute(
-            "UPDATE sandboxes SET restore_origin = 'local', restore_phase = 'activation'
-              WHERE id = ?1",
-            [&id],
+    if restoring {
+        // A local restore's activation writes `restoring` with its columns.
+        crate::db::begin_activation(
+            conn,
+            &id,
+            SandboxState::Suspended,
+            crate::db::ActivationKind::Restore,
+            None,
+            None,
         )
-        .unwrap();
+        .unwrap()
+        .expect("the restore's activation begins");
     }
     sandbox_id
 }
@@ -281,10 +290,15 @@ async fn sweep_every_source_state(cleanup: Cleanup) {
             let sandbox_id = insert_row(&conn, state);
             let id = sandbox_id.to_string();
             let original = crate::db::get_sandbox(&conn, &id).unwrap().unwrap();
-            let original_intent = (
-                original.cleanup_completion,
-                original.cleanup_keep_filesystem,
-            );
+            // Admission supersedes an activation, whose intent goes with it.
+            let original_intent = if crate::db::cleanup_episode(&conn, &id).unwrap().is_some() {
+                (None, None)
+            } else {
+                (
+                    original.cleanup_completion,
+                    original.cleanup_keep_filesystem,
+                )
+            };
             let scratch = tempfile::tempdir().unwrap();
             let service = isolated_service(conn, scratch.path());
             // The service's own background tasks exit on cancellation; once
@@ -504,7 +518,7 @@ async fn exited_runtime_recovery_requires_death_and_the_current_execution() {
         let mut observed = service.lookup_sandbox(&id.to_string()).unwrap();
         if stale {
             observed.node_execution_id =
-                Some(pplx_space_common_core::types::SandboxActivationAttemptId::new());
+                Some(pplx_space_sandbox_model::SandboxActivationAttemptId::new());
         }
         if exited {
             child.kill().unwrap();
@@ -559,7 +573,7 @@ async fn exited_runtime_recovery_requires_death_and_the_current_execution() {
 
 #[test]
 fn stop_flush_requires_qualification_even_after_catalog_retirement() {
-    use pplx_space_common_core::types::guest_image::{
+    use pplx_space_execution_spec::guest_image::{
         GuestAgent, GuestDiskLayout, GuestImageContract, GuestNetwork, GuestReadiness,
     };
     let windows = GuestImageContract::new(

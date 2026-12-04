@@ -1,7 +1,8 @@
 use super::*;
 use crate::service::activation_support::internal_request;
-use pplx_space_common_core::types::{
-    ExecutionGeneration, NodeManagedBy, RouteGeneration, SandboxId, SandboxRuntimeLabel,
+use pplx_space_node_model::NodeManagedBy;
+use pplx_space_sandbox_model::{
+    ExecutionGeneration, RouteGeneration, SandboxId, SandboxRuntimeLabel,
 };
 use tokio::sync::oneshot;
 
@@ -104,11 +105,13 @@ fn partial_direct_provenance_publishes_a_conservative_common_floor() {
 #[tokio::test]
 async fn full_snapshot_capture_serializes_resume_on_wake_lock() {
     let coordinator = AutoLifecycleCoordinator::default();
+    let gate = crate::service::write_gate::NodeWriteGate::unsealed_for_test(coordinator.clone());
     let sandbox_id = "sandbox-full-snapshot-race";
-    let (_wake_guard, _artifact_guard) = coordinator
-        .artifact_publication_locks(
+    let (_wake_guard, _artifact_guard) = gate
+        .lock_publication_for_read(
             sandbox_id,
-            pplx_space_common_core::types::ArtifactKind::Full,
+            pplx_space_snapshot_model::ArtifactKind::Full,
+            crate::service::write_gate::Reader::Test,
         )
         .await;
 
@@ -137,21 +140,19 @@ async fn full_snapshot_capture_serializes_resume_on_wake_lock() {
 #[tokio::test]
 async fn candidate_snapshot_admission_uses_durable_execution_before_checkpointing() {
     use crate::service::tests::service_tests::insert_test_sandbox;
-    use pplx_space_common_core::types::{
-        Arch, Digest, EnvironmentReference, ExecutionMetadata, RuntimeIdentity, RuntimeKind,
-        SandboxOwnerKind,
+    use pplx_space_accounts::SandboxOwnerKind;
+    use pplx_space_content_digest::Digest;
+    use pplx_space_cpu_arch::Arch;
+    use pplx_space_execution_spec::{
+        EnvironmentReference, ExecutionMetadata, RuntimeIdentity, RuntimeKind,
     };
     let conn = crate::db::test_conn();
     let id = SandboxId::new().to_string();
     insert_test_sandbox(&conn, &id, SandboxState::Paused);
-    conn.execute(
-        "UPDATE sandboxes SET user = ?1 WHERE id = ?2",
-        crate::db::fixture::params![
-            SandboxOwnerKind::TemplateManager
-                .reserved_owner_label()
-                .unwrap(),
-            id
-        ],
+    crate::db::update_user(
+        &conn,
+        &id,
+        SandboxOwnerKind::TemplateManager.reserved_owner().unwrap(),
     )
     .unwrap();
     let execution = ExecutionMetadata::new(
@@ -194,20 +195,16 @@ async fn candidate_snapshot_admission_uses_durable_execution_before_checkpointin
 #[tokio::test]
 async fn template_snapshot_refuses_its_partition_before_checkpointing() {
     use crate::service::tests::service_tests::insert_test_sandbox;
-    use pplx_space_common_core::types::{
-        Arch, ExecutionMetadata, RuntimeIdentity, RuntimeKind, SandboxOwnerKind,
-    };
+    use pplx_space_accounts::SandboxOwnerKind;
+    use pplx_space_cpu_arch::Arch;
+    use pplx_space_execution_spec::{ExecutionMetadata, RuntimeIdentity, RuntimeKind};
     let conn = crate::db::test_conn();
     let id = SandboxId::new().to_string();
     insert_test_sandbox(&conn, &id, SandboxState::Paused);
-    conn.execute(
-        "UPDATE sandboxes SET user = ?1 WHERE id = ?2",
-        crate::db::fixture::params![
-            SandboxOwnerKind::TemplateManager
-                .reserved_owner_label()
-                .unwrap(),
-            id
-        ],
+    crate::db::update_user(
+        &conn,
+        &id,
+        SandboxOwnerKind::TemplateManager.reserved_owner().unwrap(),
     )
     .unwrap();
     let execution = ExecutionMetadata::new(

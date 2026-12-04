@@ -1,6 +1,6 @@
 use crate::routes::public::error::database_error;
 use axum::{Json, http::HeaderMap};
-use pplx_space_common_core::types::OrgId;
+use pplx_space_accounts::OrgId;
 use pplx_space_public_api::{
     RequestFingerprint, SandboxLifecycleState, SetSandboxTimeoutRequest, SetSandboxTimeoutResponse,
     routes::SET_SANDBOX_TIMEOUT,
@@ -34,7 +34,7 @@ pub(super) async fn set_timeout(
     let request: SetSandboxTimeoutRequest = serde_json::from_slice(body)
         .map_err(|error| PublicApiError::bad_request(error.to_string()))?;
     let sandbox_id = super::sandboxes::parse_public_sandbox_id(sandbox_id)?;
-    let key = super::sandboxes::idempotency_key(headers)?;
+    let key = crate::routes::mirror::idempotency_key(headers)?;
     let timeout_secs = request
         .timeout_secs()
         .map_err(|error| PublicApiError::bad_request(error.to_string()))?;
@@ -61,7 +61,7 @@ pub(super) async fn set_timeout(
             .map(Json)
             .map_err(|_| PublicApiError::internal());
     }
-    if crate::models::is_tombstone(&sandbox.lifecycle) {
+    if pplx_space_sandbox_model::is_tombstone(&sandbox.lifecycle) {
         return Err(PublicApiError::failed_precondition("sandbox is terminal"));
     }
     let public = read_public_sandbox(&state.pool, org_id, sandbox_id).await?;
@@ -80,7 +80,7 @@ pub(super) async fn set_timeout(
         .tracked_response(&state.pool, sandbox.clone())
         .await
         .map_err(controller_error)?;
-    if crate::routes::e2b::translate_sandbox_state(&tracked).is_none() {
+    if tracked.state_input.terminal_state().is_some() {
         return Err(PublicApiError::failed_precondition("sandbox is terminal"));
     }
     if public.idle_timeout.is_none() || public.idle_action.is_none() {
@@ -88,7 +88,7 @@ pub(super) async fn set_timeout(
             "sandbox must have a single access-idle delete or suspend rule",
         ));
     }
-    let current_policy = sandbox.auto_lifecycle.0.clone().normalized();
+    let current_policy = sandbox.auto_lifecycle.clone().normalized();
     let (Some(config), [stage]) = (
         crate::e2b::lifecycle_config_from_policy(&current_policy),
         current_policy.stages.as_slice(),

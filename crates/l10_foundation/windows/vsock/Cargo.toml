@@ -1,0 +1,23 @@
+[package]
+name = "pplx-space-windows-vsock"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[target.'cfg(windows)'.dependencies]
+socket2 = { workspace = true }
+tokio = { workspace = true, features = ["io-util", "macros", "rt", "sync", "time"] }
+tokio-stream = { workspace = true }
+tokio-util = { workspace = true, features = ["io-util", "rt"] }
+tonic = { workspace = true }
+tracing = { workspace = true }
+windows-sys = { version = "0.61", features = ["Win32_Networking_WinSock"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+tokio = { workspace = true, features = ["net"] }

@@ -13,7 +13,6 @@ pub enum SpaceApiRouteTokenAuthorizationResult {
     SandboxMismatch,
     PurposeMismatch,
     InvalidSandboxId,
-    IdentityCheckDisabled,
     LocalIdentityIncomplete,
     RouteGenerationMismatch,
     NodeMismatch,
@@ -35,7 +34,6 @@ impl SpaceApiRouteTokenAuthorizationResult {
             Self::SandboxMismatch => "sandbox_mismatch",
             Self::PurposeMismatch => "purpose_mismatch",
             Self::InvalidSandboxId => "invalid_sandbox_id",
-            Self::IdentityCheckDisabled => "identity_check_disabled",
             Self::LocalIdentityIncomplete => "local_identity_incomplete",
             Self::RouteGenerationMismatch => "route_generation_mismatch",
             Self::NodeMismatch => "node_mismatch",
@@ -50,9 +48,6 @@ impl SpaceApiRouteTokenAuthorizationResult {
     pub(super) const fn disposition(self) -> SpaceApiRouteTokenAuthorizationDisposition {
         match self {
             Self::Ok => SpaceApiRouteTokenAuthorizationDisposition::Allowed,
-            Self::IdentityCheckDisabled => {
-                SpaceApiRouteTokenAuthorizationDisposition::AllowedUnchecked
-            }
             Self::RouteGenerationMismatch
             | Self::NodeMismatch
             | Self::SubstrateMismatch
@@ -79,7 +74,6 @@ impl SpaceApiRouteTokenAuthorizationResult {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum SpaceApiRouteTokenAuthorizationDisposition {
     Allowed,
-    AllowedUnchecked,
     TerminalRejected,
     RefreshableRejected,
 }
@@ -88,7 +82,6 @@ impl SpaceApiRouteTokenAuthorizationDisposition {
     pub(super) const fn as_str(self) -> &'static str {
         match self {
             Self::Allowed => "allowed",
-            Self::AllowedUnchecked => "allowed_unchecked",
             Self::TerminalRejected => "terminal_rejected",
             Self::RefreshableRejected => "refreshable_rejected",
         }
@@ -116,24 +109,13 @@ pub fn space_api_route_token_authorization(
     );
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum SpacedEndpointAttestationResult {
-    Ok,
-    DeferredIdentityFreePoolDonor,
-    LocalBindingRejected,
-    UdsPeerRejected,
-    Unavailable,
-}
-
-impl SpacedEndpointAttestationResult {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Ok => "ok",
-            Self::DeferredIdentityFreePoolDonor => "deferred_identity_free_pool_donor",
-            Self::LocalBindingRejected => "local_binding_rejected",
-            Self::UdsPeerRejected => "uds_peer_rejected",
-            Self::Unavailable => "unavailable",
-        }
+metric_vocabulary! {
+    SpacedEndpointAttestationResult {
+        Ok => "ok",
+        DeferredIdentityFreePoolDonor => "deferred_identity_free_pool_donor",
+        LocalBindingRejected => "local_binding_rejected",
+        UdsPeerRejected => "uds_peer_rejected",
+        Unavailable => "unavailable",
     }
 }
 
@@ -148,18 +130,10 @@ pub fn spaced_endpoint_attestation(result: SpacedEndpointAttestationResult, code
     );
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum RouteStreamCloseReason {
-    IdentityChanged,
-    LifecycleTeardown,
-}
-
-impl RouteStreamCloseReason {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::IdentityChanged => "identity_changed",
-            Self::LifecycleTeardown => "lifecycle_teardown",
-        }
+metric_vocabulary! {
+    RouteStreamCloseReason {
+        IdentityChanged => "identity_changed",
+        LifecycleTeardown => "lifecycle_teardown",
     }
 }
 
@@ -178,69 +152,21 @@ pub enum RouteIdentityAdoptionOutcome {
     Rejected,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum RouteIdentityAdoptionReason {
-    Absent,
-    Unchanged,
-    Unpublishable,
-    ProvisionalNotAdopted,
-    ControlPlaneMetadata,
-    ControlPlaneActivation,
-    StaleOrConflict,
-    PendingReceiptOwnsExecution,
-    LifecycleOwnsExecution,
-    NotFound,
-    Internal,
-}
-
-impl RouteIdentityAdoptionReason {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Absent => "absent",
-            Self::Unchanged => "unchanged",
-            Self::Unpublishable => "unpublishable",
-            Self::ProvisionalNotAdopted => "provisional_not_adopted",
-            Self::ControlPlaneMetadata => "control_plane_metadata",
-            Self::ControlPlaneActivation => "control_plane_activation",
-            Self::StaleOrConflict => "stale_or_conflict",
-            Self::PendingReceiptOwnsExecution => "pending_receipt_owns_execution",
-            Self::LifecycleOwnsExecution => "lifecycle_owns_execution",
-            Self::NotFound => "not_found",
-            Self::Internal => "internal",
-        }
+metric_vocabulary! {
+    RouteIdentityAdoptionReason {
+        Absent => "absent",
+        Unchanged => "unchanged",
+        Unpublishable => "unpublishable",
+        ProvisionalNotAdopted => "provisional_not_adopted",
+        ControlPlaneMetadata => "control_plane_metadata",
+        ControlPlaneActivation => "control_plane_activation",
+        StaleOrConflict => "stale_or_conflict",
+        PendingReceiptOwnsExecution => "pending_receipt_owns_execution",
+        LifecycleOwnsExecution => "lifecycle_owns_execution",
+        NotFound => "not_found",
+        Internal => "internal",
     }
 }
-
-impl std::fmt::Display for RouteIdentityAdoptionReason {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl std::str::FromStr for RouteIdentityAdoptionReason {
-    type Err = RouteIdentityAdoptionReasonParseError;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        match value {
-            "absent" => Ok(Self::Absent),
-            "unchanged" => Ok(Self::Unchanged),
-            "unpublishable" => Ok(Self::Unpublishable),
-            "provisional_not_adopted" => Ok(Self::ProvisionalNotAdopted),
-            "control_plane_metadata" => Ok(Self::ControlPlaneMetadata),
-            "control_plane_activation" => Ok(Self::ControlPlaneActivation),
-            "stale_or_conflict" => Ok(Self::StaleOrConflict),
-            "pending_receipt_owns_execution" => Ok(Self::PendingReceiptOwnsExecution),
-            "lifecycle_owns_execution" => Ok(Self::LifecycleOwnsExecution),
-            "not_found" => Ok(Self::NotFound),
-            "internal" => Ok(Self::Internal),
-            _ => Err(RouteIdentityAdoptionReasonParseError),
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
-#[error("unknown route identity adoption reason")]
-pub struct RouteIdentityAdoptionReasonParseError;
 
 impl RouteIdentityAdoptionOutcome {
     pub(super) const fn as_str(self) -> &'static str {

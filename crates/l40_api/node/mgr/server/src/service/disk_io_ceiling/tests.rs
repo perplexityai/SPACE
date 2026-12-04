@@ -142,7 +142,7 @@ async fn live_enforcement_verifies_the_update_and_does_not_replenish_each_sweep(
                     let request: Value =
                         serde_json::from_slice(&received[header_end..header_end + content_length])
                             .unwrap();
-                    assert_eq!(request["rate_limiter"]["ops"]["size"], 30000);
+                    assert_eq!(request["rate_limiter"]["ops"]["size"], 15000);
                     assert_eq!(request["rate_limiter"]["ops"]["refill_time"], 30000);
                     assert_eq!(request["rate_limiter"]["ops"]["one_time_burst"], 0);
                     assert!(request["rate_limiter"].get("bandwidth").is_none());
@@ -164,7 +164,7 @@ async fn live_enforcement_verifies_the_update_and_does_not_replenish_each_sweep(
             patches
         });
         let client = crate::fc_api::FcApiClient::new(&socket);
-        let ceiling = DiskIoCeiling::parse(Some("1000")).unwrap();
+        let ceiling = DiskIoCeiling::parse(Some("500")).unwrap();
         ceiling
             .enforce_launch_adoption(
                 &crate::fc_api::FcApiClient::new(directory.path().join("absent.sock")),
@@ -255,7 +255,7 @@ async fn sweep_rechecks_changed_vms_and_rejects_stale_targets_before_api_io() {
         .await
         .with_disk_io_ceiling(DiskIoCeiling::parse(Some("1000")).unwrap());
     service.pool.set_all_slots_ready_for_test();
-    let id = pplx_space_common_core::types::SandboxId::new().to_string();
+    let id = pplx_space_sandbox_model::SandboxId::new().to_string();
     service
         .pool
         .allocate(

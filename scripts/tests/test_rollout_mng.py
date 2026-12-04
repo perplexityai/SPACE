@@ -10,12 +10,14 @@ entry point), so we import it via importlib rather than a normal module path.
 
 from __future__ import annotations
 
+import dataclasses
 import datetime as dt
 import importlib.util
 import json
 import pathlib
 import sys
-from typing import Any
+from types import SimpleNamespace
+from typing import Any, ClassVar
 
 import pytest
 
@@ -52,6 +54,7 @@ def make_admin_node(
     sandboxes_active: int = 0,
     sandboxes_local_snapshots: int = 0,
     terminate_decrement_capacity: bool = True,
+    role: str = "worker",
 ) -> Any:
     return rollout.AdminNode(
         id=node_id,
@@ -63,6 +66,10 @@ def make_admin_node(
         sandboxes_active=sandboxes_active,
         sandboxes_local_snapshots=sandboxes_local_snapshots,
         terminate_decrement_capacity=terminate_decrement_capacity,
+        role=role,
+        drain_engine="v2" if drain_phase else None,
+        drain_generation=1 if drain_phase else None,
+        drain_fenced=False if drain_phase else None,
     )
 
 
@@ -261,55 +268,21 @@ class TestPickDrainCandidates:
         picked = rollout.pick_drain_candidates(source, max_concurrent_node_drains=2)
         assert [p.instance_id for p in picked] == ["i-1"]
 
-    def test_stuck_node_does_not_consume_drain_slot(self) -> None:
-        """A node stuck in draining past --stuck-threshold must not deadlock
-        the wave at concurrency caps of 1."""
-
-        stuck = self._node(0, rollout.DrainPhase.DRAINING)
-        fresh = self._node(1, None)
-        source = [stuck, fresh]
-        stuck_ids = frozenset({stuck.admin.id})
-        picked = rollout.pick_drain_candidates(
-            source, max_concurrent_node_drains=1, stuck_node_ids=stuck_ids
+    def test_cancel_pending_keeps_its_slot_and_cannot_be_started(self) -> None:
+        cancelling = self._node(0, None)
+        cancelling = dataclasses.replace(
+            cancelling, admin=dataclasses.replace(cancelling.admin, drain_engine="v2")
         )
-        assert [p.instance_id for p in picked] == ["i-1"]
-
-    def test_recovered_stuck_node_counts_toward_concurrency_cap(self) -> None:
-        """The stuck-node exclusion is scoped to phase=DRAINING. Once a
-        previously-stuck node progresses to drained/terminating, its
-        evacuated sandboxes are running on target nodes and still occupying
-        target capacity, so it must count against the cap again — otherwise
-        a sticky `stuck_logged` set would let the picker overrun `H` once
-        the stuck node recovered.
-        """
-
-        recovered = self._node(0, rollout.DrainPhase.DRAINED)
         fresh = self._node(1, None)
-        source = [recovered, fresh]
-        # stuck_logged is sticky — `recovered.admin.id` is still in the set
-        # even though the node has progressed past DRAINING.
-        stuck_ids = frozenset({recovered.admin.id})
-        picked = rollout.pick_drain_candidates(
-            source, max_concurrent_node_drains=1, stuck_node_ids=stuck_ids
-        )
-        # `recovered` consumes the slot; `fresh` is gated.
-        assert picked == []
+        assert rollout.pick_drain_candidates([cancelling, fresh], 1) == []
+        assert rollout.pick_drain_candidates([cancelling, fresh], 2) == [fresh]
 
-    def test_recovered_stuck_terminating_counts_toward_concurrency_cap(
-        self,
-    ) -> None:
-        """Same as above but with the recovered node in `terminating` —
-        the ASG decrement hasn't landed yet, so target capacity is still
-        held."""
-
-        recovered = self._node(0, rollout.DrainPhase.TERMINATING)
-        fresh = self._node(1, None)
-        source = [recovered, fresh]
-        stuck_ids = frozenset({recovered.admin.id})
-        picked = rollout.pick_drain_candidates(
-            source, max_concurrent_node_drains=1, stuck_node_ids=stuck_ids
-        )
-        assert picked == []
+    def test_skips_builders_and_blocked_workers(self) -> None:
+        builder = make_node_status(admin=make_admin_node(role="builder"))
+        blocked, fresh = self._node(1, None), self._node(2, None)
+        assert rollout.pick_drain_candidates(
+            [builder, blocked, fresh], 1, unavailable_ids=frozenset({blocked.admin.id})
+        ) == [fresh]
 
     def test_already_drained_node_counts_toward_concurrency_cap(self) -> None:
         """Until the admin API reflects a freshly-issued drain, the node we
@@ -623,6 +596,16 @@ class TestPickTerminateCandidates:
             already_terminated_ids=frozenset({a.admin.id}),
         )
         assert [p.instance_id for p in picked] == ["i-1"]
+
+    @pytest.mark.parametrize("change", [
+        {"drain_engine": None}, {"drain_fenced": None}, {"drain_fenced": True},
+        {"role": "builder"},
+    ])
+    def test_requires_an_unfenced_v2_worker(self, change: dict) -> None:
+        drained = self._node(0, rollout.DrainPhase.DRAINED)
+        assert rollout.pick_terminate_candidates([
+            dataclasses.replace(drained, admin=dataclasses.replace(drained.admin, **change))
+        ]) == []
 
     def test_deterministic_order(self) -> None:
         source_a = [self._node(2, rollout.DrainPhase.DRAINED), self._node(0, rollout.DrainPhase.DRAINED), self._node(1, rollout.DrainPhase.DRAINED)]
@@ -1460,15 +1443,14 @@ class _FakeProc:
         self.stderr = stderr
 
 
-class TestKubectlTargetNodesByTaint:
-    def test_partitions_nodes_into_three_sets(
+class TestKubectlReadyTaintedTargetNodes:
+    def test_returns_only_ready_nodes_with_the_cohort_taint(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         blob = _kubectl_node_blob([
             _node_item("ready-tainted", ready=True, taints=[_cohort_taint()]),
             _node_item("ready-untainted", ready=True, taints=[]),
             _node_item("notready-tainted", ready=False, taints=[_cohort_taint()]),
-            _node_item("notready-untainted", ready=False, taints=[]),
             _node_item("ready-other-taint", ready=True, taints=[
                 {"key": "other.key/foo", "value": "bar", "effect": "NoSchedule"},
             ]),
@@ -1481,20 +1463,9 @@ class TestKubectlTargetNodesByTaint:
             return _FakeProc(stdout=json.dumps(blob))
 
         monkeypatch.setattr(rollout.subprocess, "run", fake_run)
-        ready_tainted, ready_untainted, not_ready_untainted = (
-            rollout.kubectl_target_nodes_by_taint("ctx", "workers-1", rollout.DEFAULT_COHORT_TAINT_KEY)
-        )
-
-        assert ready_tainted == {"ready-tainted"}
-        # `ready-other-taint` has a non-cohort taint, treated as
-        # untainted-from-the-cohort's-perspective.
-        assert ready_untainted == {"ready-untainted", "ready-other-taint"}
-        # NotReady untainted goes into its own bucket so the resume seed
-        # can include it even though the per-tick untaint skips it.
-        assert not_ready_untainted == {"notready-untainted"}
-        # NotReady+tainted is dropped entirely: the per-tick loop only
-        # operates on Ready+tainted, and the resume seed only cares about
-        # untainted nodes.
+        assert rollout.kubectl_ready_tainted_target_nodes(
+            "ctx", "workers-1", rollout.DEFAULT_COHORT_TAINT_KEY
+        ) == {"ready-tainted"}
         # Confirms the kubectl call scoped to the target MNG via label selector.
         assert "-l" in captured["cmd"]
         idx = captured["cmd"].index("-l")
@@ -1509,11 +1480,9 @@ class TestKubectlTargetNodesByTaint:
             return _FakeProc(stdout=json.dumps(blob))
 
         monkeypatch.setattr(rollout.subprocess, "run", fake_run)
-        assert rollout.kubectl_target_nodes_by_taint("ctx", "workers-1", rollout.DEFAULT_COHORT_TAINT_KEY) == (
-            set(),
-            set(),
-            set(),
-        )
+        assert rollout.kubectl_ready_tainted_target_nodes(
+            "ctx", "workers-1", rollout.DEFAULT_COHORT_TAINT_KEY
+        ) == set()
 
     def test_missing_taints_field_is_treated_as_untainted(
         self, monkeypatch: pytest.MonkeyPatch
@@ -1535,37 +1504,9 @@ class TestKubectlTargetNodesByTaint:
             return _FakeProc(stdout=json.dumps(blob))
 
         monkeypatch.setattr(rollout.subprocess, "run", fake_run)
-        ready_tainted, ready_untainted, not_ready_untainted = (
-            rollout.kubectl_target_nodes_by_taint("ctx", "workers-1", rollout.DEFAULT_COHORT_TAINT_KEY)
-        )
-        assert ready_tainted == set()
-        assert ready_untainted == {"n1"}
-        assert not_ready_untainted == set()
-
-    def test_not_ready_untainted_separated_from_ready(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """Resume seed must include NotReady untainted nodes — otherwise a
-        node that was untainted by a prior tick but is currently NotReady
-        is missed, the budget under-counts, and the next tick over-untaints
-        once the node returns to Ready."""
-
-        blob = _kubectl_node_blob([
-            _node_item("ready-untainted", ready=True, taints=[]),
-            _node_item("notready-untainted", ready=False, taints=[]),
-        ])
-
-        def fake_run(cmd: list[str], **kwargs: Any) -> _FakeProc:
-            return _FakeProc(stdout=json.dumps(blob))
-
-        monkeypatch.setattr(rollout.subprocess, "run", fake_run)
-        ready_tainted, ready_untainted, not_ready_untainted = (
-            rollout.kubectl_target_nodes_by_taint("ctx", "workers-1", rollout.DEFAULT_COHORT_TAINT_KEY)
-        )
-        # Resume seed = ready_untainted | not_ready_untainted, two nodes.
-        assert ready_tainted == set()
-        assert ready_untainted == {"ready-untainted"}
-        assert not_ready_untainted == {"notready-untainted"}
+        assert rollout.kubectl_ready_tainted_target_nodes(
+            "ctx", "workers-1", rollout.DEFAULT_COHORT_TAINT_KEY
+        ) == set()
 
 
 class TestKubectlRemoveCohortTaint:
@@ -1650,257 +1591,6 @@ class TestKubectlRemoveCohortTaint:
         monkeypatch.setattr(rollout.subprocess, "run", fake_run)
         with pytest.raises(_subprocess.CalledProcessError):
             rollout.kubectl_remove_cohort_taint("ctx", "ip-10-0-0-1", rollout.DEFAULT_COHORT_TAINT_KEY)
-
-
-class TestUntaintBudgetCap:
-    """Regression coverage for the per-tick untaint budget.
-
-    The script's main loop takes the minimum of two independent caps:
-
-      (A) headroom-preserving:    tainted_ready_count - headroom
-      (B) terminate-driven:       source_terminated_total - already_untainted
-
-    Both must hold simultaneously. (A) closes the mid-wave-terminate and
-    target-provisioning-lag windows where (B) alone would over-untaint;
-    (B) closes the oversized-prewarm window (notably mirror rollback,
-    where the rollback target is scaled up to `ROLLBACK_N >> H` tainted
-    Ready nodes before any source terminate) where (A) alone would
-    over-untaint.
-    """
-
-    @staticmethod
-    def _budget(
-        tainted_ready_count: int,
-        headroom: int,
-        source_terminated_total: int = 0,
-        already_untainted: int = 0,
-    ) -> int:
-        # Mirror the inline expression in `run_loop`.
-        headroom_cap = tainted_ready_count - headroom
-        terminate_cap = source_terminated_total - already_untainted
-        return max(0, min(headroom_cap, terminate_cap))
-
-    def test_no_budget_when_tainted_equals_headroom(self) -> None:
-        # Steady prewarm or any state where `tainted_ready == H`: no
-        # untaints allowed — that would dip below the H reservation.
-        assert (
-            self._budget(tainted_ready_count=2, headroom=2, source_terminated_total=0)
-            == 0
-        )
-
-    def test_one_extra_tainted_releases_one_untaint(self) -> None:
-        # After the first terminate landed AND the replacement target
-        # node reached Ready: tainted = H + 1, T = 1, U = 0.
-        # Both caps say 1.
-        assert (
-            self._budget(
-                tainted_ready_count=3,
-                headroom=2,
-                source_terminated_total=1,
-                already_untainted=0,
-            )
-            == 1
-        )
-
-    def test_provisioning_lag_blocks_untaint(self) -> None:
-        # One source terminated, replacement target node still
-        # provisioning so tainted_ready is still at H. Headroom cap = 0
-        # tightens the budget below the terminate cap of 1.
-        H = 4
-        assert (
-            self._budget(
-                tainted_ready_count=H,
-                headroom=H,
-                source_terminated_total=1,
-                already_untainted=0,
-            )
-            == 0
-        )
-        # Once the replacement reaches Ready, headroom cap = 1 and the
-        # terminate cap = 1 agree → 1 untaint allowed.
-        assert (
-            self._budget(
-                tainted_ready_count=H + 1,
-                headroom=H,
-                source_terminated_total=1,
-                already_untainted=0,
-            )
-            == 1
-        )
-
-    def test_mid_wave_concurrent_drain_keeps_headroom(self) -> None:
-        # k=4, H=4: one drain in a 4-wide wave finishes early.
-        # `source_terminated_total = 1`, three drains still in flight.
-        # Once the replacement target reaches Ready, tainted = H + 1.
-        # Headroom cap = 1, terminate cap = 1 → 1 untaint, leaving H
-        # tainted slots fenced for the 3 in-flight drains.
-        H = 4
-        assert (
-            self._budget(
-                tainted_ready_count=H + 1,
-                headroom=H,
-                source_terminated_total=1,
-                already_untainted=0,
-            )
-            == 1
-        )
-
-    def test_oversized_prewarm_blocked_by_terminate_cap(self) -> None:
-        # Mirror rollback: operator pre-scaled the rollback target up
-        # to ROLLBACK_N (e.g. 105) tainted Ready nodes before invoking
-        # the script. T = 0, U = 0, tainted = ROLLBACK_N >> H.
-        # Headroom cap alone would say ROLLBACK_N - H = 101 — wrong.
-        # Terminate cap = 0 dominates and the budget collapses to 0.
-        ROLLBACK_N = 105
-        H = 4
-        assert (
-            self._budget(
-                tainted_ready_count=ROLLBACK_N,
-                headroom=H,
-                source_terminated_total=0,
-                already_untainted=0,
-            )
-            == 0
-        )
-
-    def test_oversized_prewarm_after_first_terminate_releases_one(self) -> None:
-        # Same rollback scenario, after the first source terminate
-        # lands. T = 1, U = 0. Tainted is now ROLLBACK_N + 1 (ratchet
-        # grew target by 1). Headroom cap = ROLLBACK_N + 1 - H = 102,
-        # terminate cap = 1 → 1 untaint. Each subsequent terminate
-        # releases exactly one more untaint, keeping the script in
-        # lockstep with source drains.
-        ROLLBACK_N = 105
-        H = 4
-        assert (
-            self._budget(
-                tainted_ready_count=ROLLBACK_N + 1,
-                headroom=H,
-                source_terminated_total=1,
-                already_untainted=0,
-            )
-            == 1
-        )
-
-    def test_final_state_caps_at_h(self) -> None:
-        # End of rollout: target Ready = N + H, of which N have already
-        # been untainted by prior ticks (so tainted_ready = H). Budget
-        # = 0; the remaining H Ready+tainted nodes are dropped by the
-        # EVACUATION_COMPLETE final-headroom-untaint block and then by
-        # the post-rollout Terraform MNG-level untaint PR.
-        N = 10
-        H = 2
-        assert (
-            self._budget(
-                tainted_ready_count=H,
-                headroom=H,
-                source_terminated_total=N,
-                already_untainted=N,
-            )
-            == 0
-        )
-
-
-class TestValidateInitialTaintState:
-    """Fail-fast cohort-taint sanity check covered as a pure function so we
-    don't need to spin up the full `run_loop` integration harness.
-
-    The two real failure modes the check catches: wrong
-    `--cohort-taint-key` (kubectl matches no tainted nodes, seed adds
-    everything to the untainted set) and mirror rollback where the
-    rollback target was scaled up before its cohort taint was re-applied.
-    """
-
-    def test_fresh_rollout_all_tainted_passes(self) -> None:
-        # Target prewarm with H = 3 Ready tainted nodes; nothing
-        # untainted yet; no source terminates done. Healthy fresh start.
-        assert (
-            rollout.validate_initial_taint_state(
-                target_mng_name="workers-1",
-                cohort_taint_key="space.pplx.net/rollout-cohort",
-                ready_untainted=0,
-                not_ready_untainted=0,
-                source_terminated_at_start=0,
-            )
-            is None
-        )
-
-    def test_fresh_rollout_wrong_taint_key_fails(self) -> None:
-        # Operator typo'd `--cohort-taint-key`. kubectl reads target
-        # nodes as all untainted (per the wrong key). Without this
-        # guard the rollout proceeds with no fencing and the cleanup
-        # sweep is a no-op against the real key.
-        err = rollout.validate_initial_taint_state(
-            target_mng_name="workers-1",
-            cohort_taint_key="space.pplx.net/wrong-key",
-            ready_untainted=3,
-            not_ready_untainted=0,
-            source_terminated_at_start=0,
-        )
-        assert err is not None
-        assert "wrong-key" in err
-        assert "Refusing to proceed" in err
-
-    def test_mirror_rollback_unfenced_target_fails(self) -> None:
-        # Mirror rollback where the operator forgot to re-apply the
-        # cohort taint to the rollback target before scaling it up.
-        # All `ROLLBACK_N` rollback target nodes are genuinely
-        # untainted; no source terminate has landed in the rollback
-        # direction yet.
-        err = rollout.validate_initial_taint_state(
-            target_mng_name="workers-cgnat",
-            cohort_taint_key="space.pplx.net/rollout-cohort",
-            ready_untainted=105,
-            not_ready_untainted=0,
-            source_terminated_at_start=0,
-        )
-        assert err is not None
-        assert "105 nodes without the cohort taint" in err
-        assert "Mirror rollback" in err
-
-    def test_resume_matching_terminate_count_passes(self) -> None:
-        # Mid-rollout resume: 4 source nodes have terminated, 4 target
-        # nodes were correctly untainted by prior ticks. Resume is
-        # healthy.
-        assert (
-            rollout.validate_initial_taint_state(
-                target_mng_name="workers-1",
-                cohort_taint_key="space.pplx.net/rollout-cohort",
-                ready_untainted=4,
-                not_ready_untainted=0,
-                source_terminated_at_start=4,
-            )
-            is None
-        )
-
-    def test_resume_exceeding_terminate_count_fails(self) -> None:
-        # Operator passed a wrong taint key on resume: the seed reads
-        # ALL target nodes as untainted, including the H still-fenced
-        # nodes. Untainted count >> source_terminated.
-        err = rollout.validate_initial_taint_state(
-            target_mng_name="workers-1",
-            cohort_taint_key="space.pplx.net/wrong-key",
-            ready_untainted=10,
-            not_ready_untainted=0,
-            source_terminated_at_start=4,
-        )
-        assert err is not None
-        assert "wrong-key" in err
-
-    def test_not_ready_untainted_counts_toward_seed(self) -> None:
-        # NotReady+untainted nodes are part of the seed too — they
-        # could become Ready before the next tick and would over-grant
-        # the untaint budget. The validator must catch them on a fresh
-        # start.
-        err = rollout.validate_initial_taint_state(
-            target_mng_name="workers-1",
-            cohort_taint_key="space.pplx.net/rollout-cohort",
-            ready_untainted=0,
-            not_ready_untainted=3,
-            source_terminated_at_start=0,
-        )
-        assert err is not None
-        assert "NotReady: 3" in err
 
 
 def _pod_with_tolerations(name: str, tolerations: list[dict]) -> dict:
@@ -2159,6 +1849,7 @@ class TestAdminApiDrainBody:
         get_body: Any = _KEEP,
         post_status: int = 200,
         post_body: Any = None,
+        post_headers: dict[str, str] | None = None,
     ) -> tuple[Any, dict[str, Any]]:
         """An `AdminApi` whose session captures the POST.
 
@@ -2170,8 +1861,8 @@ class TestAdminApiDrainBody:
         error case into the 404 case would let a fail-open on a 500 pass.
         `get_body` replaces the whole response body. `post_status` /
         `post_body` do the same for the `:drain` POST, so the
-        commit-then-substrate-patch 502 can be modelled — the response that
-        means the drain *did* start.
+        commit-then-substrate-patch 503 (502 before it) can be modelled — the
+        response that means the drain *did* start.
         """
         captured: dict[str, Any] = {}
 
@@ -2215,6 +1906,7 @@ class TestAdminApiDrainBody:
 
                 class Resp:
                     status_code = post_status
+                    headers = post_headers or {}
 
                     @staticmethod
                     def raise_for_status() -> None:
@@ -2231,13 +1923,52 @@ class TestAdminApiDrainBody:
         api.session = FakeSession()
         return api, captured
 
-    def test_drain_requests_forced_mode(self) -> None:
+    def test_drain_requests_immediate_v2_evacuation(self) -> None:
         api, captured = self._api_with_capture()
         api.drain("11111111-1111-1111-1111-111111111111", replace_after_terminate=False)
-        assert captured["json"]["mode"] == "forced", (
-            "the rollout must ask for a forced drain; the endpoint's default is "
-            "gentle, which would never evacuate the incumbent's sandboxes"
+        assert captured["json"] == {
+            "engine": "v2",
+            "hold_seconds": 0,
+            "replace_after_terminate": False,
+            "require_undrained": True,
+        }
+
+    @pytest.mark.parametrize(("body", "action"), [
+        ({"code": "drain_v2_stopped_sandboxes"}, "skip"),
+        ({"code": "drain_v2_evacuation_cap"}, "cap"),
+        ({"code": "drain_v2_node_heartbeat_stale"}, "defer"),
+        ({"error": "undrain still finishing: the previous v2 drain's cancel hasn't reached the node yet"}, "defer"),
+        ({"error": "drain engine v2 needs the node's EC2 instance recorded: missing instance"}, "skip"),
+    ])
+    def test_v2_refusals_do_not_book_a_drain(self, body, action) -> None:
+        api, captured = self._api_with_capture(
+            post_status=409, post_body=body, post_headers={"Retry-After": "75"},
         )
+        state = rollout.DrainAdmission()
+        node = make_node_status(admin=make_admin_node())
+        issued = set()
+        assert rollout.issue_drain_wave(
+            api, [node], cohort="test", drain_issued=issued, last_phase={},
+            admission=state, clock=lambda: 100,
+        ) == 0
+        assert captured["json"]["engine"] == "v2"
+        assert issued == set()
+        assert state.skipped == ({node.admin.id} if action == "skip" else set())
+        assert state.capped_until == (175 if action == "cap" else 0)
+        assert state.deferred == ({node.admin.id: 175} if action == "defer" else {})
+
+    def test_v2_disabled_aborts_the_wave(self) -> None:
+        api, _ = self._api_with_capture(
+            post_status=400, post_body={"error": "drain engine v2 is not enabled on this cluster"},
+        )
+        issued = set()
+        with pytest.raises(rollout.DrainV2Disabled):
+            rollout.issue_drain_wave(
+                api, [make_node_status(admin=make_admin_node())], cohort="test",
+                drain_issued=issued, last_phase={}, admission=rollout.DrainAdmission(),
+            )
+        assert not issued
+
 
     def test_drain_carries_replace_after_terminate(self) -> None:
         api, captured = self._api_with_capture()
@@ -2367,7 +2098,7 @@ class TestAdminApiDrainBody:
         assert api.drain(
             "55555555-5555-5555-5555-555555555555", replace_after_terminate=False
         )
-        assert captured["json"]["mode"] == "forced"
+        assert captured["json"]["engine"] == "v2"
 
 
 class TestAdminApiDrainGuardFailsClosed:
@@ -2462,15 +2193,16 @@ class TestAdminApiDrainGuardFailsClosed:
         assert api.drain(
             "77777777-7777-7777-7777-777777777777", replace_after_terminate=False
         )
-        assert captured["json"]["mode"] == "forced"
+        assert captured["json"]["engine"] == "v2"
 
 
 class TestDrainCommitOrdering:
-    """A 502 from the admin handler means the drain *started*.
+    """A 503 from the admin handler after its commit means the drain *started*.
 
     `apply_drain_action` commits the Postgres transition and only then patches
     the substrate, so that a failed patch is recoverable instead of leaving the
-    scheduler and the database disagreeing. The 502 it answers with therefore
+    scheduler and the database disagreeing. The 503 it answers with (502 from
+    an API before the move off 502, which this client still reads) therefore
     reports a drain that is already `draining` in the row, with the reconciler
     re-asserting cordon every tick.
 
@@ -2482,22 +2214,23 @@ class TestDrainCommitOrdering:
     asked of it.
     """
 
-    HANDLER_502 = {
+    HANDLER_BODY = {
         "error": "kube PATCH failed: node not found",
         "db_state": {"id": "n", "drain_phase": "draining"},
         "reconciler_will_retry": True,
     }
 
-    def test_a_handler_502_after_commit_counts_as_started(
-        self, capsys: pytest.CaptureFixture[str]
+    @pytest.mark.parametrize("status", [503, 502])
+    def test_a_handler_error_after_commit_counts_as_started(
+        self, status: int, capsys: pytest.CaptureFixture[str]
     ) -> None:
         api, captured = TestAdminApiDrainBody._api_with_capture(
-            post_status=502, post_body=self.HANDLER_502
+            post_status=status, post_body=self.HANDLER_BODY
         )
         assert api.drain(
             "cccccccc-cccc-cccc-cccc-cccccccccccc", replace_after_terminate=False
         ), "the drain committed, so the wave must book it"
-        assert captured["json"]["mode"] == "forced", "and the POST still went out"
+        assert captured["json"]["engine"] == "v2", "and the POST still went out"
         event = json.loads(capsys.readouterr().out.strip())
         assert event["event"] == "drain_committed_substrate_patch_failed"
         assert event["reconciler_will_retry"] is True, (
@@ -2506,11 +2239,13 @@ class TestDrainCommitOrdering:
         )
         assert "kube PATCH failed" in event["error"]
 
-    def test_a_gateway_502_does_not_count_as_started(self) -> None:
-        """The other 502, which means the opposite, and must still raise.
+    @pytest.mark.parametrize("status", [503, 502])
+    def test_a_gateway_error_does_not_count_as_started(self, status: int) -> None:
+        """The other 502 or 503, which means the opposite, and must still raise.
 
         A load balancer, ingress or mesh in front of the api-server answers 502
-        with no `db_state`, and for that one the transition never committed.
+        or 503 with no `db_state`, and for that one the transition never
+        committed.
         Booking it would drop the node from candidacy for the rest of the run —
         the rollout would skip a node it never drained — so the default is to
         raise and only positive evidence of a commit opts out.
@@ -2525,7 +2260,7 @@ class TestDrainCommitOrdering:
             {"error": "x", "db_state": {"id": "n", "drain_phase": None}},
         ):
             api, _ = TestAdminApiDrainBody._api_with_capture(
-                post_status=502, post_body=body
+                post_status=status, post_body=body
             )
             with pytest.raises(RuntimeError):
                 api.drain(
@@ -2542,91 +2277,6 @@ class TestDrainCommitOrdering:
             "eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee", replace_after_terminate=False
         )
         assert capsys.readouterr().out.strip() == ""
-
-
-class TestResolvedDrainMode:
-    """The refusal event must name the destructive case, not print `null` for it.
-
-    `AdminNodeResponse.drain_mode` is `skip_serializing_if = "Option::is_none"`,
-    so a node draining with `drain_mode IS NULL` omits the key and the raw value
-    is `None`. NULL resolves to **gentle** in the control plane, and an inherited
-    gentle drain is exactly the one whose escalation destroys sandboxes. So the
-    single most important refusal to recognize in the JSONL was the one that
-    printed as unreported, while a routine explicit `"gentle"` printed normally.
-    """
-
-    def test_null_and_unrecognized_both_resolve_to_gentle(self) -> None:
-        """The non-evacuating mode is what a missing or unparseable value means.
-
-        Mirrors `NodeDrainMode::from_column_str`. `"gently"` stands in for a
-        value a newer service could write during a rollout: the column carries
-        no `CHECK`, so it is reachable rather than hypothetical.
-        """
-        assert rollout.resolved_drain_mode(None) == "gentle"
-        assert rollout.resolved_drain_mode("gently") == "gentle"
-        assert rollout.resolved_drain_mode("") == "gentle"
-        # And the two it must pass through unchanged, so the resolution cannot
-        # be satisfied by a function that answers "gentle" to everything.
-        assert rollout.resolved_drain_mode("gentle") == "gentle"
-        assert rollout.resolved_drain_mode("forced") == "forced"
-
-    def test_a_null_mode_is_reported_as_gentle_on_the_refusal(
-        self, capsys: pytest.CaptureFixture[str]
-    ) -> None:
-        """End to end: a NULL column reaches the event as a named mode.
-
-        The body omits `drain_mode` entirely, which is what the API sends for a
-        NULL column — not `"drain_mode": null`. Both fields are asserted: the
-        raw one stays `None` so "nobody set a mode" is still distinguishable
-        from "someone chose gentle", and the resolved one names the risk.
-        """
-        api, captured = TestAdminApiDrainBody._api_with_capture(
-            get_body={
-                "id": "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
-                "drain_phase": "draining",
-                "sandboxes_active": 0,
-                "sandboxes_local_snapshots": 0,
-                "terminate_decrement_capacity": False,
-            }
-        )
-        assert not api.drain(
-            "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", replace_after_terminate=False
-        )
-        assert "url" not in captured, "no POST may reach the escalation edge"
-        event = json.loads(capsys.readouterr().out.strip())
-        assert event["event"] == "drain_skipped_already_draining"
-        assert event["drain_mode"] is None, (
-            "the raw column stays unset, so an operator can still tell "
-            "'nobody set a mode' from 'someone chose gentle'"
-        )
-        assert event["drain_mode_resolved"] == "gentle", (
-            "and the resolution names it as the destructive case"
-        )
-
-    def test_an_explicit_forced_mode_is_reported_as_itself(
-        self, capsys: pytest.CaptureFixture[str]
-    ) -> None:
-        """The routine case must stay distinguishable from the one above.
-
-        Re-reading our own forced drain after a restart is not worth paging on.
-        If both resolved to the same string the field would carry nothing.
-        """
-        api, _ = TestAdminApiDrainBody._api_with_capture(
-            get_body={
-                "id": "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb",
-                "drain_phase": "draining",
-                "drain_mode": "forced",
-                "sandboxes_active": 0,
-                "sandboxes_local_snapshots": 0,
-                "terminate_decrement_capacity": False,
-            }
-        )
-        assert not api.drain(
-            "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb", replace_after_terminate=False
-        )
-        event = json.loads(capsys.readouterr().out.strip())
-        assert event["drain_mode"] == "forced"
-        assert event["drain_mode_resolved"] == "forced"
 
 
 class TestAdminApiPrefix:
@@ -2822,6 +2472,23 @@ class TestIssueDrainWave:
         assert issued == 1
         assert drain_issued == {"dddd4444"}
 
+    @pytest.mark.parametrize(("code", "expected"), [
+        ("drain_v2_evacuation_cap", []),
+        ("drain_v2_stopped_sandboxes", ["bbbb2222"]),
+        ("drain_v2_node_heartbeat_stale", ["bbbb2222"]),
+        ("drain_v2_in_progress", ["bbbb2222"]),
+    ])
+    def test_only_cluster_cap_pauses_the_rest_of_the_wave(self, code, expected) -> None:
+        api = self._Api([rollout.DrainRefused(code, code, 60), True])
+        issued = set()
+        rollout.issue_drain_wave(
+            api, [self._node("aaaa1111"), self._node("bbbb2222")],
+            cohort="c", drain_issued=issued, last_phase={},
+            admission=rollout.DrainAdmission(),
+        )
+        assert api.calls == ["aaaa1111", *expected]
+        assert issued == set(expected)
+
     def test_a_wave_that_declines_every_candidate_says_so(
         self, capsys: pytest.CaptureFixture[str]
     ) -> None:
@@ -2926,6 +2593,107 @@ class _RowBackedAdminApi:
             "sandboxes_drain_blockers": blockers,
             "sandboxes_local_snapshots": blockers,
         }
+
+
+class TestV2Termination:
+    @staticmethod
+    def _node(phase: str, error: str | None = None, fenced: bool = False) -> Any:
+        return make_node_status(admin=dataclasses.replace(
+            make_admin_node(drain_phase=phase), drain_last_error=error, drain_fenced=fenced,
+        ))
+
+    @staticmethod
+    def _tick(api: Any, state: Any, node: Any, now: float) -> None:
+        rollout.observe_terminations([node], state, cohort="test", now=now)
+        rollout.run_terminate_pass(
+            api, rollout.pick_terminate_candidates([node], frozenset(state.issued)),
+            cohort="test", state=state, now=now,
+        )
+
+    def test_async_refusal_gets_one_unfenced_redrive(self) -> None:
+        state, api = rollout.TerminateState(), _RowBackedAdminApi([])
+        drained = self._node("drained")
+        refused = self._node("drained", "terminate refused: report not empty")
+        self._tick(api, state, drained, 0)
+        self._tick(api, state, drained, 10)  # stale listing after acceptance
+        self._tick(api, state, refused, 20)
+        self._tick(api, state, refused, 139)
+        assert api.posts == [drained.admin.id]
+        self._tick(api, state, refused, 140)
+        self._tick(api, state, self._node("drained", "terminate refused: another report"), 300)
+        assert api.posts == [drained.admin.id] * 2
+
+    def test_restart_waits_on_held_and_fenced_rows_and_does_not_replay_a_refusal(
+        self, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        api = _RowBackedAdminApi([])
+        for node in [
+            self._node("terminating", "terminate held: references remain"),
+            self._node("terminating", fenced=True),
+            self._node("drained", "terminate refused: report not empty"),
+            self._node("drained", "terminate refused: report not empty", fenced=True),
+        ]:
+            self._tick(api, rollout.TerminateState(), node, 0)
+        assert api.posts == []
+        assert "terminate held: references remain" in capsys.readouterr().out
+
+        # A fresh drained generation, with no prior refusal or fence, may be
+        # resumed. Its acceptance alone doesn't free a slot or grow the target.
+        drained = self._node("drained")
+        self._tick(api, rollout.TerminateState(), drained, 0)
+        assert api.posts == [drained.admin.id]
+        fresh = make_node_status(instance_id="i-next", admin=make_admin_node(node_id="next"))
+        assert rollout.pick_drain_candidates([drained, fresh], 1) == []
+        terminating_aws = dataclasses.replace(drained, admin=None, lifecycle_state="Terminating")
+        assert rollout.pick_drain_candidates([terminating_aws, fresh], 1) == []
+        assert rollout.pick_drain_candidates([fresh], 1) == [fresh]
+
+    def test_refusal_retry_does_not_transfer_to_a_new_generation(self) -> None:
+        state, api = rollout.TerminateState(), _RowBackedAdminApi([])
+        drained = self._node("drained")
+        refused = self._node("drained", "terminate refused: report not empty")
+        self._tick(api, state, drained, 0)
+        self._tick(api, state, refused, 20)
+        newer = dataclasses.replace(
+            drained, admin=dataclasses.replace(drained.admin, drain_generation=2),
+        )
+        self._tick(api, state, newer, 140)
+        assert api.posts == [drained.admin.id]
+
+    def test_transient_redrive_refusal_keeps_one_accepted_redrive_available(self) -> None:
+        state = rollout.TerminateState()
+        drained = self._node("drained")
+        refused = self._node("drained", "terminate refused: report not empty")
+        answers = iter([None, {"current_drain_phase": "terminating"}, None])
+        calls = []
+
+        def terminate(node_id):
+            calls.append(node_id)
+            return next(answers)
+
+        api = SimpleNamespace(terminate=terminate)
+        for node, now in [(drained, 0), (refused, 20), (refused, 140),
+                          (refused, 141), (refused, 260), (refused, 500)]:
+            self._tick(api, state, node, now)
+        assert calls == [drained.admin.id] * 3
+
+
+def test_rollout_exits_incomplete_after_a_no_progress_timeout(monkeypatch, capsys) -> None:
+    cfg = rollout.parse_args([
+        "--eks-cluster-name", "example", "--source-mng", "source",
+        "--target-mng", "target", "--cohort", "new", "--space-api", "https://example.invalid",
+        "--aws-region", "us-east-1", "--max-concurrent-node-drains", "1",
+        "--initial-source-desired-size", "1", "--rollout-kind", "lt",
+        "--no-progress-timeout", "10",
+    ])
+    mng = TestComputeTargetDesired()._mng(desired=1, max_size=1)
+    monkeypatch.setattr(rollout, "describe_mng", lambda *_: mng)
+    clock = iter([0, 11])
+    monkeypatch.setattr(rollout.time, "monotonic", lambda: next(clock))
+    assert rollout.run_loop(cfg, SimpleNamespace(eks=None), None) == 2
+    events = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert events[-1]["event"] == "evacuation_incomplete"
+    assert "no source capacity decrement" in events[-1]["reason"]
 
 
 class TestTerminateWaveDefersToTheGuard:
@@ -3228,3 +2996,406 @@ class TestTerminateWaveDefersToTheGuard:
         assert [event for event, _ in events] == [
             rollout.Event.TERMINATE_BLOCKED_ACTIVE_SANDBOXES
         ]
+
+
+class _RolloutWorld:
+    """An in-memory cluster that `run_loop` drives end to end.
+
+    It plays EKS, Auto Scaling, EC2, kubectl and the admin API, and advances one
+    controller step per poll: a v2 drain stays `draining` for two polls, then
+    reads `drained`; an accepted `:terminate` drops the admin row and the
+    Kubernetes node, and the next poll removes the instance with a capacity
+    decrement, which Auto Scaling refuses below `min`. Raising a target
+    `desired` joins Ready nodes carrying the cohort taint, whose admin rows
+    appear `register_delay` polls later. The target group declares the taints
+    in `target_taint_keys`; `k8s_only_target` adds a Ready, tainted node to the
+    target group's Kubernetes listing that neither the group's instances nor
+    SPACE include. `target_untainted` starts the target with that many
+    registered, untainted nodes, as a run that untainted them leaves it.
+    """
+
+    BASE = "https://example.invalid"
+    CHECK_IN_FLIGHT = ("draining", "drained", "terminating")
+
+    def __init__(
+        self,
+        source_azs: dict[str, str],
+        *,
+        ineligible: frozenset[str] = frozenset(),
+        v2_off_after: int | None = None,
+        target_taint_keys: tuple[str, ...] = (rollout.DEFAULT_COHORT_TAINT_KEY,),
+        register_delay: int = 0,
+        k8s_only_target: str | None = None,
+        target_untainted: int = 0,
+    ) -> None:
+        self.now = 0.0
+        self.polls = 0
+        self.ineligible = ineligible
+        self.v2_off_after = v2_off_after
+        self.target_taint_keys = target_taint_keys
+        self.register_delay = register_delay
+        self.k8s_only_target = k8s_only_target
+        self.mng = {
+            "source": {"min": len(source_azs), "desired": len(source_azs), "max": len(source_azs)},
+            "target": {"min": target_untainted, "desired": target_untainted, "max": target_untainted},
+        }
+        # instance id -> {group, az, dns, lifecycle}
+        self.instances: dict[str, dict[str, Any]] = {}
+        self.rows: dict[str, dict[str, Any]] = {}
+        self.k8s_ready: set[str] = set()
+        self.tainted: set[str] = set()
+        self.drain_ticks: dict[str, int] = {}
+        self.drain_posts: list[str] = []
+        self.accepted_drains: list[str] = []
+        self.in_flight_at_post: list[int] = []
+        # Rows of joined nodes SPACE has not registered yet: node id -> poll due.
+        self.unregistered: dict[str, tuple[dict[str, Any], int]] = {}
+        self.registered_at: dict[str, int] = {}
+        # Each taint removal: (node, poll, source desired, source instances).
+        self.untaints: list[tuple[str, int, int, int]] = []
+        for iid, az in source_azs.items():
+            self._join("source", iid, az, tainted=False)
+        for n in range(target_untainted):
+            self._join("target", f"i-t{n:02d}", "zone-a", tainted=False)
+        if k8s_only_target is not None:
+            self.k8s_ready.add(k8s_only_target)
+            self.tainted.add(k8s_only_target)
+
+    # -- world mechanics ------------------------------------------------
+    def _join(self, group: str, iid: str, az: str, *, tainted: bool) -> None:
+        dns = f"{iid}.internal"
+        self.instances[iid] = {"group": group, "az": az, "dns": dns, "lifecycle": "InService"}
+        row = {
+            "id": f"node-{iid}", "k8s_node_name": dns, "role": "worker", "state": "ready",
+            "drain_phase": None, "drain_engine": None, "terminate_decrement_capacity": False,
+            "sandboxes_active": 0, "sandboxes_local_snapshots": 0, "drain": None,
+            "drain_last_error": None,
+        }
+        if tainted and self.register_delay:
+            self.unregistered[row["id"]] = (row, self.polls + self.register_delay)
+        else:
+            self._register(row)
+        self.k8s_ready.add(dns)
+        if tainted:
+            self.tainted.add(dns)
+
+    def _register(self, row: dict[str, Any]) -> None:
+        self.rows[row["id"]] = row
+        self.registered_at[row["k8s_node_name"]] = self.polls
+
+    def _untaint(self, name: str) -> None:
+        source = [i for i in self.instances.values() if i["group"] == "source"]
+        self.untaints.append((name, self.polls, self.mng["source"]["desired"], len(source)))
+        self.tainted.discard(name)
+
+    def untainted_at(self, name: str) -> list[int]:
+        return [poll for node, poll, _, _ in self.untaints if node == name]
+
+    def source_in_flight(self) -> int:
+        """Source nodes a drain is still occupying: drain phase or mid-termination."""
+        count = 0
+        for iid, inst in self.instances.items():
+            if inst["group"] != "source":
+                continue
+            row = self.rows.get(f"node-{iid}")
+            if (row and row["drain_phase"] in self.CHECK_IN_FLIGHT) or inst["lifecycle"] == "Terminating":
+                count += 1
+        return count
+
+    def step(self) -> None:
+        self.polls += 1
+        assert self.polls < 400, "rollout did not finish"
+        for iid, inst in list(self.instances.items()):
+            if inst["lifecycle"] == "Terminating":
+                mng = self.mng[inst["group"]]
+                assert mng["desired"] - 1 >= mng["min"], "ASG refuses to decrement below min"
+                mng["desired"] -= 1
+                del self.instances[iid]
+        for node_id, row in list(self.rows.items()):
+            iid = node_id.removeprefix("node-")
+            if row["drain_phase"] == "draining":
+                self.drain_ticks[node_id] -= 1
+                if self.drain_ticks[node_id] == 0:
+                    row["drain_phase"] = "drained"
+            elif row["drain_phase"] == "terminating":
+                self.instances[iid]["lifecycle"] = "Terminating"
+                self.k8s_ready.discard(row["k8s_node_name"])
+                del self.rows[node_id]
+        for node_id, (row, due) in list(self.unregistered.items()):
+            if self.polls >= due:
+                del self.unregistered[node_id]
+                self._register(row)
+        target = [i for i in self.instances if self.instances[i]["group"] == "target"]
+        for n in range(len(target), self.mng["target"]["desired"]):
+            self._join("target", f"i-t{n:02d}", "zone-a", tainted=True)
+
+    # -- AWS ------------------------------------------------------------
+    def _paginator(self, name: str) -> Any:
+        world = self
+
+        class Paginator:
+            def paginate(self, **kw: Any) -> list[dict[str, Any]]:
+                if name == "describe_auto_scaling_groups":
+                    return [{"AutoScalingGroups": [
+                        {"AutoScalingGroupName": asg, "Instances": [
+                            {"InstanceId": iid, "LifecycleState": i["lifecycle"],
+                             "HealthStatus": "Healthy", "AvailabilityZone": i["az"]}
+                            for iid, i in world.instances.items() if f"asg-{i['group']}" == asg
+                        ]}
+                        for asg in kw["AutoScalingGroupNames"]
+                    ]}]
+                assert name == "describe_instances"
+                return [{"Reservations": [{"Instances": [
+                    {"InstanceId": iid, "PrivateDnsName": world.instances[iid]["dns"],
+                     "State": {"Name": "running"}}
+                    for iid in kw["InstanceIds"] if iid in world.instances
+                ]}]}]
+
+        return Paginator()
+
+    def describe_nodegroup(self, clusterName: str, nodegroupName: str) -> dict[str, Any]:
+        m = self.mng[nodegroupName]
+        keys = self.target_taint_keys if nodegroupName == "target" else ()
+        return {"nodegroup": {
+            "status": "ACTIVE",
+            "scalingConfig": {"minSize": m["min"], "desiredSize": m["desired"], "maxSize": m["max"]},
+            "resources": {"autoScalingGroups": [{"name": f"asg-{nodegroupName}"}]},
+            "taints": [{"key": k, "value": "1", "effect": "NO_SCHEDULE"} for k in keys],
+        }}
+
+    def update_nodegroup_config(self, clusterName: str, nodegroupName: str, scalingConfig: dict[str, int]) -> None:
+        lo, want, hi = scalingConfig["minSize"], scalingConfig["desiredSize"], scalingConfig["maxSize"]
+        assert 0 <= lo <= want <= hi and hi >= 1, scalingConfig
+        self.mng[nodegroupName] = {"min": lo, "desired": want, "max": hi}
+
+    def aws(self) -> Any:
+        return SimpleNamespace(
+            eks=SimpleNamespace(
+                describe_nodegroup=self.describe_nodegroup,
+                update_nodegroup_config=self.update_nodegroup_config,
+            ),
+            autoscaling=SimpleNamespace(get_paginator=self._paginator),
+            ec2=SimpleNamespace(get_paginator=self._paginator),
+        )
+
+    # -- kubectl --------------------------------------------------------
+    def ready_tainted_target_nodes(self, *_: Any) -> set[str]:
+        target = {i["dns"] for i in self.instances.values() if i["group"] == "target"}
+        if self.k8s_only_target is not None:
+            target.add(self.k8s_only_target)
+        return target & self.k8s_ready & self.tainted
+
+    def install(self, monkeypatch: Any) -> None:
+        monkeypatch.setattr(rollout, "kubectl_ready_node_names", lambda *_: set(self.k8s_ready))
+        monkeypatch.setattr(rollout, "kubectl_ready_tainted_target_nodes", self.ready_tainted_target_nodes)
+        monkeypatch.setattr(
+            rollout, "kubectl_remove_cohort_taint", lambda _ctx, name, _key: self._untaint(name)
+        )
+        monkeypatch.setattr(rollout, "kubectl_pending_evacuation_pod_count", lambda *_: 0)
+        monkeypatch.setattr(rollout.time, "monotonic", lambda: self.now)
+
+        def sleep(seconds: float) -> None:
+            self.now += seconds
+            self.step()
+
+        monkeypatch.setattr(rollout.time, "sleep", sleep)
+
+    # -- admin API ------------------------------------------------------
+    @staticmethod
+    def _resp(status: int, body: Any) -> Any:
+        def raise_for_status() -> None:
+            if status >= 400:
+                raise rollout.requests.HTTPError(f"{status}")
+
+        return SimpleNamespace(
+            status_code=status, json=lambda: body, headers={}, text=json.dumps(body),
+            raise_for_status=raise_for_status,
+        )
+
+    def api(self) -> Any:
+        world = self
+        prefix = f"{self.BASE}{rollout.ADMIN_API_PREFIX}/nodes"
+
+        class Session:
+            def get(self, url: str, params: Any = None, timeout: Any = None) -> Any:
+                if url == prefix:
+                    return world._resp(200, [dict(r) for r in world.rows.values()])
+                row = world.rows.get(url.removeprefix(prefix + "/"))
+                return world._resp(200, dict(row)) if row else world._resp(404, {"error": "not found"})
+
+            def post(self, url: str, json: Any = None, timeout: Any = None) -> Any:
+                node_id, _, verb = url.removeprefix(prefix + "/").partition(":")
+                row = world.rows[node_id]
+                if verb == "drain":
+                    return world._drain(node_id, row, json)
+                assert verb == "terminate"
+                if row["drain_phase"] != "drained":
+                    return world._resp(409, {"error": "not drained", "current_drain_phase": row["drain_phase"]})
+                row["drain_phase"] = "terminating"
+                row["drain"] = {"generation": 1, "fenced": True}
+                return world._resp(202, {})
+
+        api = rollout.AdminApi(self.BASE, "token", dry_run=False)
+        api.session = Session()
+        return api
+
+    def _drain(self, node_id: str, row: dict[str, Any], body: dict[str, Any]) -> Any:
+        self.drain_posts.append(node_id)
+        self.in_flight_at_post.append(self.source_in_flight())
+        assert body["engine"] == "v2" and body["require_undrained"] is True
+        if self.v2_off_after is not None and len(self.accepted_drains) >= self.v2_off_after:
+            return self._resp(400, {"error": "drain engine v2 is not enabled on this cluster"})
+        if node_id in self.ineligible:
+            return self._resp(409, {
+                "error": "drain engine v2 needs the node's EC2 instance recorded; this node has none",
+                "code": "drain_v2_node_ineligible",
+            })
+        if row["drain_phase"] is not None:
+            return self._resp(409, {"error": "already draining", "current_drain_phase": row["drain_phase"]})
+        row.update(
+            drain_phase="draining", drain_engine="v2",
+            terminate_decrement_capacity=not body["replace_after_terminate"],
+            drain={"generation": 1, "fenced": False},
+        )
+        self.drain_ticks[node_id] = 2
+        self.accepted_drains.append(node_id)
+        return self._resp(202, {})
+
+
+class TestRunLoopDrivesAMultiNodeSourceGroup:
+    """`run_loop` against a four-node source group, end to end.
+
+    Kind can only run a one-source, one-target rollout, so iteration across
+    nodes, pacing, skip handling and the mid-run v2 stop are proved here.
+    Zone A holds i-01 and i-02, zone B holds i-03 and i-04.
+    """
+
+    SOURCE: ClassVar[dict[str, str]] = {"i-01": "zone-a", "i-02": "zone-a", "i-03": "zone-b", "i-04": "zone-b"}
+
+    @staticmethod
+    def _run(
+        world: _RolloutWorld, monkeypatch: Any, capsys: Any, *, max_drains: int = 1,
+        initial_source: int = 4,
+    ) -> tuple[int, list[dict[str, Any]]]:
+        world.install(monkeypatch)
+        cfg = rollout.parse_args([
+            "--eks-cluster-name", "example", "--source-mng", "source",
+            "--target-mng", "target", "--cohort", "new", "--space-api", world.BASE,
+            "--aws-region", "us-east-1", "--max-concurrent-node-drains", str(max_drains),
+            "--initial-source-desired-size", str(initial_source), "--rollout-kind", "lt",
+            "--poll-interval", "5", "--no-progress-timeout", "3600",
+        ])
+        code = rollout.run_loop(cfg, world.aws(), world.api())
+        return code, [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+
+    def test_drains_every_node_one_at_a_time_alternating_zones(self, monkeypatch, capsys) -> None:
+        world = _RolloutWorld(self.SOURCE)
+        code, events = self._run(world, monkeypatch, capsys)
+        assert code == 0
+        assert events[-1]["event"] == "evacuation_complete"
+        assert world.drain_posts == ["node-i-01", "node-i-03", "node-i-02", "node-i-04"]
+        assert world.in_flight_at_post == [0, 0, 0, 0]
+        assert not [i for i in world.instances.values() if i["group"] == "source"]
+        assert world.mng["source"]["desired"] == 0
+        target = [i["dns"] for i in world.instances.values() if i["group"] == "target"]
+        assert len(target) == 5 and not world.tainted & set(target)
+
+    def test_an_ineligible_node_is_skipped_and_the_rest_still_drain(self, monkeypatch, capsys) -> None:
+        world = _RolloutWorld(self.SOURCE, ineligible=frozenset({"node-i-02"}))
+        code, events = self._run(world, monkeypatch, capsys)
+        assert code == 2
+        assert world.drain_posts == ["node-i-01", "node-i-03", "node-i-02", "node-i-04"]
+        assert world.accepted_drains == ["node-i-01", "node-i-03", "node-i-04"]
+        assert world.in_flight_at_post == [0, 0, 0, 0]
+        refused = [e for e in events if e["event"] == "drain_refused"]
+        assert [(e["node_id"], e["code"]) for e in refused] == [("node-i-02", "node_ineligible")]
+        assert events[-1]["event"] == "evacuation_incomplete"
+        assert events[-1]["reason"] == "remaining source nodes refused drain admission"
+        assert [r["instance_id"] for r in events[-1]["remaining"]] == ["i-02"]
+        assert [i for i, v in world.instances.items() if v["group"] == "source"] == ["i-02"]
+
+    def test_v2_turned_off_with_a_drain_in_flight_stops_with_exit_2(self, monkeypatch, capsys) -> None:
+        world = _RolloutWorld(self.SOURCE, v2_off_after=1)
+        code, events = self._run(world, monkeypatch, capsys, max_drains=2)
+        assert code == 2
+        assert world.accepted_drains == ["node-i-01"]
+        # The refused POST is the last one: no drain follows it.
+        assert world.drain_posts == ["node-i-01", "node-i-03"]
+        # i-01's drain still held a slot when i-03's POST was refused.
+        assert world.in_flight_at_post == [0, 1]
+        # The loop returned without waiting for the accepted drain to finish.
+        assert world.rows["node-i-01"]["drain_phase"] == "draining"
+        assert world.instances["i-01"]["lifecycle"] == "InService"
+        assert events[-1]["event"] == "evacuation_incomplete"
+        assert events[-1]["reason"] == "drain engine v2 is not enabled on this cluster"
+        assert events[-1]["drains_may_still_be_in_flight"] is True
+        assert sorted(i for i, v in world.instances.items() if v["group"] == "source") == [
+            "i-01", "i-02", "i-03", "i-04"
+        ]
+
+
+class TestRunLoopUntaintsUsableTargets:
+    """Under drain v2 nothing restores into a fenced target pool, so `run_loop`
+    removes the cohort taint from each target node once it is Ready and
+    registered with SPACE, whatever the source side has done."""
+
+    SOURCE: ClassVar[dict[str, str]] = TestRunLoopDrivesAMultiNodeSourceGroup.SOURCE
+    _run = staticmethod(TestRunLoopDrivesAMultiNodeSourceGroup._run)
+
+    def test_a_registered_target_is_untainted_before_any_source_node_terminates(
+        self, monkeypatch, capsys
+    ) -> None:
+        world = _RolloutWorld(self.SOURCE)
+        code, _ = self._run(world, monkeypatch, capsys)
+        assert code == 0
+        first_node, _, source_desired, source_instances = world.untaints[0]
+        assert first_node == "i-t00.internal"
+        assert (source_desired, source_instances) == (4, 4)
+
+    def test_a_target_is_untainted_only_once_space_registers_it(self, monkeypatch, capsys) -> None:
+        world = _RolloutWorld(self.SOURCE, register_delay=3)
+        code, _ = self._run(world, monkeypatch, capsys)
+        assert code == 0
+        target = sorted(i["dns"] for i in world.instances.values() if i["group"] == "target")
+        assert len(target) == 5 and not world.tainted
+        for node in target:
+            assert min(world.untainted_at(node)) >= world.registered_at[node] > 0
+
+    def test_the_final_sweep_untaints_a_ready_target_space_never_registered(
+        self, monkeypatch, capsys
+    ) -> None:
+        world = _RolloutWorld(self.SOURCE, k8s_only_target="i-tx.internal")
+        code, _ = self._run(world, monkeypatch, capsys)
+        assert code == 0
+        assert not world.tainted
+        removals = [u for u in world.untaints if u[0] == "i-tx.internal"]
+        # Removed once, after the source group is empty.
+        assert [(desired, instances) for _, _, desired, instances in removals] == [(0, 0)]
+
+    @pytest.mark.parametrize(
+        ("declared", "code"),
+        [
+            pytest.param(("example.com/isolation",), 2, id="taints-without-the-key"),
+            pytest.param(("example.com/isolation", rollout.DEFAULT_COHORT_TAINT_KEY), 0, id="key-declared"),
+            pytest.param((), 0, id="no-taints"),
+        ],
+    )
+    def test_startup_checks_the_key_against_the_target_groups_taints(
+        self, monkeypatch, capsys, declared, code
+    ) -> None:
+        world = _RolloutWorld(self.SOURCE, target_taint_keys=declared)
+        assert self._run(world, monkeypatch, capsys)[0] == code
+        if code == 2:
+            assert world.drain_posts == [] and world.untaints == []
+            assert world.mng["target"]["desired"] == 0
+
+    def test_a_restarted_run_with_every_target_untainted_proceeds(self, monkeypatch, capsys) -> None:
+        # Two of four source nodes already terminated; the earlier run grew the
+        # target to H + 2 and untainted all of it.
+        world = _RolloutWorld({"i-03": "zone-b", "i-04": "zone-b"}, target_untainted=3)
+        code, events = self._run(world, monkeypatch, capsys)
+        assert code == 0
+        assert events[-1]["event"] == "evacuation_complete"
+        assert world.drain_posts == ["node-i-03", "node-i-04"]
+        target = [i["dns"] for i in world.instances.values() if i["group"] == "target"]
+        assert len(target) == 5 and not world.tainted

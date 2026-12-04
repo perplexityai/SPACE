@@ -1,0 +1,59 @@
+[
+  {
+    "sandbox_id": "sbx_01930000-0000-7000-8000-000000000021",
+    "request": {
+      "template": "seed:latest",
+      "runtime": null,
+      "name": null,
+      "env": {},
+      "metadata": {},
+      "resources": null,
+      "network_policy": null,
+      "auto_lifecycle": null
+    }
+  },
+  {
+    "sandbox_id": "sbx_01930000-0000-7000-8000-000000000021",
+    "request": {
+      "template": "seed:latest",
+      "runtime": null,
+      "name": null,
+      "env": {},
+      "metadata": {},
+      "resources": null,
+      "network_policy": null,
+      "auto_lifecycle": null
+    },
+    "node_pool": "isolated",
+    "requested_by_user_id": "01930000-0000-7000-8000-000000000024"
+  },
+  {
+    "sandbox_id": "sbx_01930000-0000-7000-8000-000000000021",
+    "request": {
+      "template": "seed:latest",
+      "runtime": null,
+      "name": null,
+      "env": {},
+      "metadata": {},
+      "resources": null,
+      "network_policy": null,
+      "auto_lifecycle": null
+    },
+    "metric_client_id": "example-client",
+    "federated_create": {
+      "egress_profiles": [
+        "sensor"
+      ],
+      "issuer": "example-issuer",
+      "org_id": "upstream-org",
+      "subject_id": "upstream-user",
+      "service_grant_base64": "b3BhcXVlLWdyYW50",
+      "service_grant_expires_at_unix": 1797120000,
+      "service_grant_issued_at_unix": 1796515200
+    },
+    "pool_claim": {
+      "claim_id": "01930000-0000-7000-8000-000000000022",
+      "pool_slot_id": "01930000-0000-7000-8000-000000000023"
+    }
+  }
+]

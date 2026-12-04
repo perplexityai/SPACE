@@ -16,13 +16,13 @@ table (`node_direct`, `sandbox_direct_route_*`), read the
 - A new RPC that acts for a node identifies it as the registered node whose
   address equals the caller's remote IP (except publication above and template
   catalog reads, which use reviewed node name/UID when supplied and retain
-  address matching for missing claims), never by a
+  address matching for missing claims, and `FetchFirewallRules` and
+  `ReportFirewallRules`, which use only reviewed node name/UID and never the
+  address), never by a
   request field alone; one that names a node uses `authenticated_origin_node_id`. Existing exception:
   `TouchArtifactBackup` binds no node.
-- ClusterApi never creates a node registration. `nodes` and `node_k8s` rows
-  come from the cluster controller's Kubernetes node sync, sandbox pod
-  placement and Direct admin registration; a request naming an unregistered
-  node fails with `NotFound`.
+- ClusterApi never creates a node registration: a request naming an
+  unregistered node fails with `NotFound`.
 - `PublishNodeState` writes inventory, projections, node status and receipt
   consumption in one transaction (`src/publish.rs`), after resolving the
   publisher to its existing registration. Keep receipts last, so their fencing
@@ -45,10 +45,5 @@ table (`node_direct`, `sandbox_direct_route_*`), read the
 
 ## Tests
 
-Follow "Privileged tests and the CI host" in `docs/rust/space-conventions.md`.
-
-- Node-bound RPCs deny a request with no remote address. Give the test request
-  a peer address equal to the node's registered one.
-
-Module moves change log targets and `sql!` locators: see "Log targets" in
-`docs/rust/space-conventions.md`.
+- Address-bound RPCs deny a request with no remote address. Give the test
+  request a peer address equal to the node's registered one.

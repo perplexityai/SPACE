@@ -4,17 +4,19 @@
 //! the row stuck in `terminating`, so each branch is pinned by what reached the
 //! API server as well as by what `terminate` returned.
 
-use pplx_space_common_core::types::NodeId;
+use pplx_space_accounts::NodeId;
 
 use std::sync::{Arc, Mutex};
 
 use kube::client::{Body as KubeBody, ClientBuilder};
 use pplx_space_db_test_fixtures::try_pg_test_db;
+use pplx_space_sql_locator::sql;
 use pplx_space_test_env::TestResult;
 use serde_json::{Value, json};
 use tonic::codegen::http::{Method, Request, Response, StatusCode};
 
 use super::*;
+use crate::node_drain::store::tests::seed;
 
 type BoxError = Box<dyn std::error::Error + Send + Sync + 'static>;
 
@@ -112,36 +114,42 @@ fn get_then_delete() -> Vec<(Method, String)> {
     ]
 }
 
-async fn seed_node(pool: &PgPool, phase: Option<&str>) -> TestResult<NodeId> {
+/// A Kubernetes node registered as [`NODE_NAME`] under `uid`, its drain in
+/// `phase` when there is one. A `None` `uid` is the `node_k8s` row the
+/// initial release's internal-api bootstrap wrote, with no UID; no current
+/// registration writes one.
+async fn seed_node(
+    pool: &PgPool,
+    phase: Option<&'static str>,
+    uid: Option<&str>,
+) -> TestResult<NodeId> {
     let node_id = NodeId::new();
-    sqlx::query(sql!(
-        "INSERT INTO nodes (id, address, role, managed_by, state, drain_phase, drain_started_at)
-         VALUES ($1, '10.0.0.50'::inet, 'worker', 'k8s', 'registered', $2, NOW())"
-    ))
-    .bind(node_id)
-    .bind(phase)
-    .execute(pool)
+    seed::register_node(
+        pool,
+        node_id,
+        NODE_NAME,
+        uid.unwrap_or("uid-bootstrap"),
+        "10.0.0.50",
+        "registered",
+    )
     .await?;
+    if uid.is_none() {
+        sqlx::query(sql!(
+            "UPDATE node_k8s SET k8s_node_uid = NULL WHERE node_id = $1"
+        ))
+        .bind(node_id)
+        .execute(pool)
+        .await?;
+    }
+    if let Some(phase) = phase {
+        seed::start_drain(pool, node_id, phase, None).await?;
+    }
     Ok(node_id)
-}
-
-async fn seed_node_k8s(pool: &PgPool, node_id: NodeId, uid: Option<&str>) -> TestResult {
-    sqlx::query(sql!(
-        "INSERT INTO node_k8s (node_id, k8s_node_name, k8s_node_uid) VALUES ($1, $2, $3)"
-    ))
-    .bind(node_id)
-    .bind(NODE_NAME)
-    .bind(uid)
-    .execute(pool)
-    .await?;
-    Ok(())
 }
 
 /// A `terminating` node whose `node_k8s` row names [`NODE_NAME`] under `uid`.
 async fn terminating_node(pool: &PgPool, uid: Option<&str>) -> TestResult<NodeId> {
-    let node_id = seed_node(pool, Some("terminating")).await?;
-    seed_node_k8s(pool, node_id, uid).await?;
-    Ok(node_id)
+    seed_node(pool, Some("terminating"), uid).await
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -299,8 +307,7 @@ async fn a_node_no_longer_terminating_is_never_sent_to_kube() -> TestResult {
         return Ok(());
     };
     for phase in [None, Some("draining"), Some("drained")] {
-        let node_id = seed_node(&db.pool, phase).await?;
-        seed_node_k8s(&db.pool, node_id, Some("uid-a")).await?;
+        let node_id = seed_node(&db.pool, phase, Some("uid-a")).await?;
         let (kube, seen) = fake_apiserver(node("uid-a"), deleted());
 
         let result = KubeNodeDeleteTerminator::new(db.pool.clone(), kube)
@@ -322,23 +329,16 @@ async fn an_unresolvable_row_is_a_lookup_error_before_any_kube_call() -> TestRes
         return Ok(());
     };
     let vanished = NodeId::new();
-    let no_kube_name = seed_node(&db.pool, Some("terminating")).await?;
+    let (kube, seen) = fake_apiserver(node("uid-a"), deleted());
 
-    for (node_id, case) in [
-        (vanished, "no nodes row"),
-        (no_kube_name, "no node_k8s row"),
-    ] {
-        let (kube, seen) = fake_apiserver(node("uid-a"), deleted());
+    let result = KubeNodeDeleteTerminator::new(db.pool.clone(), kube)
+        .terminate(vanished)
+        .await;
 
-        let result = KubeNodeDeleteTerminator::new(db.pool.clone(), kube)
-            .terminate(node_id)
-            .await;
-
-        assert!(
-            matches!(result, Err(TerminateError::KubeLookup(_))),
-            "{case}: got {result:?}"
-        );
-        assert_eq!(requests(&seen), Vec::new(), "{case}");
-    }
+    assert!(
+        matches!(result, Err(TerminateError::KubeLookup(_))),
+        "no nodes row: got {result:?}"
+    );
+    assert_eq!(requests(&seen), Vec::new(), "no nodes row");
     Ok(())
 }

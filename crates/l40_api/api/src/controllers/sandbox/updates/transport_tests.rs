@@ -6,13 +6,15 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use pplx_space_common_core::types::{NodeId, SandboxId};
+use pplx_space_accounts::NodeId;
 use pplx_space_db_test_fixtures::{SEED_ORG_ID, SEED_USER_ID, TestDb, pg_test_db};
 use pplx_space_node_api_sim::SimWorkerHarness;
+use pplx_space_sandbox_model::SandboxId;
 use pplx_space_sbx_mgr_client::proto::{
     AutoLifecycleStatus, SandboxInfo, SandboxLifecycleState, StateResponse,
 };
 use pplx_space_test_env::TestResult;
+use sqlx::PgPool;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinSet;
@@ -24,6 +26,50 @@ use super::*;
 
 #[cfg(feature = "kubernetes")]
 mod kubernetes;
+
+/// Insert `sandbox` as a warm-pool adoption does, `paused` and `on_node`
+/// with `node` as its active and target node, and resume it to `started`.
+async fn seed_started(
+    pool: &PgPool,
+    sandbox: SandboxId,
+    managed_by: &str,
+    node: NodeId,
+) -> TestResult {
+    pplx_space_sandbox_store::insert_pooled(
+        &mut *pool.acquire().await?,
+        &pplx_space_sandbox_store::SandboxCreate {
+            id: sandbox,
+            name: None,
+            user_id: pplx_space_accounts::UserId::from_uuid(SEED_USER_ID),
+            org_id: pplx_space_accounts::OrgId::from_uuid(SEED_ORG_ID),
+            managed_by,
+            template: "seed",
+            content_hash: "hash-seed",
+            vcpu: None,
+            memory_mib: None,
+            disk_mib: None,
+            disk_io_limits: pplx_space_execution_spec::DiskIoLimits::default(),
+            env: &std::collections::BTreeMap::new(),
+            metadata: &pplx_space_sandbox_store::SandboxMetadata::new(),
+            auto_lifecycle: &pplx_space_auto_lifecycle::AutoLifecyclePolicy::disabled(),
+            network_policy_override_json: None,
+            egress_profiles: &[],
+            activating_client_id: None,
+        },
+        Some(node),
+    )
+    .await?;
+    if !pplx_space_sandbox_store::action_stamp::stamp_action_lifecycle(
+        pool,
+        sandbox,
+        pplx_space_sandbox_store::action_stamp::ActionStamp::Resume,
+    )
+    .await?
+    {
+        return Err("the paused row takes the resume stamp".into());
+    }
+    Ok(())
+}
 
 const GENERATION: i64 = 7;
 const HTTP2_PREFACE_LEN: usize = 24;
@@ -234,33 +280,30 @@ impl Fixture {
     async fn new(endpoint: &str) -> TestResult<Self> {
         let db = pg_test_db().await?;
         let node = NodeId::new();
-        sqlx::query(sql!(
-            "INSERT INTO nodes (id, address, role, managed_by, state)
-             VALUES ($1, '127.0.0.1', 'worker', 'space', 'registered')"
-        ))
-        .bind(node)
-        .execute(&db.pool)
+        pplx_space_node_registration_store::direct::registry::register_node(
+            &db.pool,
+            node,
+            &pplx_space_node_registration_store::direct::registry::RegistryNodeWrite {
+                address: Some("127.0.0.1"),
+                role: pplx_space_node_model::NodeRole::Worker,
+                managed_by: pplx_space_node_model::NodeManagedBy::Space,
+                state: Some("registered"),
+                stamp_heartbeat: false,
+            },
+        )
         .await?;
-        sqlx::query(sql!(
-            "INSERT INTO node_direct (node_id, node_api_endpoint) VALUES ($1, $2)"
-        ))
-        .bind(node)
-        .bind(endpoint)
-        .execute(&db.pool)
+        pplx_space_direct_store::nodes::register(
+            &db.pool,
+            node,
+            &pplx_space_direct_store::nodes::NodeDirectWrite {
+                name: None,
+                node_api_endpoint: endpoint,
+                metadata: &serde_json::json!({}),
+            },
+        )
         .await?;
         let sandbox = SandboxId::new();
-        sqlx::query(sql!(
-            "INSERT INTO sandboxes
-                 (id, user_id, org_id, managed_by, lifecycle, placement,
-                  active_node_id, network_policy_generation)
-             VALUES ($1, $2, $3, 'space', 'started', 'on_node', $4, 1)"
-        ))
-        .bind(sandbox)
-        .bind(SEED_USER_ID)
-        .bind(SEED_ORG_ID)
-        .bind(node)
-        .execute(&db.pool)
-        .await?;
+        seed_started(&db.pool, sandbox, "space", node).await?;
         let controller =
             SandboxController::new(crate::controllers::substrate::Substrate::from_direct(
                 crate::controllers::substrate::direct::DirectSubstrate::new(db.pool.clone()),
@@ -274,13 +317,17 @@ impl Fixture {
     }
 
     async fn move_worker(&self, endpoint: &str) -> TestResult {
-        sqlx::query(sql!(
-            "UPDATE node_direct SET node_api_endpoint = $2 WHERE node_id = $1"
-        ))
-        .bind(self.node)
-        .bind(endpoint)
-        .execute(&self.db.pool)
-        .await?;
+        pplx_space_direct_store::nodes::update_live(
+            &self.db.pool,
+            self.node,
+            &pplx_space_direct_store::nodes::NodeDirectUpdate {
+                name: None,
+                node_api_endpoint: Some(endpoint),
+                metadata: None,
+            },
+        )
+        .await?
+        .ok_or("the fixture's node registration is live")?;
         Ok(())
     }
 
@@ -290,6 +337,7 @@ impl Fixture {
         operation: AccessIdleOperation,
     ) -> Result<(), ControllerError> {
         self.controller
+            .lifecycle
             .send_access_idle_deadline(
                 client,
                 self.sandbox,
@@ -349,7 +397,7 @@ async fn untransmitted_update_is_replayed_once_on_a_fresh_client() -> TestResult
         let mut reader = client.clone();
         let state = reader
             .call(
-                &fixture.controller.substrate,
+                fixture.controller.substrate(),
                 fixture.sandbox,
                 tokio::time::Instant::now() + Duration::from_secs(10),
                 tonic::Request::new(pplx_space_sbx_mgr_client::proto::StateRequest {
@@ -490,7 +538,7 @@ async fn a_blackholed_worker_redial_is_untransmitted_and_replayed_once() -> Test
     let state = client
         .clone()
         .call(
-            &fixture.controller.substrate,
+            fixture.controller.substrate(),
             fixture.sandbox,
             tokio::time::Instant::now() + Duration::from_secs(10),
             state_request(),

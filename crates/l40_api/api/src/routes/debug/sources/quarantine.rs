@@ -1,22 +1,19 @@
-use pplx_space_common_core::types::SandboxId;
+use pplx_space_postgres_pool::{Db, DbError};
+use pplx_space_sandbox_model::SandboxId;
 use pplx_space_sandbox_quarantine_store as sandbox_quarantine;
-use sqlx::PgPool;
 
-use crate::routes::debug::{
-    response::{
-        ActiveQuarantine, QUARANTINE_HISTORY_LIMIT, QuarantineHistoryEntry, QuarantineSection,
-    },
-    sources::begin_read_only,
+use crate::routes::debug::response::{
+    ActiveQuarantine, QUARANTINE_HISTORY_LIMIT, QuarantineHistoryEntry, QuarantineSection,
 };
 
 pub(in crate::routes::debug) async fn fetch(
-    pool: &PgPool,
+    db: &Db,
     sandbox_id: SandboxId,
-) -> Result<QuarantineSection, sqlx::Error> {
-    let mut tx = begin_read_only(pool).await?;
-    let active = sandbox_quarantine::active_quarantine(&mut *tx, sandbox_id).await?;
+) -> Result<QuarantineSection, DbError> {
+    let mut tx = db.begin_snapshot().await?;
+    let active = sandbox_quarantine::active_quarantine(&mut tx, sandbox_id).await?;
     let history =
-        sandbox_quarantine::quarantine_history(&mut *tx, sandbox_id, QUARANTINE_HISTORY_LIMIT)
+        sandbox_quarantine::quarantine_history(&mut tx, sandbox_id, QUARANTINE_HISTORY_LIMIT)
             .await?;
     tx.commit().await?;
     Ok(QuarantineSection {

@@ -1,6 +1,7 @@
 //! Independently replaceable, verity-sealed copies on the execution filesystem.
 
 use super::*;
+use std::fs::File;
 
 #[derive(Debug, thiserror::Error)]
 pub enum StageExecutionError {
@@ -52,7 +53,7 @@ impl StageExecutionError {
             | Self::Verity {
                 source: crate::verity::VerityError::Io { source, .. },
                 ..
-            } => pplx_space_common_core::host::path_errors::host_path_io_error_is_transient(source),
+            } => pplx_space_host_linux::path_errors::host_path_io_error_is_transient(source),
             Self::UnsupportedBackend(_)
             | Self::FallbackOnCapableBackend(_)
             | Self::Catalog(_)
@@ -69,12 +70,13 @@ impl StageExecutionError {
 pub enum KernelSource<'a> {
     Store(&'a Path),
     ExecutionCache(&'a Path),
+    External(&'a Path),
 }
 
 impl<'a> KernelSource<'a> {
     fn image(self) -> &'a Path {
         match self {
-            Self::Store(path) | Self::ExecutionCache(path) => path,
+            Self::Store(path) | Self::ExecutionCache(path) | Self::External(path) => path,
         }
     }
 
@@ -82,6 +84,7 @@ impl<'a> KernelSource<'a> {
         match self {
             Self::Store(_) => RootProtection::Store,
             Self::ExecutionCache(_) => RootProtection::ExecutionCache,
+            Self::External(_) => RootProtection::ExecutionAncestors,
         }
     }
 }
@@ -128,6 +131,10 @@ impl<'a> SealedSource<'a> {
         Ok(())
     }
 }
+
+static VERIFIED_CUSTOM_KERNEL_VERITY: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<Digest, crate::verity::VerityDigest>>,
+> = std::sync::LazyLock::new(Default::default);
 
 struct SealedPlan {
     file: PlannedFile,
@@ -268,6 +275,181 @@ impl ArtifactStore {
                 mode: 0o644,
             },
         )
+    }
+
+    pub fn stage_sealed_custom_kernel_at(
+        &self,
+        version: &ArtifactVersion,
+        sha256: Digest,
+        source: KernelSource<'_>,
+        parent: &Path,
+    ) -> Result<(PathBuf, crate::verity::VerityDigest), StageExecutionError> {
+        let target = Self::execution_custom_kernel_path(parent, version, sha256)?;
+        let sealed = SealedSource::Kernel(source);
+        sealed.require_if_uncached(&target)?;
+        self.require_verity_api(parent)?;
+        sealed.check_if_uncached(&target, self.owner)?;
+        let expected = self.compute_custom_kernel_verity(&target, source, sha256)?;
+        let root = self.prepare_execution_namespace(parent, "kernels")?;
+        let t_dir = target.parent().and_then(Path::file_name);
+        let dir = t_dir.and_then(|n| n.to_str());
+        let dir = dir.ok_or_else(|| StageExecutionError::InvalidSource(target.clone()))?;
+        let plan = [SealedPlan {
+            file: kernel_plan(sha256),
+            expected,
+        }];
+        let staged = self.stage_sealed_files(&root, dir, sealed, &plan, sha256)?;
+        Ok((staged.join(KERNEL_IMAGE), expected))
+    }
+
+    pub(crate) fn stage_unsealed_custom_kernel_at(
+        &self,
+        version: &ArtifactVersion,
+        sha256: Digest,
+        source: KernelSource<'_>,
+        parent: &Path,
+    ) -> Result<PathBuf, StageExecutionError> {
+        if !store_version(version) {
+            return Err(PublishError::InvalidVersion {
+                version: version.clone(),
+            }
+            .into());
+        }
+        let names = kernel_directory_names(version, sha256);
+        let probe = |r: &Path| {
+            existing_artifact_path(r, &names)
+                .map_err(|e| io_publish("inspect execution cache", r, e))
+        };
+        let sealed = SealedSource::Kernel(source);
+        sealed.require_if_uncached(&probe(&parent.join("managed/kernels"))?.join(KERNEL_IMAGE))?;
+        let no_verity = |p: &Path| match self.require_verity_api(p) {
+            Ok(()) => Err(StageExecutionError::FallbackOnCapableBackend(p.to_owned())),
+            Err(e) if e.is_unsupported() => Ok(()),
+            Err(e) => Err(e),
+        };
+        no_verity(parent)?;
+        let root = self.prepare_execution_namespace(parent, "kernels")?;
+        no_verity(&root)?;
+        let target = probe(&root)?;
+        let inv = |p: &Path| StageExecutionError::InvalidSource(p.to_owned());
+        let t_name = target.file_name().and_then(|n| n.to_str());
+        let dir = t_name.ok_or_else(|| inv(&target))?;
+        let files = [kernel_plan(sha256)];
+        let _lock = lock_root(&root).map_err(|e| io_publish("lock execution cache", &root, e))?;
+        clear_root_leftovers(&root).map_err(|e| io_publish("clear execution cache", &root, e))?;
+        reclaim_empty_execution_target(&target, &files, self.owner)?;
+        if !exists(&target).map_err(|e| io_publish("inspect execution cache", &target, e))? {
+            let sd = sealed.directory()?;
+            sealed.protection().check(sd, self.owner)?;
+            let sp = sd.parent().ok_or_else(|| inv(sd))?;
+            let sd_name = sd.file_name().and_then(|n| n.to_str());
+            let sn = sd_name.ok_or_else(|| inv(sd))?;
+            let ps = PublishSource::Store {
+                root: sp,
+                directory: sn,
+            };
+            self.publish(
+                &root,
+                dir,
+                ps,
+                &files,
+                sha256,
+                RootProtection::ExecutionCache,
+            )?;
+        }
+        drop(_lock);
+        self.verify_files(&target, &files, sha256, RootProtection::ExecutionAncestors)?;
+        Ok(target.join(KERNEL_IMAGE))
+    }
+
+    pub(crate) fn open_verified_custom_kernel(
+        &self,
+        p: &Path,
+    ) -> Result<File, StageExecutionError> {
+        let inv = |problem| {
+            VerifyError::InvalidFile {
+                path: p.to_owned(),
+                problem,
+            }
+            .into()
+        };
+        let v_err = |source| StageExecutionError::Verity {
+            path: p.to_owned(),
+            source,
+        };
+        let f = crate::verity::open_readonly(p).map_err(v_err)?;
+        let m = f
+            .metadata()
+            .map_err(|s| io_verify("inspect custom kernel", p, s))?;
+        if !m.is_file() || m.uid() != self.owner || m.mode() & 0o022 != 0 {
+            return Err(inv("unsafe custom kernel ownership, permissions or type"));
+        }
+        if m.len() > self.max_file_bytes {
+            return Err(inv("custom kernel exceeds verification size limit"));
+        }
+        Ok(f)
+    }
+
+    pub(crate) fn inspect_custom_kernel(
+        &self,
+        p: &Path,
+    ) -> Result<crate::verity::ComputedVerityDigests, StageExecutionError> {
+        let f = self.open_verified_custom_kernel(p)?;
+        let r = std::io::Read::take(f, self.max_file_bytes.saturating_add(1));
+        let c =
+            crate::verity::compute_digests(r).map_err(|s| io_verify("read custom kernel", p, s))?;
+        if c.size > self.max_file_bytes {
+            let problem = "custom kernel exceeds verification size limit";
+            return Err(VerifyError::InvalidFile {
+                path: p.to_owned(),
+                problem,
+            }
+            .into());
+        }
+        Ok(c)
+    }
+
+    pub(crate) fn compute_custom_kernel_verity(
+        &self,
+        target: &Path,
+        source: KernelSource<'_>,
+        sha256: Digest,
+    ) -> Result<crate::verity::VerityDigest, StageExecutionError> {
+        let cand =
+            if exists(target).map_err(|e| io_publish("inspect execution cache", target, e))? {
+                let p_err = || StageExecutionError::InvalidSource(target.to_owned());
+                verify_execution_directory(target.parent().ok_or_else(p_err)?, self.owner)?;
+                let f = self.open_verified_custom_kernel(target)?;
+                let g = VERIFIED_CUSTOM_KERNEL_VERITY.lock().ok();
+                if let Ok(m) = crate::verity::measure(&f)
+                    && g.and_then(|c| c.get(&sha256).copied()) == Some(m)
+                {
+                    return Ok(m);
+                }
+                target.to_owned()
+            } else {
+                let src = SealedSource::Kernel(source);
+                let dir = src.directory()?;
+                src.protection().check(dir, self.owner)?;
+                dir.join(KERNEL_IMAGE)
+            };
+        let c = self.inspect_custom_kernel(&cand)?;
+        if c.content_digest != sha256 {
+            let found = c.content_digest;
+            return Err(VerifyError::Mismatch {
+                path: cand,
+                found,
+                pinned: sha256,
+            }
+            .into());
+        }
+        if let Ok(mut memo) = VERIFIED_CUSTOM_KERNEL_VERITY.lock() {
+            if memo.len() >= 512 {
+                memo.clear();
+            }
+            memo.insert(sha256, c.verity_digest);
+        }
+        Ok(c.verity_digest)
     }
 
     pub fn execution_boot_artifact_path(
@@ -551,11 +733,7 @@ pub(super) fn reclaim_empty_execution_target(
     let mut directories = std::collections::BTreeSet::from([target.to_owned()]);
     for file in files {
         let path = Path::new(file.path);
-        for parent in path
-            .ancestors()
-            .skip(1)
-            .filter(|path| !path.as_os_str().is_empty())
-        {
+        for parent in path.ancestors().skip(1).filter(|path| !path.is_empty()) {
             directories.insert(target.join(parent));
         }
     }
@@ -593,6 +771,15 @@ pub(super) fn reclaim_empty_execution_target(
             .map_err(|error| io_publish("reclaim empty execution directory", directory, error))?;
     }
     Ok(())
+}
+
+fn kernel_plan(sha256: Digest) -> PlannedFile {
+    PlannedFile {
+        path: KERNEL_IMAGE,
+        sha256,
+        size: None,
+        mode: 0o644,
+    }
 }
 
 #[cfg(test)]

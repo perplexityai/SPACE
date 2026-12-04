@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::metrics::TcpConnectionFault;
-use pplx_space_common_connection_admission::AcceptErrors;
+use pplx_space_connection_admission::AcceptErrors;
 use pplx_space_net_common::DomainName;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
@@ -35,7 +35,6 @@ mod accounting;
 mod admission;
 mod http_host;
 mod inspected;
-mod relay;
 mod reserved_dns;
 mod routing_headers;
 pub(crate) mod tls;
@@ -45,7 +44,39 @@ mod upstream;
 
 use crate::egress::{AdmittedTcp, TcpAdmissionDenial};
 pub use pplx_space_net_gateway_client::TcpDomainAuthorizationMode;
+use pplx_space_stream_relay as relay;
 pub(crate) use relay::{RelayFault, Side as RelaySide};
+
+pub(crate) const fn relay_fault_metric(fault: RelayFault) -> TcpConnectionFault {
+    match (fault.side(), fault.operation()) {
+        (RelaySide::Downstream, relay::Operation::Read) => TcpConnectionFault::GuestRead,
+        (RelaySide::Downstream, relay::Operation::Write) => TcpConnectionFault::GuestWrite,
+        (RelaySide::Downstream, relay::Operation::Flush) => TcpConnectionFault::GuestFlush,
+        (RelaySide::Downstream, relay::Operation::Shutdown) => TcpConnectionFault::GuestShutdown,
+        (RelaySide::Upstream, relay::Operation::Read) => TcpConnectionFault::OriginRead,
+        (RelaySide::Upstream, relay::Operation::Write) => TcpConnectionFault::OriginWrite,
+        (RelaySide::Upstream, relay::Operation::Flush) => TcpConnectionFault::OriginFlush,
+        (RelaySide::Upstream, relay::Operation::Shutdown) => TcpConnectionFault::OriginShutdown,
+    }
+}
+
+/// The same label as the `fault` tag on `gateway.tcp.connection`, so the
+/// log field and the metric cannot drift.
+pub(crate) const fn relay_fault_label(fault: RelayFault) -> &'static str {
+    relay_fault_metric(fault).as_str()
+}
+
+/// The `first_eof` log field and the `closed_by` tag on
+/// `gateway.relay.duration_ms`. `none` until one peer reaches end-of-stream,
+/// so a relay torn down by shutdown is not misreported as a peer-initiated
+/// close.
+pub(crate) const fn relay_closed_by(side: Option<RelaySide>) -> &'static str {
+    match side {
+        Some(RelaySide::Downstream) => "guest",
+        Some(RelaySide::Upstream) => "origin",
+        None => "none",
+    }
+}
 
 pub struct TcpProxyConfig {
     pub sandbox_id: &'static str,
@@ -217,7 +248,7 @@ impl FlowOutcome {
     fn metric_fault(&self) -> TcpConnectionFault {
         match self {
             Self::RelayFailed(RelayFailure::Transfer { fault, .. }) => {
-                fault.map_or(TcpConnectionFault::RelayIo, RelayFault::metric)
+                fault.map_or(TcpConnectionFault::RelayIo, relay_fault_metric)
             }
             Self::RelayFailed(RelayFailure::ReservedDns(_)) => TcpConnectionFault::ReservedDns,
             Self::Cancelled

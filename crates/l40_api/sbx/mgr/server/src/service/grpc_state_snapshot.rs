@@ -1,4 +1,4 @@
-use pplx_space_common_core::types::LocalArtifactId;
+use pplx_space_snapshot_model::LocalArtifactId;
 use std::os::unix::fs::PermissionsExt;
 
 use super::cache_cleanup::is_sandbox_running;
@@ -10,8 +10,9 @@ use super::template_snapshot_support::{
     rollback_template_base_snapshot_state,
 };
 use super::validation::{canonical_batched_sandbox_ids, snapshot_type_from_proto};
+use super::write_gate::{ArtifactReadGuard, LockedWriter, Producer, Reader};
 use super::*;
-use pplx_space_common_core::inventory::InventoryBudget;
+use pplx_space_rpc_contracts::inventory::InventoryBudget;
 
 fn state_publication_metric_field(
     field: crate::db::SandboxStatePublicationMetadataField,
@@ -47,10 +48,10 @@ fn state_publication_metadata_disposition(
 }
 
 use futures_util::{StreamExt, stream};
-use pplx_space_common_core::types::{ArtifactKind, ArtifactOrigin};
 use pplx_space_events::{
     SandboxEventDetails, SandboxEventSource, SandboxEventType, emit_sandbox_event,
 };
+use pplx_space_snapshot_model::{ArtifactKind, ArtifactOrigin};
 
 const STATE_INFO_CONCURRENCY: usize = 16;
 const MIB_BYTES: u64 = 1024 * 1024;
@@ -184,7 +185,7 @@ impl OperationSnapshotPlan {
 
 fn disk_operation_snapshot_response(
     local_artifact_id: LocalArtifactId,
-    snapshot_name: &pplx_space_common_core::types::SnapshotName,
+    snapshot_name: &pplx_space_snapshot_model::SnapshotName,
 ) -> crate::proto::CreateSnapshotResponse {
     crate::proto::CreateSnapshotResponse {
         snapshot_name: snapshot_name.to_string(),
@@ -201,8 +202,8 @@ fn disk_operation_snapshot_response(
 
 fn disk_operation_snapshot_name(
     request_id: Uuid,
-) -> Result<pplx_space_common_core::types::SnapshotName, Status> {
-    pplx_space_common_core::types::SnapshotName::parse(format!("d-operation-{request_id}"))
+) -> Result<pplx_space_snapshot_model::SnapshotName, Status> {
+    pplx_space_snapshot_model::SnapshotName::parse(format!("d-operation-{request_id}"))
         .map_err(|error| Status::internal(format!("invalid generated snapshot name: {error}")))
 }
 
@@ -223,11 +224,15 @@ impl DiskOperationSnapshotPaths {
     }
 }
 
+/// The operation snapshot's paths under `cache_root`, the node's sandbox
+/// cache.
 fn disk_operation_snapshot_paths(
+    cache_root: &str,
     sandbox_id: &str,
-    snapshot_name: &pplx_space_common_core::types::SnapshotName,
+    snapshot_name: &pplx_space_snapshot_model::SnapshotName,
 ) -> DiskOperationSnapshotPaths {
-    let capture = pplx_space_common_core::host::linux::paths::sandbox_snapshot_dir(
+    let capture = pplx_space_host_layout::paths::sandbox_snapshot_dir_in(
+        cache_root,
         sandbox_id,
         snapshot_name.as_str(),
     );
@@ -240,7 +245,7 @@ fn disk_operation_snapshot_paths(
 fn disk_operation_snapshot_artifact_id(
     sandbox_id: &str,
     request_id: Uuid,
-    execution_generation: pplx_space_common_core::types::ExecutionGeneration,
+    execution_generation: pplx_space_sandbox_model::ExecutionGeneration,
     source_state: SandboxState,
 ) -> LocalArtifactId {
     let identity = format!(
@@ -257,7 +262,7 @@ fn disk_operation_snapshot_artifact_id(
 fn emit_disk_operation_snapshot_published(
     sandbox_id: &str,
     local_artifact_id: LocalArtifactId,
-    snapshot_name: &pplx_space_common_core::types::SnapshotName,
+    snapshot_name: &pplx_space_snapshot_model::SnapshotName,
 ) {
     emit_sandbox_event(
         sandbox_id,
@@ -265,7 +270,7 @@ fn emit_disk_operation_snapshot_published(
         SandboxEventSource::SbxManager,
         SandboxEventDetails::default()
             .local_artifact_id(local_artifact_id.to_string())
-            .artifact_kind(pplx_space_common_core::types::ArtifactKind::Disk.as_str())
+            .artifact_kind(pplx_space_snapshot_model::ArtifactKind::Disk.as_str())
             .artifact_origin("snapshot")
             .snapshot_id(snapshot_name.to_string()),
     );
@@ -275,13 +280,13 @@ fn disk_operation_snapshot_artifact_matches(
     artifact: &crate::db::LocalArtifactRow,
     expected_local_artifact_id: LocalArtifactId,
     sandbox_id: &str,
-    snapshot_name: &pplx_space_common_core::types::SnapshotName,
+    snapshot_name: &pplx_space_snapshot_model::SnapshotName,
     paths: &DiskOperationSnapshotPaths,
 ) -> bool {
     artifact.local_artifact_id == expected_local_artifact_id
         && artifact.sandbox_id == sandbox_id
-        && artifact.artifact_kind == pplx_space_common_core::types::ArtifactKind::Disk
-        && artifact.artifact_origin == pplx_space_common_core::types::ArtifactOrigin::Snapshot
+        && artifact.artifact_kind == pplx_space_snapshot_model::ArtifactKind::Disk
+        && artifact.artifact_origin == pplx_space_snapshot_model::ArtifactOrigin::Snapshot
         && artifact.snapshot_name.as_ref() == Some(snapshot_name)
         && paths.contains(&artifact.local_path)
 }
@@ -315,11 +320,12 @@ fn current_snapshot_precondition(
                     lifecycle: source.lifecycle,
                 })
             }
-            Some(crate::proto::create_snapshot_source::Source::DurableArtifact(_)) => {
-                Err(Status::invalid_argument(
-                    "durable artifact source must use durable snapshot publication",
-                ))
-            }
+            Some(
+                crate::proto::create_snapshot_source::Source::DurableArtifact(_)
+                | crate::proto::create_snapshot_source::Source::ClassedDurableArtifact(_),
+            ) => Err(Status::invalid_argument(
+                "durable artifact source must use durable snapshot publication",
+            )),
             None => Err(Status::invalid_argument(
                 "create snapshot source must be specified",
             )),
@@ -358,7 +364,7 @@ fn operation_snapshot_post_create_disposition(
 async fn remove_created_disk_operation_snapshot(
     node_client: &mut pplx_space_node_mgr_client::NodeManagerGrpcClient,
     sandbox_id: &str,
-    snapshot_name: &pplx_space_common_core::types::SnapshotName,
+    snapshot_name: &pplx_space_snapshot_model::SnapshotName,
     failure: &Status,
 ) -> Result<(), Status> {
     match node_client
@@ -384,7 +390,7 @@ async fn remove_created_disk_operation_snapshot(
 async fn remove_disk_operation_snapshot_attempt(
     node_client: &mut pplx_space_node_mgr_client::NodeManagerGrpcClient,
     sandbox_id: &str,
-    snapshot_name: &pplx_space_common_core::types::SnapshotName,
+    snapshot_name: &pplx_space_snapshot_model::SnapshotName,
     paths: &DiskOperationSnapshotPaths,
     failure: &Status,
 ) -> Result<(), Status> {
@@ -450,7 +456,7 @@ fn operation_snapshot_next_step(
 
 fn live_sandbox_namespace(
     pid_alive: bool,
-    runtime_label: &pplx_space_common_core::types::SandboxRuntimeLabel,
+    runtime_label: &pplx_space_sandbox_model::SandboxRuntimeLabel,
 ) -> Option<String> {
     pid_alive.then(|| format!("sns-{runtime_label}"))
 }
@@ -500,17 +506,14 @@ fn apply_route_identity_provenance_to_state(
         provenance.current_substrate_kind,
         provenance.retained_substrate_kind,
     ];
-    let substrate_kind = if observed_substrates.contains(&Some(
-        pplx_space_common_core::types::NodeManagedBy::Kubernetes,
-    )) {
-        crate::proto::SandboxSubstrateKind::Kubernetes
-    } else if observed_substrates
-        .contains(&Some(pplx_space_common_core::types::NodeManagedBy::Space))
-    {
-        crate::proto::SandboxSubstrateKind::Direct
-    } else {
-        crate::proto::SandboxSubstrateKind::Unspecified
-    };
+    let substrate_kind =
+        if observed_substrates.contains(&Some(pplx_space_node_model::NodeManagedBy::Kubernetes)) {
+            crate::proto::SandboxSubstrateKind::Kubernetes
+        } else if observed_substrates.contains(&Some(pplx_space_node_model::NodeManagedBy::Space)) {
+            crate::proto::SandboxSubstrateKind::Direct
+        } else {
+            crate::proto::SandboxSubstrateKind::Unspecified
+        };
     sandbox.route_provenance_substrate_kind = substrate_kind as i32;
 
     let generation = [
@@ -551,12 +554,12 @@ impl SandboxManagerService {
             return Err(Status::invalid_argument("sandbox_ids is required"));
         }
 
-        use pplx_space_common_core::inventory::{MAX_ITEMS, MAX_RAW_BYTES};
+        use pplx_space_rpc_contracts::inventory::{MAX_ITEMS, MAX_RAW_BYTES};
         // Release SQLite between batches without resetting the RPC's budgets.
         let mut raw_budget = InventoryBudget::new(MAX_ITEMS, MAX_RAW_BYTES);
         let mut metadata_budget = InventoryBudget::new(MAX_ITEMS, MAX_RAW_BYTES);
         let mut response = StateResponse::default();
-        for batch in sandbox_ids.chunks(pplx_space_common_core::inventory::READ_BATCH_ITEMS) {
+        for batch in sandbox_ids.chunks(pplx_space_rpc_contracts::inventory::READ_BATCH_ITEMS) {
             let (batch, remaining_raw, remaining_metadata) = self
                 .state_batch(batch.to_vec(), raw_budget, metadata_budget)
                 .await?;
@@ -614,6 +617,9 @@ impl SandboxManagerService {
                         StatePageError::PinnedArtifactCreatedAt(error) => Status::internal(
                             format!("load pinned artifact capture times: {error}"),
                         ),
+                        StatePageError::RuntimeUpgrades(error) => {
+                            Status::internal(format!("load runtime upgrade fences: {error}"))
+                        }
                         StatePageError::RecoveryObservations(error) => {
                             tracing::warn!(%error, "failed to load quarantine recovery observations");
                             Status::internal(format!("load quarantine recovery observations: {error}"))
@@ -649,7 +655,7 @@ impl SandboxManagerService {
                             if let Some(observation) = decoded.recovery_observation {
                                 recovery_observations.insert(id, observation);
                             }
-                            rows.push(decoded.row);
+                            rows.push((decoded.row, decoded.published_execution));
                         }
                         StatePageRow::StateOnly(row) => {
                             let crate::db::read::StateOnlyRow {
@@ -729,7 +735,8 @@ impl SandboxManagerService {
         })
         .await?;
         let mut route_identity_provenance = route_identity_provenance;
-        let sandbox_results = stream::iter(rows.into_iter().map(|sandbox| {
+        let sandbox_results = stream::iter(rows.into_iter().map(|row| {
+            let (sandbox, published_execution) = row;
             let sandbox_id = sandbox.id.clone();
             let status = (sandbox.state, sandbox.cleanup_completion);
             let metadata = publication_metadata.remove(&sandbox.id);
@@ -753,6 +760,7 @@ impl SandboxManagerService {
                 sandbox_id,
                 status,
                 sandbox,
+                published_execution,
                 metadata,
                 state_changed_at,
                 pinned_artifact_created_at,
@@ -766,6 +774,7 @@ impl SandboxManagerService {
                 sandbox_id,
                 status,
                 sandbox,
+                published_execution,
                 metadata,
                 state_changed_at,
                 pinned_artifact_created_at,
@@ -785,7 +794,14 @@ impl SandboxManagerService {
                         pinned_artifact_created_at,
                         recovery_observation,
                     )
-                    .await,
+                    .await
+                    // The State page names the execution to publish, which
+                    // differs from the saved one while an upgrade fences the
+                    // sandbox.
+                    .map(|mut info| {
+                        info.execution = published_execution.as_ref().map(Into::into);
+                        info
+                    }),
                 )
             },
         )
@@ -1107,26 +1123,26 @@ impl SandboxManagerService {
             }),
             current_local_artifact_kind: sandbox.current_local_artifact_kind.map(
                 |kind| match kind {
-                    pplx_space_common_core::types::ArtifactKind::Disk => {
+                    pplx_space_snapshot_model::ArtifactKind::Disk => {
                         crate::proto::ArtifactKind::Disk as i32
                     }
-                    pplx_space_common_core::types::ArtifactKind::Full => {
+                    pplx_space_snapshot_model::ArtifactKind::Full => {
                         crate::proto::ArtifactKind::Full as i32
                     }
                 },
             ),
             current_local_artifact_origin: sandbox.current_local_artifact_origin.map(|origin| {
                 match origin {
-                    pplx_space_common_core::types::ArtifactOrigin::Stop => {
+                    pplx_space_snapshot_model::ArtifactOrigin::Stop => {
                         crate::proto::ArtifactOrigin::Stop as i32
                     }
-                    pplx_space_common_core::types::ArtifactOrigin::Suspend => {
+                    pplx_space_snapshot_model::ArtifactOrigin::Suspend => {
                         crate::proto::ArtifactOrigin::Suspend as i32
                     }
-                    pplx_space_common_core::types::ArtifactOrigin::Snapshot => {
+                    pplx_space_snapshot_model::ArtifactOrigin::Snapshot => {
                         crate::proto::ArtifactOrigin::Snapshot as i32
                     }
-                    pplx_space_common_core::types::ArtifactOrigin::Fork => {
+                    pplx_space_snapshot_model::ArtifactOrigin::Fork => {
                         crate::proto::ArtifactOrigin::Fork as i32
                     }
                 }
@@ -1149,6 +1165,14 @@ impl SandboxManagerService {
                 .pod_uid
                 .as_ref()
                 .map(ToString::to_string),
+            external_address: (!sandbox.state.lifecycle().completes_wait())
+                .then(|| id.parse::<SandboxId>().ok())
+                .flatten()
+                .and_then(|sandbox_id| {
+                    self.external_addresses
+                        .get(&sandbox_id, &sandbox.space_api_route_identity)
+                })
+                .map(|address| address.to_string()),
             activation_attempt_id: sandbox
                 .space_api_route_identity
                 .activation_attempt_id
@@ -1183,23 +1207,49 @@ impl SandboxManagerService {
         self.authorize_peer(&request, "CreateSnapshot", ALLOW_SANDBOX_OPERATOR)?;
         let req = request.into_inner();
         let artifact_kind = match snapshot_type_from_proto(req.r#type)? {
-            crate::proto::SnapshotType::Disk => pplx_space_common_core::types::ArtifactKind::Disk,
-            _ => pplx_space_common_core::types::ArtifactKind::Full,
+            crate::proto::SnapshotType::Disk => pplx_space_snapshot_model::ArtifactKind::Disk,
+            _ => pplx_space_snapshot_model::ArtifactKind::Full,
         };
-        if let Some(crate::proto::create_snapshot_source::Source::DurableArtifact(source)) = req
-            .source
-            .as_ref()
-            .and_then(|source| source.source.as_ref())
-        {
-            return self
-                .create_snapshot_from_durable_artifact(&req, source, artifact_kind)
-                .await;
+        if let Some(source) = &req.source {
+            use crate::proto::{ForkDiskStorageClass, create_snapshot_source::Source};
+            match source.source.as_ref() {
+                Some(Source::DurableArtifact(source)) => {
+                    return self
+                        .create_snapshot_from_durable_artifact(&req, source, artifact_kind, None)
+                        .await;
+                }
+                Some(Source::ClassedDurableArtifact(source)) => {
+                    let artifact = source.artifact.as_ref().ok_or_else(|| {
+                        Status::invalid_argument("classed snapshot source requires an artifact")
+                    })?;
+                    let class = ForkDiskStorageClass::try_from(source.storage_class)
+                        .ok()
+                        .filter(|class| *class != ForkDiskStorageClass::Unspecified)
+                        .ok_or_else(|| {
+                            Status::invalid_argument("invalid fork disk storage class")
+                        })?;
+                    return self
+                        .create_snapshot_from_durable_artifact(
+                            &req,
+                            artifact,
+                            artifact_kind,
+                            Some(class),
+                        )
+                        .await;
+                }
+                Some(Source::CurrentSandbox(_)) => {}
+                None => {
+                    return Err(Status::invalid_argument(
+                        "create snapshot source must be specified",
+                    ));
+                }
+            }
         }
 
         let sandbox = self.lookup_sandbox(&req.sandbox_id)?;
-        let (_wake_guard, _artifact_guard) = self
-            .auto_lifecycle
-            .artifact_publication_locks(&sandbox.id, artifact_kind)
+        let (_wake_guard, locked) = self
+            .write_gate
+            .lock_publication_for_read(&sandbox.id, artifact_kind, Reader::BeforeAdmission)
             .await;
         let sandbox = self.lookup_sandbox(&sandbox.id)?;
         self.ensure_memory_state_supported(&sandbox, "create snapshot")?;
@@ -1209,14 +1259,15 @@ impl SandboxManagerService {
 
         if req.creation_identity.is_some() || req.source.is_some() {
             return self
-                .create_operation_snapshot(&req, &sandbox, artifact_kind)
+                .create_operation_snapshot(&req, &sandbox, artifact_kind, locked)
                 .await;
         }
+        let _artifact_guard = locked.admit(LockedWriter::Producer(Producer::Snapshot))?;
 
         // Determine snapshot type (default to full for backward compat)
         let snap_type = match artifact_kind {
-            pplx_space_common_core::types::ArtifactKind::Disk => "disk",
-            pplx_space_common_core::types::ArtifactKind::Full => "full",
+            pplx_space_snapshot_model::ArtifactKind::Disk => "disk",
+            pplx_space_snapshot_model::ArtifactKind::Full => "full",
         };
 
         // For full snapshots, validate state transition
@@ -1228,7 +1279,7 @@ impl SandboxManagerService {
                 .map_err(Status::from)?;
         }
 
-        // Generate snapshot name with f-/d- prefix (required by list/rollback/export).
+        // Generate snapshot name with f-/d- prefix (required by list/rollback).
         // Labels are NOT embedded in the name — they go in the sidecar JSON only.
         // This preserves the {prefix}-{tier}-{timestamp} format that node-manager parses.
         let type_prefix = if snap_type == "full" { "f" } else { "d" };
@@ -1236,7 +1287,7 @@ impl SandboxManagerService {
         let snapshot_name = format!("{type_prefix}-manual-{now}");
         validate_snapshot_name(&snapshot_name)?;
         let typed_snapshot_name =
-            pplx_space_common_core::types::SnapshotName::parse(snapshot_name.clone()).map_err(
+            pplx_space_snapshot_model::SnapshotName::parse(snapshot_name.clone()).map_err(
                 |error| Status::internal(format!("generated snapshot name is invalid: {error}")),
             )?;
         let local_artifact_id = LocalArtifactId::new();
@@ -1248,6 +1299,7 @@ impl SandboxManagerService {
                 auto_lifecycle: self.auto_lifecycle.clone(),
                 health_lifecycle: self.watchdog.lifecycle_epochs(),
                 node_manager: self.node_manager.clone(),
+                write_gate: self.write_gate.clone(),
             };
 
             let completion = crate::snapshot_scheduler::do_checkpoint(&ctx, id, &snapshot_name)
@@ -1285,10 +1337,7 @@ impl SandboxManagerService {
         // Write label to sidecar JSON if provided (full snapshots only — disk snapshots
         // are read-only btrfs subvolumes, sidecar writes would fail silently)
         if !label.is_empty() && snap_type == "full" {
-            let snap_dir = pplx_space_common_core::host::linux::paths::sandbox_snapshot_dir(
-                id,
-                &snapshot_name,
-            );
+            let snap_dir = pplx_space_host_layout::paths::sandbox_snapshot_dir(id, &snapshot_name);
             let sidecar_path = format!("{snap_dir}/snapshot.json");
             // Read existing sidecar (written by do_checkpoint for full snapshots)
             let mut meta: serde_json::Value = std::fs::read_to_string(&sidecar_path)
@@ -1304,15 +1353,14 @@ impl SandboxManagerService {
             );
         }
 
-        // Return the snapshot name as the ID — this is what delete/rollback/export use
+        // Return the snapshot name as the ID — this is what delete/rollback use
         // Return the actual type created (not the request type, which may be UNSPECIFIED)
         let actual_type = if snap_type == "full" {
             crate::proto::SnapshotType::Full
         } else {
             crate::proto::SnapshotType::Disk
         };
-        let local_path =
-            pplx_space_common_core::host::linux::paths::sandbox_snapshot_dir(id, &snapshot_name);
+        let local_path = pplx_space_host_layout::paths::sandbox_snapshot_dir(id, &snapshot_name);
         let publish_result = {
             let db = self.db_conn()?;
             crate::db::publish_named_local_artifact(
@@ -1377,8 +1425,7 @@ impl SandboxManagerService {
             r#type: actual_type.into(),
             published_artifact: Some(crate::proto::PublishedArtifact {
                 local_artifact_id: local_artifact_id.to_string(),
-                artifact_kind: if artifact_kind == pplx_space_common_core::types::ArtifactKind::Full
-                {
+                artifact_kind: if artifact_kind == pplx_space_snapshot_model::ArtifactKind::Full {
                     crate::proto::ArtifactKind::Full as i32
                 } else {
                     crate::proto::ArtifactKind::Disk as i32
@@ -1390,13 +1437,19 @@ impl SandboxManagerService {
         }))
     }
 
+    /// An operation snapshot of `initial_sandbox`, read under `locked`, its
+    /// artifact lock. A retry of one that already completed is answered with
+    /// its earlier result before the gate admits anything, so a node sealed
+    /// since still answers it; a new one is admitted as a producer under
+    /// the same lock.
     async fn create_operation_snapshot(
         &self,
         req: &crate::proto::CreateSnapshotRequest,
         initial_sandbox: &crate::db::SandboxRow,
-        artifact_kind: pplx_space_common_core::types::ArtifactKind,
+        artifact_kind: pplx_space_snapshot_model::ArtifactKind,
+        locked: ArtifactReadGuard,
     ) -> Result<Response<crate::proto::CreateSnapshotResponse>, Status> {
-        if artifact_kind != pplx_space_common_core::types::ArtifactKind::Disk {
+        if artifact_kind != pplx_space_snapshot_model::ArtifactKind::Disk {
             return Err(Status::unimplemented(
                 "operation-safe full snapshots are reserved for rich runtime capture",
             ));
@@ -1407,12 +1460,11 @@ impl SandboxManagerService {
         let precondition = current_snapshot_precondition(req)?;
         let request_id = Uuid::parse_str(&identity.request_id)
             .map_err(|error| Status::invalid_argument(format!("invalid request_id: {error}")))?;
-        let expected_generation = pplx_space_common_core::types::ExecutionGeneration::new(
-            precondition.execution_generation,
-        )
-        .map_err(|error| {
-            Status::invalid_argument(format!("invalid execution_generation: {error}"))
-        })?;
+        let expected_generation =
+            pplx_space_sandbox_model::ExecutionGeneration::new(precondition.execution_generation)
+                .map_err(|error| {
+                Status::invalid_argument(format!("invalid execution_generation: {error}"))
+            })?;
         let expected_state =
             match crate::proto::SnapshotSourceLifecycle::try_from(precondition.lifecycle) {
                 Ok(crate::proto::SnapshotSourceLifecycle::Started) => SandboxState::Started,
@@ -1431,7 +1483,11 @@ impl SandboxManagerService {
             expected_generation,
             expected_state,
         );
-        let paths = disk_operation_snapshot_paths(&sandbox_id, &snapshot_name);
+        let paths = disk_operation_snapshot_paths(
+            &self.cache_root().to_string_lossy(),
+            &sandbox_id,
+            &snapshot_name,
+        );
 
         let existing = {
             let db = self
@@ -1470,7 +1526,7 @@ impl SandboxManagerService {
                 &db,
                 &sandbox_id,
                 local_artifact_id,
-                pplx_space_common_core::types::ArtifactKind::Disk,
+                pplx_space_snapshot_model::ArtifactKind::Disk,
                 &snapshot_name,
                 local_path,
             )
@@ -1501,6 +1557,7 @@ impl SandboxManagerService {
             }
             OperationSnapshotNextStep::RemoveUnboundSnapshot => true,
         };
+        let _artifact_guard = locked.admit(LockedWriter::Producer(Producer::OperationSnapshot))?;
 
         let validate_source = || -> Result<OperationSnapshotPlan, Status> {
             let sandbox = self.lookup_sandbox(&sandbox_id)?;
@@ -1659,13 +1716,10 @@ impl SandboxManagerService {
                 crate::transfer_directory::prepare(&artifact_dir).map_err(|error| {
                     Status::internal(format!("prepare encrypted disk artifact: {error}"))
                 })?;
-                pplx_space_common_io::reflink::reflink_file(
-                    &capture,
-                    &artifact_dir.join("cow.luks"),
-                )
-                .map_err(|error| {
-                    Status::internal(format!("copy encrypted disk artifact: {error}"))
-                })?;
+                pplx_space_reflink::reflink_file(&capture, &artifact_dir.join("cow.luks"))
+                    .map_err(|error| {
+                        Status::internal(format!("copy encrypted disk artifact: {error}"))
+                    })?;
                 let cow = artifact_dir.join("cow.luks");
                 std::fs::set_permissions(&cow, std::fs::Permissions::from_mode(0o660))
                     .map_err(|error| Status::internal(error.to_string()))?;
@@ -1815,6 +1869,7 @@ impl SandboxManagerService {
         req: &crate::proto::CreateSnapshotRequest,
         source: &crate::proto::DurableArtifactSnapshotSource,
         artifact_kind: ArtifactKind,
+        disk_storage_class: Option<crate::proto::ForkDiskStorageClass>,
     ) -> Result<Response<crate::proto::CreateSnapshotResponse>, Status> {
         if artifact_kind != ArtifactKind::Disk {
             return Err(Status::unimplemented(
@@ -1846,6 +1901,11 @@ impl SandboxManagerService {
             crate::snapshot_upload::SnapshotUploadConfig::from_uri(&source.destination_storage_uri)
                 .map_err(|_| Status::invalid_argument("invalid destination_storage_uri"))?;
         let destination_origin = durable_copy_destination_origin(source.destination_origin)?;
+        if disk_storage_class.is_some() && destination_origin != ArtifactOrigin::Fork {
+            return Err(Status::invalid_argument(
+                "classed durable copies require a fork destination",
+            ));
+        }
         if !source_storage.same_store(&destination_storage) {
             return Err(Status::invalid_argument(
                 "snapshot source and destination must use the same object store",
@@ -1869,6 +1929,7 @@ impl SandboxManagerService {
                 destination: &destination_storage,
                 destination_storage_uri: source.destination_storage_uri.clone(),
                 destination_origin,
+                disk_storage_class,
             },
         )
         .await

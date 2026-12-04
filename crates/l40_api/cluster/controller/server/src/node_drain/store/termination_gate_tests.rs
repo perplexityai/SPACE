@@ -15,13 +15,28 @@
 //! that true, and running both statements over one fixture is what proves the
 //! sharing is real rather than two agreeing restatements.
 
-use pplx_space_common_core::types::{NodeId, SandboxId};
+use pplx_space_accounts::NodeId;
+use pplx_space_sandbox_model::SandboxId;
 
+use pplx_space_k8s_node_id::Ec2InstanceId;
+use pplx_space_node_model::NodeRole;
+use pplx_space_node_registration_store::direct::admin_node;
+use pplx_space_node_registration_store::drain_write::{DrainColumnsUpdate, update_drain_columns};
+use pplx_space_node_registration_store::{K8sNodeRegistration, register_k8s_node};
+use pplx_space_node_status_store::{
+    EnvironmentRefsWrite, LocalBackupReportedAt, NodeStatusPublication, upsert_from_publish,
+};
 use pplx_space_sandbox_residency::CENSUS_PLACEMENT_SETTLE;
 use pplx_space_sandbox_store::StoredSandboxLifecycle;
+use pplx_space_sandbox_store::action_stamp::ActionStamp;
+use pplx_space_sandbox_store::create;
+use pplx_space_sandbox_teardown::observed_states;
+use pplx_space_sandbox_test_fixtures::{aged, matrix};
+use serde_json::Value;
 
-use crate::drained_node_terminator::store::mark_terminating_query;
+use crate::node_drain::PHASE_TERMINATING;
 
+use super::tests::seed;
 use super::*;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -103,30 +118,69 @@ const UNMODELLED_LIFECYCLES: &[(&str, CountedBy)] = &[
 /// would withhold the discount for two reasons at once and prove neither, and
 /// the discount-expected cases would fail for a reason the test is not about.
 async fn insert_draining_node(pool: &PgPool, heartbeat: Heartbeat) -> TestResult<NodeId> {
-    let node_id = NodeId::new();
-    sqlx::query(sql!(
-        "INSERT INTO nodes (id, address, role, managed_by, state, drain_phase, drain_started_at)
-         VALUES ($1, '10.0.0.42'::inet, 'worker', 'k8s', 'registered', $2, NOW())"
-    ))
-    .bind(node_id)
-    .bind(PHASE_DRAINING)
-    .execute(pool)
-    .await?;
+    let node_id = seed::draining_worker(pool, NODE_ADDRESS, PHASE_DRAINING, None).await?;
     if matches!(heartbeat, Heartbeat::Fresh) {
-        sqlx::query(sql!(
-            "INSERT INTO node_status_snapshots (
-                 node_id, observed_at, stale_after, reachable, role,
-                 scheduling_status, services, sandbox_inventory_pruned_at,
-                 updated_at
-             )
-             VALUES ($1, NOW(), NOW() + make_interval(secs => 30), TRUE,
-                     'worker', 'ready', '[]'::jsonb, NOW(), NOW())"
-        ))
-        .bind(node_id)
-        .execute(pool)
-        .await?;
+        publish_census(pool, node_id).await?;
     }
     Ok(node_id)
+}
+
+/// The address [`insert_draining_node`] registers.
+const NODE_ADDRESS: &str = "10.0.0.42";
+
+/// The node publishes `ready`, fresh for 30 seconds, with a census accepted
+/// now.
+async fn publish_census(pool: &PgPool, node_id: NodeId) -> TestResult {
+    upsert_from_publish(
+        pool,
+        &NodeStatusPublication {
+            node_id,
+            reported_window_secs: Some(30.0),
+            scheduling_status: Some("ready"),
+            scheduling_reason: None,
+            network_slots_ready: None,
+            network_pool_min_ready: None,
+            network_slots_degraded: None,
+            network_slots_quarantined: None,
+            network_slots_total: None,
+            network_slots_leased: None,
+            network_pool_max_slots: None,
+            node_ctl: None,
+            stamps_sandbox_inventory_pruned_at: true,
+            local_backup_inventory_reported_at: LocalBackupReportedAt::Preserve,
+            execution_inventory_status: None,
+            execution_policy: None,
+            default_window_secs: 30.0,
+            environment_refs: EnvironmentRefsWrite::Preserve,
+        },
+    )
+    .await?;
+    // The publication writes nothing for a node it doesn't find.
+    admin_node::<Value, Value>(pool, node_id)
+        .await?
+        .and_then(|node| node.status_observed_at)
+        .ok_or("the publication must have written a snapshot")?;
+    Ok(())
+}
+
+/// Move the node to `phase`, keeping its drain's start and mode.
+async fn set_drain_phase(pool: &PgPool, node_id: NodeId, phase: &'static str) -> TestResult {
+    let written = update_drain_columns(
+        pool,
+        node_id,
+        DrainColumnsUpdate {
+            phase: Some(phase),
+            set_started_at: false,
+            clear_started_at: false,
+            terminate_decrement_capacity: None,
+            drain_mode: None,
+        },
+    )
+    .await?;
+    if !written {
+        return Err(format!("node {node_id} must exist to move to {phase}").into());
+    }
+    Ok(())
 }
 
 /// Whether the node has published a status heartbeat at all. Only the two states
@@ -143,26 +197,66 @@ enum Heartbeat {
 
 /// Pinned through `active_node_id` (the column both residency definitions
 /// read) and placed well outside [`CENSUS_PLACEMENT_SETTLE`], so a missing
-/// census row would be readable as absence if the mode allowed it.
+/// census row would be readable as absence if the mode allowed it. Reached
+/// through the writers that leave a row in `lifecycle`: a create finalized on
+/// the node, then the stop stamp, the node's quarantine projection, or the API
+/// delete's `deleting` mark. A value none of them writes, such as `created`,
+/// is written as [`insert_stored_lifecycle`] writes it.
 async fn insert_sandbox(pool: &PgPool, node_id: NodeId, lifecycle: &str) -> TestResult<SandboxId> {
+    if !matches!(
+        lifecycle,
+        "started" | "stopped" | "quarantined" | "deleting"
+    ) {
+        return insert_stored_lifecycle(pool, node_id, lifecycle).await;
+    }
     let sandbox_id = SandboxId::new();
-    sqlx::query(sql!(
-        "INSERT INTO sandboxes (
-             id, user_id, org_id, lifecycle, placement, managed_by,
-             active_node_id, network_policy_generation, placement_changed_at
-         ) VALUES (
-             $1,
-             '00000000-0000-0000-0000-000000000010',
-             '00000000-0000-0000-0000-000000000001',
-             $3, 'on_node', 'k8s', $2, 1,
-             NOW() - make_interval(secs => $4)
-         )"
-    ))
-    .bind(sandbox_id)
-    .bind(node_id)
-    .bind(lifecycle)
-    .bind((CENSUS_PLACEMENT_SETTLE * 2).as_secs() as f64)
-    .execute(pool)
+    seed::create(pool, sandbox_id).await?;
+    seed::finish_create_on(pool, sandbox_id, Some(node_id)).await?;
+    match lifecycle {
+        "started" => {}
+        "stopped" => seed::stamp(pool, sandbox_id, ActionStamp::Stop).await?,
+        "quarantined" => seed::quarantine(pool, node_id, sandbox_id, "started").await?,
+        "deleting" => {
+            let mut tx = pool.begin().await?;
+            pplx_space_sandbox_store::delete::mark_deleting(&mut *tx, sandbox_id).await?;
+            tx.commit().await?;
+        }
+        other => unreachable!("{other} is written raw above"),
+    }
+    settle_placement(pool, sandbox_id).await?;
+    Ok(sandbox_id)
+}
+
+/// Backdate `sandbox_id`'s placement past [`CENSUS_PLACEMENT_SETTLE`]: the
+/// time a placement takes to settle, which no writer can stamp in the past.
+async fn settle_placement(pool: &PgPool, sandbox_id: SandboxId) -> TestResult {
+    aged::placement_settled_for(
+        pool,
+        sandbox_id,
+        Duration::from_secs((CENSUS_PLACEMENT_SETTLE * 2).as_secs()),
+    )
+    .await?;
+    Ok(())
+}
+
+/// [`insert_sandbox`]'s row shape holding any stored `lifecycle` value, for
+/// the sweep over the whole stored vocabulary. Every value is written the
+/// same way so the rows differ in their lifecycle alone; several values
+/// have no writer in this release (a past release's, or one a newer release
+/// adds, left by a rollback; the column has no CHECK).
+async fn insert_stored_lifecycle(
+    pool: &PgPool,
+    node_id: NodeId,
+    lifecycle: &str,
+) -> TestResult<SandboxId> {
+    let sandbox_id = SandboxId::new();
+    matrix::kubernetes_row_settled_on_node(
+        pool,
+        sandbox_id,
+        node_id,
+        lifecycle,
+        Duration::from_secs((CENSUS_PLACEMENT_SETTLE * 2).as_secs()),
+    )
     .await?;
     Ok(sandbox_id)
 }
@@ -179,16 +273,7 @@ async fn observe_sandbox(
     node_id: NodeId,
     status: &str,
 ) -> TestResult {
-    sqlx::query(sql!(
-        "INSERT INTO sandbox_observed_states (sandbox_id, node_id, status, observed_at, updated_at)
-         VALUES ($1, $2, $3, NOW(), NOW())"
-    ))
-    .bind(sandbox_id)
-    .bind(node_id)
-    .bind(status)
-    .execute(pool)
-    .await?;
-    Ok(())
+    seed::observe(pool, sandbox_id, node_id, status).await
 }
 
 fn sink(pool: PgPool, residency: ResidencyEvidence) -> SubstrateSink {
@@ -290,14 +375,12 @@ async fn terminator_would_advance(
     node_id: NodeId,
     residency: ResidencyEvidence,
 ) -> TestResult<bool> {
-    let query = mark_terminating_query(residency);
-    let updated = sqlx::query(sqlx::AssertSqlSafe(sql!(query.as_str())))
-        .bind(node_id)
-        .bind(PHASE_TERMINATING)
-        .bind(PHASE_DRAINED)
-        .execute(pool)
-        .await?;
-    Ok(updated.rows_affected() == 1)
+    Ok(
+        pplx_space_node_registration_store::drained_node::mark_terminating(
+            pool, node_id, residency,
+        )
+        .await?,
+    )
 }
 
 /// The full lifecycle matrix against a live database, in one pass: for every
@@ -323,7 +406,7 @@ async fn the_two_gates_agree_across_every_lifecycle() -> TestResult {
 
     for (lifecycle, expected) in matrix {
         let node_id = insert_draining_node(&db.pool, Heartbeat::Fresh).await?;
-        insert_sandbox(&db.pool, node_id, lifecycle).await?;
+        insert_stored_lifecycle(&db.pool, node_id, lifecycle).await?;
 
         let resident_occupying = u64::from(expected == CountedBy::BothGates);
         assert_eq!(
@@ -356,11 +439,7 @@ async fn the_two_gates_agree_across_every_lifecycle() -> TestResult {
         // it must refuse exactly when the term above holds. This is the
         // equivalence the shared predicate is for — with the term absent, every
         // `TerminatorOnly` row below is a node parked here forever.
-        sqlx::query(sql!("UPDATE nodes SET drain_phase = $2 WHERE id = $1"))
-            .bind(node_id)
-            .bind(PHASE_DRAINED)
-            .execute(&db.pool)
-            .await?;
+        set_drain_phase(&db.pool, node_id, PHASE_DRAINED).await?;
         assert_eq!(
             terminator_would_advance(&db.pool, node_id, ResidencyEvidence::LifecycleOnly).await?,
             !holds,
@@ -521,14 +600,10 @@ pub(super) async fn wait_until_blocked(
 }
 
 async fn drain_phase(pool: &PgPool, node_id: NodeId) -> TestResult<Option<String>> {
-    Ok(
-        sqlx::query_scalar::<_, Option<String>>(sql!(
-            "SELECT drain_phase FROM nodes WHERE id = $1"
-        ))
-        .bind(node_id)
-        .fetch_one(pool)
-        .await?,
-    )
+    Ok(admin_node::<Value, Value>(pool, node_id)
+        .await?
+        .ok_or("the node row must exist")?
+        .drain_phase)
 }
 
 /// The race itself, with two real transactions interleaved — the only shape that
@@ -567,31 +642,39 @@ async fn a_sandbox_attaching_concurrently_still_refuses_the_phase_write() -> Tes
     // is the one `set_drain_phase_query`'s comment rests on. Without the `WHERE`
     // this would always write a new version and exercise the plain-`UPDATE`
     // waiter path instead — passing, but not for the documented reason.
-    sqlx::query(sql!(
-        "INSERT INTO nodes (id, address, role, managed_by, state)
-         VALUES ($1, '10.0.0.42'::inet, 'worker', 'k8s', 'registered')
-         ON CONFLICT (id) DO UPDATE SET address = EXCLUDED.address
-             WHERE nodes.address IS DISTINCT FROM EXCLUDED.address"
-    ))
-    .bind(node_id)
-    .execute(&mut *attach)
+    let name = format!("worker-{}.synthetic.internal", node_id.as_uuid().simple());
+    let instance = Ec2InstanceId::parse("i-0000000000000c0c0").ok_or("instance id must parse")?;
+    register_k8s_node(
+        &mut *attach,
+        K8sNodeRegistration {
+            node_id,
+            name: &name,
+            uid: "uid-synthetic",
+            role: NodeRole::Worker,
+            address: Some(NODE_ADDRESS),
+            state: "registered",
+            manage_state: true,
+            instance_id: Some(&instance),
+        },
+        |_| {},
+    )
     .await?;
     let sandbox_id = SandboxId::new();
-    sqlx::query(sql!(
-        "INSERT INTO sandboxes (
-             id, user_id, org_id, lifecycle, placement, managed_by,
-             active_node_id, network_policy_generation, placement_changed_at
-         ) VALUES (
-             $1,
-             '00000000-0000-0000-0000-000000000010',
-             '00000000-0000-0000-0000-000000000001',
-             'started', 'on_node', 'k8s', $2, 1, NOW()
-         )"
-    ))
-    .bind(sandbox_id)
-    .bind(node_id)
-    .execute(&mut *attach)
-    .await?;
+    seed::create(&db.pool, sandbox_id).await?;
+    create::record_created_placement(&mut *attach, sandbox_id, node_id).await?;
+    if !create::finalize_created(
+        &mut *attach,
+        sandbox_id,
+        "started",
+        "on_node",
+        Some(node_id),
+        true,
+        None,
+    )
+    .await?
+    {
+        return Err("the attaching create's finalize matched no row".into());
+    }
 
     // Pre-warm the connection the racing task will lease. `try_pg_test_db` caps
     // the pool at 2 and this fixture holds one, so if the task paid TCP + auth +
@@ -731,11 +814,7 @@ async fn a_stopped_row_its_node_reports_is_never_discounted() -> TestResult {
     // The other end of the same predicate: the terminator's own flip must refuse
     // the node too. The count above is node-drain's read; this is the statement
     // that would actually authorize the ASG call.
-    sqlx::query(sql!("UPDATE nodes SET drain_phase = $2 WHERE id = $1"))
-        .bind(node_id)
-        .bind(PHASE_DRAINED)
-        .execute(&db.pool)
-        .await?;
+    set_drain_phase(&db.pool, node_id, PHASE_DRAINED).await?;
     assert!(
         !terminator_would_advance(&db.pool, node_id, ResidencyEvidence::NodeCensusAware).await?,
         "the drained-node terminator must refuse a node holding a reported \
@@ -745,12 +824,13 @@ async fn a_stopped_row_its_node_reports_is_never_discounted() -> TestResult {
     // The negative control this assertion needs: with the census row gone the
     // discount *does* fire, so the assertions above are about the census row and
     // not about `stopped` being unconditionally undroppable.
-    sqlx::query(sql!(
-        "DELETE FROM sandbox_observed_states WHERE sandbox_id = $1"
-    ))
-    .bind(stopped)
-    .execute(&db.pool)
-    .await?;
+    observed_states::delete(&db.pool, stopped).await?;
+    if observed_states::get_with_node(&db.pool, stopped)
+        .await?
+        .is_some()
+    {
+        return Err("the census row must be gone".into());
+    }
     assert!(
         terminator_would_advance(&db.pool, node_id, ResidencyEvidence::NodeCensusAware).await?,
         "a `stopped` row the node's census omits is a phantom placement and must \

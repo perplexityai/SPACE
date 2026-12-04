@@ -128,15 +128,22 @@ async fn release_for_a_row_that_moved_on_records_the_drive_failure() {
     let refused = refused_teardown().await;
     let service = &refused.service;
     let sandbox_id_string = refused.sandbox_id.to_string();
-    service
-        .db
-        .lock()
-        .unwrap()
-        .execute(
-            "UPDATE sandboxes SET state = 'quarantined' WHERE id = ?1",
-            crate::db::fixture::params![sandbox_id_string],
-        )
-        .unwrap();
+    {
+        let db = service.db.lock().unwrap();
+        assert_eq!(
+            crate::db::latest_teardown_suspend_operation(&db, &sandbox_id_string)
+                .unwrap()
+                .unwrap()
+                .status,
+            crate::db::TeardownSuspendOperationStatus::Running,
+            "the settle, not the setup, closes the job"
+        );
+        crate::db::test_fixtures::other_release::lifecycle_under_running_teardown(
+            &db,
+            &sandbox_id_string,
+            crate::state::SandboxState::Quarantined,
+        );
+    }
 
     let counters = pplx_space_metrics_emit::test_capture::capture_counters_guard();
     let result = service
@@ -214,7 +221,7 @@ async fn held_release_counts_a_skip() {
             "nothing was evicted: {emitted:?}"
         );
         assert!(
-            !checkpoint_stamped(service, named),
+            !checkpoint_stamped(service, refused.sandbox_id, named),
             "an artifact the cluster can't show backed stays unstamped"
         );
         drain(service).await;
@@ -230,37 +237,31 @@ fn insert_unstamped_checkpoint(
 ) -> LocalArtifactId {
     let named = LocalArtifactId::new();
     let sandbox_id_string = sandbox_id.to_string();
-    service
-        .db
-        .lock()
-        .unwrap()
-        .execute(
-            "INSERT INTO local_artifacts (
-                 local_artifact_id, sandbox_id, artifact_kind, artifact_origin,
-                 snapshot_name, local_path, created_at
-             ) VALUES (?1, ?2, 'full', 'snapshot', 'checkpoint', ?3, '0')",
-            crate::db::fixture::params![
-                named.to_string(),
-                sandbox_id_string,
-                format!("/var/lib/space/sandboxes/{sandbox_id_string}/snapshots/checkpoint"),
-            ],
-        )
-        .unwrap();
+    crate::db::publish_named_local_artifact(
+        &service.db.lock().unwrap(),
+        &sandbox_id_string,
+        named,
+        ArtifactKind::Full,
+        &"checkpoint".parse().unwrap(),
+        &format!("/var/lib/space/sandboxes/{sandbox_id_string}/snapshots/checkpoint"),
+    )
+    .unwrap();
     named
 }
 
-fn checkpoint_stamped(service: &SandboxManagerService, artifact: LocalArtifactId) -> bool {
-    service
-        .db
-        .lock()
-        .unwrap()
-        .query_row(
-            "SELECT backup_completed_at IS NOT NULL FROM local_artifacts
-              WHERE local_artifact_id = ?1",
-            crate::db::fixture::params![artifact.to_string()],
-            |row| row.get(0),
-        )
-        .unwrap()
+fn checkpoint_stamped(
+    service: &SandboxManagerService,
+    sandbox_id: SandboxId,
+    artifact: LocalArtifactId,
+) -> bool {
+    let (_, _, _, backed_up) = crate::db::local_artifact_leases::gc_checkout_evidence(
+        &service.db.lock().unwrap(),
+        &artifact.to_string(),
+        &sandbox_id.to_string(),
+    )
+    .unwrap()
+    .expect("the sandbox's checkpoint row");
+    backed_up
 }
 
 /// An unstamped artifact the cluster shows backed up doesn't hold the release:
@@ -574,16 +575,13 @@ fn release_claim_waits_for_other_local_artifacts_to_back_up() {
     let staged =
         insert_stranded_teardown_suspend_sandbox(&conn, sandbox_id, generation(GENERATION));
     let named = LocalArtifactId::new();
-    conn.execute(
-        "INSERT INTO local_artifacts (
-             local_artifact_id, sandbox_id, artifact_kind, artifact_origin,
-             snapshot_name, local_path, created_at
-         ) VALUES (?1, ?2, 'full', 'snapshot', 'checkpoint', ?3, '0')",
-        crate::db::fixture::params![
-            named.to_string(),
-            sandbox_id_string,
-            format!("/var/lib/space/sandboxes/{sandbox_id_string}/snapshots/checkpoint"),
-        ],
+    crate::db::publish_named_local_artifact(
+        &conn,
+        &sandbox_id_string,
+        named,
+        ArtifactKind::Full,
+        &"checkpoint".parse().unwrap(),
+        &format!("/var/lib/space/sandboxes/{sandbox_id_string}/snapshots/checkpoint"),
     )
     .unwrap();
 

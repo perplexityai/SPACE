@@ -1,7 +1,7 @@
 //! Native `files:*` request handling for every server that answers it: the
 //! size limits and field checks, the worker requests each operation sends,
-//! how a failed sandbox call reads to the client, and what a request means to
-//! its idempotency key.
+//! how a failed sandbox call reads to the client, when a read's response
+//! starts, and what a request means to its idempotency key.
 //!
 //! The key's meaning is persisted or replayed by key: the binding lives in
 //! the control plane's idempotency records, and the sandbox remembers the
@@ -14,6 +14,7 @@ pub mod limits;
 mod operation;
 mod parents;
 mod public_error;
+mod read;
 mod request;
 mod worker;
 
@@ -23,6 +24,7 @@ pub use failure::{
 };
 pub use operation::FileOperation;
 pub use parents::{deepest_parent_directories, write_creating_parents, write_parent_directory};
+pub use read::start_read;
 pub use request::{
     FileRequestError, admit_list_entry, decode_write_batch_entries, decode_write_chunks,
     decode_write_payload, list_depth, parse_guest_path, parse_guest_user,
@@ -37,7 +39,7 @@ pub use worker::{
     write_batch_request,
 };
 
-use pplx_space_guest_process::{GuestUserName, IdempotencyKey, ProcessParseError};
+use pplx_space_guest_process::{GuestUserName, IdempotencyKey, IdempotencyKeyParseError};
 use pplx_space_public_api::{PublicApiParseError, RequestFingerprint, routes::NativeOperation};
 use sha2::{Digest as _, Sha256};
 
@@ -49,7 +51,7 @@ pub enum FingerprintError {
     #[error("request digest is not a request fingerprint: {0}")]
     Fingerprint(#[source] PublicApiParseError),
     #[error("derived guest key is not an idempotency key: {0}")]
-    GuestKey(#[source] ProcessParseError),
+    GuestKey(#[source] IdempotencyKeyParseError),
 }
 
 /// The key the sandbox sees for a request bound to `key`. The sandbox

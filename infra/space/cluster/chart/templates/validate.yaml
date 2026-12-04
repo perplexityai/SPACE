@@ -137,6 +137,43 @@ rejects the Kind value itself.
 {{- if (($cc.ec2 | default dict).fakeEndpoint | default dict).enabled -}}
 {{- $fail = append $fail "space-cluster-controller-local.ec2.fakeEndpoint.enabled must be false: it points EC2 at the Kind fake EC2 endpoint (fake-ec2), which is not installed" -}}
 {{- end -}}
+{{- /* Drain v2 stays off outside Kind until it is ready to enable; Kind turns
+       it on in space-api-local's and space-cluster-controller-local's
+       values-kind.yaml, which this chart never reads. */ -}}
+{{- if ne (toString (($api.drainV2 | default dict).enabled | default "false")) "false" -}}
+{{- $fail = append $fail "space-api-local.drainV2.enabled must be \"false\": drain v2 is not enabled outside Kind yet" -}}
+{{- end -}}
+{{- if ne (toString (($cc.drainV2 | default dict).enabled | default "false")) "false" -}}
+{{- $fail = append $fail "space-cluster-controller-local.drainV2.enabled must be \"false\": drain v2 is not enabled outside Kind yet" -}}
+{{- end -}}
+{{- /* The firewall rules rollout controller is Kind-only for now: no
+       production pacing is approved, and every queue reader must decode its
+       wakeup reason first. Any value the subchart would render, false
+       included, is refused, and so is the variable in a reconciler's env or
+       in testHookEnv, which renders unless rustBuild is release. */ -}}
+{{- $fwc := (($cc.firewallRulesController | default dict).enabled) -}}
+{{- if and (not (kindIs "invalid" $fwc)) (toString $fwc) -}}
+{{- $fail = append $fail "space-cluster-controller-local.firewallRulesController.enabled must be empty: the firewall rules rollout controller is not enabled outside Kind yet" -}}
+{{- end -}}
+{{- range $name, $r := ($cc.reconcilers | default dict) -}}
+{{- if hasKey (($r | default dict).env | default dict) "SPACE_FIREWALL_RULES_CONTROLLER_ENABLED" -}}
+{{- $fail = append $fail (printf "space-cluster-controller-local.reconcilers.%s.env must not set SPACE_FIREWALL_RULES_CONTROLLER_ENABLED: the firewall rules rollout controller is not enabled outside Kind yet" $name) -}}
+{{- end -}}
+{{- end -}}
+{{- if hasKey ($cc.testHookEnv | default dict) "SPACE_FIREWALL_RULES_CONTROLLER_ENABLED" -}}
+{{- $fail = append $fail "space-cluster-controller-local.testHookEnv must not set SPACE_FIREWALL_RULES_CONTROLLER_ENABLED: the firewall rules rollout controller is not enabled outside Kind yet" -}}
+{{- end -}}
+{{- /* Firewall rules delivery stays Kind-only until it is ready outside Kind;
+       each of these keys turns part of it on. */ -}}
+{{- $internalApi := index $v "space-internal-api-local" | default dict -}}
+{{- if ne (toString (($internalApi.firewallRules | default dict).enrollmentEnabled | default "false")) "false" -}}
+{{- $fail = append $fail "space-internal-api-local.firewallRules.enrollmentEnabled must be empty or \"false\": firewall rules delivery is not enabled outside Kind yet" -}}
+{{- end -}}
+{{- range $k := list "firewallRulesFetchServiceAccounts" "firewallRulesReportServiceAccounts" -}}
+{{- if index ($internalApi.clusterApiAuth | default dict) $k -}}
+{{- $fail = append $fail (printf "space-internal-api-local.clusterApiAuth.%s must be empty: firewall rules delivery is not enabled outside Kind yet" $k) -}}
+{{- end -}}
+{{- end -}}
 {{- /* The rate limiters' Redis is optional; this installer provides none. */ -}}
 {{- $apiRedis := toString (($api.redis | default dict).url | default "") -}}
 {{- $ccRedis := toString (($cc.redis | default dict).url | default "") -}}
@@ -165,9 +202,23 @@ rejects the Kind value itself.
 {{- if ne (toString $nmInstalls) (toString $rtInstalls) -}}
 {{- $fail = append $fail "space-node-manager-local.artifactInstalls.enabled and space-runtime-manager-local.artifactInstalls.enabled must be the same" -}}
 {{- end -}}
+{{- /* Firewall rule sync stays off outside Kind until it is ready to
+       enable. No default: it would pass false and null, and only an empty
+       value leaves the subchart's variable unrendered. */ -}}
+{{- $nmFirewall := toString (index (index $v "space-node-manager-local" | default dict) "firewallRulesSyncEnabled") -}}
+{{- if ne $nmFirewall "" -}}
+{{- $fail = append $fail (printf "space-node-manager-local.firewallRulesSyncEnabled must be empty, got %q: it gates every sandbox launch on a firewall assignment, and firewall rule sync is not enabled outside Kind yet" $nmFirewall) -}}
+{{- end -}}
 {{- $snap :=((index $v "space-sandbox-manager-local" | default dict).snapshots | default dict) -}}
 {{- if or (not $snap.endpoint) (eq (toString $snap.endpoint) "http://object-store:8333") -}}
 {{- $fail = append $fail "space-sandbox-manager-local.snapshots.endpoint is required (the Kind object store is not installed)" -}}
+{{- end -}}
+{{- /* Kind-only for now: a delivery task that keeps panicking would put
+       node-ctl in a restart loop, interrupting node-status publishing. Any
+       value the subchart would render, false included, is refused. */ -}}
+{{- $fw := (((index $v "space-node-ctl-local" | default dict).firewallRules | default dict).enabled) -}}
+{{- if and (not (kindIs "invalid" $fw)) (toString $fw) -}}
+{{- $fail = append $fail "space-node-ctl-local.firewallRules.enabled must be empty: firewall rule delivery is not enabled outside Kind yet" -}}
 {{- end -}}
 {{- end -}}
 

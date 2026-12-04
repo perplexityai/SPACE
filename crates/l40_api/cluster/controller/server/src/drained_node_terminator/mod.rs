@@ -25,8 +25,8 @@
 //! repo-wide rule against background work in API servers, no part of
 //! the policy lives in the API process.
 
-use pplx_space_common_core::types::NodeId;
-use pplx_space_common_core::types::SandboxId;
+use pplx_space_accounts::NodeId;
+use pplx_space_sandbox_model::SandboxId;
 
 use std::future::Future;
 use std::pin::Pin;
@@ -97,10 +97,10 @@ pub struct ReconcilerConfig {
     pub enabled: bool,
     pub tick: Duration,
     /// Gate for the KubeNodeGone mark-lost give-up: when the guarded
-    /// hard-delete of a gone-node `drained` row is refused by the snapshot
-    /// guard and the backing EC2 instance is confirmed terminated, mark the
-    /// blocking suspended sandboxes that have no recoverable copy anywhere
-    /// as `lifecycle = 'failed'` so the reap converges on the next tick.
+    /// hard-delete of a gone-node `drained` row is refused and the backing EC2
+    /// instance is confirmed terminated, mark the blocking sandboxes that have
+    /// no recoverable copy anywhere as `lifecycle = 'failed'` so the reap
+    /// converges on the next tick.
     /// Always `true` in production configuration: once the instance is
     /// confirmed terminated, the row is flipped to `lost`. Tests set `false`
     /// to exercise the parked path.
@@ -121,10 +121,10 @@ impl ReconcilerConfig {
     /// Read config from env vars. Helm renders these under
     /// `clusterController.reconcilers.drainedNodeTerminator.*`.
     pub fn from_env() -> Self {
-        Self::from_environment(&pplx_space_common_core::env::ProcessEnvironment)
+        Self::from_environment(&pplx_space_env_vars::ProcessEnvironment)
     }
 
-    pub(crate) fn from_environment(env: &dyn pplx_space_common_core::env::Environment) -> Self {
+    pub(crate) fn from_environment(env: &dyn pplx_space_env_vars::Environment) -> Self {
         let config = env_config::EnvConfig(env);
         let default = Self::default();
         Self {
@@ -201,8 +201,10 @@ pub struct OrphanDeleteRefusal {
     pub snapshot_blockers: i64,
     /// Genuinely-active (non-suspended, non-terminal) sandboxes still pinned
     /// to the node via `active_node_id` — the resident guard. On a
-    /// confirmed-terminated instance this is a state divergence to
-    /// investigate, never something to auto-clear here.
+    /// confirmed-terminated instance, `created` residents release to `unplaced`
+    /// and unbacked `stopped` residents are mark-lost candidates when enabled;
+    /// durably-backed `stopped` rows stay parked for an operator, and
+    /// `RESIDENT_LIFECYCLES`, `deleting`, and `quarantined` stay held.
     pub active_residents: i64,
 }
 
@@ -285,8 +287,9 @@ pub trait DrainedNodeTerminatorSink: Send + Sync + 'static {
     ) -> impl std::future::Future<Output = Result<OrphanDeleteOutcome, sqlx::Error>> + Send;
 
     /// Mark-lost give-up for the KubeNodeGone recovery: flip every
-    /// `suspended` sandbox pinned to `node_id` via `target_node_id` that has
-    /// **no recoverable copy anywhere** to `lifecycle = 'failed'` — the same
+    /// `suspended` sandbox pinned to `node_id` via `target_node_id` (and every
+    /// unrecoverable resident via `active_node_id`) that has **no recoverable
+    /// copy anywhere** to `lifecycle = 'failed'` — the same
     /// terminal semantics as `node_drain`'s `mark_sandbox_lost` after an
     /// `ArtifactMissing` reupload (no durable portable snapshot, and no
     /// in-flight upload that could still produce one).
@@ -684,9 +687,9 @@ impl<S: DrainedNodeTerminatorSink, A: DrainKeepAnnotationLookup> Reconciler<S, A
     }
 
     /// Mark-lost give-up half of the KubeNodeGone recovery. Called only from
-    /// the EC2-`Gone` arm after the guarded delete was refused; fires only
-    /// when the snapshot guard is among the refusers (those are its only
-    /// candidates) and the give-up is enabled. The SQL re-checks every
+    /// the EC2-`Gone` arm after the guarded delete was refused; fires when
+    /// identity holds, the snapshot or resident guard is among the refusers,
+    /// and the give-up is enabled. The SQL re-checks every
     /// guard — lifecycle, portability, in-flight uploads from still-live
     /// nodes, kube-uid identity, drain phase — atomically, so the
     /// possibly-stale `refusal` diagnosis is only a pre-filter here.
@@ -698,13 +701,17 @@ impl<S: DrainedNodeTerminatorSink, A: DrainKeepAnnotationLookup> Reconciler<S, A
         expected_uid: Option<String>,
         refusal: &OrphanDeleteRefusal,
     ) -> usize {
-        if refusal.snapshot_blockers == 0 {
+        if refusal.phase_drifted
+            || refusal.uid_mismatch
+            || (refusal.snapshot_blockers == 0 && refusal.active_residents == 0)
+        {
             return 0;
         }
         if !self.mark_lost_enabled {
             tracing::info!(
                 node_id = %node_id,
                 snapshot_blockers = refusal.snapshot_blockers,
+                active_residents = refusal.active_residents,
                 "drained_node_terminator: gone-node reap blocked by non-portable \
                  sandboxes whose instance is terminated; mark-lost give-up disabled \
                  (the fixed-enabled mark-lost policy unset), leaving \
@@ -718,15 +725,16 @@ impl<S: DrainedNodeTerminatorSink, A: DrainKeepAnnotationLookup> Reconciler<S, A
             .await
         {
             Ok(ids) if ids.is_empty() => {
-                // The snapshot guard's blockers weren't eligible: mid-flight
-                // lifecycles (`suspending`/`restoring`), an upload still in
-                // flight from another node, or a guard drifted under us.
-                // Those park for the sweepers; nothing is unrecoverable yet.
+                // Blockers weren't eligible to mark lost (`created` residents
+                // release to `unplaced` without failing, while durably-backed
+                // `stopped` rows stay parked for an operator); next tick
+                // re-checks or retries.
                 tracing::info!(
                     node_id = %node_id,
                     snapshot_blockers = refusal.snapshot_blockers,
-                    "drained_node_terminator: no pinned suspended sandbox was provably \
-                     unrecoverable; leaving the gone-node row parked"
+                    active_residents = refusal.active_residents,
+                    "drained_node_terminator: no blocking sandbox was marked \
+                     lost this tick; leaving the gone-node row for the next pass"
                 );
                 0
             }
@@ -738,8 +746,8 @@ impl<S: DrainedNodeTerminatorSink, A: DrainKeepAnnotationLookup> Reconciler<S, A
                     node_id = %node_id,
                     sandbox_ids = ?ids,
                     count = ids.len(),
-                    "drained_node_terminator: marked suspended sandboxes lost \
-                     (lifecycle = 'failed') — their pinned node's EC2 instance is \
+                    "drained_node_terminator: marked unrecoverable sandboxes lost \
+                     (lifecycle = 'failed') — their node's EC2 instance is \
                      terminated and no durable snapshot or live upload exists, so no \
                      recoverable copy remains; the gone-node reap converges next tick"
                 );

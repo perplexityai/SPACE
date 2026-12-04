@@ -231,12 +231,17 @@ class _LeaseRecorder:
                 section, key = operation["path"].lstrip("/").split("/")
                 if self.lease[section].get(key) != operation["value"]:
                     return CommandResult(invocation, 1, "", "Conflict")
-            replacement = next(
-                operation["value"]
-                for operation in patch
-                if operation["op"] == "replace" and operation["path"] == "/spec"
-            )
-            self.lease["spec"] = replacement
+            for op in patch:
+                parts = [p.replace("~1", "/").replace("~0", "~") for p in op["path"].lstrip("/").split("/")]
+                if op["op"] in ("add", "replace"):
+                    target = self.lease
+                    for part in parts[:-1]:
+                        if not isinstance(target.get(part), dict):
+                            return CommandResult(invocation, 1, "", f"missing parent {part}")
+                        target = target[part]
+                    target[parts[-1]] = op["value"]
+                elif op["op"] == "remove":
+                    self.lease[parts[0]][parts[1]].pop(parts[2], None)
             self.resource_version += 1
             self.lease["metadata"]["resourceVersion"] = str(self.resource_version)
             return CommandResult(invocation, 0, json.dumps(self.lease), "")

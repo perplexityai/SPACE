@@ -1,8 +1,9 @@
 use comfy_table::{Table, presets::UTF8_FULL_CONDENSED};
-use pplx_space_common_core::types::{
-    NodeAddress, TemplateReference,
-    admin::{AdminNodeNetworkSlots, AdminNodeResponse, AdminNodeSort, DrainRequest},
+use pplx_space_admin_protocol::{
+    AdminNodeNetworkSlots, AdminNodeResponse, AdminNodeSort, DrainRequest,
 };
+use pplx_space_node_model::NodeAddress;
+use pplx_space_template_model::TemplateReference;
 use reqwest::{StatusCode, header};
 use serde::{Deserialize, Serialize};
 use std::str::FromStr;
@@ -200,7 +201,10 @@ impl AdminClient {
                 "could not parse /admin/api/v1/warm-pools response: {err}"
             ))
         })?;
-        Ok(render_warm_pool_config(&config))
+        Ok(render_warm_pool_config(
+            &config,
+            &format!("PUT {ADMIN_API_PREFIX}/warm-pools"),
+        ))
     }
 
     pub(crate) async fn list_warm_pools(&self, json: bool) -> Result<String, CliError> {
@@ -208,12 +212,7 @@ impl AdminClient {
         if json {
             return Ok(pretty_json_or_raw(&body));
         }
-        let configs: Vec<WarmPoolConfigResponse> = serde_json::from_str(&body).map_err(|err| {
-            CliError::Decode(format!(
-                "could not parse /admin/api/v1/warm-pools response: {err}"
-            ))
-        })?;
-        Ok(render_warm_pool_table(&configs))
+        Ok(render_warm_pool_table(&decode_warm_pools(&body)?))
     }
 
     pub(crate) async fn get_warm_pool(
@@ -221,18 +220,43 @@ impl AdminClient {
         pool_ref: &str,
         json: bool,
     ) -> Result<String, CliError> {
-        let body = self.get(&warm_pools_url(&self.base_url)).await?;
-        let configs: Vec<WarmPoolConfigResponse> = serde_json::from_str(&body).map_err(|err| {
-            CliError::Decode(format!(
-                "could not parse /admin/api/v1/warm-pools response: {err}"
-            ))
-        })?;
+        let configs = decode_warm_pools(&self.get(&warm_pools_url(&self.base_url)).await?)?;
         let config = resolve_warm_pool_ref(pool_ref, &configs)?;
         if json {
             return serde_json::to_string_pretty(config)
                 .map_err(|err| CliError::Decode(format!("could not encode warm pool: {err}")));
         }
-        Ok(render_warm_pool_config(config))
+        Ok(render_warm_pool_config(
+            config,
+            &format!("GET {ADMIN_API_PREFIX}/warm-pools"),
+        ))
+    }
+
+    /// Disable one warm-pool config through
+    /// `DELETE /admin/api/v1/warm-pools/{pool_id}`. `pool_ref` must be the
+    /// config's full UUID (see [`parse_warm_pool_id`]); the server disables
+    /// that one row and returns it, or answers 404 when no config has the ID.
+    pub(crate) async fn disable_warm_pool(
+        &self,
+        pool_ref: &str,
+        json: bool,
+    ) -> Result<String, CliError> {
+        let id = parse_warm_pool_id(pool_ref)?;
+        let body = self
+            .send(self.http.delete(warm_pool_url(&self.base_url, id)))
+            .await?;
+        if json {
+            return Ok(body);
+        }
+        let config: WarmPoolConfigResponse = serde_json::from_str(&body).map_err(|err| {
+            CliError::Decode(format!(
+                "could not parse /admin/api/v1/warm-pools/{{pool_id}} response: {err}"
+            ))
+        })?;
+        Ok(render_warm_pool_config(
+            &config,
+            &format!("DELETE {ADMIN_API_PREFIX}/warm-pools/{id}"),
+        ))
     }
 
     /// Send `request` with a 30-second budget and return its pretty-printed
@@ -298,8 +322,8 @@ pub(crate) enum CliError {
         hash = .content_hash.as_ref().map_or_else(|| "unavailable".to_string(), ToString::to_string))]
     Build {
         job_id: String,
-        state: pplx_space_common_core::types::TemplateBuildJobState,
-        content_hash: Option<pplx_space_common_core::types::ContentHash>,
+        state: pplx_space_template_model::TemplateBuildJobState,
+        content_hash: Option<pplx_space_content_digest::ContentHash>,
         error: String,
     },
 }
@@ -524,6 +548,11 @@ pub(crate) fn warm_pools_url(base_url: &str) -> String {
     format!("{base}{ADMIN_API_PREFIX}/warm-pools")
 }
 
+/// Build `{base}/admin/api/v1/warm-pools/{pool_id}`.
+pub(crate) fn warm_pool_url(base_url: &str, pool_id: Uuid) -> String {
+    format!("{}/{pool_id}", warm_pools_url(base_url))
+}
+
 /// Build `{base}/admin/api/v1/nodes` with the optional list filters appended as
 /// a query string. Filter values mirror those accepted by
 /// `ListAdminNodesFilters` server-side. `include_deleted=false` is the
@@ -735,6 +764,15 @@ pub(crate) fn render_nodes_table(nodes: &[AdminNodeResponse], verbose: bool) -> 
 /// `metadata` blob, and the drainability block's `local_snapshots` mirror are all omitted. Use `--json`
 /// for those.
 pub(crate) fn render_node_detail(node: &AdminNodeResponse) -> String {
+    // A cancelled count is unknown, not absent: "-" would read as "not asked
+    // for", and the operator asked.
+    let count = |value: Option<i64>| {
+        if node.occupancy_unavailable {
+            "unavailable (the database cancelled the count)".to_string()
+        } else {
+            opt_num(value)
+        }
+    };
     let mut fields: Vec<(&str, String)> = vec![
         ("ID", node.id.to_string()),
         ("Name", opt(node.name.as_deref())),
@@ -754,11 +792,17 @@ pub(crate) fn render_node_detail(node: &AdminNodeResponse) -> String {
             "Terminate Decrement Capacity",
             node.terminate_decrement_capacity.to_string(),
         ),
-        ("Active Sandboxes", opt_num(node.sandboxes_active)),
-        ("Local Snapshots", opt_num(node.sandboxes_local_snapshots)),
+        ("Active Sandboxes", count(node.sandboxes_active)),
+        ("Local Snapshots", count(node.sandboxes_local_snapshots)),
         ("Last Heartbeat", opt(node.last_heartbeat.as_deref())),
         ("Created At", node.created_at.clone()),
     ];
+    if node.occupancy_unavailable {
+        fields.push((
+            "Drainability",
+            "not computed: the database cancelled the count".to_string(),
+        ));
+    }
     if let Some(status) = &node.status {
         let observation = status.execution_inventory.as_ref();
         fields.push((
@@ -880,7 +924,7 @@ fn network_slots_empty(slots: &AdminNodeNetworkSlots) -> bool {
 /// Render an optional number, with `-` for absent. Absent is a real state
 /// here — an uncomputed counter or a node-manager field the node never
 /// reported — and must not print as `0`.
-fn opt_num<T: std::fmt::Display>(value: Option<T>) -> String {
+pub(crate) fn opt_num<T: std::fmt::Display>(value: Option<T>) -> String {
     value
         .map(|value| value.to_string())
         .unwrap_or_else(|| "-".to_string())
@@ -929,7 +973,16 @@ pub(crate) struct WarmPoolConfigResponse {
     pub(crate) updated_at: String,
 }
 
-pub(crate) fn render_warm_pool_config(config: &WarmPoolConfigResponse) -> String {
+fn decode_warm_pools(body: &str) -> Result<Vec<WarmPoolConfigResponse>, CliError> {
+    serde_json::from_str(body).map_err(|err| {
+        CliError::Decode(format!(
+            "could not parse /admin/api/v1/warm-pools response: {err}"
+        ))
+    })
+}
+
+/// Render `config` with `endpoint` naming the call that produced it.
+pub(crate) fn render_warm_pool_config(config: &WarmPoolConfigResponse, endpoint: &str) -> String {
     let fields: [(&str, String); 17] = [
         ("ID", config.id.to_string()),
         ("Template Release", config.template_release_id.to_string()),
@@ -947,7 +1000,7 @@ pub(crate) fn render_warm_pool_config(config: &WarmPoolConfigResponse) -> String
         ("Claimed Slots", config.claimed_slots.to_string()),
         ("Created At", config.created_at.clone()),
         ("Updated At", config.updated_at.clone()),
-        ("Endpoint", "PUT /admin/api/v1/warm-pools".to_string()),
+        ("Endpoint", endpoint.to_string()),
     ];
     let width = fields
         .iter()
@@ -1038,6 +1091,21 @@ pub(crate) fn resolve_warm_pool_ref<'a>(
             )))
         }
     }
+}
+
+/// Parse `pool_ref` as the full UUID of one config. Prefixes and template
+/// references are refused: config IDs are UUIDv7, so configs created close
+/// together share their leading characters, and a prefix that names one
+/// config today can name another after the first is deleted.
+pub(crate) fn parse_warm_pool_id(pool_ref: &str) -> Result<Uuid, CliError> {
+    let trimmed = pool_ref.trim();
+    Uuid::parse_str(trimmed).map_err(|_| {
+        CliError::Argument(format!(
+            "{trimmed:?} is not a full warm-pool config UUID; find it with \
+             `warm-pool get <id-prefix|template-reference> --json` or \
+             `warm-pool list --json`"
+        ))
+    })
 }
 
 fn template_reference_matches(

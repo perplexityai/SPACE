@@ -1,0 +1,29 @@
+[
+  {
+    "sandbox_id": "sbx_01930000-0000-7000-8000-000000000021",
+    "request": {
+      "metadata": {
+        "owner": "team-a",
+        "replicas": 2
+      },
+      "resources": {
+        "vcpu": 4,
+        "memory_mib": 4096,
+        "disk_mib": null
+      },
+      "network_policy": null,
+      "auto_lifecycle": null
+    }
+  },
+  {
+    "sandbox_id": "sbx_01930000-0000-7000-8000-000000000021",
+    "request": {
+      "metadata": null,
+      "resources": null,
+      "network_policy": {
+        "mode": "inherit_template_default"
+      },
+      "auto_lifecycle": null
+    }
+  }
+]

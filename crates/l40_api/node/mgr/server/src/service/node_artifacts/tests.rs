@@ -1,6 +1,6 @@
 use super::*;
 use crate::proto::{ComponentArtifact, RuntimeReleaseArtifact};
-use pplx_space_common_core::types::RuntimeKind;
+use pplx_space_execution_spec::RuntimeKind;
 
 fn release(runtime_kind: i32, version: &str) -> NodeArtifact {
     NodeArtifact {
@@ -8,7 +8,7 @@ fn release(runtime_kind: i32, version: &str) -> NodeArtifact {
             RuntimeReleaseArtifact {
                 runtime_kind,
                 version: version.to_string(),
-                digest: pplx_space_common_core::types::Digest::sha256([7; 32]).to_string(),
+                digest: pplx_space_content_digest::Digest::sha256([7; 32]).to_string(),
             },
         )),
     }
@@ -25,7 +25,7 @@ fn an_artifact_is_named_by_what_it_is() {
         artifact: Some(node_artifact::Artifact::Component(ComponentArtifact {
             version: "6.1.158".to_string(),
             kind: pplx_space_execution_common::proto::ArtifactComponentKind::Kernel as i32,
-            digest: pplx_space_common_core::types::Digest::sha256([7; 32]).to_string(),
+            digest: pplx_space_content_digest::Digest::sha256([7; 32]).to_string(),
         })),
     };
     assert!(matches!(
@@ -181,7 +181,7 @@ async fn compiled_environment_removal_is_refused_even_without_inventory() {
     let candidate = RuntimeCatalog::compiled()
         .unwrap()
         .releases(
-            pplx_space_common_core::types::RuntimeKind::Firecracker,
+            pplx_space_execution_spec::RuntimeKind::Firecracker,
             host_arch().unwrap(),
         )
         .find(|pin| pin.release.version.as_str() == "1.17.0")
@@ -210,7 +210,7 @@ fn prototype_overlap_keeps_external_execution_but_refuses_mutations() {
     let selected = inventory
         .resolve(
             None,
-            pplx_space_common_core::types::RuntimeKind::Firecracker,
+            pplx_space_execution_spec::RuntimeKind::Firecracker,
             ExecutionSelectionMode::NewColdBoot,
         )
         .unwrap();
@@ -220,7 +220,7 @@ fn prototype_overlap_keeps_external_execution_but_refuses_mutations() {
 #[tokio::test]
 async fn publication_preserves_available_inventory_until_replacement_is_ready() {
     use crate::service::tests::service_tests::{installed_runtime, service_for_unit_tests};
-    use pplx_space_common_core::types::RuntimeKind;
+    use pplx_space_execution_spec::RuntimeKind;
     use pplx_space_node_runtime_core::runtime_inventory::{
         RuntimeInstallationRoot, RuntimeInventory,
     };
@@ -312,6 +312,7 @@ async fn environment_resolution_requires_authorization_schema_and_verified_inven
             definition_schema_version,
             reference: None,
             compatible: None,
+            boot_component: None,
         };
         let error = service
             .resolve_execution_environment(Request::new(request()))
@@ -383,7 +384,8 @@ fn policy_checks_exact_admission_and_configured_default() {
 #[tokio::test]
 async fn legacy_custom_inputs_survive_unless_legacy_permission_is_removed() {
     use crate::service::tests::service_tests::{installed_runtime, service_for_unit_tests};
-    use pplx_space_common_core::types::{Digest, ExecutionMetadata, RuntimeKind};
+    use pplx_space_content_digest::Digest;
+    use pplx_space_execution_spec::{ExecutionMetadata, RuntimeKind};
     use pplx_space_node_runtime_core::runtime_inventory::{
         RuntimeInstallationRoot, RuntimeInventory,
     };
@@ -485,12 +487,12 @@ async fn legacy_custom_inputs_survive_unless_legacy_permission_is_removed() {
 
         for version in ["1.16.0", "1.17.0"] {
             let requested = ExecutionMetadata::new(
-                pplx_space_common_core::types::RuntimeIdentity {
+                pplx_space_execution_spec::RuntimeIdentity {
                     kind: RuntimeKind::Firecracker,
                     version: version.parse().unwrap(),
                 },
                 legacy.guest(),
-                Some(pplx_space_common_core::types::StateFormatIdentity {
+                Some(pplx_space_execution_spec::StateFormatIdentity {
                     format: "firecracker-snapshot".parse().unwrap(),
                     version: if version == "1.16.0" {
                         "10.0.0"
@@ -524,7 +526,7 @@ async fn legacy_custom_inputs_survive_unless_legacy_permission_is_removed() {
                 Some("e0"),
                 None,
                 &pplx_space_node_runtime_core::catalog::CompiledEnvironment::for_architecture(
-                    pplx_space_common_core::types::Arch::X86_64,
+                    pplx_space_cpu_arch::Arch::X86_64,
                 )
                 .unwrap(),
             )
@@ -553,7 +555,7 @@ async fn legacy_runtime_placement_is_not_hidden_by_a_compiled_environment() {
     use crate::service::tests::service_tests::{
         installed_runtime, root_request, service_for_unit_tests,
     };
-    use pplx_space_common_core::types::RuntimeKind;
+    use pplx_space_execution_spec::RuntimeKind;
     use pplx_space_node_runtime_core::runtime_inventory::{
         RuntimeInstallationRoot, RuntimeInventory,
     };
@@ -694,4 +696,171 @@ fn managed_release_routing_is_exact_and_an_unrelated_overlap_does_not_block_it()
     let ch = artifact_store(&paths.store, RuntimeKind::CloudHypervisor).unwrap();
     assert!(separate_store(&paths, ch.releases_root()).is_err());
     separate_store(&paths, fc.releases_root()).unwrap();
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[tokio::test]
+async fn resolve_execution_environment_and_launch_auth_handle_pinned_custom_kernels() {
+    use crate::proto::{
+        ResolveExecutionEnvironmentRequest as Req,
+        resolve_execution_environment_request::Compatible::ColdBootSource,
+    };
+    use crate::service::{launch_prepare as lp, tests::service_tests as st_mod};
+    use pplx_space_content_digest::Digest;
+    use pplx_space_execution_common::environment::RUNTIME_NEUTRAL_ENVIRONMENT_SCHEMA_VERSION as V;
+    use pplx_space_execution_spec::ArtifactComponentMetadata as Meta;
+    use pplx_space_node_mgr_client::environment_selection::CUSTOM_KERNEL_ELIGIBLE_METADATA as ELIG;
+    use pplx_space_node_runtime_core::{
+        artifact_store as ast_mod,
+        catalog::{CompiledEnvironment, PinnedFile, PinnedRelease},
+        runtime_inventory::{
+            ExecutionSourceIntegrity::*, ResolvedArtifactComponent as Comp, RuntimeInventory,
+        },
+        selection::ExecutionPolicy,
+        verity::VerityDigest,
+    };
+    use sha2::{Digest as _, Sha256};
+    use std::{fs, os::unix::fs::PermissionsExt as _};
+    use tonic::Code::{FailedPrecondition as FP, Internal as INT, InvalidArgument as IA};
+
+    let arch = host_arch().unwrap();
+    let (tmp, mut paths) = st_mod::installed_runtime();
+    let fc = RuntimeKind::Firecracker;
+    let sha = |b: &[u8]| Digest::sha256(Sha256::digest(b).into());
+    let p = |s| tmp.path().join(s);
+    let (rels, sk, st) = (p("s/n/r"), p("s/n/k"), p("s/n/t"));
+    let (ven, ast, ker) = (p("c/f/v"), p("c/f/a"), p("c/f/k"));
+    let put = |path: &std::path::Path, b: &[u8], m: u32| {
+        let in_tmp = |a: &&std::path::Path| a.starts_with(tmp.path());
+        for a in path.ancestors().skip(1).take_while(in_tmp) {
+            fs::create_dir_all(a).unwrap();
+            fs::set_permissions(a, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        fs::write(path, b).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(m)).unwrap();
+    };
+    for d in [&rels, &sk, &st, &ven, &ast] {
+        put(&d.join("x"), b"", 0o644);
+        fs::remove_file(d.join("x")).unwrap();
+    }
+    put(&ker.join("6.1.158/vmlinux.bin"), b"kernel", 0o644);
+    let pin = |ver: &str, fill: u8| {
+        let pf = |path, v| PinnedFile {
+            path,
+            sha256: sha(&vec![v; 4096]),
+        };
+        let release = RuntimeIdentity {
+            kind: fc,
+            version: ver.parse().unwrap(),
+        };
+        let binaries = vec![pf("bin/firecracker", fill), pf("bin/jailer", fill + 1)];
+        let pr = PinnedRelease {
+            release,
+            architecture: arch,
+            archive_sha256: sha(b"a"),
+            binaries,
+        };
+        let dir = ast_mod::managed_release_directory(&pr.release, pr.digest());
+        let bin = rels.join(dir).join("bin");
+        put(&bin.join("firecracker"), &vec![fill; 4096], 0o755);
+        put(&bin.join("jailer"), &vec![fill + 1; 4096], 0o755);
+        pr
+    };
+    let init_arch = InitialEnvironment::for_architecture(arch).unwrap();
+    let mut k0 = init_arch.kernel().clone();
+    (k0.size, k0.sha256) = (4096, sha(&vec![42; 4096]));
+    let k0_dir = ast_mod::managed_kernel_directory(&k0.version, k0.sha256);
+    put(&sk.join(k0_dir).join("vmlinux.bin"), &vec![42; 4096], 0o644);
+    let init = InitialEnvironment::for_test(pin("1.15.1", 1), k0.clone());
+    let e0 = init.compiled_environment().unwrap();
+    let e1 = CompiledEnvironment::for_test(pin("1.17.0", 7), k0.clone(), "12.0.0", true);
+    let uid = nix::unistd::Uid::current().as_raw();
+    let store = ArtifactStore::new(&rels, &sk, &st, 1 << 20).owned_by(uid);
+    let mk_inv = |env: &CompiledEnvironment| {
+        let mut i = RuntimeInventory::discover_with_store(&store, &init, &ven, &ast, &ker).unwrap();
+        i.include_environment(&store, env, &ker).unwrap();
+        i
+    };
+    paths.store.releases.insert(fc, rels.clone());
+    (paths.vendor, paths.assets, paths.kernels) = (ven.clone(), ast.clone(), ker.clone());
+    (paths.store.kernels, paths.store.staging) = (sk.clone(), st);
+    let mut svc = st_mod::service_for_unit_tests().await;
+    svc.runtime_paths = paths;
+    let pol = |b: &CompiledEnvironment| {
+        ExecutionPolicy::parse(Some("e0,synthetic"), None, &[e0.clone(), b.clone()]).unwrap()
+    };
+    svc.set_startup_execution_policy_for_test(pol(&e1));
+    svc.runtime_inventory.store(Some(mk_inv(&e1).into()));
+    let (src, c_dig) = (
+        e0.definition().execution_requirements().unwrap(),
+        sha(b"kernel"),
+    );
+    let mut custom = src.components()[0].clone();
+    (custom.version, custom.digest) = (Some("6.1.158".parse().unwrap()), Some(c_dig));
+    let mut unstaged = custom.clone();
+    unstaged.digest = Some(Digest::sha256([0x99; 32]));
+    let (r0, r1) = (
+        e0.definition().reference().to_string(),
+        e1.definition().reference().to_string(),
+    );
+    let (s0, s1) = (r0.as_str(), r1.as_str());
+    let mk_req = |r: Option<&str>, c: bool, b: Option<&Meta>| {
+        st_mod::root_request(Req {
+            definition_schema_version: V,
+            reference: r.map(str::to_owned),
+            boot_component: b.map(Into::into),
+            compatible: c.then(|| ColdBootSource((&src).into())),
+        })
+    };
+    for (r, c, b, want) in [
+        (Some(s1), false, None, k0.sha256),
+        (Some(s1), false, Some(&custom), c_dig),
+        (None, true, None, k0.sha256),
+        (Some(s0), false, None, k0.sha256),
+    ] {
+        let got = svc.resolve_execution_environment(mk_req(r, c, b)).await;
+        let got_exec = got.unwrap().into_inner().execution.unwrap();
+        assert_eq!(got_exec.components[0].digest, Some(want.to_string()));
+    }
+    for (r, c, b, code, msg) in [
+        (Some(s1), false, Some(&unstaged), FP, "no installed"),
+        (None, true, Some(&custom), IA, "mutually exclusive"),
+        (Some(s0), false, Some(&custom), FP, "boot components"),
+    ] {
+        let res = svc.resolve_execution_environment(mk_req(r, c, b)).await;
+        let err = res.unwrap_err();
+        let no_hdr = err.metadata().get(ELIG).is_none();
+        assert!(no_hdr && err.code() == code && err.message().contains(msg));
+    }
+    let mut k_miss = k0.clone();
+    (k_miss.version, k_miss.sha256) = ("6.12.9-miss".parse().unwrap(), sha(b"miss"));
+    let e1_bad = CompiledEnvironment::for_test(pin("1.17.0", 7), k_miss.clone(), "12.0.0", true);
+    let s1_bad = e1_bad.definition().reference().to_string();
+    svc.set_startup_execution_policy_for_test(pol(&e1_bad));
+    svc.runtime_inventory.store(Some(mk_inv(&e1_bad).into()));
+    let m_res = svc.resolve_execution_environment(mk_req(Some(&s1_bad), false, None));
+    let m_err = m_res.await.unwrap_err();
+    assert!(m_err.code() == FP && m_err.metadata().get(ELIG).is_some());
+    let mut transient_inv = mk_inv(&e1_bad);
+    transient_inv.inject_transient_component_error_for_test(&e1_bad.definition().reference());
+    svc.runtime_inventory.store(Some(transient_inv.into()));
+    let l_res = svc.resolve_execution_environment(mk_req(Some(&s1_bad), false, None));
+    let l_err = l_res.await.unwrap_err();
+    assert!(l_err.code() == INT && l_err.metadata().get(ELIG).is_some());
+    let verity = VerityDigest::new(Digest::sha256([0x77; 32]));
+    let mut comp = Comp {
+        metadata: custom,
+        path: "/k".into(),
+        integrity: FsVerity,
+        verity: Some(verity),
+    };
+    assert_eq!(lp::sealed_boot_component_verity(&comp).unwrap(), verity);
+    comp.verity = None;
+    let sbv_err = lp::sealed_boot_component_verity(&comp).unwrap_err();
+    assert_eq!(sbv_err.code(), FP);
+    comp.integrity = CatalogSha256;
+    assert_eq!(lp::custom_boot_kernel_sha256(&comp).unwrap(), Some(c_dig));
+    let cat0 = &CompiledEnvironment::cached_for_architecture(arch).unwrap()[0];
+    comp.metadata.digest = Some(cat0.kernel().unwrap().sha256);
+    assert_eq!(lp::custom_boot_kernel_sha256(&comp).unwrap(), None);
 }

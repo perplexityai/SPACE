@@ -2289,9 +2289,9 @@ checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
 
 [[package]]
 name = "form_urlencoded"
-version = "1.2.2"
+version = "1.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cb4cb245038516f5f85277875cdaa4f7d2c9a0fa0468de06ed190163b1581fcf"
+checksum = "afa489199eaffb1211795df1c6236ce1ad0d41a6fa45250add73e3b02420f06e"
 dependencies = [
  "percent-encoding",
 ]
@@ -3419,9 +3419,9 @@ dependencies = [
 
 [[package]]
 name = "kube"
-version = "4.2.0"
+version = "4.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "208d7fe1380066abb194812a8a8e303cb896a33bb3d7b3177b71bd03ff39bf18"
+checksum = "e0a034a7cb6141527e9225e660e48565305b8557f9fb71946d5436aee929d82f"
 dependencies = [
  "k8s-openapi",
  "kube-client",
@@ -3431,9 +3431,9 @@ dependencies = [
 
 [[package]]
 name = "kube-client"
-version = "4.2.0"
+version = "4.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "31e940a73033a7c5c7918b5ece7851d84571b58be25e937198da37fa13f116d3"
+checksum = "0dd59e09518478bda46674fb056103318e443a000089b342d32e440a52afe552"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -3467,9 +3467,9 @@ dependencies = [
 
 [[package]]
 name = "kube-core"
-version = "4.2.0"
+version = "4.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a9d2353c118cf3462c352ee0b5bd5b0cf17990af456dfd8662d136ff9812eeb4"
+checksum = "10b14df286fa701cd30920fa5251f26d8fcbd0fc54b50e02281cafe0a4505743"
 dependencies = [
  "derive_more",
  "form_urlencoded",
@@ -3485,9 +3485,9 @@ dependencies = [
 
 [[package]]
 name = "kube-runtime"
-version = "4.2.0"
+version = "4.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3eb064ef71c7bea55e934a443960da9e9ec31fbb2ba63e47e4aeca32603d5cc7"
+checksum = "5733225dce4bcc855a689f57b741423d27e593631987724067bc0c3ac5e10342"
 dependencies = [
  "ahash",
  "async-broadcast",
@@ -4823,43 +4823,135 @@ checksum = "439ee305def115ba05938db6eb1644ff94165c5ab5e9420d1c1bcedbba909391"
 
 [[package]]
 name = "pplx-space-accounts"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "pplx-space-job-id",
- "rusqlite",
+ "pplx-space-k8s-ids",
+ "pplx-space-sql-codec",
+ "pplx-space-uuid-id",
  "serde",
- "sqlx",
  "thiserror 2.0.20",
  "uuid",
 ]
 
 [[package]]
+name = "pplx-space-accounts-auth"
+version = "0.8.2"
+dependencies = [
+ "axum",
+ "bcrypt",
+ "hex",
+ "pplx-space-accounts",
+ "pplx-space-accounts-store",
+ "pplx-space-db-test-fixtures",
+ "pplx-space-metrics-emit",
+ "pplx-space-postgres-pool",
+ "pplx-space-public-api-http",
+ "pplx-space-sql-locator",
+ "pplx-space-test-env",
+ "rand 0.10.2",
+ "serde",
+ "serde_json",
+ "sha2 0.11.0",
+ "sqlx",
+ "thiserror 2.0.20",
+ "time",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "pplx-space-accounts-store"
+version = "0.8.2"
+dependencies = [
+ "pplx-space-accounts",
+ "pplx-space-db-test-fixtures",
+ "pplx-space-postgres-pool",
+ "pplx-space-sql-locator",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "thiserror 2.0.20",
+ "time",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "pplx-space-admin-audit-store"
+version = "0.8.2"
+dependencies = [
+ "pplx-space-accounts",
+ "pplx-space-db-test-fixtures",
+ "pplx-space-postgres-pool",
+ "pplx-space-sql-locator",
+ "pplx-space-test-env",
+ "sqlx",
+ "time",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "pplx-space-admin-cli"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "axum",
  "clap",
  "comfy-table",
  "insta",
  "nix 0.31.3",
+ "pplx-space-accounts",
+ "pplx-space-admin-protocol",
  "pplx-space-common-cli",
- "pplx-space-common-core",
+ "pplx-space-content-digest",
+ "pplx-space-execution-spec",
+ "pplx-space-node-model",
+ "pplx-space-template-model",
  "reqwest 0.13.5",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 2.0.20",
  "tokio",
  "uuid",
 ]
 
 [[package]]
+name = "pplx-space-admin-protocol"
+version = "0.8.2"
+dependencies = [
+ "pplx-space-accounts",
+ "pplx-space-execution-spec",
+ "pplx-space-node-drain",
+ "pplx-space-node-model",
+ "pplx-space-sandbox-model",
+ "pplx-space-template-model",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.20",
+]
+
+[[package]]
+name = "pplx-space-aes-gcm-stream"
+version = "0.8.2"
+dependencies = [
+ "aead-stream",
+ "aes-gcm",
+ "rand 0.10.2",
+ "tempfile",
+ "thiserror 2.0.20",
+ "zstd",
+]
+
+[[package]]
 name = "pplx-space-api"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "axum",
  "base64 0.23.1",
  "bcrypt",
- "deadpool-redis",
  "flate2",
  "futures-core",
  "futures-util",
@@ -4876,64 +4968,122 @@ dependencies = [
  "log",
  "oci-spec",
  "percent-encoding",
+ "pplx-space-accounts",
+ "pplx-space-accounts-auth",
+ "pplx-space-accounts-store",
+ "pplx-space-admin-audit-store",
+ "pplx-space-admin-protocol",
  "pplx-space-api-route",
+ "pplx-space-artifact-model",
+ "pplx-space-auto-lifecycle",
  "pplx-space-bearer-token",
  "pplx-space-build-mgr",
  "pplx-space-build-mgr-client",
+ "pplx-space-byok-model",
+ "pplx-space-byok-store",
+ "pplx-space-byte-size",
+ "pplx-space-cluster-id",
  "pplx-space-cluster-pool",
  "pplx-space-cluster-trigger-queue",
- "pplx-space-common-core",
  "pplx-space-common-grpc",
- "pplx-space-common-work-coalescer",
- "pplx-space-credential-injection-core",
+ "pplx-space-content-digest",
+ "pplx-space-cpu-arch",
+ "pplx-space-credential-injection",
  "pplx-space-credential-injection-store",
- "pplx-space-credmgr-client",
+ "pplx-space-credential-references",
+ "pplx-space-data-plane-session-store",
+ "pplx-space-data-plane-sessions",
  "pplx-space-db-test-fixtures",
+ "pplx-space-direct-coordinator",
+ "pplx-space-direct-store",
+ "pplx-space-durations",
  "pplx-space-ecw-credential",
+ "pplx-space-env-vars",
  "pplx-space-events",
  "pplx-space-execution-catalog",
+ "pplx-space-execution-spec",
  "pplx-space-feature-flags",
  "pplx-space-federated-grant-store",
  "pplx-space-federated-identity",
- "pplx-space-grpc-metrics",
+ "pplx-space-federated-identity-resolver",
+ "pplx-space-firewall-rules-model",
+ "pplx-space-firewall-rules-protocol",
+ "pplx-space-firewall-rules-store",
  "pplx-space-grpc-server",
+ "pplx-space-guest-process",
  "pplx-space-http-server",
  "pplx-space-ingress-admission",
  "pplx-space-internal-api-server",
+ "pplx-space-k8s-ids",
  "pplx-space-k8s-node-id",
- "pplx-space-kube-client",
  "pplx-space-metrics-emit",
  "pplx-space-native-files",
  "pplx-space-net-common",
+ "pplx-space-net-egress-profiles",
  "pplx-space-node-api-client",
  "pplx-space-node-api-sim",
+ "pplx-space-node-drain",
+ "pplx-space-node-execution-inventory-store",
+ "pplx-space-node-group-store",
  "pplx-space-node-mgr-client",
+ "pplx-space-node-model",
  "pplx-space-node-registration-store",
+ "pplx-space-node-status-store",
+ "pplx-space-node-template-inventory-store",
+ "pplx-space-node-test-fixtures",
  "pplx-space-observability",
+ "pplx-space-policy-authority",
  "pplx-space-postgres-pool",
  "pplx-space-public-api",
  "pplx-space-public-api-http",
+ "pplx-space-public-operation-engine",
+ "pplx-space-public-operation-store",
+ "pplx-space-public-operation-test-fixtures",
  "pplx-space-rpc-auth",
+ "pplx-space-rpc-contracts",
+ "pplx-space-rpc-status-protocol",
+ "pplx-space-runtime-environment-catalog-store",
  "pplx-space-runtime-environment-policy-store",
+ "pplx-space-runtime-upgrade-campaign-store",
  "pplx-space-rustls-provider",
+ "pplx-space-sandbox-admission",
+ "pplx-space-sandbox-admission-store",
  "pplx-space-sandbox-grpc",
+ "pplx-space-sandbox-lifecycle",
  "pplx-space-sandbox-metrics",
+ "pplx-space-sandbox-model",
+ "pplx-space-sandbox-pod",
  "pplx-space-sandbox-portability",
  "pplx-space-sandbox-quarantine-store",
  "pplx-space-sandbox-residency",
  "pplx-space-sandbox-store",
  "pplx-space-sandbox-teardown",
+ "pplx-space-sandbox-test-fixtures",
  "pplx-space-sbx-mgr-client",
+ "pplx-space-semver",
  "pplx-space-service-lifecycle",
+ "pplx-space-snapshot-model",
  "pplx-space-snapshot-store",
+ "pplx-space-snapshot-test-fixtures",
+ "pplx-space-sql-locator",
  "pplx-space-state-reconciliation",
+ "pplx-space-substrate",
+ "pplx-space-substrate-direct",
+ "pplx-space-substrate-kubernetes",
+ "pplx-space-substrate-placement",
+ "pplx-space-template-builds",
  "pplx-space-template-mgr-client",
+ "pplx-space-template-model",
+ "pplx-space-template-release-store",
+ "pplx-space-template-runtime",
+ "pplx-space-template-store",
+ "pplx-space-template-test-fixtures",
  "pplx-space-test-env",
+ "pplx-space-test-hooks",
  "prost",
  "prost-types",
  "rand 0.10.2",
  "rcgen",
- "redis",
  "regex",
  "rstest",
  "schemars 1.2.2",
@@ -4962,12 +5112,18 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-api-route"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "aws-lc-rs",
  "base64 0.23.1",
  "jiff",
- "pplx-space-common-core",
+ "pplx-space-accounts",
+ "pplx-space-cluster-id",
+ "pplx-space-env-vars",
+ "pplx-space-k8s-ids",
+ "pplx-space-network-roles",
+ "pplx-space-node-model",
+ "pplx-space-sandbox-model",
  "serde",
  "serde_json",
  "thiserror 2.0.20",
@@ -4976,7 +5132,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-api-svc"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "anyhow",
  "clap",
@@ -4989,20 +5145,68 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-archcheck"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "globset",
  "regex",
+ "rstest",
  "serde",
  "serde_json",
+ "syn 2.0.119",
  "tempfile",
  "thiserror 2.0.20",
  "toml",
 ]
 
 [[package]]
+name = "pplx-space-archive-model"
+version = "0.8.2"
+dependencies = [
+ "aws-lc-rs",
+ "pplx-space-byte-size",
+ "pplx-space-content-digest",
+ "pplx-space-execution-spec",
+ "pplx-space-guest-process",
+ "pplx-space-sandbox-model",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.20",
+ "uuid",
+]
+
+[[package]]
+name = "pplx-space-artifact-model"
+version = "0.8.2"
+dependencies = [
+ "pplx-space-byte-size",
+ "pplx-space-content-digest",
+ "pplx-space-cpu-arch",
+ "pplx-space-execution-spec",
+ "pplx-space-host-layout",
+ "pplx-space-sandbox-model",
+ "pplx-space-snapshot-model",
+ "pplx-space-storage-uri",
+ "pplx-space-template-model",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.20",
+ "uuid",
+]
+
+[[package]]
+name = "pplx-space-atomic-file"
+version = "0.8.2"
+dependencies = [
+ "nix 0.31.3",
+ "rustix",
+ "tempfile",
+ "thiserror 2.0.20",
+ "uuid",
+]
+
+[[package]]
 name = "pplx-space-auto-lifecycle"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "pplx-space-durations",
  "serde",
@@ -5012,9 +5216,11 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-auto-lifecycle-receipt"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
- "pplx-space-common-core",
+ "pplx-space-auto-lifecycle",
+ "pplx-space-content-digest",
+ "pplx-space-durations",
  "serde_json",
  "sha2 0.11.0",
  "thiserror 2.0.20",
@@ -5022,11 +5228,12 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-aws-client"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "aws-credential-types",
  "aws-sigv4",
  "aws-smithy-runtime-api",
+ "aws-smithy-types",
  "aws-smithy-xml",
  "aws-types",
  "form_urlencoded",
@@ -5034,11 +5241,21 @@ dependencies = [
  "reqwest 0.13.5",
  "thiserror 2.0.20",
  "tokio",
+ "url",
+]
+
+[[package]]
+name = "pplx-space-aws-imds"
+version = "0.8.2"
+dependencies = [
+ "async-trait",
+ "reqwest 0.13.5",
+ "tokio",
 ]
 
 [[package]]
 name = "pplx-space-bearer-token"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "pplx-space-env-vars",
  "pplx-space-test-env",
@@ -5049,50 +5266,83 @@ dependencies = [
 ]
 
 [[package]]
-name = "pplx-space-btrfs"
-version = "0.8.1"
+name = "pplx-space-block-device"
+version = "0.8.2"
 dependencies = [
+ "libc",
  "nix 0.31.3",
+ "pplx-space-host-command",
+ "tempfile",
+]
+
+[[package]]
+name = "pplx-space-btrfs"
+version = "0.8.2"
+dependencies = [
+ "crc",
+ "libc",
+ "nix 0.31.3",
+ "rstest",
  "tempfile",
  "thiserror 2.0.20",
+ "tracing",
  "uuid",
 ]
 
 [[package]]
 name = "pplx-space-build-mgr"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "async-trait",
- "aws-config",
- "aws-sdk-ecr",
  "bytes",
  "hex",
  "jiff",
  "libc",
- "object",
  "oci-spec",
+ "pplx-space-accounts",
+ "pplx-space-artifact-model",
  "pplx-space-build-mgr-client",
- "pplx-space-common-core",
+ "pplx-space-content-digest",
+ "pplx-space-cpu-arch",
  "pplx-space-credmgr",
  "pplx-space-credmgr-client",
  "pplx-space-db-test-fixtures",
+ "pplx-space-disk-headroom",
+ "pplx-space-execution-catalog",
  "pplx-space-execution-common",
+ "pplx-space-execution-spec",
+ "pplx-space-guest-process",
+ "pplx-space-host-layout",
+ "pplx-space-host-linux",
  "pplx-space-internal-api-server",
  "pplx-space-metrics-emit",
  "pplx-space-net-common",
  "pplx-space-node-api-client",
+ "pplx-space-node-disk-admission",
  "pplx-space-node-mgr-client",
- "pplx-space-node-runtime-core",
+ "pplx-space-node-model",
+ "pplx-space-node-registration-store",
  "pplx-space-object-store",
+ "pplx-space-oci-guest-bundle",
+ "pplx-space-oci-image-mount",
+ "pplx-space-oci-registry",
  "pplx-space-page-cache",
+ "pplx-space-policy-authority",
+ "pplx-space-root-command",
  "pplx-space-rpc-auth",
+ "pplx-space-sandbox-model",
  "pplx-space-sbx-mgr-client",
- "pplx-space-spaced-common",
+ "pplx-space-spaced-guest-protocol",
+ "pplx-space-sql-locator",
+ "pplx-space-template-manifest",
  "pplx-space-template-mgr-client",
+ "pplx-space-template-model",
+ "pplx-space-template-release-store",
+ "pplx-space-template-runtime",
+ "pplx-space-template-store",
  "pplx-space-test-env",
  "pplx-space-uds-peer-auth",
  "prost",
- "reqwest 0.13.5",
  "rstest",
  "semver",
  "serde",
@@ -5113,7 +5363,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-build-mgr-cli"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "anyhow",
  "axum",
@@ -5123,7 +5373,7 @@ dependencies = [
  "pplx-space-build-mgr",
  "pplx-space-build-mgr-client",
  "pplx-space-common-cli",
- "pplx-space-common-core",
+ "pplx-space-execution-spec",
  "pplx-space-node-api-client",
  "prost",
  "tempfile",
@@ -5134,13 +5384,14 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-build-mgr-client"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "anyhow",
  "pplx-space-bearer-token",
- "pplx-space-common-core",
  "pplx-space-common-grpc",
  "pplx-space-common-proto-build",
+ "pplx-space-execution-spec",
+ "pplx-space-template-runtime",
  "pplx-space-test-env",
  "prost",
  "rcgen",
@@ -5158,17 +5409,19 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-build-mgr-server"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "async-trait",
  "axum",
  "base64 0.23.1",
  "futures-util",
+ "pplx-space-accounts",
  "pplx-space-build-mgr",
  "pplx-space-build-mgr-client",
- "pplx-space-common-core",
+ "pplx-space-build-mgr-store",
  "pplx-space-common-grpc",
- "pplx-space-common-jobs",
+ "pplx-space-content-digest",
+ "pplx-space-execution-spec",
  "pplx-space-grpc-server",
  "pplx-space-observability",
  "pplx-space-rpc-auth",
@@ -5192,21 +5445,64 @@ dependencies = [
 ]
 
 [[package]]
+name = "pplx-space-build-mgr-store"
+version = "0.8.2"
+dependencies = [
+ "pplx-space-common-jobs",
+ "pplx-space-job-id",
+ "pplx-space-sql-locator",
+ "ref-cast",
+ "rusqlite",
+ "serde",
+ "sqlx",
+ "thiserror 2.0.20",
+ "tokio-util",
+ "tonic",
+]
+
+[[package]]
 name = "pplx-space-build-mgr-svc"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "anyhow",
  "clap",
  "pplx-space-build-mgr-server",
- "pplx-space-common-core",
+ "pplx-space-host-layout",
  "pplx-space-service-host",
  "pplx-space-service-lifecycle",
  "pplx-space-tokio-runtime",
 ]
 
 [[package]]
+name = "pplx-space-byok-model"
+version = "0.8.2"
+dependencies = [
+ "pplx-space-accounts",
+ "pplx-space-sandbox-model",
+ "serde",
+ "thiserror 2.0.20",
+ "tracing",
+]
+
+[[package]]
+name = "pplx-space-byok-store"
+version = "0.8.2"
+dependencies = [
+ "pplx-space-accounts",
+ "pplx-space-byok-model",
+ "pplx-space-db-test-fixtures",
+ "pplx-space-postgres-pool",
+ "pplx-space-sandbox-model",
+ "pplx-space-sql-locator",
+ "sqlx",
+ "time",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "pplx-space-byte-size"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "bytesize",
  "serde",
@@ -5214,10 +5510,16 @@ dependencies = [
 ]
 
 [[package]]
-name = "pplx-space-cluster-controller-server"
-version = "0.8.1"
+name = "pplx-space-cgroup-v2"
+version = "0.8.2"
 dependencies = [
- "anyhow",
+ "tempfile",
+]
+
+[[package]]
+name = "pplx-space-cluster-controller-server"
+version = "0.8.2"
+dependencies = [
  "async-trait",
  "aws-config",
  "aws-smithy-types",
@@ -5229,39 +5531,86 @@ dependencies = [
  "jiff",
  "k8s-openapi",
  "kube",
+ "pplx-space-accounts",
+ "pplx-space-accounts-store",
+ "pplx-space-admin-audit-store",
  "pplx-space-api",
  "pplx-space-api-route",
+ "pplx-space-artifact-model",
+ "pplx-space-auto-lifecycle",
  "pplx-space-aws-client",
  "pplx-space-bearer-token",
+ "pplx-space-byok-model",
+ "pplx-space-byok-store",
+ "pplx-space-byte-size",
+ "pplx-space-cluster-id",
  "pplx-space-cluster-pool",
  "pplx-space-cluster-reconciler",
- "pplx-space-common-core",
+ "pplx-space-cluster-trigger-queue",
  "pplx-space-common-grpc",
+ "pplx-space-content-digest",
+ "pplx-space-cpu-arch",
+ "pplx-space-data-plane-session-store",
  "pplx-space-db-test-fixtures",
+ "pplx-space-durations",
+ "pplx-space-env-vars",
  "pplx-space-events",
+ "pplx-space-execution-catalog",
+ "pplx-space-execution-spec",
  "pplx-space-feature-flags",
  "pplx-space-federated-identity",
+ "pplx-space-firewall-rules-model",
+ "pplx-space-firewall-rules-store",
  "pplx-space-grpc-server",
+ "pplx-space-guest-process",
+ "pplx-space-k8s-ids",
  "pplx-space-k8s-node-id",
  "pplx-space-kube-client",
+ "pplx-space-kube-leader-election",
  "pplx-space-metrics-emit",
+ "pplx-space-net-common",
  "pplx-space-node-api-client",
  "pplx-space-node-api-sim",
+ "pplx-space-node-group-store",
+ "pplx-space-node-model",
+ "pplx-space-node-registration-store",
+ "pplx-space-node-status-store",
+ "pplx-space-node-template-inventory-store",
+ "pplx-space-node-test-fixtures",
  "pplx-space-observability",
+ "pplx-space-policy-authority",
  "pplx-space-postgres-pool",
  "pplx-space-public-api",
+ "pplx-space-public-operation-engine",
+ "pplx-space-public-operation-store",
+ "pplx-space-public-operation-test-fixtures",
+ "pplx-space-rpc-contracts",
  "pplx-space-runtime-environment-catalog-store",
+ "pplx-space-runtime-environment-policy-store",
+ "pplx-space-runtime-upgrade-campaign-store",
+ "pplx-space-sandbox-model",
+ "pplx-space-sandbox-pod",
  "pplx-space-sandbox-portability",
  "pplx-space-sandbox-quarantine-store",
  "pplx-space-sandbox-residency",
  "pplx-space-sandbox-store",
  "pplx-space-sandbox-teardown",
+ "pplx-space-sandbox-test-fixtures",
  "pplx-space-sbx-mgr-client",
+ "pplx-space-snapshot-model",
  "pplx-space-snapshot-retention",
  "pplx-space-snapshot-storage",
  "pplx-space-snapshot-store",
+ "pplx-space-snapshot-test-fixtures",
+ "pplx-space-sql-locator",
  "pplx-space-state-reconciliation",
+ "pplx-space-template-manifest",
+ "pplx-space-template-model",
+ "pplx-space-template-release-store",
+ "pplx-space-template-store",
+ "pplx-space-template-test-fixtures",
  "pplx-space-test-env",
+ "pplx-space-test-hooks",
  "prost-types",
  "rstest",
  "serde",
@@ -5283,7 +5632,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-cluster-controller-svc"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "anyhow",
  "clap",
@@ -5295,7 +5644,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-cluster-id"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "pplx-space-env-vars",
  "serde",
@@ -5306,10 +5655,21 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-cluster-pool"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
- "pplx-space-common-core",
+ "pplx-space-accounts",
+ "pplx-space-byte-size",
+ "pplx-space-content-digest",
  "pplx-space-db-test-fixtures",
+ "pplx-space-execution-spec",
+ "pplx-space-postgres-pool",
+ "pplx-space-sandbox-model",
+ "pplx-space-sql-locator",
+ "pplx-space-template-model",
+ "pplx-space-template-release-original",
+ "pplx-space-template-release-store",
+ "pplx-space-template-store",
+ "rstest",
  "serde",
  "sqlx",
  "thiserror 2.0.20",
@@ -5320,16 +5680,20 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-cluster-reconciler"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "futures-util",
+ "pplx-space-accounts",
  "pplx-space-cluster-trigger-queue",
- "pplx-space-common-core",
  "pplx-space-common-grpc",
  "pplx-space-db-test-fixtures",
  "pplx-space-metrics-emit",
  "pplx-space-node-api-client",
+ "pplx-space-node-model",
+ "pplx-space-node-registration-store",
+ "pplx-space-postgres-pool",
  "pplx-space-reconcile-metrics",
+ "pplx-space-sql-locator",
  "pplx-space-state-reconciliation",
  "pplx-space-test-env",
  "rstest",
@@ -5344,12 +5708,18 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-cluster-trigger-queue"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
- "pplx-space-common-core",
+ "pplx-space-accounts",
  "pplx-space-db-test-fixtures",
  "pplx-space-metrics-emit",
+ "pplx-space-node-model",
+ "pplx-space-node-test-fixtures",
  "pplx-space-observability",
+ "pplx-space-postgres-pool",
+ "pplx-space-rpc-contracts",
+ "pplx-space-sandbox-model",
+ "pplx-space-sql-locator",
  "pplx-space-state-reconciliation",
  "sqlx",
  "time",
@@ -5359,72 +5729,15 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-common-cli"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "pplx-space-observability",
  "tracing-subscriber",
 ]
 
 [[package]]
-name = "pplx-space-common-connection-admission"
-version = "0.8.1"
-dependencies = [
- "libc",
- "thiserror 2.0.20",
- "tokio",
- "tokio-stream",
- "tokio-util",
- "tonic",
- "tonic-health",
- "tracing",
-]
-
-[[package]]
-name = "pplx-space-common-core"
-version = "0.8.1"
-dependencies = [
- "aws-lc-rs",
- "base64 0.23.1",
- "insta",
- "k8s-openapi",
- "libc",
- "nix 0.31.3",
- "pplx-space-accounts",
- "pplx-space-auto-lifecycle",
- "pplx-space-btrfs",
- "pplx-space-byte-size",
- "pplx-space-cluster-id",
- "pplx-space-content-digest",
- "pplx-space-cpu-arch",
- "pplx-space-db-identity",
- "pplx-space-durations",
- "pplx-space-env-vars",
- "pplx-space-execution-spec",
- "pplx-space-guest-process",
- "pplx-space-job-id",
- "pplx-space-k8s-ids",
- "pplx-space-linux-ids",
- "pplx-space-net-common",
- "pplx-space-network-roles",
- "pplx-space-pii",
- "pplx-space-rpc-contracts",
- "pplx-space-semver",
- "pplx-space-sql-locator",
- "rusqlite",
- "serde",
- "serde_json",
- "sha2 0.11.0",
- "sqlx",
- "tempfile",
- "thiserror 2.0.20",
- "toml",
- "tracing",
- "uuid",
-]
-
-[[package]]
 name = "pplx-space-common-grpc"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "bytes",
  "futures-core",
@@ -5436,7 +5749,6 @@ dependencies = [
  "pplx-space-durations",
  "pplx-space-env-vars",
  "pplx-space-grpc-metrics",
- "pplx-space-guest-capability",
  "pplx-space-guest-status",
  "pplx-space-metrics-emit",
  "pplx-space-observability",
@@ -5458,42 +5770,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "pplx-space-common-grpc-lb"
-version = "0.8.1"
-dependencies = [
- "futures-util",
- "http 1.5.0",
- "k8s-openapi",
- "kube",
- "pplx-space-grpc-metrics",
- "pplx-space-observability",
- "thiserror 2.0.20",
- "tokio",
- "tokio-stream",
- "tonic",
- "tower",
- "tracing",
-]
-
-[[package]]
-name = "pplx-space-common-io"
-version = "0.8.1"
-dependencies = [
- "aead-stream",
- "aes-gcm",
- "libc",
- "pplx-space-stopwatch",
- "rand 0.10.2",
- "rustix",
- "tempfile",
- "thiserror 2.0.20",
- "tracing",
- "zstd",
-]
-
-[[package]]
 name = "pplx-space-common-jobs"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "async-trait",
  "pplx-space-job-id",
@@ -5513,12 +5791,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "pplx-space-common-lru-reaper"
-version = "0.8.1"
-
-[[package]]
 name = "pplx-space-common-proto-build"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "prost",
  "prost-types",
@@ -5527,36 +5801,56 @@ dependencies = [
 ]
 
 [[package]]
-name = "pplx-space-common-work-coalescer"
-version = "0.8.1"
+name = "pplx-space-connection-admission"
+version = "0.8.2"
 dependencies = [
- "dashmap",
+ "libc",
  "thiserror 2.0.20",
  "tokio",
+ "tokio-stream",
  "tokio-util",
+ "tonic",
+ "tonic-health",
  "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]
 name = "pplx-space-content-digest"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "serde",
  "thiserror 2.0.20",
+]
+
+[[package]]
+name = "pplx-space-content-hasher"
+version = "0.8.2"
+dependencies = [
+ "blake3",
+ "pplx-space-content-digest",
+ "sha2 0.11.0",
+]
+
+[[package]]
+name = "pplx-space-cpu-admission"
+version = "0.8.2"
+dependencies = [
+ "futures-util",
+ "thiserror 2.0.20",
+ "tokio",
 ]
 
 [[package]]
 name = "pplx-space-cpu-arch"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "serde",
  "thiserror 2.0.20",
 ]
 
 [[package]]
-name = "pplx-space-credential-injection-core"
-version = "0.8.1"
+name = "pplx-space-credential-injection"
+version = "0.8.2"
 dependencies = [
  "anyhow",
  "pplx-space-common-proto-build",
@@ -5569,12 +5863,18 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-credential-injection-store"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
- "pplx-space-common-core",
- "pplx-space-credential-injection-core",
+ "pplx-space-accounts",
+ "pplx-space-credential-injection",
  "pplx-space-db-test-fixtures",
+ "pplx-space-k8s-ids",
  "pplx-space-net-common",
+ "pplx-space-node-model",
+ "pplx-space-node-registration-store",
+ "pplx-space-postgres-pool",
+ "pplx-space-sandbox-model",
+ "pplx-space-sql-locator",
  "serde",
  "serde_json",
  "sqlx",
@@ -5585,7 +5885,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-credential-provider-client"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "pplx-space-common-grpc",
  "pplx-space-credential-provider-proto",
@@ -5594,7 +5894,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-credential-provider-proto"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "anyhow",
  "pplx-space-common-proto-build",
@@ -5609,15 +5909,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "pplx-space-credential-references"
+version = "0.8.2"
+dependencies = [
+ "hex",
+ "pplx-space-accounts",
+ "pplx-space-credential-injection",
+ "pplx-space-credential-injection-store",
+ "pplx-space-guest-process",
+ "pplx-space-postgres-pool",
+ "pplx-space-public-api",
+ "pplx-space-public-operation-store",
+ "serde",
+ "sha2 0.11.0",
+ "thiserror 2.0.20",
+ "uuid",
+]
+
+[[package]]
 name = "pplx-space-credmgr"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "aes-gcm",
  "async-trait",
  "aws-config",
  "aws-credential-types",
  "aws-runtime",
- "aws-sdk-acmpca",
  "aws-sdk-secretsmanager",
  "aws-sdk-sts",
  "aws-smithy-http-client",
@@ -5628,7 +5945,6 @@ dependencies = [
  "bytes",
  "dashmap",
  "futures-util",
- "hex",
  "http 1.5.0",
  "http-body 1.1.0",
  "http-body-util",
@@ -5640,30 +5956,54 @@ dependencies = [
  "kube",
  "lru 0.18.4",
  "nix 0.31.3",
- "pplx-space-common-core",
+ "pplx-space-accounts",
+ "pplx-space-accounts-store",
+ "pplx-space-artifact-model",
+ "pplx-space-auto-lifecycle",
+ "pplx-space-byok-model",
+ "pplx-space-byok-store",
  "pplx-space-common-grpc",
- "pplx-space-credential-injection-core",
+ "pplx-space-content-digest",
+ "pplx-space-credential-injection",
  "pplx-space-credential-injection-store",
  "pplx-space-credential-provider-client",
  "pplx-space-credmgr-client",
+ "pplx-space-credmgr-intermediate-ca",
  "pplx-space-db-test-fixtures",
+ "pplx-space-env-vars",
+ "pplx-space-execution-spec",
  "pplx-space-federated-grant-store",
  "pplx-space-federated-identity",
  "pplx-space-grpc-rate-limiter",
  "pplx-space-grpc-server",
+ "pplx-space-host-layout",
+ "pplx-space-k8s-ids",
  "pplx-space-k8s-node-id",
+ "pplx-space-keyed-lock",
  "pplx-space-kube-client",
  "pplx-space-local-health",
  "pplx-space-metrics-emit",
  "pplx-space-net-common",
+ "pplx-space-node-model",
  "pplx-space-node-registration-store",
  "pplx-space-observability",
  "pplx-space-postgres-pool",
  "pplx-space-rpc-auth",
+ "pplx-space-sandbox-model",
+ "pplx-space-sandbox-store",
  "pplx-space-service-lifecycle",
  "pplx-space-service-mutex",
+ "pplx-space-snapshot-model",
+ "pplx-space-snapshot-store",
  "pplx-space-sql-locator",
+ "pplx-space-storage-vend-store",
+ "pplx-space-subject-model",
+ "pplx-space-template-model",
+ "pplx-space-template-release-store",
+ "pplx-space-template-store",
  "pplx-space-test-env",
+ "pplx-space-test-hooks",
+ "pplx-space-token-review",
  "pplx-space-uds-peer-auth",
  "pplx-space-unix-socket-bind",
  "prost",
@@ -5673,7 +6013,6 @@ dependencies = [
  "rstest",
  "serde",
  "serde_json",
- "sha2 0.11.0",
  "sqlx",
  "subtle",
  "tempfile",
@@ -5694,13 +6033,14 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-credmgr-client"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "anyhow",
- "pplx-space-common-core",
  "pplx-space-common-grpc",
  "pplx-space-common-proto-build",
- "pplx-space-credential-injection-core",
+ "pplx-space-credential-injection",
+ "pplx-space-env-vars",
+ "pplx-space-host-layout",
  "pplx-space-rustls-provider",
  "pplx-space-test-env",
  "prost",
@@ -5716,13 +6056,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "pplx-space-credmgr-intermediate-ca"
+version = "0.8.2"
+dependencies = [
+ "async-trait",
+ "aws-config",
+ "aws-sdk-acmpca",
+ "base64 0.23.1",
+ "hex",
+ "jiff",
+ "pplx-space-credmgr-client",
+ "pplx-space-grpc-rate-limiter",
+ "rcgen",
+ "sha2 0.11.0",
+ "thiserror 2.0.20",
+ "tokio",
+ "tracing",
+ "x509-parser",
+]
+
+[[package]]
 name = "pplx-space-credmgr-svc"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "anyhow",
  "clap",
- "pplx-space-common-core",
  "pplx-space-credmgr",
+ "pplx-space-host-layout",
  "pplx-space-service-host",
  "pplx-space-service-lifecycle",
  "pplx-space-tokio-runtime",
@@ -5730,7 +6090,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-data-plane-server"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "aws-lc-rs",
  "axum",
@@ -5748,23 +6108,35 @@ dependencies = [
  "hyper-util",
  "insta",
  "multer",
+ "pplx-space-accounts",
  "pplx-space-api-route",
  "pplx-space-bearer-token",
- "pplx-space-common-core",
+ "pplx-space-cluster-id",
  "pplx-space-common-grpc",
+ "pplx-space-durations",
+ "pplx-space-env-vars",
  "pplx-space-feature-flags",
  "pplx-space-grpc-server",
+ "pplx-space-guest-capability",
  "pplx-space-guest-process",
  "pplx-space-http-server",
  "pplx-space-ingress-admission",
+ "pplx-space-k8s-ids",
+ "pplx-space-keyed-lock",
  "pplx-space-metrics-emit",
  "pplx-space-native-files",
  "pplx-space-net-gateway-client",
+ "pplx-space-network-roles",
  "pplx-space-node-api-client",
+ "pplx-space-node-disk-admission",
+ "pplx-space-node-model",
  "pplx-space-observability",
  "pplx-space-public-api",
  "pplx-space-public-api-http",
+ "pplx-space-rpc-contracts",
+ "pplx-space-rpc-status-protocol",
  "pplx-space-sandbox-grpc",
+ "pplx-space-sandbox-model",
  "pplx-space-sbx-mgr-client",
  "pplx-space-service-lifecycle",
  "pplx-space-test-env",
@@ -5791,8 +6163,64 @@ dependencies = [
 ]
 
 [[package]]
+name = "pplx-space-data-plane-session-store"
+version = "0.8.2"
+dependencies = [
+ "pplx-space-accounts",
+ "pplx-space-db-test-fixtures",
+ "pplx-space-k8s-ids",
+ "pplx-space-node-test-fixtures",
+ "pplx-space-postgres-pool",
+ "pplx-space-sandbox-model",
+ "pplx-space-sql-locator",
+ "pplx-space-test-env",
+ "serde_json",
+ "sqlx",
+ "time",
+ "tokio",
+]
+
+[[package]]
+name = "pplx-space-data-plane-sessions"
+version = "0.8.2"
+dependencies = [
+ "futures-util",
+ "hex",
+ "pplx-space-accounts",
+ "pplx-space-accounts-store",
+ "pplx-space-auto-lifecycle",
+ "pplx-space-data-plane-session-store",
+ "pplx-space-db-test-fixtures",
+ "pplx-space-execution-spec",
+ "pplx-space-guest-process",
+ "pplx-space-node-model",
+ "pplx-space-observability",
+ "pplx-space-postgres-pool",
+ "pplx-space-public-api",
+ "pplx-space-public-api-http",
+ "pplx-space-public-operation-engine",
+ "pplx-space-public-operation-store",
+ "pplx-space-public-operation-test-fixtures",
+ "pplx-space-sandbox-model",
+ "pplx-space-sandbox-store",
+ "pplx-space-sql-locator",
+ "pplx-space-test-env",
+ "rand 0.10.2",
+ "serde",
+ "serde_json",
+ "sha2 0.11.0",
+ "sqlx",
+ "thiserror 2.0.20",
+ "time",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
 name = "pplx-space-data-plane-svc"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "anyhow",
  "clap",
@@ -5806,18 +6234,22 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-db-identity"
-version = "0.8.1"
+version = "0.8.2"
 
 [[package]]
 name = "pplx-space-db-migrate"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "bcrypt",
  "clap",
- "pplx-space-common-core",
+ "hex",
+ "pplx-space-accounts",
+ "pplx-space-accounts-store",
  "pplx-space-common-jobs",
  "pplx-space-db-test-fixtures",
+ "pplx-space-host-layout",
  "pplx-space-migration-checksums",
+ "pplx-space-node-runtime-manager-store",
  "pplx-space-sbx-mgr-store",
  "pplx-space-sql-locator",
  "pplx-space-sqlite",
@@ -5835,7 +6267,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-db-migrator"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "anyhow",
  "clap",
@@ -5846,10 +6278,16 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-db-test-fixtures"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
- "pplx-space-common-core",
+ "pplx-space-accounts",
+ "pplx-space-env-vars",
+ "pplx-space-sandbox-model",
+ "pplx-space-snapshot-model",
+ "pplx-space-sql-locator",
  "pplx-space-test-env",
+ "serde",
+ "serde_json",
  "sqlx",
  "tempfile",
  "testcontainers",
@@ -5861,7 +6299,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-dependency-drain"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "libc",
  "nix 0.31.3",
@@ -5870,8 +6308,60 @@ dependencies = [
 ]
 
 [[package]]
+name = "pplx-space-direct-coordinator"
+version = "0.8.2"
+dependencies = [
+ "pplx-space-accounts",
+ "pplx-space-db-test-fixtures",
+ "pplx-space-direct-store",
+ "pplx-space-node-model",
+ "pplx-space-node-registration-store",
+ "pplx-space-postgres-pool",
+ "pplx-space-sql-locator",
+ "serde_json",
+ "sqlx",
+ "time",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "pplx-space-direct-store"
+version = "0.8.2"
+dependencies = [
+ "pplx-space-accounts",
+ "pplx-space-db-test-fixtures",
+ "pplx-space-node-model",
+ "pplx-space-postgres-pool",
+ "pplx-space-sandbox-model",
+ "pplx-space-sql-locator",
+ "serde_json",
+ "sqlx",
+ "time",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "pplx-space-disk-headroom"
+version = "0.8.2"
+dependencies = [
+ "pplx-space-host-linux",
+ "rstest",
+ "thiserror 2.0.20",
+]
+
+[[package]]
+name = "pplx-space-domain-name"
+version = "0.8.2"
+dependencies = [
+ "serde",
+ "thiserror 2.0.20",
+]
+
+[[package]]
 name = "pplx-space-durations"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "serde",
  "thiserror 2.0.20",
@@ -5879,12 +6369,13 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-ecw-credential"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "base64 0.23.1",
  "hex",
  "hmac",
- "pplx-space-common-core",
+ "pplx-space-env-vars",
+ "pplx-space-sandbox-model",
  "pplx-space-test-env",
  "sha2 0.11.0",
  "subtle",
@@ -5892,24 +6383,41 @@ dependencies = [
 ]
 
 [[package]]
+name = "pplx-space-env-map"
+version = "0.8.2"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 2.0.20",
+]
+
+[[package]]
 name = "pplx-space-env-vars"
-version = "0.8.1"
+version = "0.8.2"
 
 [[package]]
 name = "pplx-space-events"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
- "pplx-space-common-core",
+ "pplx-space-cluster-id",
+ "pplx-space-content-digest",
+ "pplx-space-cpu-arch",
+ "pplx-space-execution-spec",
+ "pplx-space-sandbox-model",
  "tracing",
  "tracing-subscriber",
 ]
 
 [[package]]
 name = "pplx-space-execution-catalog"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
- "pplx-space-common-core",
+ "pplx-space-content-digest",
+ "pplx-space-cpu-arch",
  "pplx-space-execution-common",
+ "pplx-space-execution-spec",
+ "pplx-space-fs-verity",
+ "pplx-space-template-model",
  "semver",
  "serde",
  "serde_json",
@@ -5921,12 +6429,14 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-execution-common"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "anyhow",
  "aws-lc-rs",
- "pplx-space-common-core",
  "pplx-space-common-proto-build",
+ "pplx-space-content-digest",
+ "pplx-space-cpu-arch",
+ "pplx-space-execution-spec",
  "prost",
  "serde",
  "serde_json",
@@ -5937,12 +6447,12 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-execution-spec"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "pplx-space-byte-size",
  "pplx-space-content-digest",
  "pplx-space-cpu-arch",
- "pplx-space-k8s-ids",
+ "pplx-space-host-cpu",
  "serde",
  "serde_json",
  "thiserror 2.0.20",
@@ -5950,7 +6460,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-feature-flags"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "async-trait",
  "eppo",
@@ -5970,9 +6480,12 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-federated-grant-store"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
- "pplx-space-common-core",
+ "pplx-space-accounts",
+ "pplx-space-postgres-pool",
+ "pplx-space-sandbox-model",
+ "pplx-space-sql-locator",
  "sqlx",
  "thiserror 2.0.20",
  "time",
@@ -5981,23 +6494,140 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-federated-identity"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
- "pplx-space-common-core",
+ "pplx-space-accounts",
  "serde_json",
  "thiserror 2.0.20",
 ]
 
 [[package]]
+name = "pplx-space-federated-identity-resolver"
+version = "0.8.2"
+dependencies = [
+ "axum",
+ "futures-util",
+ "pplx-space-accounts",
+ "pplx-space-accounts-store",
+ "pplx-space-db-test-fixtures",
+ "pplx-space-federated-grant-store",
+ "pplx-space-federated-identity",
+ "pplx-space-postgres-pool",
+ "pplx-space-sandbox-model",
+ "pplx-space-sandbox-store",
+ "pplx-space-sql-locator",
+ "pplx-space-test-env",
+ "sqlx",
+ "thiserror 2.0.20",
+ "time",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "pplx-space-firecracker-api"
+version = "0.8.2"
+dependencies = [
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.20",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "pplx-space-firewall-rules-model"
+version = "0.8.2"
+dependencies = [
+ "pplx-space-env-vars",
+ "serde",
+ "thiserror 2.0.20",
+ "tracing",
+]
+
+[[package]]
+name = "pplx-space-firewall-rules-protocol"
+version = "0.8.2"
+dependencies = [
+ "pplx-space-firewall-rules-model",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.20",
+]
+
+[[package]]
+name = "pplx-space-firewall-rules-store"
+version = "0.8.2"
+dependencies = [
+ "jiff",
+ "pplx-space-accounts",
+ "pplx-space-cluster-trigger-queue",
+ "pplx-space-db-test-fixtures",
+ "pplx-space-firewall-rules-model",
+ "pplx-space-firewall-rules-protocol",
+ "pplx-space-node-model",
+ "pplx-space-node-status-store",
+ "pplx-space-node-test-fixtures",
+ "pplx-space-postgres-pool",
+ "pplx-space-rollout-queue",
+ "pplx-space-sql-locator",
+ "pplx-space-state-reconciliation",
+ "pplx-space-test-env",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "thiserror 2.0.20",
+ "time",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "pplx-space-fs-verity"
+version = "0.8.2"
+dependencies = [
+ "libc",
+ "pplx-space-content-digest",
+ "pplx-space-test-env",
+ "serde",
+ "sha2 0.11.0",
+ "tempfile",
+ "thiserror 2.0.20",
+]
+
+[[package]]
+name = "pplx-space-grpc-lb"
+version = "0.8.2"
+dependencies = [
+ "futures-util",
+ "http 1.5.0",
+ "k8s-openapi",
+ "kube",
+ "pplx-space-grpc-metrics",
+ "pplx-space-observability",
+ "thiserror 2.0.20",
+ "tokio",
+ "tokio-stream",
+ "tonic",
+ "tower",
+ "tracing",
+]
+
+[[package]]
 name = "pplx-space-grpc-metrics"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "pplx-space-metrics-emit",
+ "pplx-space-observability",
 ]
 
 [[package]]
 name = "pplx-space-grpc-rate-limiter"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "bytes",
  "http 1.5.0",
@@ -6014,16 +6644,19 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-grpc-server"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
+ "futures-core",
  "http 1.5.0",
  "pplx-space-common-grpc",
  "pplx-space-observability",
  "pplx-space-request-id",
  "pplx-space-uds-peer-auth",
  "serde_json",
+ "tempfile",
  "tokio",
  "tokio-stream",
+ "tokio-util",
  "tonic",
  "tonic-health",
  "tonic-prost",
@@ -6035,7 +6668,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-guest-capability"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "thiserror 2.0.20",
  "tonic",
@@ -6043,23 +6676,64 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-guest-process"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "pplx-space-durations",
+ "pplx-space-env-map",
  "pplx-space-guest-status",
+ "pplx-space-idempotency-key",
  "serde",
- "serde_json",
  "thiserror 2.0.20",
  "uuid",
 ]
 
 [[package]]
 name = "pplx-space-guest-status"
-version = "0.8.1"
+version = "0.8.2"
+
+[[package]]
+name = "pplx-space-host-command"
+version = "0.8.2"
+dependencies = [
+ "libc",
+ "nix 0.31.3",
+ "rustix",
+ "tempfile",
+ "thiserror 2.0.20",
+ "tokio",
+ "tokio-util",
+ "tracing",
+]
+
+[[package]]
+name = "pplx-space-host-cpu"
+version = "0.8.2"
+dependencies = [
+ "pplx-space-k8s-ids",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.20",
+]
+
+[[package]]
+name = "pplx-space-host-layout"
+version = "0.8.2"
+dependencies = [
+ "pplx-space-linux-ids",
+ "uuid",
+]
+
+[[package]]
+name = "pplx-space-host-linux"
+version = "0.8.2"
+dependencies = [
+ "libc",
+ "nix 0.31.3",
+]
 
 [[package]]
 name = "pplx-space-http-server"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "axum",
  "http 1.5.0",
@@ -6072,58 +6746,105 @@ dependencies = [
 ]
 
 [[package]]
-name = "pplx-space-ingress-admission"
-version = "0.8.1"
+name = "pplx-space-idempotency-key"
+version = "0.8.2"
 dependencies = [
- "pplx-space-common-core",
+ "serde",
+ "thiserror 2.0.20",
+ "uuid",
+]
+
+[[package]]
+name = "pplx-space-ingress-admission"
+version = "0.8.2"
+dependencies = [
  "pplx-space-metrics-emit",
+ "pplx-space-sandbox-model",
  "tonic",
 ]
 
 [[package]]
 name = "pplx-space-internal-api-server"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "futures-util",
  "hex",
  "insta",
  "k8s-openapi",
  "kube",
+ "pplx-space-accounts",
+ "pplx-space-accounts-store",
  "pplx-space-api-route",
+ "pplx-space-artifact-model",
+ "pplx-space-auto-lifecycle",
  "pplx-space-auto-lifecycle-receipt",
+ "pplx-space-byte-size",
  "pplx-space-cluster-pool",
  "pplx-space-cluster-trigger-queue",
- "pplx-space-common-core",
  "pplx-space-common-grpc",
+ "pplx-space-content-digest",
+ "pplx-space-cpu-arch",
+ "pplx-space-data-plane-session-store",
  "pplx-space-db-test-fixtures",
+ "pplx-space-direct-coordinator",
+ "pplx-space-direct-store",
+ "pplx-space-durations",
  "pplx-space-ecw-credential",
  "pplx-space-env-vars",
  "pplx-space-events",
+ "pplx-space-execution-catalog",
  "pplx-space-execution-common",
+ "pplx-space-execution-spec",
+ "pplx-space-firewall-rules-model",
+ "pplx-space-firewall-rules-protocol",
+ "pplx-space-firewall-rules-store",
  "pplx-space-grpc-server",
  "pplx-space-ingress-admission",
+ "pplx-space-k8s-ids",
  "pplx-space-metrics-emit",
  "pplx-space-net-common",
+ "pplx-space-network-roles",
  "pplx-space-node-api-client",
  "pplx-space-node-api-sim",
+ "pplx-space-node-execution-inventory-store",
+ "pplx-space-node-id-file",
  "pplx-space-node-mgr-client",
+ "pplx-space-node-model",
+ "pplx-space-node-registration-store",
+ "pplx-space-node-status-store",
+ "pplx-space-node-template-inventory-store",
+ "pplx-space-node-test-fixtures",
  "pplx-space-observability",
+ "pplx-space-policy-authority",
  "pplx-space-postgres-pool",
  "pplx-space-public-api",
+ "pplx-space-public-operation-store",
  "pplx-space-reconcile-metrics",
  "pplx-space-rpc-auth",
+ "pplx-space-rpc-status-protocol",
  "pplx-space-runtime-environment-catalog-store",
  "pplx-space-runtime-environment-policy-store",
  "pplx-space-sandbox-grpc",
  "pplx-space-sandbox-metrics",
+ "pplx-space-sandbox-model",
  "pplx-space-sandbox-portability",
  "pplx-space-sandbox-quarantine-store",
  "pplx-space-sandbox-residency",
  "pplx-space-sandbox-store",
+ "pplx-space-sandbox-teardown",
+ "pplx-space-sandbox-test-fixtures",
  "pplx-space-sbx-mgr-client",
+ "pplx-space-semver",
+ "pplx-space-snapshot-model",
  "pplx-space-snapshot-store",
+ "pplx-space-snapshot-test-fixtures",
+ "pplx-space-sql-locator",
  "pplx-space-state-reconciliation",
  "pplx-space-template-mgr-client",
+ "pplx-space-template-model",
+ "pplx-space-template-release-store",
+ "pplx-space-template-store",
+ "pplx-space-template-test-fixtures",
  "pplx-space-test-env",
  "prost",
  "prost-types",
@@ -6147,7 +6868,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-internal-api-svc"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "anyhow",
  "clap",
@@ -6159,36 +6880,55 @@ dependencies = [
 ]
 
 [[package]]
-name = "pplx-space-job-id"
-version = "0.8.1"
+name = "pplx-space-ip-cidr"
+version = "0.8.2"
 dependencies = [
+ "serde",
+ "thiserror 2.0.20",
+]
+
+[[package]]
+name = "pplx-space-job-id"
+version = "0.8.2"
+dependencies = [
+ "pplx-space-sql-codec",
+ "pplx-space-uuid-id",
  "rusqlite",
  "serde",
- "sqlx",
- "thiserror 2.0.20",
  "uuid",
 ]
 
 [[package]]
 name = "pplx-space-k8s-ids"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
+ "pplx-space-sql-codec",
  "serde",
- "sqlx",
  "thiserror 2.0.20",
 ]
 
 [[package]]
 name = "pplx-space-k8s-node-id"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
- "pplx-space-common-core",
+ "pplx-space-accounts",
+ "pplx-space-k8s-ids",
+ "pplx-space-node-model",
  "uuid",
 ]
 
 [[package]]
+name = "pplx-space-keyed-lock"
+version = "0.8.2"
+dependencies = [
+ "dashmap",
+ "futures-util",
+ "tokio",
+]
+
+[[package]]
 name = "pplx-space-kube-client"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "http 1.5.0",
  "http-body 1.1.0",
@@ -6207,8 +6947,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "pplx-space-kube-leader-election"
+version = "0.8.2"
+dependencies = [
+ "k8s-openapi",
+ "kube",
+ "pplx-space-durations",
+ "pplx-space-env-vars",
+ "pplx-space-test-env",
+ "serde_json",
+ "thiserror 2.0.20",
+ "tokio",
+ "tokio-util",
+ "tracing",
+]
+
+[[package]]
 name = "pplx-space-linux-ids"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "serde",
  "thiserror 2.0.20",
@@ -6216,7 +6972,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-local-health"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "pplx-space-common-grpc",
  "pplx-space-grpc-server",
@@ -6232,18 +6988,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "pplx-space-lru-reaper"
+version = "0.8.2"
+
+[[package]]
 name = "pplx-space-metrics-emit"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "pplx-space-observability",
 ]
 
 [[package]]
 name = "pplx-space-metrics-workload"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "pplx-space-api",
- "pplx-space-common-core",
+ "pplx-space-cluster-id",
  "pplx-space-node-mgr",
  "pplx-space-observability",
  "pplx-space-sandbox-metrics",
@@ -6254,7 +7014,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-migration-checksums"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "hex",
  "pplx-space-db-test-fixtures",
@@ -6268,7 +7028,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-mock-branching-key-provider-svc"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "anyhow",
  "clap",
@@ -6283,49 +7043,62 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-native-files"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "base64 0.23.1",
+ "futures-util",
  "hex",
  "http 1.5.0",
- "pplx-space-common-core",
  "pplx-space-common-grpc",
  "pplx-space-guest-process",
  "pplx-space-public-api",
  "pplx-space-public-api-http",
+ "pplx-space-rpc-status-protocol",
+ "pplx-space-sandbox-model",
  "pplx-space-sbx-mgr-protocol",
  "prost-types",
  "sha2 0.11.0",
  "thiserror 2.0.20",
  "time",
+ "tokio",
  "tonic",
  "tracing",
 ]
 
 [[package]]
 name = "pplx-space-net-common"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "anyhow",
  "hex",
  "http 1.5.0",
- "libc",
- "nix 0.31.3",
  "pplx-space-common-proto-build",
+ "pplx-space-domain-name",
+ "pplx-space-ip-cidr",
  "prost",
+ "rstest",
  "serde",
  "serde_json",
  "sha2 0.11.0",
- "socket2",
  "thiserror 2.0.20",
- "tokio",
  "tonic-prost-build",
  "uuid",
 ]
 
 [[package]]
+name = "pplx-space-net-egress-profiles"
+version = "0.8.2"
+dependencies = [
+ "pplx-space-net-common",
+ "rstest",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.20",
+]
+
+[[package]]
 name = "pplx-space-net-gateway"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "arc-swap",
  "aws-lc-rs",
@@ -6342,25 +7115,34 @@ dependencies = [
  "jiff",
  "libc",
  "lru 0.18.4",
- "metrics",
  "nix 0.31.3",
  "parking_lot",
+ "pplx-space-accounts",
  "pplx-space-api-route",
- "pplx-space-common-connection-admission",
- "pplx-space-common-core",
+ "pplx-space-cluster-id",
  "pplx-space-common-grpc",
- "pplx-space-credential-injection-core",
+ "pplx-space-connection-admission",
+ "pplx-space-credential-injection",
  "pplx-space-credmgr-client",
+ "pplx-space-env-vars",
  "pplx-space-events",
  "pplx-space-grpc-rate-limiter",
  "pplx-space-grpc-server",
+ "pplx-space-host-layout",
+ "pplx-space-k8s-ids",
  "pplx-space-metrics-emit",
  "pplx-space-net-common",
  "pplx-space-net-gateway-client",
+ "pplx-space-net-gateway-reserved-dns",
+ "pplx-space-network-roles",
+ "pplx-space-node-model",
  "pplx-space-observability",
  "pplx-space-sandbox-grpc",
  "pplx-space-sandbox-metrics",
- "pplx-space-spaced-common",
+ "pplx-space-sandbox-model",
+ "pplx-space-spaced-client",
+ "pplx-space-spaced-protocol",
+ "pplx-space-stream-relay",
  "pplx-space-test-env",
  "pplx-space-uds-peer-auth",
  "pplx-space-unix-socket-bind",
@@ -6388,19 +7170,24 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-net-gateway-bench"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "anyhow",
  "aws-lc-rs",
  "clap",
  "jiff",
  "pplx-space-api-route",
- "pplx-space-common-core",
- "pplx-space-credential-injection-core",
+ "pplx-space-cluster-id",
+ "pplx-space-credential-injection",
+ "pplx-space-host-layout",
  "pplx-space-net-common",
  "pplx-space-net-gateway",
  "pplx-space-net-gateway-client",
- "pplx-space-spaced-common",
+ "pplx-space-network-roles",
+ "pplx-space-node-model",
+ "pplx-space-sandbox-model",
+ "pplx-space-spaced-client",
+ "pplx-space-spaced-protocol",
  "rcgen",
  "serde",
  "serde_json",
@@ -6417,14 +7204,15 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-net-gateway-client"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "nix 0.31.3",
- "pplx-space-common-core",
  "pplx-space-common-grpc",
+ "pplx-space-host-layout",
  "pplx-space-net-common",
  "pplx-space-net-gateway-protocol",
  "pplx-space-test-env",
+ "pplx-space-transparent-proxy-socket",
  "tempfile",
  "thiserror 2.0.20",
  "tokio",
@@ -6433,7 +7221,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-net-gateway-protocol"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "anyhow",
  "pplx-space-common-proto-build",
@@ -6445,23 +7233,60 @@ dependencies = [
 ]
 
 [[package]]
+name = "pplx-space-net-gateway-reserved-dns"
+version = "0.8.2"
+dependencies = [
+ "futures-util",
+ "hickory-resolver",
+ "metrics",
+ "parking_lot",
+ "pplx-space-metrics-emit",
+ "pplx-space-net-common",
+ "pplx-space-observability",
+ "pplx-space-transparent-proxy-socket",
+ "rcgen",
+ "rustls",
+ "thiserror 2.0.20",
+ "tokio",
+ "tokio-rustls",
+ "tokio-util",
+ "tracing",
+]
+
+[[package]]
 name = "pplx-space-net-gateway-svc"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "anyhow",
  "clap",
- "pplx-space-common-core",
  "pplx-space-net-common",
  "pplx-space-net-gateway",
+ "pplx-space-node-model",
  "pplx-space-observability",
+ "pplx-space-sandbox-model",
  "pplx-space-service-host",
  "pplx-space-service-lifecycle",
  "tokio",
 ]
 
 [[package]]
+name = "pplx-space-netns"
+version = "0.8.2"
+dependencies = [
+ "futures-util",
+ "libc",
+ "nix 0.31.3",
+ "pplx-space-host-command",
+ "pplx-space-test-env",
+ "rtnetlink",
+ "tempfile",
+ "thiserror 2.0.20",
+ "tokio",
+]
+
+[[package]]
 name = "pplx-space-network-roles"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "serde",
  "thiserror 2.0.20",
@@ -6469,7 +7294,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-node-api-client"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "anyhow",
  "bytes",
@@ -6477,15 +7302,17 @@ dependencies = [
  "hyper-util",
  "pplx-space-bearer-token",
  "pplx-space-build-mgr-client",
- "pplx-space-common-core",
  "pplx-space-common-grpc",
- "pplx-space-common-grpc-lb",
  "pplx-space-common-proto-build",
  "pplx-space-execution-common",
+ "pplx-space-grpc-lb",
+ "pplx-space-host-layout",
  "pplx-space-net-common",
  "pplx-space-net-gateway-client",
  "pplx-space-node-mgr-client",
  "pplx-space-observability",
+ "pplx-space-rpc-contracts",
+ "pplx-space-sandbox-model",
  "pplx-space-sbx-mgr-client",
  "pplx-space-template-mgr-client",
  "pplx-space-test-env",
@@ -6508,7 +7335,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-node-api-server"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "axum",
  "bytes",
@@ -6516,26 +7343,36 @@ dependencies = [
  "futures-util",
  "http 1.5.0",
  "http-body 1.1.0",
+ "http-body-util",
  "hyper-util",
  "kube",
+ "pplx-space-accounts",
  "pplx-space-api-route",
  "pplx-space-bearer-token",
  "pplx-space-build-mgr-client",
- "pplx-space-common-core",
  "pplx-space-common-grpc",
+ "pplx-space-env-vars",
  "pplx-space-grpc-metrics",
  "pplx-space-grpc-server",
+ "pplx-space-host-layout",
+ "pplx-space-k8s-ids",
  "pplx-space-k8s-node-id",
  "pplx-space-metrics-emit",
  "pplx-space-net-common",
  "pplx-space-net-gateway-client",
+ "pplx-space-network-roles",
  "pplx-space-node-api-client",
+ "pplx-space-node-id-file",
  "pplx-space-node-mgr-client",
+ "pplx-space-node-model",
  "pplx-space-rpc-auth",
+ "pplx-space-rpc-contracts",
  "pplx-space-sandbox-grpc",
+ "pplx-space-sandbox-model",
  "pplx-space-sbx-mgr-client",
  "pplx-space-service-lifecycle",
  "pplx-space-template-mgr-client",
+ "pplx-space-template-model",
  "pplx-space-test-env",
  "pplx-space-unix-socket-bind",
  "prost",
@@ -6545,7 +7382,6 @@ dependencies = [
  "socket2",
  "tempfile",
  "thiserror 2.0.20",
- "time",
  "tokio",
  "tokio-stream",
  "tokio-util",
@@ -6559,20 +7395,31 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-node-api-sim"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
- "anyhow",
  "async-trait",
+ "futures-util",
+ "http 1.5.0",
+ "http-body-util",
+ "hyper",
  "jiff",
+ "pplx-space-accounts",
  "pplx-space-api-route",
- "pplx-space-common-core",
+ "pplx-space-auto-lifecycle",
+ "pplx-space-bearer-token",
  "pplx-space-grpc-server",
+ "pplx-space-guest-process",
  "pplx-space-k8s-node-id",
  "pplx-space-net-gateway-client",
  "pplx-space-node-api-client",
  "pplx-space-node-mgr-client",
+ "pplx-space-node-model",
+ "pplx-space-policy-authority",
+ "pplx-space-rpc-contracts",
  "pplx-space-sbx-mgr-client",
+ "pplx-space-snapshot-model",
  "pplx-space-template-mgr-client",
+ "pplx-space-test-env",
  "prost",
  "prost-types",
  "serde",
@@ -6584,13 +7431,14 @@ dependencies = [
  "tokio-util",
  "tonic",
  "tonic-health",
+ "tower",
  "tracing",
  "uuid",
 ]
 
 [[package]]
 name = "pplx-space-node-api-svc"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "anyhow",
  "clap",
@@ -6602,42 +7450,66 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-node-ctl-cli"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "anyhow",
  "clap",
  "comfy-table",
- "hyper-util",
  "jiff",
- "pplx-space-common-core",
+ "pplx-space-common-grpc",
+ "pplx-space-durations",
+ "pplx-space-host-layout",
  "pplx-space-node-api-client",
  "serde",
  "serde_json",
  "tokio",
  "tonic",
- "tower",
 ]
 
 [[package]]
 name = "pplx-space-node-ctl-client"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "anyhow",
- "hyper-util",
- "pplx-space-common-core",
  "pplx-space-common-grpc",
  "pplx-space-common-proto-build",
+ "pplx-space-host-layout",
  "prost",
  "tokio",
  "tonic",
  "tonic-prost",
  "tonic-prost-build",
- "tower",
+]
+
+[[package]]
+name = "pplx-space-node-ctl-kubernetes"
+version = "0.8.2"
+dependencies = [
+ "futures-util",
+ "k8s-openapi",
+ "kube",
+ "pplx-space-common-grpc",
+ "pplx-space-content-digest",
+ "pplx-space-execution-catalog",
+ "pplx-space-execution-common",
+ "pplx-space-execution-spec",
+ "pplx-space-kube-client",
+ "pplx-space-metrics-emit",
+ "pplx-space-node-mgr-client",
+ "pplx-space-sandbox-pod",
+ "pplx-space-template-mgr-client",
+ "pplx-space-template-model",
+ "serde_json",
+ "thiserror 2.0.20",
+ "tokio",
+ "tokio-util",
+ "tonic",
+ "tracing",
 ]
 
 [[package]]
 name = "pplx-space-node-ctl-server"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "anyhow",
  "bytes",
@@ -6646,39 +7518,49 @@ dependencies = [
  "http 1.5.0",
  "http-body 1.1.0",
  "insta",
- "k8s-openapi",
- "kube",
+ "libc",
+ "pplx-space-accounts",
  "pplx-space-bearer-token",
- "pplx-space-common-core",
  "pplx-space-common-grpc",
+ "pplx-space-content-digest",
+ "pplx-space-cpu-arch",
+ "pplx-space-env-vars",
+ "pplx-space-execution-catalog",
  "pplx-space-execution-common",
+ "pplx-space-execution-spec",
  "pplx-space-grpc-metrics",
  "pplx-space-grpc-rate-limiter",
  "pplx-space-grpc-server",
- "pplx-space-kube-client",
+ "pplx-space-host-layout",
  "pplx-space-local-health",
  "pplx-space-metrics-emit",
  "pplx-space-net-common",
  "pplx-space-node-api-client",
+ "pplx-space-node-ctl-kubernetes",
+ "pplx-space-node-ctl-store",
  "pplx-space-node-mgr-client",
- "pplx-space-node-runtime-core",
  "pplx-space-node-runtime-manager-client",
  "pplx-space-observability",
+ "pplx-space-policy-authority",
  "pplx-space-reconcile-metrics",
+ "pplx-space-rpc-contracts",
+ "pplx-space-rpc-status-protocol",
+ "pplx-space-sandbox-model",
  "pplx-space-sbx-mgr-client",
+ "pplx-space-semver",
  "pplx-space-service-lifecycle",
  "pplx-space-service-mutex",
- "pplx-space-sqlite",
  "pplx-space-state-reconciliation",
  "pplx-space-template-mgr-client",
+ "pplx-space-template-model",
+ "pplx-space-test-env",
+ "pplx-space-test-hooks",
  "pplx-space-uds-peer-auth",
  "pplx-space-unix-socket-bind",
  "prost-types",
  "rand 0.10.2",
  "rusqlite",
  "serde",
- "serde_json",
- "sqlx",
  "tempfile",
  "thiserror 2.0.20",
  "tokio",
@@ -6691,14 +7573,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "pplx-space-node-ctl-store"
+version = "0.8.2"
+dependencies = [
+ "pplx-space-sql-locator",
+ "pplx-space-sqlite",
+ "ref-cast",
+ "rusqlite",
+ "sqlx",
+ "tempfile",
+ "thiserror 2.0.20",
+ "tokio",
+]
+
+[[package]]
 name = "pplx-space-node-ctl-svc"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "anyhow",
  "clap",
  "hyper-util",
  "nix 0.31.3",
- "pplx-space-common-core",
+ "pplx-space-host-layout",
  "pplx-space-node-ctl-server",
  "pplx-space-service-host",
  "pplx-space-service-lifecycle",
@@ -6711,49 +7607,149 @@ dependencies = [
 ]
 
 [[package]]
+name = "pplx-space-node-disk-admission"
+version = "0.8.2"
+dependencies = [
+ "pplx-space-btrfs",
+ "pplx-space-host-layout",
+ "pplx-space-host-linux",
+ "pplx-space-test-hooks",
+ "thiserror 2.0.20",
+]
+
+[[package]]
+name = "pplx-space-node-drain"
+version = "0.8.2"
+dependencies = [
+ "pplx-space-sql-codec",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.20",
+]
+
+[[package]]
+name = "pplx-space-node-execution-inventory-store"
+version = "0.8.2"
+dependencies = [
+ "pplx-space-accounts",
+ "pplx-space-db-test-fixtures",
+ "pplx-space-node-test-fixtures",
+ "pplx-space-postgres-pool",
+ "pplx-space-sql-locator",
+ "pplx-space-test-env",
+ "serde",
+ "sqlx",
+ "time",
+ "tokio",
+]
+
+[[package]]
+name = "pplx-space-node-group-store"
+version = "0.8.2"
+dependencies = [
+ "pplx-space-accounts",
+ "pplx-space-db-test-fixtures",
+ "pplx-space-node-model",
+ "pplx-space-postgres-pool",
+ "pplx-space-sql-locator",
+ "pplx-space-template-model",
+ "sqlx",
+ "time",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "pplx-space-node-id-file"
+version = "0.8.2"
+dependencies = [
+ "pplx-space-accounts",
+ "pplx-space-atomic-file",
+ "tempfile",
+ "thiserror 2.0.20",
+ "uuid",
+]
+
+[[package]]
 name = "pplx-space-node-mgr"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "arc-swap",
- "crc",
  "dashmap",
  "futures-util",
  "h2",
+ "hex",
  "hyper",
  "hyper-util",
  "insta",
  "jiff",
+ "k8s-openapi",
  "libc",
  "nix 0.31.3",
- "pplx-space-common-core",
+ "pplx-space-accounts",
+ "pplx-space-artifact-model",
+ "pplx-space-atomic-file",
+ "pplx-space-aws-imds",
+ "pplx-space-block-device",
+ "pplx-space-btrfs",
+ "pplx-space-cgroup-v2",
  "pplx-space-common-grpc",
- "pplx-space-common-io",
+ "pplx-space-content-digest",
+ "pplx-space-cpu-arch",
  "pplx-space-credmgr-client",
+ "pplx-space-db-test-fixtures",
+ "pplx-space-env-vars",
  "pplx-space-events",
  "pplx-space-execution-common",
+ "pplx-space-execution-spec",
+ "pplx-space-firewall-rules-model",
+ "pplx-space-firewall-rules-protocol",
+ "pplx-space-firewall-rules-store",
  "pplx-space-grpc-metrics",
  "pplx-space-grpc-rate-limiter",
  "pplx-space-grpc-server",
+ "pplx-space-host-command",
+ "pplx-space-host-layout",
+ "pplx-space-host-linux",
+ "pplx-space-internal-api-server",
+ "pplx-space-linux-ids",
  "pplx-space-local-health",
  "pplx-space-metrics-emit",
  "pplx-space-net-common",
+ "pplx-space-netns",
  "pplx-space-node-ctl-client",
+ "pplx-space-node-ctl-server",
+ "pplx-space-node-disk-admission",
  "pplx-space-node-mgr-client",
+ "pplx-space-node-mgr-store",
+ "pplx-space-node-model",
+ "pplx-space-node-registration-store",
  "pplx-space-node-runtime-core",
+ "pplx-space-node-status-store",
+ "pplx-space-nofollow-fs",
  "pplx-space-observability",
+ "pplx-space-postgres-pool",
+ "pplx-space-procfs",
+ "pplx-space-reflink",
+ "pplx-space-rpc-auth",
+ "pplx-space-rpc-contracts",
+ "pplx-space-sandbox-model",
  "pplx-space-service-lifecycle",
  "pplx-space-service-mutex",
+ "pplx-space-snapshot-model",
+ "pplx-space-sql-locator",
  "pplx-space-sqlite",
+ "pplx-space-template-model",
  "pplx-space-test-env",
+ "pplx-space-test-hooks",
  "pplx-space-uds-peer-auth",
  "pplx-space-unix-socket-bind",
- "reqwest 0.13.5",
  "rstest",
- "rtnetlink",
  "rusqlite",
  "rustix",
  "serde",
  "serde_json",
+ "sha2 0.11.0",
  "socket2",
  "sqlx",
  "tempfile",
@@ -6772,15 +7768,16 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-node-mgr-cli"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "clap",
  "comfy-table",
  "pplx-space-common-cli",
- "pplx-space-common-core",
  "pplx-space-execution-common",
+ "pplx-space-execution-spec",
  "pplx-space-node-api-client",
  "pplx-space-node-mgr-client",
+ "pplx-space-sandbox-model",
  "serde_json",
  "tokio",
  "tokio-stream",
@@ -6789,12 +7786,14 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-node-mgr-client"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
- "pplx-space-common-core",
  "pplx-space-common-grpc",
  "pplx-space-execution-common",
+ "pplx-space-execution-spec",
+ "pplx-space-host-layout",
  "pplx-space-node-mgr-protocol",
+ "pplx-space-sandbox-model",
  "pplx-space-tokio-runtime",
  "prost",
  "thiserror 2.0.20",
@@ -6803,12 +7802,13 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-node-mgr-protocol"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "anyhow",
- "pplx-space-common-core",
  "pplx-space-common-proto-build",
  "pplx-space-execution-common",
+ "pplx-space-sandbox-model",
+ "pplx-space-snapshot-model",
  "prost",
  "tonic",
  "tonic-prost",
@@ -6816,8 +7816,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "pplx-space-node-mgr-store"
+version = "0.8.2"
+dependencies = [
+ "pplx-space-node-mgr-protocol",
+ "pplx-space-sandbox-model",
+ "pplx-space-sql-locator",
+ "pplx-space-sqlite",
+ "ref-cast",
+ "rusqlite",
+ "sqlx",
+ "thiserror 2.0.20",
+]
+
+[[package]]
 name = "pplx-space-node-mgr-svc"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "anyhow",
  "clap",
@@ -6828,18 +7842,47 @@ dependencies = [
 ]
 
 [[package]]
-name = "pplx-space-node-registration-store"
-version = "0.8.1"
+name = "pplx-space-node-model"
+version = "0.8.2"
 dependencies = [
- "pplx-space-common-core",
+ "pplx-space-accounts",
+ "pplx-space-k8s-ids",
+ "pplx-space-node-drain",
+ "pplx-space-sql-codec",
+ "pplx-space-template-model",
+ "pplx-space-uuid-id",
+ "serde",
+ "thiserror 2.0.20",
+ "uuid",
+]
+
+[[package]]
+name = "pplx-space-node-registration-store"
+version = "0.8.2"
+dependencies = [
+ "pplx-space-accounts",
+ "pplx-space-db-test-fixtures",
+ "pplx-space-k8s-ids",
+ "pplx-space-k8s-node-id",
+ "pplx-space-node-drain",
+ "pplx-space-node-model",
+ "pplx-space-node-status-store",
+ "pplx-space-postgres-pool",
+ "pplx-space-sandbox-portability",
+ "pplx-space-sandbox-residency",
  "pplx-space-sql-locator",
+ "serde",
+ "serde_json",
  "sqlx",
  "thiserror 2.0.20",
+ "time",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]
 name = "pplx-space-node-runtime-core"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "anyhow",
  "aws-lc-rs",
@@ -6848,16 +7891,31 @@ dependencies = [
  "hyper-util",
  "libc",
  "nix 0.31.3",
- "pplx-space-common-core",
+ "pplx-space-artifact-model",
+ "pplx-space-atomic-file",
+ "pplx-space-cgroup-v2",
  "pplx-space-common-grpc",
- "pplx-space-common-io",
  "pplx-space-common-proto-build",
+ "pplx-space-content-digest",
+ "pplx-space-cpu-arch",
  "pplx-space-execution-catalog",
  "pplx-space-execution-common",
+ "pplx-space-execution-spec",
+ "pplx-space-firecracker-api",
+ "pplx-space-fs-verity",
+ "pplx-space-guest-process",
+ "pplx-space-host-layout",
+ "pplx-space-host-linux",
+ "pplx-space-linux-ids",
  "pplx-space-metrics-emit",
  "pplx-space-net-common",
+ "pplx-space-network-roles",
+ "pplx-space-pidfd-process",
+ "pplx-space-reflink",
+ "pplx-space-sandbox-model",
+ "pplx-space-template-runtime",
  "pplx-space-test-env",
- "pplx-space-uds-peer-auth",
+ "pplx-space-transparent-proxy-socket",
  "prost",
  "rustix",
  "semver",
@@ -6871,15 +7929,13 @@ dependencies = [
  "tonic",
  "tonic-prost",
  "tonic-prost-build",
- "tower",
  "tracing",
  "zeroize",
- "zstd",
 ]
 
 [[package]]
 name = "pplx-space-node-runtime-manager"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "async-trait",
  "aws-sdk-s3",
@@ -6891,14 +7947,21 @@ dependencies = [
  "libc",
  "md-5 0.11.0",
  "nix 0.31.3",
- "pplx-space-common-core",
+ "pplx-space-accounts",
+ "pplx-space-artifact-model",
  "pplx-space-common-jobs",
+ "pplx-space-content-digest",
+ "pplx-space-cpu-arch",
  "pplx-space-execution-common",
+ "pplx-space-execution-spec",
  "pplx-space-grpc-server",
+ "pplx-space-host-layout",
  "pplx-space-node-mgr-client",
  "pplx-space-node-runtime-core",
  "pplx-space-node-runtime-manager-client",
+ "pplx-space-node-runtime-manager-store",
  "pplx-space-observability",
+ "pplx-space-path-protection",
  "pplx-space-s3-http-client",
  "pplx-space-sqlite",
  "pplx-space-uds-peer-auth",
@@ -6923,12 +7986,14 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-node-runtime-manager-cli"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "clap",
  "comfy-table",
+ "pplx-space-accounts",
  "pplx-space-common-cli",
- "pplx-space-common-core",
+ "pplx-space-content-digest",
+ "pplx-space-execution-spec",
  "pplx-space-node-runtime-manager-client",
  "serde",
  "serde_json",
@@ -6938,33 +8003,51 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-node-runtime-manager-client"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "anyhow",
- "hyper-util",
- "pplx-space-common-core",
  "pplx-space-common-grpc",
  "pplx-space-common-proto-build",
  "pplx-space-execution-common",
+ "pplx-space-host-layout",
  "pplx-space-unix-socket-path",
  "prost",
  "serde",
  "serde_json",
  "thiserror 2.0.20",
- "tokio",
  "tonic",
  "tonic-prost",
  "tonic-prost-build",
- "tower",
+]
+
+[[package]]
+name = "pplx-space-node-runtime-manager-store"
+version = "0.8.2"
+dependencies = [
+ "jiff",
+ "pplx-space-common-jobs",
+ "pplx-space-content-digest",
+ "pplx-space-job-id",
+ "pplx-space-sql-locator",
+ "pplx-space-sqlite",
+ "ref-cast",
+ "rusqlite",
+ "serde",
+ "sqlx",
+ "thiserror 2.0.20",
+ "tokio-util",
+ "tonic",
 ]
 
 [[package]]
 name = "pplx-space-node-runtime-manager-svc"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "anyhow",
  "clap",
- "pplx-space-common-core",
+ "pplx-space-artifact-model",
+ "pplx-space-execution-spec",
+ "pplx-space-host-layout",
  "pplx-space-node-runtime-core",
  "pplx-space-node-runtime-manager",
  "pplx-space-service-host",
@@ -6975,17 +8058,26 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-node-runtime-supervisor"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "dashmap",
  "libc",
  "nix 0.31.3",
- "pplx-space-common-core",
+ "pplx-space-artifact-model",
+ "pplx-space-atomic-file",
  "pplx-space-common-grpc",
+ "pplx-space-content-digest",
+ "pplx-space-cpu-arch",
  "pplx-space-execution-common",
+ "pplx-space-execution-spec",
  "pplx-space-grpc-server",
+ "pplx-space-guest-process",
+ "pplx-space-host-layout",
+ "pplx-space-host-linux",
+ "pplx-space-linux-ids",
  "pplx-space-node-runtime-core",
  "pplx-space-observability",
+ "pplx-space-sandbox-model",
  "pplx-space-service-host",
  "pplx-space-service-lifecycle",
  "pplx-space-test-env",
@@ -7004,17 +8096,81 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-node-runtime-supervisor-svc"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "anyhow",
  "clap",
- "pplx-space-common-core",
+ "pplx-space-host-layout",
  "pplx-space-node-runtime-supervisor",
 ]
 
 [[package]]
+name = "pplx-space-node-status-store"
+version = "0.8.2"
+dependencies = [
+ "pplx-space-accounts",
+ "pplx-space-db-test-fixtures",
+ "pplx-space-execution-spec",
+ "pplx-space-postgres-pool",
+ "pplx-space-sandbox-residency",
+ "pplx-space-sql-locator",
+ "pplx-space-test-env",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "thiserror 2.0.20",
+ "time",
+ "tokio",
+]
+
+[[package]]
+name = "pplx-space-node-template-inventory-store"
+version = "0.8.2"
+dependencies = [
+ "pplx-space-accounts",
+ "pplx-space-db-test-fixtures",
+ "pplx-space-execution-spec",
+ "pplx-space-node-model",
+ "pplx-space-node-test-fixtures",
+ "pplx-space-postgres-pool",
+ "pplx-space-sql-locator",
+ "pplx-space-state-reconciliation",
+ "pplx-space-template-model",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "pplx-space-node-test-fixtures"
+version = "0.8.2"
+dependencies = [
+ "pplx-space-accounts",
+ "pplx-space-db-test-fixtures",
+ "pplx-space-k8s-node-id",
+ "pplx-space-node-model",
+ "pplx-space-node-registration-store",
+ "sqlx",
+]
+
+[[package]]
+name = "pplx-space-nofollow-fs"
+version = "0.8.2"
+dependencies = [
+ "libc",
+ "nix 0.31.3",
+ "pplx-space-reflink",
+ "rustix",
+ "tempfile",
+ "thiserror 2.0.20",
+ "tracing",
+]
+
+[[package]]
 name = "pplx-space-object-store"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "async-trait",
  "aws-config",
@@ -7048,7 +8204,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-observability"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "datadog-opentelemetry",
  "http 1.5.0",
@@ -7069,8 +8225,62 @@ dependencies = [
 ]
 
 [[package]]
+name = "pplx-space-oci-guest-bundle"
+version = "0.8.2"
+dependencies = [
+ "object",
+ "pplx-space-root-command",
+ "rstest",
+ "tar",
+ "tempfile",
+ "thiserror 2.0.20",
+]
+
+[[package]]
+name = "pplx-space-oci-image-mount"
+version = "0.8.2"
+dependencies = [
+ "async-trait",
+ "oci-spec",
+ "pplx-space-content-digest",
+ "pplx-space-cpu-arch",
+ "pplx-space-disk-headroom",
+ "pplx-space-host-linux",
+ "pplx-space-oci-registry",
+ "pplx-space-root-command",
+ "rstest",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.20",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "pplx-space-oci-registry"
+version = "0.8.2"
+dependencies = [
+ "async-trait",
+ "aws-config",
+ "aws-sdk-ecr",
+ "oci-spec",
+ "pplx-space-content-digest",
+ "pplx-space-cpu-arch",
+ "reqwest 0.13.5",
+ "rstest",
+ "serde",
+ "serde_json",
+ "sha2 0.11.0",
+ "tempfile",
+ "thiserror 2.0.20",
+ "tokio",
+ "toml",
+ "tracing",
+]
+
+[[package]]
 name = "pplx-space-page-cache"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "libc",
  "nix 0.31.3",
@@ -7079,12 +8289,44 @@ dependencies = [
 ]
 
 [[package]]
+name = "pplx-space-path-protection"
+version = "0.8.2"
+dependencies = [
+ "nix 0.31.3",
+ "tempfile",
+]
+
+[[package]]
+name = "pplx-space-pidfd-process"
+version = "0.8.2"
+dependencies = [
+ "libc",
+ "nix 0.31.3",
+ "pplx-space-host-linux",
+ "pplx-space-linux-ids",
+ "pplx-space-uds-peer-auth",
+ "rustix",
+ "socket2",
+ "thiserror 2.0.20",
+ "tracing",
+]
+
+[[package]]
 name = "pplx-space-pii"
-version = "0.8.1"
+version = "0.8.2"
+
+[[package]]
+name = "pplx-space-policy-authority"
+version = "0.8.2"
+dependencies = [
+ "pplx-space-net-common",
+ "serde",
+ "thiserror 2.0.20",
+]
 
 [[package]]
 name = "pplx-space-postgres-contention"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "pplx-space-db-test-fixtures",
  "pplx-space-sql-locator",
@@ -7094,10 +8336,12 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-postgres-pool"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
+ "futures-core",
  "log",
  "pplx-space-db-identity",
+ "pplx-space-db-test-fixtures",
  "pplx-space-metrics-emit",
  "pplx-space-observability",
  "pplx-space-postgres-contention",
@@ -7112,11 +8356,32 @@ dependencies = [
 ]
 
 [[package]]
-name = "pplx-space-public-api"
-version = "0.8.1"
+name = "pplx-space-procfs"
+version = "0.8.2"
+
+[[package]]
+name = "pplx-space-pty"
+version = "0.8.2"
 dependencies = [
- "pplx-space-common-core",
+ "libc",
+ "nix 0.31.3",
+ "rustix",
+ "tokio",
+]
+
+[[package]]
+name = "pplx-space-public-api"
+version = "0.8.2"
+dependencies = [
+ "pplx-space-auto-lifecycle",
+ "pplx-space-content-digest",
+ "pplx-space-durations",
+ "pplx-space-execution-spec",
+ "pplx-space-guest-process",
  "pplx-space-net-common",
+ "pplx-space-sandbox-model",
+ "pplx-space-snapshot-model",
+ "pplx-space-template-model",
  "regex",
  "schemars 1.2.2",
  "serde",
@@ -7128,7 +8393,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-public-api-http"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "axum",
  "http-body-util",
@@ -7137,6 +8402,7 @@ dependencies = [
  "pplx-space-request-id",
  "serde",
  "serde_json",
+ "serde_path_to_error",
  "tokio",
  "tower",
  "tracing",
@@ -7144,22 +8410,152 @@ dependencies = [
 ]
 
 [[package]]
+name = "pplx-space-public-operation-engine"
+version = "0.8.2"
+dependencies = [
+ "base64 0.23.1",
+ "futures-util",
+ "hex",
+ "pplx-space-accounts",
+ "pplx-space-accounts-store",
+ "pplx-space-auto-lifecycle",
+ "pplx-space-db-test-fixtures",
+ "pplx-space-durations",
+ "pplx-space-env-vars",
+ "pplx-space-execution-spec",
+ "pplx-space-feature-flags",
+ "pplx-space-federated-identity-resolver",
+ "pplx-space-guest-process",
+ "pplx-space-k8s-ids",
+ "pplx-space-metrics-emit",
+ "pplx-space-net-common",
+ "pplx-space-net-egress-profiles",
+ "pplx-space-node-model",
+ "pplx-space-observability",
+ "pplx-space-postgres-pool",
+ "pplx-space-public-api",
+ "pplx-space-public-api-http",
+ "pplx-space-public-operation-store",
+ "pplx-space-public-operation-test-fixtures",
+ "pplx-space-sandbox-model",
+ "pplx-space-sandbox-store",
+ "pplx-space-sbx-mgr-client",
+ "pplx-space-service-lifecycle",
+ "pplx-space-snapshot-model",
+ "pplx-space-snapshot-store",
+ "pplx-space-sql-locator",
+ "pplx-space-substrate",
+ "pplx-space-template-model",
+ "pplx-space-test-env",
+ "pplx-space-test-hooks",
+ "rstest",
+ "serde",
+ "serde_json",
+ "sha2 0.11.0",
+ "sqlx",
+ "tempfile",
+ "thiserror 2.0.20",
+ "time",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "pplx-space-public-operation-store"
+version = "0.8.2"
+dependencies = [
+ "pplx-space-accounts",
+ "pplx-space-db-test-fixtures",
+ "pplx-space-postgres-pool",
+ "pplx-space-public-api",
+ "pplx-space-sandbox-model",
+ "pplx-space-sql-locator",
+ "pplx-space-test-env",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "time",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "pplx-space-public-operation-test-fixtures"
+version = "0.8.2"
+dependencies = [
+ "pplx-space-accounts",
+ "pplx-space-db-test-fixtures",
+ "pplx-space-postgres-pool",
+ "pplx-space-public-api",
+ "pplx-space-public-operation-store",
+ "pplx-space-sql-locator",
+ "pplx-space-test-env",
+ "serde_json",
+ "sqlx",
+ "time",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "pplx-space-reconcile-metrics"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "pplx-space-metrics-emit",
 ]
 
 [[package]]
+name = "pplx-space-redis-limiter"
+version = "0.8.2"
+dependencies = [
+ "deadpool-redis",
+ "pplx-space-db-test-fixtures",
+ "pplx-space-observability",
+ "pplx-space-test-env",
+ "redis",
+ "testcontainers",
+ "testcontainers-modules",
+ "thiserror 2.0.20",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
+name = "pplx-space-reflink"
+version = "0.8.2"
+dependencies = [
+ "libc",
+ "pplx-space-sparse-file",
+ "rustix",
+ "tempfile",
+]
+
+[[package]]
 name = "pplx-space-request-id"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "http 1.5.0",
 ]
 
 [[package]]
+name = "pplx-space-rollout-queue"
+version = "0.8.2"
+dependencies = [
+ "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "pplx-space-root-command"
+version = "0.8.2"
+
+[[package]]
 name = "pplx-space-rpc-auth"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "axum",
  "base64 0.23.1",
@@ -7171,13 +8567,17 @@ dependencies = [
  "kube",
  "pplx-space-api-route",
  "pplx-space-bearer-token",
- "pplx-space-common-core",
+ "pplx-space-env-vars",
+ "pplx-space-host-layout",
+ "pplx-space-k8s-ids",
  "pplx-space-kube-client",
  "pplx-space-metrics-emit",
+ "pplx-space-node-model",
  "pplx-space-test-env",
+ "pplx-space-test-hooks",
+ "pplx-space-token-review",
  "pplx-space-uds-peer-auth",
  "serde_json",
- "sha2 0.11.0",
  "subtle",
  "tempfile",
  "thiserror 2.0.20",
@@ -7194,17 +8594,32 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-rpc-contracts"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "thiserror 2.0.20",
 ]
 
 [[package]]
-name = "pplx-space-runtime-environment-catalog-store"
-version = "0.8.1"
+name = "pplx-space-rpc-status-protocol"
+version = "0.8.2"
 dependencies = [
- "pplx-space-common-core",
+ "http 1.5.0",
+ "pplx-space-common-grpc",
+ "pplx-space-guest-status",
+ "tonic",
+]
+
+[[package]]
+name = "pplx-space-runtime-environment-catalog-store"
+version = "0.8.2"
+dependencies = [
+ "pplx-space-accounts",
+ "pplx-space-content-digest",
  "pplx-space-db-test-fixtures",
+ "pplx-space-execution-spec",
+ "pplx-space-node-test-fixtures",
+ "pplx-space-postgres-pool",
+ "pplx-space-sql-locator",
  "pplx-space-test-env",
  "serde_json",
  "sqlx",
@@ -7214,10 +8629,14 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-runtime-environment-policy-store"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
- "pplx-space-common-core",
+ "pplx-space-accounts",
+ "pplx-space-content-digest",
  "pplx-space-db-test-fixtures",
+ "pplx-space-execution-spec",
+ "pplx-space-postgres-pool",
+ "pplx-space-sql-locator",
  "pplx-space-test-env",
  "sqlx",
  "thiserror 2.0.20",
@@ -7227,15 +8646,42 @@ dependencies = [
 ]
 
 [[package]]
+name = "pplx-space-runtime-upgrade-campaign-store"
+version = "0.8.2"
+dependencies = [
+ "pplx-space-accounts",
+ "pplx-space-content-digest",
+ "pplx-space-db-test-fixtures",
+ "pplx-space-execution-spec",
+ "pplx-space-node-model",
+ "pplx-space-node-registration-store",
+ "pplx-space-node-status-store",
+ "pplx-space-node-test-fixtures",
+ "pplx-space-postgres-pool",
+ "pplx-space-rollout-queue",
+ "pplx-space-sandbox-model",
+ "pplx-space-sandbox-teardown",
+ "pplx-space-sql-locator",
+ "pplx-space-test-env",
+ "serde_json",
+ "sqlx",
+ "thiserror 2.0.20",
+ "time",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "pplx-space-rustls-provider"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "rustls",
 ]
 
 [[package]]
 name = "pplx-space-s3-http-client"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "aws-smithy-http-client",
  "aws-smithy-runtime-api",
@@ -7244,19 +8690,115 @@ dependencies = [
 ]
 
 [[package]]
-name = "pplx-space-sandbox-grpc"
-version = "0.8.1"
+name = "pplx-space-sandbox-admission"
+version = "0.8.2"
 dependencies = [
- "pplx-space-common-core",
+ "futures-util",
+ "pplx-space-accounts",
+ "pplx-space-cluster-id",
+ "pplx-space-db-test-fixtures",
+ "pplx-space-direct-coordinator",
+ "pplx-space-env-vars",
+ "pplx-space-feature-flags",
+ "pplx-space-k8s-ids",
+ "pplx-space-metrics-emit",
+ "pplx-space-node-model",
+ "pplx-space-node-status-store",
+ "pplx-space-postgres-pool",
+ "pplx-space-public-api-http",
+ "pplx-space-sandbox-admission-model",
+ "pplx-space-sandbox-admission-store",
+ "pplx-space-sandbox-metrics",
+ "pplx-space-sandbox-model",
+ "pplx-space-service-lifecycle",
+ "pplx-space-substrate",
+ "pplx-space-substrate-direct",
+ "pplx-space-test-env",
+ "pplx-space-test-hooks",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "testcontainers",
+ "testcontainers-modules",
+ "thiserror 2.0.20",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "pplx-space-sandbox-admission-model"
+version = "0.8.2"
+dependencies = [
+ "futures-util",
+ "pplx-space-accounts",
+ "pplx-space-sandbox-model",
+]
+
+[[package]]
+name = "pplx-space-sandbox-admission-store"
+version = "0.8.2"
+dependencies = [
+ "deadpool-redis",
+ "futures-util",
+ "pplx-space-accounts",
+ "pplx-space-db-test-fixtures",
+ "pplx-space-redis-limiter",
+ "pplx-space-sandbox-admission-model",
+ "pplx-space-sandbox-model",
+ "pplx-space-test-env",
+ "redis",
+ "thiserror 2.0.20",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "pplx-space-sandbox-grpc"
+version = "0.8.2"
+dependencies = [
+ "pplx-space-accounts",
  "pplx-space-common-grpc",
+ "pplx-space-network-roles",
  "pplx-space-observability",
+ "pplx-space-rpc-status-protocol",
+ "pplx-space-sandbox-model",
  "tonic",
  "tracing",
 ]
 
 [[package]]
+name = "pplx-space-sandbox-lifecycle"
+version = "0.8.2"
+dependencies = [
+ "axum",
+ "pplx-space-accounts",
+ "pplx-space-auto-lifecycle",
+ "pplx-space-cluster-trigger-queue",
+ "pplx-space-events",
+ "pplx-space-metrics-emit",
+ "pplx-space-node-drain",
+ "pplx-space-node-model",
+ "pplx-space-node-registration-store",
+ "pplx-space-postgres-pool",
+ "pplx-space-public-api",
+ "pplx-space-sandbox-metrics",
+ "pplx-space-sandbox-model",
+ "pplx-space-sandbox-store",
+ "pplx-space-sbx-mgr-client",
+ "pplx-space-snapshot-store",
+ "pplx-space-state-reconciliation",
+ "pplx-space-substrate",
+ "serde",
+ "thiserror 2.0.20",
+ "tracing",
+]
+
+[[package]]
 name = "pplx-space-sandbox-metrics"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "pplx-space-k8s-ids",
  "pplx-space-metrics-emit",
@@ -7264,22 +8806,80 @@ dependencies = [
 ]
 
 [[package]]
-name = "pplx-space-sandbox-portability"
-version = "0.8.1"
+name = "pplx-space-sandbox-model"
+version = "0.8.2"
 dependencies = [
- "pplx-space-common-core",
+ "pplx-space-accounts",
+ "pplx-space-byte-size",
+ "pplx-space-env-vars",
+ "pplx-space-k8s-ids",
+ "pplx-space-linux-ids",
+ "pplx-space-node-model",
+ "pplx-space-sql-codec",
+ "pplx-space-uuid-id",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.20",
+ "uuid",
+]
+
+[[package]]
+name = "pplx-space-sandbox-pod"
+version = "0.8.2"
+dependencies = [
+ "base64 0.23.1",
+ "insta",
+ "k8s-openapi",
+ "pplx-space-accounts",
+ "pplx-space-auto-lifecycle",
+ "pplx-space-byte-size",
+ "pplx-space-content-digest",
+ "pplx-space-env-vars",
+ "pplx-space-execution-catalog",
+ "pplx-space-execution-spec",
+ "pplx-space-guest-process",
+ "pplx-space-net-common",
+ "pplx-space-node-model",
+ "pplx-space-policy-authority",
+ "pplx-space-sandbox-model",
+ "pplx-space-snapshot-model",
+ "pplx-space-template-model",
+ "serde",
+ "serde_json",
+ "sha2 0.11.0",
+ "thiserror 2.0.20",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "pplx-space-sandbox-portability"
+version = "0.8.2"
+dependencies = [
+ "pplx-space-accounts",
  "pplx-space-db-test-fixtures",
+ "pplx-space-net-common",
+ "pplx-space-postgres-pool",
+ "pplx-space-sandbox-model",
+ "pplx-space-snapshot-model",
+ "pplx-space-sql-locator",
+ "pplx-space-test-env",
  "sqlx",
+ "time",
  "tokio",
  "uuid",
 ]
 
 [[package]]
 name = "pplx-space-sandbox-quarantine-store"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
- "pplx-space-common-core",
+ "pplx-space-accounts",
  "pplx-space-db-test-fixtures",
+ "pplx-space-postgres-pool",
+ "pplx-space-sandbox-model",
+ "pplx-space-snapshot-model",
+ "pplx-space-sql-locator",
  "pplx-space-test-env",
  "sqlx",
  "time",
@@ -7289,26 +8889,40 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-sandbox-residency"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
- "pplx-space-common-core",
+ "pplx-space-sandbox-model",
 ]
 
 [[package]]
 name = "pplx-space-sandbox-routability"
-version = "0.8.1"
+version = "0.8.2"
 
 [[package]]
 name = "pplx-space-sandbox-store"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
+ "pplx-space-accounts",
+ "pplx-space-auto-lifecycle",
  "pplx-space-cluster-pool",
- "pplx-space-common-core",
  "pplx-space-db-test-fixtures",
+ "pplx-space-durations",
+ "pplx-space-execution-spec",
+ "pplx-space-k8s-ids",
+ "pplx-space-net-common",
+ "pplx-space-node-model",
+ "pplx-space-node-status-store",
+ "pplx-space-node-test-fixtures",
+ "pplx-space-postgres-pool",
+ "pplx-space-sandbox-model",
  "pplx-space-sandbox-portability",
  "pplx-space-sandbox-residency",
  "pplx-space-sandbox-routability",
  "pplx-space-sandbox-teardown",
+ "pplx-space-semver",
+ "pplx-space-snapshot-model",
+ "pplx-space-sql-locator",
+ "pplx-space-state-reconciliation",
  "pplx-space-test-env",
  "serde",
  "serde_json",
@@ -7321,16 +8935,52 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-sandbox-teardown"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
- "pplx-space-common-core",
+ "pplx-space-accounts",
+ "pplx-space-db-test-fixtures",
+ "pplx-space-net-common",
+ "pplx-space-node-model",
+ "pplx-space-postgres-pool",
+ "pplx-space-sandbox-model",
+ "pplx-space-semver",
+ "pplx-space-snapshot-model",
+ "pplx-space-sql-locator",
  "pplx-space-state-reconciliation",
+ "pplx-space-test-env",
+ "serde",
+ "serde_json",
  "sqlx",
+ "time",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "pplx-space-sandbox-test-fixtures"
+version = "0.8.2"
+dependencies = [
+ "pplx-space-accounts",
+ "pplx-space-auto-lifecycle",
+ "pplx-space-db-test-fixtures",
+ "pplx-space-execution-spec",
+ "pplx-space-net-common",
+ "pplx-space-node-model",
+ "pplx-space-postgres-pool",
+ "pplx-space-sandbox-model",
+ "pplx-space-sandbox-store",
+ "pplx-space-sql-locator",
+ "pplx-space-test-env",
+ "serde_json",
+ "sqlx",
+ "time",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]
 name = "pplx-space-sbx-mgr"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -7349,49 +8999,86 @@ dependencies = [
  "libc",
  "nix 0.31.3",
  "opentelemetry-proto",
+ "pplx-space-accounts",
  "pplx-space-api-route",
+ "pplx-space-artifact-model",
+ "pplx-space-auto-lifecycle",
  "pplx-space-auto-lifecycle-receipt",
  "pplx-space-bearer-token",
- "pplx-space-common-core",
+ "pplx-space-btrfs",
+ "pplx-space-byte-size",
+ "pplx-space-cgroup-v2",
+ "pplx-space-cluster-id",
  "pplx-space-common-grpc",
- "pplx-space-common-io",
  "pplx-space-common-jobs",
- "pplx-space-common-lru-reaper",
- "pplx-space-credential-injection-core",
+ "pplx-space-content-digest",
+ "pplx-space-cpu-arch",
+ "pplx-space-credential-injection",
  "pplx-space-credmgr",
  "pplx-space-credmgr-client",
  "pplx-space-dependency-drain",
+ "pplx-space-durations",
+ "pplx-space-env-vars",
  "pplx-space-events",
  "pplx-space-execution-catalog",
  "pplx-space-execution-common",
+ "pplx-space-execution-spec",
  "pplx-space-feature-flags",
  "pplx-space-grpc-metrics",
  "pplx-space-grpc-rate-limiter",
  "pplx-space-grpc-server",
+ "pplx-space-guest-capability",
+ "pplx-space-guest-process",
+ "pplx-space-host-layout",
+ "pplx-space-host-linux",
  "pplx-space-ingress-admission",
+ "pplx-space-k8s-ids",
  "pplx-space-k8s-node-id",
+ "pplx-space-linux-ids",
  "pplx-space-local-health",
+ "pplx-space-lru-reaper",
  "pplx-space-metrics-emit",
  "pplx-space-net-common",
  "pplx-space-net-gateway",
  "pplx-space-net-gateway-client",
+ "pplx-space-network-roles",
  "pplx-space-node-api-client",
+ "pplx-space-node-disk-admission",
  "pplx-space-node-mgr-client",
+ "pplx-space-node-model",
  "pplx-space-node-runtime-core",
  "pplx-space-observability",
+ "pplx-space-policy-authority",
  "pplx-space-reconcile-metrics",
+ "pplx-space-reflink",
+ "pplx-space-rpc-contracts",
+ "pplx-space-rpc-status-protocol",
  "pplx-space-sandbox-grpc",
  "pplx-space-sandbox-metrics",
+ "pplx-space-sandbox-model",
  "pplx-space-sbx-mgr-client",
+ "pplx-space-sbx-mgr-node-mgr-transport",
  "pplx-space-sbx-mgr-store",
+ "pplx-space-sbx-mgr-vm-diagnostics",
+ "pplx-space-semver",
  "pplx-space-service-lifecycle",
  "pplx-space-service-mutex",
- "pplx-space-spaced-common",
+ "pplx-space-snapshot-model",
+ "pplx-space-spaced-client",
+ "pplx-space-spaced-guest-protocol",
  "pplx-space-spaced-host-client",
+ "pplx-space-spaced-protocol",
  "pplx-space-spaced-update",
+ "pplx-space-sql-locator",
  "pplx-space-state-reconciliation",
+ "pplx-space-subject-model",
+ "pplx-space-template-cache-permissions",
+ "pplx-space-template-manifest",
  "pplx-space-template-mgr-client",
+ "pplx-space-template-model",
+ "pplx-space-template-runtime",
  "pplx-space-test-env",
+ "pplx-space-test-hooks",
  "pplx-space-uds-peer-auth",
  "pplx-space-unix-socket-bind",
  "pplx-space-volmgr-client",
@@ -7422,19 +9109,28 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-sbx-mgr-cli"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "clap",
  "comfy-table",
  "jiff",
  "nix 0.31.3",
+ "pplx-space-accounts",
+ "pplx-space-auto-lifecycle",
  "pplx-space-common-cli",
- "pplx-space-common-core",
+ "pplx-space-content-digest",
+ "pplx-space-durations",
+ "pplx-space-execution-spec",
+ "pplx-space-guest-process",
+ "pplx-space-host-layout",
  "pplx-space-net-common",
  "pplx-space-net-gateway-client",
  "pplx-space-node-api-client",
+ "pplx-space-policy-authority",
+ "pplx-space-rpc-contracts",
+ "pplx-space-sandbox-model",
  "pplx-space-sbx-mgr-client",
- "pplx-space-spaced-common",
+ "pplx-space-spaced-guest-protocol",
  "pplx-space-spaced-update",
  "pplx-space-template-mgr-client",
  "prost-types",
@@ -7447,11 +9143,15 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-sbx-mgr-client"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
- "pplx-space-common-core",
  "pplx-space-common-grpc",
+ "pplx-space-execution-spec",
+ "pplx-space-host-layout",
+ "pplx-space-rpc-contracts",
+ "pplx-space-sandbox-model",
  "pplx-space-sbx-mgr-protocol",
+ "tempfile",
  "thiserror 2.0.20",
  "tokio",
  "tonic",
@@ -7459,23 +9159,45 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-sbx-mgr-migrations"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "sqlx",
 ]
 
 [[package]]
+name = "pplx-space-sbx-mgr-node-mgr-transport"
+version = "0.8.2"
+dependencies = [
+ "async-trait",
+ "futures-util",
+ "http 1.5.0",
+ "pplx-space-common-grpc",
+ "pplx-space-node-mgr-client",
+ "prost",
+ "tempfile",
+ "tokio",
+ "tokio-stream",
+ "tokio-util",
+ "tonic",
+ "tonic-prost",
+ "tower",
+ "uuid",
+]
+
+[[package]]
 name = "pplx-space-sbx-mgr-protocol"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "anyhow",
- "pplx-space-common-core",
+ "pplx-space-auto-lifecycle",
  "pplx-space-common-proto-build",
+ "pplx-space-durations",
  "pplx-space-execution-common",
  "pplx-space-net-common",
  "pplx-space-net-gateway-protocol",
+ "pplx-space-snapshot-model",
  "pplx-space-spaced-build",
- "pplx-space-spaced-common",
+ "pplx-space-spaced-guest-protocol",
  "prost",
  "prost-types",
  "thiserror 2.0.20",
@@ -7487,35 +9209,51 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-sbx-mgr-store"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "dashmap",
  "futures-util",
  "jiff",
+ "pplx-space-accounts",
+ "pplx-space-artifact-model",
+ "pplx-space-auto-lifecycle",
  "pplx-space-auto-lifecycle-receipt",
- "pplx-space-common-core",
  "pplx-space-common-jobs",
+ "pplx-space-content-digest",
+ "pplx-space-cpu-arch",
+ "pplx-space-durations",
  "pplx-space-events",
+ "pplx-space-execution-spec",
+ "pplx-space-host-layout",
+ "pplx-space-k8s-ids",
+ "pplx-space-linux-ids",
  "pplx-space-metrics-emit",
  "pplx-space-net-common",
  "pplx-space-node-mgr-protocol",
- "pplx-space-node-runtime-core",
+ "pplx-space-node-model",
  "pplx-space-observability",
+ "pplx-space-policy-authority",
+ "pplx-space-rpc-contracts",
+ "pplx-space-sandbox-model",
  "pplx-space-sbx-mgr-migrations",
  "pplx-space-sbx-mgr-protocol",
+ "pplx-space-snapshot-model",
  "pplx-space-spaced-update",
+ "pplx-space-sql-locator",
  "pplx-space-sqlite",
+ "pplx-space-template-model",
+ "pplx-space-test-hooks",
  "prost-types",
  "ref-cast",
  "rstest",
  "rusqlite",
- "rustix",
  "serde",
  "serde_json",
  "sqlx",
  "tempfile",
  "thiserror 2.0.20",
  "tokio",
+ "tokio-util",
  "tonic",
  "tracing",
  "uuid",
@@ -7523,11 +9261,11 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-sbx-mgr-svc"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "anyhow",
  "clap",
- "pplx-space-common-core",
+ "pplx-space-host-layout",
  "pplx-space-sbx-mgr",
  "pplx-space-service-host",
  "pplx-space-service-lifecycle",
@@ -7535,18 +9273,36 @@ dependencies = [
 ]
 
 [[package]]
-name = "pplx-space-semver"
-version = "0.8.1"
+name = "pplx-space-sbx-mgr-vm-diagnostics"
+version = "0.8.2"
 dependencies = [
+ "libc",
+ "nix 0.31.3",
+ "pplx-space-host-layout",
+ "pplx-space-metrics-emit",
+ "pplx-space-observability",
+ "pplx-space-spaced-guest-protocol",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "pplx-space-semver"
+version = "0.8.2"
+dependencies = [
+ "pplx-space-sql-codec",
  "semver",
  "serde",
- "sqlx",
  "thiserror 2.0.20",
 ]
 
 [[package]]
 name = "pplx-space-service-host"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "jiff",
  "log",
@@ -7566,7 +9322,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-service-lifecycle"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "nix 0.31.3",
  "thiserror 2.0.20",
@@ -7577,7 +9333,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-service-mutex"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "nix 0.31.3",
  "tempfile",
@@ -7588,20 +9344,48 @@ dependencies = [
 ]
 
 [[package]]
+name = "pplx-space-snapshot-model"
+version = "0.8.2"
+dependencies = [
+ "pplx-space-byte-size",
+ "pplx-space-execution-spec",
+ "pplx-space-sql-codec",
+ "pplx-space-template-model",
+ "pplx-space-uuid-id",
+ "serde",
+ "thiserror 2.0.20",
+ "uuid",
+]
+
+[[package]]
 name = "pplx-space-snapshot-retention"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "futures-util",
- "pplx-space-common-core",
+ "jiff",
+ "pplx-space-accounts",
+ "pplx-space-artifact-model",
+ "pplx-space-auto-lifecycle",
  "pplx-space-db-test-fixtures",
  "pplx-space-events",
+ "pplx-space-execution-spec",
  "pplx-space-metrics-emit",
+ "pplx-space-node-model",
+ "pplx-space-node-registration-store",
  "pplx-space-observability",
- "pplx-space-sandbox-portability",
+ "pplx-space-postgres-pool",
+ "pplx-space-public-api",
+ "pplx-space-public-operation-store",
+ "pplx-space-sandbox-model",
  "pplx-space-sandbox-store",
+ "pplx-space-sandbox-test-fixtures",
+ "pplx-space-snapshot-model",
  "pplx-space-snapshot-storage",
  "pplx-space-snapshot-store",
+ "pplx-space-snapshot-test-fixtures",
+ "pplx-space-sql-locator",
  "pplx-space-test-env",
+ "serde_json",
  "sqlx",
  "thiserror 2.0.20",
  "tokio",
@@ -7612,12 +9396,12 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-snapshot-storage"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "aws-sdk-s3",
  "aws-smithy-types",
  "aws-types",
- "pplx-space-common-core",
+ "pplx-space-artifact-model",
  "pplx-space-s3-http-client",
  "thiserror 2.0.20",
  "tokio",
@@ -7625,12 +9409,25 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-snapshot-store"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
+ "async-trait",
+ "bytes",
  "jiff",
- "pplx-space-common-core",
+ "pplx-space-accounts",
+ "pplx-space-artifact-model",
+ "pplx-space-content-digest",
+ "pplx-space-cpu-arch",
  "pplx-space-db-test-fixtures",
+ "pplx-space-execution-spec",
+ "pplx-space-node-test-fixtures",
+ "pplx-space-object-store",
+ "pplx-space-postgres-pool",
+ "pplx-space-sandbox-model",
  "pplx-space-sandbox-portability",
+ "pplx-space-snapshot-model",
+ "pplx-space-sql-locator",
+ "pplx-space-template-model",
  "pplx-space-test-env",
  "serde_json",
  "sqlx",
@@ -7638,40 +9435,57 @@ dependencies = [
  "time",
  "tokio",
  "uuid",
+ "zstd",
+]
+
+[[package]]
+name = "pplx-space-snapshot-test-fixtures"
+version = "0.8.2"
+dependencies = [
+ "pplx-space-accounts",
+ "pplx-space-artifact-model",
+ "pplx-space-byok-model",
+ "pplx-space-byok-store",
+ "pplx-space-db-test-fixtures",
+ "pplx-space-postgres-pool",
+ "pplx-space-sandbox-model",
+ "pplx-space-sandbox-store",
+ "pplx-space-snapshot-model",
+ "pplx-space-snapshot-store",
+ "pplx-space-sql-locator",
+ "pplx-space-test-env",
+ "sqlx",
+ "time",
+ "tokio",
 ]
 
 [[package]]
 name = "pplx-space-spaced-build"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "thiserror 2.0.20",
 ]
 
 [[package]]
-name = "pplx-space-spaced-common"
-version = "0.8.1"
+name = "pplx-space-spaced-client"
+version = "0.8.2"
 dependencies = [
  "anyhow",
- "http 1.5.0",
  "hyper-util",
- "pplx-space-common-core",
- "pplx-space-common-proto-build",
- "pplx-space-credential-injection-core",
- "pplx-space-net-common",
- "pplx-space-spaced-build",
+ "pplx-space-durations",
+ "pplx-space-guest-process",
+ "pplx-space-host-layout",
+ "pplx-space-sandbox-model",
  "pplx-space-spaced-guest-protocol",
- "prost",
+ "pplx-space-spaced-protocol",
  "prost-types",
  "rand 0.10.2",
- "semver",
  "thiserror 2.0.20",
  "tokio",
  "tokio-stream",
  "tokio-util",
  "tokio-vsock",
  "tonic",
- "tonic-prost",
- "tonic-prost-build",
  "tower",
  "tracing",
  "uuid",
@@ -7679,13 +9493,13 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-spaced-guest-cli"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "anyhow",
  "clap",
  "jiff",
  "pplx-space-common-cli",
- "pplx-space-common-core",
+ "pplx-space-durations",
  "pplx-space-spaced-guest-client",
  "tokio",
  "windows-service",
@@ -7693,10 +9507,12 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-spaced-guest-client"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
- "pplx-space-common-core",
- "pplx-space-spaced-common",
+ "pplx-space-guest-process",
+ "pplx-space-spaced-client",
+ "pplx-space-spaced-guest-protocol",
+ "pplx-space-spaced-protocol",
  "prost",
  "prost-types",
  "thiserror 2.0.20",
@@ -7708,22 +9524,29 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-spaced-guest-execution"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "dashmap",
  "futures-util",
- "globset",
  "hyper-util",
  "libc",
  "nix 0.31.3",
- "notify",
- "pplx-space-common-core",
+ "pplx-space-cluster-id",
  "pplx-space-common-grpc",
+ "pplx-space-env-vars",
  "pplx-space-grpc-metrics",
+ "pplx-space-guest-process",
+ "pplx-space-host-linux",
  "pplx-space-observability",
+ "pplx-space-pii",
+ "pplx-space-pty",
+ "pplx-space-rpc-contracts",
  "pplx-space-service-host",
+ "pplx-space-spaced-guest-file-watch",
  "pplx-space-spaced-guest-protocol",
+ "pplx-space-spaced-guest-rpc-status",
  "pplx-space-test-env",
+ "pplx-space-upload-writer",
  "prost",
  "prost-types",
  "rustix",
@@ -7739,8 +9562,45 @@ dependencies = [
 ]
 
 [[package]]
+name = "pplx-space-spaced-guest-file-watch"
+version = "0.8.2"
+dependencies = [
+ "futures-util",
+ "globset",
+ "nix 0.31.3",
+ "notify",
+ "pplx-space-common-grpc",
+ "pplx-space-guest-process",
+ "pplx-space-pii",
+ "pplx-space-spaced-guest-protocol",
+ "pplx-space-spaced-guest-rpc-status",
+ "pplx-space-test-env",
+ "prost-types",
+ "tempfile",
+ "tokio",
+ "tokio-stream",
+ "tokio-util",
+ "tonic",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "pplx-space-spaced-guest-port-forward"
+version = "0.8.2"
+dependencies = [
+ "nix 0.31.3",
+ "pplx-space-spaced-guest-execution",
+ "pplx-space-spaced-guest-protocol",
+ "tokio",
+ "tokio-util",
+ "tonic",
+ "tracing",
+]
+
+[[package]]
 name = "pplx-space-spaced-guest-protocol"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "anyhow",
  "pplx-space-common-proto-build",
@@ -7751,7 +9611,6 @@ dependencies = [
  "prost",
  "prost-types",
  "semver",
- "tokio",
  "tonic",
  "tonic-prost",
  "tonic-prost-build",
@@ -7761,8 +9620,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "pplx-space-spaced-guest-rpc-status"
+version = "0.8.2"
+dependencies = [
+ "libc",
+ "pplx-space-common-grpc",
+ "pplx-space-guest-process",
+ "tonic",
+]
+
+[[package]]
 name = "pplx-space-spaced-guest-server"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "blake3",
  "futures-util",
@@ -7772,28 +9641,31 @@ dependencies = [
  "libc",
  "nix 0.31.3",
  "opentelemetry-proto",
- "pplx-space-common-connection-admission",
- "pplx-space-common-core",
+ "pplx-space-cluster-id",
  "pplx-space-common-grpc",
+ "pplx-space-connection-admission",
  "pplx-space-grpc-metrics",
  "pplx-space-guest-capability",
  "pplx-space-guest-process",
  "pplx-space-observability",
  "pplx-space-service-host",
  "pplx-space-service-lifecycle",
- "pplx-space-spaced-common",
+ "pplx-space-spaced-client",
  "pplx-space-spaced-guest-client",
  "pplx-space-spaced-guest-execution",
+ "pplx-space-spaced-guest-port-forward",
  "pplx-space-spaced-guest-protocol",
  "pplx-space-spaced-guest-update",
+ "pplx-space-spaced-protocol",
  "pplx-space-spaced-update",
  "pplx-space-test-env",
+ "pplx-space-test-hooks",
+ "pplx-space-windows-vsock",
  "prost",
  "prost-types",
  "rustix",
  "serde",
  "serde_json",
- "socket2",
  "tempfile",
  "thiserror 2.0.20",
  "tokio",
@@ -7812,7 +9684,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-spaced-guest-svc"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "anyhow",
  "clap",
@@ -7823,7 +9695,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-spaced-guest-update"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "aws-lc-rs",
  "libc",
@@ -7841,11 +9713,11 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-spaced-guest-worker"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "futures-util",
  "nix 0.31.3",
- "pplx-space-common-core",
+ "pplx-space-guest-process",
  "pplx-space-spaced-guest-execution",
  "pplx-space-spaced-guest-protocol",
  "pplx-space-test-env",
@@ -7860,13 +9732,14 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-spaced-host-cli"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "anyhow",
  "clap",
  "nix 0.31.3",
  "pplx-space-common-cli",
- "pplx-space-common-core",
+ "pplx-space-guest-process",
+ "pplx-space-host-layout",
  "pplx-space-spaced-guest-server",
  "pplx-space-spaced-host-client",
  "pplx-space-spaced-host-server",
@@ -7878,11 +9751,15 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-spaced-host-client"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "futures-util",
- "pplx-space-common-core",
- "pplx-space-spaced-common",
+ "pplx-space-guest-process",
+ "pplx-space-host-layout",
+ "pplx-space-pii",
+ "pplx-space-spaced-client",
+ "pplx-space-spaced-guest-protocol",
+ "pplx-space-spaced-protocol",
  "prost",
  "prost-types",
  "tempfile",
@@ -7897,25 +9774,32 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-spaced-host-server"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "anyhow",
  "futures-util",
  "http-body 1.1.0",
- "pplx-space-common-connection-admission",
- "pplx-space-common-core",
  "pplx-space-common-grpc",
+ "pplx-space-connection-admission",
+ "pplx-space-execution-spec",
  "pplx-space-grpc-metrics",
  "pplx-space-grpc-rate-limiter",
  "pplx-space-grpc-server",
+ "pplx-space-guest-capability",
  "pplx-space-guest-process",
+ "pplx-space-host-layout",
  "pplx-space-metrics-emit",
  "pplx-space-net-common",
  "pplx-space-observability",
- "pplx-space-spaced-common",
+ "pplx-space-pii",
+ "pplx-space-rpc-contracts",
+ "pplx-space-rpc-status-protocol",
+ "pplx-space-spaced-client",
+ "pplx-space-spaced-guest-protocol",
  "pplx-space-spaced-guest-server",
  "pplx-space-spaced-host-client",
  "pplx-space-spaced-host-server",
+ "pplx-space-spaced-protocol",
  "pplx-space-uds-peer-auth",
  "prost-types",
  "rstest",
@@ -7932,7 +9816,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-spaced-host-svc"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "anyhow",
  "clap",
@@ -7944,11 +9828,11 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-spaced-loopback-test"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "anyhow",
  "nix 0.31.3",
- "pplx-space-spaced-common",
+ "pplx-space-spaced-guest-protocol",
  "pplx-space-spaced-guest-server",
  "tokio",
  "tokio-util",
@@ -7957,8 +9841,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "pplx-space-spaced-protocol"
+version = "0.8.2"
+dependencies = [
+ "anyhow",
+ "pplx-space-common-proto-build",
+ "pplx-space-credential-injection",
+ "pplx-space-execution-spec",
+ "pplx-space-net-common",
+ "pplx-space-spaced-build",
+ "pplx-space-spaced-guest-protocol",
+ "prost",
+ "prost-types",
+ "semver",
+ "thiserror 2.0.20",
+ "tonic",
+ "tonic-prost",
+ "tonic-prost-build",
+]
+
+[[package]]
 name = "pplx-space-spaced-update"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "aws-lc-rs",
  "jiff",
@@ -7973,17 +9877,38 @@ dependencies = [
 ]
 
 [[package]]
+name = "pplx-space-sparse-file"
+version = "0.8.2"
+dependencies = [
+ "libc",
+ "pplx-space-stopwatch",
+ "rustix",
+ "tempfile",
+ "tracing",
+]
+
+[[package]]
+name = "pplx-space-sql-codec"
+version = "0.8.2"
+dependencies = [
+ "rusqlite",
+ "sqlx",
+]
+
+[[package]]
 name = "pplx-space-sql-locator"
-version = "0.8.1"
+version = "0.8.2"
 
 [[package]]
 name = "pplx-space-sqlite"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "hex",
+ "nix 0.31.3",
  "pplx-space-migration-checksums",
  "pplx-space-observability",
  "pplx-space-sql-locator",
+ "pplx-space-test-env",
  "rusqlite",
  "sqlx",
  "tempfile",
@@ -7995,81 +9920,434 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-ssh-cli"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "clap",
  "pplx-space-common-cli",
- "pplx-space-common-core",
+ "pplx-space-execution-spec",
+ "pplx-space-guest-process",
  "pplx-space-net-common",
+ "pplx-space-sandbox-model",
  "pplx-space-sbx-mgr-client",
  "tokio",
 ]
 
 [[package]]
 name = "pplx-space-state-reconciliation"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
- "pplx-space-common-core",
- "sqlx",
+ "pplx-space-sandbox-model",
+ "pplx-space-sql-codec",
+ "pplx-space-template-model",
  "thiserror 2.0.20",
 ]
 
 [[package]]
 name = "pplx-space-stopwatch"
-version = "0.8.1"
+version = "0.8.2"
+
+[[package]]
+name = "pplx-space-storage-uri"
+version = "0.8.2"
+dependencies = [
+ "thiserror 2.0.20",
+]
+
+[[package]]
+name = "pplx-space-storage-vend-store"
+version = "0.8.2"
+dependencies = [
+ "pplx-space-accounts",
+ "pplx-space-postgres-pool",
+ "pplx-space-sql-locator",
+ "sqlx",
+]
+
+[[package]]
+name = "pplx-space-stream-relay"
+version = "0.8.2"
+dependencies = [
+ "thiserror 2.0.20",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
+name = "pplx-space-subject-model"
+version = "0.8.2"
+dependencies = [
+ "pplx-space-sandbox-model",
+ "pplx-space-template-model",
+ "serde",
+ "thiserror 2.0.20",
+]
+
+[[package]]
+name = "pplx-space-substrate"
+version = "0.8.2"
+dependencies = [
+ "axum",
+ "pplx-space-accounts",
+ "pplx-space-auto-lifecycle",
+ "pplx-space-cluster-pool",
+ "pplx-space-common-grpc",
+ "pplx-space-content-digest",
+ "pplx-space-db-test-fixtures",
+ "pplx-space-env-vars",
+ "pplx-space-execution-catalog",
+ "pplx-space-execution-spec",
+ "pplx-space-grpc-metrics",
+ "pplx-space-http-server",
+ "pplx-space-k8s-ids",
+ "pplx-space-metrics-emit",
+ "pplx-space-native-files",
+ "pplx-space-net-common",
+ "pplx-space-node-api-client",
+ "pplx-space-node-model",
+ "pplx-space-observability",
+ "pplx-space-postgres-pool",
+ "pplx-space-public-api",
+ "pplx-space-public-api-http",
+ "pplx-space-rpc-contracts",
+ "pplx-space-runtime-environment-catalog-store",
+ "pplx-space-runtime-environment-policy-store",
+ "pplx-space-sandbox-admission-model",
+ "pplx-space-sandbox-metrics",
+ "pplx-space-sandbox-model",
+ "pplx-space-sandbox-store",
+ "pplx-space-sbx-mgr-client",
+ "pplx-space-snapshot-model",
+ "pplx-space-snapshot-store",
+ "pplx-space-template-model",
+ "pplx-space-template-release-store",
+ "pplx-space-test-env",
+ "prost-types",
+ "rand 0.10.2",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.20",
+ "time",
+ "tokio",
+ "tonic",
+ "tower-http 0.7.1",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
+name = "pplx-space-substrate-direct"
+version = "0.8.2"
+dependencies = [
+ "axum",
+ "futures-util",
+ "pplx-space-accounts",
+ "pplx-space-artifact-model",
+ "pplx-space-auto-lifecycle",
+ "pplx-space-common-grpc",
+ "pplx-space-cpu-arch",
+ "pplx-space-credmgr-client",
+ "pplx-space-db-test-fixtures",
+ "pplx-space-direct-coordinator",
+ "pplx-space-direct-store",
+ "pplx-space-execution-catalog",
+ "pplx-space-execution-spec",
+ "pplx-space-k8s-ids",
+ "pplx-space-net-common",
+ "pplx-space-node-api-sim",
+ "pplx-space-node-execution-inventory-store",
+ "pplx-space-node-model",
+ "pplx-space-node-registration-store",
+ "pplx-space-node-status-store",
+ "pplx-space-node-template-inventory-store",
+ "pplx-space-policy-authority",
+ "pplx-space-postgres-pool",
+ "pplx-space-sandbox-model",
+ "pplx-space-sandbox-store",
+ "pplx-space-sandbox-teardown",
+ "pplx-space-sbx-mgr-client",
+ "pplx-space-snapshot-model",
+ "pplx-space-snapshot-store",
+ "pplx-space-sql-locator",
+ "pplx-space-substrate",
+ "pplx-space-substrate-placement",
+ "pplx-space-template-model",
+ "pplx-space-template-release-store",
+ "pplx-space-template-store",
+ "pplx-space-test-env",
+ "prost",
+ "rstest",
+ "serde_json",
+ "sqlx",
+ "thiserror 2.0.20",
+ "time",
+ "tokio",
+ "tokio-util",
+ "tonic",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "pplx-space-substrate-kubernetes"
+version = "0.8.2"
+dependencies = [
+ "axum",
+ "futures-util",
+ "http-body-util",
+ "hyper",
+ "insta",
+ "jiff",
+ "k8s-openapi",
+ "kube",
+ "percent-encoding",
+ "pplx-space-accounts",
+ "pplx-space-accounts-store",
+ "pplx-space-api-route",
+ "pplx-space-artifact-model",
+ "pplx-space-auto-lifecycle",
+ "pplx-space-bearer-token",
+ "pplx-space-byte-size",
+ "pplx-space-cluster-pool",
+ "pplx-space-cluster-trigger-queue",
+ "pplx-space-common-grpc",
+ "pplx-space-content-digest",
+ "pplx-space-cpu-arch",
+ "pplx-space-db-test-fixtures",
+ "pplx-space-direct-coordinator",
+ "pplx-space-durations",
+ "pplx-space-env-vars",
+ "pplx-space-events",
+ "pplx-space-execution-catalog",
+ "pplx-space-execution-spec",
+ "pplx-space-grpc-metrics",
+ "pplx-space-grpc-server",
+ "pplx-space-guest-process",
+ "pplx-space-internal-api-server",
+ "pplx-space-k8s-ids",
+ "pplx-space-k8s-node-id",
+ "pplx-space-kube-client",
+ "pplx-space-metrics-emit",
+ "pplx-space-net-common",
+ "pplx-space-node-api-client",
+ "pplx-space-node-api-sim",
+ "pplx-space-node-drain",
+ "pplx-space-node-group-store",
+ "pplx-space-node-mgr-client",
+ "pplx-space-node-model",
+ "pplx-space-node-registration-store",
+ "pplx-space-node-status-store",
+ "pplx-space-node-template-inventory-store",
+ "pplx-space-node-test-fixtures",
+ "pplx-space-observability",
+ "pplx-space-policy-authority",
+ "pplx-space-postgres-pool",
+ "pplx-space-public-api",
+ "pplx-space-public-operation-store",
+ "pplx-space-rpc-contracts",
+ "pplx-space-runtime-environment-catalog-store",
+ "pplx-space-runtime-environment-policy-store",
+ "pplx-space-rustls-provider",
+ "pplx-space-sandbox-metrics",
+ "pplx-space-sandbox-model",
+ "pplx-space-sandbox-pod",
+ "pplx-space-sandbox-portability",
+ "pplx-space-sandbox-store",
+ "pplx-space-sandbox-teardown",
+ "pplx-space-sandbox-test-fixtures",
+ "pplx-space-sbx-mgr-client",
+ "pplx-space-snapshot-model",
+ "pplx-space-snapshot-store",
+ "pplx-space-snapshot-test-fixtures",
+ "pplx-space-sql-locator",
+ "pplx-space-state-reconciliation",
+ "pplx-space-substrate",
+ "pplx-space-substrate-placement",
+ "pplx-space-template-model",
+ "pplx-space-template-release-store",
+ "pplx-space-template-store",
+ "pplx-space-test-env",
+ "pplx-space-work-coalescer",
+ "prost",
+ "prost-types",
+ "rand 0.10.2",
+ "rcgen",
+ "rstest",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "tempfile",
+ "thiserror 2.0.20",
+ "time",
+ "tokio",
+ "tokio-stream",
+ "tokio-util",
+ "tonic",
+ "tonic-health",
+ "tower",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
+name = "pplx-space-substrate-placement"
+version = "0.8.2"
+dependencies = [
+ "k8s-openapi",
+ "pplx-space-accounts",
+ "pplx-space-content-digest",
+ "pplx-space-db-test-fixtures",
+ "pplx-space-env-vars",
+ "pplx-space-execution-catalog",
+ "pplx-space-execution-spec",
+ "pplx-space-metrics-emit",
+ "pplx-space-net-common",
+ "pplx-space-node-group-store",
+ "pplx-space-node-model",
+ "pplx-space-node-status-store",
+ "pplx-space-node-template-inventory-store",
+ "pplx-space-postgres-pool",
+ "pplx-space-sandbox-model",
+ "pplx-space-sandbox-pod",
+ "pplx-space-substrate",
+ "pplx-space-template-model",
+ "pplx-space-template-release-store",
+ "pplx-space-template-store",
+ "pplx-space-test-env",
+ "sqlx",
+ "thiserror 2.0.20",
+ "tokio",
+ "tracing",
+ "uuid",
+]
 
 [[package]]
 name = "pplx-space-systemd-watchdog"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "tokio",
  "tracing",
 ]
 
 [[package]]
+name = "pplx-space-template-builds"
+version = "0.8.2"
+dependencies = [
+ "axum",
+ "pplx-space-accounts",
+ "pplx-space-bearer-token",
+ "pplx-space-build-mgr-client",
+ "pplx-space-common-grpc",
+ "pplx-space-content-digest",
+ "pplx-space-db-test-fixtures",
+ "pplx-space-execution-spec",
+ "pplx-space-metrics-emit",
+ "pplx-space-net-common",
+ "pplx-space-node-api-client",
+ "pplx-space-node-model",
+ "pplx-space-node-registration-store",
+ "pplx-space-postgres-pool",
+ "pplx-space-sql-locator",
+ "pplx-space-substrate",
+ "pplx-space-substrate-direct",
+ "pplx-space-template-model",
+ "pplx-space-template-release-store",
+ "pplx-space-template-store",
+ "pplx-space-template-test-fixtures",
+ "rstest",
+ "sqlx",
+ "thiserror 2.0.20",
+ "time",
+ "tokio",
+ "tonic",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "pplx-space-template-cache-permissions"
+version = "0.8.2"
+dependencies = [
+ "pplx-space-host-layout",
+]
+
+[[package]]
+name = "pplx-space-template-manifest"
+version = "0.8.2"
+dependencies = [
+ "pplx-space-content-digest",
+ "pplx-space-cpu-arch",
+ "pplx-space-execution-spec",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.20",
+]
+
+[[package]]
 name = "pplx-space-template-mgr"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "async-trait",
  "blake3",
  "futures-util",
  "hex",
+ "http-body-util",
  "jiff",
  "nix 0.31.3",
- "pplx-space-common-core",
+ "pplx-space-accounts",
+ "pplx-space-artifact-model",
+ "pplx-space-atomic-file",
+ "pplx-space-auto-lifecycle",
+ "pplx-space-btrfs",
  "pplx-space-common-grpc",
- "pplx-space-common-io",
- "pplx-space-common-jobs",
- "pplx-space-common-lru-reaper",
+ "pplx-space-content-digest",
+ "pplx-space-content-hasher",
+ "pplx-space-cpu-arch",
  "pplx-space-db-test-fixtures",
+ "pplx-space-env-vars",
  "pplx-space-execution-catalog",
  "pplx-space-execution-common",
+ "pplx-space-execution-spec",
  "pplx-space-feature-flags",
  "pplx-space-grpc-rate-limiter",
  "pplx-space-grpc-server",
+ "pplx-space-guest-process",
+ "pplx-space-host-layout",
  "pplx-space-internal-api-server",
  "pplx-space-local-health",
+ "pplx-space-lru-reaper",
  "pplx-space-metrics-emit",
  "pplx-space-net-common",
  "pplx-space-node-api-client",
  "pplx-space-node-mgr-client",
- "pplx-space-node-runtime-core",
  "pplx-space-observability",
  "pplx-space-page-cache",
+ "pplx-space-policy-authority",
  "pplx-space-reconcile-metrics",
+ "pplx-space-reflink",
  "pplx-space-rpc-auth",
+ "pplx-space-sandbox-model",
  "pplx-space-sbx-mgr-client",
  "pplx-space-service-host",
  "pplx-space-service-lifecycle",
  "pplx-space-service-mutex",
- "pplx-space-sqlite",
+ "pplx-space-snapshot-model",
+ "pplx-space-sparse-file",
  "pplx-space-state-reconciliation",
- "pplx-space-stopwatch",
+ "pplx-space-subject-model",
+ "pplx-space-template-cache-permissions",
+ "pplx-space-template-manifest",
  "pplx-space-template-mgr-client",
+ "pplx-space-template-mgr-store",
+ "pplx-space-template-model",
  "pplx-space-test-env",
+ "pplx-space-test-hooks",
  "pplx-space-uds-peer-auth",
  "pplx-space-unix-socket-bind",
  "pplx-space-volmgr-client",
+ "pplx-space-zstd-file-codec",
+ "prost",
  "prost-types",
  "rand 0.10.2",
  "rstest",
@@ -8093,15 +10371,15 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-template-mgr-cli"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "anyhow",
  "clap",
  "comfy-table",
  "pplx-space-common-cli",
- "pplx-space-common-core",
  "pplx-space-net-common",
  "pplx-space-node-api-client",
+ "pplx-space-policy-authority",
  "pplx-space-sbx-mgr-client",
  "pplx-space-template-mgr-client",
  "tokio",
@@ -8109,17 +10387,21 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-template-mgr-client"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "anyhow",
- "pplx-space-common-core",
  "pplx-space-common-grpc",
  "pplx-space-common-proto-build",
+ "pplx-space-content-digest",
  "pplx-space-execution-common",
+ "pplx-space-execution-spec",
+ "pplx-space-host-layout",
  "pplx-space-metrics-emit",
  "pplx-space-net-common",
  "pplx-space-observability",
+ "pplx-space-sandbox-model",
  "pplx-space-sbx-mgr-protocol",
+ "pplx-space-template-model",
  "prost",
  "thiserror 2.0.20",
  "tonic",
@@ -8130,11 +10412,27 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-template-mgr-store"
-version = "0.8.1"
+version = "0.8.2"
+dependencies = [
+ "pplx-space-auto-lifecycle",
+ "pplx-space-common-jobs",
+ "pplx-space-net-common",
+ "pplx-space-policy-authority",
+ "pplx-space-sql-locator",
+ "pplx-space-sqlite",
+ "pplx-space-template-model",
+ "ref-cast",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "thiserror 2.0.20",
+ "tonic",
+]
 
 [[package]]
 name = "pplx-space-template-mgr-svc"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "anyhow",
  "clap",
@@ -8145,8 +10443,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "pplx-space-template-model"
+version = "0.8.2"
+dependencies = [
+ "pplx-space-accounts",
+ "pplx-space-content-digest",
+ "pplx-space-execution-spec",
+ "pplx-space-sql-codec",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.20",
+ "uuid",
+]
+
+[[package]]
 name = "pplx-space-template-publish"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "anyhow",
  "clap",
@@ -8157,14 +10469,18 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-template-publisher"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "async-trait",
  "bytes",
- "pplx-space-common-core",
+ "pplx-space-artifact-model",
+ "pplx-space-content-digest",
  "pplx-space-execution-common",
+ "pplx-space-execution-spec",
  "pplx-space-node-api-client",
  "pplx-space-object-store",
+ "pplx-space-template-manifest",
+ "pplx-space-template-model",
  "serde_json",
  "thiserror 2.0.20",
  "tokio",
@@ -8173,8 +10489,112 @@ dependencies = [
 ]
 
 [[package]]
+name = "pplx-space-template-release-original"
+version = "0.8.2"
+dependencies = [
+ "pplx-space-db-test-fixtures",
+ "pplx-space-sql-locator",
+ "pplx-space-template-release-store",
+ "sqlx",
+ "tempfile",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "pplx-space-template-release-store"
+version = "0.8.2"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "http 1.5.0",
+ "pplx-space-accounts",
+ "pplx-space-artifact-model",
+ "pplx-space-content-digest",
+ "pplx-space-db-test-fixtures",
+ "pplx-space-execution-spec",
+ "pplx-space-node-test-fixtures",
+ "pplx-space-object-store",
+ "pplx-space-postgres-pool",
+ "pplx-space-sql-locator",
+ "pplx-space-template-model",
+ "pplx-space-template-release-original",
+ "pplx-space-template-store",
+ "pplx-space-test-env",
+ "rstest",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "thiserror 2.0.20",
+ "time",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "pplx-space-template-runtime"
+version = "0.8.2"
+dependencies = [
+ "pplx-space-guest-process",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.20",
+ "toml",
+]
+
+[[package]]
+name = "pplx-space-template-store"
+version = "0.8.2"
+dependencies = [
+ "pplx-space-accounts",
+ "pplx-space-auto-lifecycle",
+ "pplx-space-db-test-fixtures",
+ "pplx-space-net-common",
+ "pplx-space-node-model",
+ "pplx-space-node-registration-store",
+ "pplx-space-node-test-fixtures",
+ "pplx-space-postgres-pool",
+ "pplx-space-sql-locator",
+ "pplx-space-state-reconciliation",
+ "pplx-space-template-model",
+ "pplx-space-test-env",
+ "rstest",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "thiserror 2.0.20",
+ "time",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "pplx-space-template-test-fixtures"
+version = "0.8.2"
+dependencies = [
+ "pplx-space-accounts",
+ "pplx-space-accounts-store",
+ "pplx-space-byok-model",
+ "pplx-space-byok-store",
+ "pplx-space-db-test-fixtures",
+ "pplx-space-postgres-pool",
+ "pplx-space-public-api",
+ "pplx-space-public-operation-store",
+ "pplx-space-sql-locator",
+ "pplx-space-template-model",
+ "pplx-space-template-release-store",
+ "pplx-space-template-store",
+ "pplx-space-test-env",
+ "serde_json",
+ "sqlx",
+ "time",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "pplx-space-test-env"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "nix 0.31.3",
  "pplx-space-env-vars",
@@ -8182,8 +10602,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "pplx-space-test-hooks"
+version = "0.8.2"
+dependencies = [
+ "pplx-space-env-vars",
+]
+
+[[package]]
+name = "pplx-space-token-review"
+version = "0.8.2"
+dependencies = [
+ "sha2 0.11.0",
+ "tokio",
+]
+
+[[package]]
 name = "pplx-space-tokio-runtime"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "pplx-space-metrics-emit",
  "thiserror 2.0.20",
@@ -8192,8 +10627,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "pplx-space-transparent-proxy-socket"
+version = "0.8.2"
+dependencies = [
+ "libc",
+ "nix 0.31.3",
+]
+
+[[package]]
 name = "pplx-space-uds-peer-auth"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "http 1.5.0",
  "nix 0.31.3",
@@ -8207,7 +10650,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-unix-socket-bind"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "libc",
  "nix 0.31.3",
@@ -8222,56 +10665,82 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-unix-socket-path"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "thiserror 2.0.20",
 ]
 
 [[package]]
-name = "pplx-space-valkey"
-version = "0.8.1"
+name = "pplx-space-upload-writer"
+version = "0.8.2"
 dependencies = [
- "redis",
+ "libc",
+ "nix 0.31.3",
+ "pplx-space-test-env",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "pplx-space-uuid-id"
+version = "0.8.2"
+dependencies = [
+ "pplx-space-sql-codec",
+ "rusqlite",
+ "serde",
  "thiserror 2.0.20",
+ "uuid",
 ]
 
 [[package]]
 name = "pplx-space-volmgr"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "async-trait",
  "axum",
  "bytes",
- "dashmap",
  "futures-util",
+ "http 1.5.0",
  "insta",
  "nix 0.31.3",
- "pplx-space-common-core",
+ "pplx-space-accounts",
+ "pplx-space-aes-gcm-stream",
+ "pplx-space-artifact-model",
+ "pplx-space-byok-model",
  "pplx-space-common-grpc",
- "pplx-space-common-io",
  "pplx-space-common-jobs",
+ "pplx-space-cpu-admission",
  "pplx-space-credmgr-client",
  "pplx-space-grpc-rate-limiter",
  "pplx-space-grpc-server",
+ "pplx-space-host-layout",
+ "pplx-space-host-linux",
+ "pplx-space-keyed-lock",
  "pplx-space-local-health",
  "pplx-space-metrics-emit",
+ "pplx-space-node-disk-admission",
  "pplx-space-node-mgr-client",
  "pplx-space-object-store",
  "pplx-space-page-cache",
+ "pplx-space-reflink",
  "pplx-space-sandbox-grpc",
+ "pplx-space-sandbox-model",
  "pplx-space-service-host",
  "pplx-space-service-mutex",
- "pplx-space-sqlite",
+ "pplx-space-snapshot-model",
+ "pplx-space-sparse-file",
+ "pplx-space-subject-model",
  "pplx-space-test-env",
  "pplx-space-uds-peer-auth",
  "pplx-space-unix-socket-bind",
  "pplx-space-volmgr-client",
+ "pplx-space-volmgr-store",
+ "pplx-space-zstd-stream",
  "rstest",
  "rusqlite",
  "serde",
  "serde_json",
  "sha2 0.11.0",
- "sqlx",
  "tempfile",
  "thiserror 2.0.20",
  "tokio",
@@ -8279,6 +10748,8 @@ dependencies = [
  "tokio-util",
  "tonic",
  "tonic-health",
+ "tonic-prost",
+ "tower",
  "tracing",
  "tracing-subscriber",
  "uuid",
@@ -8288,7 +10759,7 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-volmgr-cli"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "anyhow",
  "clap",
@@ -8300,15 +10771,19 @@ dependencies = [
 
 [[package]]
 name = "pplx-space-volmgr-client"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "anyhow",
  "hex",
  "hyper-util",
  "insta",
- "pplx-space-common-core",
+ "pplx-space-accounts",
+ "pplx-space-artifact-model",
  "pplx-space-common-grpc",
  "pplx-space-common-proto-build",
+ "pplx-space-host-layout",
+ "pplx-space-snapshot-model",
+ "pplx-space-subject-model",
  "prost",
  "serde",
  "serde_json",
@@ -8321,13 +10796,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "pplx-space-volmgr-store"
+version = "0.8.2"
+dependencies = [
+ "pplx-space-common-jobs",
+ "pplx-space-job-id",
+ "pplx-space-sandbox-model",
+ "pplx-space-snapshot-model",
+ "pplx-space-sql-locator",
+ "pplx-space-sqlite",
+ "ref-cast",
+ "rusqlite",
+ "sqlx",
+ "tempfile",
+ "thiserror 2.0.20",
+ "tokio",
+ "tokio-util",
+ "tonic",
+]
+
+[[package]]
 name = "pplx-space-volmgr-svc"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "anyhow",
  "clap",
- "pplx-space-common-core",
  "pplx-space-credmgr-client",
+ "pplx-space-host-layout",
  "pplx-space-service-host",
  "pplx-space-service-lifecycle",
  "pplx-space-tokio-runtime",
@@ -8337,6 +10832,58 @@ dependencies = [
  "tonic",
  "tower",
  "uuid",
+]
+
+[[package]]
+name = "pplx-space-windows-vsock"
+version = "0.8.2"
+dependencies = [
+ "socket2",
+ "tokio",
+ "tokio-stream",
+ "tokio-util",
+ "tonic",
+ "tracing",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "pplx-space-work-coalescer"
+version = "0.8.2"
+dependencies = [
+ "dashmap",
+ "thiserror 2.0.20",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "pplx-space-zstd-file-codec"
+version = "0.8.2"
+dependencies = [
+ "blake3",
+ "hex",
+ "pplx-space-content-digest",
+ "pplx-space-content-hasher",
+ "pplx-space-page-cache",
+ "pplx-space-sparse-file",
+ "pplx-space-stopwatch",
+ "rstest",
+ "sha2 0.11.0",
+ "tempfile",
+ "thiserror 2.0.20",
+ "tracing",
+ "zstd",
+]
+
+[[package]]
+name = "pplx-space-zstd-stream"
+version = "0.8.2"
+dependencies = [
+ "thiserror 2.0.20",
+ "zstd",
 ]
 
 [[package]]
@@ -9069,9 +11616,9 @@ dependencies = [
 
 [[package]]
 name = "rustix"
-version = "1.1.4"
+version = "1.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b6fe4565b9518b83ef4f91bb47ce29620ca828bd32cb7e408f0062e9930ba190"
+checksum = "e5e76742e5294153d4dde1207dbec5bdd81eef6fabdc0d2118babadabfd858aa"
 dependencies = [
  "bitflags 2.13.2",
  "errno",
@@ -10835,9 +13382,9 @@ dependencies = [
 
 [[package]]
 name = "url"
-version = "2.5.8"
+version = "2.5.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ff67a8a4397373c3ef660812acab3268222035010ab8680ec4215f38ba3d0eed"
+checksum = "f00cd2407bb42c0ef17be88d4cf020f5cceffd121665bac9b8b9493a369b3b1a"
 dependencies = [
  "form_urlencoded",
  "idna",
@@ -11492,9 +14039,9 @@ dependencies = [
 
 [[package]]
 name = "xattr"
-version = "1.6.1"
+version = "1.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "32e45ad4206f6d2479085147f02bc2ef834ac85886624a23575ae137c8aa8156"
+checksum = "963d6fab92d5504b971dc8bd90ca743c2575e590bc8071ea5bc571598667ae08"
 dependencies = [
  "libc",
  "rustix",

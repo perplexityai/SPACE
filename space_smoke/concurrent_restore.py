@@ -2,9 +2,10 @@
 
 The compose hammer fired gated `connect` callers at three API processes and
 read a stub apiserver's counters. This module is its kind form: the callers
-are threads over the public route, the API is scaled to three replicas for
-the scenario, the counters are the API's own `sandbox_k8s_executions` rows and
-the sandbox's pods by label, and the windows are a namespace pod-count quota.
+are threads over the public route spread over the API's replicas, at least
+two and held at their standing count for the scenario, the counters are the
+API's own `sandbox_k8s_executions` rows and the sandbox's pods by label, and
+the windows are a namespace pod-count quota.
 Every fault is a named kind-only operation with its compensation armed before
 dispatch; the control surface is [`ConcurrentRestoreControl`].
 """
@@ -82,11 +83,12 @@ class ConcurrentRestoreAssertions:
 
     The compose hammer fired gated `connect` callers at three API processes
     and read a stub apiserver's counters. Here the callers are threads over
-    the public route, the API is scaled to three replicas for the scenario,
-    the counters are the API's own `sandbox_k8s_executions` rows and the pods
-    by label, the forced first-POST failure is a namespace pod-count quota
-    (the POST is refused at admission), and the mid-restore window is the
-    real restore's own: from the `creating` claim row until the pod runs.
+    the public route spread over the API's replicas, at least two and held
+    at their standing count for the scenario, the counters are the API's own
+    `sandbox_k8s_executions` rows and the pods by label, the forced
+    first-POST failure is a namespace pod-count quota (the POST is refused at
+    admission), and the mid-restore window is the real restore's own: from
+    the `creating` claim row until the pod runs.
     Every fault is a named kind-only operation with its compensation armed
     before dispatch.
     """
@@ -106,9 +108,17 @@ class ConcurrentRestoreAssertions:
 
     # --- environment shape ------------------------------------------------
 
-    def scale_api_for_contention(self, replicas: int = 3, *, rollout_timeout: float = 300) -> None:
-        """Run the public API at `replicas` for the scenario; scaled back at scope end."""
+    def pin_api_for_contention(self, *, at_least: int = 2, rollout_timeout: float = 300) -> None:
+        """Hold the public API at its standing replica count, and at least
+        `at_least`, for the scenario; released at scope end.
 
+        Kind's autoscaler keeps two replicas at least, which already puts the
+        callers in more than one API process, so this is a scale only where
+        the count is lower. Pinning the autoscaler's bounds stops it moving the
+        count, and resetting a caller's connection, mid-race.
+        """
+
+        replicas = max(at_least, self._control.public_api_replicas())
         previous_holder: list[int] = []
 
         def scale_back() -> None:
@@ -390,15 +400,14 @@ class ConcurrentRestoreAssertions:
         self._fixture.record(f"{label}_active_generation", active[0].generation)
         return active[0]
 
-    def wait_for_restore_in_flight(self, *, before: int, timeout: float = 60) -> ExecutionRow:
-        """Block until the callers have started claiming — the restore is in flight.
+    def wait_for_restore_claim(self, *, before: int, timeout: float = 60) -> ExecutionRow:
+        """Block until a caller has claimed a restore; it may already be retired.
 
         With the pod-count cap standing every claim's POST is refused and the
         claim is retired as `replaced` within milliseconds, then the caller
         re-claims; a poll for an *active* `creating` row never catches one
         (rev7 on the bench saw dozens of `replaced` rows and no active one).
-        Any new row after `before` is the signal: the callers are inside the
-        restore path. It doesn't mean they'll still be claiming when the cap
+        Any new row after `before` proves a caller entered the restore path. It doesn't mean they'll still be claiming when the cap
         lifts: each caller owns at most one refused claim before it returns
         500, so the re-claiming stops once every caller has had one.
         """

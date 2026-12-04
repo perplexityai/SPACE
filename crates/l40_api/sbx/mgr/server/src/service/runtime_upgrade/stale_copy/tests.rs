@@ -9,15 +9,20 @@
 
 use std::sync::{Arc, Mutex};
 
-use pplx_space_common_core::types::{ExecutionMetadata, LocalArtifactId};
+use pplx_space_execution_spec::ExecutionMetadata;
 use pplx_space_node_api_client::proto::{
     GetArtifactBackupLocationRequest, GetArtifactBackupLocationResponse,
     LocalArtifactBackupIdentity, backup_readiness_query::Artifact,
 };
+use pplx_space_snapshot_model::LocalArtifactId;
 use tonic::Status;
 
-use super::super::node_effects::tests::{Fixture, certified_target, fixture, remote_upgrade_wake};
-use super::super::rpc::tests::{authorization, operation, pod_upgrade, upgrade};
+use super::super::node_effects::tests::{
+    Fixture, certified_target, fixture, node_restoring_cow_only_copies, remote_upgrade_wake,
+};
+use super::super::rpc::tests::{
+    authorization, operation, pod_upgrade, report, report_for_attempt, upgrade,
+};
 use crate::db::RuntimeUpgradeOperationId;
 use crate::node_manager_transport::fake::FakeNodeManager;
 use crate::proto::{RuntimeUpgradeStageFrom, UpgradeRuntimeRequest, WakeTargetState};
@@ -224,11 +229,16 @@ fn decided_wake(f: &Fixture) -> crate::proto::WakeRequest {
 /// A suspended sandbox whose copy on the node pins `pin`, with the cleanups
 /// its eviction hands off recorded and answered as applied.
 fn stale_copy(encrypted: bool, pin: Option<&str>) -> (Fixture, Arc<Mutex<Vec<String>>>) {
-    let f = fixture(
-        SandboxState::Suspended,
-        encrypted,
-        FakeNodeManager::default(),
-    );
+    stale_copy_on(encrypted, pin, FakeNodeManager::default())
+}
+
+/// As [`stale_copy`], on a node whose node-manager is `node`.
+fn stale_copy_on(
+    encrypted: bool,
+    pin: Option<&str>,
+    node: FakeNodeManager,
+) -> (Fixture, Arc<Mutex<Vec<String>>>) {
+    let f = fixture(SandboxState::Suspended, encrypted, node);
     if let Some(pin) = pin {
         f.adopt_checkpoint_as(artifact(pin));
     }
@@ -263,17 +273,12 @@ impl Fixture {
     }
 
     fn local_artifact_exists(&self, id: &str) -> bool {
-        self.service
-            .db
-            .lock()
-            .unwrap()
-            .query_row(
-                "SELECT COUNT(*) FROM local_artifacts WHERE local_artifact_id = ?1",
-                crate::db::fixture::params![id],
-                |row| row.get::<_, i64>(0),
-            )
-            .unwrap()
-            == 1
+        crate::db::read::local_artifact(
+            &self.service.db.lock().unwrap(),
+            crate::db::read::LocalArtifactKey::Id(id.parse().unwrap()),
+        )
+        .unwrap()
+        .is_some()
     }
 
     /// The copy is exactly as seeded: suspended, pinning `pin`, and nothing
@@ -381,16 +386,25 @@ async fn a_direct_wake_upgrade_keeps_refusing_a_stale_copy() {
 /// A copy nothing proves backed up may be the only copy of something: it is
 /// refused before any node work. The stub backs the
 /// decided checkpoint, so only a proof of the copy's own pin counts. An
-/// unpinned copy has no artifact to prove.
+/// unpinned copy has no artifact to prove. Nothing is recorded for the
+/// operation, since the copy may be backed up later and an outcome on record
+/// would stop a later pod's eviction of it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unproven_stale_copy_is_refused_before_any_node_work() {
     with_cluster_api(BACKS_ONLY_DECIDED, async || {
         for pin in [Some(STALE), None] {
             let (f, cleanups) = stale_copy(false, pin);
-            let refused = f.pod_upgrade_error(operation()).await;
+            let operation_id = operation();
+            let refused = f.pod_upgrade_error(operation_id).await;
             assert_eq!(refused.code(), tonic::Code::FailedPrecondition, "{refused}");
             assert!(refused.message().contains("backed up"), "{refused}");
             f.assert_copy_untouched(pin, &cleanups);
+            let reported = report(&f.service, &f.sandbox_id, operation_id);
+            assert_eq!(
+                reported.status,
+                crate::proto::RuntimeUpgradeStatus::Absent as i32,
+                "{reported:?}"
+            );
         }
     })
     .await;
@@ -434,32 +448,33 @@ async fn a_stamped_backup_marker_proves_the_copy() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_copy_another_upgrade_owns_is_left_to_it() {
     with_cluster_api(BackupReadiness::backs(STALE), async || {
-        // (the other upgrade's phase, what the refusal says)
-        for (phase, says) in [
-            (None, "is moving this sandbox"),
-            (
-                Some("verified"),
-                "is retiring this sandbox's old checkpoint",
-            ),
+        // (whether the other upgrade verified its boot, what the refusal says)
+        for (verified, says) in [
+            (false, "is moving this sandbox"),
+            (true, "is retiring this sandbox's old checkpoint"),
         ] {
             let (f, cleanups) = stale_copy(false, Some(STALE));
             let record = crate::db::test_fixtures::fence_runtime_upgrade(
                 &f.service.db.lock().unwrap(),
                 &f.sandbox_id,
                 f.target.environment().unwrap(),
+                crate::db::RuntimeUpgradeTargetState::Started,
                 None,
             );
-            if let Some(phase) = phase {
-                f.service
-                    .db
-                    .lock()
-                    .unwrap()
-                    .execute(
-                        "UPDATE sandbox_runtime_upgrades SET phase = ?1 WHERE operation_id = ?2",
-                        crate::db::fixture::params![phase, record.operation_id.to_string()],
-                    )
-                    .unwrap();
-            }
+            // A verified boot started the sandbox, which unpinned the copy;
+            // suspended again since, it holds a copy of that boot's capture.
+            let pin = if verified {
+                let db = f.service.db.lock().unwrap();
+                super::super::tests::verify_boot(
+                    &db,
+                    record.operation_id,
+                    &f.sandbox_id,
+                    &f.target,
+                );
+                super::super::tests::user_suspend(&db, &f.sandbox_id).to_string()
+            } else {
+                STALE.to_string()
+            };
 
             let error = f
                 .service
@@ -475,7 +490,7 @@ async fn a_copy_another_upgrade_owns_is_left_to_it() {
 
             assert_eq!(error.code(), tonic::Code::Unavailable, "{error}");
             assert!(error.message().contains(says), "{error}");
-            f.assert_copy_untouched(Some(STALE), &cleanups);
+            f.assert_copy_untouched(Some(&pin), &cleanups);
         }
     })
     .await;
@@ -499,6 +514,7 @@ async fn a_copy_after_this_operations_outcome_is_left_to_the_upgrade() {
                     target_state: crate::db::RuntimeUpgradeTargetState::Started,
                     authorization_id: authorization().authorization_id,
                 },
+                Some(&crate::db::new_runtime_upgrade_attempt_id()),
             )
             .unwrap()
         );
@@ -508,6 +524,40 @@ async fn a_copy_after_this_operations_outcome_is_left_to_the_upgrade() {
         assert_eq!(refused.code(), tonic::Code::FailedPrecondition, "{refused}");
         assert!(refused.message().contains("decided from"), "{refused}");
         f.assert_copy_untouched(Some(STALE), &cleanups);
+    })
+    .await;
+}
+
+/// An operation that was only refused before it fenced anything, for another
+/// attempt, never touched the copy: a later attempt's upgrade still replaces a
+/// backed-up stale copy rather than being refused by the earlier refusal's
+/// record.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_operation_still_lets_a_later_attempt_replace_the_copy() {
+    with_cluster_api(BackupReadiness::backs(STALE), async || {
+        let (f, cleanups) = stale_copy(false, Some(STALE));
+        let operation_id = operation();
+        assert!(
+            crate::db::record_runtime_upgrade_refusal(
+                &f.service.db.lock().unwrap(),
+                &crate::db::RuntimeUpgradeRequestIdentity {
+                    operation_id,
+                    sandbox_id: f.sandbox_id.clone(),
+                    target_environment: f.target_environment().environment().unwrap(),
+                    target_state: crate::db::RuntimeUpgradeTargetState::Started,
+                    authorization_id: authorization().authorization_id,
+                },
+                "an-earlier-pod",
+                "the checkpoint isn't the one the upgrade was decided from",
+                None,
+            )
+            .unwrap()
+        );
+
+        let error = f.pod_upgrade_error(operation_id).await;
+
+        assert!(!error.message().contains("decided from"), "{error}");
+        f.assert_copy_evicted(&cleanups);
     })
     .await;
 }
@@ -539,7 +589,7 @@ async fn a_request_that_cant_stage_leaves_the_copy() {
             request
         };
         let misbound = with_identity(&|identity| {
-            identity.sandbox_id = Some(pplx_space_common_core::types::SandboxId::new().to_string());
+            identity.sandbox_id = Some(pplx_space_sandbox_model::SandboxId::new().to_string());
         });
         let elsewhere = with_identity(&|identity| {
             identity.current_node_id = Some(uuid::Uuid::now_v7().to_string());
@@ -579,16 +629,23 @@ async fn a_request_that_cant_stage_leaves_the_copy() {
 async fn a_copy_with_a_pending_upload_is_left_for_a_retry() {
     with_cluster_api(BackupReadiness::backs(STALE), async || {
         let (f, cleanups) = stale_copy(false, Some(STALE));
-        f.service
-            .db
-            .lock()
-            .unwrap()
-            .execute(
-                "INSERT INTO jobs (job_id, kind, status, payload, subject_id, created_at)
-                 VALUES (?1, 'snapshot_upload', 'pending', '{}', ?2, '1')",
-                crate::db::fixture::params![uuid::Uuid::now_v7().to_string(), f.sandbox_id],
-            )
-            .unwrap();
+        // The copy's own upload, as a backup enqueues it.
+        pplx_space_common_jobs::db::insert_job(
+            f.service.db.lock().unwrap().raw(),
+            pplx_space_common_jobs::db::InsertJob {
+                job_id: &pplx_space_accounts::JobId::new(),
+                kind: crate::snapshot_upload_jobs::SNAPSHOT_UPLOAD_JOB_KIND,
+                payload: "{}",
+                subject_id: Some(&f.sandbox_id),
+                dedup_key: Some(&crate::snapshot_upload_jobs::artifact_backup_dedup_key(
+                    artifact(STALE),
+                )),
+                max_attempts: 5,
+                traceparent: None,
+                priority: pplx_space_common_jobs::JobPriority::default(),
+            },
+        )
+        .unwrap();
 
         let refused = f.pod_upgrade_error(operation()).await;
 
@@ -599,22 +656,77 @@ async fn a_copy_with_a_pending_upload_is_left_for_a_retry() {
     .await;
 }
 
-/// The upgrade refuses to replace the copy pinning `pin`, backed up as it
-/// is, saying `says`, before any node work.
-async fn assert_left_in_place(encrypted: bool, pin: &'static str, says: &str) {
-    let (f, cleanups) = stale_copy(encrypted, Some(pin));
-    let refused = f.pod_upgrade_error(operation()).await;
-    assert_eq!(refused.code(), tonic::Code::FailedPrecondition, "{refused}");
-    assert!(refused.message().contains(says), "{refused}");
-    f.assert_copy_untouched(Some(pin), &cleanups);
+/// A backed-up encrypted copy is evicted to make way for the decided
+/// checkpoint as an unencrypted one is, with the switch on and a
+/// node-manager that finishes a staged encrypted disk. This shows the
+/// eviction and the
+/// staging attempt, not the replacement: the harness has no object store, so
+/// staging is what fails. Finishing a staged checkpoint's disk is covered by
+/// `staged_disk`'s tests, and the whole move by the two-worker Kind run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_backed_up_encrypted_stale_copy_is_evicted_for_staging() {
+    with_cluster_api(BackupReadiness::backs(STALE), async || {
+        let (mut f, cleanups) =
+            stale_copy_on(true, Some(STALE), node_restoring_cow_only_copies(true));
+        f.service.staged_checkpoint_disk = true;
+        let error = f.pod_upgrade_error(operation()).await;
+        assert!(!error.message().contains("decided from"), "{error}");
+        assert!(error.message().contains("stage"), "{error}");
+        f.assert_copy_evicted(&cleanups);
+    })
+    .await;
 }
 
-/// An encrypted copy stays, even backed up: an encrypted checkpoint staged
-/// in its place can't be cold-booted, so the upgrade would only fail later.
+/// An encrypted copy is kept, its row, pin, artifact and files untouched and
+/// no cleanup run, when the staged checkpoint replacing it couldn't be
+/// cold-booted: with the switch off, as before the switch existed, or with a
+/// node-manager that can't finish a staged encrypted disk, whether it says so
+/// or predates `GetCloneCapabilities`. The copy is backed up, so it would
+/// otherwise be evicted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_encrypted_stale_copy_is_left_in_place() {
+async fn an_encrypted_stale_copy_stays_unless_its_stage_can_be_cold_booted() {
     with_cluster_api(BackupReadiness::backs(STALE), async || {
-        assert_left_in_place(true, STALE, "encrypted checkpoint").await;
+        let cases: [(bool, FakeNodeManager, &[&str]); 3] = [
+            (false, node_restoring_cow_only_copies(true), &[]),
+            (
+                true,
+                node_restoring_cow_only_copies(false),
+                &["GetCloneCapabilities"],
+            ),
+            (true, FakeNodeManager::default(), &["GetCloneCapabilities"]),
+        ];
+        for (switch, node, asked) in cases {
+            let (mut f, cleanups) = stale_copy_on(true, Some(STALE), node);
+            f.service.staged_checkpoint_disk = switch;
+            let instance = f.checkpoint().parent().unwrap().join("instance");
+            let case = format!("switch {switch}, node asked {asked:?}");
+
+            let refused = f.pod_upgrade_error(operation()).await;
+
+            assert_eq!(
+                refused.code(),
+                tonic::Code::FailedPrecondition,
+                "{case}: {refused}"
+            );
+            assert!(refused.message().contains("encrypted"), "{case}: {refused}");
+            let row = f.row();
+            assert_eq!(
+                row.state,
+                SandboxStatus::Unowned(SandboxState::Suspended),
+                "{case}"
+            );
+            assert_eq!(
+                row.current_local_artifact_id,
+                Some(artifact(STALE)),
+                "{case}"
+            );
+            assert!(f.local_artifact_exists(STALE), "{case}");
+            assert!(f.checkpoint().is_dir(), "{case}");
+            assert!(instance.join("rootfs.ext4").is_file(), "{case}");
+            assert!(instance.join("cow.luks").is_file(), "{case}");
+            assert!(cleanups.lock().unwrap().is_empty(), "{case}");
+            assert_eq!(f._node.calls(), asked, "{case}");
+        }
     })
     .await;
 }
@@ -694,19 +806,24 @@ async fn an_unordered_or_unauthorized_upgrade_leaves_the_copy() {
 async fn a_request_the_row_would_fence_leaves_the_copy() {
     with_cluster_api(BackupReadiness::backs(STALE), async || {
         let (f, cleanups) = stale_copy(false, Some(STALE));
-        // The pod's identity is at generation 4.
-        f.service
-            .db
-            .lock()
-            .unwrap()
-            .execute(
-                "UPDATE sandboxes
-                    SET last_observed_route_generation = 9,
-                        last_observed_execution_generation = 9
-                  WHERE id = ?1",
-                crate::db::fixture::params![f.sandbox_id],
+        // The pod's identity is at generation 4; the row retained an
+        // activation's route evidence at generation 9.
+        super::super::tests::seeded(
+            crate::db::auto_lifecycle_delete_receipts::record_retained_route_evidence(
+                &f.service.db.lock().unwrap(),
+                f.sandbox_id.parse().unwrap(),
+                crate::auto_lifecycle_delete_receipts::RouteEvidence {
+                    execution_generation: pplx_space_sandbox_model::ExecutionGeneration::new(9)
+                        .unwrap(),
+                    activation_attempt_id:
+                        pplx_space_sandbox_model::SandboxActivationAttemptId::new(),
+                    substrate: pplx_space_node_model::NodeManagedBy::Kubernetes,
+                    provenance: crate::auto_lifecycle_delete_receipts::RouteIdentityProvenance::ClusterFenced,
+                },
             )
-            .unwrap();
+            .unwrap(),
+            "record_retained_route_evidence",
+        );
 
         let refused = f.pod_upgrade_error(operation()).await;
 
@@ -778,13 +895,14 @@ impl Fixture {
     /// cleanup rolled the row back to `suspended` with its pin, recorded the
     /// rollback receipt, and kept the activation's claim open, so kubelet's
     /// retry of the same pod matches it. Returns that pod's route identity.
-    fn roll_back_a_restore(&self) -> pplx_space_common_core::types::SpaceApiRouteIdentity {
-        use pplx_space_common_core::types::{
-            ExecutionGeneration, NodeManagedBy, RouteGeneration, SandboxActivationAttemptId,
+    fn roll_back_a_restore(&self) -> pplx_space_sandbox_model::SpaceApiRouteIdentity {
+        use pplx_space_node_model::NodeManagedBy;
+        use pplx_space_sandbox_model::{
+            ExecutionGeneration, RouteGeneration, SandboxActivationAttemptId,
         };
         let generation = ExecutionGeneration::new(4).unwrap();
         let attempt = SandboxActivationAttemptId::new();
-        let route = pplx_space_common_core::types::SpaceApiRouteIdentity {
+        let route = pplx_space_sandbox_model::SpaceApiRouteIdentity {
             sandbox_id: Some(self.sandbox_id.parse().unwrap()),
             route_generation: Some(RouteGeneration::new(4).unwrap()),
             execution_generation: Some(generation),
@@ -822,7 +940,7 @@ impl Fixture {
             &db,
             &self.sandbox_id,
             episode.id,
-            pplx_space_common_core::types::SandboxQuarantineReasonCode::RestorePrepareFailed,
+            pplx_space_sandbox_model::SandboxQuarantineReasonCode::RestorePrepareFailed,
             "restore prepare failed",
         )
         .unwrap();
@@ -838,7 +956,7 @@ impl Fixture {
     /// The pod's upgrade, retried under `route`.
     async fn retried_pod_upgrade(
         &self,
-        route: &pplx_space_common_core::types::SpaceApiRouteIdentity,
+        route: &pplx_space_sandbox_model::SpaceApiRouteIdentity,
     ) -> Status {
         let mut request = staged_pod_upgrade(self, &self.target_environment(), operation());
         request.start.as_mut().unwrap().route_identity =
@@ -888,12 +1006,12 @@ async fn a_retry_of_a_rolled_back_activation_never_replaces_the_copy() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_new_activation_after_a_rollback_replaces_the_copy() {
     with_cluster_api(BackupReadiness::backs(STALE), async || {
-        use pplx_space_common_core::types::{
+        use pplx_space_sandbox_model::{
             ExecutionGeneration, RouteGeneration, SandboxActivationAttemptId,
         };
         let (f, cleanups) = stale_copy(false, Some(STALE));
         let rolled_back = f.roll_back_a_restore();
-        let route = pplx_space_common_core::types::SpaceApiRouteIdentity {
+        let route = pplx_space_sandbox_model::SpaceApiRouteIdentity {
             route_generation: Some(RouteGeneration::new(5).unwrap()),
             execution_generation: Some(ExecutionGeneration::new(5).unwrap()),
             activation_attempt_id: Some(SandboxActivationAttemptId::new()),
@@ -977,17 +1095,13 @@ async fn a_backup_being_admitted_holds_off_the_eviction() {
     with_cluster_api(BACKS_ONLY_DECIDED, async || {
         let (f, cleanups) = stale_copy(false, Some(STALE));
         // The copy's bytes, which the admission checks before it persists.
-        let local_path: String = f
-            .service
-            .db
-            .lock()
-            .unwrap()
-            .query_row(
-                "SELECT local_path FROM local_artifacts WHERE local_artifact_id = ?1",
-                crate::db::fixture::params![STALE],
-                |row| row.get(0),
-            )
-            .unwrap();
+        let local_path: String = crate::db::read::local_artifact(
+            &f.service.db.lock().unwrap(),
+            crate::db::read::LocalArtifactKey::Id(artifact(STALE)),
+        )
+        .unwrap()
+        .unwrap()
+        .local_path;
         crate::service::suspend_snapshot_publication::write_full_suspend_artifact(
             std::path::Path::new(&local_path),
             &f.sandbox_id,
@@ -1182,12 +1296,12 @@ async fn a_backup_admitted_mid_eviction_backs_up_nothing() {
                 )
                 .unwrap()
             );
-            db.execute(
-                "UPDATE sandboxes
-                    SET cleanup_state = 'required', cleanup_completion = 'delete_row',
-                        cleanup_keep_filesystem = 0
-                  WHERE id = ?1",
-                crate::db::fixture::params![g.sandbox_id],
+            crate::db::mark_cleanup_required(
+                &db,
+                &g.sandbox_id,
+                false,
+                crate::db::CleanupCompletion::DeleteRow,
+                "the eviction's cleanup failed",
             )
             .unwrap();
         }
@@ -1217,32 +1331,33 @@ impl Fixture {
     /// Give the sandbox a named snapshot beside its copy, with no backup
     /// stamp: the eviction would delete it with the copy.
     fn add_unstamped_named_snapshot(&self) {
-        self.service
-            .db
-            .lock()
-            .unwrap()
-            .execute(
-                "INSERT INTO local_artifacts (
-                     local_artifact_id, sandbox_id, artifact_kind, artifact_origin,
-                     snapshot_name, local_path, created_at
-                 ) VALUES (?1, ?2, 'disk', 'snapshot', 'd-named', '/space/cache/named', '0')",
-                crate::db::fixture::params![NAMED, self.sandbox_id],
-            )
-            .unwrap();
+        crate::db::publish_named_local_artifact(
+            &self.service.db.lock().unwrap(),
+            &self.sandbox_id,
+            artifact(NAMED),
+            pplx_space_snapshot_model::ArtifactKind::Disk,
+            &"d-named".parse().unwrap(),
+            "/space/cache/named",
+        )
+        .unwrap();
     }
 
+    /// Whether the named snapshot carries a backup stamp, `None` without its
+    /// row. One reserved for deletion reads as stamped: the scan of
+    /// artifacts with no stamp leaves it out.
     fn named_snapshot_stamped(&self) -> Option<bool> {
-        self.service
-            .db
-            .lock()
-            .unwrap()
-            .query_row(
-                "SELECT backup_completed_at IS NOT NULL FROM local_artifacts
-                  WHERE local_artifact_id = ?1",
-                crate::db::fixture::params![NAMED],
-                |row| row.get(0),
-            )
-            .ok()
+        let db = self.service.db.lock().unwrap();
+        crate::db::read::local_artifact(
+            &db,
+            crate::db::read::LocalArtifactKey::Id(artifact(NAMED)),
+        )
+        .unwrap()?;
+        Some(
+            !crate::db::scan::local_only_artifacts(&db)
+                .unwrap()
+                .iter()
+                .any(|row| row.local_artifact_id == artifact(NAMED)),
+        )
     }
 }
 
@@ -1335,3 +1450,141 @@ async fn a_proven_named_snapshot_lets_the_disk_pressure_eviction_go() {
 }
 
 mod unrecorded;
+
+/// An attempt's finality survives an eviction of its sandbox's row, so its
+/// delayed retry never fences or boots. Attempt A, sent without `stage_from`,
+/// is refused for the stale copy; attempt B evicts the copy, deleting the
+/// row, and the sandbox is staged again under the same id, now pinning the
+/// decided checkpoint A's retry would otherwise pass. A's retry gets its
+/// refusal back before anything is staged, fenced or asked of node-manager,
+/// with `stage_from` while the sandbox is absent and without it once the
+/// sandbox is back, and so does a `GetRuntimeUpgrade` naming A.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_attempts_retry_stays_refused_after_another_attempt_restages_the_sandbox() {
+    const ATTEMPT_A: &str = "attempt-a";
+    const ATTEMPT_B: &str = "attempt-b";
+    with_cluster_api(BackupReadiness::backs(STALE), async || {
+        let (f, cleanups) = stale_copy(false, Some(STALE));
+        let operation_id = operation();
+        let attempt_a = || {
+            let mut request = staged_pod_upgrade(&f, &f.target_environment(), operation_id);
+            request.stage_from = None;
+            request.attempt_id = Some(ATTEMPT_A.into());
+            request
+        };
+        let refused = upgrade(&f.service, attempt_a()).await.unwrap_err();
+        assert_eq!(refused.code(), tonic::Code::FailedPrecondition, "{refused}");
+        assert!(refused.message().contains("decided from"), "{refused}");
+
+        let mut attempt_b = staged_pod_upgrade(&f, &f.target_environment(), operation_id);
+        attempt_b.attempt_id = Some(ATTEMPT_B.into());
+        upgrade(&f.service, attempt_b)
+            .await
+            .expect_err("this harness has no object store to stage from");
+        f.assert_copy_evicted(&cleanups);
+        assert!(
+            f.service.lookup_sandbox(&f.sandbox_id).is_err(),
+            "the eviction deleted the sandbox's row"
+        );
+        // A's delayed retry with `stage_from`, while the sandbox is absent,
+        // gets its refusal back before anything is staged.
+        let calls_before_staged_retry = f._node.calls().len();
+        let mut staged_retry = staged_pod_upgrade(&f, &f.target_environment(), operation_id);
+        staged_retry.attempt_id = Some(ATTEMPT_A.into());
+        let staged_retried = upgrade(&f.service, staged_retry).await.unwrap_err();
+        assert_eq!(
+            staged_retried.code(),
+            tonic::Code::FailedPrecondition,
+            "{staged_retried}"
+        );
+        assert!(
+            staged_retried
+                .message()
+                .contains(&format!("was refused for attempt {ATTEMPT_A}")),
+            "{staged_retried}"
+        );
+        assert_eq!(
+            f._node.calls().len(),
+            calls_before_staged_retry,
+            "{:?}",
+            f._node.calls()
+        );
+        assert!(
+            f.service.lookup_sandbox(&f.sandbox_id).is_err(),
+            "nothing was staged for the retry"
+        );
+
+        // The stage attempt B's retry completes: the sandbox is back,
+        // suspended on the decided checkpoint.
+        {
+            let conn = f.service.db.lock().unwrap();
+            crate::db::fixture::insert_test_sandbox(&conn, &f.sandbox_id, SandboxState::Suspended);
+            crate::db::upsert_sandbox_execution_metadata(&conn, &f.sandbox_id, &f.source).unwrap();
+        }
+        f.adopt_checkpoint_as(artifact(DECIDED));
+        let calls_before_retry = f._node.calls().len();
+
+        let retried = upgrade(&f.service, attempt_a()).await.unwrap_err();
+
+        assert_eq!(retried.code(), tonic::Code::FailedPrecondition, "{retried}");
+        assert!(
+            retried
+                .message()
+                .contains(&format!("was refused for attempt {ATTEMPT_A}")),
+            "{retried}"
+        );
+        assert_eq!(
+            f._node.calls().len(),
+            calls_before_retry,
+            "{:?}",
+            f._node.calls()
+        );
+        let reported = report(&f.service, &f.sandbox_id, operation_id);
+        assert_eq!(
+            reported.status,
+            crate::proto::RuntimeUpgradeStatus::Absent as i32,
+            "nothing was fenced for the operation: {reported:?}"
+        );
+        // A caller waiting on attempt A gets A's refusal, as its retry did,
+        // though the operation's report went with the evicted row.
+        let for_a = report_for_attempt(&f.service, &f.sandbox_id, operation_id, ATTEMPT_A);
+        assert_eq!(
+            for_a.status,
+            crate::proto::RuntimeUpgradeStatus::Refused as i32,
+            "{for_a:?}"
+        );
+        assert_eq!(for_a.attempt_id.as_deref(), Some(ATTEMPT_A));
+        assert!(
+            for_a
+                .failure
+                .as_deref()
+                .is_some_and(|failure| failure.contains("decided from")),
+            "{for_a:?}"
+        );
+        // A caller naming another sandbox for the operation is refused, as
+        // it is while the report stands, by both RPCs.
+        let mut misnamed = attempt_a();
+        misnamed.sandbox_id = pplx_space_sandbox_model::SandboxId::new().to_string();
+        if let Some(start) = misnamed.start.as_mut() {
+            start.sandbox_id.clone_from(&misnamed.sandbox_id);
+        }
+        let misnamed = upgrade(&f.service, misnamed).await.unwrap_err();
+        assert_eq!(misnamed.code(), tonic::Code::InvalidArgument, "{misnamed}");
+        let elsewhere = f
+            .service
+            .get_runtime_upgrade(&crate::service::activation_support::internal_request(
+                crate::proto::GetRuntimeUpgradeRequest {
+                    sandbox_id: pplx_space_sandbox_model::SandboxId::new().to_string(),
+                    operation_id: operation_id.to_string(),
+                    attempt_id: Some(ATTEMPT_A.to_string()),
+                },
+            ))
+            .unwrap_err();
+        assert_eq!(
+            elsewhere.code(),
+            tonic::Code::InvalidArgument,
+            "{elsewhere}"
+        );
+    })
+    .await;
+}

@@ -2,6 +2,7 @@
 //! nodes that keep a live registry row.
 
 use super::*;
+use pplx_space_node_model::{NodeRole, SubstrateKind};
 
 #[tokio::test]
 async fn reconcile_targets_require_a_live_registration_only_for_direct_nodes() -> TestResult {
@@ -9,28 +10,21 @@ async fn reconcile_targets_require_a_live_registration_only_for_direct_nodes() -
     let kubernetes = NodeId::new();
     let unregistered_direct = NodeId::new();
     let registered_direct = NodeId::new();
-    for (node_id, managed_by) in [
-        (kubernetes, "k8s"),
-        (unregistered_direct, "space"),
-        (registered_direct, "space"),
-    ] {
-        sqlx::query(sql!(
-            "INSERT INTO nodes (id, address, role, managed_by, state)
-             VALUES ($1, '10.0.0.80'::INET, 'worker', $2, 'ready')"
-        ))
-        .bind(node_id)
-        .bind(managed_by)
-        .execute(&db.pool)
+    seed_k8s_node(&db.pool, kubernetes, "10.0.0.80", NodeRole::Worker).await?;
+    for node_id in [unregistered_direct, registered_direct] {
+        seed_node(
+            &db.pool,
+            node_id,
+            "10.0.0.80",
+            NodeRole::Worker,
+            SubstrateKind::Space,
+            "ready",
+        )
         .await?;
     }
-    sqlx::query(sql!(
-        "INSERT INTO node_direct (node_id, node_api_endpoint) VALUES ($1, '10.0.0.80:9802')"
-    ))
-    .bind(registered_direct)
-    .execute(&db.pool)
-    .await?;
+    seed_direct_registration(&db.pool, registered_direct, None, "10.0.0.80:9802").await?;
 
-    let mut tx = db.pool.begin().await?;
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
     let targets = reconcile_target_node_ids(&mut tx).await?;
     tx.rollback().await?;
 

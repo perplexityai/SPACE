@@ -1,6 +1,4 @@
 use super::*;
-use std::io::{Read as _, Write as _};
-use std::net::TcpListener;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 struct FixedInstanceTypeProvider {
@@ -95,62 +93,6 @@ async fn unknown_instance_type_fails_closed_without_selecting_a_profile() {
     assert!(config.capacity_profile.is_none());
 }
 
-fn spawn_imdsv2_server(instance_type: &'static str) -> (String, std::thread::JoinHandle<()>) {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let endpoint = format!("http://{}", listener.local_addr().unwrap());
-    let handle = std::thread::spawn(move || {
-        let read_request = |stream: &mut std::net::TcpStream| {
-            let mut request = Vec::new();
-            let mut buffer = [0_u8; 1024];
-            while !request.ends_with(b"\r\n\r\n") {
-                let read = stream.read(&mut buffer).unwrap();
-                assert_ne!(read, 0, "request ended before the HTTP headers");
-                request.extend_from_slice(&buffer[..read]);
-            }
-            String::from_utf8(request).unwrap()
-        };
-
-        let (mut token_stream, _) = listener.accept().unwrap();
-        let token_request = read_request(&mut token_stream);
-        assert!(token_request.starts_with("PUT /latest/api/token HTTP/1.1\r\n"));
-        assert!(
-            token_request
-                .to_ascii_lowercase()
-                .contains("x-aws-ec2-metadata-token-ttl-seconds: 60\r\n")
-        );
-        token_stream
-            .write_all(
-                b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\ntest-token",
-            )
-            .unwrap();
-
-        let (mut metadata_stream, _) = listener.accept().unwrap();
-        let metadata_request = read_request(&mut metadata_stream);
-        assert!(metadata_request.starts_with("GET /latest/meta-data/instance-type HTTP/1.1\r\n"));
-        assert!(
-            metadata_request
-                .to_ascii_lowercase()
-                .contains("x-aws-ec2-metadata-token: test-token\r\n")
-        );
-        write!(
-            metadata_stream,
-            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{instance_type}",
-            instance_type.len()
-        )
-        .unwrap();
-    });
-    (endpoint, handle)
-}
-
-#[tokio::test]
-async fn imds_provider_uses_v2_token_to_read_instance_type() {
-    let (endpoint, server) = spawn_imdsv2_server("m5d.metal");
-    let provider = AwsImdsInstanceTypeProvider::for_endpoint(endpoint).unwrap();
-
-    assert_eq!(provider.instance_type().await.unwrap(), "m5d.metal");
-    server.join().unwrap();
-}
-
 fn devices() -> Vec<BlockDevice> {
     vec![
         BlockDevice {
@@ -182,6 +124,25 @@ fn absent_configuration_does_not_resolve_devices_or_write_cgroup() {
     let reservation = apply_parent_disk_io_reservation(&config).unwrap();
 
     assert!(matches!(reservation, ParentDiskIoReservation::Unconfigured));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn enabled_reservation_resolves_devices_under_the_configured_target() {
+    let config = DiskIoReservationConfig {
+        target_path: PathBuf::from("/path/that/does/not/exist"),
+        ..enabled_config()
+    };
+
+    let mut writer = RecordingWriter::default();
+
+    let error = apply_with_writer(&config, &mut writer).unwrap_err();
+
+    assert!(
+        error.starts_with("failed to inspect filesystem for /path/that/does/not/exist: "),
+        "{error}"
+    );
+    assert!(writer.writes.is_empty());
 }
 
 #[test]
@@ -314,58 +275,4 @@ fn any_cgroup_write_failure_aborts_enablement() {
     let error = apply_to_devices(&enabled_config(), devices(), &mut writer).unwrap_err();
     assert_eq!(error, "injected io.max write failure");
     assert_eq!(writer.writes.len(), 1);
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-fn btrfs_parser_returns_every_member_device() {
-    let output = r#"Label: 'cache'  uuid: deadbeef
-        Total devices 2 FS bytes used 4096
-        devid    1 size 100000 used 4096 path /dev/nvme1n1
-        devid    2 size 100000 used 4096 path /dev/nvme2n1
-    "#;
-    assert_eq!(
-        linux::parse_btrfs_device_paths(output).unwrap(),
-        vec![PathBuf::from("/dev/nvme1n1"), PathBuf::from("/dev/nvme2n1")]
-    );
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-fn leaf_resolution_unwraps_and_deduplicates_stacked_devices() {
-    let root = tempfile::tempdir().unwrap();
-    for device in ["253:0", "259:0", "259:1"] {
-        std::fs::create_dir_all(root.path().join(device).join("slaves")).unwrap();
-    }
-    for (name, value) in [("nvme0n1", "259:0"), ("nvme1n1", "259:1")] {
-        let slave = root.path().join("253:0/slaves").join(name);
-        std::fs::create_dir_all(&slave).unwrap();
-        std::fs::write(slave.join("dev"), value).unwrap();
-    }
-
-    let mut leaves = BTreeSet::new();
-    linux::expand_leaf_devices(
-        BlockDevice {
-            major: 253,
-            minor: 0,
-        },
-        root.path(),
-        &mut BTreeSet::new(),
-        &mut leaves,
-    )
-    .unwrap();
-
-    assert_eq!(
-        leaves,
-        BTreeSet::from([
-            BlockDevice {
-                major: 259,
-                minor: 0
-            },
-            BlockDevice {
-                major: 259,
-                minor: 1
-            }
-        ])
-    );
 }

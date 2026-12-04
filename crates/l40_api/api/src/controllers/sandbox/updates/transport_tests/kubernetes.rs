@@ -26,18 +26,7 @@ impl KubernetesFixture {
         let db = pg_test_db().await?;
         let node = insert_kubernetes_worker_node(&db.pool).await?;
         let sandbox = SandboxId::new();
-        sqlx::query(sql!(
-            "INSERT INTO sandboxes
-                 (id, user_id, org_id, managed_by, lifecycle, placement,
-                  active_node_id, network_policy_generation)
-             VALUES ($1, $2, $3, 'k8s', 'started', 'on_node', $4, 1)"
-        ))
-        .bind(sandbox)
-        .bind(SEED_USER_ID)
-        .bind(SEED_ORG_ID)
-        .bind(node)
-        .execute(&db.pool)
-        .await?;
+        seed_started(&db.pool, sandbox, "k8s", node).await?;
         let pod = insert_live_execution(&db.pool, sandbox, RouteIdentity::Published)
             .await?
             .pod;
@@ -57,6 +46,7 @@ impl KubernetesFixture {
         operation: AccessIdleOperation,
     ) -> Result<(), ControllerError> {
         self.controller
+            .lifecycle
             .send_access_idle_deadline(
                 client,
                 self.sandbox,
@@ -98,7 +88,7 @@ async fn untransmitted_update_is_replayed_once_on_a_fresh_client() -> TestResult
         let mut reader = client.clone();
         let state = reader
             .call(
-                &fixture.controller.substrate,
+                fixture.controller.substrate(),
                 fixture.sandbox,
                 tokio::time::Instant::now() + Duration::from_secs(10),
                 tonic::Request::new(pplx_space_sbx_mgr_client::proto::StateRequest {

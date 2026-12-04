@@ -117,8 +117,8 @@ const POOL_DONOR_SCAN_LIMIT: u32 = 32;
 /// What the node said about each donor execution this adoption asked about.
 #[derive(Default)]
 struct DonorAdmissions {
-    admitted: Vec<pplx_space_common_core::types::ExecutionMetadata>,
-    refused: Vec<(pplx_space_common_core::types::ExecutionMetadata, Status)>,
+    admitted: Vec<pplx_space_execution_spec::ExecutionMetadata>,
+    refused: Vec<(pplx_space_execution_spec::ExecutionMetadata, Status)>,
 }
 
 /// The donor adoption may claim, or the node's refusal of every one.
@@ -615,6 +615,7 @@ impl SandboxManagerService {
             sandbox_id: id.to_string(),
             template_filter: None,
             blocking: false,
+            discard_retained_filesystem_reason: None,
         }))
         .await?;
         Ok(())
@@ -711,65 +712,6 @@ impl SandboxManagerService {
         .await
     }
 
-    pub(super) async fn wait(
-        &self,
-        request: Request<WaitRequest>,
-    ) -> Result<Response<WaitResponse>, Status> {
-        self.authorize_peer(&request, "Wait", ALLOW_SANDBOX_OPERATOR)?;
-        let req = request.get_ref();
-        let sandbox = self.lookup_sandbox(&req.sandbox_id)?;
-        let id = sandbox.id.clone();
-        if req.timeout_secs == Some(0) {
-            return Err(Status::invalid_argument(
-                "timeout_secs must be greater than 0 when set",
-            ));
-        }
-        let timeout = req
-            .timeout_secs
-            .map(|secs| std::time::Duration::from_secs(secs as u64));
-
-        let start = tokio::time::Instant::now();
-
-        loop {
-            // Check current state from DB
-            let state = {
-                let db = self.db_conn()?;
-                crate::db::read::sandbox(&db, &id)
-                    .map_err(|e| Status::internal(format!("db error: {e}")))?
-                    .map(|row| (row.state, row.cleanup_completion))
-            };
-
-            if let Some((state, completion)) = state {
-                if state.completes_wait() {
-                    return Ok(Response::new(WaitResponse {
-                        sandbox_id: id,
-                        lifecycle: Some(
-                            crate::proto::SandboxLifecycleState::from(state.lifecycle()) as i32,
-                        ),
-                        cleanup: super::grpc_state_snapshot::cleanup_observation(
-                            super::grpc_state_snapshot::cleanup_owner(state),
-                            completion,
-                        ),
-                    }));
-                }
-
-                // Check timeout
-                if let Some(timeout) = timeout
-                    && start.elapsed() >= timeout
-                {
-                    return Err(Status::deadline_exceeded(format!(
-                        "sandbox {id} did not reach terminal state within {}s (current: {state})",
-                        timeout.as_secs(),
-                    )));
-                }
-            } else {
-                return Err(Status::not_found(format!("sandbox {id} no longer exists")));
-            }
-
-            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-        }
-    }
-
     pub(super) async fn clone_from_donor(
         &self,
         request: Request<CloneFromDonorRequest>,
@@ -787,26 +729,6 @@ impl SandboxManagerService {
     ) -> Result<Response<CloneFromDonorResponse>, Status> {
         let peer =
             self.authorize_peer(&request, "CloneFromDonor", ALLOW_SANDBOX_ADMIN_OR_TMPLMGR)?;
-        // Bound connect and capability lookup together. Reuse this channel for
-        // creation; never cache capability across a node-manager reconnect.
-        let mut node_client = tokio::time::timeout(Duration::from_secs(5), async {
-            let mut client = connect.await?;
-            let capabilities = client
-                .get_clone_capabilities(
-                    pplx_space_node_mgr_client::proto::CloneCapabilitiesRequest {},
-                )
-                .await
-                .map_err(|error| Status::new(error.code(), "node clone capability lookup failed"))?
-                .into_inner();
-            if !capabilities.prepared_clone_disposal {
-                return Err(Status::unimplemented(
-                    "node does not support prepared clone disposal",
-                ));
-            }
-            Ok::<_, Status>(client)
-        })
-        .await
-        .map_err(|_| Status::unavailable("node clone capability lookup timed out"))??;
         let req = request.get_ref();
         let donor_id = &req.donor_sandbox_id;
         let template = &req.template;
@@ -817,6 +739,25 @@ impl SandboxManagerService {
         self.authorize_template_manager_sandbox(&peer, &donor, "CloneFromDonor")?;
         let sandbox_owner = Self::authorize_sandbox_owner_label(&peer, &req.owner)?;
         let donor_id = &donor.id;
+        // Bound the connect and one round trip together before taking the
+        // donor's wake lock and cleanup fence. The donor's first RPC after
+        // the lock may be `CaptureVmState`, whose wait is far longer, so a
+        // node-manager that accepts connections but never answers must be
+        // refused here. `GetCloneCapabilities` is the probe because every
+        // node-manager answers it; its content is ignored. Reuse this channel
+        // for creation.
+        let mut node_client = tokio::time::timeout(Duration::from_secs(5), async {
+            let mut client = connect.await?;
+            client
+                .get_clone_capabilities(
+                    pplx_space_node_mgr_client::proto::CloneCapabilitiesRequest {},
+                )
+                .await
+                .map_err(|error| Status::new(error.code(), "node-manager liveness check failed"))?;
+            Ok::<_, Status>(client)
+        })
+        .await
+        .map_err(|_| Status::unavailable("node-manager connect or liveness check timed out"))??;
         let (donor, _wake, _donor_fence) = self.lock_pool_clone_donor(&peer, donor_id)?;
         let template_ref = pool_clone_template_ref(&donor, template)?;
         self.ensure_memory_state_supported(&donor, "clone pool donor")?;
@@ -861,7 +802,7 @@ impl SandboxManagerService {
         // activation, retries and upgrades; its first warm start still selects
         // a consumer from the producer record the clone copies.
         // Admission reuses the clone's channel, with its own 5 second budget
-        // like connect and capability lookup, since the donor stays fenced.
+        // like the liveness check, since the donor stays fenced.
         let execution = donor.execution_metadata.as_ref();
         if execution.is_none()
             && donor.runtime.parse::<RuntimeKind>().ok() != Some(RuntimeKind::Firecracker)

@@ -1,11 +1,7 @@
 use super::{ClusterApiService, adapter::TemplateOrg};
-use pplx_space_common_core::{
-    sql,
-    types::{
-        NodeId, OrgId, SystemPublicationGrantId, TemplateDesiredState, TemplateName,
-        TenantPublicationGrantId,
-    },
-};
+use pplx_space_accounts::{NodeId, OrgId, SystemPublicationGrantId, TenantPublicationGrantId};
+use pplx_space_postgres_pool::{DbError, Tx};
+use pplx_space_template_model::{TemplateDesiredState, TemplateName};
 use std::collections::BTreeSet;
 use tonic::Status;
 
@@ -96,20 +92,17 @@ impl ClusterApiService {
 
     pub(super) async fn lock_template_for_publication(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        tx: &mut Tx<'_>,
         name: &TemplateName,
         publisher: TemplateOrg,
     ) -> Result<Option<OrgId>, Status> {
         // Hold the ownership check through registration and tag writes, including
         // against concurrent administrative ownership or lifecycle changes.
-        let (owner, desired_state, managing_org) =
-            sqlx::query_as::<_, (Option<OrgId>, String, Option<OrgId>)>(sql!(
-                "SELECT org_id, desired_state,
-                    (SELECT managing_org_id FROM clusters WHERE singleton)
-             FROM templates WHERE name = $1 FOR UPDATE"
-            ))
-            .bind(name.as_str())
-            .fetch_optional(&mut **tx)
+        let pplx_space_template_store::templates::PublicationOwner {
+            org_id: owner,
+            desired_state,
+            managing_org_id: managing_org,
+        } = pplx_space_template_store::templates::lock_publication_owner(&mut *tx, name)
             .await
             .map_err(|err| storage_status("lock publication owner", &err))?
             .ok_or_else(|| Status::not_found("template does not exist"))?;
@@ -186,9 +179,9 @@ pub(super) fn missing_tenant_publication_grant() -> Status {
 }
 
 /// Contention aborts the transaction and permits retrying the publication.
-pub(super) fn storage_status(context: &str, error: &sqlx::Error) -> Status {
+pub(super) fn storage_status(context: &str, error: &DbError) -> Status {
     let message = format!("{context}: {error}");
-    if pplx_space_postgres_pool::contention::is_lock_contention(error) {
+    if error.is_lock_contention() {
         pplx_space_node_api_client::cluster::PublicationNotCommitted.into_status(message)
     } else {
         Status::internal(message)

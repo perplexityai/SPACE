@@ -53,7 +53,7 @@ impl std::fmt::Display for PortExposureRpc {
 /// gone-allocation cases, so it classifies by code directly (see
 /// `SandboxPortExposureApplyError`).
 pub(super) fn sbx_mgr_desired_state_apply_is_terminal(status: &tonic::Status) -> bool {
-    pplx_space_common_grpc::is_desired_state_apply_terminal(status)
+    pplx_space_rpc_status_protocol::is_desired_state_apply_terminal(status)
 }
 
 /// Failure applying one sandbox port exposure. RPC failures preserve the

@@ -1,0 +1,2096 @@
+//! The v2 loop's statements against Postgres: the evacuation record, the
+//! report, the `drained` edge, the cancel, the terminate transaction and
+//! the listing.
+
+use std::collections::BTreeMap;
+use std::str::FromStr;
+
+use pplx_space_accounts::{OrgId, UserId};
+use pplx_space_artifact_model::ExactStorageUri;
+use pplx_space_auto_lifecycle::AutoLifecyclePolicy;
+use pplx_space_cluster_pool::ClaimedSlotBindSource;
+use pplx_space_db_test_fixtures::{SEED_USER_ID, try_pg_test_db};
+use pplx_space_execution_spec::DiskIoLimits;
+use pplx_space_k8s_node_id::Ec2InstanceId;
+use pplx_space_node_model::NodeRole;
+use pplx_space_node_registration_store::direct::{AdminNodeRow, admin_node};
+use pplx_space_node_registration_store::drain_v2::{self, StoredV2Status};
+use pplx_space_node_registration_store::drain_write::{DrainColumnsUpdate, update_drain_columns};
+use pplx_space_node_registration_store::{K8sNodeRegistration, register_k8s_node};
+use pplx_space_node_status_store::{
+    EnvironmentRefsWrite, LocalBackupReportedAt, NodeStatusPublication, upsert_from_publish,
+};
+use pplx_space_sandbox_store::action_stamp::ActionStamp;
+use pplx_space_sandbox_store::k8s_executions::{claim, pool_claim::insert_first_generation};
+use pplx_space_sandbox_store::test_support::reads::{SandboxRowVersion, sandbox_row_version};
+use pplx_space_sandbox_store::{SandboxCreate, artifact_marker, insert_unplaced};
+use pplx_space_sandbox_test_fixtures::aged;
+use pplx_space_snapshot_model::{ArtifactOrigin, SnapshotId, SnapshotKind, SnapshotState};
+use pplx_space_snapshot_store::upload::finalize_attempt;
+use pplx_space_snapshot_store::{InsertOutcome, NewSnapshot, SnapshotArtifact};
+use pplx_space_test_env::TestResult;
+use serde_json::Value;
+
+use super::*;
+use crate::node_drain::store::tests::seed;
+
+const ORG: &str = "00000000-0000-0000-0000-000000000001";
+
+fn org() -> TestResult<OrgId> {
+    Ok(OrgId::from_uuid(Uuid::parse_str(ORG)?))
+}
+
+/// Register `node_id`'s Kubernetes Node as kube node sync does: named
+/// `worker-<id>.synthetic.internal`, under `uid`, reporting `instance` (none
+/// yet when `None`). Returns the Node's name.
+async fn register(
+    pool: &PgPool,
+    node_id: NodeId,
+    uid: &str,
+    instance: Option<&str>,
+) -> TestResult<String> {
+    let name = format!("worker-{}.synthetic.internal", node_id.as_uuid().simple());
+    let instance = instance
+        .map(|instance| Ec2InstanceId::parse(instance).ok_or("a synthetic instance id"))
+        .transpose()?;
+    register_k8s_node(
+        &mut *pool.acquire().await?,
+        K8sNodeRegistration {
+            node_id,
+            name: &name,
+            uid,
+            role: NodeRole::Worker,
+            address: Some("10.0.0.70"),
+            state: "registered",
+            manage_state: true,
+            instance_id: instance.as_ref(),
+        },
+        |_| {},
+    )
+    .await?;
+    Ok(name)
+}
+
+/// A Kubernetes worker whose Node reports no instance yet, under UID `uid`.
+async fn worker(pool: &PgPool) -> TestResult<NodeId> {
+    let node_id = NodeId::new();
+    register(pool, node_id, "uid", None).await?;
+    node_row(pool, node_id).await?;
+    Ok(node_id)
+}
+
+/// Write `node_id`'s drain phase as the admin route does: a drain's start
+/// stamps `drain_started_at`, `:undrain` (`None`) clears it and the mode,
+/// and `:terminate` keeps them.
+async fn move_phase(
+    executor: impl pplx_space_postgres_pool::Executor<'_>,
+    node_id: NodeId,
+    phase: Option<&'static str>,
+) -> TestResult {
+    let written = update_drain_columns(
+        executor,
+        node_id,
+        DrainColumnsUpdate {
+            phase,
+            set_started_at: phase == Some("draining"),
+            clear_started_at: phase.is_none(),
+            terminate_decrement_capacity: None,
+            drain_mode: None,
+        },
+    )
+    .await?;
+    if !written {
+        return Err(format!("node {node_id} must exist to move to {phase:?}").into());
+    }
+    Ok(())
+}
+
+/// Start a v2 drain of `node_id` as the admin `:drain` does: move it to
+/// `draining`, then write its v2 columns, holding `hold_seconds`, in one
+/// transaction. Returns the drain's generation.
+async fn start_v2(pool: &PgPool, node_id: NodeId, hold_seconds: i64) -> TestResult<i64> {
+    let mut tx = pool.begin().await?;
+    move_phase(&mut *tx, node_id, Some("draining")).await?;
+    drain_v2::start_v2_drain(&mut *tx, node_id, hold_seconds).await?;
+    tx.commit().await?;
+    generation(pool, node_id).await
+}
+
+/// The generation of `node_id`'s v2 drain.
+async fn generation(pool: &PgPool, node_id: NodeId) -> TestResult<i64> {
+    let status = drain_v2::drain_v2_columns(pool, node_id)
+        .await?
+        .and_then(|columns| columns.status)
+        .ok_or_else(|| format!("node {node_id} must carry a v2 status"))?;
+    Ok(i64::try_from(status.generation)?)
+}
+
+/// A worker under a v2 drain past its hold, so it evacuates.
+async fn draining(pool: &PgPool) -> TestResult<(NodeId, i64)> {
+    let node_id = worker(pool).await?;
+    let generation = start_v2(pool, node_id, 0).await?;
+    Ok((node_id, generation))
+}
+
+/// A v2 drain the operator undrained: its cancel is pending.
+async fn cancelled(pool: &PgPool) -> TestResult<(NodeId, i64)> {
+    let (node_id, generation) = draining(pool).await?;
+    move_phase(pool, node_id, None).await?;
+    Ok((node_id, generation))
+}
+
+/// A finished report: nothing pending, blocked or unrecorded.
+fn finished() -> StoredV2Report {
+    StoredV2Report {
+        reported_at: 1,
+        evacuated_grew_at: 1,
+        ..StoredV2Report::default()
+    }
+}
+
+/// Where [`done`] leaves a drain whose finished report is stored.
+#[derive(Clone, Copy, Debug)]
+enum Reached {
+    Draining,
+    /// The loop's `draining -> drained` edge.
+    Drained,
+    /// `:terminate` after it.
+    Terminating,
+    /// `:undrain`: the cancel is pending.
+    Cancelled,
+}
+
+/// A v2 drain past its hold whose generation's finished report is stored,
+/// with `evacuated` recorded, then moved on to `reached`. Returns the node
+/// and the drain's generation.
+async fn done(pool: &PgPool, reached: Reached, evacuated: &[String]) -> TestResult<(NodeId, i64)> {
+    done_with_mode(pool, reached, evacuated, false).await
+}
+
+/// [`done`], with the drain escalated to `forced` while it was `draining`
+/// when `escalated`: the admin's in-place `gentle → forced` escalation of a
+/// `:drain` against a node already draining, which writes `drain_mode` and
+/// keeps the phase, the start and the v2 status (so the generation).
+async fn done_with_mode(
+    pool: &PgPool,
+    reached: Reached,
+    evacuated: &[String],
+    escalated: bool,
+) -> TestResult<(NodeId, i64)> {
+    let (node_id, generation) = draining(pool).await?;
+    if escalated {
+        let written = update_drain_columns(
+            pool,
+            node_id,
+            DrainColumnsUpdate {
+                phase: Some("draining"),
+                set_started_at: false,
+                clear_started_at: false,
+                terminate_decrement_capacity: None,
+                drain_mode: Some(NodeDrainMode::Forced),
+            },
+        )
+        .await?;
+        if !written {
+            return Err(format!("node {node_id} must take the escalation").into());
+        }
+    }
+    if !record_v2_report(pool, node_id, generation, &finished(), &[], evacuated).await? {
+        return Err(format!("node {node_id} must take its own generation's report").into());
+    }
+    match reached {
+        Reached::Draining => {}
+        Reached::Cancelled => move_phase(pool, node_id, None).await?,
+        Reached::Drained | Reached::Terminating => {
+            if !advance_v2_drained(pool, node_id, generation).await? {
+                return Err(format!("node {node_id} must reach drained").into());
+            }
+            if matches!(reached, Reached::Terminating) {
+                move_phase(pool, node_id, Some("terminating")).await?;
+            }
+        }
+    }
+    Ok((node_id, generation))
+}
+
+/// Fence `instance` on `node_id`, as the terminate transaction does.
+async fn fence(pool: &PgPool, node_id: NodeId, instance: &str) -> TestResult {
+    write_fence(&mut *pool.acquire().await?, node_id, instance).await?;
+    Ok(())
+}
+
+/// Record that Auto Scaling accepted the termination of the fenced `instance`.
+async fn dispatch(pool: &PgPool, node_id: NodeId, generation: i64, instance: &str) -> TestResult {
+    if !record_v2_dispatched(pool, node_id, generation, instance).await? {
+        return Err(format!("node {node_id} must take the dispatch").into());
+    }
+    Ok(())
+}
+
+/// Record that EC2 listed `instance`, the one the drain asks about,
+/// `terminated`.
+async fn observe(pool: &PgPool, node_id: NodeId, generation: i64, instance: &str) -> TestResult {
+    if !record_v2_terminated_observed(pool, node_id, generation, instance).await? {
+        return Err(format!("node {node_id} must take the terminated record").into());
+    }
+    Ok(())
+}
+
+/// A re-drain of `node_id`: a fresh `:drain` after the last one, which
+/// starts another generation.
+async fn redrain(conn: &mut sqlx::PgConnection, node_id: NodeId) -> Result<(), String> {
+    move_phase(&mut *conn, node_id, Some("draining"))
+        .await
+        .map_err(|error| error.to_string())?;
+    drain_v2::start_v2_drain(&mut *conn, node_id, 0)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+/// How a listed row moves on before the effect that re-reads it.
+#[derive(Clone, Copy, Debug)]
+enum MoveOn {
+    /// A fresh `:drain`: another generation.
+    Redrained,
+    /// A registration of the same machine under a new Kubernetes UID.
+    Replaced,
+    /// A registration under the same UID that reports another instance.
+    InstanceCorrected,
+    /// `:undrain`.
+    Undrained,
+    /// The let-go cleared the drain.
+    Cleared,
+}
+
+async fn move_on(pool: &PgPool, node_id: NodeId, how: MoveOn) -> TestResult {
+    match how {
+        MoveOn::Redrained => redrain(&mut *pool.acquire().await?, node_id).await?,
+        MoveOn::Replaced => {
+            register(pool, node_id, "uid-replacement", Some(INSTANCE)).await?;
+        }
+        MoveOn::InstanceCorrected => {
+            register(pool, node_id, "uid", Some("i-0000000000000f0f0")).await?;
+        }
+        MoveOn::Undrained => move_phase(pool, node_id, None).await?,
+        MoveOn::Cleared => {
+            let generation = generation(pool, node_id).await?;
+            if !let_go_v2_node(pool, node_id, generation, Some("draining"), None, "let go").await? {
+                return Err(format!("node {node_id} must be let go").into());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Insert a Kubernetes sandbox of [`ORG`] as the API's create does, restoring
+/// a snapshot under a lease (`restoring`) when `restore` says so, else
+/// `creating`; unplaced either way.
+async fn create(pool: &PgPool, id: SandboxId, restore: bool) -> TestResult {
+    insert_unplaced(
+        pool,
+        &SandboxCreate {
+            id,
+            name: None,
+            user_id: UserId::from_uuid(SEED_USER_ID),
+            org_id: org()?,
+            managed_by: "k8s",
+            template: "base",
+            content_hash: "sha256:base",
+            vcpu: None,
+            memory_mib: None,
+            disk_mib: None,
+            disk_io_limits: DiskIoLimits::default(),
+            env: &BTreeMap::new(),
+            metadata: &BTreeMap::new(),
+            auto_lifecycle: &AutoLifecyclePolicy::default(),
+            network_policy_override_json: None,
+            egress_profiles: &[],
+            activating_client_id: None,
+        },
+        false,
+        restore.then(Uuid::now_v7),
+        300,
+    )
+    .await?;
+    Ok(())
+}
+
+/// A sandbox of [`ORG`] started on `node` (its pod scheduled there, its
+/// active and target node), or started with no node.
+async fn started(pool: &PgPool, node: Option<NodeId>) -> TestResult<SandboxId> {
+    let id = SandboxId::new();
+    create(pool, id, false).await?;
+    if let Some(node) = node {
+        seed::place_pod(pool, id, node).await?;
+    }
+    seed::finish_create_on(pool, id, node).await?;
+    Ok(id)
+}
+
+/// A [`started`] sandbox on `node` that `stamp`'s action then left there.
+async fn stamped(pool: &PgPool, node: NodeId, stamp: ActionStamp) -> TestResult<SandboxId> {
+    let id = started(pool, Some(node)).await?;
+    seed::stamp(pool, id, stamp).await?;
+    Ok(id)
+}
+
+/// A create restoring a snapshot, `restoring` and placed nowhere.
+async fn restoring(pool: &PgPool) -> TestResult<SandboxId> {
+    let id = SandboxId::new();
+    create(pool, id, true).await?;
+    Ok(id)
+}
+
+/// `id`, suspended on `node` as a restore that failed leaves it: a create
+/// restoring a snapshot, its pod scheduled on `node`, then its restore claim
+/// reverted. `suspended`, still `on_node` with `node` its active and target
+/// node, no artifact pinned, no execution.
+async fn suspended_with_id(pool: &PgPool, id: SandboxId, node: NodeId) -> TestResult {
+    create(pool, id, true).await?;
+    seed::place_pod(pool, id, node).await?;
+    let mut tx = pool.begin().await?;
+    if sandbox_store::row_locks::lock_id(&mut *tx, id)
+        .await?
+        .is_none()
+    {
+        return Err(format!("sandbox {id} must exist").into());
+    }
+    sandbox_store::restore_lease::revert_restore_claim_lifecycle(&mut *tx, id).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// [`suspended_with_id`] under a new id.
+async fn suspended(pool: &PgPool, node: NodeId) -> TestResult<SandboxId> {
+    let id = SandboxId::new();
+    suspended_with_id(pool, id, node).await?;
+    Ok(id)
+}
+
+/// A [`suspended`] sandbox released from every node, as a teardown that
+/// keeps it recoverable releases it.
+async fn released(pool: &PgPool, node: NodeId) -> TestResult<SandboxId> {
+    let id = suspended(pool, node).await?;
+    home(pool, id, None).await?;
+    Ok(id)
+}
+
+/// A catalog snapshot of `kind` for `artifact`, in `state`, stored.
+async fn catalog(
+    pool: &PgPool,
+    id: SandboxId,
+    artifact: Uuid,
+    kind: &str,
+    state: &str,
+) -> TestResult<Uuid> {
+    catalog_typed(pool, id, artifact, kind, kind, state).await
+}
+
+/// A catalog snapshot of type `snapshot_type` for `artifact`, an artifact of
+/// `kind`, in `state`, stored.
+async fn catalog_typed(
+    pool: &PgPool,
+    id: SandboxId,
+    artifact: Uuid,
+    snapshot_type: &str,
+    kind: &str,
+    state: &str,
+) -> TestResult<Uuid> {
+    let snapshot = SnapshotId::new();
+    let origin = if kind == "disk" {
+        ArtifactOrigin::Stop
+    } else {
+        ArtifactOrigin::Suspend
+    };
+    let new = NewSnapshot::new(
+        snapshot,
+        id,
+        SnapshotKind::from_str(snapshot_type)?,
+        SnapshotState::from_str(state)?,
+        OrgId::from_uuid(Uuid::parse_str(ORG)?),
+        ExactStorageUri::parse("s3://test-bucket/drain-v2?region=us-east-1")?,
+    )
+    .with_artifact(SnapshotArtifact::new(
+        Some(LocalArtifactId::from_uuid(artifact)),
+        ArtifactKind::from_str(kind)?,
+        origin,
+        None,
+    )?);
+    let (_, outcome) = pplx_space_snapshot_store::insert(&mut *pool.acquire().await?, &new).await?;
+    if outcome != InsertOutcome::Created {
+        return Err(format!("snapshot {snapshot} was already registered").into());
+    }
+    Ok(snapshot.as_uuid())
+}
+
+/// The row's pinned artifact and its kind.
+async fn pin(pool: &PgPool, id: SandboxId) -> TestResult<(Option<Uuid>, Option<String>)> {
+    let record = sandbox_store::get(pool, id)
+        .await?
+        .ok_or("the sandbox row must exist")?;
+    Ok((
+        record
+            .current_local_artifact_id
+            .map(LocalArtifactId::as_uuid),
+        record.current_local_artifact_kind,
+    ))
+}
+
+/// Move the row to `node`, active and target, as the pod placement records a
+/// pod Kubernetes scheduled there; or release it from every node, keeping
+/// its placement clock, as a teardown that keeps it recoverable does.
+async fn home(pool: &PgPool, id: SandboxId, node: Option<NodeId>) -> TestResult {
+    match node {
+        Some(node) => seed::place_pod(pool, id, node).await,
+        None => {
+            let mut tx = pool.begin().await?;
+            if sandbox_store::row_locks::lock_id(&mut *tx, id)
+                .await?
+                .is_none()
+            {
+                return Err(format!("sandbox {id} must exist").into());
+            }
+            if !sandbox_store::pod_tracking::unplace_after_pod_teardown_preserving_placement_clock(
+                &mut *tx, id,
+            )
+            .await?
+            {
+                return Err(format!("sandbox {id} must be released").into());
+            }
+            tx.commit().await?;
+            Ok(())
+        }
+    }
+}
+
+/// Pin `artifact` as the row's current full artifact, as a suspend does.
+async fn pin_full(pool: &PgPool, id: SandboxId, artifact: Uuid) -> TestResult {
+    let artifact = LocalArtifactId::from_uuid(artifact);
+    artifact_marker::set_current_local_artifact(
+        &mut *pool.acquire().await?,
+        id,
+        Some((artifact, ArtifactKind::Full)),
+        ArtifactOrigin::Suspend,
+    )
+    .await?;
+    // The write checks only the id: read it back so a missing row fails here.
+    let pinned = sandbox_store::get(pool, id)
+        .await?
+        .and_then(|row| row.current_local_artifact_id);
+    if pinned != Some(artifact) {
+        return Err(format!("sandbox {id} must carry the pin, found {pinned:?}").into());
+    }
+    Ok(())
+}
+
+/// Generation 1 of `id`, active and `running` on `node_name`, tracking a pod
+/// with no UID yet.
+async fn first_generation(
+    pool: &PgPool,
+    id: SandboxId,
+    pod_name: &str,
+    pod_namespace: &str,
+    node_name: &str,
+) -> TestResult {
+    insert_first_generation(
+        &mut *pool.acquire().await?,
+        id,
+        &ClaimedSlotBindSource {
+            pod_name: pod_name.to_string(),
+            pod_namespace: pod_namespace.to_string(),
+            pod_uid: None,
+            pod_ip: None,
+            k8s_node_name: Some(node_name.to_string()),
+        },
+        Uuid::now_v7(),
+    )
+    .await?;
+    Ok(())
+}
+
+/// The execution a create claims before its pod exists: the next
+/// generation of `id`, active and `creating`, named `pod_name`, bound to no
+/// node, minted and inserted under the sandbox's row lock.
+async fn creating_claim(pool: &PgPool, id: SandboxId, pod_name: &str) -> TestResult {
+    let mut tx = pool.begin().await?;
+    if sandbox_store::row_locks::lock_id(&mut *tx, id)
+        .await?
+        .is_none()
+    {
+        return Err(format!("sandbox {id} must exist").into());
+    }
+    let generation = claim::mint_generation(&mut *tx, id).await?;
+    claim::insert_creating_claim(&mut *tx, id, generation, pod_name, "space")
+        .await?
+        .ok_or_else(|| format!("sandbox {id} must take its creating claim"))?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// The node's admin row; a missing row fails.
+async fn node_row(pool: &PgPool, node_id: NodeId) -> TestResult<AdminNodeRow<Value, Value>> {
+    Ok(admin_node(pool, node_id)
+        .await?
+        .ok_or_else(|| format!("node {node_id} must exist"))?)
+}
+
+/// The row's `(active_node_id, target_node_id)`; a missing row fails.
+async fn homes(pool: &PgPool, id: SandboxId) -> TestResult<(Option<NodeId>, Option<NodeId>)> {
+    let record = sandbox_store::get(pool, id)
+        .await?
+        .ok_or_else(|| format!("sandbox {id} must exist"))?;
+    Ok((record.active_node_id, record.target_node_id))
+}
+
+async fn read(
+    pool: &PgPool,
+    node: NodeId,
+    id: SandboxId,
+    artifact: Uuid,
+) -> TestResult<&'static str> {
+    Ok(
+        match record_v2_evacuation(pool, node, id, artifact).await? {
+            EvacuationRecord::Recorded => "recorded",
+            EvacuationRecord::NotYet(_) => "not yet",
+        },
+    )
+}
+
+/// A full-snapshot evacuation writes nothing: it is recorded once the row,
+/// pinning the reported artifact, reads `suspended` and the catalog holds
+/// that artifact ready and stored, and waits before; the row stays
+/// `suspended` for its next call. A row not yet projected, or a snapshot
+/// not yet ready, is not yet recorded.
+#[tokio::test(flavor = "current_thread")]
+async fn a_full_evacuation_is_recorded_once_durable_and_writes_nothing() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    let (node, _) = draining(pool).await?;
+    let artifact = Uuid::now_v7();
+    let durable = suspended(pool, node).await?;
+    pin_full(pool, durable, artifact).await?;
+    catalog(pool, durable, artifact, "full", "ready").await?;
+    let uploading = suspended(pool, node).await?;
+    pin_full(pool, uploading, artifact).await?;
+    catalog(pool, uploading, artifact, "full", "creating").await?;
+    let unprojected = stamped(pool, node, ActionStamp::Pause).await?;
+    catalog(pool, unprojected, artifact, "full", "ready").await?;
+    // A ready, stored snapshot of type full whose artifact's kind isn't full:
+    // nothing in the schema ties the two, and durable is the artifact's.
+    let other_kind = suspended(pool, node).await?;
+    pin_full(pool, other_kind, artifact).await?;
+    catalog_typed(pool, other_kind, artifact, "full", "disk", "ready").await?;
+    for (case, id, expected) in [
+        ("durable", durable, "recorded"),
+        ("uploading", uploading, "not yet"),
+        ("unprojected", unprojected, "not yet"),
+        ("another artifact kind", other_kind, "not yet"),
+    ] {
+        let before = row_version(pool, id).await?;
+        for _ in 0..2 {
+            assert_eq!(read(pool, node, id, artifact).await?, expected, "{case}");
+        }
+        let after = row_version(pool, id).await?;
+        assert_eq!(after, before, "{case}: nothing written");
+    }
+    Ok(())
+}
+
+/// A node keeps a suspended sandbox's cache after the sandbox was restored
+/// elsewhere, so it can report an artifact the row no longer pins: a
+/// sandbox suspended on A, restored on B and suspended again on B is
+/// reported by A with A's old artifact, which the catalog may hold retired.
+/// That evacuation is recorded, so A's drain can finish: the row is homed
+/// on B, or, released from every node, pins B's artifact, durable. A's own
+/// fresh suspend, whose artifact the row still pins, waits for it, and so
+/// does a row that pins an artifact not yet durable on no other node.
+#[tokio::test(flavor = "current_thread")]
+async fn a_row_that_moved_on_from_the_reported_artifact_is_recorded() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    let (a, _) = draining(pool).await?;
+    let b = worker(pool).await?;
+    let on_a = Uuid::now_v7();
+    let on_b = Uuid::now_v7();
+
+    let homed_on_b = suspended(pool, b).await?;
+    catalog(pool, homed_on_b, on_a, "full", "failed").await?;
+    pin_full(pool, homed_on_b, on_b).await?;
+    assert_eq!(
+        read(pool, a, homed_on_b, on_a).await?,
+        "recorded",
+        "homed on B"
+    );
+
+    let released = released(pool, b).await?;
+    catalog(pool, released, on_a, "full", "failed").await?;
+    pin_full(pool, released, on_b).await?;
+    catalog(pool, released, on_b, "full", "ready").await?;
+    assert_eq!(
+        read(pool, a, released, on_a).await?,
+        "recorded",
+        "released, B's artifact durable"
+    );
+
+    let not_yet_durable = self::released(pool, b).await?;
+    pin_full(pool, not_yet_durable, on_b).await?;
+    catalog(pool, not_yet_durable, on_b, "full", "creating").await?;
+    assert_eq!(
+        read(pool, a, not_yet_durable, on_a).await?,
+        "not yet",
+        "another artifact, not yet durable, on no other node"
+    );
+
+    let fresh_on_a = suspended(pool, a).await?;
+    pin_full(pool, fresh_on_a, on_a).await?;
+    catalog(pool, fresh_on_a, on_a, "full", "creating").await?;
+    assert_eq!(
+        read(pool, a, fresh_on_a, on_a).await?,
+        "not yet",
+        "A's own suspend, uploading"
+    );
+    home(pool, fresh_on_a, Some(b)).await?;
+    assert_eq!(
+        read(pool, a, fresh_on_a, on_a).await?,
+        "not yet",
+        "a row still pinning A's artifact waits for it wherever it is homed"
+    );
+    Ok(())
+}
+
+/// A node-initiated suspend projects the row `suspended` on the node without
+/// pinning its artifact. That evacuation is recorded once the catalog holds
+/// the reported artifact ready and stored and the terminate's source-release
+/// test holds for the row (for an unmarked row, a ready full snapshot since
+/// its placement changed, which a markerless restore takes); without either
+/// it waits, and says which is missing. So is one the fence already
+/// unplaced.
+#[tokio::test(flavor = "current_thread")]
+async fn a_markerless_suspended_row_is_recorded_once_its_artifact_and_a_fresh_snapshot_are_ready()
+-> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    let node = worker(pool).await?;
+    // A row marked for an evacuation restore: a v1 forced drain of the node
+    // claimed and suspended it, and was undrained before the v2 drain began.
+    let marked = started(pool, Some(node)).await?;
+    seed::start_drain(pool, node, PHASE_DRAINING, Some(NodeDrainMode::Forced)).await?;
+    if !claim_evacuation_suspend(pool, marked, node, SandboxLifecycle::Started).await? {
+        return Err("the forced drain's evacuation must claim the row".into());
+    }
+    sandbox_store::drain::commit_evacuation_suspend(pool, marked).await?;
+    move_phase(pool, node, None).await?;
+    start_v2(pool, node, 0).await?;
+    let artifact = Uuid::now_v7();
+    let record = |id| record_v2_evacuation(pool, node, id, artifact);
+
+    let durable = suspended(pool, node).await?;
+    catalog(pool, durable, artifact, "full", "ready").await?;
+    assert_eq!(pin(pool, durable).await?, (None, None));
+    assert_eq!(record(durable).await?, EvacuationRecord::Recorded);
+
+    // Another artifact's snapshot is fresh, so only the reported one's
+    // readiness is missing.
+    let uploading = suspended(pool, node).await?;
+    catalog(pool, uploading, artifact, "full", "creating").await?;
+    catalog(pool, uploading, Uuid::now_v7(), "full", "ready").await?;
+    let EvacuationRecord::NotYet(reason) = record(uploading).await? else {
+        panic!("the reported artifact isn't ready");
+    };
+    assert!(reason.contains("reported one as ready"), "{reason}");
+
+    // Its pod's placement stamped the placement clock now.
+    let stale = suspended(pool, node).await?;
+    let snapshot = catalog(pool, stale, artifact, "full", "ready").await?;
+    sqlx::query(sql!(
+        "UPDATE snapshots SET timestamp = NOW() - INTERVAL '1 hour' WHERE id = $1"
+    ))
+    .bind(snapshot)
+    .execute(pool)
+    .await?;
+    let EvacuationRecord::NotYet(reason) = record(stale).await? else {
+        panic!("the ready artifact predates the placement");
+    };
+    assert!(reason.contains("durable enough to release"), "{reason}");
+
+    // A row marked for an evacuation restore waits for its newest full
+    // snapshot, which that restore takes, though the reported one is ready
+    // and newer than its placement.
+    aged::placement_changed_an_hour_ago(pool, marked).await?;
+    let reported = catalog(pool, marked, artifact, "full", "ready").await?;
+    let newer = catalog(pool, marked, Uuid::now_v7(), "full", "creating").await?;
+    sqlx::query(sql!(
+        "UPDATE snapshots
+            SET timestamp = NOW() - CASE WHEN id = $1 THEN INTERVAL '10 minutes'
+                                         ELSE INTERVAL '1 minute' END
+          WHERE id IN ($1, $2)"
+    ))
+    .bind(reported)
+    .bind(newer)
+    .execute(pool)
+    .await?;
+    let EvacuationRecord::NotYet(reason) = record(marked).await? else {
+        panic!("the newest full snapshot is uploading");
+    };
+    assert!(reason.contains("durable enough to release"), "{reason}");
+
+    // A row the fence already unplaced, homed nowhere, is read the same way:
+    // it waits for the reported artifact, then is recorded.
+    let unplaced = suspended(pool, node).await?;
+    home(pool, unplaced, None).await?;
+    let snapshot = catalog(pool, unplaced, artifact, "full", "creating").await?;
+    let EvacuationRecord::NotYet(reason) = record(unplaced).await? else {
+        panic!("the reported artifact isn't ready");
+    };
+    assert!(reason.contains("reported one as ready"), "{reason}");
+    // The upload finalizes.
+    finalize_attempt(
+        pool,
+        SnapshotId::from_uuid(snapshot),
+        SnapshotState::Ready,
+        None,
+        None,
+    )
+    .await?
+    .ok_or("the reported artifact's upload must be open")?;
+    assert_eq!(record(unplaced).await?, EvacuationRecord::Recorded);
+    Ok(())
+}
+
+/// The row's version: equal before and after iff nothing wrote it, a write
+/// that changes no value included.
+async fn row_version(pool: &PgPool, id: SandboxId) -> TestResult<SandboxRowVersion> {
+    Ok(sandbox_row_version(pool, id)
+        .await?
+        .ok_or("the sandboxes row is missing")?)
+}
+
+/// A v2 drain doesn't move a stopped sandbox: a stopped sandbox's disk the
+/// node reports evacuated is never recorded, even with the disk ready and
+/// stored since the stop, and the row isn't written. Stored unrecorded, it
+/// keeps the drain from `drained`. A full snapshot reported for a row that
+/// reads stopped and is still homed on the node isn't recorded either, with
+/// its own reason; homed on another node, it has moved on and is.
+#[tokio::test(flavor = "current_thread")]
+async fn a_stopped_disk_evacuation_is_never_recorded() -> TestResult {
+    use pplx_space_node_registration_store::drain_v2::StoredV2Unrecorded;
+    use pplx_space_sbx_mgr_client::proto::ArtifactKind;
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    let (node, generation) = draining(pool).await?;
+    let id = stamped(pool, node, ActionStamp::Stop).await?;
+    aged::lifecycle_changed_an_hour_ago(pool, id).await?;
+    let disk = Uuid::now_v7();
+    catalog(pool, id, disk, "disk", "ready").await?;
+    let before = row_version(pool, id).await?;
+    let entry = |kind: ArtifactKind| DrainEvacuated {
+        sandbox_id: id.to_string(),
+        artifact_kind: kind as i32,
+        artifact_id: disk.to_string(),
+    };
+    assert_eq!(
+        record_v2_evacuated(pool, node, &entry(ArtifactKind::Disk)).await?,
+        EvacuationRecord::NotYet(DISK_NOT_RECORDED.to_owned())
+    );
+    assert_eq!(
+        row_version(pool, id).await?,
+        before,
+        "the row isn't written"
+    );
+    // A stopped row reported with a full snapshot stays on the node.
+    assert_eq!(
+        record_v2_evacuated(pool, node, &entry(ArtifactKind::Full)).await?,
+        EvacuationRecord::NotYet(
+            pplx_space_sandbox_store::drain_terminate::evacuation_verdict::STOPPED_HELD.to_owned()
+        )
+    );
+    let (elsewhere, _) = draining(pool).await?;
+    home(pool, id, Some(elsewhere)).await?;
+    assert_eq!(
+        record_v2_evacuated(pool, node, &entry(ArtifactKind::Full)).await?,
+        EvacuationRecord::Recorded,
+        "homed on another node, it has moved on"
+    );
+    home(pool, id, Some(node)).await?;
+    record_v2_evacuated(pool, node, &entry(ArtifactKind::Unspecified))
+        .await
+        .expect_err("an unknown artifact kind is refused");
+
+    let unrecorded = StoredV2Report {
+        reported_at: 1,
+        evacuated_grew_at: 1,
+        unrecorded: vec![StoredV2Unrecorded {
+            sandbox_id: id.to_string(),
+            reason: DISK_NOT_RECORDED.to_owned(),
+            since: 1,
+        }],
+        ..StoredV2Report::default()
+    };
+    assert!(record_v2_report(pool, node, generation, &unrecorded, &[], &[]).await?);
+    assert!(
+        !advance_v2_drained(pool, node, generation).await?,
+        "an unrecorded disk keeps the drain unfinished"
+    );
+    Ok(())
+}
+
+/// An evacuation waits while the catalog doesn't hold its artifact ready, or
+/// while the node's suspend isn't projected onto a row still on the node, or
+/// while a running row has no execution bound to another node (one bound to
+/// no node yet runs nowhere known), or while a row in a transient lifecycle
+/// is homed on no other node; a sandbox a user woke on another node, or
+/// deleted, has moved on.
+#[tokio::test(flavor = "current_thread")]
+async fn an_evacuation_waits_for_its_catalog_and_projection_and_skips_what_moved_on() -> TestResult
+{
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    let (node, _) = draining(pool).await?;
+    identity(pool, node, Some(INSTANCE)).await?;
+    let elsewhere = NodeId::new();
+    let artifact = Uuid::now_v7();
+
+    let uploading = released(pool, node).await?;
+    pin_full(pool, uploading, artifact).await?;
+    catalog(pool, uploading, artifact, "full", "creating").await?;
+    let unprojected = started(pool, Some(node)).await?;
+    catalog(pool, unprojected, artifact, "full", "ready").await?;
+    let woken = started(pool, Some(elsewhere)).await?;
+    catalog(pool, woken, artifact, "full", "ready").await?;
+    first_generation(pool, woken, &format!("pod-{woken}"), "space", "elsewhere").await?;
+    let stale = started(pool, Some(elsewhere)).await?;
+    catalog(pool, stale, artifact, "full", "ready").await?;
+    let unbound = started(pool, None).await?;
+    catalog(pool, unbound, artifact, "full", "ready").await?;
+    creating_claim(pool, unbound, &format!("pod-{unbound}")).await?;
+    let restoring = restoring(pool).await?;
+    catalog(pool, restoring, artifact, "full", "ready").await?;
+    let control = released(pool, node).await?;
+    pin_full(pool, control, artifact).await?;
+    catalog(pool, control, artifact, "full", "ready").await?;
+    for (case, id, expected) in [
+        ("uploading", uploading, "not yet"),
+        ("unprojected", unprojected, "not yet"),
+        ("woken elsewhere", woken, "recorded"),
+        ("placed elsewhere, running nowhere", stale, "not yet"),
+        (
+            "running on an execution bound to no node",
+            unbound,
+            "not yet",
+        ),
+        ("restoring, placed nowhere", restoring, "not yet"),
+        ("deleted", SandboxId::new(), "recorded"),
+        ("control", control, "recorded"),
+    ] {
+        assert_eq!(read(pool, node, id, artifact).await?, expected, "{case}");
+    }
+    Ok(())
+}
+
+/// The report is stored only under the row's own generation, and `drained`
+/// needs a stored report under that same generation with nothing pending,
+/// blocked or unrecorded.
+#[tokio::test(flavor = "current_thread")]
+async fn the_report_and_the_drained_edge_need_the_rows_own_generation() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    let (node, generation) = draining(pool).await?;
+    let report = |pending: &[&str]| StoredV2Report {
+        reported_at: 1,
+        evacuated_grew_at: 1,
+        pending: pending
+            .iter()
+            .map(
+                |id| pplx_space_node_registration_store::drain_v2::StoredV2Pending {
+                    sandbox_id: (*id).to_owned(),
+                    wait: pplx_space_node_registration_store::drain_v2::StoredV2Wait::Moving,
+                    running: false,
+                    reason: String::new(),
+                    since: None,
+                    pool_member: false,
+                },
+            )
+            .collect(),
+        ..StoredV2Report::default()
+    };
+
+    let earlier = generation - 1;
+    assert!(
+        !record_v2_report(pool, node, earlier, &report(&[]), &[], &[]).await?,
+        "another generation's report"
+    );
+    assert!(
+        !advance_v2_drained(pool, node, generation).await?,
+        "no report"
+    );
+    assert!(record_v2_report(pool, node, generation, &report(&["p"]), &[], &[]).await?);
+    assert!(
+        !advance_v2_drained(pool, node, generation).await?,
+        "a pending entry"
+    );
+    assert!(record_v2_report(pool, node, generation, &report(&[]), &[], &[]).await?);
+    assert!(
+        !advance_v2_drained(pool, node, earlier).await?,
+        "another generation's edge"
+    );
+    assert!(advance_v2_drained(pool, node, generation).await?);
+    let row = node_row(pool, node).await?;
+    let (phase, status) = (row.drain_phase, row.drain_status.ok_or("a status")?);
+    assert_eq!(phase.as_deref(), Some("drained"));
+    assert_eq!(
+        status["generation"], generation,
+        "the generation stays with the report"
+    );
+    Ok(())
+}
+
+/// The cancel's finish lifts the cordon first, with no row lock held, and
+/// clears the v2 columns only after a lift that succeeded, while the row is
+/// still the listed generation's cancel. The lift is asked for with the
+/// Node's name and the uid the tick listed. A row that moved on since the
+/// listing (re-drained, or taken by a registration for another machine) is
+/// neither uncordoned nor cleared, nor is a listing that isn't a cancel. A
+/// failed lift clears nothing; a lift during which the row moved on, which a
+/// row lock would have blocked, clears nothing and reports false.
+#[tokio::test(flavor = "current_thread")]
+async fn the_cancel_clears_only_after_its_lift_and_only_its_generations_cancel() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    let uncordoned = std::sync::Mutex::new(Vec::new());
+    let uncordon = |name: String, uid: Option<String>| {
+        uncordoned.lock().unwrap().push((name, uid));
+        async { Ok::<_, String>(()) }
+    };
+    let cleared = |pool: PgPool, node: NodeId| async move {
+        let engine = node_row(&pool, node).await?.drain_engine;
+        TestResult::Ok(engine.is_none())
+    };
+    // A cancel listed, then moved on by `moved_on` before the finish.
+    let cancel_moved_on = |moved_on: MoveOn| async move {
+        let (node_id, _) = cancelled(pool).await?;
+        identity(pool, node_id, Some(INSTANCE)).await?;
+        let node = listed(pool, node_id).await?;
+        move_on(pool, node_id, moved_on).await?;
+        TestResult::Ok(node)
+    };
+    for (case, moved_on) in [
+        ("re-drained", MoveOn::Redrained),
+        ("replaced by a registration", MoveOn::Replaced),
+    ] {
+        let node = cancel_moved_on(moved_on).await?;
+        assert!(
+            !finish_v2_cancel_after_lift(pool, &node, uncordon).await?,
+            "{case}"
+        );
+        assert!(!cleared(pool.clone(), node.id).await?, "{case}");
+    }
+    let (still_draining, _) = draining(pool).await?;
+    identity(pool, still_draining, Some(INSTANCE)).await?;
+    let still_draining = listed(pool, still_draining).await?;
+    assert!(!finish_v2_cancel_after_lift(pool, &still_draining, uncordon).await?);
+    assert!(!cleared(pool.clone(), still_draining.id).await?);
+    assert!(uncordoned.lock().unwrap().is_empty());
+
+    let (undrained, _) = cancelled(pool).await?;
+    let name = identity(pool, undrained, Some(INSTANCE)).await?;
+    let undrained = listed(pool, undrained).await?;
+    let failing = |_: String, _: Option<String>| async { Err::<(), _>("refused".to_owned()) };
+    assert_eq!(
+        finish_v2_cancel_after_lift(pool, &undrained, failing).await,
+        Err("refused".to_owned())
+    );
+    assert!(!cleared(pool.clone(), undrained.id).await?, "a failed lift");
+
+    // The row moves on while the lift runs, from another connection, which
+    // a row lock held across the lift would block past its lock timeout.
+    let (racing, _) = cancelled(pool).await?;
+    identity(pool, racing, Some(INSTANCE)).await?;
+    let racing = listed(pool, racing).await?;
+    let racing_id = racing.id;
+    let moves_on = |_: String, _: Option<String>| async move {
+        let mut conn = pool.acquire().await.map_err(|error| error.to_string())?;
+        sqlx::query(sql!("SET lock_timeout = '2s'"))
+            .execute(&mut *conn)
+            .await
+            .map_err(|error| error.to_string())?;
+        // An operator's `:drain`, then `:undrain`, while the lift runs: the
+        // row becomes a newer generation's cancel, so only the finish's
+        // generation compare refuses it.
+        redrain(&mut conn, racing_id).await?;
+        move_phase(&mut *conn, racing_id, None)
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok::<_, String>(())
+    };
+    assert_eq!(
+        finish_v2_cancel_after_lift(pool, &racing, moves_on).await,
+        Ok(false)
+    );
+    assert!(
+        !cleared(pool.clone(), racing_id).await?,
+        "moved on during the lift"
+    );
+
+    assert!(finish_v2_cancel_after_lift(pool, &undrained, uncordon).await?);
+    assert!(cleared(pool.clone(), undrained.id).await?);
+    assert_eq!(
+        *uncordoned.lock().unwrap(),
+        [(name, Some("uid".to_owned()))]
+    );
+    Ok(())
+}
+
+const INSTANCE: &str = "i-0000000000000d0d0";
+
+/// The node's Kubernetes identity: name, uid `uid`, and [`INSTANCE`] unless
+/// `instance` says otherwise.
+/// A registration of the same machine under a new Kubernetes UID that holds
+/// the node's row lock, its new UID written and not yet committed, while
+/// the cancel finishes: the lift goes through, the clear waits for the row
+/// lock, and once the registration commits the clear reads the new UID and
+/// clears nothing. The cancel stays pending for the next tick. The clear's
+/// compare reads `node_k8s`, another table than the row it updates, so it
+/// holds only because the clear runs after the row lock, in a statement of
+/// its own: an `UPDATE` that waits for a row lock goes on reading other
+/// tables from the snapshot it started with.
+#[tokio::test(flavor = "current_thread")]
+async fn the_cancel_clears_nothing_once_a_registration_waiting_on_the_row_commits_a_new_uid()
+-> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    let (node_id, _) = cancelled(pool).await?;
+    let name = identity(pool, node_id, Some(INSTANCE)).await?;
+    let node = listed(pool, node_id).await?;
+
+    // The registration's transaction: its `nodes` upsert locks the node row
+    // first, then it writes the new UID, and holds both uncommitted.
+    let instance = Ec2InstanceId::parse(INSTANCE).ok_or("a synthetic instance id")?;
+    let mut registration = pool.begin().await?;
+    register_k8s_node(
+        &mut *registration,
+        K8sNodeRegistration {
+            node_id,
+            name: &name,
+            uid: "uid-replacement",
+            role: NodeRole::Worker,
+            address: None,
+            state: "registered",
+            manage_state: false,
+            instance_id: Some(&instance),
+        },
+        |_| {},
+    )
+    .await?;
+
+    let finishing = {
+        let pool = pool.clone();
+        let node = node.clone();
+        tokio::spawn(async move {
+            finish_v2_cancel_after_lift(&pool, &node, |_, _| async { Ok::<_, String>(()) }).await
+        })
+    };
+    let blocked =
+        super::super::termination_gate_tests::wait_until_blocked(&mut registration).await?;
+    assert!(
+        blocked,
+        "the cancel's clear never blocked on the node's row lock, so this test would pass \
+         without the lock"
+    );
+    registration.commit().await?;
+
+    assert_eq!(
+        finishing.await.expect("the finish doesn't panic"),
+        Ok(false),
+        "a clear that waited for the registration must read its new UID"
+    );
+    let engine = node_row(pool, node_id).await?.drain_engine;
+    assert_eq!(engine.as_deref(), Some("v2"), "the cancel stays pending");
+    Ok(())
+}
+
+/// Register the worker's Kubernetes Node again under UID `uid`, naming
+/// `instance`, as an insert-only registration does (`manage_state: false`, no
+/// address): its `node_k8s` row records the instance, with the `nodes` row and
+/// its drain as they are. `None` reports no instance, which keeps none.
+async fn identity(pool: &PgPool, node_id: NodeId, instance: Option<&str>) -> TestResult<String> {
+    node_row(pool, node_id).await?;
+    let name = format!("worker-{}.synthetic.internal", node_id.as_uuid().simple());
+    let instance = instance
+        .map(|instance| Ec2InstanceId::parse(instance).ok_or("a synthetic instance id"))
+        .transpose()?;
+    register_k8s_node(
+        &mut *pool.acquire().await?,
+        K8sNodeRegistration {
+            node_id,
+            name: &name,
+            uid: "uid",
+            role: NodeRole::Worker,
+            address: None,
+            state: "registered",
+            manage_state: false,
+            instance_id: instance.as_ref(),
+        },
+        |_| {},
+    )
+    .await?;
+    let recorded = pplx_space_node_registration_store::lookup::k8s_node_identity(pool, node_id)
+        .await?
+        .ok_or_else(|| format!("node {node_id} must have its node_k8s row"))?;
+    if recorded.k8s_node_name != name || recorded.k8s_node_uid.as_deref() != Some("uid") {
+        return Err(format!("node {node_id} must be registered as {name} under uid").into());
+    }
+    Ok(name)
+}
+
+/// A publication fresh for a minute.
+async fn heartbeat(pool: &PgPool, node_id: NodeId) -> TestResult {
+    upsert_from_publish(
+        pool,
+        &NodeStatusPublication {
+            node_id,
+            reported_window_secs: Some(60.0),
+            scheduling_status: None,
+            scheduling_reason: None,
+            network_slots_ready: None,
+            network_pool_min_ready: None,
+            network_slots_degraded: None,
+            network_slots_quarantined: None,
+            network_slots_total: None,
+            network_slots_leased: None,
+            network_pool_max_slots: None,
+            node_ctl: None,
+            stamps_sandbox_inventory_pruned_at: false,
+            local_backup_inventory_reported_at: LocalBackupReportedAt::Preserve,
+            execution_inventory_status: None,
+            execution_policy: None,
+            default_window_secs: 60.0,
+            environment_refs: EnvironmentRefsWrite::Preserve,
+        },
+    )
+    .await?;
+    // The publication writes nothing for a node it doesn't find.
+    node_row(pool, node_id)
+        .await?
+        .status_observed_at
+        .ok_or("the heartbeat must have written a snapshot")?;
+    Ok(())
+}
+
+/// A durable full snapshot of the row, taken now.
+async fn durable(pool: &PgPool, id: SandboxId) -> TestResult {
+    catalog(pool, id, Uuid::now_v7(), "full", "ready").await?;
+    aged::placement_changed_an_hour_ago(pool, id).await?;
+    Ok(())
+}
+
+async fn columns(pool: &PgPool, node_id: NodeId) -> TestResult<NodeColumns> {
+    let row = node_row(pool, node_id).await?;
+    Ok((
+        row.drain_phase,
+        row.drain_engine,
+        row.drain_status,
+        row.drain_last_error,
+    ))
+}
+
+/// `(drain_phase, drain_engine, drain_status, drain_last_error)`.
+type NodeColumns = (
+    Option<String>,
+    Option<String>,
+    Option<serde_json::Value>,
+    Option<String>,
+);
+
+async fn listed(pool: &PgPool, node_id: NodeId) -> TestResult<V2Node> {
+    Ok(list_v2_nodes(pool)
+        .await?
+        .into_iter()
+        .find(|node| node.id == node_id)
+        .ok_or("listed")?)
+}
+
+/// The drained tick adds every row still naming its generation's `drained`
+/// node that the terminate would release (suspended, durable, no restore or
+/// activation in flight) to the drain's `evacuated_total`, writing no
+/// sandbox row, the first one the node evicted before any report named it
+/// evacuated. One a report already recorded isn't counted twice, and ids
+/// already in the set stay, sorted. A v2 drain never moves a stopped
+/// sandbox, so a stopped row isn't counted, even with its disk durable since
+/// its stop; nor is a suspended row that isn't durable. The count takes no
+/// row lock, so its write re-checks the row: a node of another generation,
+/// or one that left `drained` (`:terminate` moved it on, or it was
+/// undrained), has nothing written.
+#[tokio::test(flavor = "current_thread")]
+async fn the_drained_tick_counts_each_durable_suspended_row_once_and_writes_no_sandbox_row()
+-> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    let recorded = SandboxId::new();
+    let (node_id, drain) = done(pool, Reached::Drained, &[recorded.to_string()]).await?;
+    identity(pool, node_id, Some(INSTANCE)).await?;
+    let unreported = suspended(pool, node_id).await?;
+    durable(pool, unreported).await?;
+    suspended_with_id(pool, recorded, node_id).await?;
+    durable(pool, recorded).await?;
+    let stopped = stamped(pool, node_id, ActionStamp::Stop).await?;
+    aged::lifecycle_changed_an_hour_ago(pool, stopped).await?;
+    catalog(pool, stopped, Uuid::now_v7(), "disk", "ready").await?;
+    // Suspended on the node with no ready snapshot: only durability keeps it
+    // out of the count.
+    let not_durable = suspended(pool, node_id).await?;
+    let versions = |ids: Vec<SandboxId>| async move {
+        let mut versions = Vec::new();
+        for id in ids {
+            versions.push(row_version(pool, id).await?);
+        }
+        TestResult::Ok(versions)
+    };
+    let all = vec![unreported, recorded, stopped, not_durable];
+    let before = versions(all.clone()).await?;
+
+    let total = || async {
+        let (_, _, status, _) = columns(pool, node_id).await?;
+        let status = StoredV2Status::from_column(status.as_ref())?.ok_or("status")?;
+        TestResult::Ok(status.evacuated_total)
+    };
+    let mut counted = count_v2_drained_evacuations(pool, node_id, drain).await?;
+    counted.sort();
+    let mut durable_rows = vec![unreported, recorded];
+    durable_rows.sort();
+    assert_eq!(counted, durable_rows);
+    let mut expected: Vec<String> = durable_rows.iter().map(ToString::to_string).collect();
+    expected.sort();
+    assert_eq!(total().await?, expected, "each durable row counted once");
+    assert_eq!(
+        versions(all.clone()).await?,
+        before,
+        "a sandbox row was written"
+    );
+
+    count_v2_drained_evacuations(pool, node_id, drain).await?;
+    assert_eq!(total().await?, expected, "counted again, added nothing");
+    for (later, reached) in [
+        (1, Reached::Drained),
+        (0, Reached::Terminating),
+        (0, Reached::Cancelled),
+    ] {
+        let (other, own) = done(pool, reached, &[]).await?;
+        let generation = own + later;
+        let phase = node_row(pool, other).await?.drain_phase;
+        let row = suspended(pool, other).await?;
+        durable(pool, row).await?;
+        let before = columns(pool, other).await?;
+        count_v2_drained_evacuations(pool, other, generation).await?;
+        assert_eq!(
+            columns(pool, other).await?,
+            before,
+            "{phase:?} under {generation}: nothing written"
+        );
+    }
+    Ok(())
+}
+
+/// The terminate transaction fences only its generation's unfenced
+/// `terminating` node with a recorded instance, after its reference
+/// cleanup: the durably suspended rows naming it released, their executions
+/// retired, and counted in `evacuated_total`, though no drained tick ran
+/// before the terminate. A row or execution that still names it holds the
+/// fence, recorded in `drain_last_error`, while the cleanup it ran commits,
+/// its count included.
+#[tokio::test(flavor = "current_thread")]
+async fn the_terminate_transaction_fences_only_an_empty_node() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    for case in [
+        "fenced",
+        "released then fenced",
+        "another generation",
+        "already fenced",
+        "drained",
+        "no instance",
+        "held by a row",
+        "held by a stopped row",
+        "held by an execution",
+    ] {
+        let reached = if case == "drained" {
+            Reached::Drained
+        } else {
+            Reached::Terminating
+        };
+        let (node_id, drain) = done(pool, reached, &[]).await?;
+        if case == "already fenced" {
+            fence(pool, node_id, "i-0000000000000e0e0").await?;
+        }
+        let status = columns(pool, node_id).await?.2.ok_or("a status")?;
+        let name = identity(pool, node_id, (case != "no instance").then_some(INSTANCE)).await?;
+        let generation = if case == "another generation" {
+            drain + 1
+        } else {
+            drain
+        };
+        let mut releasable = None;
+        let mut holder = None;
+        match case {
+            "released then fenced" | "held by a row" => {
+                let id = suspended(pool, node_id).await?;
+                durable(pool, id).await?;
+                releasable = Some(id);
+                if case == "held by a row" {
+                    holder = Some(suspended(pool, node_id).await?);
+                }
+            }
+            "held by a stopped row" => {
+                holder = Some(stamped(pool, node_id, ActionStamp::Stop).await?);
+            }
+            "held by an execution" => {
+                let id = started(pool, None).await?;
+                first_generation(pool, id, "space-sbx-synthetic", "sandboxes", &name).await?;
+                holder = Some(id);
+            }
+            _ => {}
+        }
+        let fence = fence_v2_node(pool, node_id, generation).await?;
+        let (_, _, stored, last_error) = columns(pool, node_id).await?;
+        let fenced = stored
+            .as_ref()
+            .and_then(|status| status.get("terminate_instance"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
+        match case {
+            "fenced" | "released then fenced" => {
+                assert_eq!(fence, Fence::Fenced(INSTANCE.to_owned()), "{case}");
+                assert_eq!(fenced.as_deref(), Some(INSTANCE), "{case}");
+                assert_eq!(
+                    listed(pool, node_id).await?.fence.as_deref(),
+                    Some(INSTANCE)
+                );
+            }
+            "no instance" => {
+                assert_eq!(fence, Fence::NoInstance, "{case}");
+                assert_eq!(stored.as_ref(), Some(&status), "{case}");
+            }
+            "held by a row" | "held by a stopped row" | "held by an execution" => {
+                let Fence::Held(held) = fence else {
+                    panic!("{case}: {fence:?}");
+                };
+                let holder = holder.ok_or("holder")?;
+                assert!(held.contains(&holder.to_string()), "{case}: {held}");
+                assert_eq!(last_error.as_deref(), Some(held.as_str()), "{case}");
+                assert_eq!(fenced, None, "{case}");
+            }
+            _ => {
+                assert_eq!(fence, Fence::Moved, "{case}");
+                assert_eq!(stored.as_ref(), Some(&status), "{case}");
+            }
+        }
+        if let Some(id) = releasable {
+            let (active, target) = homes(pool, id).await?;
+            assert_eq!((active, target), (None, None), "{case}: released");
+            let status = StoredV2Status::from_column(stored.as_ref())?.ok_or("status")?;
+            assert_eq!(status.evacuated_total, [id.to_string()], "{case}: counted");
+        }
+    }
+    Ok(())
+}
+
+/// The dispatch is recorded once, on the fenced instance of its generation's
+/// `terminating` node, by the database clock; listing reads it back.
+#[tokio::test(flavor = "current_thread")]
+async fn the_dispatch_is_recorded_once_on_the_fenced_instance() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    let (node_id, generation) = done(pool, Reached::Terminating, &[]).await?;
+    fence(pool, node_id, INSTANCE).await?;
+    identity(pool, node_id, Some(INSTANCE)).await?;
+    assert!(!record_v2_dispatched(pool, node_id, generation, "i-0000000000000e0e0").await?);
+    assert!(!record_v2_dispatched(pool, node_id, generation + 1, INSTANCE).await?);
+    assert!(record_v2_dispatched(pool, node_id, generation, INSTANCE).await?);
+    assert!(!record_v2_dispatched(pool, node_id, generation, INSTANCE).await?);
+    let node = listed(pool, node_id).await?;
+    assert_eq!(node.fence.as_deref(), Some(INSTANCE));
+    assert!(node.dispatched_at.is_some_and(|at| at > 0));
+
+    let (unfenced, generation) = done(pool, Reached::Terminating, &[]).await?;
+    assert!(!record_v2_dispatched(pool, unfenced, generation, INSTANCE).await?);
+    let node = listed(pool, unfenced).await?;
+    assert_eq!((node.fence, node.dispatched_at), (None, None));
+    Ok(())
+}
+
+/// The first time EC2 lists the drain's instance `terminated` is recorded
+/// by the database clock, on any v2 row of its generation asking about that
+/// instance: the fenced one once written, else the recorded one. A second
+/// record keeps the first time, and any other row is left as it was.
+#[tokio::test(flavor = "current_thread")]
+async fn the_first_terminated_is_recorded_on_the_asked_instance() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    const OTHER: &str = "i-0000000000000e0e0";
+    for (case, reached, fenced, later, instance, records) in [
+        (
+            "fenced",
+            Reached::Terminating,
+            Some(INSTANCE),
+            0,
+            INSTANCE,
+            true,
+        ),
+        (
+            "fenced, asked about another",
+            Reached::Terminating,
+            Some(OTHER),
+            0,
+            INSTANCE,
+            false,
+        ),
+        (
+            "another instance",
+            Reached::Terminating,
+            Some(INSTANCE),
+            0,
+            OTHER,
+            false,
+        ),
+        (
+            "another generation",
+            Reached::Terminating,
+            Some(INSTANCE),
+            1,
+            INSTANCE,
+            false,
+        ),
+        (
+            "unfenced terminating",
+            Reached::Terminating,
+            None,
+            0,
+            INSTANCE,
+            true,
+        ),
+        ("draining", Reached::Draining, None, 0, INSTANCE, true),
+        ("drained", Reached::Drained, None, 0, INSTANCE, true),
+        (
+            "a cancel pending",
+            Reached::Cancelled,
+            None,
+            0,
+            INSTANCE,
+            true,
+        ),
+    ] {
+        let (node_id, drain) = done(pool, reached, &[]).await?;
+        if let Some(instance) = fenced {
+            fence(pool, node_id, instance).await?;
+        }
+        let generation = drain + later;
+        identity(pool, node_id, Some(INSTANCE)).await?;
+        let status = columns(pool, node_id).await?.2.ok_or("a status")?;
+        assert_eq!(
+            record_v2_terminated_observed(pool, node_id, generation, instance).await?,
+            records,
+            "{case}"
+        );
+        let stored = columns(pool, node_id).await?.2.ok_or("a status")?;
+        if !records {
+            assert_eq!(stored, status, "{case}");
+            continue;
+        }
+        let first = stored["terminated_observed_at"]
+            .as_i64()
+            .ok_or("an observation time")?;
+        assert!(first > 0, "{case}");
+        sqlx::query(sql!(
+            "UPDATE nodes
+                SET drain_status = drain_status || '{\"terminated_observed_at\": 1}'::JSONB
+              WHERE id = $1"
+        ))
+        .bind(node_id)
+        .execute(pool)
+        .await?;
+        assert!(record_v2_terminated_observed(pool, node_id, generation, instance).await?);
+        assert_eq!(
+            listed(pool, node_id).await?.terminated_observed_at,
+            Some(1),
+            "{case}"
+        );
+    }
+    Ok(())
+}
+
+/// The delete of a terminated node's row needs the row to still carry the
+/// fence with a dispatch, the record that EC2 listed the fenced instance
+/// terminated (one about another instance doesn't count; one without an
+/// instance does), the identity the tick read, a stale heartbeat and
+/// nothing naming the node; it leaves no tombstone. A row a registration
+/// took has no fence left; a fresh heartbeat or a moved identity waits; a
+/// row that names the node lets it go instead, with the trace, writing no
+/// sandbox row.
+#[tokio::test(flavor = "current_thread")]
+async fn the_terminated_delete_holds_its_guards_and_lets_go_on_a_reference() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    const OTHER: &str = "i-0000000000000e0e0";
+    for case in [
+        "deleted",
+        "unfenced",
+        "not dispatched",
+        "terminated not recorded",
+        "terminated recorded for another instance",
+        "terminated recorded for the fence",
+        "heartbeat fresh",
+        "uid moved",
+        "instance moved",
+        "referenced",
+    ] {
+        let (node_id, generation) = done(pool, Reached::Terminating, &[]).await?;
+        match case {
+            "unfenced" => {}
+            "not dispatched" => {
+                fence(pool, node_id, INSTANCE).await?;
+                observe(pool, node_id, generation, INSTANCE).await?;
+            }
+            "terminated not recorded" => {
+                fence(pool, node_id, INSTANCE).await?;
+                dispatch(pool, node_id, generation, INSTANCE).await?;
+            }
+            "terminated recorded for another instance" => {
+                // EC2 listed the instance registration recorded then, before
+                // registration recorded the one the drain fenced.
+                identity(pool, node_id, Some(OTHER)).await?;
+                observe(pool, node_id, generation, OTHER).await?;
+                identity(pool, node_id, Some(INSTANCE)).await?;
+                fence(pool, node_id, INSTANCE).await?;
+                dispatch(pool, node_id, generation, INSTANCE).await?;
+            }
+            _ => {
+                fence(pool, node_id, INSTANCE).await?;
+                dispatch(pool, node_id, generation, INSTANCE).await?;
+                observe(pool, node_id, generation, INSTANCE).await?;
+            }
+        }
+        if case == "deleted" {
+            // The stamp as the drain loop wrote it before it recorded the
+            // instance the stamp is about.
+            sqlx::query(sql!(
+                "UPDATE nodes SET drain_status = drain_status - 'terminated_observed_instance'
+                  WHERE id = $1"
+            ))
+            .bind(node_id)
+            .execute(pool)
+            .await?;
+        }
+        let recorded = if case == "instance moved" {
+            "i-0000000000000e0e0"
+        } else {
+            INSTANCE
+        };
+        identity(pool, node_id, Some(recorded)).await?;
+        if case == "heartbeat fresh" {
+            heartbeat(pool, node_id).await?;
+        }
+        let holder = if case == "referenced" {
+            Some(suspended(pool, node_id).await?)
+        } else {
+            None
+        };
+        let status = columns(pool, node_id).await?.2.ok_or("a status")?;
+        let mut node = listed(pool, node_id).await?;
+        if case == "uid moved" {
+            node.k8s_node_uid = Some("uid-before".to_owned());
+        }
+        let outcome = delete_v2_terminated(pool, &node, generation, INSTANCE).await?;
+        let exists = admin_node::<Value, Value>(pool, node_id).await?.is_some();
+        match case {
+            "deleted" | "terminated recorded for the fence" => {
+                assert_eq!(outcome, TerminatedDelete::Deleted, "{case}");
+                assert!(!exists, "{case}");
+                assert!(!seed::tombstoned(pool, node_id).await?);
+            }
+            "unfenced" => {
+                assert_eq!(outcome, TerminatedDelete::Unfenced);
+                assert!(exists);
+            }
+            "referenced" => {
+                let holder = holder.ok_or("holder")?;
+                let trace = format!(
+                    "v2 drain let go after terminating {INSTANCE}: target_node_id held by {holder}; \
+                     active_node_id held by {holder}"
+                );
+                let TerminatedDelete::LetGo(got) = &outcome else {
+                    panic!("{case}: {outcome:?}");
+                };
+                assert!(
+                    got.starts_with(&format!("v2 drain let go after terminating {INSTANCE}: "))
+                        && got.contains(&format!("held by {holder}")),
+                    "{got} vs {trace}"
+                );
+                assert_eq!(
+                    columns(pool, node_id).await?,
+                    (None, None, None, Some(got.clone()))
+                );
+                let (active, target) = homes(pool, holder).await?;
+                assert_eq!((active, target), (Some(node_id), Some(node_id)));
+            }
+            _ => {
+                assert!(
+                    matches!(outcome, TerminatedDelete::Wait(_)),
+                    "{case}: {outcome:?}"
+                );
+                assert!(exists, "{case}");
+                assert_eq!(columns(pool, node_id).await?.2, Some(status), "{case}");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The let-go clears the phase and the v2 columns of the node in the generation,
+/// phase and fence the tick read, records the trace, and writes no sandbox
+/// row; a row that moved on is left as it was.
+#[tokio::test(flavor = "current_thread")]
+async fn the_let_go_clears_only_the_row_the_tick_read() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    const OTHER: &str = "i-0000000000000e0e0";
+    for (case, reached, fenced, later, read_phase, read_fence, clears) in [
+        (
+            "drained",
+            Reached::Drained,
+            None,
+            0,
+            Some("drained"),
+            None,
+            true,
+        ),
+        (
+            "cancel pending",
+            Reached::Cancelled,
+            None,
+            0,
+            None,
+            None,
+            true,
+        ),
+        (
+            "fenced",
+            Reached::Terminating,
+            Some(INSTANCE),
+            0,
+            Some("terminating"),
+            Some(INSTANCE),
+            true,
+        ),
+        (
+            "another generation",
+            Reached::Drained,
+            None,
+            1,
+            Some("drained"),
+            None,
+            false,
+        ),
+        (
+            "phase moved",
+            Reached::Terminating,
+            None,
+            0,
+            Some("drained"),
+            None,
+            false,
+        ),
+        (
+            "another fence",
+            Reached::Terminating,
+            Some(OTHER),
+            0,
+            Some("terminating"),
+            Some(INSTANCE),
+            false,
+        ),
+        (
+            "fenced since the tick read it",
+            Reached::Terminating,
+            Some(INSTANCE),
+            0,
+            Some("terminating"),
+            None,
+            false,
+        ),
+        (
+            "draining",
+            Reached::Draining,
+            None,
+            0,
+            Some("draining"),
+            None,
+            true,
+        ),
+        (
+            "draining, another generation",
+            Reached::Draining,
+            None,
+            1,
+            Some("draining"),
+            None,
+            false,
+        ),
+    ] {
+        // Escalated, so the let-go has a mode to clear; the undrain of the
+        // cancelled row clears it first.
+        let (node_id, drain) = done_with_mode(pool, reached, &[], true).await?;
+        if let Some(instance) = fenced {
+            fence(pool, node_id, instance).await?;
+        }
+        let generation = drain + later;
+        identity(pool, node_id, Some(INSTANCE)).await?;
+        let status = columns(pool, node_id).await?.2.ok_or("a status")?;
+        let pinned = started(pool, Some(node_id)).await?;
+        let cleared = let_go_v2(
+            pool,
+            node_id,
+            generation,
+            read_phase,
+            read_fence,
+            "the trace",
+        )
+        .await?;
+        assert_eq!(cleared, clears, "{case}");
+        let (stored_phase, engine, stored, last_error) = columns(pool, node_id).await?;
+        if clears {
+            assert_eq!(
+                (stored_phase, engine, stored, last_error),
+                (None, None, None, Some("the trace".to_owned())),
+                "{case}"
+            );
+            let mode = node_row(pool, node_id).await?.drain_mode;
+            assert_eq!(mode, None, "{case}");
+        } else {
+            assert_eq!(stored, Some(status), "{case}");
+        }
+        let record = sandbox_store::get(pool, pinned)
+            .await?
+            .ok_or("the pinned row must exist")?;
+        let lifecycle = (record.lifecycle, record.active_node_id);
+        assert_eq!(lifecycle, ("started".to_owned(), Some(node_id)), "{case}");
+    }
+    Ok(())
+}
+
+/// The listing reads whether each drain evacuates, from its deadline by
+/// the database clock, and the database clock itself; and it carries the
+/// stored report, typed: the unrecorded clocks and the sandboxes it lists
+/// evacuated with the stall clock. A report that doesn't read is none.
+#[tokio::test(flavor = "current_thread")]
+async fn the_listing_reads_the_deadline_by_the_database_clock_and_the_report() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    let db_now: i64 = sqlx::query_scalar(sql!("SELECT FLOOR(EXTRACT(EPOCH FROM NOW()))::BIGINT"))
+        .fetch_one(pool)
+        .await?;
+    for (case, hold_seconds, evacuate) in [("ahead", 600, false), ("passed", 0, true)] {
+        let node = worker(pool).await?;
+        let generation = start_v2(pool, node, hold_seconds).await?;
+        let deadline_at = drain_v2::drain_v2_columns(pool, node)
+            .await?
+            .and_then(|columns| columns.status)
+            .map(|status| status.deadline_at);
+        let listed_node = listed(pool, node).await?;
+        assert_eq!(listed_node.deadline_at, deadline_at, "{case}");
+        assert_eq!(listed_node.evacuate, evacuate, "{case}");
+        assert_eq!(
+            listed_node.generation,
+            Some(u64::try_from(generation)?),
+            "{case}"
+        );
+        assert!(
+            (db_now..=db_now + 5).contains(&listed_node.db_now),
+            "{case}"
+        );
+    }
+    // A v2 drain whose status has no deadline, a shape no writer in this
+    // release stores and the listing reads by design ("a drain without a
+    // deadline holds nothing"): it evacuates, though the deadline it started
+    // with was still ahead.
+    let node = worker(pool).await?;
+    let generation = start_v2(pool, node, 600).await?;
+    sqlx::query(sql!(
+        "UPDATE nodes SET drain_status = drain_status - 'deadline_at' WHERE id = $1"
+    ))
+    .bind(node)
+    .execute(pool)
+    .await?;
+    let listed_node = listed(pool, node).await?;
+    assert_eq!(listed_node.deadline_at, None, "none");
+    assert!(listed_node.evacuate, "none");
+    assert_eq!(
+        listed_node.generation,
+        Some(u64::try_from(generation)?),
+        "none"
+    );
+    let report = StoredV2Report {
+        reported_at: 350,
+        evacuated_grew_at: 300,
+        evacuated: vec![
+            pplx_space_node_registration_store::drain_v2::StoredV2Evacuated {
+                sandbox_id: "e".to_owned(),
+                artifact_kind:
+                    pplx_space_node_registration_store::drain_v2::StoredV2ArtifactKind::Full,
+                artifact_id: "x".to_owned(),
+            },
+        ],
+        pending: vec![
+            pplx_space_node_registration_store::drain_v2::StoredV2Pending {
+                sandbox_id: "p".to_owned(),
+                wait: pplx_space_node_registration_store::drain_v2::StoredV2Wait::Moving,
+                running: false,
+                reason: String::new(),
+                since: Some(200),
+                pool_member: false,
+            },
+        ],
+        unrecorded: vec![
+            pplx_space_node_registration_store::drain_v2::StoredV2Unrecorded {
+                sandbox_id: "a".to_owned(),
+                reason: "not projected".to_owned(),
+                since: 100,
+            },
+        ],
+        ..StoredV2Report::default()
+    };
+    let (node, generation) = draining(pool).await?;
+    if !record_v2_report(pool, node, generation, &report, &[], &[]).await? {
+        return Err("the drain must take its own generation's report".into());
+    }
+    let stored = listed(pool, node).await?.report.ok_or("a report")?;
+    assert_eq!(stored.evacuated_grew_at, 300);
+    assert_eq!(stored.unrecorded[0].since, 100);
+    assert_eq!(stored.evacuated[0].sandbox_id, "e");
+    // A report this build doesn't read, as a release that stores another
+    // report shape leaves one behind after a rollback.
+    let (unreadable, _) = draining(pool).await?;
+    sqlx::query(sql!(
+        "UPDATE nodes SET drain_status = drain_status || '{\"report\": {\"pending\": 3}}'::JSONB
+          WHERE id = $1"
+    ))
+    .bind(unreadable)
+    .execute(pool)
+    .await?;
+    assert_eq!(listed(pool, unreadable).await?.report, None);
+    Ok(())
+}
+
+/// A cordon or its lift patches the Node a GET found only while its UID is
+/// the one the tick listed, and names that UID in the patch, so the API
+/// server refuses the patch once the Node under the name is another one. A
+/// Node that is gone is left alone; a listing without a UID names the UID
+/// the GET read.
+#[test]
+fn a_cordon_patch_names_the_listed_nodes_uid() {
+    let node = |uid: &str| Node {
+        metadata: kube::api::ObjectMeta {
+            uid: Some(uid.to_owned()),
+            ..kube::api::ObjectMeta::default()
+        },
+        ..Node::default()
+    };
+    let patch = |uid: &str, unschedulable: bool| {
+        NodePatch::Patch(serde_json::json!({
+            "metadata": {"uid": uid},
+            "spec": {"unschedulable": unschedulable},
+        }))
+    };
+    for (case, listed, found, unschedulable, expected) in [
+        ("gone", Some("uid"), None, true, NodePatch::Gone),
+        (
+            "cordon",
+            Some("uid"),
+            Some(node("uid")),
+            true,
+            patch("uid", true),
+        ),
+        (
+            "lift",
+            Some("uid"),
+            Some(node("uid")),
+            false,
+            patch("uid", false),
+        ),
+        (
+            "another node, cordon",
+            Some("uid"),
+            Some(node("uid-replacement")),
+            true,
+            NodePatch::AnotherNode,
+        ),
+        (
+            "another node, lift",
+            Some("uid"),
+            Some(node("uid-replacement")),
+            false,
+            NodePatch::AnotherNode,
+        ),
+        (
+            "listed without a uid",
+            None,
+            Some(node("uid-found")),
+            true,
+            patch("uid-found", true),
+        ),
+    ] {
+        assert_eq!(
+            node_patch(listed, found.as_ref(), unschedulable),
+            expected,
+            "{case}"
+        );
+    }
+}
+
+/// Every effect of the production sink re-reads the row first: a row that
+/// moved on since the tick listed it (a registration that replaced the
+/// machine, a corrected instance, a new generation, an undrain of a listed
+/// drain, a cleared drain) gets no
+/// Kubernetes request, no `DrainNode` call and no lift, and nothing is
+/// cleared. A row that still reads as listed is looked up.
+#[tokio::test(flavor = "current_thread")]
+async fn the_sink_makes_no_call_for_a_row_that_moved_on() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    let (substrate, requests) =
+        crate::lifecycle_writer_test_support::kubernetes_substrate_recording_requests(
+            pool,
+            Vec::new(),
+            crate::lifecycle_writer_test_support::CLOSED_PORT,
+        )?;
+    let sink = V2Sink::new(pool.clone(), Arc::new(substrate));
+    let (current, _) = draining(pool).await?;
+    let name = identity(pool, current, Some(INSTANCE)).await?;
+    // The double holds no Node, so the GET finds it gone: nothing to cordon.
+    assert_eq!(
+        sink.ensure_cordon(&listed(pool, current).await?).await,
+        Ok(())
+    );
+    assert_eq!(
+        std::mem::take(&mut *requests.lock().unwrap()),
+        [format!("GET /api/v1/nodes/{name}")]
+    );
+
+    for (case, phase, moved_on) in [
+        (
+            "replaced by a registration",
+            Some("draining"),
+            MoveOn::Replaced,
+        ),
+        (
+            "instance corrected",
+            Some("draining"),
+            MoveOn::InstanceCorrected,
+        ),
+        ("another generation", Some("draining"), MoveOn::Redrained),
+        ("drain cleared", Some("draining"), MoveOn::Cleared),
+        (
+            "listed draining, then undrained",
+            Some("draining"),
+            MoveOn::Undrained,
+        ),
+        ("cancel, replaced by a registration", None, MoveOn::Replaced),
+    ] {
+        let (node_id, _) = if phase.is_some() {
+            draining(pool).await?
+        } else {
+            cancelled(pool).await?
+        };
+        identity(pool, node_id, Some(INSTANCE)).await?;
+        let node = listed(pool, node_id).await?;
+        move_on(pool, node_id, moved_on).await?;
+        let before = columns(pool, node_id).await?;
+        assert_eq!(
+            sink.ensure_cordon(&node).await,
+            Err(CordonFailure::Moved),
+            "{case}"
+        );
+        let call = sink
+            .drain_node(&node, crate::node_drain::v2::drain_request(5, true))
+            .await;
+        assert!(
+            call.as_ref().is_err_and(DrainCallError::is_moved),
+            "{case}: {call:?}"
+        );
+        if phase.is_none() {
+            assert_eq!(sink.finish_cancel(&node).await, Ok(false), "{case}");
+        }
+        assert!(requests.lock().unwrap().is_empty(), "{case}");
+        assert_eq!(columns(pool, node_id).await?, before, "{case}");
+    }
+    Ok(())
+}
+
+/// A patch the API server refuses because the UID it names isn't the Node's
+/// is another Node under the name, as the Kubernetes API server answers it:
+/// a 422 with a cause on `metadata.uid`. Any other refusal, a conflict or a
+/// 404 included, is not another Node.
+#[test]
+fn a_patch_refused_for_its_uid_is_another_node() {
+    // The API server's `Status` bodies, as it answers a refused patch.
+    let invalid_on = |field: &str| {
+        serde_json::json!({
+            "kind": "Status", "apiVersion": "v1", "status": "Failure",
+            "message": "Node \"worker\" is invalid", "reason": "Invalid", "code": 422,
+            "details": {"name": "worker", "kind": "Node", "causes": [{
+                "reason": "FieldValueInvalid", "message": "field is immutable", "field": field,
+            }]},
+        })
+    };
+    let refused = |reason: &str, code: u16| {
+        serde_json::json!({
+            "kind": "Status", "apiVersion": "v1", "status": "Failure",
+            "message": "refused", "reason": reason, "code": code,
+        })
+    };
+    for (case, body, another) in [
+        ("immutable uid", invalid_on("metadata.uid"), true),
+        ("conflict", refused("Conflict", 409), false),
+        ("another field", invalid_on("spec.taints"), false),
+        ("invalid without causes", refused("Invalid", 422), false),
+        ("not found", refused("NotFound", 404), false),
+        ("unavailable", refused("ServiceUnavailable", 503), false),
+    ] {
+        let status: kube::core::Status = serde_json::from_value(body).expect("a Status");
+        assert_eq!(
+            refused_for_another_uid(&kube::Error::Api(status.boxed())),
+            another,
+            "{case}"
+        );
+    }
+}

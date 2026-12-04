@@ -1,7 +1,7 @@
 use clap::builder::TypedValueParser;
 use clap::{Parser, Subcommand, ValueEnum};
-use pplx_space_common_core::types::EnvironmentReference;
-use pplx_space_common_core::types::admin::AdminNodeSort;
+use pplx_space_admin_protocol::AdminNodeSort;
+use pplx_space_execution_spec::EnvironmentReference;
 use std::str::FromStr;
 
 /// Operator-facing SPACE CLI. The current command set is a thin wrapper over
@@ -131,6 +131,40 @@ pub(crate) enum Commands {
         #[command(subcommand)]
         command: RuntimeCommands,
     },
+    /// Operate on individual sandboxes.
+    Sandbox {
+        #[command(subcommand)]
+        command: SandboxCommands,
+    },
+    /// Read firewall rules and run their rollouts.
+    Firewall {
+        #[command(subcommand)]
+        command: FirewallCommands,
+    },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum SandboxCommands {
+    /// Drop a suspended sandbox's memory offline
+    /// (POST /admin/api/v1/sandboxes/{sandbox}:drop-memory).
+    ///
+    /// The sandbox stays suspended, repinned to a disk-only copy of its
+    /// suspend snapshot; the full snapshot is retained. Only a Kubernetes
+    /// sandbox suspended off a node that's gone is eligible. Prints the
+    /// enqueued operation; the cluster controller runs it.
+    #[command(name = "drop-memory")]
+    DropMemory {
+        /// Sandbox id (sbx_<uuid>, a UUID, or its pod name).
+        sandbox: String,
+        /// Why the memory is dropped; recorded in the operation and the audit
+        /// event.
+        #[arg(long)]
+        reason: String,
+        /// Idempotency key. Defaults to a fresh one; pass the key a previous
+        /// attempt printed to retry it without enqueueing a second drop.
+        #[arg(long)]
+        idempotency_key: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -141,6 +175,298 @@ pub(crate) enum RuntimeCommands {
         #[command(subcommand)]
         command: RuntimeEnvCommands,
     },
+    /// Start, pause, resume, abort and inspect runtime upgrade campaigns
+    /// (/admin/api/v1/runtime-upgrade-campaigns).
+    Campaign {
+        #[command(subcommand)]
+        command: RuntimeCampaignCommands,
+    },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum RuntimeCampaignCommands {
+    /// Start a campaign that moves one kind of subject from one environment
+    /// to another.
+    Start {
+        /// What the campaign upgrades.
+        #[arg(long, value_enum)]
+        kind: RuntimeCampaignKindArg,
+        /// The environment subjects move off.
+        #[arg(long = "from", value_name = "ENVIRONMENT")]
+        from: EnvironmentReference,
+        /// The environment subjects move to.
+        #[arg(long = "to", value_name = "ENVIRONMENT")]
+        to: EnvironmentReference,
+        /// Subjects upgraded before the campaign waits for a resume: 1 (the
+        /// server's default) or 0 to start rolling. Only 0 and 1 are
+        /// accepted, since a canary upgrades exactly one subject.
+        #[arg(long, value_parser = clap::value_parser!(u64).range(0..=1))]
+        canary_size: Option<u64>,
+        /// Items in flight at once across the cluster: at least 1.
+        #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(1..))]
+        wave_size: u64,
+        /// Items in flight at once on any one node, for `sandboxes`: from 1 to
+        /// the wave size (the server defaults to 1; `templates` and
+        /// `sandbox_memory_drops` ignore it).
+        #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(1..))]
+        per_node: Option<u64>,
+        /// Failed items at which the campaign pauses itself: at least 1.
+        #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(1..))]
+        failure_budget: u64,
+        /// For a `sandboxes` campaign, also take running and paused sandboxes,
+        /// as the sandbox driver defines it. The server refuses it for every
+        /// other kind.
+        #[arg(long)]
+        include_running: bool,
+        /// Why, recorded with you on the campaign.
+        #[arg(long)]
+        reason: String,
+        /// Emit the raw JSON response.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Pause a canary or rolling campaign.
+    Pause(PhaseChange),
+    /// Resume a paused campaign, or move a canary whose item is done on to
+    /// rolling. A campaign with no done item goes back to canary.
+    Resume {
+        #[command(flatten)]
+        change: PhaseChange,
+        /// Return failed items to pending first, so a campaign at its
+        /// failure budget can resume.
+        #[arg(long)]
+        retry_failed: bool,
+    },
+    /// Abort a canary, rolling or paused campaign for good. Nothing already
+    /// upgraded is undone; items in flight stop at their next lease renewal
+    /// unless they finish first, and the source is free for a new campaign at
+    /// once.
+    Abort(PhaseChange),
+    /// Show one campaign: its settings, phase, generation and item counts.
+    Show {
+        id: uuid::Uuid,
+        /// Emit the raw JSON response instead of a formatted view.
+        #[arg(long)]
+        json: bool,
+    },
+    /// List every campaign in creation order, following each page.
+    List {
+        /// Only canary, rolling and paused campaigns.
+        #[arg(long)]
+        unfinished: bool,
+        /// Emit JSON: every page's campaigns in one `campaigns` array.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+/// What a pause, resume or abort takes.
+#[derive(clap::Args)]
+pub(crate) struct PhaseChange {
+    pub(crate) id: uuid::Uuid,
+    /// Why, recorded with you in the audit log.
+    #[arg(long)]
+    pub(crate) reason: String,
+    /// Apply only if the campaign is still at this generation (the one
+    /// `runtime campaign show` showed).
+    #[arg(long, value_name = "GENERATION")]
+    pub(crate) if_generation: Option<u64>,
+    /// Emit the raw JSON response.
+    #[arg(long)]
+    pub(crate) json: bool,
+}
+
+/// The kinds `POST /runtime-upgrade-campaigns` accepts. The server owns the
+/// vocabulary; this copy lists them in `--help` and refuses a misspelled one
+/// before anything is sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(crate) enum RuntimeCampaignKindArg {
+    Templates,
+    Sandboxes,
+    #[value(name = "sandbox_memory_drops")]
+    SandboxMemoryDrops,
+}
+
+impl RuntimeCampaignKindArg {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Templates => "templates",
+            Self::Sandboxes => "sandboxes",
+            Self::SandboxMemoryDrops => "sandbox_memory_drops",
+        }
+    }
+}
+
+#[derive(Subcommand)]
+pub(crate) enum FirewallCommands {
+    /// Read the adopted default and stored revisions
+    /// (/admin/api/v1/firewall-rules).
+    Rules {
+        #[command(subcommand)]
+        command: FirewallRulesCommands,
+    },
+    /// Push, watch, pause, resume, promote, abort and roll back rollouts
+    /// (/admin/api/v1/firewall-rollouts).
+    Rollout {
+        #[command(subcommand)]
+        command: FirewallRolloutCommands,
+    },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum FirewallRulesCommands {
+    /// Show the adopted revision, the default a push is reviewed against.
+    Show {
+        /// Emit the raw JSON response instead of a formatted view.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show one stored revision, or write its document to a file.
+    Revision {
+        id: uuid::Uuid,
+        /// Write the document to FILE, which must not exist yet;
+        /// `firewall rollout push --file` takes it as it is.
+        #[arg(long, value_name = "FILE", conflicts_with = "json")]
+        out: Option<std::path::PathBuf>,
+        /// Emit the raw JSON response instead of a formatted view.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum FirewallRolloutCommands {
+    /// Store a complete revision document and start rolling it out, if the
+    /// adopted default is still the one it was reviewed against.
+    Push {
+        /// The revision document, sent as written: the server judges it.
+        #[arg(long, value_name = "FILE")]
+        file: std::path::PathBuf,
+        /// The adopted revision the document was reviewed against (the one
+        /// `firewall rules show` showed), or `none` when nothing is adopted.
+        #[arg(long, value_name = "REVISION")]
+        expected_default: ExpectedDefault,
+        /// Why, recorded with you on the rollout.
+        #[arg(long)]
+        reason: String,
+        /// Emit the raw JSON response.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Pause a canary or rolling rollout.
+    Pause(RolloutChange),
+    /// Resume a paused rollout: to rolling once more than one item has been
+    /// issued, otherwise back to canary.
+    Resume(RolloutChange),
+    /// Promote a canary whose node is done to rolling.
+    Promote(RolloutChange),
+    /// Abort a canary, rolling or paused rollout for good. Nodes may still
+    /// be assigned its revision: `items --json` shows their current_assignment.
+    Abort(RolloutChange),
+    /// Roll a former default out again as an ordinary rollout, from a canary
+    /// to completion, which adopts it. It never aborts an unfinished rollout.
+    Rollback {
+        /// The former default to roll back to. Without it, the default from
+        /// before the latest rollout: after an aborted push, the adopted
+        /// default; after a completed rollout, the default it replaced.
+        #[arg(long, value_name = "REVISION")]
+        to: Option<uuid::Uuid>,
+        /// The adopted revision the rollback was decided on (the one
+        /// `firewall rules show` showed), or `none` when nothing is adopted.
+        #[arg(long, value_name = "REVISION")]
+        expected_default: ExpectedDefault,
+        /// Why, recorded with you on the rollout.
+        #[arg(long)]
+        reason: String,
+        /// Emit the raw JSON response.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show one rollout: its phase, generation, targets, item counts, and
+    /// whether it is adopted or ready to promote.
+    Show {
+        id: uuid::Uuid,
+        /// Emit the raw JSON response instead of a formatted view.
+        #[arg(long)]
+        json: bool,
+    },
+    /// List every rollout, newest first, following each page.
+    List {
+        /// Only canary, rolling and paused rollouts.
+        #[arg(long)]
+        unfinished: bool,
+        /// Emit JSON: every page's rollouts in one `rollouts` array.
+        #[arg(long)]
+        json: bool,
+    },
+    /// List a rollout's items in node order, following each page.
+    Items {
+        id: uuid::Uuid,
+        /// Only items in this phase.
+        #[arg(long, value_enum)]
+        phase: Option<FirewallItemPhaseArg>,
+        /// Emit JSON: every page's items in one `items` array.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+/// What a pause, resume, promote or abort takes.
+#[derive(clap::Args)]
+pub(crate) struct RolloutChange {
+    pub(crate) id: uuid::Uuid,
+    /// Why, recorded with you in the audit log.
+    #[arg(long)]
+    pub(crate) reason: String,
+    /// Apply only if the rollout is still at this generation (the one
+    /// `firewall rollout show` showed). Required: the server refuses a change
+    /// without it.
+    #[arg(long, value_name = "GENERATION")]
+    pub(crate) if_generation: u64,
+    /// Emit the raw JSON response.
+    #[arg(long)]
+    pub(crate) json: bool,
+}
+
+/// `--expected-default`: a revision id, or `none` for no adopted revision.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ExpectedDefault(pub(crate) Option<uuid::Uuid>);
+
+impl FromStr for ExpectedDefault {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        if value == "none" {
+            return Ok(Self(None));
+        }
+        value
+            .parse()
+            .map(|id| Self(Some(id)))
+            .map_err(|_| "expected a revision id or `none`".to_string())
+    }
+}
+
+/// The phases `GET .../items?phase=` accepts. The server owns the vocabulary;
+/// this copy lists them in `--help` and refuses a misspelled one before
+/// anything is sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(crate) enum FirewallItemPhaseArg {
+    Pending,
+    #[value(name = "in_flight")]
+    InFlight,
+    Done,
+    Failed,
+}
+
+impl FirewallItemPhaseArg {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::InFlight => "in_flight",
+            Self::Done => "done",
+            Self::Failed => "failed",
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -164,7 +490,7 @@ pub(crate) enum RuntimeEnvCommands {
         /// doesn't execute), or on a sandbox or in-use template release
         /// whose environment can't be told.
         /// Without it, such a write is refused and the counts are shown.
-        /// Later defaults stop nothing.
+        /// Later defaults also refuse memory-retired environments lacking a certified upgrade edge unless `--strand` is set.
         #[arg(long)]
         strand: bool,
         /// Apply only if the policy is still at this generation (the one
@@ -194,6 +520,24 @@ pub(crate) enum RuntimeEnvCommands {
         /// Apply only if the policy is still at this generation (the one
         /// `runtime env list` showed), so a write from a stale read is
         /// refused instead of undoing someone else's change.
+        #[arg(long, value_name = "GENERATION")]
+        if_generation: Option<u64>,
+        /// Emit the raw JSON response.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Retire or unretire a deprecated environment's checkpoint memory.
+    Memory {
+        environment: EnvironmentReference,
+        action: RuntimeEnvironmentMemoryActionArg,
+        /// Why, recorded with you on the policy.
+        #[arg(long)]
+        reason: String,
+        /// Retire (`retire` only) despite unattributed runnable sandboxes or
+        /// unattributed in-use template releases; never waives attributed ones.
+        #[arg(long)]
+        strand: bool,
+        /// Apply only if the policy is still at this generation.
         #[arg(long, value_name = "GENERATION")]
         if_generation: Option<u64>,
         /// Emit the raw JSON response.
@@ -240,6 +584,23 @@ impl RuntimeEnvironmentStateArg {
     }
 }
 
+/// The actions `PUT .../{environment}/memory` accepts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(crate) enum RuntimeEnvironmentMemoryActionArg {
+    Retire,
+    Unretire,
+}
+
+impl RuntimeEnvironmentMemoryActionArg {
+    pub(crate) fn as_str(self) -> &'static str {
+        if matches!(self, Self::Retire) {
+            "retire"
+        } else {
+            "unretire"
+        }
+    }
+}
+
 #[derive(clap::Args)]
 pub(crate) struct LoginArgs {
     /// Print only the verified session token to stdout.
@@ -263,24 +624,24 @@ pub(crate) struct LoginArgs {
 pub(crate) enum TemplateCommands {
     /// Build the deployed seed or code-runtime recipe and wait for publication.
     Build {
-        template: pplx_space_common_core::types::SystemTemplate,
+        template: pplx_space_template_model::SystemTemplate,
         /// Seed reference for code-runtime (default: seed:latest).
         #[arg(long)]
-        base: Option<pplx_space_common_core::types::TemplateReference>,
+        base: Option<pplx_space_template_model::TemplateReference>,
         /// Exact qualified runtime/kernel pair for the build.
         #[arg(long)]
-        environment: Option<pplx_space_common_core::types::EnvironmentReference>,
+        environment: Option<pplx_space_execution_spec::EnvironmentReference>,
         /// Assign a release tag, such as latest, after a successful build.
         #[arg(long = "publish-tag")]
-        publish_tags: Vec<pplx_space_common_core::types::TemplateTag>,
+        publish_tags: Vec<pplx_space_template_model::TemplateTag>,
         /// Return the job ID immediately.
         #[arg(long = "async")]
         async_mode: bool,
     },
     /// Inspect a submitted build, including publication failures.
     Status {
-        template: pplx_space_common_core::types::SystemTemplate,
-        job_id: pplx_space_common_core::types::BuildRunId,
+        template: pplx_space_template_model::SystemTemplate,
+        job_id: pplx_space_template_model::BuildRunId,
     },
 }
 
@@ -371,6 +732,19 @@ pub(crate) enum WarmPoolCommands {
     #[command(name = "get")]
     Get {
         /// Pool UUID/prefix or template reference, e.g. my-template or my-template@sha256:...
+        pool: String,
+        /// Emit the raw JSON response instead of a formatted view.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Disable exactly one warm-pool config by its full UUID.
+    ///
+    /// ID prefixes and template references are refused, so the command acts
+    /// only on the config whose ID was passed.
+    #[command(name = "disable")]
+    Disable {
+        /// Full pool config UUID, as printed by `warm-pool get --json` or
+        /// `warm-pool list --json`.
         pool: String,
         /// Emit the raw JSON response instead of a formatted view.
         #[arg(long)]

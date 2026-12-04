@@ -11,8 +11,8 @@ description: Develop or review SPACE metrics, traces, sandbox events, Datadog da
   Define a product metric family, with its tag vocabulary, in a `metrics`
   module of the crate that records it, built on `pplx-space-metrics-emit`.
   When several crates record a family, define it in the recorder the others
-  depend on, or else in a crate they all depend on that is not one of the
-  `legacy` crates in `ARCHITECTURE.toml`, such as `pplx-space-grpc-metrics`;
+  depend on, or else in a crate they all depend on, such as
+  `pplx-space-grpc-metrics`;
   if there is none, add a `*-metrics` crate in the lowest layer whose rules
   allow its names, as `pplx-space-reconcile-metrics` (l10_foundation) and
   `pplx-space-sandbox-metrics` (l40_api) were added. A vocabulary whose values
@@ -26,8 +26,8 @@ description: Develop or review SPACE metrics, traces, sandbox events, Datadog da
 - External calls that can block or conceal endpoint latency require
   OpenTelemetry-shaped client spans. Reuse shared SQLx, Kubernetes, and gRPC
   wrappers. Wrap each Redis command or pipeline in a `redis.client` span;
-  `redis_client_span()` in `crates/l40_api/api/src/redis_otel.rs` is the single
-  source of truth for the span name and attribute set — extend it there
+  `redis_client_span()` in `crates/l10_foundation/redis/limiter/src/span.rs` is
+  the single source of truth for the span name and attribute set — extend it there
   rather than re-specifying attributes, and record status on every exit
   path, including timeouts and fail-open errors.
 

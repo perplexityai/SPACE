@@ -69,11 +69,11 @@ fn parse_cidrs(name: &'static str, value: &str) -> Result<Vec<IpCidr>, BuildVmEg
         .filter(|entry| !entry.is_empty())
         .map(|entry| {
             entry
-                .parse()
+                .parse::<IpCidr>()
                 .map_err(|source| BuildVmEgressPolicyError::InvalidCidr {
                     name,
                     value: entry.to_string(),
-                    source,
+                    source: source.into(),
                 })
         })
         .collect()

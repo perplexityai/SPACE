@@ -7,7 +7,9 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::PathBuf;
 
-use pplx_space_common_core::types::{SandboxActivationAttemptId, SandboxId, VcpuCount};
+use pplx_space_atomic_file::{self as atomic_file, Durability, WriteOptions};
+use pplx_space_execution_spec::VcpuCount;
+use pplx_space_sandbox_model::{SandboxActivationAttemptId, SandboxId};
 
 #[cfg(test)]
 mod tests;
@@ -99,22 +101,12 @@ impl ExecutionStore {
             .ok_or_else(|| io::Error::other("execution store disappeared"))?;
         // One fixed staging name per sandbox bounds interrupted writes. Only
         // this root-owned daemon can mutate the directory, under the same lock.
-        let temporary = self.root.join(format!(".{sandbox}.new"));
-        match fs::remove_file(&temporary) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(&temporary)?;
-        file.write_all(execution.to_string().as_bytes())?;
-        file.sync_all()?;
-        fs::rename(&temporary, self.root.join(sandbox.to_string()))?;
-        directory.sync_all()
+        write_record(
+            &directory,
+            &sandbox.to_string(),
+            &format!(".{sandbox}.new"),
+            |mut file| file.write_all(execution.to_string().as_bytes()),
+        )
     }
 
     /// The companion format leaves the original identity readable by older
@@ -192,24 +184,16 @@ impl ExecutionStore {
         let directory = self
             .directory(true)?
             .ok_or_else(|| io::Error::other("execution store disappeared"))?;
-        let temporary = self.root.join(format!(".{sandbox}.cpu.new"));
-        match fs::remove_file(&temporary) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(&temporary)?;
-        file.write_all(b"CPU1")?;
-        file.write_all(execution.to_string().as_bytes())?;
-        file.write_all(&budget.get().get().to_be_bytes())?;
-        file.sync_all()?;
-        fs::rename(temporary, self.root.join(format!("{sandbox}.cpu")))?;
-        directory.sync_all()
+        write_record(
+            &directory,
+            &format!("{sandbox}.cpu"),
+            &format!(".{sandbox}.cpu.new"),
+            |mut file| {
+                file.write_all(b"CPU1")?;
+                file.write_all(execution.to_string().as_bytes())?;
+                file.write_all(&budget.get().get().to_be_bytes())
+            },
+        )
     }
 
     pub(crate) fn remove(&self, sandbox: SandboxId) -> io::Result<()> {
@@ -231,4 +215,28 @@ impl ExecutionStore {
             Err(error) => Err(error),
         }
     }
+}
+
+fn write_record(
+    directory: &File,
+    name: &str,
+    temporary: &str,
+    write: impl FnOnce(&File) -> io::Result<()>,
+) -> io::Result<()> {
+    use atomic_file::AtomicWriteError as Failed;
+    atomic_file::write_at_with(
+        directory,
+        name.as_ref(),
+        WriteOptions::fixed(temporary.as_ref()),
+        Durability::Durable,
+        write,
+    )
+    .map(drop)
+    .map_err(|failure| match failure {
+        Failed::CreateTemporary(error) | Failed::Rename(error) => error.into(),
+        Failed::Write(error) | Failed::SyncFile(error) | Failed::SyncDirectory(error) => error,
+        refused @ (Failed::InvalidTemporaryName | Failed::InvalidName) => {
+            io::Error::new(io::ErrorKind::InvalidInput, refused.to_string())
+        }
+    })
 }

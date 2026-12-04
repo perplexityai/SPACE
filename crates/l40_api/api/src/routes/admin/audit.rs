@@ -1,15 +1,16 @@
 use crate::routes::public::error::database_error;
-use pplx_space_common_core::types::{ApiKeyId, NodeGroupId, NodeId, OrgId, UserId};
+use pplx_space_accounts::{ApiKeyId, NodeId, OrgId, UserId};
+use pplx_space_node_model::NodeGroupId;
+use pplx_space_postgres_pool::{Db, DbError, Executor};
 
 use axum::{
     Json,
     extract::{Query, State},
 };
-use pplx_space_common_core::sql;
-use pplx_space_common_core::types::NodeDrainMode;
+use pplx_space_admin_audit_store::{AdminAuditEvent as AdminAuditEventRecord, NewAdminAuditEvent};
+use pplx_space_node_model::NodeDrainMode;
 use pplx_space_public_api::{OperationId, PublicSandboxId};
 use serde::{Deserialize, Serialize};
-use sqlx::{FromRow, PgPool};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -40,7 +41,7 @@ pub(super) struct ListAdminAuditEventsResponse {
     events: Vec<AdminAuditEvent>,
 }
 
-#[derive(Debug, FromRow, Serialize)]
+#[derive(Debug, Serialize)]
 pub(super) struct AdminAuditEvent {
     id: Uuid,
     actor_user_id: UserId,
@@ -65,7 +66,45 @@ pub(super) struct AdminAuditEvent {
     created_at: OffsetDateTime,
 }
 
+impl From<AdminAuditEventRecord> for AdminAuditEvent {
+    fn from(record: AdminAuditEventRecord) -> Self {
+        let AdminAuditEventRecord {
+            id,
+            actor_user_id,
+            actor_org_id,
+            actor_email,
+            method,
+            path,
+            status_code,
+            success,
+            duration_ms,
+            target_org_id,
+            target_type,
+            target_id,
+            target_user_id,
+            created_at,
+        } = record;
+        Self {
+            id,
+            actor_user_id,
+            actor_org_id,
+            actor_email,
+            method,
+            path,
+            status_code,
+            success,
+            duration_ms,
+            target_org_id,
+            target_type,
+            target_id,
+            target_user_id,
+            created_at,
+        }
+    }
+}
+
 pub(super) struct AdminAuditRequestEntry<'a> {
+    pub id: Option<Uuid>,
     pub actor: &'a User,
     pub method: &'a str,
     pub path: &'a str,
@@ -133,6 +172,17 @@ impl AdminAuditTarget {
     }
 }
 
+/// A handler's word, as a response extension, that its write committed before
+/// it answered, whatever the status. [`super::require_admin_auth`] then
+/// advertises no retry if the request's audit write fails.
+///
+/// `nodes.rs` `apply_drain_action` returns it on every answer after its
+/// transaction commits, the 503 for a failed cordon change and a lock timeout
+/// on its re-read among them: a repeat of a committed node action can act on
+/// state another operator has changed since.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct HandlerCommitted;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum AdminAuditTargetType {
     ApiKey,
@@ -153,73 +203,47 @@ pub(super) async fn list_audit_events(
     Query(query): Query<ListAdminAuditEventsQuery>,
 ) -> Result<Json<ListAdminAuditEventsResponse>, PublicApiError> {
     let limit = query.normalized_limit()?;
-    let events = sqlx::query_as::<_, AdminAuditEvent>(sql!(
-        "SELECT
-             id,
-             actor_user_id,
-             actor_org_id,
-             actor_email,
-             method,
-             path,
-             status_code,
-             success,
-             duration_ms,
-             target_org_id,
-             target_type,
-             target_id,
-             target_user_id,
-             created_at
-         FROM admin_audit_events
-         ORDER BY created_at DESC, id DESC
-         LIMIT $1"
-    ))
-    .bind(limit)
-    .fetch_all(&state.pool)
-    .await
-    .map_err(database_error)?;
+    let events = pplx_space_admin_audit_store::list_newest(&state.pool, limit)
+        .await
+        .map_err(database_error)?
+        .into_iter()
+        .map(AdminAuditEvent::from)
+        .collect();
 
     Ok(Json(ListAdminAuditEventsResponse { events }))
 }
 
 pub(super) async fn record_request(
-    pool: &PgPool,
+    db: &Db,
     entry: AdminAuditRequestEntry<'_>,
-) -> Result<(), sqlx::Error> {
-    sqlx::query(sql!(
-        "INSERT INTO admin_audit_events (
-             id,
-             actor_user_id,
-             actor_org_id,
-             actor_email,
-             method,
-             path,
-             status_code,
-             success,
-             duration_ms,
-             target_org_id,
-             target_type,
-             target_id,
-             target_user_id
-         )
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)"
-    ))
-    .bind(Uuid::now_v7())
-    .bind(entry.actor.id)
-    .bind(entry.actor.org_id)
-    .bind(&entry.actor.email)
-    .bind(entry.method)
-    .bind(entry.path)
-    .bind(i32::from(entry.status_code))
-    .bind((200..400).contains(&entry.status_code))
-    .bind(entry.duration_ms)
-    .bind(entry.target.map(|target| target.org_id))
-    .bind(entry.target.map(|target| target.target_type.as_str()))
-    .bind(entry.target.and_then(|target| target.target_id.as_deref()))
-    .bind(entry.target.and_then(|target| target.user_id))
-    .execute(pool)
-    .await?;
+) -> Result<(), DbError> {
+    pplx_space_admin_audit_store::insert_idempotent(db, into_new_event(entry)).await
+}
 
-    Ok(())
+/// Persist an admin request audit event inside the caller's open transaction.
+pub(super) async fn record_request_with_executor(
+    executor: impl Executor<'_>,
+    entry: AdminAuditRequestEntry<'_>,
+) -> Result<(), DbError> {
+    pplx_space_admin_audit_store::insert(executor, into_new_event(entry)).await
+}
+
+fn into_new_event(entry: AdminAuditRequestEntry<'_>) -> NewAdminAuditEvent<'_> {
+    NewAdminAuditEvent {
+        id: entry.id.unwrap_or_else(Uuid::now_v7),
+        actor_user_id: entry.actor.id,
+        actor_org_id: entry.actor.org_id,
+        actor_email: &entry.actor.email,
+        method: entry.method,
+        path: entry.path,
+        status_code: i32::from(entry.status_code),
+        success: (200..400).contains(&entry.status_code),
+        duration_ms: entry.duration_ms,
+        target_org_id: entry.target.map(|target| target.org_id),
+        target_type: entry.target.map(|target| target.target_type.as_str()),
+        target_id: entry.target.and_then(|target| target.target_id.as_deref()),
+        target_user_id: entry.target.and_then(|target| target.user_id),
+    }
 }
 
 /// Parameters for an audit entry. Groups the fixed fields together so we can
@@ -292,9 +316,11 @@ pub struct AdminAuditEntry<'a> {
     /// `:force-upload-local-snapshots`, an operator investigating
     /// "why is this node still stuck?" needs to know from the audit
     /// trail whether the prior call drained the work queue or just
-    /// chipped at it (non-empty `deferred` / `truncated: true`). The
-    /// `Drain` / `Terminate` / `Undrain` actions don't have per-call
-    /// numeric outcomes, so they leave this `None`.
+    /// chipped at it (non-empty `deferred` / `truncated: true`). A
+    /// `:terminate` the occupancy guard refuses puts the counts it refused
+    /// on here (`active=N drain_blockers=M`). Every other `Drain` /
+    /// `Terminate` / `Undrain` entry has no per-call numeric outcome, so it
+    /// leaves this `None`.
     pub outcome_counts: Option<&'a str>,
 }
 
@@ -306,6 +332,9 @@ pub struct AdminSandboxAuditEntry<'a> {
     pub operation_id: Option<OperationId>,
     pub success: bool,
     pub error: Option<&'a str>,
+    /// The operator's stated reason, for the actions that require one
+    /// (`drop-memory`).
+    pub reason: Option<&'a str>,
 }
 
 /// Emit a high-signal audit log entry for an admin action.
@@ -348,6 +377,7 @@ pub fn record_sandbox(entry: AdminSandboxAuditEntry<'_>) {
         operation_id = entry.operation_id.map(|id| id.to_string()).unwrap_or_default(),
         success = entry.success,
         error = entry.error.unwrap_or(""),
+        reason = entry.reason.unwrap_or(""),
     );
 }
 
@@ -541,6 +571,94 @@ pub(super) fn record_runtime_environment(entry: AdminRuntimeEnvironmentAuditEntr
         requested_state = entry.requested_state,
         reason = entry.reason,
         strand = entry.strand,
+        generation = entry.generation,
+        success = entry.success,
+        error = entry.error.unwrap_or(""),
+    );
+}
+
+/// Parameters for a runtime upgrade campaign write's audit entry.
+pub(super) struct AdminRuntimeUpgradeCampaignAuditEntry<'a> {
+    pub actor: &'a User,
+    pub action: &'a str,
+    /// Empty for a start that was refused before a campaign existed.
+    pub campaign_id: &'a str,
+    pub reason: &'a str,
+    /// The generation the write left; `None` when it was refused.
+    pub generation: Option<u64>,
+    pub success: bool,
+    pub error: Option<&'a str>,
+}
+
+pub(super) fn record_runtime_upgrade_campaign(entry: AdminRuntimeUpgradeCampaignAuditEntry<'_>) {
+    tracing::info!(
+        target: "space.admin.audit",
+        event = "admin_audit",
+        actor_user_id = %entry.actor.id,
+        actor_email = %entry.actor.email,
+        action = entry.action,
+        campaign_id = entry.campaign_id,
+        reason = entry.reason,
+        generation = entry.generation,
+        success = entry.success,
+        error = entry.error.unwrap_or(""),
+    );
+}
+
+/// Parameters for a firewall rules rollout phase change's audit entry.
+pub(super) struct AdminFirewallRolloutAuditEntry<'a> {
+    pub actor: &'a User,
+    pub action: &'a str,
+    pub rollout_id: &'a str,
+    pub reason: &'a str,
+    /// The generation the change left; `None` when it was refused.
+    pub generation: Option<u64>,
+    pub success: bool,
+    pub error: Option<&'a str>,
+}
+
+pub(super) fn record_firewall_rollout(entry: AdminFirewallRolloutAuditEntry<'_>) {
+    tracing::info!(
+        target: "space.admin.audit",
+        event = "admin_audit",
+        actor_user_id = %entry.actor.id,
+        actor_email = %entry.actor.email,
+        action = entry.action,
+        rollout_id = entry.rollout_id,
+        reason = entry.reason,
+        generation = entry.generation,
+        success = entry.success,
+        error = entry.error.unwrap_or(""),
+    );
+}
+
+/// Parameters for a firewall rules rollback's audit entry.
+pub(super) struct AdminFirewallRollbackAuditEntry<'a> {
+    pub actor: &'a User,
+    /// Empty when the rollback was refused.
+    pub rollout_id: &'a str,
+    /// The target; empty when a derived one was refused.
+    pub revision_id: &'a str,
+    /// Whether the operator named the target rather than deriving it.
+    pub named: bool,
+    pub reason: &'a str,
+    /// The started rollout's generation; `None` when it was refused.
+    pub generation: Option<u64>,
+    pub success: bool,
+    pub error: Option<&'a str>,
+}
+
+pub(super) fn record_firewall_rollback(entry: AdminFirewallRollbackAuditEntry<'_>) {
+    tracing::info!(
+        target: "space.admin.audit",
+        event = "admin_audit",
+        actor_user_id = %entry.actor.id,
+        actor_email = %entry.actor.email,
+        action = "firewall-rollout-rollback",
+        rollout_id = entry.rollout_id,
+        revision_id = entry.revision_id,
+        named = entry.named,
+        reason = entry.reason,
         generation = entry.generation,
         success = entry.success,
         error = entry.error.unwrap_or(""),

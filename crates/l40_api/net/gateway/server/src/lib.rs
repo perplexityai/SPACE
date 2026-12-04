@@ -7,7 +7,7 @@ pub mod ingress;
 pub mod inherited;
 pub mod known_egress;
 pub mod metrics;
-pub mod reserved_dns;
+pub use pplx_space_net_gateway_reserved_dns as reserved_dns;
 pub mod resource_budget;
 pub mod route_verification;
 mod run;

@@ -39,8 +39,9 @@
 # SPACE_GUEST_KERNEL_CI_REPOSITORY overrides the repository, and
 # SPACE_GUEST_KERNEL_BUILDER the builder, which is used as it is if it exists.
 # SPACE_GUEST_KERNEL_REGISTRY_TIMEOUT_SECONDS, ..._WRITE_TIMEOUT_SECONDS and
-# ..._BUILD_TIMEOUT_SECONDS override the deadlines. Without GNU timeout (as
-# `timeout` or `gtimeout`) nothing has a deadline.
+# ..._BUILD_TIMEOUT_SECONDS override the deadlines, and
+# ..._FOLLOWER_GRACE_SECONDS the build log follower's (attempt). Without GNU
+# timeout (as `timeout` or `gtimeout`) nothing has a deadline.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -85,6 +86,12 @@ BUILD_TIMEOUT_SECONDS="${SPACE_GUEST_KERNEL_BUILD_TIMEOUT_SECONDS:-3600}"
 # one of its own steps: an unreachable, refused, truncated or corrupt transfer.
 FETCH_FAILURE='^ERROR:.*(httpReadSeeker|could not fetch content descriptor|failed to copy:|unexpected status|failed to verify|blob unknown|failed to do request|failed to resolve source metadata|i/o timeout|connection reset|connection refused|TLS handshake timeout|unexpected EOF|no such host|context deadline exceeded)'
 TIMEOUT_BIN="$(command -v timeout || command -v gtimeout || true)"
+# Whether tail can follow a process, as GNU tail's --pid does (attempt).
+TAIL_FOLLOWS_PID=false
+if tail --pid="$$" -n 0 /dev/null >/dev/null 2>&1; then TAIL_FOLLOWS_PID=true; fi
+# How long such a tail may take to finish after the command has ended. GNU tail
+# checks the process each second.
+FOLLOWER_GRACE_SECONDS="${SPACE_GUEST_KERNEL_FOLLOWER_GRACE_SECONDS:-10}"
 BUILDER_OPTION=""
 CACHE_EXPORT=false
 # Whether this run started the builder, and so may remove it.
@@ -270,14 +277,14 @@ effective() {
     if [ "${WITHOUT_EXTERNAL}" = true ]; then without_external "$1"; else printf '%s\n' "$1"; fi
 }
 
-# overran <status> <started> <deadline>: whether a command run with_deadline
-# since SECONDS was <started> was cut off. timeout exits 124, or 137 once it
-# has to kill, but the command can exit with either itself (smoke-boot.sh
-# passes on QEMU's status), so they count only once the deadline has passed,
-# give or take a few seconds.
+# overran <status> <seconds> <deadline>: whether a command run with_deadline
+# that took <seconds> was cut off. timeout exits 124, or 137 once it has to
+# kill, but the command can exit with either itself (smoke-boot.sh passes on
+# QEMU's status), so they count only once the deadline has passed, give or take
+# a few seconds.
 overran() {
     [ -n "${TIMEOUT_BIN}" ] && { [ "$1" -eq 124 ] || [ "$1" -eq 137 ]; } &&
-        [ "$((SECONDS - $2))" -ge "$(($3 - 3))" ]
+        [ "$2" -ge "$(($3 - 3))" ]
 }
 
 # attempt <deadline> <options> <command>...: run a build command with
@@ -290,22 +297,47 @@ overran() {
 #
 # The output goes to a file that a follower prints, not through a pipe: a
 # docker client that outlives the deadline would hold a pipe open, and the wait
-# for it would have none.
+# for it would have none. The follower prints the file from its first byte and
+# follows the shell that runs the command within its deadline, not the file's
+# writers, which such a client would keep: once that shell has exited, GNU tail
+# reads the file a last time and exits, so it prints every line. One that has
+# not exited FOLLOWER_GRACE_SECONDS after the command is stopped, with a
+# warning: a client that outlives the shell and keeps writing faster than tail
+# reads, or a tail whose --pid works otherwise, must not hold the attempt. A
+# tail without --pid, as on macOS, is stopped a second after the command ends
+# instead, and on a loaded machine may not have printed the last lines by then.
 attempt() {
-    local deadline="$1" requested="$2" options log follower started status=0
+    local deadline="$1" requested="$2" options log pid follower started took grace_ends status=0
     options="$(effective "${requested}")"
     shift 2
     log="$(mktemp)"
     if [[ "${options}" == *--cache-from=* || "${options}" == *--build-context=* ]]; then
-        tail -f "${log}" &
-        follower=$!
         started="${SECONDS}"
-        with_deadline "${deadline}" env KERNEL_DOCKER_BUILD_OPTIONS="${options}" "$@" >>"${log}" 2>&1 ||
-            status=$?
-        sleep 1
-        kill "${follower}" 2>/dev/null || true
+        with_deadline "${deadline}" env KERNEL_DOCKER_BUILD_OPTIONS="${options}" "$@" >>"${log}" 2>&1 &
+        pid=$!
+        if [ "${TAIL_FOLLOWS_PID}" = true ]; then
+            tail -n +1 -f --pid="${pid}" "${log}" &
+        else
+            tail -n +1 -f "${log}" &
+        fi
+        follower=$!
+        wait "${pid}" || status=$?
+        took="$((SECONDS - started))"
+        if [ "${TAIL_FOLLOWS_PID}" = true ]; then
+            grace_ends="$((SECONDS + FOLLOWER_GRACE_SECONDS))"
+            while kill -0 "${follower}" 2>/dev/null && [ "${SECONDS}" -le "${grace_ends}" ]; do
+                sleep 0.1
+            done
+            if kill -0 "${follower}" 2>/dev/null; then
+                kill "${follower}" 2>/dev/null || true
+                echo "::warning::The build log follower did not finish within ${FOLLOWER_GRACE_SECONDS} s of the command; the output above may be incomplete"
+            fi
+        else
+            sleep 1
+            kill "${follower}" 2>/dev/null || true
+        fi
         wait "${follower}" 2>/dev/null || true
-        if [ "${status}" -ne 0 ] && { overran "${status}" "${started}" "${deadline}" ||
+        if [ "${status}" -ne 0 ] && { overran "${status}" "${took}" "${deadline}" ||
             grep '^ERROR:' "${log}" | tail -n 1 | grep -Eq "${FETCH_FAILURE}"; }; then
             echo "::warning::The build failed or stalled taking layers from the image mirror or the toolchain cache; building once more, and for the rest of this run, without them"
             WITHOUT_EXTERNAL=true
@@ -317,7 +349,7 @@ attempt() {
                 started="${SECONDS}"
                 with_deadline "${deadline}" env KERNEL_DOCKER_BUILD_OPTIONS="$(effective "${requested}")" "$@" ||
                     status=$?
-                ! overran "${status}" "${started}" "${deadline}" ||
+                ! overran "${status}" "$((SECONDS - started))" "${deadline}" ||
                     echo "::error::The cold retry on Docker's own builder overran its ${deadline} s deadline, probably waiting on the stalled download"
             fi
         fi

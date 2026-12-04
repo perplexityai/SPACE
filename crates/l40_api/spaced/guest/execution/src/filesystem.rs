@@ -1,11 +1,9 @@
 mod compat;
-mod error;
 mod list;
 mod metadata;
 mod ownership;
 mod read;
 mod terminal;
-pub(super) mod watch;
 mod write;
 
 use std::path::{Component, Path, PathBuf};
@@ -14,12 +12,12 @@ use std::sync::Arc;
 use crate::guest_path;
 use crate::identity::GuestAccount;
 use crate::{GuestFileChunkStream, GuestFileInfoStream};
-pub(super) use error::map_io_error;
 use metadata::{
     classify_file_type, file_link_count, file_mode, file_owner, symlink_target,
     system_time_to_timestamp,
 };
-use pplx_space_common_core::types::{GuestPath, GuestUserName};
+use pplx_space_guest_process::{GuestPath, GuestUserName};
+pub(super) use pplx_space_spaced_guest_file_watch as watch;
 use pplx_space_spaced_guest_protocol::proto::bridge_guest::{
     CreateWatcherRequest, CreateWatcherResponse, DisableFileChangesRequest,
     DisableFileChangesResponse, EnableFileChangesRequest, EnableFileChangesResponse, FileInfo,
@@ -33,6 +31,7 @@ use pplx_space_spaced_guest_protocol::proto::worker::worker_filesystem_server::W
 use pplx_space_spaced_guest_protocol::proto::worker::{
     self as protocol, MutationResult, mutation_result,
 };
+pub(super) use pplx_space_spaced_guest_rpc_status::map_io_error;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
 use tonic::{Request, Response, Status};
@@ -81,6 +80,8 @@ impl FilesystemWorkerService {
             watch_manager: watch::WatchManager::new(shutdown.clone()),
             shutdown,
             operation_admission,
+            // Eight upload buffers keep concurrent megabyte uploads at the
+            // default drive bandwidth limit.
             upload_buffers: Arc::new(write::UploadBufferPool::new()),
         }
     }
