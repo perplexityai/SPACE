@@ -378,9 +378,8 @@ pub fn claim_stopped_sandbox_for_eviction(
     Ok(changed == 1)
 }
 
-/// Record adoption of a requested id without claiming the lifecycle changed.
-/// Older cluster-deleted claims also witness `updated_at`; new claims on
-/// resident rows cannot rely on that clock because their live loops touch it.
+/// Restart the handoff clock on requested-id Create without changing the
+/// lifecycle or the legacy idle clock used by stopped/suspended cleanup.
 pub fn record_requested_id_reuse(
     conn: &Connection,
     id: &str,
@@ -388,14 +387,14 @@ pub fn record_requested_id_reuse(
 ) -> Result<bool> {
     Ok(conn.execute(
         sql!(
-            "UPDATE sandboxes SET updated_at = ?1, requested_id_reuse_at = ?1
+            "UPDATE sandboxes SET requested_id_reuse_at = ?1
               WHERE id = ?2 AND unowned_state = ?3"
         ),
         params![now()?, id, expected_state.as_str()],
     )? == 1)
 }
 
-/// The last successful requested-id Create that reused this row, if any.
+/// The last handoff of this row to a new request or owner, if any.
 pub(crate) fn requested_id_reuse_at(conn: &Connection, id: &str) -> Result<Option<String>> {
     conn.query_row(
         sql!("SELECT requested_id_reuse_at FROM sandboxes WHERE id = ?1"),

@@ -317,6 +317,7 @@ fn cluster_deleted_resident_ceiling_keeps_small_draining_nodes_eligible() {
         (4, 4, 10, false),
         (18, 9, 10, false),
         (18, 10, 10, true),
+        (14, 14, 10, true),
         (24, 11, 12, false),
         (24, 12, 12, true),
     ] {
@@ -331,6 +332,16 @@ fn cluster_deleted_resident_ceiling_keeps_small_draining_nodes_eligible() {
         local_states.extend([local_state("old-stopped", "stopped")]);
         let mut deleted = ids[..absent_count].to_vec();
         deleted.extend([ids[0].clone(), "old-stopped".into()]);
+        for index in 0..30 {
+            let (id, mut state) = local_state(&format!("pool-{index}"), "paused");
+            state.pool_template = Some("seed".into());
+            deleted.push(id.clone());
+            local_states.insert(id, state);
+            let (id, state) =
+                local_state_with_owner(&format!("operator-{index}"), "started", "root@local");
+            deleted.push(id.clone());
+            local_states.insert(id, state);
+        }
         let (candidates, suppression) =
             select_cluster_deleted_evict_candidates(&deleted, &local_states, 100, true, |_| false);
         assert_eq!(candidates.first(), Some(&"old-stopped"));
@@ -346,6 +357,40 @@ fn cluster_deleted_resident_ceiling_keeps_small_draining_nodes_eligible() {
                 threshold,
             }),
         );
+    }
+}
+
+#[test]
+fn cluster_deleted_resident_attempts_do_not_spend_the_success_budget() {
+    let mut budget = ClusterDeletedEvictBudget::default();
+    for _ in 0..5 {
+        assert!(budget.admit_request(true, true));
+        assert!(!budget.record_refusal(&tonic::Status::deadline_exceeded("still running")));
+    }
+    assert!(!budget.admit_request(true, true));
+    for _ in 0..25 {
+        assert!(!budget.success_cap_reached());
+        assert!(budget.admit_request(true, false));
+        budget.record_success();
+    }
+    assert!(budget.success_cap_reached());
+}
+
+#[test]
+fn cluster_deleted_unavailable_widening_skips_only_new_requests_for_the_sync() {
+    let mut disabled = tonic::Status::failed_precondition("disabled");
+    disabled.metadata_mut().insert(
+        pplx_space_sbx_mgr_client::IRRELEVANT_LOCAL_EVICTION_DISABLED_METADATA,
+        tonic::metadata::MetadataValue::from_static("true"),
+    );
+    for refusal in [disabled, tonic::Status::unimplemented("old manager")] {
+        let mut budget = ClusterDeletedEvictBudget::default();
+        assert!(budget.admit_request(true, true));
+        assert!(budget.record_refusal(&refusal));
+        assert!(!budget.admit_request(true, true));
+        assert!(!budget.admit_request(true, false));
+        assert!(budget.admit_request(false, false));
+        assert!(ClusterDeletedEvictBudget::default().admit_request(true, true));
     }
 }
 

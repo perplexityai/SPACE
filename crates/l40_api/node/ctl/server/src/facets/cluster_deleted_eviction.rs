@@ -10,7 +10,50 @@ use super::*;
 pub(super) const CLUSTER_DELETED_EVICTS_PER_SYNC: usize = 25;
 
 /// Cap requests, not successful replies: a timed-out request can proceed detached.
-pub(super) const CLUSTER_DELETED_RESIDENT_REQUESTS_PER_SYNC: usize = 5;
+const CLUSTER_DELETED_RESIDENT_REQUESTS_PER_SYNC: usize = 5;
+
+#[derive(Default)]
+pub(super) struct ClusterDeletedEvictBudget {
+    evicted: u64,
+    resident_requests: usize,
+    widening_unavailable: bool,
+}
+
+impl ClusterDeletedEvictBudget {
+    pub(super) fn evicted(&self) -> u64 {
+        self.evicted
+    }
+
+    pub(super) fn success_cap_reached(&self) -> bool {
+        self.evicted >= CLUSTER_DELETED_EVICTS_PER_SYNC as u64
+    }
+
+    pub(super) fn admit_request(&mut self, widened: bool, resident: bool) -> bool {
+        if (widened && self.widening_unavailable)
+            || (resident && self.resident_requests >= CLUSTER_DELETED_RESIDENT_REQUESTS_PER_SYNC)
+        {
+            return false;
+        }
+        if resident {
+            self.resident_requests += 1;
+        }
+        true
+    }
+
+    pub(super) fn record_success(&mut self) {
+        self.evicted += 1;
+    }
+
+    /// Returns whether this refusal means the manager cannot accept the new path.
+    pub(super) fn record_refusal(&mut self, status: &tonic::Status) -> bool {
+        let unavailable = status.code() == Code::Unimplemented
+            || status.metadata().contains_key(
+                pplx_space_sbx_mgr_client::IRRELEVANT_LOCAL_EVICTION_DISABLED_METADATA,
+            );
+        self.widening_unavailable |= unavailable;
+        unavailable
+    }
+}
 
 /// How many candidates one sync may examine while filling the eviction
 /// cap. Wider than the cap so rows that defer within one sync cannot
@@ -115,12 +158,7 @@ pub(super) fn select_cluster_deleted_evict_candidates<'a>(
                 local_row_is_cluster_deleted_reclaimable(
                     state,
                     irrelevant_local_sandbox_eviction_enabled,
-                ) && state.pool_template.is_none()
-                    && state
-                        .owner
-                        .as_deref()
-                        .and_then(|owner| SandboxOwner::parse(owner).ok())
-                        .is_some_and(|owner| owner.is_platform_user())
+                ) && is_cluster_owned(state)
             })
         })
         .map(String::as_str)
@@ -133,7 +171,7 @@ pub(super) fn select_cluster_deleted_evict_candidates<'a>(
     let suppression = if irrelevant_local_sandbox_eviction_enabled {
         let resident_total = local_states
             .values()
-            .filter(|state| is_resident(state))
+            .filter(|state| is_resident(state) && is_cluster_owned(state))
             .count();
         let resident_candidates = candidates
             .iter()
@@ -168,6 +206,15 @@ pub(super) struct ResidentEvictionSuppression {
     pub(super) resident_candidates: usize,
     pub(super) resident_total: usize,
     pub(super) threshold: usize,
+}
+
+fn is_cluster_owned(state: &SandboxInfo) -> bool {
+    state.pool_template.is_none()
+        && state
+            .owner
+            .as_deref()
+            .and_then(|owner| SandboxOwner::parse(owner).ok())
+            .is_some_and(|owner| owner.is_platform_user())
 }
 
 pub(super) fn is_resident(state: &SandboxInfo) -> bool {

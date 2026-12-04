@@ -1027,6 +1027,15 @@ impl SandboxManagerService {
         &self,
         request: Request<crate::proto::EvictClusterDeletedSandboxRequest>,
     ) -> Result<Response<crate::proto::EvictClusterDeletedSandboxResponse>, Status> {
+        self.evict_cluster_deleted_sandbox_with_clock(request, crate::sandbox_eviction::now_secs)
+            .await
+    }
+
+    pub(super) async fn evict_cluster_deleted_sandbox_with_clock(
+        &self,
+        request: Request<crate::proto::EvictClusterDeletedSandboxRequest>,
+        now_secs: impl FnOnce() -> u64 + Send,
+    ) -> Result<Response<crate::proto::EvictClusterDeletedSandboxResponse>, Status> {
         self.authorize_peer(
             &request,
             "EvictClusterDeletedSandbox",
@@ -1059,7 +1068,7 @@ impl SandboxManagerService {
             };
             let requested_id_reuse_at = if self.irrelevant_local_sandbox_eviction_enabled {
                 crate::db::read::requested_id_reuse_at(&db, &sandbox_id).map_err(|error| {
-                    Status::internal(format!("db requested-id reuse lookup: {error}"))
+                    Status::internal(format!("db sandbox handoff lookup: {error}"))
                 })?
             } else {
                 None
@@ -1128,12 +1137,12 @@ impl SandboxManagerService {
                 if request.observed_lifecycle.is_none() {
                     return Err(Status::aborted("cluster-deleted eviction requires the observed sandbox lifecycle"));
                 }
+                // CleanupSandbox authorizes the current or previous node execution.
+                // The route generation and the PID are witnesses, not that fence.
                 if matches!(state, SandboxState::Started | SandboxState::Paused)
                     && row.node_execution_id.is_none()
-                    && row.space_api_route_identity.execution_generation.is_none()
-                    && row.pid.is_none()
                 {
-                    return Err(Status::failed_precondition("resident sandbox has no runtime identity"));
+                    return Err(Status::failed_precondition("resident sandbox has no node execution identity"));
                 }
                 EvictionClaim::ClusterAbsent(crate::db::ClusterAbsentEvictionWitness {
                     state,
@@ -1225,13 +1234,13 @@ impl SandboxManagerService {
                 }
                 last_change = last_change.max(entered);
                 if let Some(reused_at) = witness.requested_id_reuse_at.as_deref() {
-                    let reuse_secs = parse_clock("requested_id_reuse_at", reused_at)?.unsigned();
-                    if reuse_secs == 0 {
+                    let handoff_secs = parse_clock("requested_id_reuse_at", reused_at)?.unsigned();
+                    if handoff_secs == 0 {
                         return Err(Status::failed_precondition(
-                            "sandbox has an invalid requested-id reuse timestamp",
+                            "sandbox has an invalid handoff timestamp",
                         ));
                     }
-                    last_change = last_change.max(reuse_secs);
+                    last_change = last_change.max(handoff_secs);
                 }
                 match witness.state {
                     SandboxState::Created => CREATED_EVICTION_MIN_AGE,
@@ -1250,7 +1259,7 @@ impl SandboxManagerService {
             .cluster_deleted_eviction_quiescence
             .max(shape_min_age)
             .as_secs();
-        let idle_secs = crate::sandbox_eviction::now_secs().saturating_sub(last_change);
+        let idle_secs = now_secs().saturating_sub(last_change);
         if idle_secs < quiescence_secs {
             // Still `FailedPrecondition` — the row is fine, only too fresh —
             // but the refusal says WHEN it stops being too fresh, so node-ctl
