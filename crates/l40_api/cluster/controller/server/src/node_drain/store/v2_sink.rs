@@ -629,15 +629,24 @@ fn reported_full_artifact(
     })
 }
 
+/// Why no entry of a sandbox the report lists with more than one full
+/// artifact is recorded.
+pub(crate) const CONFLICTING_REPORTED_ARTIFACTS: &str = "conflicting reported artifacts";
+
 /// Record `evacuated`, the sandboxes one sealed `node_id`'s `DrainNode`
 /// answer lists finished, by the sandbox store's one default-deny answer for
 /// the whole report
 /// ([`pplx_space_sandbox_store::drain_terminate::evacuation_verdict::evacuation_verdicts`]):
 /// a suspended sandbox is recorded only once a user wake would restore
-/// exactly the reported artifact from the catalog, and any other only once
-/// it is gone or terminal or runs on a named other node. One read driven by
+/// exactly the reported artifact from the catalog, or another full capture
+/// with the reported one durable too while the row lives on a concrete other
+/// node with nothing active, and any other only once it is gone or terminal
+/// or runs on a named other node. One read driven by
 /// the reported ids; it writes nothing. An entry that doesn't parse is
-/// never recorded, and says why. One answer per entry, in order.
+/// never recorded, and says why, and neither is any entry of a sandbox the
+/// report lists with more than one full artifact
+/// ([`CONFLICTING_REPORTED_ARTIFACTS`]).
+/// One answer per entry, in order.
 pub(crate) async fn record_v2_evacuations(
     pool: &PgPool,
     node_id: NodeId,
@@ -646,8 +655,31 @@ pub(crate) async fn record_v2_evacuations(
     use pplx_space_sandbox_store::drain_terminate::evacuation_verdict::{
         EvacuationVerdict, evacuation_verdicts,
     };
-    let parsed: Vec<Result<ReportedEvacuation, EvacuationRecord>> =
+    let mut parsed: Vec<Result<ReportedEvacuation, EvacuationRecord>> =
         evacuated.iter().map(reported_full_artifact).collect();
+    // A sandbox listed with more than one full artifact: the report
+    // contradicts itself about what the node made durable, so none of its
+    // entries counts.
+    let mut first = HashMap::<SandboxId, Uuid>::new();
+    let mut conflicting = std::collections::HashSet::<SandboxId>::new();
+    for reported in parsed.iter().flatten() {
+        if *first
+            .entry(reported.sandbox_id)
+            .or_insert(reported.artifact_id)
+            != reported.artifact_id
+        {
+            conflicting.insert(reported.sandbox_id);
+        }
+    }
+    for entry in &mut parsed {
+        if let Ok(reported) = entry
+            && conflicting.contains(&reported.sandbox_id)
+        {
+            *entry = Err(EvacuationRecord::NotYet(
+                CONFLICTING_REPORTED_ARTIFACTS.to_owned(),
+            ));
+        }
+    }
     let full: Vec<ReportedEvacuation> = parsed
         .iter()
         .filter_map(|entry| entry.as_ref().ok().copied())
