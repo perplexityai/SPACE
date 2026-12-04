@@ -400,9 +400,9 @@ impl FirewallSync {
         };
         let (sync, applying) = (self.clone(), pool.clone());
         let (generation, slot_id) = (accepted.generation, lease.slot);
-        // In the same tracked work as the nft job, so a dropped start's result
-        // is still remembered. That job keeps the slot until it ends, so a pass
-        // meanwhile reads it busy.
+        // In a tracked task around the nft job, so a dropped start's result is
+        // still remembered, though after `_order` drops. That job keeps the
+        // slot until it ends, so a pass meanwhile reads it busy.
         let report = pool
             .task_tracker
             .spawn(async move {
