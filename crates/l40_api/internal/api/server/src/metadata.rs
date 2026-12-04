@@ -97,12 +97,45 @@ pub(super) struct ParsedPortExposureApplyState {
     pub(super) service_generation: Option<String>,
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_DELETED_PARTITION_ENABLED_OVERRIDE: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+    static TEST_DELETED_SUPPRESS_ABSOLUTE_OVERRIDE: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) struct TestDeletedPartitionOverrideGuard;
+
+#[cfg(test)]
+impl Drop for TestDeletedPartitionOverrideGuard {
+    fn drop(&mut self) {
+        TEST_DELETED_PARTITION_ENABLED_OVERRIDE.with(|cell| cell.set(None));
+        TEST_DELETED_SUPPRESS_ABSOLUTE_OVERRIDE.with(|cell| cell.set(None));
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn override_deleted_partition_for_test(
+    enabled: Option<bool>,
+    suppress_absolute: Option<usize>,
+) -> TestDeletedPartitionOverrideGuard {
+    TEST_DELETED_PARTITION_ENABLED_OVERRIDE.with(|cell| cell.set(enabled));
+    TEST_DELETED_SUPPRESS_ABSOLUTE_OVERRIDE.with(|cell| cell.set(suppress_absolute));
+    TestDeletedPartitionOverrideGuard
+}
+
 /// Producer-side kill switch for the deleted partition: the single choke
 /// point every consumer depends on. internal-api restarts in seconds, so
 /// flipping this stops all cluster-deleted eviction fleet-wide far faster
 /// than rolling the 347-node node-ctl DaemonSet. Fail-safe: unset means
 /// enabled; any set value other than an explicit truthy disables.
 pub(super) fn deleted_partition_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(enabled) = TEST_DELETED_PARTITION_ENABLED_OVERRIDE.with(std::cell::Cell::get) {
+        return enabled;
+    }
     pplx_space_env_vars::env_destructive_gate_var("SPACE_INTERNAL_API_DELETED_PARTITION_ENABLED")
 }
 
@@ -128,11 +161,16 @@ pub(super) fn deleted_partition_should_suppress(
 }
 
 pub(super) fn deleted_partition_suppress_threshold(requested_count: usize) -> usize {
+    let percent = 50;
+    #[cfg(test)]
+    if let Some(absolute) = TEST_DELETED_SUPPRESS_ABSOLUTE_OVERRIDE.with(std::cell::Cell::get) {
+        return std::cmp::max(absolute, requested_count * percent / 100);
+    }
+
     let absolute = std::env::var("SPACE_INTERNAL_API_DELETED_SUPPRESS_ABSOLUTE")
         .ok()
         .and_then(|value| value.trim().parse::<usize>().ok())
         .unwrap_or(500);
-    let percent = 50;
     std::cmp::max(absolute, requested_count * percent / 100)
 }
 

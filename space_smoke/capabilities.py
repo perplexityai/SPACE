@@ -1427,16 +1427,6 @@ class ClusterDeletedEvictionAnswer:
 
 
 @dataclass(frozen=True)
-class LocalEvictionEvent:
-    """One `local_eviction_completed` sandbox event a worker's sandbox-manager emitted."""
-
-    node_name: str
-    reason: str
-    from_state: str
-    local_path: str
-
-
-@dataclass(frozen=True)
 class LocalEviction:
     """One `local_eviction_completed` sandbox event, from a worker sandbox-manager's log."""
 
@@ -1464,8 +1454,8 @@ class IrrelevantLocalEvictionControl(NodeCtlFacetControl, Protocol):
         """The internal-api Deployment's literal, None if unset (which reads as on)."""
         ...
 
-    def set_deleted_partition_env(self, value: str | None) -> None:
-        """Set `true` or `false` (None unsets) and await the rollout."""
+    def set_deleted_partition_env(self, value: str | None, *, restore: bool = False) -> None:
+        """Set `true` or `false` (None unsets), or restore a captured literal verbatim, and await rollout."""
         ...
 
     def running_deleted_partition_envs(self) -> list[str | None]:
@@ -1541,10 +1531,6 @@ class IrrelevantLocalEvictionControl(NodeCtlFacetControl, Protocol):
 
     def point_sandbox_target_node(self, sandbox_id: str, node_id: str | None, *, expected: str | None) -> bool:
         """Set a started row's `target_node_id` (None clears it) if it still reads `expected`."""
-        ...
-
-    def local_eviction_events(self, node_name: str, sandbox_id: str, *, since_time: str) -> list[LocalEvictionEvent]:
-        """The sandbox's `local_eviction_completed` events in the worker's current sandbox-manager log."""
         ...
 
     def sandbox_manager_log(

@@ -48,7 +48,7 @@ from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
-from space_smoke.capabilities import IrrelevantLocalEvictionControl, LocalEvictionEvent, SandboxPodPlacement
+from space_smoke.capabilities import IrrelevantLocalEvictionControl, LocalEviction, SandboxPodPlacement
 from space_smoke.node_ctl_facets import sync_node_ctl_facet
 from space_smoke.runtime import Compensation, ResourceScope, ScenarioTimedOut, SmokeConfigurationError
 
@@ -68,6 +68,9 @@ SYNC_SECONDS = 60
 # sandbox-manager's `CREATED_EVICTION_MIN_AGE`, plus the row clocks' one-second
 # resolution and the reads either side of the `Create`.
 CREATED_ELIGIBLE_SECONDS = 601 + 15
+# Kind's `SPACE_SBX_CLUSTER_DELETED_QUIESCENCE_SECS` (10 s in values-kind.yaml)
+# plus a small margin so the first switch-off sync sees the runtime quiescent.
+QUIESCENCE_ELIGIBLE_SECONDS = 10 + 5
 # An evicted sandbox is torn down detached from the call, a resident one
 # stopping its runtime first.
 TEARDOWN_SECONDS = 60
@@ -184,9 +187,9 @@ class IrrelevantLocalEvictionAssertions:
             running=running,
         )
 
-    def _write_switch(self, component: str, value: str | None) -> None:
+    def _write_switch(self, component: str, value: str | None, *, restore: bool = False) -> None:
         if component == INTERNAL_API:
-            self._control.set_deleted_partition_env(value)
+            self._control.set_deleted_partition_env(value, restore=restore)
         else:
             self._control.set_irrelevant_local_eviction_env(component, value)
 
@@ -215,7 +218,7 @@ class IrrelevantLocalEvictionAssertions:
             # Armed before the override: a set that half-applies is still put back.
             self._restores[component] = self._scope.defer(
                 f"restore the standing {component} switch",
-                lambda: self._write_switch(component, standing),
+                lambda: self._write_switch(component, standing, restore=True),
                 critical=True,
             )
 
@@ -249,7 +252,7 @@ class IrrelevantLocalEvictionAssertions:
         if restore is None:
             return
         standing = self._standing[component]
-        self._write_switch(component, standing)
+        self._write_switch(component, standing, restore=True)
         after = self._read_switch(component)
         self._fixture.verify(
             after == standing,
@@ -450,7 +453,7 @@ class IrrelevantLocalEvictionAssertions:
         put_back()
         restore.disarm()
 
-    def expect_evicted_as_not_placed(self, sandbox: AbsentSandbox) -> LocalEvictionEvent:
+    def expect_evicted_as_not_placed(self, sandbox: AbsentSandbox) -> LocalEviction:
         """`expect_gone`, then the worker's `local_eviction_completed` for it naming the reason."""
 
         self.expect_gone(
@@ -460,8 +463,8 @@ class IrrelevantLocalEvictionAssertions:
         )
         deadline = time.monotonic() + TEARDOWN_SECONDS
         while True:
-            events = self._control.local_eviction_events(
-                sandbox.node_name, sandbox.sandbox_id, since_time=self._since_time
+            events = self._control.local_evictions(
+                sandbox.sandbox_id, sandbox.node_name, since_time=self._since_time
             )
             matching = [e for e in events if e.reason == NOT_PLACED_HERE_REASON and e.from_state == "created"]
             if matching:
@@ -602,6 +605,14 @@ class IrrelevantLocalEvictionAssertions:
         if remaining > 0:
             self._fixture.wait(remaining)
         self._fixture.record("created_age_seconds", round(time.monotonic() - created.created_at, 1))
+
+    def wait_quiescent(self, sandbox: LocalSandbox) -> None:
+        """Until the sandbox row is past Kind's 10 s quiescence window, so only switches can refuse it."""
+
+        remaining = sandbox.created_at + QUIESCENCE_ELIGIBLE_SECONDS - time.monotonic()
+        if remaining > 0:
+            self._fixture.wait(remaining)
+        self._fixture.record("quiescence_age_seconds", round(time.monotonic() - sandbox.created_at, 1))
 
     def expect_refused_while_disabled(self, sandbox: LocalSandbox) -> None:
         """sandbox-manager refuses the eviction node-ctl sends, observed lifecycle and all, naming the switch."""

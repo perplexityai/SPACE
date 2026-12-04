@@ -6,10 +6,13 @@
 //! supersedes, as of the GC's own read. The fence then refuses that pod's
 //! capture if it checks it: it checks only an artifact's first registration
 //! that carries an execution generation, and admits any other registration
-//! unchecked. Both decide
-//! with the same function ([`execution_generation_superseded`]). Each query
-//! spells out the four [`ExecutionSupersessionRow`] columns at its own site,
-//! so a change to how a column is read must be made at both.
+//! unchecked. Both decide with the same function
+//! ([`execution_generation_superseded`]), and
+//! `node_desired_state::superseded_executions` builds on
+//! [`execution_generation_superseded_by_newer`] over the same four
+//! [`ExecutionSupersessionRow`] columns. Each query spells out those four
+//! columns at its own site, so a change to how a column is read must be made
+//! at all three.
 //!
 //! The fence runs in internal-api and the GC in the cluster controller, so a
 //! change to this predicate reaches them at different times. When it makes
@@ -59,6 +62,24 @@ impl ExecutionSupersessionRow {
             materialized,
         }
     }
+}
+
+/// Whether a strictly newer execution generation (`> generation`) has
+/// materialized a pod.
+///
+/// Stricter than [`execution_generation_superseded`]: excludes both the
+/// `Ordering::Equal` (`!active && replaced` with no newer execution) arm and
+/// any newer generation that is merely `active` without having materialized a
+/// pod yet (a reversible verdict if that claim fails before materializing).
+/// Local runtime eviction uses this irreversible predicate before tearing down
+/// a retired execution.
+pub fn execution_generation_superseded_by_newer<'a>(
+    executions: impl IntoIterator<Item = &'a ExecutionSupersessionRow>,
+    generation: i64,
+) -> bool {
+    executions
+        .into_iter()
+        .any(|execution| execution.generation > generation && execution.materialized)
 }
 
 /// Whether `generation` of a sandbox is superseded, given that sandbox's

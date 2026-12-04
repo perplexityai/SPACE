@@ -106,19 +106,30 @@ def superseded_running_sandbox_evicted_only_with_both_switches(test: smoke.KindE
         with test.phase("start its id on the other worker at the retired generation"):
             superseded = eviction.start_superseded(worker, moved_id, like_id=control_id)
 
-        with test.phase("worker opt-ins off: kept over two full runs"):
-            for run in (1, 2):
-                eviction.full_sync(worker)
-                eviction.expect_kept((superseded,), f"node-ctl's full run {run} with the opt-in off changed")
+        with test.phase("wait past the quiescence window so only switches can keep it"):
+            eviction.wait_quiescent(superseded)
+
+        with test.phase("node-ctl off, sandbox-manager on: kept across a completed sync"):
+            eviction.set_switch(SANDBOX_MANAGER, on=True, worker=worker)
+            eviction.expect_kept_after_full_sync(
+                (superseded,), "node-ctl off with sandbox-manager on changed"
+            )
             expect_live()
 
-        with test.phase("partition off, worker opt-ins on: kept over two full runs"):
+        with test.phase("sandbox-manager off, node-ctl on: kept across a completed sync"):
+            eviction.set_switch(SANDBOX_MANAGER, on=False, worker=worker)
+            eviction.set_switch(NODE_CTL, on=True, worker=worker)
+            eviction.expect_kept_after_full_sync(
+                (superseded,), "sandbox-manager off with node-ctl on changed"
+            )
+            expect_live()
+
+        with test.phase("partition off, both worker opt-ins on: kept across a completed sync"):
             eviction.set_partition(on=False)
             eviction.set_switch(SANDBOX_MANAGER, on=True, worker=worker)
-            eviction.set_switch(NODE_CTL, on=True, worker=worker)
-            for run in (1, 2):
-                eviction.full_sync(worker)
-                eviction.expect_kept((superseded,), f"node-ctl's full run {run} with the partition off changed")
+            eviction.expect_kept_after_full_sync(
+                (superseded,), "partition off with both worker opt-ins on changed"
+            )
             expect_live()
 
         with test.phase("partition back on: the row, directory and Firecracker go as superseded"):

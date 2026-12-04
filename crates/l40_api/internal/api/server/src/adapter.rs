@@ -1210,7 +1210,10 @@ impl ClusterApi for ClusterApiService {
         }
 
         let mut irrelevant_sandboxes = Vec::new();
-        if deleted_partition_enabled() && !request.local_sandbox_facts.is_empty() {
+        if deleted_partition_enabled()
+            && !should_suppress
+            && !request.local_sandbox_facts.is_empty()
+        {
             let mut seen_fact_ids = std::collections::BTreeSet::new();
             let mut not_placed_candidates = Vec::new();
             let mut superseded_candidates = Vec::new();
@@ -1233,12 +1236,9 @@ impl ClusterApi for ClusterApiService {
                     Some(
                         NodeLocalSandboxLifecycle::Started | NodeLocalSandboxLifecycle::Paused,
                     ) => {
-                        if let Some(generation) = fact
-                            .execution_generation
-                            .and_then(|value| {
-                                pplx_space_sandbox_model::ExecutionGeneration::new(value).ok()
-                            })
-                        {
+                        if let Some(generation) = fact.execution_generation.and_then(|value| {
+                            pplx_space_sandbox_model::ExecutionGeneration::new(value).ok()
+                        }) {
                             superseded_candidates.push((sandbox_id, generation));
                         }
                     }
@@ -1291,17 +1291,22 @@ impl ClusterApi for ClusterApiService {
             ));
 
             let irrelevant_count = irrelevant_sandboxes.len();
-            if deleted_partition_should_suppress(irrelevant_count, requested_count) {
+            if deleted_partition_should_suppress(
+                deleted_count.saturating_add(irrelevant_count),
+                requested_count,
+            ) {
                 tracing::error!(
                     node_id = %origin.display_id,
                     requested_sandbox_count = requested_count,
+                    deleted_sandbox_count = deleted_count,
                     irrelevant_sandbox_count = irrelevant_count,
                     suppress_threshold,
-                    "implausibly many requested sandboxes classified as irrelevant; suppressing \
-                     irrelevant_sandboxes — investigate database staleness or node identity \
-                     mapping before re-enabling irrelevant local sandbox eviction"
+                    "implausibly many requested sandboxes classified as deleted/irrelevant; \
+                     suppressing both eviction lists — investigate database staleness or node \
+                     identity mapping before re-enabling local sandbox eviction"
                 );
                 crate::metrics::reconcile::sandbox_desired_state_irrelevant_suppressed();
+                deleted_sandbox_ids.clear();
                 irrelevant_sandboxes.clear();
             } else {
                 crate::metrics::reconcile::sandbox_desired_state_irrelevant_reported(

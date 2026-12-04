@@ -1,7 +1,7 @@
 """A created local row for a sandbox placed on the other worker is evicted only with both opt-ins and no exclusion."""
 
 import space_smoke as smoke
-from space_smoke.irrelevant_local_eviction import NODE_CTL, SANDBOX_MANAGER
+from space_smoke.irrelevant_local_eviction import INTERNAL_API, NODE_CTL, SANDBOX_MANAGER
 
 MARKER = "space-smoke-not-placed-here-held"
 
@@ -92,8 +92,9 @@ def not_placed_here_sandbox_evicted_only_with_both_opt_ins_and_no_exclusion(
         eviction.expect_placed(placed_id, active=elsewhere, target=target)
 
     with eviction.scoped_switches():
-        with test.phase("hold both DaemonSets' eviction opt-in, standing off"):
+        with test.phase("hold the worker opt-ins, standing off, and the partition, standing on"):
             eviction.take_switches(worker)
+            eviction.take_partition_switch()
 
         with test.phase(
             "make a created row on this worker for the sandbox placed on the other"
@@ -103,29 +104,43 @@ def not_placed_here_sandbox_evicted_only_with_both_opt_ins_and_no_exclusion(
         with test.phase("wait until the created row is past its minimum age"):
             eviction.wait_created_eligible(created)
 
-        with test.phase("off in both, the default: the row is kept over two full runs"):
-            for run in (1, 2):
-                eviction.full_sync(worker)
-                eviction.expect_kept(
-                    (created,),
-                    f"node-ctl's full run {run} with both copies off changed",
-                )
+        with test.phase("node-ctl off, sandbox-manager on: kept across a completed sync"):
+            eviction.set_switch(SANDBOX_MANAGER, on=True, worker=worker)
+            eviction.expect_kept_after_full_sync(
+                (created,),
+                "node-ctl off with sandbox-manager on changed",
+            )
+            expect_sandboxes()
+
+        with test.phase("sandbox-manager off, node-ctl on: kept across a completed sync"):
+            eviction.set_switch(SANDBOX_MANAGER, on=False, worker=worker)
+            eviction.set_switch(NODE_CTL, on=True, worker=worker)
+            eviction.expect_kept_after_full_sync(
+                (created,),
+                "sandbox-manager off with node-ctl on changed",
+            )
+            expect_sandboxes()
+
+        with test.phase("partition off, both worker opt-ins on: kept across a completed sync"):
+            eviction.set_partition(on=False)
+            eviction.set_switch(SANDBOX_MANAGER, on=True, worker=worker)
+            eviction.expect_kept_after_full_sync(
+                (created,),
+                "partition off with both worker opt-ins on changed",
+            )
             expect_sandboxes()
 
         with (
             eviction.target_pointed_at(placed_id, here),
             test.phase(
-                "on in both while the target names this worker: the row is kept over two full runs"
+                "all switches on while the target names this worker: kept across a completed sync"
             ),
         ):
-            eviction.set_switch(SANDBOX_MANAGER, on=True, worker=worker)
-            eviction.set_switch(NODE_CTL, on=True, worker=worker)
-            for run in (1, 2):
-                eviction.full_sync(worker)
-                eviction.expect_kept(
-                    (created,),
-                    f"node-ctl's full run {run} with both copies on and the target here changed",
-                )
+            eviction.restore_switch(INTERNAL_API)
+            eviction.expect_kept_after_full_sync(
+                (created,),
+                "all switches on with the target here changed",
+            )
             eviction.expect_placed(placed_id, active=elsewhere, target=here)
             eviction.expect_control_resident(worker, control_id)
             test.expect_command(

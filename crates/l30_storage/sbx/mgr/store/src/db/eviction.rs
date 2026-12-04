@@ -539,7 +539,10 @@ pub fn claim_not_placed_here_never_ran_for_eviction(
     witness: &NotPlacedHereNeverRanWitness,
 ) -> Result<bool> {
     if !witness.owner.is_platform_user()
-        || !matches!(witness.state, SandboxState::Created | SandboxState::Restoring)
+        || !matches!(
+            witness.state,
+            SandboxState::Created | SandboxState::Restoring
+        )
     {
         return Ok(false);
     }

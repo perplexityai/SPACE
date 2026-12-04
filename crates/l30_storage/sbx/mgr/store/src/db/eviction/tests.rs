@@ -324,8 +324,7 @@ fn a_suspended_eviction_claim_waits_for_the_sandboxes_other_artifacts() {
 
 #[test]
 fn claim_not_placed_here_never_ran_checks_all_witness_guards() {
-    let platform_owner =
-        SandboxOwner::parse("user:00000000-0000-0000-0000-000000000001").unwrap();
+    let platform_owner = SandboxOwner::parse("user:00000000-0000-0000-0000-000000000001").unwrap();
     for state in [SandboxState::Created, SandboxState::Restoring] {
         let conn = test_conn();
         let id = SandboxId::new().to_string();
@@ -386,8 +385,7 @@ fn claim_not_placed_here_never_ran_checks_all_witness_guards() {
 
 #[test]
 fn claim_superseded_execution_requires_exact_generation_and_runtime_identity() {
-    let platform_owner =
-        SandboxOwner::parse("user:00000000-0000-0000-0000-000000000001").unwrap();
+    let platform_owner = SandboxOwner::parse("user:00000000-0000-0000-0000-000000000001").unwrap();
     let gen1 = ExecutionGeneration::new(1).unwrap();
     let gen2 = ExecutionGeneration::new(2).unwrap();
 
@@ -420,6 +418,21 @@ fn claim_superseded_execution_requires_exact_generation_and_runtime_identity() {
         };
         assert!(!claim_superseded_execution_for_eviction(&conn, &id, &wrong_gen).unwrap());
 
+        // Stale runtime identity at the correct generation refuses.
+        let wrong_exec_id = SupersededExecutionWitness {
+            execution_generation: gen1,
+            node_execution_id: SandboxActivationAttemptId::new(),
+            ..wrong_gen.clone()
+        };
+        assert!(!claim_superseded_execution_for_eviction(&conn, &id, &wrong_exec_id).unwrap());
+
+        let wrong_pid = SupersededExecutionWitness {
+            execution_generation: gen1,
+            pid: Some(9999),
+            ..wrong_gen.clone()
+        };
+        assert!(!claim_superseded_execution_for_eviction(&conn, &id, &wrong_pid).unwrap());
+
         // Exact witness claims.
         let exact = SupersededExecutionWitness {
             execution_generation: gen1,
@@ -433,17 +446,21 @@ fn claim_superseded_execution_requires_exact_generation_and_runtime_identity() {
         assert_eq!(after.state, SandboxStatus::Unowned(SandboxState::Deleting));
     }
 
-    // Suspended is never claimable by SupersededExecution.
+    // Suspended is never claimable by SupersededExecution; store matching
+    // identity fields so the SQL lifecycle check itself is what refuses.
     let conn = test_conn();
     let id = SandboxId::new().to_string();
+    let suspended_exec_id = SandboxActivationAttemptId::new();
     insert_test_sandbox(&conn, &id, SandboxState::Suspended);
     conn.execute(
         "UPDATE sandboxes
             SET user = ?1,
                 state_changed_at = '100',
-                space_api_route_execution_generation = 1
-          WHERE id = ?2",
-        params![platform_owner.as_str(), id],
+                space_api_route_execution_generation = 1,
+                node_execution_id = ?2,
+                pid = NULL
+          WHERE id = ?3",
+        params![platform_owner.as_str(), suspended_exec_id.to_string(), id],
     )
     .unwrap();
     let witness = SupersededExecutionWitness {
@@ -451,10 +468,9 @@ fn claim_superseded_execution_requires_exact_generation_and_runtime_identity() {
         execution_generation: gen1,
         state_changed_at: "100".to_string(),
         requested_id_reuse_at: None,
-        node_execution_id: SandboxActivationAttemptId::new(),
+        node_execution_id: suspended_exec_id,
         pid: None,
         owner: platform_owner,
     };
     assert!(!claim_superseded_execution_for_eviction(&conn, &id, &witness).unwrap());
 }
-

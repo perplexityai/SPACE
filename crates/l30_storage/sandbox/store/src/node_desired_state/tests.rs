@@ -11,11 +11,7 @@ use uuid::Uuid;
 use super::{not_placed_here_never_ran, superseded_executions};
 use crate::k8s_executions::ownership_test_fixture::{insert_execution, insert_sandbox};
 
-async fn insert_k8s_node(
-    pool: &PgPool,
-    ip: &str,
-    k8s_node_name: &str,
-) -> TestResult<NodeId> {
+async fn insert_k8s_node(pool: &PgPool, ip: &str, k8s_node_name: &str) -> TestResult<NodeId> {
     let node_id = NodeId::new();
     sqlx::query(sql!(
         "INSERT INTO nodes (id, address, role, managed_by, state)
@@ -35,7 +31,11 @@ async fn insert_k8s_node(
     Ok(node_id)
 }
 
-async fn set_execution_node(pool: &PgPool, execution_id: Uuid, k8s_node_name: Option<&str>) -> TestResult {
+async fn set_execution_node(
+    pool: &PgPool,
+    execution_id: Uuid,
+    k8s_node_name: Option<&str>,
+) -> TestResult {
     sqlx::query(sql!(
         "UPDATE sandbox_k8s_executions SET k8s_node_name = $2 WHERE id = $1"
     ))
@@ -47,7 +47,8 @@ async fn set_execution_node(pool: &PgPool, execution_id: Uuid, k8s_node_name: Op
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn not_placed_here_never_ran_enforces_every_placement_and_transition_exclusion() -> TestResult {
+async fn not_placed_here_never_ran_enforces_every_placement_and_transition_exclusion() -> TestResult
+{
     let Some(db) = try_pg_test_db().await? else {
         return Ok(());
     };
@@ -69,8 +70,15 @@ async fn not_placed_here_never_ran_enforces_every_placement_and_transition_exclu
 
     // Accepted 2: suspended with neither active nor target node, only retired execution.
     let suspended_unplaced = insert_sandbox(pool, "suspended").await?;
-    let retired_exec =
-        insert_execution(pool, suspended_unplaced, 1, "suspended", false, Some("uid-2")).await?;
+    let retired_exec = insert_execution(
+        pool,
+        suspended_unplaced,
+        1,
+        "suspended",
+        false,
+        Some("uid-2"),
+    )
+    .await?;
     set_execution_node(pool, retired_exec.id, Some("k8s-worker-this")).await?;
 
     // Excluded 1: active_node_id = this_node.
@@ -100,6 +108,15 @@ async fn not_placed_here_never_ran_enforces_every_placement_and_transition_exclu
     // Excluded 4: lifecycle = 'restoring'.
     let lifecycle_restoring = insert_sandbox(pool, "restoring").await?;
 
+    // Excluded 4b: lifecycle = 'starting' with NULL active/target node and no execution row.
+    let lifecycle_starting = insert_sandbox(pool, "starting").await?;
+
+    // Excluded 4c: lifecycle = 'resuming' with NULL active/target node and no execution row.
+    let lifecycle_resuming = insert_sandbox(pool, "resuming").await?;
+
+    // Excluded 4d: lifecycle = 'created' (not yet settled).
+    let lifecycle_created = insert_sandbox(pool, "created").await?;
+
     // Excluded 5: holds a restore lease.
     let restore_leased = insert_sandbox(pool, "suspended").await?;
     sqlx::query(sql!(
@@ -121,8 +138,15 @@ async fn not_placed_here_never_ran_enforces_every_placement_and_transition_exclu
 
     // Excluded 7: active execution names a k8s node absent from node_k8s.
     let active_unresolved_node = insert_sandbox(pool, "started").await?;
-    let unresolved_exec =
-        insert_execution(pool, active_unresolved_node, 1, "running", true, Some("uid-7")).await?;
+    let unresolved_exec = insert_execution(
+        pool,
+        active_unresolved_node,
+        1,
+        "running",
+        true,
+        Some("uid-7"),
+    )
+    .await?;
     set_execution_node(pool, unresolved_exec.id, Some("k8s-worker-unknown")).await?;
 
     // Excluded 8: active execution resolves to this_node via node_k8s even
@@ -139,6 +163,9 @@ async fn not_placed_here_never_ran_enforces_every_placement_and_transition_exclu
         target_here,
         lifecycle_creating,
         lifecycle_restoring,
+        lifecycle_starting,
+        lifecycle_resuming,
+        lifecycle_created,
         restore_leased,
         active_unplaced_exec,
         active_unresolved_node,
@@ -181,8 +208,15 @@ async fn superseded_executions_matches_backup_generation_fence_and_node_identity
 
     // Accepted 2: g=1 retired on this_node, g=2 retired with pod_materialized_at set.
     let newer_materialized_at = insert_sandbox(pool, "suspended").await?;
-    let e =
-        insert_execution(pool, newer_materialized_at, 1, "suspended", false, Some("uid-b1")).await?;
+    let e = insert_execution(
+        pool,
+        newer_materialized_at,
+        1,
+        "suspended",
+        false,
+        Some("uid-b1"),
+    )
+    .await?;
     set_execution_node(pool, e.id, Some("k8s-sup-this")).await?;
     let e2 = insert_execution(pool, newer_materialized_at, 2, "suspended", false, None).await?;
     sqlx::query(sql!(
@@ -198,7 +232,9 @@ async fn superseded_executions_matches_backup_generation_fence_and_node_identity
     set_execution_node(pool, e.id, Some("k8s-sup-this")).await?;
     let _e2 = insert_execution(pool, newer_pod_uid, 2, "suspended", false, Some("uid-c2")).await?;
 
-    // Accepted 4: g=1 retired as 'replaced' on this_node (no newer generation needed).
+    // Excluded 0: g=1 retired as 'replaced' on this_node with NO newer
+    // generation — backup fence refuses it, but eviction requires a newer
+    // active or materialized execution before tearing down a local VM.
     let replaced_self = insert_sandbox(pool, "suspended").await?;
     let e = insert_execution(pool, replaced_self, 1, "replaced", false, Some("uid-d1")).await?;
     set_execution_node(pool, e.id, Some("k8s-sup-this")).await?;
@@ -210,8 +246,15 @@ async fn superseded_executions_matches_backup_generation_fence_and_node_identity
 
     // Excluded 2: g=1 retired on this_node with no newer generation.
     let retired_no_newer = insert_sandbox(pool, "suspended").await?;
-    let e =
-        insert_execution(pool, retired_no_newer, 1, "suspended", false, Some("uid-f1")).await?;
+    let e = insert_execution(
+        pool,
+        retired_no_newer,
+        1,
+        "suspended",
+        false,
+        Some("uid-f1"),
+    )
+    .await?;
     set_execution_node(pool, e.id, Some("k8s-sup-this")).await?;
 
     // Excluded 3: g=1 retired on this_node, newer g=2 abandoned before materialization.
@@ -226,8 +269,23 @@ async fn superseded_executions_matches_backup_generation_fence_and_node_identity
     )
     .await?;
     set_execution_node(pool, e.id, Some("k8s-sup-this")).await?;
+    let _e2 = insert_execution(pool, newer_unmaterialized, 2, "failed", false, Some("   ")).await?;
+
+    // Excluded 3b: g=1 retired on this_node, newer g=2 active but NOT yet
+    // materialized (reversible if g=2 retires before creating a pod).
+    let newer_active_unmaterialized = insert_sandbox(pool, "started").await?;
+    let e = insert_execution(
+        pool,
+        newer_active_unmaterialized,
+        1,
+        "suspended",
+        false,
+        Some("uid-g2-1"),
+    )
+    .await?;
+    set_execution_node(pool, e.id, Some("k8s-sup-this")).await?;
     let _e2 =
-        insert_execution(pool, newer_unmaterialized, 2, "failed", false, Some("   ")).await?;
+        insert_execution(pool, newer_active_unmaterialized, 2, "starting", true, None).await?;
 
     // Excluded 4: g=1 retired and g=2 active, but g=1 was recorded on other_node.
     let recorded_elsewhere = insert_sandbox(pool, "started").await?;
@@ -259,6 +317,7 @@ async fn superseded_executions_matches_backup_generation_fence_and_node_identity
         (still_active, gen1),
         (retired_no_newer, gen1),
         (newer_unmaterialized, gen1),
+        (newer_active_unmaterialized, gen1),
         (recorded_elsewhere, gen1),
     ];
     let matched: BTreeSet<(SandboxId, ExecutionGeneration)> =
@@ -272,9 +331,8 @@ async fn superseded_executions_matches_backup_generation_fence_and_node_identity
             (newer_active, gen1),
             (newer_materialized_at, gen1),
             (newer_pod_uid, gen1),
-            (replaced_self, gen1),
         ]),
-        "superseded_executions must match the backup generation fence and require g retired on this node"
+        "superseded_executions must require g retired on this node AND a strictly newer materialized generation"
     );
 
     // Re-registered node_id does NOT own k8s-sup-rereg-old, so it must NOT

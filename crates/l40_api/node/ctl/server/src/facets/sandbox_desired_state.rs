@@ -25,6 +25,7 @@ pub(super) async fn refresh_sandbox_desired_state(
     sync_interval: std::time::Duration,
     sandbox_listing: &InboundSandboxListing,
 ) -> Result<InboundFacetResult, String> {
+    let is_full_scope = matches!(scope, FacetScope::Full);
     let sandbox_ids = resolve_sandbox_scope(scope, sandbox_listing).await?;
     let mut stats = ReconcileStats {
         sandboxes_seen: sandbox_ids.len() as u64,
@@ -34,10 +35,8 @@ pub(super) async fn refresh_sandbox_desired_state(
         return Ok(InboundFacetResult::from_stats(stats));
     }
 
-    let irrelevant_local_sandbox_eviction_enabled = pplx_space_env_vars::env_flag_var(
-        "SPACE_IRRELEVANT_LOCAL_SANDBOX_EVICTION_ENABLED",
-        false,
-    );
+    let irrelevant_local_sandbox_eviction_enabled =
+        pplx_space_env_vars::env_flag_var("SPACE_IRRELEVANT_LOCAL_SANDBOX_EVICTION_ENABLED", false);
     let mut sbx = pplx_space_sbx_mgr_client::connect()
         .await
         .map_err(|error| format!("connect sbx-manager: {error}"))?;
@@ -206,7 +205,10 @@ pub(super) async fn refresh_sandbox_desired_state(
         &local_sandbox_state_by_id,
         irrelevant_local_sandbox_eviction_enabled,
     );
-    let suppress_residents = combined_resident_suppression.is_some();
+    // Defer resident eviction during scoped refreshes: a targeted scope only
+    // inspects its own sandbox ids, so it cannot evaluate the node-wide
+    // resident plausibility ceiling.
+    let suppress_residents = !is_full_scope || combined_resident_suppression.is_some();
     if let Some(suppressed) = combined_resident_suppression {
         crate::metrics::reconcile::cluster_deleted_residents_suppressed();
         tracing::error!(
@@ -344,7 +346,6 @@ pub(super) async fn refresh_sandbox_desired_state(
     }
 
     if irrelevant_local_sandbox_eviction_enabled && !response.irrelevant_sandboxes.is_empty() {
-        let evict_cap = CLUSTER_DELETED_EVICTS_PER_SYNC;
         let now = std::time::Instant::now();
         IRRELEVANT_SANDBOX_EVICT_BACKOFF_UNTIL.retain(|_, until| *until > now);
         let candidates = select_irrelevant_sandbox_evict_candidates(
@@ -362,7 +363,7 @@ pub(super) async fn refresh_sandbox_desired_state(
             let Some(local) = local_sandbox_state_by_id.get(sandbox_id) else {
                 continue;
             };
-            if evicted >= evict_cap as u64 {
+            if budget.success_cap_reached() {
                 break;
             }
             if eviction_started.elapsed() > CLUSTER_DELETED_EVICT_SYNC_BUDGET {
@@ -386,6 +387,7 @@ pub(super) async fn refresh_sandbox_desired_state(
                     sandbox_id: sandbox_id.to_string(),
                     reason: rpc_reason as i32,
                     execution_generation: entry.execution_generation,
+                    observed_lifecycle: local.lifecycle,
                 },
                 true,
             ));
@@ -397,6 +399,7 @@ pub(super) async fn refresh_sandbox_desired_state(
             };
             let status = match &result {
                 Ok(_) => {
+                    budget.record_success();
                     evicted = evicted.saturating_add(1);
                     stats.sandboxes_applied = stats.sandboxes_applied.saturating_add(1);
                     crate::metrics::reconcile::cluster_deleted_evict(
@@ -470,7 +473,7 @@ pub(super) async fn refresh_sandbox_desired_state(
                 evicted,
                 deferred,
                 budget_exhausted,
-                per_sync_cap = evict_cap,
+                per_sync_cap = CLUSTER_DELETED_EVICTS_PER_SYNC,
                 "evicted local presence of control-plane-proven irrelevant sandboxes"
             );
         }

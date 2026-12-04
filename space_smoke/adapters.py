@@ -39,7 +39,6 @@ from space_smoke.capabilities import (
     ClusterDeletedEvictionAnswer,
     LocalEviction,
     DrainPreviewRefused,
-    LocalEvictionEvent,
     DrainV2Status,
     NodeCliOutcome,
     ControllerLease,
@@ -1480,7 +1479,6 @@ SUSPEND_ROOTFS_OBJECTS = {BTRFS_SEND_V1: ROOTFS_SEND_FILE, "full": "rootfs"}
 # The AWS CLI's refusal when nothing listens on the endpoint.
 _OBJECT_STORE_UNREACHABLE = "Could not connect to the endpoint URL"
 RESTORE_FAILED_EVENT = "snapshot_restore_failed"
-LOCAL_EVICTION_COMPLETED_EVENT = "local_eviction_completed"
 # `space-volmgr jobs` prints a comfy-table: `│ <id> ┆ <status> ┆ ...`.
 _TRANSFER_JOB_ROW = re.compile(r"│\s*([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\s*┆")
 # A storage URI's query can carry endpoint credentials; log evidence keeps the
@@ -9588,22 +9586,6 @@ class KindHarness:
         )
         return bool(self._returned_value(updated))
 
-    def local_eviction_events(self, node_name: str, sandbox_id: str, *, since_time: str) -> list[LocalEvictionEvent]:
-        return [
-            LocalEvictionEvent(
-                node_name=node,
-                reason=str(event.get("reason", "")),
-                from_state=str(event.get("from_state", "")),
-                local_path=str(event.get("local_path", "")),
-            )
-            for node, event in self._sandbox_events(
-                _sql_uuid(sandbox_id),
-                LOCAL_EVICTION_COMPLETED_EVENT,
-                node_names=[_kube_node_name(node_name)],
-                since_time=since_time,
-            )
-        ]
-
     def set_retired_execution_node(self, sandbox_id: str, generation: int, node_name: str) -> str | None:
         self._require_isolated_kind("recording a retired execution on another worker")
         node = _kube_node_name(node_name)
@@ -9633,8 +9615,8 @@ class KindHarness:
             DELETED_PARTITION_ENV
         ]
 
-    def set_deleted_partition_env(self, value: str | None) -> None:
-        if value is not None and value not in {"true", "false"}:
+    def set_deleted_partition_env(self, value: str | None, *, restore: bool = False) -> None:
+        if not restore and value is not None and value not in {"true", "false"}:
             raise ValueError(f"refusing deleted-partition value {value!r}")
         key = f"internal-api:{DELETED_PARTITION_ENV}"
         self._apply_renderer_env({key: value}, allowed=(key,), controller_first=False, what="deleted-partition")

@@ -6,9 +6,10 @@ use std::collections::BTreeMap;
 use pplx_space_accounts::NodeId;
 use pplx_space_auto_lifecycle::AutoLifecyclePolicy;
 use pplx_space_postgres_pool::Executor;
-use pplx_space_sandbox_model::{ExecutionGeneration, SandboxId};
+use pplx_space_sandbox_model::{ExecutionGeneration, SandboxId, SandboxLifecycle};
 use pplx_space_sandbox_portability::execution_supersession::{
     ExecutionSupersessionRow, execution_generation_superseded,
+    execution_generation_superseded_by_newer,
 };
 use pplx_space_sql_locator::sql;
 use sqlx::FromRow;
@@ -88,7 +89,10 @@ pub async fn partition(
 /// - has `active_node_id = node_id` or `target_node_id = node_id` (the
 ///   suspended-execution reaper clears `active_node_id` while preserving
 ///   `target_node_id` so unplaced sandboxes are not misread as having left),
-/// - has `lifecycle` in `creating` or `restoring`,
+/// - is not in a settled lifecycle
+///   ([`SandboxLifecycle::SETTLED_FOR_UNPLACED_LOCAL_EVICTION_SQL`]; allow-list
+///   so `created` and in-flight transitions like `creating`, `starting`,
+///   `restoring`, and `resuming` default to keep),
 /// - holds a restore lease (`restore_lease_token` or
 ///   `restore_lease_expires_at` non-NULL),
 /// - has an active `sandbox_k8s_executions` row whose `k8s_node_name` is
@@ -110,7 +114,7 @@ pub async fn not_placed_here_never_ran(
           WHERE s.id = ANY($1)
             AND s.active_node_id IS DISTINCT FROM $2
             AND s.target_node_id IS DISTINCT FROM $2
-            AND LOWER(BTRIM(s.lifecycle)) NOT IN ('creating', 'restoring')
+            AND LOWER(BTRIM(s.lifecycle)) = ANY($3::text[])
             AND s.restore_lease_token IS NULL
             AND s.restore_lease_expires_at IS NULL
             AND NOT EXISTS (
@@ -128,6 +132,7 @@ pub async fn not_placed_here_never_ran(
     ))
     .bind(sandbox_ids)
     .bind(node_id)
+    .bind(SandboxLifecycle::SETTLED_FOR_UNPLACED_LOCAL_EVICTION_SQL)
     .fetch_all(executor.into_sqlx())
     .await?)
 }
@@ -148,10 +153,11 @@ struct SupersededCandidateExecutionRow {
 /// - execution `(sandbox_id, generation)` is recorded in
 ///   `sandbox_k8s_executions` on `node_id`'s `node_k8s.k8s_node_name`,
 /// - that execution is retired (`active = FALSE`; retirement is terminal), and
-/// - [`execution_generation_superseded`] holds for `generation` over the
-///   sandbox's executions at and above `generation` (the exact predicate
-///   `BeginArtifactBackup`'s generation fence enforces, so this runtime's
-///   state can never be accepted as a durable backup).
+/// - both [`execution_generation_superseded`] and
+///   [`execution_generation_superseded_by_newer`] hold for `generation`:
+///   `BeginArtifactBackup`'s generation fence refuses this generation AND a
+///   strictly newer generation is active or has materialized a pod (a retired
+///   `replaced` row with nothing newer is kept).
 pub async fn superseded_executions(
     executor: impl Executor<'_>,
     candidates: &[(SandboxId, ExecutionGeneration)],
@@ -224,7 +230,9 @@ pub async fn superseded_executions(
                 materialized: row.materialized,
             })
             .collect();
-        if execution_generation_superseded(&supersession_rows, generation.get()) {
+        if execution_generation_superseded(&supersession_rows, generation.get())
+            && execution_generation_superseded_by_newer(&supersession_rows, generation.get())
+        {
             superseded.push((sandbox_id, generation));
         }
     }

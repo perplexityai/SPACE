@@ -892,11 +892,12 @@ its events carry the root's trace ID:
   later retry still links to them but takes the configured sampler, through
   `link_root_to_origins_without_following`, so a job that keeps failing does
   not keep a trace every retry;
-- sandbox-manager's cluster-deleted eviction teardown runs under
-  `sbxmgr.detached` (`EvictClusterDeletedSandbox`), linked to the
-  `EvictClusterDeletedSandbox` call: node-ctl gives that call a 10-second
-  deadline and treats its expiry as an eviction still in progress, so the
-  teardown can outlive it. A call from an untraced caller gets no root;
+- sandbox-manager's cluster-deleted and irrelevant-sandbox eviction teardowns
+  run under `sbxmgr.detached` (`EvictClusterDeletedSandbox` or
+  `EvictIrrelevantSandbox`), linked to the originating RPC call: node-ctl gives
+  each call a 10-second deadline and treats its expiry as an eviction still in
+  progress, so the teardown can outlive it. A call from an untraced caller gets
+  no root;
 - a network-policy reconcile attempt that a traced request queued runs under
   `sbxmgr.detached` (`NetworkPolicyReconcile`), linked to the latest traced
   request that queued it since the previous attempt, except that an unsampled

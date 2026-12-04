@@ -1336,13 +1336,13 @@ message EvictClusterDeletedSandboxResponse {}
 enum IrrelevantSandboxEvictionReason {
   IRRELEVANT_SANDBOX_EVICTION_REASON_UNSPECIFIED = 0;
   // The local `started` or `paused` runtime's execution generation was
-  // recorded on this node, is retired, and is superseded under
-  // `BeginArtifactBackup`'s generation fence.
+  // recorded on this node, is retired, and a strictly newer generation is
+  // active or has materialized a pod.
   IRRELEVANT_SANDBOX_EVICTION_REASON_EXECUTION_SUPERSEDED = 1;
   // The local `created` or unmarked `restoring` record belongs to a sandbox
-  // that is not placed on this node and has no active placement transition,
-  // restore lease, warm-pool reservation, or active execution on/unresolved
-  // for this node.
+  // in a settled cluster lifecycle that is not placed on this node and has
+  // no restore lease, warm-pool reservation, or active execution
+  // on/unresolved for this node.
   IRRELEVANT_SANDBOX_EVICTION_REASON_NOT_PLACED_HERE_NEVER_RAN = 2;
 }
 
@@ -1352,6 +1352,11 @@ message EvictIrrelevantSandboxRequest {
   // Required (positive) when `reason == EXECUTION_SUPERSEDED`: the exact
   // retired execution generation proved superseded by the control plane.
   optional int64 execution_generation = 3;
+  // The local lifecycle state node-ctl observed when it listed the sandbox.
+  // Required for eviction: omitted by older callers or mismatched against the
+  // node manager's fresh read is refused so a record that changed shape
+  // between sync and call is kept.
+  optional SandboxLifecycleState observed_lifecycle = 4;
 }
 
 message EvictIrrelevantSandboxResponse {}
