@@ -241,6 +241,82 @@ fn unwind_lease(conn: &Connection, row: &slots::SlotRow, now: u64) {
     wrote("finish reset", reset.unwrap());
 }
 
+/// Fills the lowest missing slot as the fill worker does, with its host
+/// networking taken as built; its ID.
+pub(crate) async fn create(pool: &Arc<NetworkPool>) -> u32 {
+    pool.test_host_networking_built
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let (slot_id, generation) =
+        super::super::worker::claim_missing_for_create(pool, false).unwrap();
+    let created = super::super::worker::create_slot(pool.clone(), slot_id, generation, false);
+    assert!(bounded(created).await);
+    slot_id
+}
+
+/// Resets a released slot as the reset worker does, with its host networking
+/// taken as built.
+pub(crate) async fn reset(pool: &Arc<NetworkPool>, slot_id: u32) {
+    pool.test_host_networking_built
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let (teardown, _) = super::super::reset::refusing_teardown!();
+    bounded(super::super::reset::reset_slot_with(
+        pool.clone(),
+        slot_id,
+        teardown,
+    ))
+    .await;
+}
+
+/// Revalidates each ready slot that isn't healthy, as the fill worker's
+/// adoption does after a restart, with host networking taken as built;
+/// whether any needs another pass.
+pub(crate) async fn adopt(pool: &Arc<NetworkPool>) -> bool {
+    pool.test_host_networking_built
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let adopted = super::super::worker::adopt_ready_slots(pool.clone());
+    bounded(adopted).await.unwrap()
+}
+
+/// The slots startup recovery would revalidate now.
+pub(crate) fn recoverable(pool: &NetworkPool) -> Vec<SlotRecord> {
+    let conn = pool.db.lock().unwrap();
+    super::super::db::query_startup_recoverable_idle_records(&conn, &pool.config()).unwrap()
+}
+
+/// Revalidates `records`, read earlier, as startup recovery does, with host
+/// networking taken as built; whether any needs another try.
+pub(crate) async fn revalidate(pool: &Arc<NetworkPool>, records: Vec<SlotRecord>) -> bool {
+    pool.test_host_networking_built
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let domain = super::super::ValidationRetryDomain::StartupIdle;
+    let job = super::super::worker::validate_and_apply_recoverable_idle_records(
+        pool.clone(),
+        pool.config(),
+        records,
+        domain,
+    );
+    bounded(job).await.unwrap()
+}
+
+/// Leaves missing slot `slot_id` degraded, as a failed create does.
+pub(crate) fn degraded(pool: &NetworkPool, slot_id: u32) {
+    let conn = pool.db.lock().unwrap();
+    let (now, row) = (
+        now_secs(),
+        slots::slot_by_id(&conn, slot_id).unwrap().unwrap(),
+    );
+    let (generation, health) = (row.generation, row.health.as_str());
+    let claimed = slots::worker::claim_missing_for_create(&conn, slot_id, generation, health, now);
+    assert_eq!(claimed.unwrap(), 1);
+    let failed = slots::worker::degrade_failed_create(&conn, slot_id, generation, "test", now);
+    assert_eq!(failed.unwrap(), 1);
+}
+
+/// Leaves every ready slot unvalidated, as a restart does.
+pub(crate) fn restarted(pool: &NetworkPool) {
+    slots::mark_ready_slots_unvalidated(&pool.db.lock().unwrap(), now_secs()).unwrap();
+}
+
 /// Holds the slot as other work would, until dropped.
 pub(crate) fn busy(pool: &Arc<NetworkPool>, slot_id: u32) -> impl Send {
     SlotGuard::try_acquire(pool, slot_id).unwrap()
@@ -274,6 +350,8 @@ pub(crate) enum Fault {
     Unlistable,
     /// Refuses without committing, as nft does a ruleset the kernel rejects.
     Refuses,
+    /// Panics before running, as a bug in the install job would.
+    Panics,
 }
 
 /// What nft says when it refuses a submission.
@@ -363,6 +441,7 @@ impl FakeHost {
         let namespace = identity(netns.metadata()).unwrap();
         let command = args.join(" ");
         let fault = *self.fault.lock().unwrap();
+        assert_ne!(fault, Some(Fault::Panics), "injected nft panic");
         self.calls
             .lock()
             .unwrap()

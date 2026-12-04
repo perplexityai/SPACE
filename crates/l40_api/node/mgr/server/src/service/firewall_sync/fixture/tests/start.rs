@@ -170,6 +170,8 @@ async fn a_start_that_does_not_verify_never_launches() {
             }
             MatchedIdleThenMismatched => {
                 let (fake, first) = (bound.host.clone(), bound.namespaces[0]);
+                // Stale before the start, so it installs, and after.
+                fake.tables.lock().unwrap().insert(first, installed(11));
                 hook(&bound.host.installed, move || {
                     fake.tables.lock().unwrap().insert(first, installed(11));
                 });
@@ -285,8 +287,8 @@ async fn a_start_is_refused_at_its_one_deadline() {
 }
 
 // Catches a start that launches on its proof of 12 after 13 is accepted, lets
-// 13 be accepted between its verification and its launch, or skips its own
-// verification of 13.
+// 13 be accepted between its verification and its launch, skips its own
+// verification of 13, or reinstalls a slot that already matches it.
 #[tokio::test(flavor = "multi_thread")]
 async fn acceptance_is_ordered_against_a_start() {
     // 13 is accepted first, so the start verifies 13 itself after 13's sweep,
@@ -305,14 +307,8 @@ async fn acceptance_is_ordered_against_a_start() {
     let [first, second] = bound.namespaces[..] else {
         unreachable!()
     };
-    let expected = [
-        (first, 12),
-        (second, 12),
-        (first, 13),
-        (second, 13),
-        (first, 13),
-    ]
-    .map(|(namespace, generation)| (namespace, installed(generation)));
+    let expected = [(first, 12), (second, 12), (first, 13), (second, 13)]
+        .map(|(namespace, generation)| (namespace, installed(generation)));
     assert_eq!(bound.host.submissions(), expected);
 
     // The start wins: 13 queues behind it from its install of 12 to its launch.
@@ -342,6 +338,13 @@ async fn held_start_with_queued_delivery(
     lease: &SlotInfo,
 ) -> (Starting, Accepting, std::sync::mpsc::Sender<()>) {
     let binding = bound.service.firewall_sync.clone().unwrap();
+    // Blank, so the start installs.
+    bound
+        .host
+        .tables
+        .lock()
+        .unwrap()
+        .remove(&bound.namespaces[0]);
     let (entered, release) = gate(&bound.host.installed);
     let (service, leased, link) = (bound.service.clone(), lease.clone(), bound.host.link(0));
     let starting = tokio::spawn(async move { start(&service, &leased, &link).await });
