@@ -5,8 +5,7 @@ import { Button, Space, Table, Tag, Tooltip, Typography } from 'antd';
 import { LATEST_TAG, shortHash } from '@/lib/template-format';
 import { visibleTemplateTags } from '@/lib/template-list';
 import type { Template, TemplateRelease, TemplateReleaseWarmPool } from '@/lib/types';
-import { hasObservedPoolSandboxes, warmPoolLabel, warmPoolTooltip } from './template-cells';
-import { PoolSandboxesPanel } from './template-builds';
+import { warmPoolLabel, warmPoolTooltip } from './template-cells';
 import WarmPoolPoliciesTable from './warm-pool-policies-table';
 import type { TemplateActions } from './template-actions';
 import type { TemplatesData } from './use-templates-data';
@@ -28,37 +27,16 @@ interface Props {
   actions: TemplateActions;
 }
 
-// A template's warm pools: on Kubernetes, its release pools and rolling
-// policies; on a direct substrate, its template pool and the sandboxes in it.
+// A template's warm pools on Kubernetes: its release pools and rolling
+// policies. Other substrates have none.
 export default function TemplatePool({ template, current, data, actions }: Props) {
-  const { supportsClusterPools, isDirectSubstrate, canAdminTemplates, templateReleases, warmPoolPolicyCapabilities } = data;
+  const { supportsClusterPools, canAdminTemplates, templateReleases, warmPoolPolicyCapabilities } = data;
   const rows = useMemo<PoolRow[]>(
     () => templateReleases
       .filter((release) => release.template_name === template.name)
       .flatMap((release) => release.warm_pools.map((pool) => ({ key: pool.id, release, pool }))),
     [templateReleases, template.name],
   );
-
-  if (isDirectSubstrate) {
-    const hasPool = hasObservedPoolSandboxes(template);
-    const poolCurrent = template.pool_current ?? 0;
-    const target = template.pool_target;
-    return (
-      <Space orientation="vertical" size={12} style={{ width: '100%' }}>
-        <Space size={8}>
-          {hasPool ? (
-            <Tag color="purple" style={{ marginRight: 0 }}>
-              {target !== null && target !== undefined ? `current ${poolCurrent} / target ${target}` : `current ${poolCurrent}`}
-            </Tag>
-          ) : <Text type="secondary">No pool</Text>}
-          <Button size="small" onClick={() => actions.openPoolModal(template)}>
-            {hasPool ? 'Manage pool' : 'Create pool'}
-          </Button>
-        </Space>
-        {hasPool ? <PoolSandboxesPanel templateName={template.name} /> : null}
-      </Space>
-    );
-  }
 
   if (!supportsClusterPools) return <Text type="secondary">This substrate has no warm pools.</Text>;
 

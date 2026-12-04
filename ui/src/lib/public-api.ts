@@ -230,8 +230,6 @@ export function publicTemplateToConsoleTemplate(template: PublicTemplate): Templ
     runtime: variant?.runtime ?? null,
     arch: variant?.arch ?? null,
     has_base_snapshot: variant?.has_base_snapshot ?? null,
-    pool_target: null,
-    pool_current: null,
     artifact_size_bytes: variant?.artifact_size_bytes ?? null,
     cache_size_bytes: null,
     base_snapshot_size_bytes: variant?.base_snapshot_size_bytes ?? null,

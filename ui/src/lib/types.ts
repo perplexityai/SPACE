@@ -155,8 +155,6 @@ export interface Template {
   runtime_version?: string | null;
   arch: string | null;
   has_base_snapshot: boolean | null;
-  pool_target: number | null;
-  pool_current: number | null;
   artifact_size_bytes: number | null;
   cache_size_bytes: number | null;
   base_snapshot_size_bytes: number | null;
@@ -672,14 +670,6 @@ export interface AutoLifecycleStatus {
   last_auto_transition?: AutoLifecycleTransition | null;
   last_auto_transition_at?: number | null;
   last_auto_error?: string | null;
-}
-
-export interface PoolInfo {
-  template: string;
-  target_count: number;
-  current_count: number;
-  pending_count: number;
-  sandbox_ids: string[];
 }
 
 export type PoolConfigOwner = 'manual' | 'autoscaler';

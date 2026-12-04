@@ -1227,7 +1227,7 @@ step('templates-search-tag', ['templates'], async (c) => {
 
 // What the API holds, as an independent oracle for the list's filters.
 interface Catalog {
-  templates: { name: string; org_id: string | null; pool_current: number | null; pool_target: number | null }[];
+  templates: { name: string; org_id: string | null }[];
   releases: { template_name: string; tags: string[]; warm_pools: { enabled: boolean }[] }[];
   policies: { template_name: string; enabled: boolean }[];
 }
@@ -1242,12 +1242,11 @@ const readCatalog = async (c: Ctx): Promise<Catalog> => {
     policies: await list('/admin/api/v1/warm-pool-policies'),
   };
 };
-const hasPool = (catalog: Catalog, name: string) => {
-  const template = catalog.templates.find((t) => t.name === name);
-  return Boolean((template?.pool_current ?? 0) > 0 || (template?.pool_target ?? 0) > 0
-    || catalog.releases.some((r) => r.template_name === name && r.warm_pools.some((pool) => pool.enabled))
-    || catalog.policies.some((policy) => policy.template_name === name && policy.enabled));
-};
+// A template has a pool through an enabled release warm pool or an enabled
+// rolling policy.
+const hasPool = (catalog: Catalog, name: string) =>
+  catalog.releases.some((r) => r.template_name === name && r.warm_pools.some((pool) => pool.enabled))
+  || catalog.policies.some((policy) => policy.template_name === name && policy.enabled);
 // The list's row count, from its pagination total.
 const listedCount = async (c: Ctx): Promise<number | null> => {
   const pane = await content(c.page).locator('.ant-tabs-tabpane-active').first().innerText();
@@ -1365,7 +1364,7 @@ for (const [tab, expect] of [
   ['releases', /template releases/],
   // The rebuild panel and the build history: its table, or its empty state.
   ['builds', /System template rebuild.*(Content hash|No builds recorded|does not list a template's builds)/],
-  ['pool', /Release pools|Manage pool|Create pool|This substrate has no warm pools/],
+  ['pool', /Release pools|This substrate has no warm pools/],
   ['nodes', /template builds|No reachable node/],
   ['sandboxes', /Open the sandboxes of seed/],
 ] as const) {
