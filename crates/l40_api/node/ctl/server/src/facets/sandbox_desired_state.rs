@@ -180,7 +180,6 @@ pub(super) async fn refresh_sandbox_desired_state(
         }
     }
     if !response.deleted_sandbox_ids.is_empty() {
-        let evict_cap = CLUSTER_DELETED_EVICTS_PER_SYNC;
         let now = std::time::Instant::now();
         CLUSTER_DELETED_EVICT_BACKOFF_UNTIL.retain(|_, until| *until > now);
         let (candidates, suppressed) = select_cluster_deleted_evict_candidates(
@@ -203,9 +202,7 @@ pub(super) async fn refresh_sandbox_desired_state(
             );
         }
         let started = std::time::Instant::now();
-        let mut evicted = 0_u64;
-        let mut resident_requests = 0;
-        let mut widened_available = true;
+        let mut budget = ClusterDeletedEvictBudget::default();
         let mut deferred = 0_u64;
         let mut budget_exhausted = false;
         for sandbox_id in candidates {
@@ -213,21 +210,15 @@ pub(super) async fn refresh_sandbox_desired_state(
                 continue;
             };
             let widened_shape = !local_row_is_cluster_deleted_reclaimable(local, false);
-            if widened_shape && !widened_available {
-                continue;
-            }
-            if evicted >= evict_cap as u64 {
+            if budget.success_cap_reached() {
                 break;
             }
             if started.elapsed() > CLUSTER_DELETED_EVICT_SYNC_BUDGET {
                 budget_exhausted = true;
                 break;
             }
-            if is_resident(local) {
-                if resident_requests >= CLUSTER_DELETED_RESIDENT_REQUESTS_PER_SYNC {
-                    continue;
-                }
-                resident_requests += 1;
+            if !budget.admit_request(widened_shape, is_resident(local)) {
+                continue;
             }
             let call = sbx.evict_cluster_deleted_sandbox(local_manager_request(
                 EvictClusterDeletedSandboxRequest {
@@ -247,7 +238,7 @@ pub(super) async fn refresh_sandbox_desired_state(
             };
             let status = match &result {
                 Ok(_) => {
-                    evicted = evicted.saturating_add(1);
+                    budget.record_success();
                     stats.sandboxes_applied = stats.sandboxes_applied.saturating_add(1);
                     crate::metrics::reconcile::cluster_deleted_evict(
                         crate::metrics::reconcile::ClusterDeletedEvictResult::Evicted,
@@ -256,13 +247,7 @@ pub(super) async fn refresh_sandbox_desired_state(
                 }
                 Err(status) => status,
             };
-            let widening_unavailable = status.code() == Code::Unimplemented
-                || status.metadata().contains_key(
-                    pplx_space_sbx_mgr_client::IRRELEVANT_LOCAL_EVICTION_DISABLED_METADATA,
-                );
-            if widening_unavailable {
-                widened_available = false;
-            }
+            let widening_unavailable = budget.record_refusal(status);
             let disposition = if widened_shape && widening_unavailable {
                 // Feature availability is a node-level refusal, not per-id
                 // backoff. A new manager can accept this id on the next sync.
@@ -315,13 +300,14 @@ pub(super) async fn refresh_sandbox_desired_state(
                 }
             }
         }
+        let evicted = budget.evicted();
         if evicted > 0 || deferred > 0 || budget_exhausted {
             tracing::info!(
                 deleted_reported = response.deleted_sandbox_ids.len(),
                 evicted,
                 deferred,
                 budget_exhausted,
-                per_sync_cap = evict_cap,
+                per_sync_cap = CLUSTER_DELETED_EVICTS_PER_SYNC,
                 "evicted local presence of cluster-deleted sandboxes"
             );
         }

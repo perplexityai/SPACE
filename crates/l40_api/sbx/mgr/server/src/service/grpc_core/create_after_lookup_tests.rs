@@ -676,6 +676,84 @@ async fn requested_id_create_reuses_only_a_compatible_settled_row() {
     }
 }
 
+#[tokio::test]
+async fn requested_id_create_restarts_only_the_absence_claim_clock() {
+    if !enter_isolated_test_process() {
+        return;
+    }
+    use crate::db::test_fixtures::aged;
+    use crate::service::EvictionClaim;
+
+    let conn = crate::db::test_conn();
+    let id = SandboxId::new().to_string();
+    let owner = SandboxOwner::platform_user(pplx_space_accounts::UserId::new());
+    let state = SandboxState::Created;
+    insert_created_row(&conn, &id, state, BUILD, &owner, None);
+    let old_time = "1000000000";
+    aged::sandbox_state_changed_at(&conn, &id, old_time);
+    aged::sandbox_updated_at(&conn, &id, old_time);
+    let build = TemplateBuild::new();
+    let template = build.response(BUILD);
+    let scope = pplx_space_template_mgr_client::lookup_scope::TemplateLookupScope::Sandbox {
+        id: id.parse().unwrap(),
+        caller_node: None,
+    };
+    let resolver = Arc::new(FakeTemplateResolver::new(move || {
+        let mut response = Response::new(template.clone());
+        scope.receipt(&mut response);
+        Ok(response)
+    }));
+    let mut fixture = Fixture::new(conn, resolver, FakeNodeManager::default());
+    let before = fixture.row(&id).unwrap();
+    let witness = crate::db::ClusterAbsentEvictionWitness {
+        state,
+        state_changed_at: old_time.into(),
+        requested_id_reuse_at: None,
+        updated_at: Some(before.updated_at.clone()),
+        node_execution_id: before.node_execution_id,
+        execution_generation: before.space_api_route_identity.execution_generation,
+        pid: before.pid,
+        current_local_artifact_id: before.current_local_artifact_id,
+        failure_reason: before.failure_reason,
+        owner,
+    };
+    let response = fixture
+        .create(CreateRequest {
+            sandbox_id: Some(id.clone()),
+            owner: witness.owner.as_str().into(),
+            auto_lifecycle: Some((&AutoLifecyclePolicy::disabled()).into()),
+            auto_lifecycle_authority: crate::db::PolicyAuthority::Cluster.as_proto_i32(),
+            ..create_request()
+        })
+        .await
+        .unwrap();
+    assert!(response.reused_existing);
+    assert_eq!(fixture.row(&id).unwrap().updated_at, before.updated_at);
+
+    fixture.service.irrelevant_local_sandbox_eviction_enabled = true;
+    let stale = fixture
+        .service
+        .evict_local_sandbox(&id, EvictionClaim::ClusterAbsent(witness), None)
+        .await
+        .unwrap_err();
+    assert_eq!(stale.code(), tonic::Code::FailedPrecondition);
+    let mut request = Request::new(crate::proto::EvictClusterDeletedSandboxRequest {
+        sandbox_id: id.clone(),
+        observed_lifecycle: Some(crate::proto::SandboxLifecycleState::Created as i32),
+    });
+    request
+        .extensions_mut()
+        .insert(PeerIdentity::new(0, 0, None));
+    let fresh = fixture
+        .service
+        .evict_cluster_deleted_sandbox(request)
+        .await
+        .unwrap_err();
+    assert_eq!(fresh.code(), tonic::Code::FailedPrecondition);
+    assert!(fresh.message().contains("quiescence window"), "{fresh}");
+    assert_eq!(fixture.row(&id).unwrap().state, before.state);
+}
+
 /// E0 as compiled, on every test host: the node-manager is a fake, so the
 /// host's architecture doesn't matter. A copy rebuilt for another
 /// architecture would get a new reference no compiled catalog qualifies.

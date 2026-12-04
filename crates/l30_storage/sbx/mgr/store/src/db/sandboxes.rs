@@ -1803,7 +1803,10 @@ pub(super) fn sandbox_has_registered_full_suspend_artifact(
 /// Update the user field on a sandbox.
 pub fn update_user(conn: &Connection, id: &str, user: &SandboxOwner) -> Result<()> {
     conn.execute(
-        "UPDATE sandboxes SET user = ?1, updated_at = ?2 WHERE id = ?3",
+        "UPDATE sandboxes
+         SET requested_id_reuse_at = CASE WHEN user <> ?1 THEN ?2 ELSE requested_id_reuse_at END,
+             user = ?1, updated_at = ?2
+         WHERE id = ?3",
         params![user.as_str(), now()?, id],
     )?;
     Ok(())
@@ -1846,7 +1849,8 @@ pub fn set_sandbox_owner_if_current(
     let changed = tx.execute(
         "UPDATE sandboxes
          SET user = ?1,
-             updated_at = ?2
+             updated_at = ?2,
+             requested_id_reuse_at = ?2
          WHERE id = ?3
            AND user = ?4",
         params![owner.as_str(), now()?, id, expected_current_owner.as_str()],

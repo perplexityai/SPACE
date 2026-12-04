@@ -876,7 +876,7 @@ pub(crate) fn emit_eviction_event(
 
 /// Report how a local eviction attempt ended. Success counts it and emits
 /// `LocalEvictionCompleted`; a lost claim race (`FailedPrecondition`,
-/// `NotFound`) changed nothing and reports nothing; any other failure is
+/// `NotFound`, `Aborted`) reports nothing; any other failure is
 /// counted, logged with the caller's `failure_message` and emitted as
 /// `LocalEvictionFailed`. A failure after the claim leaves the row in
 /// `deleting` for cleanup retry. `details` carries the caller's shared event
@@ -904,7 +904,7 @@ pub(crate) fn report_eviction_outcome(
         Err(status)
             if matches!(
                 status.code(),
-                tonic::Code::FailedPrecondition | tonic::Code::NotFound
+                tonic::Code::FailedPrecondition | tonic::Code::NotFound | tonic::Code::Aborted
             ) => {}
         Err(status) => {
             crate::metrics::sandbox_eviction::failed();
