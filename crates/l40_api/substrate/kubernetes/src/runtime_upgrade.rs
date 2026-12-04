@@ -12,6 +12,7 @@
 //! any start.
 
 use super::KubernetesSubstrate;
+use super::pod_ops::pinned_node_lacks_environment;
 use super::pod_ops::{UpgradePod, kube_error_for_substrate, pod_matches_execution_generation};
 use super::pod_runtime_upgrade::{
     MissingPod, NotStartedPod, PodUpgrade, PodUpgradeFailure, PodUpgradeWait,
@@ -29,7 +30,8 @@ use pplx_space_sandbox_pod::PodRuntimeUpgradeTargetState;
 use pplx_space_snapshot_model::LocalArtifactId;
 use pplx_space_substrate::SubstrateError;
 use pplx_space_substrate::runtime_upgrade::{
-    EnvironmentMove, RuntimePlan, UpgradeActivation, attribute, decide, stranded_error,
+    EnvironmentMove, RuntimePlan, UpgradeActivation, UpgradeCause, attribute, decide,
+    stranded_error,
 };
 use tokio::time::Instant;
 
@@ -37,20 +39,59 @@ impl KubernetesSubstrate {
     /// The runtime upgrade an activation of `sandbox_id` renders on its pod,
     /// leaving the sandbox started, or `None` to start or restore as
     /// recorded. A stranded sandbox is refused. `restore_storage_uri` is the
-    /// restore's selected checkpoint, when it has one.
+    /// restore's selected checkpoint, when it has one, and
+    /// `restore_source_node` the node holding its local copy.
+    ///
+    /// With the environment placement gate on, an upgrade whose pod would be
+    /// pre-bound to a node that doesn't publish the upgrade's target is
+    /// refused here too, with the 409 the pod build would answer
+    /// ([`pinned_node_lacks_environment`]), so it's refused before the
+    /// activation claims the execution. A claimed execution whose
+    /// materialization fails while it renders an upgrade can't show that no
+    /// pod carrying it runs, so the restore would stay `restoring`. A
+    /// restore's pod is pre-bound to its source node when it has no storage
+    /// URI (`parse_pod_create_context`), and a start's to the node holding
+    /// its disk.
     pub(super) async fn activation_runtime_upgrade(
         &self,
         sandbox_id: SandboxId,
         activation: UpgradeActivation,
         restore_storage_uri: Option<&str>,
+        restore_source_node: Option<&str>,
     ) -> Result<Option<PodUpgrade>, SubstrateError> {
         if !self.k8s.runtime_upgrade_at_activation.is_enabled() {
             return Ok(None);
         }
-        Ok(self
+        let Some(decided) = self
             .decide_runtime_upgrade(sandbox_id, activation, restore_storage_uri)
             .await?
-            .map(|decided| decided.pod_upgrade(sandbox_id, PodRuntimeUpgradeTargetState::Started)))
+        else {
+            return Ok(None);
+        };
+        if self.k8s.environment_placement.refuses() {
+            let pinned = match activation {
+                UpgradeActivation::Restore => restore_storage_uri
+                    .is_none()
+                    .then(|| restore_source_node.map(str::to_owned))
+                    .flatten(),
+                UpgradeActivation::Start => self.disk_node_name(sandbox_id).await?,
+            };
+            if let Some(node_name) = pinned
+                && self.cached_node_lacks_environment(&node_name, &decided.movement.to)
+            {
+                self.ensure_restore_source_not_in_v2_drain(sandbox_id, &node_name)
+                    .await?;
+                return Err(pinned_node_lacks_environment(
+                    sandbox_id,
+                    &node_name,
+                    &decided.movement.to,
+                ));
+            }
+        }
+        Ok(Some(decided.pod_upgrade(
+            sandbox_id,
+            PodRuntimeUpgradeTargetState::Started,
+        )))
     }
 
     /// [`Self::activation_runtime_upgrade`]'s decision, whatever the
@@ -123,6 +164,7 @@ impl KubernetesSubstrate {
         let from_catalog = catalog
             .iter()
             .find(|environment| environment.reference == from);
+        let mut fell_back = false;
         let plan = match decide(&policy, activation, from, from_catalog) {
             // The cached policy may be up to its TTL old. Before asking the
             // node to discard a checkpoint's memory, decide again on the
@@ -134,10 +176,81 @@ impl KubernetesSubstrate {
                 let current = self.store.runtime_environment_policy().await?;
                 decide(&current, activation, from, from_catalog)
             }
+            // A deprecated environment still executes, so a user's start
+            // needn't move off it. With the gate on, its pod is pinned to the
+            // node holding its disk and requires the target there, so where
+            // that node doesn't publish the target it starts as recorded
+            // rather than being refused.
+            RuntimePlan::ColdBootUpgrade(to_default)
+                if activation == UpgradeActivation::Start
+                    && to_default.cause == UpgradeCause::Deprecated
+                    && self.k8s.environment_placement.refuses()
+                    && self
+                        .disk_node_lacks_environment(sandbox_id, to_default.to)
+                        .await? =>
+            {
+                if emit {
+                    tracing::info!(
+                        sandbox_id = %sandbox_id,
+                        from = %to_default.from,
+                        to = %to_default.to,
+                        "the stopped sandbox's disk node doesn't publish the default environment \
+                         while the environment placement gate is on; starting it under its \
+                         deprecated one"
+                    );
+                }
+                fell_back = true;
+                RuntimePlan::AsRecorded
+            }
             plan => plan,
         };
+        // The node loads a memory edge's checkpoint under the default, while
+        // the pod's environment is the checkpoint's producer
+        // (`resolve_pod_environment`): the gate would count and place it as
+        // an environment it doesn't boot. No memory edge is certified yet, so
+        // refuse rather than misplace one.
+        if let RuntimePlan::RestoreOnDefault(to_default) = plan
+            && self.k8s.environment_placement.evaluates()
+        {
+            if emit {
+                crate::metrics::runtime_upgrade::activation_decision(
+                    activation.as_str(),
+                    "restore_on_default_refused",
+                    to_default.cause.as_str(),
+                );
+                tracing::warn!(
+                    sandbox_id = %sandbox_id,
+                    from = %to_default.from,
+                    to = %to_default.to,
+                    gate = %self.k8s.environment_placement,
+                    "refused a memory-edge restore while the environment placement gate evaluates"
+                );
+            }
+            return Err(SubstrateError::Unsupported {
+                message: format!(
+                    "sandbox {sandbox_id}'s checkpoint would restore under {} through a \
+                     memory edge from {}, which isn't supported while {} is {}: its pod \
+                     would record the environment it doesn't boot",
+                    to_default.to,
+                    to_default.from,
+                    pplx_space_substrate_placement::environment_placement::EnvironmentPlacementGate::ENV,
+                    self.k8s.environment_placement,
+                ),
+            });
+        }
         if emit {
-            record(sandbox_id, activation, plan);
+            if fell_back {
+                // `as_recorded` with cause `deprecated` is only this fallback: a
+                // deprecated sandbox without an edge counts as cause `none`, so
+                // the sandboxes an unlabeled node held back count on their own.
+                crate::metrics::runtime_upgrade::activation_decision(
+                    activation.as_str(),
+                    "as_recorded",
+                    UpgradeCause::Deprecated.as_str(),
+                );
+            } else {
+                record(sandbox_id, activation, plan);
+            }
         }
         match plan {
             RuntimePlan::AsRecorded | RuntimePlan::RestoreOnDefault(_) => Ok(None),
@@ -364,6 +477,35 @@ impl KubernetesSubstrate {
             return refuse("hasn't replaced the prior execution pod", absent);
         }
         Ok(Some((ex.pod_name, None)))
+    }
+}
+
+impl KubernetesSubstrate {
+    /// Whether the node holding stopped `sandbox_id`'s disk, which its start
+    /// is pinned to (`stopped_restore_plan`), is in the Node cache and
+    /// doesn't publish `environment`. A disk on no node, or on one the cache
+    /// doesn't have, answers `false`, as the pinned pod's own pre-check does.
+    async fn disk_node_lacks_environment(
+        &self,
+        sandbox_id: SandboxId,
+        environment: pplx_space_execution_spec::EnvironmentReference,
+    ) -> Result<bool, SubstrateError> {
+        Ok(self
+            .disk_node_name(sandbox_id)
+            .await?
+            .is_some_and(|node_name| self.cached_node_lacks_environment(&node_name, &environment)))
+    }
+
+    /// The node holding stopped `sandbox_id`'s disk, which its start is
+    /// pinned to (`stopped_restore_plan`); `None` for a disk on no node.
+    async fn disk_node_name(
+        &self,
+        sandbox_id: SandboxId,
+    ) -> Result<Option<String>, SubstrateError> {
+        let source = self.store.restore_source_plan(sandbox_id).await?;
+        Ok(source
+            .node_name
+            .filter(|_| !source.stopped_evacuation_unplaced))
     }
 }
 

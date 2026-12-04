@@ -32,6 +32,7 @@ use pplx_space_substrate::runtime_upgrade::RuntimeUpgradeAtActivation;
 use pplx_space_substrate::{ActivationOptions, RecoveryCharge, SubstrateAdapter};
 
 mod api_faults;
+mod pod_environment;
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
@@ -1033,6 +1034,7 @@ async fn a_resume_discards_memory_only_under_the_current_policy() -> Result<(), 
             sandbox_id,
             pplx_space_substrate::runtime_upgrade::UpgradeActivation::Restore,
             None,
+            None,
         )
     };
     // Blocked: the decision upgrades, and the policy is now cached.
@@ -1087,6 +1089,7 @@ async fn a_pre_metadata_checkpoint_restores_as_recorded_while_legacy_work_is_per
             sandbox_id,
             pplx_space_substrate::runtime_upgrade::UpgradeActivation::Restore,
             Some(CHECKPOINT_URI),
+            None,
         )
         .await?;
     assert_eq!(upgrade, None);
@@ -1127,6 +1130,7 @@ async fn resume_decision(
             sandbox_id,
             pplx_space_substrate::runtime_upgrade::UpgradeActivation::Restore,
             Some(CHECKPOINT_URI),
+            None,
         )
         .await?)
 }
