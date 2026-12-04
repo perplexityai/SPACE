@@ -1528,8 +1528,6 @@ class IrrelevantLocalEvictionControl(NodeCtlFacetControl, Protocol):
 
     def node_sandbox_delete(self, node_name: str, sandbox_id: str, *, discard_reason: str | None) -> Any: ...
 
-    def other_sandbox_worker_node(self, excluding_node: str) -> str: ...
-
     def create_unplaced_local_sandbox(self, like_sandbox_id: str, sandbox_id: str) -> str:
         """`create_cluster_absent_sandbox`, unstarted, of `sandbox_id`, which the cluster has started
         on another node; refused otherwise. Returns the worker."""

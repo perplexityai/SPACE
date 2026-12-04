@@ -1726,6 +1726,19 @@ impl SandboxManagerService {
                          deletes on node_execution_id"
                     )));
                 };
+                let quiescence_secs = self.cluster_deleted_eviction_quiescence.as_secs();
+                if idle_secs < quiescence_secs {
+                    let remaining = Duration::from_secs(quiescence_secs.saturating_sub(idle_secs));
+                    return Err(pplx_space_common_grpc::with_retry_after(
+                        Status::failed_precondition(format!(
+                            "sandbox {sandbox_id} last moved or changed hands {idle_secs}s ago; \
+                             refusing EXECUTION_SUPERSEDED eviction inside the {quiescence_secs}s \
+                             quiescence window (retry_after_ms={})",
+                            remaining.as_millis()
+                        )),
+                        remaining,
+                    ));
+                }
                 (
                     EvictionClaim::SupersededExecution(crate::db::SupersededExecutionWitness {
                         state,

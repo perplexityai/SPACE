@@ -541,7 +541,7 @@ class IrrelevantLocalEvictionAssertions:
                     self._fixture.record("eviction_nudge_failure", f"{type(error).__name__}: {error}"[:500])
             self._fixture.wait(POLL_SECONDS)
 
-    def expect_kept_after_full_sync(self, sandboxes: tuple[AbsentSandbox, ...], message: str) -> None:
+    def expect_kept_after_full_sync(self, sandboxes: tuple[LocalSandbox, ...], message: str) -> None:
         """Prove the run happened, then allow any mistakenly submitted detached teardown to finish."""
         self.full_sync(sandboxes[0].node_name)
         deadline = time.monotonic() + TEARDOWN_SECONDS
