@@ -273,6 +273,7 @@ fn answered(round: u64, generation: u64) -> node_manager::SyncFirewallRulesRespo
             slot(9, 2, Slot::Unknown, SlotReason::Unconfirmed),
         ],
         extra_namespaces: Some(3),
+        install_refused: String::new(),
     };
     node_manager::SyncFirewallRulesResponse {
         observation: Some(observation),
@@ -293,6 +294,7 @@ fn reported(round: u64, generation: u64) -> ReportFirewallRulesRequest {
         census_gaps: observation.census_gaps,
         slots: observation.slots,
         extra_namespaces: Some(3),
+        install_refused: String::new(),
     }
 }
 

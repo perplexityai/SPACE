@@ -54,6 +54,7 @@ impl Observed {
             slots: observation.slots.iter().map(slot).collect(),
             // Namespaces no slot names play no part in the census.
             extra_namespaces: Some(0),
+            install_refused: String::new(),
         })
     }
 }

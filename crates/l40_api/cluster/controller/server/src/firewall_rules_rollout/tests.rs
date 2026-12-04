@@ -308,7 +308,7 @@ fn every_step_ends_its_lease_as_the_table_says() {
         Unproven::RulesMismatch { round: 1 },
         Unproven::InstallRefused {
             round: 1,
-            slot_id: 0,
+            slot_id: Some(0),
             error: String::new(),
         },
         Unproven::NoProof { round: 1 },

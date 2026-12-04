@@ -15,6 +15,12 @@
 //! observation (`rounds`), after any assignment in the same request and its
 //! pass; a question about another is not.
 //!
+//! A generation the record could take is first installed and read back in a
+//! namespace no sandbox uses (`firewall::rules::trial`), outside the order,
+//! so launches go on. One that doesn't hold is never written: a refusal is
+//! answered, and so is a question about it, with nft's error and no census;
+//! a trial that couldn't tell is an error.
+//!
 //! The record binds the node: without one, the first accepted assignment
 //! binds the delivery's node ID, durably before it is acknowledged, and an
 //! assignment for any other node is refused after that. A record that can't
@@ -78,13 +84,14 @@ use crate::firewall::assignment::{
     AcceptError, Acceptance, FirewallAssignments, IncomingAssignment,
 };
 use crate::firewall::rules::Nft;
+use crate::firewall::rules::trial::{Trial, trial_with};
 use crate::firewall::rules::verify::Verification;
 use crate::metrics::node_manager::{self, LaunchRefusal};
 use crate::net::SlotInfo;
 use crate::proto::{
-    FirewallAssignmentAcceptance, FirewallRulesAssignment, FirewallRulesQuestion,
-    FirewallSlotDispatch, FirewallSlotDispatchOutcome as Outcome, SyncFirewallRulesRequest,
-    SyncFirewallRulesResponse,
+    FirewallAssignmentAcceptance, FirewallRulesAssignment, FirewallRulesObservation,
+    FirewallRulesQuestion, FirewallSlotDispatch, FirewallSlotDispatchOutcome as Outcome,
+    SyncFirewallRulesRequest, SyncFirewallRulesResponse,
 };
 use crate::slot_pool::firewall_rules::{SlotHost, runnable};
 use crate::slot_pool::{
@@ -228,6 +235,8 @@ impl FirewallSync {
                 "the question names another node",
             ));
         }
+        let delivered = request.assignment.as_ref();
+        let delivered = delivered.map(|it| (it.generation, it.revision_id.clone()));
         let mut reply = match request.assignment {
             Some(assignment) => self.accept(service, node_id, assignment).await?,
             None if question.is_some() => SyncFirewallRulesResponse::default(),
@@ -240,12 +249,27 @@ impl FirewallSync {
         let Some((round, generation)) = question else {
             return Ok(reply);
         };
+        let refused = delivered.filter(|_| !reply.install_refused.is_empty());
         // Before the round is reserved, so only the accepted generation can claim it.
-        let answer = match reply.accepted_generation {
+        let answer = match (reply.accepted_generation, refused) {
             // A newer acceptance can land while a `One` reply waits for its dispatch.
-            Some(accepted) if accepted != generation => Err(format!(
+            (Some(accepted), _) if accepted != generation => Err(format!(
                 "the question is about generation {generation}, not the delivered {accepted}"
             )),
+            (_, Some((refused, _))) if refused != generation => Err(format!(
+                "the question is about generation {generation}, not the refused {refused}"
+            )),
+            // No census: nothing about the slots answers for a refused ruleset.
+            (_, Some((_, revision_id))) => Ok(FirewallRulesObservation {
+                node_id: node_id.to_string(),
+                round: Some(round),
+                assignment_generation: Some(generation),
+                revision_id,
+                manager_epoch: Some(self.fixture.manager_epoch),
+                extra_namespaces: Some(0),
+                install_refused: reply.install_refused.clone(),
+                ..FirewallRulesObservation::default()
+            }),
             _ => match runnable(self.assignments.current(), node_id, generation) {
                 Err(not_runnable) => Err(not_runnable.to_string()),
                 // No server-side bound: the sweep's budget or the round's eviction ends it,
@@ -263,7 +287,8 @@ impl FirewallSync {
         Ok(reply)
     }
 
-    /// Durably accepts `assignment` and arms its pass.
+    /// Durably accepts `assignment` and arms its pass, unless this node
+    /// can't hold its ruleset.
     async fn accept(
         self: &Arc<Self>,
         service: &NodeManagerService,
@@ -272,20 +297,19 @@ impl FirewallSync {
     ) -> Result<SyncFirewallRulesResponse, Status> {
         let revision_id = canonical_uuid("revision_id", &assignment.revision_id)?;
         let generation = assignment.generation;
+        let incoming = (node_id, generation, revision_id);
+        if let Some(install_refused) = self.trial(service, incoming, &assignment.revision).await? {
+            return Ok(SyncFirewallRulesResponse {
+                install_refused,
+                ..SyncFirewallRulesResponse::default()
+            });
+        }
         let sync = self.clone();
         let order = self.order.clone().write_owned().await;
         let acceptance = service
             .off_runtime("accept firewall assignment", move || {
                 let _order = order;
-                // After a write it couldn't prove durable, until reread.
-                if sync.assignments.current().is_err() {
-                    sync.assignments.reopen().map_err(|error| {
-                        Status::internal(format!("reopen the firewall assignment store: {error}"))
-                    })?;
-                    // Starts apply the record now, so existing slots must not
-                    // wait for a delivery that may yet be refused.
-                    sync.arm_recorded();
-                }
+                sync.reread()?;
                 let incoming = IncomingAssignment {
                     node_id,
                     generation,
@@ -317,6 +341,64 @@ impl FirewallSync {
             },
             ..SyncFirewallRulesResponse::default()
         })
+    }
+
+    /// Tries a generation `accept` could commit in a namespace no sandbox
+    /// uses, before the order is taken, so launches go on meanwhile. `Some` is
+    /// nft's refusal, even if a concurrent delivery accepted it meanwhile: the
+    /// refusal is only charged, and the next round replays it.
+    async fn trial(
+        self: &Arc<Self>,
+        service: &NodeManagerService,
+        (node_id, generation, revision_id): (NodeId, u64, Uuid),
+        document: &str,
+    ) -> Result<Option<String>, Status> {
+        // Reread first, so a generation that doesn't hold still leaves the
+        // record's launches going.
+        if self.assignments.current().is_err() {
+            let (sync, order) = (self.clone(), self.order.clone().write_owned().await);
+            let reread = move || {
+                let _order = order;
+                sync.reread()
+            };
+            service
+                .off_runtime("reread firewall assignment", reread)
+                .await?;
+        }
+        // `accept` answers a replay, an older generation or another node without nft.
+        let saved = self.assignments.current().ok().flatten();
+        let decided =
+            saved.is_some_and(|saved| saved.generation >= generation || saved.node_id != node_id);
+        if decided {
+            return Ok(None);
+        }
+        // `accept` refuses it.
+        let Ok(revision) = pplx_space_firewall_rules_protocol::decode_revision(document) else {
+            return Ok(None);
+        };
+        let (host, nft) = (self.fixture.host.clone(), self.fixture.nft.clone());
+        let trial = service
+            .off_runtime("try firewall assignment", move || {
+                Ok(match host.scratch_namespace() {
+                    Ok(netns) => trial_with(&revision, &netns, &*nft),
+                    Err(error) => Trial::Untested(format!("no namespace to try it in: {error}")),
+                })
+            })
+            .await?;
+        crate::metrics::node_manager::firewall_assignment_trial(&trial);
+        match trial {
+            Trial::Holds => Ok(None),
+            Trial::Refused(error) => {
+                tracing::warn!(generation, %revision_id, error, "firewall assignment refused");
+                Ok(Some(error))
+            }
+            Trial::Untested(why) => {
+                tracing::warn!(generation, %revision_id, why, "firewall assignment not tried");
+                Err(Status::unavailable(format!(
+                    "the firewall ruleset could not be tried on this node: {why}"
+                )))
+            }
+        }
     }
 
     /// Under a node-wide binding, runs `launch` only after the accepted
@@ -580,6 +662,20 @@ impl FirewallSync {
             }
             _ => Left::Superseded,
         }
+    }
+
+    /// Rereads the record after a write it couldn't prove durable; under the
+    /// order and off the runtime.
+    fn reread(&self) -> Result<(), Status> {
+        if self.assignments.current().is_err() {
+            self.assignments.reopen().map_err(|error| {
+                Status::internal(format!("reopen the firewall assignment store: {error}"))
+            })?;
+            // Starts apply the record now, so existing slots must not wait
+            // for a delivery that may yet be refused.
+            self.arm_recorded();
+        }
+        Ok(())
     }
 
     /// Arms the record's pass, if it can be read.
