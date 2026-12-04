@@ -238,6 +238,50 @@ impl Drop for ResetClaim {
     }
 }
 
+/// Locks pool.db once the generation last tried in the slot is the accepted
+/// one, installing again otherwise; `None` at shutdown or on a poisoned lock.
+/// A pass lists under this lock only after its acceptance commits, so that
+/// pass either finds the slot Ready or its generation is installed here. Each
+/// further turn needs a newer acceptance, or the store to flip. The install
+/// keeps `hold`, as the caller's blocking work does.
+pub(super) async fn lock_ready<'a>(
+    pool: &'a std::sync::Arc<NetworkPool>,
+    hold: &(impl Clone + Send + 'static),
+    slot_id: u32,
+) -> Option<std::sync::MutexGuard<'a, Connection>> {
+    let mut installed = None;
+    loop {
+        let conn = pool.db.lock().ok()?;
+        if pool.ready_rules_wanted() == installed {
+            return Some(conn);
+        }
+        drop(conn);
+        if pool.shutdown_token.is_cancelled() {
+            return None;
+        }
+        let (hold, installer) = (hold.clone(), pool.clone());
+        let install = move || {
+            let _hold = hold;
+            installer.install_ready_rules(slot_id, None)
+        };
+        let job = pool.task_tracker.spawn_blocking(install).await;
+        installed = tried(pool, slot_id, job);
+    }
+}
+
+/// The generation an install task tried, or for one that panicked the one
+/// wanted now, so the slot still goes Ready, as after a refused install.
+pub(super) fn tried(
+    pool: &NetworkPool,
+    slot_id: u32,
+    job: Result<Option<u64>, tokio::task::JoinError>,
+) -> Option<u64> {
+    job.unwrap_or_else(|error| {
+        tracing::warn!(slot_id, %error, "firewall rule install task failed");
+        pool.ready_rules_wanted()
+    })
+}
+
 /// How a reset attempt ended, for the scheduler's retry pacing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum ResetAttempt {
@@ -366,6 +410,7 @@ pub(super) async fn reset_slot_with(
         "network slot reset started"
     );
     if reset_kind == LeaseKind::Pooled
+        && !pool.host_networking_built()
         && let Err(error) = host_ready_for_pool_fill_off_runtime(&config).await
     {
         tracing::warn!(
@@ -394,6 +439,9 @@ pub(super) async fn reset_slot_with(
     let setup_pool = pool.clone();
     let result = pool.task_tracker.spawn_blocking(move || -> Result<(), SlotResetError> {
         let _claim = blocking_claim;
+        if setup_pool.host_networking_built() {
+            return Ok(());
+        }
         assert_lease_process_stopped(&lease_info)?;
         neutralize_retained_cache_for_lease(&lease_info)?;
         assert_retained_cache_clean_for_lease(&sandbox_cache_dir, &lease_info)?;
@@ -433,7 +481,14 @@ pub(super) async fn reset_slot_with(
                 "network slot reset blocking phase complete"
             );
             let changed = {
-                let Ok(conn) = pool.db.lock() else {
+                // After the scrub, so the slot isn't left blank.
+                let conn = match reset_kind {
+                    LeaseKind::Pooled => {
+                        lock_ready(&pool, &(claim.clone(), mutation_claim.clone()), slot_id).await
+                    }
+                    LeaseKind::Ephemeral => pool.db.lock().ok(),
+                };
+                let Some(conn) = conn else {
                     return ResetAttempt::Done;
                 };
                 let now = now_secs();
@@ -454,7 +509,15 @@ pub(super) async fn reset_slot_with(
                     )
                 };
                 match result {
-                    Ok(changed) => changed,
+                    Ok(changed) => {
+                        if changed > 0 {
+                            // Dropped while pool.db is held, so a pass that
+                            // lists the slot Ready can own it.
+                            claim.disarm();
+                            drop(claim);
+                        }
+                        changed
+                    }
                     Err(error) => {
                         tracing::error!(
                             slot_id,
@@ -488,7 +551,6 @@ pub(super) async fn reset_slot_with(
                 "network slot reset completed"
             );
             pool.mark_node_status_dirty();
-            claim.disarm();
             pool.rebalance_ready_slots();
         }
         Err(error) => {

@@ -7,10 +7,11 @@
 //! and reads each slot before writing it, so a redelivery reapplies only to
 //! slots without a conclusive match. Per-slot results live in memory only; no
 //! node-wide receipt, so a restart over a readable record runs its pass again.
-//! Each slot's failed install of the accepted generation, from a pass or a
-//! start, is in memory only too: a census reports the slot refused until an
-//! install there verifies, and a newer generation forgets it. After a restart
-//! the pass installs again and records a repeated failure anew.
+//! Each slot's failed install of the accepted generation, from a pass, a start
+//! or a slot made ready, is in memory only too: a census reports the slot
+//! refused until an install there verifies, and a newer generation forgets it.
+//! After a restart, revalidation and the pass install again and record a
+//! repeated failure anew.
 //! A question about the accepted generation is answered from its round's one
 //! observation (`rounds`), after any assignment in the same request and its
 //! pass; a question about another is not.
@@ -34,18 +35,26 @@
 //! pass goes on, and the slot stays unproved until a redelivery reaches it. A
 //! store that stays unhealthy leaves every slot unproved.
 //!
-//! A node-wide binding also gates each runtime launch (`start`). A start waits
-//! for the pass to settle, then applies the accepted assignment to its own slot
-//! and launches only on a conclusive match there. Before the first acceptance
-//! it launches unchecked, still under the order, so that acceptance waits for
-//! the launch and its pass then reaches the slot. A refused, dropped or failed
-//! start changes no other start's result, and each refusal is logged and
-//! counted by its reason. Nothing signals a slot created after its pass listed.
+//! A node-wide binding also installs the accepted assignment in each pool slot
+//! a create, pooled reset or revalidation makes ready, before it goes Ready, so
+//! a slot made after its pass listed isn't blank. A create or reset whose
+//! generation is superseded meanwhile installs again, and a revalidation is
+//! retried; a failed install is remembered, as a pass's is.
+//!
+//! It also gates each runtime launch (`start`). A start waits for the pass to
+//! settle, then applies the accepted assignment to its own slot and launches
+//! only on a conclusive match there. Before the first acceptance it launches
+//! unchecked, still under the order, so that acceptance waits for the launch
+//! and its pass then reaches the slot. A refused, dropped or failed start
+//! changes no other start's result, and each refusal is logged and counted by
+//! its reason.
 //!
 //! A start waits at most `wait` (30 s in production) in all for an acceptance
-//! and the pass. Its own apply has no deadline: the install runs under nft's
-//! 120 s budget and the readback under up to two 5 s ones, so a start can take
-//! about 160 s before its launch, plus untimed slot-store and scheduling waits.
+//! and the pass. Its own apply has no deadline: it reads the slot first, under
+//! up to two 5 s nft budgets, so a slot that already matches costs only that
+//! readback; otherwise the install runs under nft's 120 s budget and another
+//! readback, so a start can take about 170 s before its launch, plus untimed
+//! slot-store and scheduling waits.
 //! That is longer than node-manager's 120 s request limit, which the launch's
 //! earlier preparation also spends, and a caller's shorter deadline wins. A
 //! request that hits its limit first fails with `DEADLINE_EXCEEDED`, but the
@@ -97,9 +106,10 @@ use crate::proto::{
     FirewallRulesQuestion, FirewallSlotDispatch, FirewallSlotDispatchOutcome as Outcome,
     SyncFirewallRulesRequest, SyncFirewallRulesResponse,
 };
-use crate::slot_pool::firewall_rules::{SlotHost, runnable};
+use crate::slot_pool::firewall_rules::{ReadyRules, SlotHost, runnable};
 use crate::slot_pool::{
-    NamespaceIdentity, NetworkPool, SlotFirewallReport, SlotFirewallRequest, SlotTarget,
+    NamespaceIdentity, NetworkPool, SlotFirewallAttempt, SlotFirewallReport, SlotFirewallRequest,
+    SlotTarget,
 };
 
 mod rounds;
@@ -209,6 +219,19 @@ impl NodeManagerService {
             sweeps: tokio::sync::Mutex::new(()),
             order: Arc::default(),
         });
+        // Before the record's pass is armed, so a slot that goes Ready after
+        // that pass lists has had the record installed.
+        if matches!(sync.fixture.slots, BoundSlots::All) {
+            let reporter = sync.clone();
+            let rules = ReadyRules {
+                assignments: sync.assignments.clone(),
+                host: sync.fixture.host.clone(),
+                nft: sync.fixture.nft.clone(),
+                attempted: Box::new(move |attempt| reporter.remember_attempt(attempt)),
+            };
+            let first = self.pool.ready_rules.set(rules).is_ok();
+            debug_assert!(first, "one node-wide binding per pool");
+        }
         sync.arm_recorded();
         self.device_op_tasks
             .spawn(sync.clone().work(self.pool.clone()));
@@ -479,10 +502,9 @@ impl FirewallSync {
                 sandbox_id: Some(lease.sandbox_id.clone()),
                 namespace: None,
             }),
-            skip_matching: false,
+            skip_matching: true,
         };
         let (sync, applying) = (self.clone(), pool.clone());
-        let (generation, slot_id) = (accepted.generation, lease.slot);
         // In a tracked task around the nft job, so a dropped start's result is
         // still remembered, though after `_order` drops. That job keeps the
         // slot until it ends, so a pass meanwhile reads it busy.
@@ -493,12 +515,9 @@ impl FirewallSync {
                 let report = applying
                     .apply_firewall_rules_with(&sync.assignments, request, host, nft)
                     .await;
-                sync.wanted.send_if_modified(|wanted| match wanted {
-                    Some(wanted) if wanted.generation == generation => {
-                        remember(&mut wanted.refused, slot_id, &report)
-                    }
-                    _ => false,
-                });
+                if let Ok(SlotFirewallReport::Attempted(attempt)) = &report {
+                    sync.remember_attempt(attempt);
+                }
                 report
             })
             .await
@@ -618,7 +637,9 @@ impl FirewallSync {
                 );
                 // With the dispatch, so a census sees it pending or remembered.
                 self.update(generation, |wanted| {
-                    remember(&mut wanted.refused, slot_id, &report);
+                    if let Ok(SlotFirewallReport::Attempted(attempt)) = &report {
+                        remember(&mut wanted.refused, attempt);
+                    }
                     if let Some(Ok(items)) = &mut wanted.pass
                         && let Some(item) = items.get_mut(index)
                     {
@@ -718,6 +739,16 @@ impl FirewallSync {
         Some(accepted.node_id)
     }
 
+    /// Records `attempt` in its generation's refusal memory, if that is armed.
+    fn remember_attempt(&self, attempt: &SlotFirewallAttempt) {
+        self.wanted.send_if_modified(|wanted| match wanted {
+            Some(wanted) if wanted.generation == attempt.assignment_generation => {
+                remember(&mut wanted.refused, attempt)
+            }
+            _ => false,
+        });
+    }
+
     fn update(&self, generation: u64, edit: impl FnOnce(&mut Wanted)) {
         self.wanted.send_if_modified(|wanted| match wanted {
             // Unclaimed, it is a fresh pass armed after this run claimed its own.
@@ -770,16 +801,10 @@ fn arm(wanted: &mut Option<Wanted>, node_id: NodeId, generation: u64) -> bool {
     }
 }
 
-/// Forgets `slot_id`'s failed install once one verifies there, and remembers
-/// one that `report` shows failed; whether either changed anything.
-fn remember(
-    refused: &mut HashMap<u32, String>,
-    slot_id: u32,
-    report: &Result<SlotFirewallReport, JoinError>,
-) -> bool {
-    let Ok(SlotFirewallReport::Attempted(attempt)) = report else {
-        return false;
-    };
+/// Forgets the attempt's slot's failed install once one verifies there, and
+/// remembers one that failed; whether either changed anything.
+fn remember(refused: &mut HashMap<u32, String>, attempt: &SlotFirewallAttempt) -> bool {
+    let slot_id = attempt.slot_id;
     if attempt.verified() {
         refused.remove(&slot_id).is_some()
     } else if let Some(error) = attempt.refused() {
