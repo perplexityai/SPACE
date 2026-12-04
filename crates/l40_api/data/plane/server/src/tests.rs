@@ -2204,8 +2204,8 @@ fn attached_stream_limiter_holds_org_cap_while_permits_churn() {
 
     let max_live = churn_attached_permits(&limiter, sessions);
 
-    assert!(
-        max_live <= CAP,
+    assert_eq!(
+        max_live, CAP,
         "{max_live} permits were live at once under an org cap of {CAP}"
     );
     assert_eq!(limiter.active_total(), 0);
@@ -2213,6 +2213,7 @@ fn attached_stream_limiter_holds_org_cap_while_permits_churn() {
         limiter.by_org.get(&org_id).is_none(),
         "an org entry outlived every permit for its org"
     );
+    assert_eq!(limiter.tracked_sandboxes(), 0);
 }
 
 #[test]
@@ -2234,8 +2235,8 @@ fn attached_stream_limiter_holds_sandbox_cap_while_permits_churn() {
 
     let max_live = churn_attached_permits(&limiter, sessions);
 
-    assert!(
-        max_live <= CAP,
+    assert_eq!(
+        max_live, CAP,
         "{max_live} permits were live at once under a sandbox cap of {CAP}"
     );
     assert_eq!(limiter.active_total(), 0);
