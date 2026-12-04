@@ -1,6 +1,7 @@
 use clap::Parser;
 use comfy_table::{Table, presets::UTF8_FULL_CONDENSED};
 
+use pplx_space_auto_lifecycle::{AutoLifecyclePolicy, format_policy};
 use pplx_space_net_common::proto::{
     EgressDefaultAction as NetworkPolicyAction, NetworkPolicyV1 as NetworkPolicyProto,
     NetworkPolicyVersion,
@@ -446,35 +447,12 @@ async fn main() -> anyhow::Result<()> {
                 "BUILT",
                 "DISK",
                 "ON DISK",
+                "AUTO",
                 "BASE SNAP",
                 "POOL",
             ]);
             for t in templates {
-                let content_hash = t.content_hash.as_deref().unwrap_or("");
-                let hash_display = content_hash
-                    .strip_prefix("sha256:")
-                    .or_else(|| content_hash.strip_prefix("blake3:"))
-                    .unwrap_or(content_hash);
-                let hash_short = hash_display.chars().take(12).collect::<String>();
-                let base_snapshot_col = format_base_snapshot(&t);
-                table.add_row(vec![
-                    t.name.clone(),
-                    if hash_short.is_empty() {
-                        "-".into()
-                    } else {
-                        hash_short
-                    },
-                    t.runtime.unwrap_or_else(|| "-".into()),
-                    t.built_at.unwrap_or_else(|| "-".into()),
-                    t.disk_size_mb.map_or_else(|| "-".into(), format_mib),
-                    t.cache_size_bytes.map_or_else(|| "-".into(), format_bytes),
-                    base_snapshot_col,
-                    if let Some(pool_target) = t.pool_target {
-                        format!("{}/{}", t.pool_current, pool_target)
-                    } else {
-                        "-".into()
-                    },
-                ]);
+                table.add_row(list_row(t));
             }
             println!("{table}");
         }
@@ -527,6 +505,42 @@ fn format_bytes(bytes: u64) -> String {
     format!("{:.1} GiB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
 }
 
+fn list_row(t: pplx_space_template_mgr_client::proto::TemplateFullInfo) -> Vec<String> {
+    let content_hash = t.content_hash.as_deref().unwrap_or("");
+    let hash_display = content_hash
+        .strip_prefix("sha256:")
+        .or_else(|| content_hash.strip_prefix("blake3:"))
+        .unwrap_or(content_hash);
+    let hash_short = hash_display.chars().take(12).collect::<String>();
+    let base_snapshot_col = format_base_snapshot(&t);
+    let auto_col = t.default_auto_lifecycle.as_ref().map_or_else(
+        || "-".into(),
+        |policy| match AutoLifecyclePolicy::try_from(policy) {
+            Ok(policy) => format_policy(&policy),
+            Err(_) => "<invalid>".into(),
+        },
+    );
+    vec![
+        t.name.clone(),
+        if hash_short.is_empty() {
+            "-".into()
+        } else {
+            hash_short
+        },
+        t.runtime.unwrap_or_else(|| "-".into()),
+        t.built_at.unwrap_or_else(|| "-".into()),
+        t.disk_size_mb.map_or_else(|| "-".into(), format_mib),
+        t.cache_size_bytes.map_or_else(|| "-".into(), format_bytes),
+        auto_col,
+        base_snapshot_col,
+        if let Some(pool_target) = t.pool_target {
+            format!("{}/{}", t.pool_current, pool_target)
+        } else {
+            "-".into()
+        },
+    ]
+}
+
 fn format_mib(mib: u32) -> String {
     format_bytes(u64::from(mib) * 1024 * 1024)
 }
@@ -577,3 +591,6 @@ fn format_base_snapshot(
 fn format_snapshot_config(vcpu: u32, memory_mib: u32) -> String {
     format!("{vcpu}c/{memory_mib}MiB")
 }
+
+#[cfg(test)]
+mod tests;

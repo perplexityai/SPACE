@@ -10376,6 +10376,7 @@ dependencies = [
  "anyhow",
  "clap",
  "comfy-table",
+ "pplx-space-auto-lifecycle",
  "pplx-space-common-cli",
  "pplx-space-net-common",
  "pplx-space-node-api-client",
