@@ -1694,7 +1694,7 @@ impl SandboxManagerService {
                 if state == SandboxState::Restoring
                     && matches!(
                         row.restore_operation,
-                        Some(crate::db::RestoreOperation::LocalActivation)
+                        Some(crate::restore_operation::RestoreOperation::LocalActivation)
                     )
                 {
                     return Err(Status::failed_precondition(format!(
