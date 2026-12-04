@@ -357,7 +357,7 @@ fn claim_not_placed_here_never_ran_checks_all_witness_guards() {
         "UPDATE sandboxes SET updated_at = '200' WHERE id = ?1",
         "UPDATE sandboxes SET requested_id_reuse_at = '200' WHERE id = ?1",
         "UPDATE sandboxes SET failure_reason = 'failed restore' WHERE id = ?1",
-        "UPDATE sandboxes SET current_local_artifact_id = 'art-1' WHERE id = ?1",
+        "UPDATE sandboxes SET current_local_artifact_id = 'art-1', current_local_artifact_kind = 'full', current_local_artifact_origin = 'suspend' WHERE id = ?1",
         "UPDATE sandboxes SET pool_template = 'base' WHERE id = ?1",
         "UPDATE sandboxes SET user = 'local' WHERE id = ?1",
     ] {

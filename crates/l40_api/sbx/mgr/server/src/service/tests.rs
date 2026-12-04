@@ -9938,11 +9938,11 @@ pub(crate) mod service_tests {
         let sandbox_id = SandboxId::new().to_string();
         insert_platform_owned_sandbox(&conn, &sandbox_id, SandboxState::Started, None);
         conn.execute(
-            "UPDATE sandboxes SET space_api_route_execution_generation = 2, state_changed_at = '100' WHERE id = ?1",
+            "UPDATE sandboxes SET space_api_route_execution_generation = 2, state_changed_at = '100', pid = 4242 WHERE id = ?1",
             [&sandbox_id],
         )
         .unwrap();
-        let mut service = service_with_runtime_probe(conn, false);
+        let mut service = service_with_runtime_probe(conn, true);
         service.irrelevant_local_sandbox_eviction_enabled = true;
 
         // Wrong generation refuses.
