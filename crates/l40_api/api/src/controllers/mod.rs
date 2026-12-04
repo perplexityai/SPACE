@@ -17,8 +17,6 @@ mod test_fixtures;
 use std::fmt;
 
 #[cfg(test)]
-pub(crate) use pplx_space_substrate::controller_error::NODE_DRAIN_RETRY_AFTER;
-#[cfg(test)]
 pub(crate) use pplx_space_substrate::controller_error::SandboxNotRunning;
 pub use pplx_space_substrate::controller_error::{ControllerError, ControllerRetryAfterCause};
 pub(crate) use pplx_space_substrate::controller_error::{

@@ -1384,7 +1384,9 @@ async fn a_delete_before_its_sandboxs_row_exists_cancels_the_create(
     assert_eq!(json!(operation.id), deleted["operation_id"]);
     let executor = SandboxLifecycleOperationExecutor::new(
         pool.clone(),
-        SandboxController::new(crate::test_support::direct_substrate(pool)),
+        SandboxController::new(crate::test_support::direct_substrate(pool))
+            .lifecycle()
+            .clone(),
     );
     drive_claimed_operation(
         store,
@@ -1576,7 +1578,9 @@ async fn an_unkeyed_delete_waits_for_a_create_yet_to_record_its_row() -> TestDbR
     assert_eq!(json!(delete.id), deleted["operation_id"]);
     let executor = SandboxLifecycleOperationExecutor::new(
         pool.clone(),
-        SandboxController::new(crate::test_support::direct_substrate(pool)),
+        SandboxController::new(crate::test_support::direct_substrate(pool))
+            .lifecycle()
+            .clone(),
     );
 
     let waiting = executor.execute(&delete).await;
@@ -1636,7 +1640,9 @@ async fn an_unkeyed_delete_racing_its_creates_row_insert_deletes_the_sandbox() -
         .expect("the unkeyed claim takes the delete");
     let executor = SandboxLifecycleOperationExecutor::new(
         pool.clone(),
-        SandboxController::new(crate::test_support::direct_substrate(pool)),
+        SandboxController::new(crate::test_support::direct_substrate(pool))
+            .lifecycle()
+            .clone(),
     );
     let finished = crate::test_support::finish_create_while_a_request_reads_operations(
         pool,

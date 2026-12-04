@@ -7,17 +7,13 @@ use pplx_space_api::cluster_admission::{ClusterSandboxAdmission, ClusterSandboxA
 use pplx_space_api::controllers::sandbox::SandboxController;
 use pplx_space_api::controllers::substrate::Substrate;
 use pplx_space_api::egress_profiles::EgressProfiles;
-use pplx_space_api::fork_operation_executor::ForkSandboxOperationExecutor;
 use pplx_space_api::public_sandbox_memory_operations::SandboxMemoryDropOperationExecutor;
-use pplx_space_api::public_sandbox_operations::{
-    CreateSandboxOperationExecutor, SandboxLifecycleOperationExecutor,
-    UpdateSandboxOperationExecutor,
-};
 use pplx_space_api::public_template_operations::DeleteTemplateOperationExecutor;
 use pplx_space_feature_flags::FeatureFlagClient;
 use pplx_space_net_common::tls_interception_exemptions::TlsInterceptionExemptions;
 use pplx_space_postgres_pool::Db;
 use pplx_space_public_api::{OperationId, OperationKind, OperationState, PublicErrorCode};
+use pplx_space_public_operation_engine::fork_operation_executor::ForkSandboxOperationExecutor;
 #[cfg(test)]
 use pplx_space_public_operation_engine::public_operation_driver::{
     DEFAULT_CLAIM_STALE_AFTER, DEFAULT_M1_MAX_AGE, DEFAULT_MAX_RETRY_ATTEMPTS, DEFAULT_RETRY_AFTER,
@@ -34,6 +30,10 @@ use pplx_space_public_operation_engine::public_operations::{
     ClaimLimits, ClaimPublicOperations, ClaimedPublicOperation, OrgSlotLimit, PublicOperationClaim,
     PublicOperationRequeueReason, PublicOperationStore, ReleaseClaimedPublicOperation,
     ReleasedClaim, TEARDOWN_KINDS,
+};
+use pplx_space_public_operation_engine::public_sandbox_operations::{
+    CreateSandboxOperationExecutor, SandboxLifecycleOperationExecutor,
+    UpdateSandboxOperationExecutor,
 };
 use std::sync::Arc;
 use tokio::task::JoinSet;
@@ -295,18 +295,24 @@ impl NativePublicOperationExecutor {
                 .with_egress_profiles(egress_profiles);
         Self {
             cluster_admission,
-            create_sandbox: CreateSandboxOperationExecutor::new(db.clone(), controller.clone()),
-            update_sandbox: UpdateSandboxOperationExecutor::new(db.clone(), controller.clone()),
+            create_sandbox: CreateSandboxOperationExecutor::new(
+                db.clone(),
+                Arc::new(controller.clone()),
+            ),
+            update_sandbox: UpdateSandboxOperationExecutor::new(
+                db.clone(),
+                Arc::new(controller.clone()),
+            ),
             sandbox_lifecycle: SandboxLifecycleOperationExecutor::new(
                 db.clone(),
-                controller.clone(),
+                controller.lifecycle().clone(),
             ),
             delete_template: DeleteTemplateOperationExecutor::new(db.clone()),
             drop_sandbox_memory: SandboxMemoryDropOperationExecutor::new(
                 db.clone(),
                 crate::memory_drop_objects::from_env(),
             ),
-            fork_sandbox: ForkSandboxOperationExecutor::new(db, substrate, controller),
+            fork_sandbox: ForkSandboxOperationExecutor::new(db, substrate, Arc::new(controller)),
         }
     }
 

@@ -23,8 +23,15 @@ pub mod egress_profiles;
 #[cfg(test)]
 mod external_console_tests;
 pub use pplx_space_federated_identity_resolver as federated_identity;
-pub mod fork_operation_executor;
-use pplx_space_public_operation_engine::fork_operation_store;
+/// The fork executor moved to `pplx-space-public-operation-engine`; this path
+/// keeps its old callers unchanged. Its tests that build a `SandboxController`
+/// or use this crate's fixtures stay here.
+pub mod fork_operation_executor {
+    pub use pplx_space_public_operation_engine::fork_operation_executor::*;
+
+    #[cfg(test)]
+    mod tests;
+}
 pub use pplx_space_public_operation_engine::fork_operations;
 mod ingress_activation;
 pub use pplx_space_public_operation_engine::inline_operations;
@@ -43,7 +50,16 @@ pub use pplx_space_public_operation_engine::public_operations;
 #[cfg(feature = "kubernetes")]
 pub use pplx_space_substrate_placement::node_group_placement;
 pub mod public_sandbox_memory_operations;
-pub mod public_sandbox_operations;
+/// The create, update and lifecycle executors moved to
+/// `pplx-space-public-operation-engine`; this path keeps their old callers
+/// unchanged. Their tests that build a `SandboxController` or use this
+/// crate's fixtures stay here.
+pub mod public_sandbox_operations {
+    pub use pplx_space_public_operation_engine::public_sandbox_operations::*;
+
+    #[cfg(test)]
+    mod tests;
+}
 mod public_sandbox_projection;
 // The public session store moved to `pplx-space-data-plane-sessions`; this
 // path keeps resolving for api's own modules and for mains that link the api.

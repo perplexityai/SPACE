@@ -45,8 +45,6 @@ pub use pplx_space_sandbox_lifecycle::action::SandboxAction;
 pub(super) use pplx_space_sandbox_lifecycle::controller::lifecycle::{
     charge_implicit_access_activation, implicit_activation_charge, keep_live, reserve_live_cap,
 };
-#[cfg(test)]
-pub(crate) use pplx_space_sandbox_lifecycle::drain_gate::drain_refusal;
 pub(super) use pplx_space_sandbox_lifecycle::drain_gate::ensure_access_path_not_blocked_by_drain;
 #[cfg(test)]
 pub(super) use pplx_space_sandbox_lifecycle::drain_gate::fetch_active_node_drain_state;

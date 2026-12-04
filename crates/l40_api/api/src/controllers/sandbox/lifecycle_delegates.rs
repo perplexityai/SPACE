@@ -1,11 +1,15 @@
 //! [`SandboxController`]'s one-line delegates to [`LifecycleController`], so
 //! its callers keep calling the controller: one for every `pub` method but
 //! `reconcile_sandbox_port_exposure`, which guest access calls on the
-//! lifecycle directly, and the test-only `_for_tests` wrappers.
+//! lifecycle directly, and the test-only `_for_tests` wrappers. Every `pub`
+//! delegate stays even where no production code in this repository calls it
+//! any more, as for `delete`, `delete_control_plane` and `rollback` now that
+//! the public operation executors call the lifecycle controller directly or
+//! through `SandboxProvisioning::lifecycle`: mains outside this repository may
+//! call it.
 
 use super::SandboxController;
 use super::lifecycle::SandboxAction;
-#[cfg(doc)]
 use super::lifecycle_controller::LifecycleController;
 use super::updates::{AccessIdleTimeoutOutcome, AutoLifecycleTouchOutcome};
 use crate::controllers::ControllerError;
@@ -18,6 +22,13 @@ use pplx_space_sandbox_model::SandboxId;
 use pplx_space_sbx_mgr_client::proto::access_idle_update::Operation as AccessIdleOperation;
 
 impl SandboxController {
+    /// The lifecycle controller these delegates forward to, which the
+    /// lifecycle operation executor holds and the other executors reach
+    /// through `SandboxProvisioning::lifecycle`.
+    pub fn lifecycle(&self) -> &LifecycleController {
+        &self.lifecycle
+    }
+
     /// Forwards to `LifecycleController::admit_cluster_cold_create`.
     ///
     /// [`LifecycleController::admit_cluster_activation`] for a cold create,

@@ -4,6 +4,7 @@ use pplx_space_snapshot_model::SnapshotId;
 use std::{
     future::Future,
     ops::ControlFlow,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -26,10 +27,6 @@ use pplx_space_substrate::{
     SubstrateAdapter, fetch_sandbox,
 };
 
-use crate::controllers::sandbox::{
-    FederatedSandboxCreateContext, RestoreForkDiskAsNewContext, SandboxController,
-};
-use crate::controllers::substrate::Substrate;
 use crate::fork_operation_store::{
     CaptureLeaderObservation, ForkOperationStore, PrepareCopiedArtifact,
 };
@@ -38,9 +35,13 @@ use crate::fork_operations::{
     ForkSourceLifecycle, ForkSourceLifecycleParseError, ForkTargetConfig, ForkTargetOutcome,
     ForkWorkflowPhase, decode_fork_payload, fork_restore_activation_lease_seconds,
 };
-use crate::models::CreateSandboxRequest;
 use crate::public_operation_driver::PublicOperationExecutionResult;
 use crate::public_operations::{ClaimedPublicOperation, PublicOperationRequeueReason};
+use crate::sandbox_provisioning::{
+    CreateSandboxRequest, FederatedSandboxCreateContext, RestoreForkDiskAsNewContext,
+    SandboxProvisioning, load_egress_profiles, org_byok_enabled,
+};
+use pplx_space_sandbox_lifecycle::substrate::Substrate;
 
 const RETRY_AFTER: Duration = Duration::from_secs(2);
 const MAX_SOURCE_REFREEZES: u8 = 3;
@@ -150,7 +151,7 @@ fn classify_fork_attempt(
 pub struct ForkSandboxOperationExecutor {
     store: ForkOperationStore,
     substrate: Substrate,
-    controller: SandboxController,
+    provisioning: Arc<dyn SandboxProvisioning>,
 }
 
 async fn failed_backup_attempt(
@@ -181,11 +182,15 @@ async fn failed_backup_attempt(
 }
 
 impl ForkSandboxOperationExecutor {
-    pub fn new(pool: impl Into<Db>, substrate: Substrate, controller: SandboxController) -> Self {
+    pub fn new(
+        pool: impl Into<Db>,
+        substrate: Substrate,
+        provisioning: Arc<dyn SandboxProvisioning>,
+    ) -> Self {
         Self {
             store: ForkOperationStore::new(pool),
             substrate,
-            controller,
+            provisioning,
         }
     }
 
@@ -342,7 +347,8 @@ impl ForkSandboxOperationExecutor {
                 );
                 continue;
             }
-            self.controller
+            self.provisioning
+                .lifecycle()
                 .delete_control_plane(self.store.db(), target_id, Some(&target))
                 .await
                 .map_err(ForkExecutionError::retry_error)?;
@@ -458,10 +464,9 @@ impl ForkSandboxOperationExecutor {
                 "source sandbox does not belong to the authenticated organization",
             ));
         }
-        let org_byok_enabled =
-            crate::controllers::sandbox::org_byok_enabled(self.store.db(), operation.org_id)
-                .await
-                .map_err(ForkExecutionError::retry_error)?;
+        let org_byok_enabled = org_byok_enabled(self.store.db(), operation.org_id)
+            .await
+            .map_err(ForkExecutionError::retry_error)?;
         validate_source_encryption(org_byok_enabled, source.volume_encryption)?;
         let lifecycle = source
             .lifecycle
@@ -477,7 +482,7 @@ impl ForkSandboxOperationExecutor {
             frozen_source_template_reference(&source_template_id, source.content_hash.as_deref())?;
         let execution_generation =
             frozen_execution_generation(source.active_execution_generation, lifecycle)?;
-        let source_egress_profiles = crate::egress_profiles::load(self.store.db(), source.id)
+        let source_egress_profiles = load_egress_profiles(self.store.db(), source.id)
             .await
             .map_err(ForkExecutionError::retry_error)?;
         let (egress_profiles, added_egress_profiles) = match payload.egress_profile_additions() {
@@ -1116,27 +1121,25 @@ impl ForkSandboxOperationExecutor {
                 self.with_claim_heartbeat(
                     claim_token,
                     operation,
-                    self.controller.restore_fork_disk_as_new(
+                    self.provisioning.restore_fork_disk_as_new(
                         self.store.db(),
                         &actor,
                         &request,
                         SandboxApiMetricIdentity::ecw("fork"),
-                        RestoreForkDiskAsNewContext {
-                            activating_client: payload.activating_client(),
-                            volume_encryption: config.volume_encryption,
-                            added_egress_profiles: &config.added_egress_profiles,
-                            sandbox_id: target_id,
+                        RestoreForkDiskAsNewContext::new(
+                            target_id,
                             federated,
-                            operation_id: operation.id,
-                            restore_lease_seconds: fork_restore_activation_lease_seconds(
-                                payload.hard_deadline(),
-                            ),
-                            snapshot: SnapshotRef {
+                            SnapshotRef {
                                 snapshot_id: &snapshot_id.to_string(),
                                 storage_uri: Some(&storage_uri),
                                 source_sandbox_id: payload.source_sandbox_id(),
                             },
-                        },
+                            operation.id,
+                            fork_restore_activation_lease_seconds(payload.hard_deadline()),
+                            config.volume_encryption,
+                            &config.added_egress_profiles,
+                            payload.activating_client(),
+                        ),
                     ),
                 ),
             )
@@ -1296,12 +1299,13 @@ impl ForkSandboxOperationExecutor {
             if sandbox.org_id != operation_org_id {
                 return Ok(());
             }
-            self.controller
+            self.provisioning
+                .lifecycle()
                 .delete(self.store.db(), target_id, Some(sandbox))
                 .await
                 .map_err(ForkExecutionError::retry_error)?;
         }
-        crate::reconcile_queue::finalize_sandbox_db_delete_user_initiated(
+        pplx_space_sandbox_lifecycle::reconcile_queue::finalize_sandbox_db_delete_user_initiated(
             self.store.db(),
             target_id,
         )
@@ -1665,10 +1669,12 @@ fn create_request(
         memory_mib: config.memory_mib,
         disk_mib: config.disk_mib,
         file_changes: None,
-        auto_lifecycle: Some(crate::e2b::policy_for_timeout_update(
-            &config.auto_lifecycle,
-            requested_timeout.get(),
-        )),
+        auto_lifecycle: Some(
+            pplx_space_sandbox_lifecycle::timeout_policy::policy_for_timeout_update(
+                &config.auto_lifecycle,
+                requested_timeout.get(),
+            ),
+        ),
         wait_until_ready: true,
         command_ready_wait: None,
         network_policy: config.network_policy.clone(),

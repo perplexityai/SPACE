@@ -13,8 +13,9 @@ use super::responses::{
     sandbox_to_cached_response, sandbox_to_response, update_and_fetch_post_wake_sandbox,
 };
 use super::{
-    AdmissionPoolPlan, DEFAULT_BLOCKING_WAIT_TIMEOUT, ReleaseMissReport, ResolvedCreateTemplate,
-    SandboxController, SandboxObservedState, create_auto_lifecycle_policy, duration_from_millis,
+    AdmissionPoolPlan, DEFAULT_BLOCKING_WAIT_TIMEOUT, FederatedSandboxCreateContext,
+    ReleaseMissReport, ResolvedCreateTemplate, RestoreForkDiskAsNewContext, SandboxController,
+    SandboxObservedState, create_auto_lifecycle_policy, duration_from_millis,
     load_create_template_defaults, resolve_create_release, sandbox_store_db_error,
 };
 use crate::controllers::substrate::{
@@ -47,6 +48,7 @@ use pplx_space_guest_process::{EnvMap, EnvSanitizationIssue};
 use pplx_space_net_common::{NetworkPolicyV1, TlsInterception};
 use pplx_space_postgres_pool::{Db, DbError, Tx};
 use pplx_space_public_api::OperationId;
+use pplx_space_public_operation_engine::sandbox_provisioning::org_byok_enabled;
 use pplx_space_sandbox_store::{self as sandbox_store, delete::delete_with_dependents};
 use pplx_space_sbx_mgr_client::operations as spaced_ops;
 use pplx_space_sbx_mgr_client::proto::{SpacedEnableFileChangesRequest, SpacedWaitReadyRequest};
@@ -344,60 +346,6 @@ impl From<crate::federated_identity::FederatedOwnerRecord> for SandboxCreateOwne
             email: owner.email,
         }
     }
-}
-
-#[derive(Debug, Clone, Copy, Default)]
-pub struct FederatedSandboxCreateContext<'a> {
-    owner: Option<&'a crate::federated_identity::FederatedOwner>,
-    service_grant: Option<&'a crate::federated_identity::FederatedServiceGrant>,
-    egress_profiles: Option<&'a crate::egress_profiles::EgressProfileSelection>,
-}
-
-impl<'a> FederatedSandboxCreateContext<'a> {
-    pub fn new(
-        owner: Option<&'a crate::federated_identity::FederatedOwner>,
-        service_grant: Option<&'a crate::federated_identity::FederatedServiceGrant>,
-    ) -> Self {
-        Self {
-            owner,
-            service_grant,
-            egress_profiles: None,
-        }
-    }
-
-    pub(crate) fn with_egress_profiles(
-        mut self,
-        profiles: Option<&'a crate::egress_profiles::EgressProfileSelection>,
-    ) -> Self {
-        self.egress_profiles = profiles;
-        self
-    }
-}
-
-pub struct RestoreForkDiskAsNewContext<'a> {
-    pub sandbox_id: SandboxId,
-    pub federated: FederatedSandboxCreateContext<'a>,
-    pub snapshot: crate::controllers::substrate::SnapshotRef<'a>,
-    pub operation_id: OperationId,
-    pub restore_lease_seconds: u32,
-    pub volume_encryption: bool,
-    /// Profiles the fork added beyond the source's selection; composed onto the
-    /// source's saved effective policy.
-    pub(crate) added_egress_profiles: &'a crate::egress_profiles::EgressProfileSelection,
-    /// Whose fork this is, from the persisted operation.
-    pub activating_client: ActivationClient,
-}
-
-/// Whether the owner org has BYOK (per-sandbox volume encryption) enabled.
-/// BYOK sandboxes must cold-create with an encrypted rootfs, so they bypass the
-/// warm pool — see [`crate::controllers::substrate::pool_eligible_for_create`].
-/// A missing org row defaults to `false` (pool-eligible); the create's own
-/// owner resolution is the authority on whether the org exists.
-pub(crate) async fn org_byok_enabled(db: &Db, org_id: OrgId) -> Result<bool, ControllerError> {
-    let enabled = pplx_space_accounts_store::organizations::organization_byok_enabled(db, org_id)
-        .await
-        .map_err(|err| db_contention_error("failed to read org BYOK flag", &err))?;
-    Ok(enabled.unwrap_or(false))
 }
 
 /// Cluster-wide opt-in for stamping `volume_encryption` on new sandboxes.
@@ -1066,18 +1014,6 @@ impl SandboxController {
         .await
     }
 
-    /// Whether a failed adoption under `sandbox_id` still owes a pool cleanup
-    /// that will tear the sandbox down, so its row does not confirm a create.
-    pub async fn admitted_pool_cleanup_pending(
-        &self,
-        sandbox_id: SandboxId,
-    ) -> Result<bool, ControllerError> {
-        self.lifecycle
-            .substrate
-            .admitted_pool_cleanup_pending(sandbox_id)
-            .await
-    }
-
     /// Decide, before a create is recorded, whether it may be admitted
     /// against a warm-pool slot, and of which template release.
     ///
@@ -1174,18 +1110,21 @@ impl SandboxController {
             req,
             metric_identity,
             SandboxCreateExecutionMode {
-                sandbox_id: restore.sandbox_id,
+                sandbox_id: restore.sandbox_id(),
                 sandbox_id_pinned: true,
                 admitted_pool_claim: None,
-                federated: restore.federated,
+                federated: restore.federated(),
                 restore_from: Some(ForkDiskRestore {
-                    snapshot: restore.snapshot,
-                    volume_encryption: restore.volume_encryption,
-                    added_egress_profiles: restore.added_egress_profiles,
+                    snapshot: restore.snapshot(),
+                    volume_encryption: restore.volume_encryption(),
+                    added_egress_profiles: restore.added_egress_profiles(),
                 }),
-                restore_operation_id: Some(restore.operation_id),
-                restore_lease_seconds: restore.restore_lease_seconds,
-                attribution: ActivationAttribution::resolve(restore.activating_client, None),
+                restore_operation_id: Some(restore.operation_id()),
+                restore_lease_seconds: restore.restore_lease_seconds(),
+                attribution: ActivationAttribution::resolve(
+                    restore.activating_client().clone(),
+                    None,
+                ),
             },
         )
         .await
@@ -1238,7 +1177,7 @@ impl SandboxController {
             .as_ref()
             .map(|restore| restore.added_egress_profiles);
         let restore_from = restore_from.map(|restore| restore.snapshot);
-        let egress_profiles = if let Some(selected) = federated.egress_profiles {
+        let egress_profiles = if let Some(selected) = federated.egress_profiles() {
             selected.clone()
         } else if restore_from.is_some() {
             return Err(ControllerError::internal(
@@ -1246,7 +1185,7 @@ impl SandboxController {
             ));
         } else {
             self.egress_profiles
-                .select(None, federated.owner.is_some())
+                .select(None, federated.owner().is_some())
                 .map_err(|error| ControllerError::bad_request(error.to_string()))?
         };
         if restore_from.is_some() && req.node_pool.is_some() {
@@ -1254,8 +1193,8 @@ impl SandboxController {
                 "node-pool placement is not supported for fork disk restores",
             ));
         }
-        let federated_owner = federated.owner;
-        let federated_service_grant = federated.service_grant;
+        let federated_owner = federated.owner();
+        let federated_service_grant = federated.service_grant();
         if federated_owner.is_some() != federated_service_grant.is_some() {
             return Err(ControllerError::bad_request(
                 "federated sandbox creates require a federated service grant",

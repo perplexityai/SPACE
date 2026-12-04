@@ -2,7 +2,6 @@ use pplx_space_accounts::OrgId;
 use pplx_space_accounts::UserId;
 
 use super::*;
-use pplx_space_api::public_sandbox_operations::CreateSandboxOperationPayload;
 use pplx_space_api_route::{
     ed25519::SPACE_API_ROUTE_ED25519_ISSUER_ENV,
     ed25519::SPACE_API_ROUTE_ED25519_SIGNING_KEY_ID_ENV,
@@ -15,6 +14,7 @@ use pplx_space_public_api::{
 use pplx_space_public_operation_engine::public_operations::{
     ApiProduct, CompleteClaimedPublicOperation,
 };
+use pplx_space_public_operation_engine::public_sandbox_operations::CreateSandboxOperationPayload;
 use pplx_space_public_operation_store::operations::PublicOperationRow;
 use pplx_space_public_operation_test_fixtures::{DbTime, aged};
 use pplx_space_sandbox_model::SandboxId;
@@ -936,8 +936,8 @@ async fn native_executor_requeues_create_when_cluster_admission_rejects() -> Tes
 
 #[tokio::test]
 async fn native_executor_persists_operator_policy_on_update_and_template_reset() -> TestResult {
-    use pplx_space_api::public_sandbox_operations::UpdateSandboxOperationPayload;
     use pplx_space_public_api::{SandboxNetworkPolicyPatch, UpdateSandboxRequest};
+    use pplx_space_public_operation_engine::public_sandbox_operations::UpdateSandboxOperationPayload;
 
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
     let org_id = OrgId::from_uuid(seed_org(&db.pool).await?);

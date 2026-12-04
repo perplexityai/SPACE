@@ -21,7 +21,7 @@ async fn create_executor_retries_unpinned_transient_substrate_failure() {
         db.pool.clone(),
         client,
     )));
-    let executor = CreateSandboxOperationExecutor::new(db.pool.clone(), controller);
+    let executor = create_executor(&db.pool, controller);
 
     let result = executor.execute(&operation).await;
 
@@ -142,8 +142,8 @@ async fn admitted_create_re_execution_after_success_does_not_create_again() -> T
     .await?;
     let claim =
         insert_reserved_pool_slot(&db.pool, sandbox_id, admitted_pool_claim().claim_id).await?;
-    let executor = CreateSandboxOperationExecutor::new(
-        db.pool.clone(),
+    let executor = create_executor(
+        &db.pool,
         SandboxController::new(kubernetes(substrate_with_store(db.pool.clone()))),
     );
     let mut operation = claimed_create_operation_for(sandbox_id, org_id, user_id);
@@ -334,7 +334,9 @@ async fn native_delete_of_a_pinned_suspended_row_whose_stale_execution_has_no_po
         SandboxController::new(kubernetes(substrate_with_store_and_client(
             db.pool.clone(),
             client,
-        ))),
+        )))
+        .lifecycle()
+        .clone(),
     );
     let operation = claimed_delete_operation(sandbox_id, org_id, Some(user_id), ApiProduct::Native);
     let mut results = Vec::new();

@@ -913,7 +913,7 @@ async fn an_admin_create_reports_its_requester_apart_from_the_owner() -> TestRes
     // whatever the host sets.
     if !pplx_space_test_env::enter_test_process(&[
         (
-            crate::public_sandbox_operations::ADMIN_CREATE_REQUESTED_BY_ENV,
+            crate::public_sandbox_operations::ADMIN_CREATE_REQUESTED_BY_ENV_FOR_TESTS,
             None,
         ),
         (
@@ -987,7 +987,7 @@ async fn an_admin_create_with_the_requester_switch_off_reports_none() -> TestRes
     // reads as off, and keep the substrate Direct as above.
     if !pplx_space_test_env::enter_test_process(&[
         (
-            crate::public_sandbox_operations::ADMIN_CREATE_REQUESTED_BY_ENV,
+            crate::public_sandbox_operations::ADMIN_CREATE_REQUESTED_BY_ENV_FOR_TESTS,
             Some(std::ffi::OsStr::new("Off")),
         ),
         (

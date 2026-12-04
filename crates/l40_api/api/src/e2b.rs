@@ -24,9 +24,10 @@ use serde_json::Value;
 use time::OffsetDateTime;
 
 use crate::models::SandboxResponse;
+#[cfg(test)]
+pub(crate) use pplx_space_sandbox_lifecycle::timeout_policy::policy_for_timeout_update;
 pub(crate) use pplx_space_sandbox_lifecycle::timeout_policy::{
     access_idle_policy, auto_lifecycle_policy, lifecycle_config_from_policy,
-    policy_for_timeout_update,
 };
 
 pub(crate) const ECW_RESPONSE_DEFAULT_ENVD_VERSION: &str = "0.5.7";

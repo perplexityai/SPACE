@@ -2,9 +2,10 @@
 //! Selected names are durable; fresh policy composition uses current definitions.
 //!
 //! The profiles and their rules are in `pplx-space-net-egress-profiles`, which
-//! this module re-exports. This module reads the environment, the request
-//! header and the saved selection, and records each result's admission metric
-//! and warning. The controller holds the profiles as `EgressProfilesHandle`,
+//! this module re-exports. This module reads the environment and the request
+//! header, and records each result's admission metric and warning; the saved
+//! selection is read by
+//! `pplx_space_public_operation_engine::sandbox_provisioning::load_egress_profiles`. The controller holds the profiles as `EgressProfilesHandle`,
 //! whose methods are the recording wrappers. `resolve` and `compose_override`
 //! return their errors as `ControllerError`s; callers map the other selection
 //! errors to responses.
@@ -129,26 +130,6 @@ pub(crate) fn invalid_request() -> EgressProfileSelectionError {
 
 #[cfg(test)]
 mod tests;
-
-pub(crate) async fn load(
-    db: &pplx_space_postgres_pool::Db,
-    sandbox_id: pplx_space_sandbox_model::SandboxId,
-) -> Result<EgressProfileSelection, crate::controllers::ControllerError> {
-    use crate::controllers::ControllerError;
-    let value = pplx_space_sandbox_store::egress_profiles(db, sandbox_id)
-        .await
-        .map_err(|error| {
-            let pplx_space_sandbox_store::SandboxStoreError::Database(error) = error;
-            crate::controllers::db_contention_error(
-                "failed to read sandbox egress profiles",
-                &error,
-            )
-        })?
-        .ok_or_else(|| ControllerError::not_found("sandbox egress profiles not found"))?;
-    EgressProfileSelection::from_persisted(value).map_err(|error| {
-        ControllerError::internal(format!("invalid persisted egress profiles: {error}"))
-    })
-}
 
 /// The request's selection header. Outer `None`: a non-federated request,
 /// which applies no profiles and ignores the header after recording an
