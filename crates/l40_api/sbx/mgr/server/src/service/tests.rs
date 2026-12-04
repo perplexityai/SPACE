@@ -8150,12 +8150,17 @@ pub(crate) mod service_tests {
                 change(&db, &id, "invalid");
             }
             assert_evict_refused_and_row_untouched(&service, &id, state, "malformed").await;
+            if matches!(state, SandboxState::Created | SandboxState::Restoring) {
+                {
+                    let db = service.db.lock().unwrap();
+                    aged::sandbox_updated_at(&db, &id, "1000000000");
+                    aged::sandbox_state_changed_at(&db, &id, "invalid");
+                }
+                assert_evict_refused_and_row_untouched(&service, &id, state, "malformed").await;
+            }
             {
                 let db = service.db.lock().unwrap();
                 aged::sandbox_state_changed_at(&db, &id, "1000000000");
-                if matches!(state, SandboxState::Created | SandboxState::Restoring) {
-                    aged::sandbox_updated_at(&db, &id, "1000000000");
-                }
             }
 
             let no_witness = service

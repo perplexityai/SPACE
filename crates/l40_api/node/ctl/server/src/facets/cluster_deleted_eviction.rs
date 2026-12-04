@@ -96,31 +96,11 @@ pub(super) const CLUSTER_DELETED_EVICT_SYNC_BUDGET: std::time::Duration =
 pub(super) const CLUSTER_DELETED_EVICT_RPC_TIMEOUT: std::time::Duration =
     std::time::Duration::from_secs(10);
 
-/// Pick which cluster-deleted sandbox ids to evict locally this tick:
-/// only ids whose local sbx-manager row is currently `suspended` (the
-/// leaked wake-cache shape), `restoring` with a persisted staging
-/// failure (the row a failed cross-node restore retains on the target
-/// "for retry" — a retry can never come once the cluster row is gone, and
-/// no other path reclaims it), or `suspending` with a permanently refused
-/// teardown backup (the row a pod teardown leaves when the sandbox was
-/// deleted mid-activation, whose suspend can never publish), owned by a
-/// platform user (`user:<uuid>` —
-/// positive evidence the cluster minted the sandbox; local-provenance
-/// rows like `root@local` or `tmplmgr@local` never had a cluster row, so
-/// its absence proves nothing about them), and not a pool slot. A
-/// `restoring` row without the failure marker is a first-attempt restore
-/// and is left alone, as is a `suspending` row without the terminal
-/// teardown-backup marker, and anything else mid-transition, failed, or
-/// already absent locally. Neither marker is a liveness proof — a retry of
-/// the failed restore reuses the row without clearing it. sbx-manager re-checks the owner, pool and quiescence guards, takes
-/// the staging lock non-blocking to prove no retry pull is live, and claims
-/// the row at the exact version it read before tearing anything down — but
-/// it makes no cluster call of its own: the `deleted_sandbox_ids` report
-/// this selection is drawn from IS the authority that the cluster row is
-/// gone, so getting that report right is this caller's responsibility, not
-/// something sbx-manager can recover from.
-/// Oldest first — UUIDv7 ids sort by creation time — so the largest
-/// accumulated dead weight drains ahead of fresh arrivals.
+/// Offer only non-pool platform sandboxes the control plane reports absent.
+/// The manager rechecks the observed lifecycle, owner, age and local locks
+/// before claiming a row; it relies on the report for cluster absence.
+/// Try the original eligible shapes first, then the opt-in shapes, oldest
+/// UUIDv7 first within each group.
 pub(super) fn select_cluster_deleted_evict_candidates<'a>(
     deleted_sandbox_ids: &'a [String],
     local_states: &BTreeMap<String, SandboxInfo>,
@@ -201,18 +181,16 @@ pub(super) fn is_resident(state: &SandboxInfo) -> bool {
     )
 }
 
-/// The local row shapes a cluster-deleted report may reclaim: a
+/// The original row shapes a cluster-deleted report may reclaim: a
 /// stopped rootfs, a suspended wake-cache copy, a failed cross-node restore's retained
 /// `restoring` row (identified by any persisted `failure_reason`; a
 /// whitespace-only reason is treated as no marker, matching sbx-manager),
 /// or a `suspending` row whose teardown suspend had its durable backup
 /// permanently refused, or a quarantined row retained for a deleted sandbox.
 ///
-/// The `suspending` shape matches one exact reason rather than "any
-/// failure", because that is the only `suspending` failure that ends the
-/// row's own publication path for good. Other reasons sit on suspends
-/// recovery can still finish, and offering them would spend eviction
-/// budget and back-off slots on ids sbx-manager is bound to refuse.
+/// The opt-in also offers additional states, including suspends without the
+/// terminal refusal marker. The manager requires the relevant operation
+/// window to have expired before claiming those rows.
 pub(super) fn local_row_is_cluster_deleted_reclaimable(
     state: &SandboxInfo,
     irrelevant_local_sandbox_eviction_enabled: bool,

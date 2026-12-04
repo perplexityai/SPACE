@@ -1206,29 +1206,32 @@ impl SandboxManagerService {
                 ));
             }
         };
-        let quiescent_since_secs = crate::db::timestamps::EpochSeconds::parse(quiescence_since)
-            .map_err(|_| {
+        let parse_clock = |column: &str, value: &str| {
+            crate::db::timestamps::EpochSeconds::parse(value).map_err(|_| {
                 Status::failed_precondition(format!(
-                    "sandbox {sandbox_id} has malformed {quiescence_column} \
-                     {quiescence_since:?}; operator repair required"
+                    "sandbox {sandbox_id} has malformed {column} {value:?}; operator repair required"
                 ))
-            })?;
-        let mut last_change = quiescent_since_secs.unsigned();
+            })
+        };
+        let mut last_change = parse_clock(quiescence_column, quiescence_since)?.unsigned();
         let shape_min_age = match &claim {
             EvictionClaim::ClusterAbsent(witness) => {
-                if last_change == 0 {
+                let entered =
+                    parse_clock("state_changed_at", &witness.state_changed_at)?.unsigned();
+                if last_change == 0 || entered == 0 {
                     return Err(Status::failed_precondition(
                         "sandbox has no quiescence timestamp",
                     ));
                 }
+                last_change = last_change.max(entered);
                 if let Some(reused_at) = witness.requested_id_reuse_at.as_deref() {
-                    let reuse_secs = crate::db::timestamps::EpochSeconds::parse(reused_at)
-                        .map_err(|_| {
-                            Status::failed_precondition(
-                                "sandbox has malformed requested-id reuse timestamp",
-                            )
-                        })?;
-                    last_change = last_change.max(reuse_secs.unsigned());
+                    let reuse_secs = parse_clock("requested_id_reuse_at", reused_at)?.unsigned();
+                    if reuse_secs == 0 {
+                        return Err(Status::failed_precondition(
+                            "sandbox has an invalid requested-id reuse timestamp",
+                        ));
+                    }
+                    last_change = last_change.max(reuse_secs);
                 }
                 match witness.state {
                     SandboxState::Created => CREATED_EVICTION_MIN_AGE,
