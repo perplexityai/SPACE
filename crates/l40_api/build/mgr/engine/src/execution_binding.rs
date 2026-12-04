@@ -45,7 +45,7 @@ pub enum BuildExecutionBindingError {
         runtime: pplx_space_execution_spec::RuntimeKind,
         guest: pplx_space_execution_spec::GuestPlatform,
     },
-    #[error("recipe kernel pin differs from the resolved environment")]
+    #[error("pinned guest kernel differs from the resolved environment")]
     KernelPin,
     #[error("cannot read template metadata {path}: {source}")]
     Read {
@@ -85,17 +85,39 @@ impl BuildExecutionBinding {
         execution: &ExecutionMetadata,
     ) -> Result<Option<Self>, BuildExecutionBindingError> {
         if let Some(reference) = reference {
-            let binding = Self::resolve(Some(reference)).await?;
-            binding.definition.check_cold_boot_source(execution)?;
+            reject_foreign_catalog_kernel(reference, execution)?;
+            let binding = Self::resolve_with_boot_component(
+                Some(reference),
+                source_boot_component(reference, execution),
+            )
+            .await?;
+            binding.check_base_source(execution)?;
             return Ok(Some(binding));
         }
         let Some(reference) = execution.environment() else {
             return Ok(None);
         };
         let request = pplx_space_node_mgr_client::proto::resolve_execution_environment_request::Compatible::ColdBootSource(execution.into());
-        let binding = Self::resolve_compatible(request, reference).await?;
-        binding.definition.check_cold_boot_source(execution)?;
+        let binding = Self::resolve_compatible(
+            request,
+            reference,
+            source_boot_component(reference, execution),
+        )
+        .await?;
+        binding.check_base_source(execution)?;
         Ok(Some(binding))
+    }
+
+    fn check_base_source(
+        &self,
+        source: &ExecutionMetadata,
+    ) -> Result<(), BuildExecutionBindingError> {
+        let expected = self.definition.cold_boot_execution(source)?;
+        reject_foreign_catalog_kernel(self.reference(), &expected)?;
+        if !boot_components_match(&self.execution, &expected) {
+            return Err(BuildExecutionBindingError::KernelPin);
+        }
+        Ok(())
     }
 
     pub(super) async fn for_scratch(
@@ -110,9 +132,26 @@ impl BuildExecutionBinding {
         {
             return Ok(None);
         }
-        let binding = Self::resolve(reference).await?;
+        let boot_component = pin.map(pin_boot_component).transpose()?;
+        let binding = Self::resolve_with_boot_component(reference, boot_component.as_ref()).await?;
+        binding.check_scratch_pin(pin)?;
         binding.check_scratch_requirements(architecture)?;
         Ok(Some(binding))
+    }
+
+    fn check_scratch_pin(
+        &self,
+        pin: Option<&super::GuestKernelPin>,
+    ) -> Result<(), BuildExecutionBindingError> {
+        if let Some(pin) = pin
+            && self.execution.components().first().is_none_or(|component| {
+                component.version.as_ref() != Some(&pin.version)
+                    || component.digest != Some(pin.digest)
+            })
+        {
+            return Err(BuildExecutionBindingError::KernelPin);
+        }
+        Ok(())
     }
 
     fn check_scratch_requirements(
@@ -142,6 +181,7 @@ impl BuildExecutionBinding {
     async fn resolve_compatible(
         request: pplx_space_node_mgr_client::proto::resolve_execution_environment_request::Compatible,
         fallback_reference: EnvironmentReference,
+        fallback_boot_component: Option<&pplx_space_execution_spec::ArtifactComponentMetadata>,
     ) -> Result<Self, BuildExecutionBindingError> {
         use pplx_space_node_mgr_client::environment_selection::{SelectionResponseError, decode};
         tokio::time::timeout(std::time::Duration::from_secs(30), async {
@@ -168,11 +208,15 @@ impl BuildExecutionBinding {
                             definition_schema_version: DEFINITION_SCHEMA,
                             reference: Some(fallback_reference.to_string()),
                             compatible: None,
-                            boot_component: None,
+                            boot_component: fallback_boot_component.map(Into::into),
                         })
                         .await?
                         .into_inner();
-                    Self::from_response(Some(fallback_reference), response)
+                    Self::from_response_with_boot(
+                        Some(fallback_reference),
+                        fallback_boot_component,
+                        response,
+                    )
                 }
                 Err(error) => Err(error.into()),
             }
@@ -181,8 +225,9 @@ impl BuildExecutionBinding {
     }
 
     /// Resolve within 30 seconds, including connection setup.
-    pub(super) async fn resolve(
+    async fn resolve_with_boot_component(
         reference: Option<EnvironmentReference>,
+        boot_component: Option<&pplx_space_execution_spec::ArtifactComponentMetadata>,
     ) -> Result<Self, BuildExecutionBindingError> {
         let response = tokio::time::timeout(std::time::Duration::from_secs(30), async {
             let mut node = pplx_space_node_mgr_client::connect().await?;
@@ -191,19 +236,27 @@ impl BuildExecutionBinding {
                     definition_schema_version: DEFINITION_SCHEMA,
                     compatible: None,
                     reference: reference.map(|value| value.to_string()),
-                    // Scratch builds resolve only stock environment kernels; custom recipe pins stay unbound in for_scratch.
-                    boot_component: None,
+                    boot_component: boot_component.map(Into::into),
                 })
                 .await?
                 .into_inner(),
             )
         })
         .await??;
-        Self::from_response(reference, response)
+        Self::from_response_with_boot(reference, boot_component, response)
     }
 
+    #[cfg(test)]
     fn from_response(
         reference: Option<EnvironmentReference>,
+        response: ResolveExecutionEnvironmentResponse,
+    ) -> Result<Self, BuildExecutionBindingError> {
+        Self::from_response_with_boot(reference, None, response)
+    }
+
+    fn from_response_with_boot(
+        reference: Option<EnvironmentReference>,
+        boot_component: Option<&pplx_space_execution_spec::ArtifactComponentMetadata>,
         response: ResolveExecutionEnvironmentResponse,
     ) -> Result<Self, BuildExecutionBindingError> {
         let definition = EnvironmentDefinition::try_from(
@@ -227,7 +280,17 @@ impl BuildExecutionBinding {
                 "verified environment reference",
             ));
         }
-        let execution = Self::bind_stock_execution(&definition, execution)?;
+        let execution = definition.bind_execution(execution)?;
+        reject_foreign_catalog_kernel(definition.reference(), &execution)?;
+        let expected = match boot_component {
+            Some(component) => definition.execution_requirements_with_boot_component(component)?,
+            None => definition
+                .execution_requirements()
+                .map_err(|_| EnvironmentBindingError::BootComponents)?,
+        };
+        if !boot_components_match(&execution, &expected) {
+            return Err(BuildExecutionBindingError::KernelPin);
+        }
         Ok(Self {
             definition,
             execution,
@@ -238,15 +301,11 @@ impl BuildExecutionBinding {
         &self,
         execution: ExecutionMetadata,
     ) -> Result<ExecutionMetadata, BuildExecutionBindingError> {
-        Self::bind_stock_execution(&self.definition, execution)
-    }
-
-    fn bind_stock_execution(
-        definition: &EnvironmentDefinition,
-        execution: ExecutionMetadata,
-    ) -> Result<ExecutionMetadata, BuildExecutionBindingError> {
-        let bound = definition.bind_execution(execution)?;
-        definition.check_cold_boot_source(&bound)?;
+        let bound = self.definition.bind_execution(execution)?;
+        reject_foreign_catalog_kernel(self.reference(), &bound)?;
+        if !boot_components_match(&bound, &self.execution) {
+            return Err(BuildExecutionBindingError::KernelPin);
+        }
         Ok(bound)
     }
 
@@ -306,8 +365,24 @@ impl BuildExecutionBinding {
         {
             return Err(BuildExecutionBindingError::ScratchProfile);
         }
-        let kernel = boot.component();
-        if pin.is_some_and(|pin| pin.version != kernel.version || pin.digest != kernel.digest) {
+        let stock = boot.component();
+        let (version, digest) = match self.execution.components() {
+            [component]
+                if component.kind == pplx_space_execution_spec::ArtifactComponentKind::Kernel =>
+            {
+                let (Some(version), Some(digest)) = (&component.version, component.digest) else {
+                    return Err(BuildExecutionBindingError::ScratchProfile);
+                };
+                if (version != &stock.version || digest != stock.digest)
+                    && !self.definition.allows_pinned_guest_kernel()
+                {
+                    return Err(BuildExecutionBindingError::KernelPin);
+                }
+                (version, digest)
+            }
+            _ => (&stock.version, stock.digest),
+        };
+        if pin.is_some_and(|pin| &pin.version != version || pin.digest != digest) {
             return Err(BuildExecutionBindingError::KernelPin);
         }
         // Values are resolved observations, never inherited selector ENV values.
@@ -325,8 +400,8 @@ impl BuildExecutionBinding {
             state_format.as_ref().map_or("", |s| s.version.as_str()),
         );
         command.env("SPACE_SEED_KERNEL_FORMAT", boot.format().as_str());
-        command.env("SPACE_SEED_KERNEL_VERSION", kernel.version.as_str());
-        command.env("SPACE_SEED_KERNEL_DIGEST", kernel.digest.to_string());
+        command.env("SPACE_SEED_KERNEL_VERSION", version.as_str());
+        command.env("SPACE_SEED_KERNEL_DIGEST", digest.to_string());
         Ok(())
     }
 
@@ -399,6 +474,83 @@ pub(super) fn read_metadata(path: &Path) -> Result<TemplateMetadata, BuildExecut
         source,
     })?;
     Ok(serde_json::from_slice(&bytes)?)
+}
+
+fn boot_components_match(actual: &ExecutionMetadata, expected: &ExecutionMetadata) -> bool {
+    actual.components().len() == expected.components().len()
+        && actual
+            .components()
+            .iter()
+            .zip(expected.components())
+            .all(|(actual, expected)| {
+                actual.kind == expected.kind
+                    && actual.digest == expected.digest
+                    && actual.role == expected.role
+            })
+}
+
+fn reject_foreign_catalog_kernel(
+    reference: EnvironmentReference,
+    source: &ExecutionMetadata,
+) -> Result<(), BuildExecutionBindingError> {
+    if let Ok(catalog) =
+        pplx_space_execution_catalog::catalog::CompiledEnvironment::cached_for_architecture(
+            source.guest().architecture,
+        )
+        && let Some(entry) = catalog
+            .iter()
+            .find(|entry| entry.definition().reference() == reference)
+    {
+        entry.cold_boot_execution(source)?;
+    }
+    Ok(())
+}
+
+fn source_boot_component(
+    target: EnvironmentReference,
+    execution: &ExecutionMetadata,
+) -> Option<&pplx_space_execution_spec::ArtifactComponentMetadata> {
+    let [component] = execution.components() else {
+        return None;
+    };
+    if component.kind != pplx_space_execution_spec::ArtifactComponentKind::Kernel {
+        return None;
+    }
+    let reference = execution.environment().unwrap_or(target);
+    if let Some(digest) = component.digest
+        && let Ok(catalog) =
+            pplx_space_execution_catalog::catalog::CompiledEnvironment::cached_for_architecture(
+                execution.guest().architecture,
+            )
+        && catalog.iter().any(|entry| {
+            entry.definition().reference() == reference
+                && entry.kernel().is_some_and(|kernel| kernel.sha256 == digest)
+        })
+    {
+        return None;
+    }
+    Some(component)
+}
+
+fn pin_boot_component(
+    pin: &super::GuestKernelPin,
+) -> Result<pplx_space_execution_spec::ArtifactComponentMetadata, BuildExecutionBindingError> {
+    use pplx_space_execution_spec::{
+        ArtifactComponentKind, ArtifactComponentMetadata, BootProfile,
+    };
+    Ok(ArtifactComponentMetadata {
+        kind: ArtifactComponentKind::Kernel,
+        role: Some(
+            BootProfile::LINUX_DIRECT_ROLE
+                .parse()
+                .map_err(|_| BuildExecutionBindingError::ScratchProfile)?,
+        ),
+        version: Some(pin.version.clone()),
+        digest: Some(pin.digest),
+        // Leave format unset so the target environment supplies its own boot
+        // image format (`vmlinux` on x86_64, `linux-image` on ARM64).
+        format: None,
+    })
 }
 
 #[cfg(test)]

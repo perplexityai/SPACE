@@ -255,6 +255,23 @@ fn external_custom_guest_kernel_stages_deterministically_for_e1_without_imperson
     assert!(pending.check_files_unchanged());
     put(root, &added_dir.join(KERNEL_IMAGE), &binary(0x7c));
     assert!(!pending.check_files_unchanged() && discover(&fx.store).check_files_unchanged());
+    let (r_path, r_b1, r_b2) = (
+        k.join("6.1.155-race").join(KERNEL_IMAGE),
+        binary(0x5d),
+        vec![0x5e; 3072],
+    );
+    put(root, &r_path, &r_b1);
+    let raced = RuntimeInventory::discover_with_store_hook(&fx.store, &init, &v, &a, &k, || {
+        std::fs::remove_file(&r_path).unwrap();
+        put(root, &r_path, &r_b2);
+    })
+    .unwrap();
+    assert!(raced.custom_kernels[&sha256(&r_b1)].is_err() && !raced.check_files_unchanged());
+    let settled = discover(&fx.store);
+    assert!(
+        resolve(&settled, &bind_e1(Some("6.1.155-race"), sha256(&r_b2))).is_ok()
+            && settled.check_files_unchanged()
+    );
     let (t_src, t_dig) = (binary(0x98), sha256(&binary(0x98)));
     let (t_rel, t_cached) = (k.join("6.1.155-t/vmlinux.bin"), cpath("6.1.155-t", t_dig));
     put(root, &t_rel, &t_src);
@@ -264,6 +281,18 @@ fn external_custom_guest_kernel_stages_deterministically_for_e1_without_imperson
         .store
         .compute_custom_kernel_verity(&t_cached, t_src_s, t_dig);
     assert!(matches!(t_res, Err(Verify(VerifyError::Mismatch { .. }))));
+    std::fs::remove_dir_all(t_rel.parent().unwrap()).unwrap();
+    let bad_dir = discover(&fx.store);
+    let bad_err = resolve(&bad_dir, &bind_e1(Some("6.1.155-t"), t_dig)).unwrap_err();
+    assert!(
+        is_unavail(Err(bad_err))
+            && !resolve(&bad_dir, &bind_e1(Some("6.1.155-t"), t_dig))
+                .unwrap_err()
+                .is_transient()
+            && bad_dir.retry_after.is_none()
+            && bad_dir.check_files_unchanged()
+    );
+    put(root, &t_rel, &t_src);
     assert!(!discover(&fx.store).unavailable.is_empty());
     std::fs::remove_dir_all(t_cached.parent().unwrap()).unwrap();
     let with_tampered = discover(&fx.store);
