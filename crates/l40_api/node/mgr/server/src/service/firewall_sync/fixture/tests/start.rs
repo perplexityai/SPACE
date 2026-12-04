@@ -404,7 +404,8 @@ async fn an_uncertain_start_refuses_only_itself() {
 /// install end and waits for its work.
 async fn dropped_during_install(bound: &Bound, lease: &SlotInfo) {
     let (entered, release) = gate(&bound.host.installed);
-    let (service, leased, link) = (bound.service.clone(), lease.clone(), bound.host.link(0));
+    let link = bound.host.link(lease.slot);
+    let (service, leased) = (bound.service.clone(), lease.clone());
     let starting = tokio::spawn(async move { start(&service, &leased, &link).await });
     bounded(entered).await.unwrap();
     starting.abort();
@@ -423,7 +424,7 @@ async fn a_start_remembers_a_refused_install() {
     use crate::slot_pool::firewall_rules::tests::REFUSAL;
     let bound = bind_all(None, Some(12)).await;
     let lease = pooled(&bound.service).await;
-    // A reset left the leased slot blank, as nft might then refuse.
+    // Blanks the leased slot, as a reset does, under `fault`.
     let blank = |fault| {
         bound
             .host
@@ -440,8 +441,10 @@ async fn a_start_remembers_a_refused_install() {
     let census = async |round| {
         let round = bounded(sync.observe(pool, 12, round).unwrap()).await;
         let slots = &round.answer.as_ref().unwrap().slots;
-        let outcomes: Vec<_> = slots.iter().map(|slot| slot.outcome.clone()).collect();
-        outcomes
+        slots
+            .iter()
+            .map(|slot| slot.outcome.clone())
+            .collect::<Vec<_>>()
     };
     let refused = SlotOutcome::Failed(Failure::InstallRefused {
         error: REFUSAL.into(),
