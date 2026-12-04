@@ -508,11 +508,12 @@ edge_table! {
     /// `claim_deleted_suspended_sandbox_for_eviction`,
     /// `claim_stale_upgrade_copy_for_eviction`,
     /// `claim_failed_restoring_sandbox_for_eviction`,
+    /// `claim_cluster_absent_sandbox_for_eviction`,
     /// `claim_teardown_suspend_failed_sandbox_for_eviction`,
     /// `claim_retired_teardown_execution_for_release` and
     /// `claim_quarantined_sandbox_for_eviction`.
     EVICTION_CLAIM: Request,
-        of(&[Stopped, Suspended, Restoring, Suspending, Quarantined]) => Deleting;
+        of(&[Created, Started, Stopping, Stopped, Paused, Suspended, Restoring, Suspending, Quarantined, Failed]) => Deleting;
 
     // Cleanup completion: the cleanup that owned the row ends, and the row
     // settles its intent's target.

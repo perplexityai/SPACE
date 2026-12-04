@@ -378,6 +378,94 @@ pub fn claim_stopped_sandbox_for_eviction(
     Ok(changed == 1)
 }
 
+/// Record adoption of a requested id without claiming the lifecycle changed.
+/// Older cluster-deleted claims also witness `updated_at`; new claims on
+/// resident rows cannot rely on that clock because their live loops touch it.
+pub fn record_requested_id_reuse(
+    conn: &Connection,
+    id: &str,
+    expected_state: SandboxState,
+) -> Result<bool> {
+    Ok(conn.execute(
+        sql!(
+            "UPDATE sandboxes SET updated_at = ?1, requested_id_reuse_at = ?1
+              WHERE id = ?2 AND unowned_state = ?3"
+        ),
+        params![now()?, id, expected_state.as_str()],
+    )? == 1)
+}
+
+/// The last successful requested-id Create that reused this row, if any.
+pub(crate) fn requested_id_reuse_at(conn: &Connection, id: &str) -> Result<Option<String>> {
+    conn.query_row(
+        sql!("SELECT requested_id_reuse_at FROM sandboxes WHERE id = ?1"),
+        params![id],
+        |row| row.get(0),
+    )
+}
+
+/// The local identity for an opt-in cluster-absent eviction. The caller
+/// checks age, owner and pool status while reading the row and its witnesses.
+#[derive(Clone, Debug)]
+pub struct ClusterAbsentEvictionWitness {
+    pub state: SandboxState,
+    pub state_changed_at: String,
+    pub requested_id_reuse_at: Option<String>,
+    pub updated_at: Option<String>,
+    pub node_execution_id: Option<SandboxActivationAttemptId>,
+    pub execution_generation: Option<ExecutionGeneration>,
+    pub pid: Option<u32>,
+    pub current_local_artifact_id: Option<LocalArtifactId>,
+    pub failure_reason: Option<String>,
+    pub owner: SandboxOwner,
+}
+
+/// Claim precisely the observed local episode. No clock that a live resident
+/// loop refreshes is required for a resident or stuck Stopping row.
+pub fn claim_cluster_absent_sandbox_for_eviction(
+    conn: &Connection,
+    id: &str,
+    witness: &ClusterAbsentEvictionWitness,
+) -> Result<bool> {
+    if !witness.owner.is_platform_user() {
+        return Ok(false);
+    }
+    let tx = immediate_transaction(conn)?;
+    let changed = tx.execute(
+        sql!("UPDATE sandboxes
+              SET state = 'deleting', state_changed_at = ?1, updated_at = ?1,
+                  restore_origin = NULL, restore_phase = NULL, restore_storage_uri = NULL
+              WHERE id = ?2 AND unowned_state = ?3
+                AND unowned_state IN ('created','stopping','restoring','started','paused','suspending','failed')
+                AND state_changed_at = ?4 AND requested_id_reuse_at IS ?5
+                AND (?6 IS NULL OR updated_at = ?6)
+                AND node_execution_id IS ?7 AND space_api_route_execution_generation IS ?8
+                AND pid IS ?9 AND failure_reason IS ?10 AND user = ?11
+                AND pool_template IS NULL
+                AND current_local_artifact_id IS ?12
+                AND (unowned_state != 'restoring' OR current_local_artifact_id IS NULL)"),
+        params![
+            now()?,
+            id,
+            witness.state.as_str(),
+            witness.state_changed_at,
+            witness.requested_id_reuse_at,
+            witness.updated_at,
+            witness.node_execution_id.map(|id| id.to_string()),
+            witness.execution_generation.map(i64::from),
+            witness.pid,
+            witness.failure_reason,
+            witness.owner.to_string(),
+            witness.current_local_artifact_id.map(|id| id.to_string()),
+        ],
+    )?;
+    if changed == 1 {
+        teardown_jobs::fail_active(&tx, id, TeardownSuspendFailure::Deleting)?;
+    }
+    tx.commit()?;
+    Ok(changed == 1)
+}
+
 /// Claim a `suspending` row whose teardown suspend is terminally stuck, for
 /// the cluster-deleted eviction.
 ///

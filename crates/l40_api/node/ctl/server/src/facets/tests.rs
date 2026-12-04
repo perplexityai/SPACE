@@ -140,8 +140,8 @@ fn cluster_deleted_evict_selects_suspended_and_quarantined_but_not_started_or_ab
         local_state(present_quarantined_id, "quarantined"),
     ]);
 
-    let candidates =
-        select_cluster_deleted_evict_candidates(&deleted, &local_states, 25, |_| false);
+    let (candidates, _) =
+        select_cluster_deleted_evict_candidates(&deleted, &local_states, 25, false, |_| false);
 
     assert_eq!(candidates, vec![suspended_id, quarantined_id, stopped_id]);
 }
@@ -188,8 +188,8 @@ fn cluster_deleted_evict_selects_failed_restoring_but_not_live_restoring() {
         (failed_state_id.to_string(), failed_state),
     ]);
 
-    let candidates =
-        select_cluster_deleted_evict_candidates(&deleted, &local_states, 25, |_| false);
+    let (candidates, _) =
+        select_cluster_deleted_evict_candidates(&deleted, &local_states, 25, false, |_| false);
 
     assert_eq!(candidates, vec![failed_restoring_id]);
 }
@@ -223,8 +223,8 @@ fn cluster_deleted_evict_selects_terminal_teardown_suspend_but_not_a_publishable
         (other_failure_id.to_string(), other_failure),
     ]);
 
-    let candidates =
-        select_cluster_deleted_evict_candidates(&deleted, &local_states, 25, |_| false);
+    let (candidates, _) =
+        select_cluster_deleted_evict_candidates(&deleted, &local_states, 25, false, |_| false);
 
     assert_eq!(candidates, vec![terminal_id]);
 }
@@ -266,8 +266,8 @@ fn cluster_deleted_evict_requires_platform_owner_and_no_pool() {
         (pool_id.to_string(), pool_state),
     ]);
 
-    let candidates =
-        select_cluster_deleted_evict_candidates(&deleted, &local_states, 25, |_| false);
+    let (candidates, _) =
+        select_cluster_deleted_evict_candidates(&deleted, &local_states, 25, false, |_| false);
 
     assert_eq!(candidates, vec![platform_id]);
 }
@@ -284,7 +284,8 @@ fn cluster_deleted_evict_is_oldest_first_and_windowed() {
         local_state(newer_id, "suspended"),
     ]);
 
-    let candidates = select_cluster_deleted_evict_candidates(&deleted, &local_states, 1, |_| false);
+    let (candidates, _) =
+        select_cluster_deleted_evict_candidates(&deleted, &local_states, 1, false, |_| false);
 
     assert_eq!(candidates, vec![older_id]);
 }
@@ -302,8 +303,8 @@ fn cluster_deleted_evict_rotates_past_backed_off_candidates() {
         local_state(drainable, "suspended"),
     ]);
 
-    let candidates =
-        select_cluster_deleted_evict_candidates(&deleted, &local_states, 1, |sandbox_id| {
+    let (candidates, _) =
+        select_cluster_deleted_evict_candidates(&deleted, &local_states, 1, false, |sandbox_id| {
             sandbox_id == stuck_oldest
         });
 

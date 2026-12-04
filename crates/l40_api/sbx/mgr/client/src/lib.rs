@@ -1,6 +1,10 @@
 pub mod environment;
 use std::path::Path;
 
+/// A cluster-deleted eviction was refused because its opt-in shape is disabled.
+pub const IRRELEVANT_LOCAL_EVICTION_DISABLED_METADATA: &str =
+    "space-irrelevant-local-eviction-disabled";
+
 use pplx_space_common_grpc::{
     GrpcClientTrace, trace_grpc_client_transport as wrap_grpc_client_channel,
 };

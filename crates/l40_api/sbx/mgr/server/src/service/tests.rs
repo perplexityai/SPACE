@@ -8071,7 +8071,7 @@ pub(crate) mod service_tests {
             &service,
             &sandbox_id,
             SandboxState::Started,
-            "not suspended",
+            "irrelevant local sandbox eviction is disabled",
         )
         .await;
     }
@@ -8091,7 +8091,7 @@ pub(crate) mod service_tests {
             &service,
             &sandbox_id,
             SandboxState::Restoring,
-            "no persisted staging failure",
+            "irrelevant local sandbox eviction is disabled",
         )
         .await;
     }
@@ -8113,7 +8113,7 @@ pub(crate) mod service_tests {
             &service,
             &sandbox_id,
             SandboxState::Restoring,
-            "no persisted staging failure",
+            "irrelevant local sandbox eviction is disabled",
         )
         .await;
     }
@@ -8895,7 +8895,7 @@ pub(crate) mod service_tests {
                 &service,
                 &sandbox_id_string,
                 SandboxState::Suspending,
-                "no permanently refused teardown backup",
+                "irrelevant local sandbox eviction is disabled",
             )
             .await;
             assert!(

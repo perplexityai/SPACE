@@ -884,14 +884,17 @@ pub(crate) fn emit_eviction_event(
 pub(crate) fn report_eviction_outcome(
     sandbox_id: &str,
     reason: EvictReason,
+    from: crate::state::SandboxState,
     details: pplx_space_events::SandboxEventDetails,
     result: &Result<(), tonic::Status>,
     failure_message: &'static str,
 ) {
-    let details = details.reason(reason.as_str());
+    let details = details
+        .with_from_state(from.as_str())
+        .reason(reason.as_str());
     match result {
         Ok(()) => {
-            crate::metrics::sandbox_eviction::evicted(reason.as_str());
+            crate::metrics::sandbox_eviction::evicted(reason.as_str(), from);
             emit_eviction_event(
                 sandbox_id,
                 pplx_space_events::SandboxEventType::LocalEvictionCompleted,
@@ -1665,7 +1668,10 @@ async fn evict_tick(
                 report.evicted += 1;
                 report.logical_bytes_freed = report.logical_bytes_freed.saturating_add(bytes);
                 let age_secs = now.saturating_sub(idle_witness_secs);
-                crate::metrics::sandbox_eviction::evicted(reason.as_str());
+                crate::metrics::sandbox_eviction::evicted(
+                    reason.as_str(),
+                    crate::state::SandboxState::Suspended,
+                );
                 crate::metrics::sandbox_eviction::evicted_age_secs(age_secs);
                 if let Some((suspended_at_secs, proof)) = suspend_age {
                     crate::metrics::sandbox_eviction::evicted_suspend_age_secs(
