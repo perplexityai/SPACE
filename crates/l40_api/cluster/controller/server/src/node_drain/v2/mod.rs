@@ -105,16 +105,11 @@
 //!    stored report is finished (nothing pending, nothing blocked, every
 //!    evacuation recorded: `StoredV2Report::finished`, the one rule), the
 //!    node moves to `drained`.
-//! 4. **Drained**: no sandbox-row write, and the node isn't called. Every
-//!    suspended row still naming the node that the terminate would
-//!    release (its snapshot durable, no restore or activation of it in
-//!    flight) is added to `evacuated_total` (a v2 drain never moves a
-//!    stopped sandbox, so none is counted), a `drain_status` write only,
-//!    which re-checks the phase instead of locking the row: the node evicts
-//!    a durable copy on its own, so one it evicted before a report named it
-//!    evacuated is counted too. A tick whose cordon and count succeed has
-//!    nothing to report, and clears an earlier failure; why a terminate
-//!    returned the node here stays until the next `:terminate` or
+//! 4. **Drained**: the cordon is converged, nothing else: no sandbox-row
+//!    or `drain_status` write, and the node isn't called. What the node
+//!    still holds is the terminate's fresh call to say. A tick whose cordon
+//!    converges has nothing to report, and clears an earlier failure; why a
+//!    terminate returned the node here stays until the next `:terminate` or
 //!    `:undrain`, through the tick's own failures (a paced warning then
 //!    says what failed), unless the loop finds the node's machine
 //!    terminated and waits on it. The report gauges keep the refused
@@ -199,7 +194,6 @@ use pplx_space_accounts::NodeId;
 use pplx_space_aws_client::autoscaling::LifecycleState;
 use pplx_space_k8s_node_id::Ec2InstanceId;
 use pplx_space_node_registration_store::drain_v2::StoredV2Report;
-use pplx_space_sandbox_model::SandboxId;
 use pplx_space_sbx_mgr_client::proto::{
     DrainEvacuated, DrainNodeRequest, DrainNodeResponse, drain_node_request,
 };
@@ -207,8 +201,8 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use cleanup::{
-    DispatchBackoff, NOT_AWS_TERMINATOR, TERMINATE_REFUSED, after_return, count_drained, fence,
-    let_go, return_drained, terminated_or_dispatch,
+    DispatchBackoff, NOT_AWS_TERMINATOR, TERMINATE_REFUSED, after_return, fence, let_go,
+    return_drained, terminated_or_dispatch,
 };
 pub use cleanup::{Fence, TerminatedDelete};
 use step::{OutstandingRows, step};
@@ -891,17 +885,6 @@ pub trait DrainV2Sink: Send + Sync + 'static {
         generation: u64,
         status: Option<&str>,
     ) -> impl std::future::Future<Output = Result<bool, String>> + Send;
-    /// Add every row still naming the `drained` node under `generation`
-    /// that the terminate would release to its drain's `evacuated_total`
-    /// (`pplx_space_sandbox_store::drain_terminate::releasable_suspended_rows_naming`),
-    /// with no row lock: the write re-checks that the row is still that
-    /// generation's `drained` node. A `drain_status` write only, no sandbox
-    /// row. The ids it found.
-    fn count_drained_evacuations(
-        &self,
-        node_id: NodeId,
-        generation: u64,
-    ) -> impl std::future::Future<Output = Result<Vec<SandboxId>, String>> + Send;
     /// The terminate transaction, under the node's row lock: re-check the
     /// generation's unfenced `terminating` node, release its durable
     /// suspended rows and count them in `evacuated_total`, require that

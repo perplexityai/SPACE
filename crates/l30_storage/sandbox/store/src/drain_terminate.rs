@@ -18,9 +18,7 @@
 //! never evacuates, are among them. A released suspended row keeps its
 //! lifecycle, is placed nowhere, and its next wake restores it on any node.
 //! A v2 drain never moves a stopped sandbox: nothing here writes a stopped
-//! row, and one that still names the node holds it. The drained tick counts
-//! as evacuated exactly the rows the release would take
-//! ([`releasable_suspended_rows_naming`]).
+//! row, and one that still names the node holds it.
 //!
 //! Earlier, while the node drains, [`evacuation_verdict`] answers whether a
 //! sandbox the node reported evacuated still needs it.
@@ -341,8 +339,7 @@ fn activation_owner() -> &'static str {
 /// drain's source-release test), its restore isn't in flight (no active
 /// execution younger than `ttl_param` seconds) and its activation isn't
 /// either (no active execution whose activation attempt is unexpired). The
-/// release's candidate read, its guarded update and the drained tick's count
-/// all ask it, so the count never counts a row the release skips.
+/// release's candidate read and its guarded update both ask it.
 fn releasable_suspended(ttl_param: &str) -> String {
     let ownership = |predicate: &str| {
         format!(
@@ -443,14 +440,11 @@ where
     Ok(released)
 }
 
-/// The rows the drained tick of a v2 drain counts evacuated from
-/// `node_id`, by id: the rows naming it, active or target, that the
-/// terminate's release would take ([`releasable_suspended`] under
-/// `execution_ownership_ttl_secs`), which are also the release's
-/// candidates ([`release_durable_suspended`]). A v2 drain never moves a
-/// stopped sandbox, so no stopped row is counted. A read: it takes no lock
-/// and writes nothing.
-pub async fn releasable_suspended_rows_naming(
+/// The release's candidates ([`release_durable_suspended`]) on `node_id`,
+/// by id: the rows naming it, active or target, that are releasable
+/// ([`releasable_suspended`] under `execution_ownership_ttl_secs`). A read:
+/// it takes no lock and writes nothing.
+async fn releasable_suspended_rows_naming(
     executor: impl Executor<'_>,
     node_id: NodeId,
     execution_ownership_ttl_secs: i64,

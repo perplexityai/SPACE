@@ -411,13 +411,12 @@ fn report_pending(pending: &[&str]) -> StoredV2Report {
     }
 }
 
-/// The drained tick adds the durable rows it finds to `evacuated_total`,
-/// keeping those a report recorded, sorted and without repeats, and keeps
-/// the rest of the status; adding only ids the set holds writes nothing,
-/// and under another generation, or in another phase than the one asked
-/// for, it adds nothing.
+/// Adding rows to `evacuated_total` keeps those a report recorded, sorted
+/// and without repeats, and keeps the rest of the status; adding only ids
+/// the set holds writes nothing, and under another generation, or in
+/// another phase than the one asked for, it adds nothing.
 #[tokio::test(flavor = "current_thread")]
-async fn the_drained_tick_adds_to_the_evacuated_set_once() -> TestDbResult<()> {
+async fn adding_to_the_evacuated_set_writes_once() -> TestDbResult<()> {
     let db = pg_test_db().await?;
     let pool = &db.pool;
     let node_id = node(pool, true).await?;
