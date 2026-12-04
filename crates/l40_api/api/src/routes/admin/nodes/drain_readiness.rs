@@ -27,25 +27,28 @@ use uuid::Uuid;
 /// the evidence that still needs explaining: each list in the node's receipt,
 /// less the sandboxes it lists evacuated on a full capture (their entries and
 /// suspended rows count toward [`EVACUATED_LIMIT`] instead), and the
-/// control-plane references none of those evacuations accounts for. More
-/// answers UNKNOWN, naming the count and the limit.
+/// control-plane references to the node beyond one for each of those
+/// evacuations. More answers UNKNOWN, naming the count and the limit.
 ///
-/// What binds both limits is the node's answer: the admin API reads it
-/// through `connect_worker_internal` (`pplx-space-node-api-client`), whose
-/// client sets no decoding limit, so tonic's default of 4 MiB applies, and a
-/// larger answer fails the call (`node_preview_failed`) instead of giving a
-/// verdict. Every list at its limit, with 200 bytes of text in each pending,
-/// finding and blocked entry, encodes to under 4 MiB
-/// (`a_receipt_at_both_limits_fits_one_node_answer`).
+/// What binds both limits is the size of the node's answer. It is decoded
+/// twice at tonic's default limit of 4 MiB: by node-api, forwarding it from
+/// sandbox-manager (`client_from_channel` in `pplx-space-sbx-mgr-client`),
+/// and by the admin API, reading it from node-api (`connect_worker_internal`
+/// in `pplx-space-node-api-client`). Neither client raises the limit, and an
+/// answer over it fails the call (`node_preview_failed`) instead of giving a
+/// verdict. At both limits, with every field of every row and entry set and
+/// 480 bytes of text in each pending, finding and blocked entry, the answer
+/// encodes to under 4 MiB (`a_receipt_at_both_limits_fits_one_node_answer`).
 pub(super) const EVIDENCE_LIMIT: usize = 2048;
 
 /// The per-node bound on sandboxes the node's report lists evacuated on a
 /// full capture. Each is still proven on its own, on its exact capture, so
-/// this bounds the cost of the proof, not what it proves: on the wire about
-/// 125 bytes each (its row and its entry), about 2 MiB at the limit; in
-/// Postgres, each read takes the IDs as one array parameter in the preview's
-/// one read-only snapshot.
-pub(super) const EVACUATED_LIMIT: usize = 16_384;
+/// this bounds the cost of the proof, not what it proves. On the wire each
+/// costs about 126 bytes (its row and its entry), about 1 MiB at the limit,
+/// which leaves the rest of the 4 MiB answer (see [`EVIDENCE_LIMIT`]) for the
+/// lists that carry text. In Postgres, each read takes the IDs as one array
+/// parameter in the preview's one read-only snapshot.
+pub(super) const EVACUATED_LIMIT: usize = 8192;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -611,20 +614,21 @@ pub(super) fn read_node_evidence(
 /// and the limit it exceeds: more than [`EVACUATED_LIMIT`] sandboxes listed
 /// evacuated on a full capture, or more than [`EVIDENCE_LIMIT`] in any list
 /// once each such sandbox's first entry and suspended row are set aside.
-/// Setting them aside changes only the counting: every entry and row is
-/// still checked.
+/// A sandbox is the parsed ID, as everywhere else in the check, so one listed
+/// under several spellings is set aside once. Setting them aside changes
+/// only the counting: every entry and row is still checked.
 fn over_limit(evidence: &DrainPreviewEvidence, report: &DrainReport) -> Option<String> {
-    let evacuated: HashSet<&str> = report
+    let evacuated: HashSet<SandboxId> = report
         .evacuated
         .iter()
-        .filter(|entry| full_capture(entry).is_some())
-        .map(|entry| entry.sandbox_id.as_str())
+        .filter_map(full_capture)
+        .map(|(id, _)| id)
         .collect();
-    let evacuated_rows: HashSet<&str> = evidence
+    let evacuated_rows: HashSet<SandboxId> = evidence
         .rows
         .iter()
         .filter(|row| row.lifecycle == i32::from(SandboxLifecycleState::Suspended))
-        .map(|row| row.sandbox_id.as_str())
+        .filter_map(|row| row.sandbox_id.parse().ok())
         .filter(|id| evacuated.contains(id))
         .collect();
     [
@@ -786,8 +790,9 @@ pub(super) async fn read_postgres(
         node_name,
         &listed,
         i64::try_from(RESTORE_EXECUTION_OWNERSHIP_TTL.as_secs()).unwrap_or(i64::MAX),
-        // A listed evacuation may account for one reference, so overflow
-        // still means more than `EVIDENCE_LIMIT` references none accounts for.
+        // `EVIDENCE_LIMIT` references, plus one for each listed evacuation,
+        // whether or not its sandbox references the node: at most
+        // `EVIDENCE_LIMIT + EVACUATED_LIMIT` rows, each still checked.
         u32::try_from(EVIDENCE_LIMIT + listed.len()).expect("readiness limit fits in u32"),
     )
     .await?;
@@ -1089,7 +1094,7 @@ mod tests {
     use super::*;
     use pplx_space_sbx_mgr_client::proto::{
         DrainBlocked, DrainFinding, DrainOrphanInventoryCoverage, DrainPending, DrainPreviewRow,
-        PreviewDrainNodeResponse,
+        DrainWait, PreviewDrainNodeResponse,
     };
 
     fn evaluate(
@@ -1572,18 +1577,52 @@ mod tests {
         );
     }
 
-    /// What binds both limits: the admin API reads the node's answer through
-    /// a node-api client that sets no decoding limit
-    /// (`pplx_space_node_api_client::connect_worker_internal`), so tonic's
-    /// default of 4 MiB applies. An answer with every list at its limit, and
-    /// 200 bytes of human text in each pending, finding and blocked entry,
-    /// stays inside it.
+    /// A sandbox is set aside by its parsed ID: listed again under another
+    /// spelling of the same ID, it is still one evacuated sandbox, and the
+    /// second entry counts as any second entry does.
+    #[test]
+    fn a_sandbox_listed_under_several_spellings_is_set_aside_once() {
+        let (evidence, mut report) = receipt(EVACUATED_LIMIT, 0, "");
+        let respelled: Vec<DrainEvacuated> = report.evacuated[..=EVIDENCE_LIMIT]
+            .iter()
+            .map(|entry| {
+                let id: SandboxId = entry.sandbox_id.parse().unwrap();
+                DrainEvacuated {
+                    sandbox_id: id.as_uuid().simple().to_string().to_uppercase(),
+                    ..entry.clone()
+                }
+            })
+            .collect();
+        report.evacuated.extend(respelled);
+        assert_eq!(
+            evidence_limits(&evidence, &report),
+            [format!(
+                "{} other evacuated entries, 1 over the evidence limit of {EVIDENCE_LIMIT}",
+                EVIDENCE_LIMIT + 1
+            )]
+        );
+    }
+
+    /// What binds both limits: node-api and the admin API each decode the
+    /// node's answer at tonic's default limit of 4 MiB. An answer with every
+    /// list at its limit, every field of every row and entry set, and 480
+    /// bytes of human text in each pending, finding and blocked entry, stays
+    /// inside it.
     #[test]
     fn a_receipt_at_both_limits_fits_one_node_answer() {
         use prost::Message;
         const TONIC_DEFAULT_DECODE_LIMIT: usize = 4 * 1024 * 1024;
-        let text = "x".repeat(200);
+        let text = "x".repeat(480);
         let (mut evidence, mut report) = receipt(EVACUATED_LIMIT, EVIDENCE_LIMIT, &text);
+        for row in &mut evidence.rows {
+            row.pool_member = true;
+            row.cleanup = SandboxCleanupState::Failed.into();
+        }
+        for entry in &mut report.pending {
+            entry.wait = DrainWait::External.into();
+            entry.running = true;
+            entry.pool_member = true;
+        }
         for _ in 0..EVIDENCE_LIMIT {
             evidence.findings.push(DrainFinding {
                 code: DrainFindingCode::OrphanProcess.into(),

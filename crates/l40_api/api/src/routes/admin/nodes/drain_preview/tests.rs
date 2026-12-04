@@ -2215,6 +2215,60 @@ async fn more_evacuated_sandboxes_than_the_evidence_limit_can_be_clean() -> Test
     Ok(())
 }
 
+/// The control-plane allowance is the evidence limit plus one for each
+/// sandbox listed evacuated on a full capture, whether or not that sandbox
+/// references the node: one listed sandbox the control plane doesn't hold
+/// lets 2,049 references through, and 2,050 trip the limit, naming 2,049.
+#[cfg(feature = "kubernetes")]
+#[tokio::test(flavor = "current_thread")]
+async fn each_listed_evacuation_allows_one_more_reference() -> TestResult {
+    let listed = pins(1);
+    let within = pins(drain_readiness::EVIDENCE_LIMIT + 1);
+    let over = pins(drain_readiness::EVIDENCE_LIMIT + 2);
+    let Some(harness) = admin_router_harness_with(|state| {
+        state.v2_drain_probe = std::sync::Arc::new(ScriptedPreviews(BTreeMap::from([
+            ("within".to_owned(), Ok(evacuated_receipt(&listed, 0))),
+            ("over".to_owned(), Ok(evacuated_receipt(&listed, 0))),
+        ])));
+    })
+    .await?
+    else {
+        return Ok(());
+    };
+    let pool = &harness.db.pool;
+    let mut nodes = Vec::new();
+    for (name, references) in [("within", &within), ("over", &over)] {
+        let node = insert_node(pool, "worker", "k8s", name).await?;
+        heartbeat(pool, node).await?;
+        releasable_pins(pool, node, references).await?;
+        nodes.push(node);
+    }
+    let state = &without_jit(&harness).await?;
+    let preview = |node: NodeId| async move {
+        answer_of(preview_within(state, node, std::time::Duration::from_secs(30)).await).await
+    };
+
+    let (status, body) = preview(nodes[0]).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        reasons(&body)
+            .iter()
+            .all(|&(code, _)| code != "evidence_limit"),
+        "{body}"
+    );
+
+    let (status, body) = preview(nodes[1]).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["verdict"], "unknown", "{body}");
+    assert_eq!(reasons(&body), [("evidence_limit", "postgres")], "{body}");
+    assert_eq!(
+        body["reasons"][0]["detail"],
+        "more than 2049 control-plane references to the node: the evidence limit of 2048 and \
+         one for each of the 1 listed evacuations"
+    );
+    Ok(())
+}
+
 /// The preview of a node whose receipt is [`evacuated_receipt`] of `pins`
 /// and `pending`, with each of `pins` releasable in the control plane, or
 /// `None` without a test database.
