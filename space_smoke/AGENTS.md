@@ -82,6 +82,12 @@ Postgres rows:
 - `node_k8s.instance_id` set to an instance the Node does not name
   (`set_node_recorded_instance`): only an older registration writer leaves
   one.
+- `sandbox_k8s_executions.k8s_node_name` of a retired generation pointed at
+  the other sandbox worker while a newer generation is active, and put back
+  (`set_retired_execution_node`): the record of a worker that kept running a
+  generation after the cluster moved on. The API records a generation only
+  on the worker that ran it, and that worker's sandbox-manager refuses to
+  start a generation it tore down.
 - `node_k8s_tombstones` rows deleted for nodes Kubernetes still lists (the
   tombstone sweep in `scripts/tests/lib/bootstrap-kind-stack.sh`): a
   restarted Kind worker's Node returns under a tombstoned row, and no API
@@ -103,6 +109,9 @@ Node database files:
   (`create_unplaced_local_sandbox`), and deleted the same way: the leftover
   of a placement that moved elsewhere before the row ever ran. No API leaves
   one.
+- A started row for a sandbox the cluster runs on the other worker, made the
+  same way (`create_cluster_absent_sandbox`) and deleted the same way: a
+  runtime the cluster has superseded. No API runs a sandbox on two workers.
 
 Kubernetes objects:
 

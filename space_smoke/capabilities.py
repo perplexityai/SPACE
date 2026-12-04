@@ -1436,14 +1436,56 @@ class LocalEvictionEvent:
     local_path: str
 
 
+@dataclass(frozen=True)
+class LocalEviction:
+    """One `local_eviction_completed` sandbox event, from a worker sandbox-manager's log."""
+
+    node_name: str
+    reason: str
+    from_state: str
+    execution_generation: str
+    local_path_present: bool
+
+
 class IrrelevantLocalEvictionControl(NodeCtlFacetControl, Protocol):
-    """Kind-only operations for evicting local sandboxes the cluster reports absent.
+    """Kind-only operations for evicting local sandboxes the cluster reports absent or superseded.
 
     `component` is `node-ctl` or `sandbox-manager`: each reads
     `SPACE_IRRELEVANT_LOCAL_SANDBOX_EVICTION_ENABLED` once at start from its
-    worker DaemonSet, written only under that DaemonSet's mutation Lease. A
-    runtime process is `(pid, start ticks)` of a live Firecracker.
+    worker DaemonSet, written only under that DaemonSet's mutation Lease.
+    internal-api reads `SPACE_INTERNAL_API_DELETED_PARTITION_ENABLED` the
+    same way, written only under the public-API mutation Lease. A runtime
+    process is `(pid, start ticks)` of a live Firecracker.
     """
+
+    def acquire_public_api_mutation(self) -> Callable[[], None]: ...
+
+    def deleted_partition_env(self) -> str | None:
+        """The internal-api Deployment's literal, None if unset (which reads as on)."""
+        ...
+
+    def set_deleted_partition_env(self, value: str | None) -> None:
+        """Set `true` or `false` (None unsets) and await the rollout."""
+        ...
+
+    def running_deleted_partition_envs(self) -> list[str | None]:
+        """Each running internal-api pod's literal."""
+        ...
+
+    def sandbox_executions(self, sandbox_id: str) -> list[ExecutionRow]:
+        """The sandbox's `sandbox_k8s_executions` rows, oldest generation first."""
+        ...
+
+    def set_retired_execution_node(self, sandbox_id: str, generation: int, node_name: str) -> str | None:
+        """Point a retired generation's `k8s_node_name` at `node_name`, only while a newer one is
+        active; returns the name it held, None when no such row was written."""
+        ...
+
+    def local_evictions(self, sandbox_id: str, node_name: str, *, since_time: str) -> list[LocalEviction]:
+        """`local_eviction_completed` events for the sandbox on `node_name` since `since_time`."""
+        ...
+
+    def other_sandbox_worker_node(self, excluding_node: str) -> str: ...
 
     def acquire_node_ctl_mutation(self) -> Callable[[], None]: ...
 
@@ -1463,7 +1505,8 @@ class IrrelevantLocalEvictionControl(NodeCtlFacetControl, Protocol):
 
     def create_cluster_absent_sandbox(self, like_sandbox_id: str, sandbox_id: str, *, start: bool) -> str:
         """sandbox-manager's own `Create`, as root on `like_sandbox_id`'s worker and of its pod's build,
-        of `sandbox_id` for a fresh platform-user owner, cold, auto lifecycle off. Returns the worker."""
+        of `sandbox_id` for a fresh platform-user owner, cold, auto lifecycle off; a start runs it
+        at route and execution generation 2. Returns the worker."""
         ...
 
     def evict_cluster_deleted_while_disabled(

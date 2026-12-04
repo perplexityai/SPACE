@@ -37,6 +37,7 @@ from urllib.request import HTTPHandler, HTTPSHandler, Request, build_opener, url
 from space_smoke.capabilities import (
     CallAnswer,
     ClusterDeletedEvictionAnswer,
+    LocalEviction,
     DrainPreviewRefused,
     LocalEvictionEvent,
     DrainV2Status,
@@ -1091,6 +1092,9 @@ UNANSWERED_TEMPLATE_EVICT_AFTER_BOUNDS = (10, 600)
 # sandbox-manager and node-ctl DaemonSets; each service reads it once at start.
 WORKER_SANDBOX_MANAGER_DAEMONSET = f"space-{NODE_SANDBOX_MANAGER}"
 IRRELEVANT_LOCAL_EVICTION_ENV = "SPACE_IRRELEVANT_LOCAL_SANDBOX_EVICTION_ENABLED"
+# internal-api's kill switch over the deleted and irrelevant lists; unset is on.
+DELETED_PARTITION_ENV = "SPACE_INTERNAL_API_DELETED_PARTITION_ENABLED"
+LOCAL_EVICTION_COMPLETED_EVENT = "local_eviction_completed"
 # The node-manager DaemonSets (worker and builder), on which the
 # execution-environment admission may set `ALLOWED_ENVIRONMENTS_ENV`
 # (`space_smoke/execution_environment.py`).
@@ -9597,6 +9601,69 @@ class KindHarness:
                 LOCAL_EVICTION_COMPLETED_EVENT,
                 node_names=[_kube_node_name(node_name)],
                 since_time=since_time,
+            )
+        ]
+
+    def set_retired_execution_node(self, sandbox_id: str, generation: int, node_name: str) -> str | None:
+        self._require_isolated_kind("recording a retired execution on another worker")
+        node = _kube_node_name(node_name)
+        sandbox = _sql_uuid(sandbox_id)
+        # One statement: the old name is read from the row the update locks.
+        # Only a retired row, and only while a newer one is active, so a live
+        # execution's placement is never rewritten.
+        out = self._psql(
+            "WITH old AS (SELECT id, k8s_node_name FROM sandbox_k8s_executions"
+            f" WHERE sandbox_id = '{sandbox}' AND generation = {int(generation)} AND NOT active FOR UPDATE)"
+            f" UPDATE sandbox_k8s_executions e SET k8s_node_name = '{node}' FROM old"
+            " WHERE e.id = old.id AND EXISTS (SELECT 1 FROM sandbox_k8s_executions n"
+            f" WHERE n.sandbox_id = '{sandbox}' AND n.generation > {int(generation)} AND n.active)"
+            " RETURNING coalesce(old.k8s_node_name, '');",
+            action="record a retired execution on another worker",
+        )
+        # psql prints the command tag after the returned row.
+        returned = out.strip().splitlines()
+        return returned[0].strip() if returned and not _PSQL_COMMAND_TAG.match(returned[0]) else None
+
+    # internal-api's producer-side switch over the desired-state deleted and
+    # irrelevant lists, on its Deployment under the public-API mutation Lease,
+    # as the selector-extras override writes internal-api.
+
+    def deleted_partition_env(self) -> str | None:
+        return self._deployment_env_literals(self._internal_api_deployment(), (DELETED_PARTITION_ENV,))[
+            DELETED_PARTITION_ENV
+        ]
+
+    def set_deleted_partition_env(self, value: str | None) -> None:
+        if value is not None and value not in {"true", "false"}:
+            raise ValueError(f"refusing deleted-partition value {value!r}")
+        key = f"internal-api:{DELETED_PARTITION_ENV}"
+        self._apply_renderer_env({key: value}, allowed=(key,), controller_first=False, what="deleted-partition")
+
+    def running_deleted_partition_envs(self) -> list[str | None]:
+        result = self.kubectl("get", "pods", "-l", KIND_INTERNAL_API_SELECTOR, "-o", "json", timeout=15)
+        _require_ok(result, "read internal-api pods")
+        values: list[str | None] = []
+        for pod in json.loads(result.stdout or "{}").get("items", []):
+            if (pod.get("status") or {}).get("phase") != "Running" or (pod.get("metadata") or {}).get(
+                "deletionTimestamp"
+            ):
+                continue
+            containers = (pod.get("spec") or {}).get("containers") or [{}]
+            env = containers[0].get("env") or []
+            values.append(next((e.get("value") for e in env if e.get("name") == DELETED_PARTITION_ENV), None))
+        return values
+
+    def local_evictions(self, sandbox_id: str, node_name: str, *, since_time: str) -> list[LocalEviction]:
+        return [
+            LocalEviction(
+                node_name=node,
+                reason=str(event.get("reason", "")),
+                from_state=str(event.get("from_state", "")),
+                execution_generation=str(event.get("execution_generation", "")),
+                local_path_present=bool(event.get("local_path")),
+            )
+            for node, event in self._sandbox_events(
+                _sql_uuid(sandbox_id), LOCAL_EVICTION_COMPLETED_EVENT, node_names=[node_name], since_time=since_time
             )
         ]
 
