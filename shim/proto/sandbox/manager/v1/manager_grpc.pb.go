@@ -183,10 +183,9 @@ type SandboxManagerClient interface {
 	// suspended snapshot when CurrentInstance is requested.
 	EnqueueArtifactBackup(ctx context.Context, in *EnqueueArtifactBackupRequest, opts ...grpc.CallOption) (*EnqueueArtifactBackupResponse, error)
 	// Remove the entire local presence (wake-cache snapshot, instance
-	// rootfs, node-local DB rows) of a suspended sandbox whose cluster row
-	// no longer exists. Callers must have an authoritative cluster signal
-	// that the sandbox was deleted; the handler enforces that the local row
-	// is still `suspended` and quiescent before tearing down.
+	// rootfs, node-local DB rows, and any runtime) of an eligible, quiescent
+	// sandbox. Callers must have an authoritative signal that the cluster
+	// sandbox row no longer exists.
 	EvictClusterDeletedSandbox(ctx context.Context, in *EvictClusterDeletedSandboxRequest, opts ...grpc.CallOption) (*EvictClusterDeletedSandboxResponse, error)
 	// Internal-only: move a stopped or suspended sandbox with a local disk to
 	// another execution environment by cold boot. Fences every other activation,
@@ -1347,10 +1346,9 @@ type SandboxManagerServer interface {
 	// suspended snapshot when CurrentInstance is requested.
 	EnqueueArtifactBackup(context.Context, *EnqueueArtifactBackupRequest) (*EnqueueArtifactBackupResponse, error)
 	// Remove the entire local presence (wake-cache snapshot, instance
-	// rootfs, node-local DB rows) of a suspended sandbox whose cluster row
-	// no longer exists. Callers must have an authoritative cluster signal
-	// that the sandbox was deleted; the handler enforces that the local row
-	// is still `suspended` and quiescent before tearing down.
+	// rootfs, node-local DB rows, and any runtime) of an eligible, quiescent
+	// sandbox. Callers must have an authoritative signal that the cluster
+	// sandbox row no longer exists.
 	EvictClusterDeletedSandbox(context.Context, *EvictClusterDeletedSandboxRequest) (*EvictClusterDeletedSandboxResponse, error)
 	// Internal-only: move a stopped or suspended sandbox with a local disk to
 	// another execution environment by cold boot. Fences every other activation,
