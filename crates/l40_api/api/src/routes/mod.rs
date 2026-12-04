@@ -98,6 +98,9 @@ pub struct AppState {
     /// drop. Read from the same switch the cluster controller's executor
     /// reads; see [`crate::controllers::sandbox::memory_drop`].
     pub memory_drop_enabled: bool,
+    /// Whether the admin surface mounts the stopped-runtime-upgrade trigger;
+    /// see [`debug::RuntimeUpgradeTestHook`].
+    pub(in crate::routes) runtime_upgrade_test_hook: debug::RuntimeUpgradeTestHook,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -220,6 +223,7 @@ impl AppState {
         // Every holder of the app pool, the substrate first, gets this `Db`,
         // which wraps that same pool.
         let pool: Db = pool.into();
+        let runtime_upgrade_test_hook = debug::RuntimeUpgradeTestHook::from_env();
         // Cloned into the substrate, which consumes both, so the limiter
         // heartbeats below can still be spawned from the originals.
         let substrate = crate::controllers::substrate::Substrate::from_env_with_lifecycle(
@@ -329,6 +333,7 @@ impl AppState {
                 crate::controllers::sandbox::memory_drop::MEMORY_DROP_ENABLED_VAR,
                 false,
             ),
+            runtime_upgrade_test_hook,
         })
     }
 
