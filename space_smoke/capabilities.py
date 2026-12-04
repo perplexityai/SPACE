@@ -1414,6 +1414,75 @@ class UnansweredTemplateEvictionControl(NodeCtlFacetControl, Protocol):
 
 
 @dataclass(frozen=True)
+class ClusterDeletedEvictionAnswer:
+    """sandbox-manager's answer to one `EvictClusterDeletedSandbox`.
+
+    `code` is the gRPC status name, `OK` when accepted; `disabled_marker` is
+    whether it carried the trailer naming the opt-in as the reason.
+    """
+
+    code: str
+    details: str
+    disabled_marker: bool
+
+
+class IrrelevantLocalEvictionControl(NodeCtlFacetControl, Protocol):
+    """Kind-only operations for evicting local sandboxes the cluster reports absent.
+
+    `component` is `node-ctl` or `sandbox-manager`: each reads
+    `SPACE_IRRELEVANT_LOCAL_SANDBOX_EVICTION_ENABLED` once at start from its
+    worker DaemonSet, written only under that DaemonSet's mutation Lease. A
+    runtime process is `(pid, start ticks)` of a live Firecracker.
+    """
+
+    def acquire_node_ctl_mutation(self) -> Callable[[], None]: ...
+
+    def acquire_sandbox_manager_mutation(self) -> Callable[[], None]: ...
+
+    def irrelevant_local_eviction_env(self, component: str) -> str | None:
+        """The key's literal on that worker DaemonSet, None if unset."""
+        ...
+
+    def set_irrelevant_local_eviction_env(self, component: str, value: str | None) -> None:
+        """Set the key (None unsets) and await the rollout."""
+        ...
+
+    def running_irrelevant_local_eviction_env(self, node_name: str, component: str) -> str | None: ...
+
+    def sandbox_pod_placement(self, sandbox_id: str) -> SandboxPodPlacement | None: ...
+
+    def create_cluster_absent_sandbox(self, like_sandbox_id: str, sandbox_id: str, *, start: bool) -> str:
+        """sandbox-manager's own `Create`, as root on `like_sandbox_id`'s worker and of its pod's build,
+        of `sandbox_id` for a fresh platform-user owner, cold, auto lifecycle off. Returns the worker."""
+        ...
+
+    def evict_cluster_deleted_while_disabled(
+        self, node_name: str, sandbox_id: str, observed_lifecycle: str
+    ) -> ClusterDeletedEvictionAnswer:
+        """`EvictClusterDeletedSandbox` as root, as node-ctl sends it; refused before sending
+        unless the worker's running sandbox-manager reads the opt-in as off."""
+        ...
+
+    def node_sandbox_state(self, node_name: str, sandbox_id: str) -> str | None: ...
+
+    def sandbox_cache_dir_present(self, node_name: str, sandbox_id: str) -> bool: ...
+
+    def sandbox_runtime_process(self, node_name: str, sandbox_id: str) -> tuple[int, int] | None:
+        """The Firecracker the sandbox's `fc.pid` link names, None without a live one."""
+        ...
+
+    def runtime_process_alive(self, node_name: str, process: tuple[int, int]) -> bool: ...
+
+    def node_sandbox_delete(self, node_name: str, sandbox_id: str, *, discard_reason: str | None) -> Any: ...
+
+    def sandbox_manager_log(
+        self, sandbox_id: str, *, node_names: Collection[str] | None = None, since_time: str
+    ) -> list[str]: ...
+
+    def node_ctl_log(self, node_name: str, *, since_time: str) -> str: ...
+
+
+@dataclass(frozen=True)
 class TemplateRecipe:
     """A Dockerfile-plus-SDK template definition, rendered by the SDK adapter."""
 

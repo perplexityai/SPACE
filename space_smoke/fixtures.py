@@ -36,6 +36,7 @@ from space_smoke.capabilities import (
     OrphanedSandboxLostControl,
     ReconcileQueueGcControl,
     UnansweredTemplateEvictionControl,
+    IrrelevantLocalEvictionControl,
     TemplateBuildControl,
     TemplateBuilder,
     RateLimiterControl,
@@ -120,6 +121,7 @@ from space_smoke.orphaned_restore_pod_gc import OrphanedRestorePodGcAssertions
 from space_smoke.warm_pool_worker_readiness import WarmPoolWorkerReadinessAssertions
 from space_smoke.orphaned_sandbox_lost import OrphanedSandboxLostAssertions
 from space_smoke.unanswered_template_eviction import UnansweredTemplateEvictionAssertions
+from space_smoke.irrelevant_local_eviction import IrrelevantLocalEvictionAssertions
 from space_smoke.pending_backup import PendingBackupAssertions
 from space_smoke.retained_only_copy import RetainedOnlyCopyAssertions
 from space_smoke.teardown_restart import TeardownRestartAssertions
@@ -3474,6 +3476,23 @@ class KindEcw(Ecw, KindAdmin):
                 self, self._unanswered_template_control, self._context.scope
             )
         return self._unanswered_template_assertions
+
+    _irrelevant_local_eviction_control: IrrelevantLocalEvictionControl | None = None
+    _irrelevant_local_eviction_assertions: IrrelevantLocalEvictionAssertions | None = None
+
+    @property
+    def irrelevant_local_eviction(self) -> IrrelevantLocalEvictionAssertions:
+        """Privileged assertions for evicting local sandboxes the cluster reports absent."""
+
+        if self._irrelevant_local_eviction_control is None:
+            raise SmokeConfigurationError(
+                "cluster-absent eviction control is only available on the kind backend"
+            )
+        if self._irrelevant_local_eviction_assertions is None:
+            self._irrelevant_local_eviction_assertions = IrrelevantLocalEvictionAssertions(
+                self, self._irrelevant_local_eviction_control, self._context.scope
+            )
+        return self._irrelevant_local_eviction_assertions
 
     _rate_limiter_control: RateLimiterControl | None = None
     _rate_limit_probe: RateLimitProbe | None = None
