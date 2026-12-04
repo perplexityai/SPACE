@@ -108,12 +108,12 @@ use crate::proto::{
     SandboxNetworkPolicyState, SandboxPortApplyStateKind, SandboxPortDesiredStateKind,
     SandboxPortExposureApplyStateError, SandboxPortExposureDesiredState, SandboxPortProtocol,
     SuspendSnapshotTerminalState, Template, TemplateBaseSnapshotPolicyState, TemplateDesiredState,
-    TemplateNetworkPolicyState, TemplatePoolPolicyState, TemplateRelease,
-    TemplateReleaseStorageLocation, TemplateReleaseTag, TemplateVisibility,
-    TouchArtifactBackupRequest, TouchArtifactBackupResponse,
-    UnstableResetSandboxServiceRouteRequest, UnstableResetSandboxServiceRouteResponse,
-    UnstableResolveSandboxServiceRouteRequest, UnstableResolveSandboxServiceRouteResponse,
-    WarmPoolTemplateRelease, facet_ref, network_policy_target_ref,
+    TemplateNetworkPolicyState, TemplateRelease, TemplateReleaseStorageLocation,
+    TemplateReleaseTag, TemplateVisibility, TouchArtifactBackupRequest,
+    TouchArtifactBackupResponse, UnstableResetSandboxServiceRouteRequest,
+    UnstableResetSandboxServiceRouteResponse, UnstableResolveSandboxServiceRouteRequest,
+    UnstableResolveSandboxServiceRouteResponse, WarmPoolTemplateRelease, facet_ref,
+    network_policy_target_ref,
 };
 
 /// What a node reports when it closes a backup attempt, as

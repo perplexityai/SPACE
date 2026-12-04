@@ -987,36 +987,6 @@ impl ClusterApi for ClusterApiService {
                     Status::internal(format!("stored template desired state is invalid: {error}"))
                 })?;
             let present = desired_state == DomainTemplateDesiredState::Present;
-            let pool = if present {
-                match (row.pool_target, row.pool_boot_mode.as_deref()) {
-                    (Some(target_count), Some(boot_mode)) => {
-                        let shape = if boot_mode == "snapshot" {
-                            let shape = BaseSnapshotShape::from_optional_i32(
-                                row.pool_vcpu,
-                                row.pool_memory_mib,
-                            );
-                            (
-                                Some(shape.vcpu.get().get()),
-                                Some(
-                                    u32::try_from(shape.memory.as_mib_floor())
-                                        .expect("base snapshot memory is derived from i32 MiB"),
-                                ),
-                            )
-                        } else {
-                            (None, None)
-                        };
-                        Some(TemplatePoolPolicyState {
-                            target_count: u32::try_from(target_count).unwrap_or(0),
-                            boot_mode: boot_mode.to_string(),
-                            vcpu: shape.0,
-                            memory_mib: shape.1,
-                        })
-                    }
-                    _ => None,
-                }
-            } else {
-                None
-            };
             states.push(TemplateDesiredState {
                 template,
                 default_auto_lifecycle: row
@@ -1024,7 +994,9 @@ impl ClusterApi for ClusterApiService {
                     .as_ref()
                     .filter(|_| present)
                     .map(common_auto_lifecycle_to_proto),
-                pool,
+                // Always unset: node-ctl deletes a node's local pool for a
+                // template whose entry has none.
+                pool: None,
                 present: Some(present),
             });
         }
