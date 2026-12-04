@@ -39,16 +39,23 @@ async fn seed_c(p: &PgPool, k: CampaignKind, s: u8, ph: CampaignPhase) -> TestRe
 }
 
 #[tokio::test]
-async fn pending_nodeless_rolling_stays_bounded_and_canary_avoids_nested_rescans() -> TestResult {
-    for (phase, max_g) in [(CampaignPhase::Rolling, 2.2), (CampaignPhase::Canary, 9.0)] {
-        let (s, l) = tokio::try_join!(measure(ITEMS, phase), measure(ITEMS * SCALE, phase))?;
-        let (Some(s), Some(l)) = (s, l) else {
-            return Ok(());
-        };
-        for (s, l) in s.iter().zip(&l) {
-            let g = l.2 / s.2.max(1.0);
-            assert!(g <= max_g, "{phase:?} {} ({}): {g:.2}x:{}", s.0, s.1, l.3);
-        }
+async fn pending_nodeless_rolling_stays_bounded() -> TestResult {
+    assert_bounded_growth(CampaignPhase::Rolling, 2.2).await
+}
+
+#[tokio::test]
+async fn pending_nodeless_canary_avoids_nested_rescans() -> TestResult {
+    assert_bounded_growth(CampaignPhase::Canary, 9.0).await
+}
+
+async fn assert_bounded_growth(phase: CampaignPhase, max_g: f64) -> TestResult {
+    let (s, l) = tokio::try_join!(measure(ITEMS, phase), measure(ITEMS * SCALE, phase))?;
+    let (Some(s), Some(l)) = (s, l) else {
+        return Ok(());
+    };
+    for (s, l) in s.iter().zip(&l) {
+        let g = l.2 / s.2.max(1.0);
+        assert!(g <= max_g, "{phase:?} {} ({}): {g:.2}x:{}", s.0, s.1, l.3);
     }
     Ok(())
 }
