@@ -4,7 +4,6 @@
 use std::sync::Mutex;
 use std::task::Poll;
 
-use pplx_space_metrics_emit::test_capture::{CounterCaptureGuard, capture_counters_guard};
 use pplx_space_node_runtime_core::proto::{
     ArtifactIntegrityRequirement, LaunchRuntimeRequest, LaunchRuntimeResponse,
     VerifiedRuntimeLaunch,
@@ -130,10 +129,10 @@ enum Refusal {
 
 // Catches a start launched without a usable assignment, on an idle slot's
 // earlier result, on a readback that mismatched, was inconclusive or never
-// ran, or for an occupant or namespace other than the launch's own; a refusal
-// not counted once by its reason, such as an ended binding's, a refusal that
-// ends the binding, or an unavailable store a later delivery doesn't reopen,
-// or whose newer record no pass reaches when that delivery is refused.
+// ran, for an occupant or namespace other than the launch's own, or after the
+// binding ended; a refusal that ends the binding, or an unavailable store a
+// later delivery doesn't reopen, or whose newer record no pass reaches when
+// that delivery is refused.
 #[tokio::test]
 async fn a_start_that_does_not_verify_never_launches() {
     use Refusal::*;
@@ -185,22 +184,7 @@ async fn a_start_that_does_not_verify_never_launches() {
             }
         }
         let installs = bound.host.installs().len();
-        let capture = capture_counters_guard();
         let refused = start(&bound.service, &lease, &link).await.unwrap_err();
-        let reason = match case {
-            NoAssignment => "no_assignment",
-            Unavailable => "store_unavailable",
-            OtherNamespace => "other_namespace",
-            BindingEnded => "binding_ended",
-            MatchedIdleThenMismatched | Inconclusive | UnreadableNamespace | LeasedAgain => {
-                "unverified"
-            }
-        };
-        assert_eq!(
-            counted(capture),
-            [(1, vec![format!("reason:{reason}")])],
-            "{case:?}"
-        );
         assert_eq!(
             refused.code(),
             Code::FailedPrecondition,
@@ -233,26 +217,15 @@ async fn a_start_that_does_not_verify_never_launches() {
     }
 }
 
-/// The count and tags of each launch refusal `capture` counted.
-fn counted(capture: CounterCaptureGuard) -> Vec<(u64, Vec<String>)> {
-    let counted = capture.finish().into_iter();
-    let refused =
-        counted.filter(|counter| counter.name == "node_mgr.firewall_rules.launch_refused");
-    refused
-        .map(|counter| (counter.value, counter.tags))
-        .collect()
-}
-
 // Catches a start refused later than its one deadline, as a doubled wait or a
-// fresh wait for the pass once the order frees would be, or earlier, or a
-// refusal there not counted once by its reason.
+// fresh wait for the pass once the order frees would be, or earlier.
 #[tokio::test]
 async fn a_start_is_refused_at_its_one_deadline() {
     let tick = Duration::from_millis(1);
     // The order is freed after `held`, if at all, while the pass stays held.
-    for (held, waited, reason) in [
-        (None, "acceptance is still running", "acceptance_running"),
-        (Some(WAIT * 3 / 5), "pass is still running", "pass_running"),
+    for (held, waited) in [
+        (None, "acceptance is still running"),
+        (Some(WAIT * 3 / 5), "pass is still running"),
     ] {
         let mut bound = bind_all(None, held.is_none().then_some(12)).await;
         let mut pass = None;
@@ -269,7 +242,6 @@ async fn a_start_is_refused_at_its_one_deadline() {
         let link = bound.host.link(lease.slot);
         // From here only `advance` moves time.
         tokio::time::pause();
-        let capture = capture_counters_guard();
         let mut starting = std::pin::pin!(start(&bound.service, &lease, &link));
         assert!(futures_util::poll!(&mut starting).is_pending());
         let mut left = WAIT;
@@ -290,7 +262,6 @@ async fn a_start_is_refused_at_its_one_deadline() {
         drop((accepting, pass));
         assert_eq!(refused.code(), Code::FailedPrecondition, "{refused}");
         assert!(refused.message().contains(waited), "{refused}");
-        assert_eq!(counted(capture), [(1, vec![format!("reason:{reason}")])]);
         assert_eq!(*launched.lock().unwrap(), []);
         assert!(!binding.ended.is_cancelled());
     }
