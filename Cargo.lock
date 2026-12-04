@@ -8759,14 +8759,28 @@ dependencies = [
 name = "pplx-space-sandbox-grpc"
 version = "0.8.2"
 dependencies = [
+ "axum",
+ "bytes",
+ "http 1.5.0",
+ "http-body-util",
+ "insta",
+ "opentelemetry",
+ "opentelemetry_sdk",
  "pplx-space-accounts",
  "pplx-space-common-grpc",
+ "pplx-space-grpc-server",
+ "pplx-space-http-server",
  "pplx-space-network-roles",
  "pplx-space-observability",
  "pplx-space-rpc-status-protocol",
  "pplx-space-sandbox-model",
+ "pplx-space-uds-peer-auth",
+ "tokio",
  "tonic",
+ "tower",
  "tracing",
+ "tracing-opentelemetry",
+ "tracing-subscriber",
 ]
 
 [[package]]

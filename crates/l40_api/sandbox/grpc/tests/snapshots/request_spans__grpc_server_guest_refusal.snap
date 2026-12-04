@@ -1,0 +1,72 @@
+---
+source: crates/l40_api/sandbox/grpc/tests/request_spans.rs
+expression: span
+---
+name: grpc.server
+target: pplx_space_grpc_server::grpc_trace
+level: INFO
+keys (32):
+  sandbox_id
+  sandbox_port
+  route_generation
+  execution_generation
+  current_node_id
+  traceparent
+  failure_origin
+  failure_reason
+  otel.kind
+  otel.name
+  otel.status_code
+  otel.status_description
+  operation.name
+  rpc.system
+  rpc.service
+  rpc.method
+  rpc.path
+  rpc.server.service
+  rpc.client.service
+  rpc.client.peer_uid
+  rpc.client.peer_gid
+  rpc.client.peer_pid
+  rpc.client.peer_principal
+  grpc.request.params
+  grpc.request.params_bytes
+  grpc.request.params_truncated
+  grpc.message
+  grpc.response.outcome
+  grpc.response.reason
+  grpc.error_source
+  rpc.grpc.status_code
+  request_id
+values (31):
+  new    str   otel.kind = "server"
+  new    debug otel.name = space.node.api.v1.WorkerApi/ServicePortIngress
+  new    str   operation.name = "grpc.server"
+  new    str   rpc.system = "grpc"
+  new    debug rpc.service = space.node.api.v1.WorkerApi
+  new    debug rpc.method = ServicePortIngress
+  new    debug rpc.path = /space.node.api.v1.WorkerApi/ServicePortIngress
+  new    debug rpc.server.service = span-test-service
+  new    debug rpc.client.service = span-test-caller
+  new    u64   rpc.client.peer_uid = 1001
+  new    u64   rpc.client.peer_gid = 1002
+  new    i64   rpc.client.peer_pid = 1003
+  new    debug request_id = span-test-request
+  record str   traceparent = "00-<trace-id>-<span-id>-01"
+  record debug sandbox_id = 0193a8f0-0000-7000-8000-000000000001
+  record u64   sandbox_port = 8123
+  record u64   route_generation = 7
+  record i64   execution_generation = 3
+  record debug current_node_id = 0193a8f0-0000-7000-8000-000000000002
+  record i64   rpc.grpc.status_code = 9
+  record str   failure_origin = "guest"
+  record str   failure_reason = "connection_refused"
+  record str   otel.status_code = "OK"
+  record i64   rpc.grpc.status_code = 9
+  record str   grpc.message = "Sandbox service is not reachable"
+  record str   failure_origin = "guest"
+  record str   failure_reason = "connection_refused"
+  record str   otel.status_code = "OK"
+  record i64   rpc.grpc.status_code = 9
+  record str   grpc.message = "Sandbox service is not reachable"
+  record str   grpc.error_source = "synthetic source"
