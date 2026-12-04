@@ -36,9 +36,11 @@ impl K8sStore {
 
     /// Renew the fence `restore_lease_token` holds every
     /// [`FENCE_RENEW_INTERVAL`] until the returned guard drops, while the
-    /// switch is on. Renewal stops once a fence it has renewed is gone (the
-    /// owner cleared it to send its Wake, or a takeover did); until the
-    /// execution claim writes the fence there is nothing to renew.
+    /// switch is on. Renewal stops once a fence it has renewed is gone or has
+    /// expired (the owner cleared it to send its Wake, a fenced takeover
+    /// cleared or rebound it, or the owner missed its renewals for the whole
+    /// TTL, after which a re-drive may have taken over); until the execution
+    /// claim writes the fence there is nothing to renew.
     pub(crate) fn renew_unsent_user_restore_fence_until_dropped(
         &self,
         sandbox_id: SandboxId,

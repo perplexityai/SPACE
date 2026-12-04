@@ -313,7 +313,9 @@ pub(super) async fn a_re_drive_with_the_switch_off_takes_no_fence_over(
 }
 
 /// A live owner's renewal moves its fence's expiry forward, so a re-drive
-/// keeps out while the owner renews.
+/// keeps out while the owner renews. A fence that has expired is not renewed:
+/// a re-drive may already have taken the restore over, so the owner's next
+/// tick is refused and the takeover goes ahead.
 pub(super) async fn a_renewed_fence_keeps_a_live_owners_restore(
     fixture: &PostgresStore,
 ) -> TestResult {
@@ -321,24 +323,27 @@ pub(super) async fn a_renewed_fence_keeps_a_live_owners_restore(
     let store = fenced(fixture);
     let sandbox_id = SandboxId::new();
     let owner_token = owner_claims_restore_and_execution(&store, &fixture.pool, sandbox_id).await?;
-    expire_fence(&fixture.pool, sandbox_id).await?;
-
-    // Act.
-    let renewed =
+    let renew = || {
         pplx_space_sandbox_store::restore_dispatch_fence::renew_unsent_user_restore_fence(
             &fixture.pool,
             sandbox_id,
             owner_token,
             30,
         )
-        .await?;
+    };
+
+    // Act.
+    let renewed_live = renew().await?;
+    let kept = store.begin_restore_lifecycle(sandbox_id, false).await;
+    expire_fence(&fixture.pool, sandbox_id).await?;
+    let renewed_expired = renew().await?;
 
     // Assert.
-    assert!(renewed);
-    assert_in_flight(
-        store.begin_restore_lifecycle(sandbox_id, false).await,
-        "a renewed fence keeps the restore in flight",
-    );
+    assert!(renewed_live, "a live owner renews its unexpired fence");
+    assert_in_flight(kept, "a renewed fence keeps the restore in flight");
+    assert!(!renewed_expired, "an expired fence is not renewed");
+    let takeover = store.begin_restore_lifecycle(sandbox_id, false).await?;
+    assert_ne!(user_redrive_restore_token(takeover), owner_token);
     Ok(())
 }
 
@@ -494,8 +499,9 @@ enum RolledBack {
     /// its pod reported its UID and IP, and then the row went back to
     /// `suspended`: the stale fence predates the row's last lifecycle change.
     FenceOvertakenByAnotherClaim,
-    /// The owner still renews the fence it holds.
-    FenceStillRenewed,
+    /// The fence on the rolled-back execution has not expired, as one written
+    /// after the rollback's release.
+    FenceStillInForce,
     /// A writer that keeps the row `suspended` holds a live restore lease:
     /// a memory drop's seal.
     SealedByALiveLease,
@@ -512,7 +518,7 @@ pub(super) async fn a_rolled_back_restore_keeps_its_window_unless_its_fence_is_t
 ) -> TestResult {
     for shape in [
         RolledBack::FenceOvertakenByAnotherClaim,
-        RolledBack::FenceStillRenewed,
+        RolledBack::FenceStillInForce,
         RolledBack::SealedByALiveLease,
         RolledBack::MarkedForEvacuation,
     ] {
@@ -544,17 +550,29 @@ pub(super) async fn a_rolled_back_restore_keeps_its_window_unless_its_fence_is_t
                 .await?;
                 revert.commit().await?;
             }
-            RolledBack::FenceStillRenewed => {
+            RolledBack::FenceStillInForce => {
                 owner_rolls_back_before_its_wake(&store, sandbox_id, owner_token).await?;
                 assert!(
-                    pplx_space_sandbox_store::restore_dispatch_fence::renew_unsent_user_restore_fence(
+                    !pplx_space_sandbox_store::restore_dispatch_fence::renew_unsent_user_restore_fence(
                         &fixture.pool,
+                        sandbox_id,
+                        owner_token,
+                        30,
+                    )
+                    .await?,
+                    "the rollback's release is not undone by a late renewal"
+                );
+                let mut tx = fixture.pool.begin().await?;
+                assert!(
+                    pplx_space_sandbox_store::restore_dispatch_fence::fence_unsent_user_restore(
+                        &mut *tx,
                         sandbox_id,
                         owner_token,
                         30,
                     )
                     .await?
                 );
+                tx.commit().await?;
             }
             RolledBack::SealedByALiveLease => {
                 owner_rolls_back_before_its_wake(&store, sandbox_id, owner_token).await?;
@@ -685,24 +703,27 @@ pub(super) async fn a_restore_activated_in_place_before_its_wake_still_sends_it(
     let owner_token = owner_claims_restore_and_execution(&store, &fixture.pool, sandbox_id).await?;
     restore_pod_runs_on(&fixture.pool, sandbox_id, node_id).await?;
     node_publishes_started(&fixture.pool, sandbox_id, node_id).await?;
+    let generation = active_generation(&fixture.pool, sandbox_id).await?;
 
-    // Act.
-    let dispatch = confirm_dispatch(&store, &fixture.pool, sandbox_id, owner_token).await?;
+    // Act: a Wake for another generation first, while the fence is still on.
+    let other_generation = store
+        .confirm_user_restore_dispatch(sandbox_id, Some(generation + 1), owner_token)
+        .await?;
+    let dispatch = store
+        .confirm_user_restore_dispatch(sandbox_id, Some(generation), owner_token)
+        .await?;
 
     // Assert.
+    assert_eq!(
+        other_generation,
+        RestoreDispatch::TakenOver,
+        "an in-place activation counts only for the execution the Wake is for"
+    );
     assert_eq!(dispatch, RestoreDispatch::ActivatedInPlace);
-    let generation = active_generation(&fixture.pool, sandbox_id).await?;
     assert_eq!(
         stored_restore_dispatch_fence_token(&fixture.pool, sandbox_id, generation).await?,
         Some(None),
         "the dispatch clears the owner's fence"
-    );
-    assert_eq!(
-        store
-            .confirm_user_restore_dispatch(sandbox_id, Some(generation + 1), owner_token)
-            .await?,
-        RestoreDispatch::TakenOver,
-        "an in-place activation counts only for the execution the Wake is for"
     );
     Ok(())
 }
@@ -757,10 +778,20 @@ pub(super) async fn a_taken_over_restore_stays_refused_once_its_re_drive_activat
         restore_pod_runs_on(&fixture.pool, sandbox_id, node_id).await?;
         node_publishes_started(&fixture.pool, sandbox_id, node_id).await?;
 
-        // Act.
+        // Act: the old owner, resumed after a stall, ticks its renewal and
+        // comes to send its Wake.
+        let renewed =
+            pplx_space_sandbox_store::restore_dispatch_fence::renew_unsent_user_restore_fence(
+                &fixture.pool,
+                sandbox_id,
+                owner_token,
+                30,
+            )
+            .await?;
         let dispatch = confirm_dispatch(&store, &fixture.pool, sandbox_id, owner_token).await?;
 
         // Assert.
+        assert!(!renewed, "{shape:?}: the old owner's fence is not renewed");
         assert_eq!(dispatch, RestoreDispatch::TakenOver, "{shape:?}");
     }
     Ok(())

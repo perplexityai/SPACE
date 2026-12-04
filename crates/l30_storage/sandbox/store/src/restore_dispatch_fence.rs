@@ -85,9 +85,15 @@ where
 
 /// Extend the fence `restore_lease_token` holds on the sandbox's active
 /// execution to `fence_ttl_secs` from now. Writes an **operation step** (the
-/// owner's liveness). Returns `false` when the execution carries no fence
-/// under that token: the owner cleared it to send its Wake, or a takeover
-/// cleared it.
+/// owner's liveness). Returns `false` when the execution carries no unexpired
+/// fence under that token: the owner cleared it to send its Wake, a fenced
+/// takeover cleared it or bound it to its own token, or it expired.
+///
+/// An expired fence is never extended. Once it expired, a re-drive may have
+/// taken the restore over, and a re-drive that writes no fence leaves the
+/// expired fence on the execution under the old owner's token. Extending it
+/// would let that owner, resumed after a stall, pass
+/// [`activated_in_place`] on the re-drive's runtime and send a second Wake.
 pub async fn renew_unsent_user_restore_fence(
     executor: impl Executor<'_>,
     sandbox_id: SandboxId,
@@ -100,6 +106,7 @@ pub async fn renew_unsent_user_restore_fence(
           WHERE sandbox_id = $1
             AND active
             AND restore_dispatch_fence_token = $2
+            AND restore_dispatch_fence_expires_at > NOW()
          RETURNING TRUE"
     ))
     .bind(sandbox_id)
