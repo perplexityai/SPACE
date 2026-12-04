@@ -19,7 +19,8 @@ MARKER = "space-smoke-cluster-absent-held"
     tier="manual",
     manual_reason=(
         "rolls the worker node-ctl and sandbox-manager DaemonSets and waits out the 601 s "
-        "minimum age of a created sandbox, too slow and invasive for the per-merge set; and it "
+        "minimum age of a created sandbox and the same startup floor after the manager restart, "
+        "too slow and invasive for the per-merge set; and it "
         "needs a sandbox-manager and node-ctl that read SPACE_IRRELEVANT_LOCAL_SANDBOX_EVICTION_ENABLED"
     ),
 )
@@ -33,8 +34,9 @@ def cluster_absent_sandboxes_evicted_only_with_both_opt_ins(test: smoke.KindEcw)
     trailer naming the switch, and both are kept, row, cache directory and
     the started one's Firecracker by pid and start time, over two full
     node-ctl runs. With node-ctl's copy off, both and the scenario's sandbox
-    survive the sandbox-manager restart that turns its copy on and a full
-    node-ctl run followed by a window for detached teardown. With both on,
+    survive the sandbox-manager restart that turns its copy on, the startup
+    quiescence window, and a full node-ctl run followed by a window for detached
+    teardown. With both on,
     both rows, their directories and the started one's exact Firecracker are
     gone within two node-ctl syncs. The scenario's sandbox stays resident and
     answers a command throughout.
@@ -81,6 +83,7 @@ def cluster_absent_sandboxes_evicted_only_with_both_opt_ins(test: smoke.KindEcw)
             eviction.set_switch(NODE_CTL, on=False, worker=worker)
             eviction.set_switch(SANDBOX_MANAGER, on=True, worker=worker)
             eviction.expect_kept(absent, "sandbox-manager's restart changed")
+            eviction.wait_manager_eligible()
             eviction.expect_kept_after_full_sync(absent, "a full run with only sandbox-manager's copy on changed")
             expect_control(worker)
 

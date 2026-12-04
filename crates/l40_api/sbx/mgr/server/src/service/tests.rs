@@ -8047,14 +8047,25 @@ pub(crate) mod service_tests {
             .expect("tasks drain");
     }
 
+    enum EvictionRequestShape {
+        Legacy,
+        Witnessed,
+    }
+    use EvictionRequestShape::{Legacy, Witnessed};
+
     async fn assert_evict_refused_and_row_untouched(
         service: &SandboxManagerService,
         sandbox_id: &str,
         expected_state: SandboxState,
+        request_shape: EvictionRequestShape,
         expected_message_fragment: &str,
     ) {
+        let request = match request_shape {
+            Legacy => root_peer_request(sandbox_id),
+            Witnessed => root_peer_observed_request(sandbox_id, expected_state),
+        };
         let error = service
-            .evict_cluster_deleted_sandbox(root_peer_observed_request(sandbox_id, expected_state))
+            .evict_cluster_deleted_sandbox(request)
             .await
             .expect_err("guard must refuse the eviction");
         assert_eq!(error.code(), tonic::Code::FailedPrecondition);
@@ -8083,6 +8094,7 @@ pub(crate) mod service_tests {
             &service,
             &sandbox_id,
             SandboxState::Started,
+            Witnessed,
             "irrelevant local sandbox eviction is disabled",
         )
         .await;
@@ -8267,6 +8279,7 @@ pub(crate) mod service_tests {
                 &service,
                 &id,
                 state,
+                Witnessed,
                 "no node execution identity",
             )
             .await;
@@ -8414,10 +8427,24 @@ pub(crate) mod service_tests {
             ));
 
             service.irrelevant_local_sandbox_eviction_enabled = true;
-            assert_evict_refused_and_row_untouched(&service, &local, state, "not a platform user")
+            assert_evict_refused_and_row_untouched(
+                &service,
+                &local,
+                state,
+                Witnessed,
+                "not a platform user",
+            )
+            .await;
+            assert_evict_refused_and_row_untouched(&service, &pool, state, Witnessed, "pool slot")
                 .await;
-            assert_evict_refused_and_row_untouched(&service, &pool, state, "pool slot").await;
-            assert_evict_refused_and_row_untouched(&service, &id, state, "quiescence window").await;
+            assert_evict_refused_and_row_untouched(
+                &service,
+                &id,
+                state,
+                Witnessed,
+                "quiescence window",
+            )
+            .await;
 
             {
                 let db = service.db.lock().unwrap();
@@ -8428,14 +8455,22 @@ pub(crate) mod service_tests {
                 };
                 change(&db, &id, "invalid");
             }
-            assert_evict_refused_and_row_untouched(&service, &id, state, "malformed").await;
+            assert_evict_refused_and_row_untouched(&service, &id, state, Witnessed, "malformed")
+                .await;
             if matches!(state, SandboxState::Created | SandboxState::Restoring) {
                 {
                     let db = service.db.lock().unwrap();
                     aged::sandbox_updated_at(&db, &id, "1000000000");
                     aged::sandbox_state_changed_at(&db, &id, "invalid");
                 }
-                assert_evict_refused_and_row_untouched(&service, &id, state, "malformed").await;
+                assert_evict_refused_and_row_untouched(
+                    &service,
+                    &id,
+                    state,
+                    Witnessed,
+                    "malformed",
+                )
+                .await;
             }
             {
                 let db = service.db.lock().unwrap();
@@ -8505,7 +8540,63 @@ pub(crate) mod service_tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
+    async fn cluster_absent_eviction_waits_from_takeover_even_without_a_current_handoff_clock() {
+        use crate::db::test_fixtures::{aged, database_rows, state_write_fixtures::seed_runtime};
+
+        for recorded in [false, true] {
+            let conn = crate::db::test_conn();
+            let id = SandboxId::new().to_string();
+            let state = SandboxState::Paused;
+            insert_platform_owned_sandbox(&conn, &id, state, None);
+            seed_runtime(&conn, &id);
+            if recorded {
+                crate::db::update_user(&conn, &id, &SandboxOwner::platform_user(UserId::new()))
+                    .unwrap();
+            }
+            let handoff = crate::db::read::requested_id_reuse_at(&conn, &id).unwrap();
+            assert_eq!(handoff.is_some(), recorded);
+            let active_wall = crate::sandbox_eviction::now_secs() + 600;
+            if let Some(handoff) = handoff {
+                assert!(handoff.parse::<u64>().unwrap() <= active_wall - 600);
+            }
+            // An older owner update touches updated_at, not the lifecycle
+            // clock or the handoff marker. A stale marker can survive rollback.
+            aged::sandbox_state_changed_at(&conn, &id, "1000000000");
+            aged::sandbox_updated_at(&conn, &id, &(active_wall - 1).to_string());
+            let mut service = service_with_runtime_probe(conn, false);
+            service.irrelevant_local_sandbox_eviction_enabled = true;
+            service.active_since = Some(tokio::time::Instant::now());
+            service.cluster_deleted_eviction_quiescence = Duration::from_secs(600);
+            *service.cleanup_executor.dispatch.lock().unwrap() =
+                Some(Arc::new(|_, _| Box::pin(async { Ok(()) })));
+            let before = database_rows(&service.db.lock().unwrap());
+            let request = || root_peer_observed_request(&id, state);
+            tokio::time::advance(Duration::from_secs(599)).await;
+            let refusal = service
+                .evict_cluster_deleted_sandbox_with_clock(request(), || active_wall + 599)
+                .await
+                .expect_err("the new owner cannot evict inside its first quiescence window");
+            assert_eq!(refusal.code(), tonic::Code::FailedPrecondition);
+            assert_eq!(
+                pplx_space_common_grpc::retry_after(&refusal),
+                Some(Duration::from_secs(1))
+            );
+            assert_eq!(database_rows(&service.db.lock().unwrap()), before);
+            tokio::time::advance(Duration::from_secs(1)).await;
+            service
+                .evict_cluster_deleted_sandbox_with_clock(request(), || active_wall + 600)
+                .await
+                .unwrap();
+            assert!(
+                crate::db::read::sandbox(&service.db.lock().unwrap(), &id)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn cluster_absent_eviction_waits_for_each_operation_age_floor() {
         use crate::db::test_fixtures::aged;
 
@@ -8527,14 +8618,26 @@ pub(crate) mod service_tests {
             }
             aged::sandbox_state_changed_at(&conn, &id, &entered.to_string());
             aged::sandbox_updated_at(&conn, &id, &entered.to_string());
+            assert_eq!(
+                crate::db::read::requested_id_reuse_at(&conn, &id).unwrap(),
+                None
+            );
             let mut service = service_with_runtime_probe(conn, false);
             service.irrelevant_local_sandbox_eviction_enabled = true;
             service.cluster_deleted_eviction_quiescence = Duration::from_secs(600);
+            service.active_since = Some(tokio::time::Instant::now());
             *service.cleanup_executor.dispatch.lock().unwrap() =
                 Some(Arc::new(|_, _| Box::pin(async { Ok(()) })));
             let request = || root_peer_observed_request(&id, state);
+            let before = if state == SandboxState::Created {
+                // The old row and a future wall clock cannot accelerate uptime.
+                tokio::time::advance(Duration::from_secs(floor - 1)).await;
+                entered + 2 * floor
+            } else {
+                entered + floor - 1
+            };
             let refused = service
-                .evict_cluster_deleted_sandbox_with_clock(request(), || entered + floor - 1)
+                .evict_cluster_deleted_sandbox_with_clock(request(), || before)
                 .await
                 .unwrap_err();
             assert_eq!(refused.code(), tonic::Code::FailedPrecondition);
@@ -8542,8 +8645,11 @@ pub(crate) mod service_tests {
                 refused.message().contains("retry_after_ms=1000"),
                 "{refused}"
             );
+            if state == SandboxState::Created {
+                tokio::time::advance(Duration::from_secs(1)).await;
+            }
             service
-                .evict_cluster_deleted_sandbox_with_clock(request(), || entered + floor)
+                .evict_cluster_deleted_sandbox_with_clock(request(), || before + 1)
                 .await
                 .unwrap();
             assert!(
@@ -8552,6 +8658,44 @@ pub(crate) mod service_tests {
                     .is_none()
             );
         }
+    }
+
+    #[tokio::test]
+    async fn cluster_absent_restoring_checks_recorded_handoff_against_the_restore_floor() {
+        use crate::db::test_fixtures::{aged, database_rows};
+
+        let conn = crate::db::test_conn();
+        let id = SandboxId::new().to_string();
+        let owner = SandboxOwner::platform_user(UserId::new());
+        insert_remote_restoring_sandbox(&conn, &id, &owner);
+        // A marker can be inherited from an earlier lifecycle. Keep the
+        // test row's other clocks older so only the marker can refuse it.
+        crate::db::update_user(&conn, &id, &SandboxOwner::platform_user(UserId::new())).unwrap();
+        let handoff = crate::db::read::requested_id_reuse_at(&conn, &id)
+            .unwrap()
+            .unwrap()
+            .parse::<u64>()
+            .unwrap();
+        aged::sandbox_state_changed_at(&conn, &id, "1000000000");
+        aged::sandbox_updated_at(&conn, &id, "1000000000");
+        let mut service = service_with_runtime_probe(conn, false);
+        service.irrelevant_local_sandbox_eviction_enabled = true;
+        service.active_since = Some(tokio::time::Instant::now());
+        service.cluster_deleted_eviction_quiescence = Duration::from_secs(600);
+        let before = database_rows(&service.db.lock().unwrap());
+        let refusal = service
+            .evict_cluster_deleted_sandbox_with_clock(
+                root_peer_observed_request(&id, SandboxState::Restoring),
+                || handoff + 8 * 60 * 60 - 1,
+            )
+            .await
+            .expect_err("a recent persisted handoff still delays a restoring row");
+        assert_eq!(refusal.code(), tonic::Code::FailedPrecondition);
+        assert_eq!(
+            pplx_space_common_grpc::retry_after(&refusal),
+            Some(Duration::from_secs(1))
+        );
+        assert_eq!(database_rows(&service.db.lock().unwrap()), before);
     }
 
     #[tokio::test]
@@ -8574,6 +8718,7 @@ pub(crate) mod service_tests {
             &service,
             &id,
             SandboxState::Paused,
+            Witnessed,
             "quiescence window",
         )
         .await;
@@ -8603,6 +8748,28 @@ pub(crate) mod service_tests {
     }
 
     #[tokio::test]
+    async fn legacy_cluster_deleted_eviction_uses_the_row_clock_even_after_takeover() {
+        let conn = crate::db::test_conn();
+        let id = SandboxId::new().to_string();
+        insert_platform_owned_sandbox(&conn, &id, SandboxState::Stopped, None);
+        crate::db::test_fixtures::aged::sandbox_quiet_since_epoch(&conn, &id);
+        let mut service = service_with_runtime_probe(conn, false);
+        service.irrelevant_local_sandbox_eviction_enabled = true;
+        service.active_since = Some(tokio::time::Instant::now());
+        *service.cleanup_executor.dispatch.lock().unwrap() =
+            Some(Arc::new(|_, _| Box::pin(async { Ok(()) })));
+        service
+            .evict_cluster_deleted_sandbox(root_peer_request(&id))
+            .await
+            .expect("the legacy claim does not consult the handoff clock");
+        assert!(
+            crate::db::read::sandbox(&service.db.lock().unwrap(), &id)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
     async fn evict_cluster_deleted_sandbox_refuses_restoring_rows_without_a_persisted_failure() {
         // Preserve old behavior when the opt-in is off, even for an old
         // restore without a recorded staging failure.
@@ -8616,6 +8783,7 @@ pub(crate) mod service_tests {
             &service,
             &sandbox_id,
             SandboxState::Restoring,
+            Witnessed,
             "irrelevant local sandbox eviction is disabled",
         )
         .await;
@@ -8638,6 +8806,7 @@ pub(crate) mod service_tests {
             &service,
             &sandbox_id,
             SandboxState::Restoring,
+            Witnessed,
             "irrelevant local sandbox eviction is disabled",
         )
         .await;
@@ -9431,6 +9600,7 @@ pub(crate) mod service_tests {
                 &service,
                 &id,
                 SandboxState::Suspending,
+                Legacy,
                 "terminally failed teardown suspend",
             )
             .await;
@@ -9697,6 +9867,7 @@ pub(crate) mod service_tests {
                 &service,
                 &sandbox_id,
                 state,
+                Legacy,
                 "not a platform user",
             )
             .await;
@@ -9711,7 +9882,14 @@ pub(crate) mod service_tests {
             insert_platform_owned_sandbox(&conn, &sandbox_id, state, Some("seed"));
             let service = service_with_runtime_probe(conn, false);
 
-            assert_evict_refused_and_row_untouched(&service, &sandbox_id, state, "pool slot").await;
+            assert_evict_refused_and_row_untouched(
+                &service,
+                &sandbox_id,
+                state,
+                Legacy,
+                "pool slot",
+            )
+            .await;
         }
     }
 
@@ -9740,6 +9918,7 @@ pub(crate) mod service_tests {
                     &service,
                     &sandbox_id,
                     state,
+                    Witnessed,
                     "quiescence window",
                 )
                 .await;
@@ -9765,6 +9944,8 @@ pub(crate) mod service_tests {
 
     #[tokio::test]
     async fn evict_cluster_deleted_sandbox_other_refusals_carry_no_retry_horizon() {
+        use crate::db::test_fixtures::database_rows;
+
         // Only the quiescence refusal has a horizon; a pool slot never
         // becomes evictable by waiting, so node-ctl must keep its flat
         // back-off for it.
@@ -9773,12 +9954,21 @@ pub(crate) mod service_tests {
         insert_platform_owned_sandbox(&conn, &sandbox_id, SandboxState::Suspended, Some("seed"));
         let service = service_with_runtime_probe(conn, false);
 
+        let before = database_rows(&service.db.lock().unwrap());
         let refusal = service
             .evict_cluster_deleted_sandbox(root_peer_request(&sandbox_id))
             .await
             .expect_err("pool slot must be refused");
         assert_eq!(refusal.code(), tonic::Code::FailedPrecondition);
+        assert_eq!(
+            refusal.message(),
+            format!(
+                "sandbox {sandbox_id} is an unclaimed pool slot; pool slots have no cluster \
+                 row until claimed and must not be evicted as cluster-deleted"
+            )
+        );
         assert!(pplx_space_common_grpc::retry_after(&refusal).is_none());
+        assert_eq!(database_rows(&service.db.lock().unwrap()), before);
     }
 
     #[tokio::test]

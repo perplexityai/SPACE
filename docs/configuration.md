@@ -173,6 +173,15 @@ because disabling it by mistake would leave every create queued forever.
 | `SPACE_SUSPEND_DEFAULT_FORMAT` | `btrfs-send` | Set `full` to roll the suspend codec default back. |
 | `SPACE_CLUSTER_CONTROLLER_LEADER_ELECTION_ENABLED` | on | Kill switch. On, the cluster controller contends for its leader Lease when it runs in a Kubernetes pod (`KUBERNETES_SERVICE_HOST` and `KUBERNETES_SERVICE_PORT` both set) or uses the Kubernetes substrate, and otherwise runs the reconcilers without a lease. Off runs them without a lease everywhere. Running without a lease is only safe with one replica. |
 
+After sandbox-manager restarts and takes ownership of its store, the widened
+evictions of created, started, and paused records wait at least one quiescence
+window from takeover. The default is 600 seconds, with a 601-second minimum for
+created records. This protects handoffs that older releases did not record.
+Restoring records without a recorded failure still require 28,800 seconds
+(8 hours) of quiescence by their persisted clocks, including any recorded
+handoff; a restart does not reset that wait. A longer configured window still
+applies. Existing eviction shapes are unaffected.
+
 A node-local cleanup that owns a sandbox is not a lifecycle state. Sandbox
 manager publishes it as `cleanup.state` (`REQUIRED` or `FAILED`) on `State`,
 `List` and `ListBuildReferencingSandboxes`, beside the lifecycle the cleanup is

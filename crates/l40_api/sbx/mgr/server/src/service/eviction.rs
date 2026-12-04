@@ -1310,7 +1310,20 @@ impl SandboxManagerService {
             .cluster_deleted_eviction_quiescence
             .max(shape_min_age)
             .as_secs();
-        let idle_secs = now_secs().saturating_sub(last_change);
+        let row_idle_secs = now_secs().saturating_sub(last_change);
+        // Older releases can hand off these IDs without a row write;
+        // entering Restoring always stamps the row.
+        let idle_secs = match (&claim, self.active_since) {
+            (EvictionClaim::ClusterAbsent(witness), Some(active_since))
+                if matches!(
+                    witness.state,
+                    SandboxState::Created | SandboxState::Started | SandboxState::Paused
+                ) =>
+            {
+                row_idle_secs.min(active_since.elapsed().as_secs())
+            }
+            _ => row_idle_secs,
+        };
         if idle_secs < quiescence_secs {
             // Still `FailedPrecondition` — the row is fine, only too fresh —
             // but the refusal says WHEN it stops being too fresh, so node-ctl
