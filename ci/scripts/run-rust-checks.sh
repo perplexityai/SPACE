@@ -157,15 +157,33 @@ install_test_runtime_dependencies() {
         apt-get install -y -qq --no-install-recommends "${packages[@]}"
 }
 
-# Succeeds when the Rust toolchain on PATH is exactly the version
-# rust-toolchain.toml pins and has cargo, clippy and rustfmt. Otherwise says
-# why not and fails. A named channel such as `stable` never matches. The pin's
-# targets are not checked: no step here builds for a target other than the host.
+# Prints "<commit hash> <commit date>" from the parenthesised suffix of a tool's
+# `--version` line, or nothing when the line has no such suffix.
+version_line_commit() {
+    sed -nE 's/^.*\(([0-9a-f]{7,40}) ([0-9]{4}-[0-9]{2}-[0-9]{2})\)[[:space:]]*$/\1 \2/p' <<<"$1"
+}
+
+# Succeeds when the Rust toolchain on PATH is exactly the release
+# rust-toolchain.toml pins, and says why not otherwise. A release is identified
+# by what each tool's `--version` line carries:
+#   rustc    `rustc X.Y.Z (<hash> <date>)`: X.Y.Z is the pin; hash and date
+#            identify the release.
+#   cargo    `cargo X.Y.Z (...)`: X.Y.Z is the pin. Its parenthesised hash and
+#            date are cargo's own commit, not rustc's, so they are not compared.
+#   clippy   `clippy 0.1.N (<hash> <date>)` and
+#   rustfmt  `rustfmt A.B.C-stable (<hash> <date>)`: their own version numbers
+#            do not track rustc's, but hash and date are rustc's. The date must
+#            equal rustc's and one hash must be a prefix of the other (the
+#            tools abbreviate to different lengths).
+# The pin is read from the quoted value on the `channel =` line, so a trailing
+# comment cannot change it; a line of any other shape reads as no pin. A named
+# channel such as `stable` never matches. The pin's targets are not checked: no
+# step here builds for a target other than the host.
 system_rust_matches_pin() {
-    local pinned active component
+    local pinned rustc_line active rustc_id cargo_line component line id
     pinned="$(grep -m1 -E '^[[:space:]]*channel[[:space:]]*=' \
         "${REPO_ROOT}/rust-toolchain.toml" \
-        | sed -E 's/.*"([^"]*)".*/\1/')"
+        | sed -nE 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"([^"]*)".*/\1/p')"
     if ! [[ "${pinned}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
         echo "Not using the system Rust toolchain: rust-toolchain.toml channel '${pinned}' is not an exact version."
         return 1
@@ -174,14 +192,32 @@ system_rust_matches_pin() {
         echo "Not using the system Rust toolchain: rustc or cargo is absent."
         return 1
     fi
-    active="$(rustc --version | awk '{print $2}')"
+    rustc_line="$(rustc --version)"
+    active="$(awk '{print $2}' <<<"${rustc_line}")"
     if [ "${active}" != "${pinned}" ]; then
         echo "Not using the system Rust toolchain: rustc is ${active}, rust-toolchain.toml pins ${pinned}."
         return 1
     fi
+    rustc_id="$(version_line_commit "${rustc_line}")"
+    if [ -z "${rustc_id}" ]; then
+        echo "Not using the system Rust toolchain: '${rustc_line}' carries no commit hash and date to compare the other tools with."
+        return 1
+    fi
+    cargo_line="$(cargo --version 2>&1)" || true
+    if [ "$(awk '{print $1, $2}' <<<"${cargo_line}")" != "cargo ${pinned}" ]; then
+        echo "Not using the system Rust toolchain: cargo is '${cargo_line}', rustc is '${rustc_line}'."
+        return 1
+    fi
     for component in clippy fmt; do
-        if ! cargo "${component}" --version &>/dev/null; then
+        if ! line="$(cargo "${component}" --version 2>&1)"; then
             echo "Not using the system Rust toolchain ${active}: cargo ${component} is missing."
+            return 1
+        fi
+        id="$(version_line_commit "${line}")"
+        if [ -z "${id}" ] \
+            || [ "${id#* }" != "${rustc_id#* }" ] \
+            || { [[ "${id%% *}" != "${rustc_id%% *}"* ]] && [[ "${rustc_id%% *}" != "${id%% *}"* ]]; }; then
+            echo "Not using the system Rust toolchain: cargo ${component} is '${line}', rustc is '${rustc_line}'."
             return 1
         fi
     done
