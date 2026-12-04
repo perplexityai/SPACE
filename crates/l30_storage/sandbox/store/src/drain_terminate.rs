@@ -177,7 +177,9 @@ pub struct PreviewNodeReference {
 }
 
 /// A bounded prefix by sandbox ID. Overflow means this is incomplete evidence,
-/// never a readiness verdict. A zero limit still probes for overflow.
+/// never a readiness verdict, and then `rows` is empty: no caller can use a
+/// prefix, so the pin repair's proof is not read for it. A zero limit still
+/// probes for overflow.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreviewNodeReferences {
     pub rows: Vec<PreviewNodeReference>,
@@ -203,9 +205,10 @@ struct PreviewRow {
 
 /// Read at most `limit` distinct holders and probe one more for overflow.
 /// Uses the exact three guards of [`node_references`]; differential PG tests
-/// pin their equivalence. Then answers, for the holders read, whether the
-/// pin repair would release each: one read of their facts and the repair's
-/// own proof ([`pin_repair`]), with `listed` the full capture the node's
+/// pin their equivalence. With more than `limit` holders it answers overflow
+/// with no rows and reads nothing more. Otherwise it answers, for the
+/// holders read, whether the pin repair would release each: one read of
+/// their facts and the repair's own proof ([`pin_repair`]), with `listed` the full capture the node's
 /// report lists evacuated for each sandbox it lists, which the caller has
 /// parsed and checked. No writes or row locks. The caller must pass its
 /// open transaction; the API should pass the registered node ID and
@@ -267,15 +270,19 @@ where
               ORDER BY refs.id"
         ))
     });
-    let mut rows: Vec<PreviewRow> = sqlx::query_as(sqlx::AssertSqlSafe(PREVIEW.as_str()))
+    let rows: Vec<PreviewRow> = sqlx::query_as(sqlx::AssertSqlSafe(PREVIEW.as_str()))
         .bind(node_id)
         .bind(k8s_node_name)
         .bind(execution_ownership_ttl_secs)
         .bind(i64::from(limit) + 1)
         .fetch_all((&mut *tx).into_sqlx())
         .await?;
-    let overflow = rows.len() > limit as usize;
-    rows.truncate(limit as usize);
+    if rows.len() > limit as usize {
+        return Ok(PreviewNodeReferences {
+            rows: Vec::new(),
+            overflow: true,
+        });
+    }
     let ids: Vec<Uuid> = rows.iter().map(|row| row.sandbox_id.as_uuid()).collect();
     let released: HashSet<SandboxId> = pin_repair::read_and_decide(
         &mut *tx,
@@ -291,7 +298,7 @@ where
     })
     .collect();
     Ok(PreviewNodeReferences {
-        overflow,
+        overflow: false,
         rows: rows
             .into_iter()
             .map(|row| PreviewNodeReference {
