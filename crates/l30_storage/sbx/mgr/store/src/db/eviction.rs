@@ -419,17 +419,53 @@ pub struct ClusterAbsentEvictionWitness {
     pub owner: SandboxOwner,
 }
 
+/// What the transaction found when claiming an absent sandbox.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ClusterAbsentEvictionClaim {
+    Claimed,
+    Moved,
+    RetainedFilesystemOnlyCopy,
+    SuspendPublicationPending,
+    SnapshotUploadInFlight,
+}
+
 /// Claim precisely the observed local episode. No clock that a live resident
 /// loop refreshes is required for a resident or stuck Stopping row.
+/// Recheck erase safety and persisted uploads in the same transaction as
+/// the claim. The caller holds the artifact lock to exclude new admission.
 pub fn claim_cluster_absent_sandbox_for_eviction(
     conn: &Connection,
     id: &str,
     witness: &ClusterAbsentEvictionWitness,
-) -> Result<bool> {
+) -> Result<ClusterAbsentEvictionClaim> {
+    use ClusterAbsentEvictionClaim as Outcome;
+
     if !witness.owner.is_platform_user() {
-        return Ok(false);
+        return Ok(Outcome::Moved);
     }
     let tx = immediate_transaction(conn)?;
+    let refusal = match get_sandbox(&tx, id)? {
+        None => Some(Outcome::Moved),
+        Some(row) => match row.erase_safety() {
+            SandboxEraseSafety::RetainedFilesystemOnlyCopy => {
+                Some(Outcome::RetainedFilesystemOnlyCopy)
+            }
+            SandboxEraseSafety::SuspendPublicationPending => {
+                Some(Outcome::SuspendPublicationPending)
+            }
+            SandboxEraseSafety::Safe if !row.state.is_unowned(witness.state) => {
+                Some(Outcome::Moved)
+            }
+            SandboxEraseSafety::Safe if snapshot_upload_in_flight(&tx, id)? => {
+                Some(Outcome::SnapshotUploadInFlight)
+            }
+            SandboxEraseSafety::Safe => None,
+        },
+    };
+    if let Some(refusal) = refusal {
+        tx.commit()?;
+        return Ok(refusal);
+    }
     let changed = tx.execute(
         sql!(
             "UPDATE sandboxes
@@ -464,7 +500,11 @@ pub fn claim_cluster_absent_sandbox_for_eviction(
         teardown_jobs::fail_active(&tx, id, TeardownSuspendFailure::Deleting)?;
     }
     tx.commit()?;
-    Ok(changed == 1)
+    Ok(if changed == 1 {
+        Outcome::Claimed
+    } else {
+        Outcome::Moved
+    })
 }
 
 /// Claim a `suspending` row whose teardown suspend is terminally stuck, for

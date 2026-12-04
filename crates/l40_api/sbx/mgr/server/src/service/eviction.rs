@@ -341,6 +341,18 @@ fn held_status(sandbox_id: &str, hold: &str) -> Status {
     ))
 }
 
+/// Neither cluster absence nor a cluster delete replaces an operator discard.
+fn retained_filesystem_eviction_refusal(sandbox_id: &str) -> Status {
+    tracing::warn!(
+        sandbox_id,
+        "refusing cluster-deleted eviction: the retained filesystem may \
+         be the sandbox's only copy; discard it explicitly to release it"
+    );
+    pplx_space_sbx_mgr_client::retained_filesystem_only_copy_status(format!(
+        "sandbox {sandbox_id}'s retained filesystem may be its only copy; only a discard delete erases it"
+    ))
+}
+
 /// What still holds a suspended row that its eviction claim waits for: a
 /// runtime upgrade that still owns it, or an upload of its artifacts that may
 /// still read them. `None` when nothing does.
@@ -759,8 +771,9 @@ impl SandboxManagerService {
         } else {
             None
         };
-        // A suspended row's eviction deletes every local artifact of the
-        // sandbox, and a backup being admitted (`enqueue_artifact_backup`
+        // These claims delete every local artifact of the sandbox. Named and
+        // by-id backups can be admitted outside stopped/suspended states. A
+        // backup being admitted (`enqueue_artifact_backup`
         // holds the artifact lock from reading the row until its upload job
         // is persisted) would lose its source; the claim's upload clause
         // sees only a persisted job. So the claim is taken under the artifact
@@ -770,22 +783,15 @@ impl SandboxManagerService {
         // the lock order free of cycles, and the guard is dropped before the
         // cleanup, whose finalization takes the same lock.
         let artifact_guard = match claim {
-            EvictionClaim::ClusterAbsent(ref witness)
-                if matches!(
-                    witness.state,
-                    SandboxState::Started | SandboxState::Paused | SandboxState::Failed
-                ) =>
-            {
-                Some(
-                    self.write_gate
-                        .try_lock(sandbox_id, DrainCompatible::Eviction)
-                        .ok_or_else(|| {
-                            EvictionFailure::BusyBeforeClaim(Status::aborted(
-                                "sandbox artifact operation in progress; retry eviction",
-                            ))
-                        })?,
-                )
-            }
+            EvictionClaim::ClusterAbsent(_) => Some(
+                self.write_gate
+                    .try_lock(sandbox_id, DrainCompatible::Eviction)
+                    .ok_or_else(|| {
+                        EvictionFailure::BusyBeforeClaim(Status::aborted(
+                            "sandbox artifact operation in progress; retry eviction",
+                        ))
+                    })?,
+            ),
             EvictionClaim::SuspendedPinned(_)
             | EvictionClaim::DeletedSuspended(_)
             | EvictionClaim::StaleUpgradeCopy { .. } => Some(
@@ -796,7 +802,6 @@ impl SandboxManagerService {
             EvictionClaim::Stopped
             | EvictionClaim::FailedRestoring
             | EvictionClaim::Quarantined
-            | EvictionClaim::ClusterAbsent(_)
             | EvictionClaim::TeardownSuspendPermanentlyFailed { .. }
             | EvictionClaim::TeardownExecutionRetired { .. } => None,
         };
@@ -821,7 +826,30 @@ impl SandboxManagerService {
             let db = self.db_conn()?;
             match &claim {
                 EvictionClaim::ClusterAbsent(witness) => {
-                    crate::db::claim_cluster_absent_sandbox_for_eviction(&db, sandbox_id, witness)
+                    use crate::db::ClusterAbsentEvictionClaim as Outcome;
+
+                    match crate::db::claim_cluster_absent_sandbox_for_eviction(
+                        &db, sandbox_id, witness,
+                    ) {
+                        Ok(Outcome::Claimed) => Ok(true),
+                        Ok(Outcome::Moved) => Ok(false),
+                        Ok(Outcome::RetainedFilesystemOnlyCopy) => {
+                            return Err(retained_filesystem_eviction_refusal(sandbox_id).into());
+                        }
+                        Ok(Outcome::SuspendPublicationPending) => {
+                            return Err(Status::failed_precondition(format!(
+                                "sandbox {sandbox_id} has an unpublished suspend; refusing eviction"
+                            ))
+                            .into());
+                        }
+                        Ok(Outcome::SnapshotUploadInFlight) => {
+                            return Err(EvictionFailure::BusyBeforeClaim(held_status(
+                                sandbox_id,
+                                "an upload of its artifacts",
+                            )));
+                        }
+                        Err(error) => Err(error),
+                    }
                 }
                 EvictionClaim::SuspendedPinned(proven_pin) => {
                     let pin = proven_pin.map(|id| id.to_string());
@@ -885,20 +913,7 @@ impl SandboxManagerService {
                         // be the only copy. The row stays for an operator's
                         // discard; node-ctl defers and retries the eviction.
                         Ok(crate::db::QuarantinedEvictionClaim::RetainedFilesystemOnlyCopy) => {
-                            tracing::warn!(
-                                sandbox_id,
-                                "refusing cluster-deleted eviction: the retained filesystem may \
-                                 be the sandbox's only copy; discard it explicitly to release it"
-                            );
-                            return Err(
-                                pplx_space_sbx_mgr_client::retained_filesystem_only_copy_status(
-                                    format!(
-                                        "sandbox {sandbox_id}'s retained filesystem may be its \
-                                         only copy; only a discard delete erases it"
-                                    ),
-                                )
-                                .into(),
-                            );
+                            return Err(retained_filesystem_eviction_refusal(sandbox_id).into());
                         }
                         Err(error) => Err(error),
                     }
@@ -1095,7 +1110,7 @@ impl SandboxManagerService {
             let state_changed_at = crate::db::read::state_changed_at_witness(&db, &sandbox_id)
                 .map_err(|e| Status::internal(format!("db sandbox lookup failed: {e}")))?
                 .ok_or_else(|| Status::not_found(format!("sandbox {sandbox_id} not found")))?;
-            // Only a suspended row's claim waits for a hold.
+            // Only a suspended row's hold is also checked before the claim.
             let held = if row.state.is_unowned(crate::state::SandboxState::Suspended) {
                 suspended_eviction_hold(&db, &sandbox_id)?
             } else {

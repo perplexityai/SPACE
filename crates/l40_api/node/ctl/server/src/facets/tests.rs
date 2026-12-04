@@ -477,6 +477,9 @@ fn cluster_deleted_evict_refusal_without_a_horizon_keeps_the_flat_backoff() {
     // as do the other non-failure codes.
     for status in [
         tonic::Status::failed_precondition("sandbox is an unclaimed pool slot"),
+        pplx_space_sbx_mgr_client::retained_filesystem_only_copy_status(
+            "retained filesystem may be the only copy".to_string(),
+        ),
         tonic::Status::not_found("row gone"),
         tonic::Status::unimplemented("old sbx-manager"),
         tonic::Status::unavailable("draining"),
@@ -487,6 +490,18 @@ fn cluster_deleted_evict_refusal_without_a_horizon_keeps_the_flat_backoff() {
             ClusterDeletedEvictDisposition::Deferred(CLUSTER_DELETED_EVICT_BACKOFF)
         );
     }
+}
+
+#[test]
+fn a_retained_only_copy_does_not_disable_or_count_against_widened_eviction() {
+    let status = pplx_space_sbx_mgr_client::retained_filesystem_only_copy_status(
+        "retained filesystem may be the only copy".to_string(),
+    );
+    let mut budget = ClusterDeletedEvictBudget::default();
+    assert!(budget.admit_request(true, false));
+    assert!(!budget.record_refusal(&status));
+    assert_eq!(budget.evicted(), 0);
+    assert!(budget.admit_request(true, false));
 }
 
 #[test]

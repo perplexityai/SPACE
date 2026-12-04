@@ -1,5 +1,70 @@
 use super::*;
 use crate::db::fixture::insert_test_sandbox;
+use crate::db::test_fixtures::{aged, database_rows, other_release};
+
+fn absent_eviction_witness(conn: &Connection, id: &str) -> ClusterAbsentEvictionWitness {
+    aged::sandbox_state_changed_at(conn, id, "1000000000");
+    aged::sandbox_updated_at(conn, id, "1000000000");
+    let row = get_sandbox(conn, id).unwrap().unwrap();
+    ClusterAbsentEvictionWitness {
+        state: row.state.unowned().unwrap(),
+        state_changed_at: sandbox_state_changed_at_witness(conn, id).unwrap().unwrap(),
+        requested_id_reuse_at: requested_id_reuse_at(conn, id).unwrap(),
+        updated_at: None,
+        node_execution_id: row.node_execution_id,
+        execution_generation: row.space_api_route_identity.execution_generation,
+        pid: row.pid,
+        current_local_artifact_id: row.current_local_artifact_id,
+        failure_reason: row.failure_reason,
+        owner: row.user,
+    }
+}
+
+#[test]
+fn absent_eviction_claim_refuses_an_only_copy_retained_by_a_historical_failure() {
+    let conn = test_conn();
+    let id = SandboxId::new().to_string();
+    insert_test_sandbox(&conn, &id, SandboxState::Created);
+    let owner = SandboxOwner::platform_user(pplx_space_accounts::UserId::new());
+    update_user(&conn, &id, &owner).unwrap();
+    other_release::failed_after_suspend_publication_failure(&conn, &id);
+    let witness = absent_eviction_witness(&conn, &id);
+    let before = database_rows(&conn);
+
+    assert_eq!(
+        claim_cluster_absent_sandbox_for_eviction(&conn, &id, &witness).unwrap(),
+        ClusterAbsentEvictionClaim::RetainedFilesystemOnlyCopy
+    );
+    assert_eq!(database_rows(&conn), before);
+}
+
+#[test]
+fn absent_eviction_claim_cannot_end_an_unmarked_teardown_suspend() {
+    let conn = test_conn();
+    let id = SandboxId::new().to_string();
+    insert_test_sandbox(&conn, &id, SandboxState::Paused);
+    let owner = SandboxOwner::platform_user(pplx_space_accounts::UserId::new());
+    update_user(&conn, &id, &owner).unwrap();
+    begin_teardown_suspend(
+        &conn,
+        &id,
+        ExecutionGeneration::new(1).unwrap(),
+        LocalArtifactId::new(),
+    )
+    .unwrap();
+    let witness = absent_eviction_witness(&conn, &id);
+    assert_eq!(witness.state, SandboxState::Suspending);
+    assert!(witness.failure_reason.is_none());
+    let status = teardown_suspend_status(&conn, &id).unwrap().unwrap();
+    assert!(status.operation.unwrap().status.is_active());
+    let before = database_rows(&conn);
+
+    assert_eq!(
+        claim_cluster_absent_sandbox_for_eviction(&conn, &id, &witness).unwrap(),
+        ClusterAbsentEvictionClaim::SuspendPublicationPending
+    );
+    assert_eq!(database_rows(&conn), before);
+}
 
 /// A suspended sandbox pinning a checkpoint artifact; returns its id and pin.
 fn pinned_suspended(conn: &Connection) -> (String, String) {

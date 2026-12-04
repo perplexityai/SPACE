@@ -8098,6 +8098,112 @@ pub(crate) mod service_tests {
     ];
 
     #[tokio::test]
+    async fn cluster_absent_eviction_keeps_a_historical_failed_rows_only_copy() {
+        use crate::db::test_fixtures::{aged, database_rows, other_release};
+
+        let conn = crate::db::test_conn();
+        let id = SandboxId::new().to_string();
+        insert_platform_owned_sandbox(&conn, &id, SandboxState::Created, None);
+        other_release::failed_after_suspend_publication_failure(&conn, &id);
+        aged::sandbox_state_changed_at(&conn, &id, "1000000000");
+        aged::sandbox_updated_at(&conn, &id, "1000000000");
+        let mut service = service_with_runtime_probe(conn, false);
+        service.irrelevant_local_sandbox_eviction_enabled = true;
+        // Stand in for node-manager's physical deletion. If the claim proceeds,
+        // the same dispatch that deletes the ordinary failure removes the file.
+        let retained = tempfile::tempdir().unwrap();
+        let rootfs = retained.path().join("rootfs");
+        std::fs::write(&rootfs, b"unpublished work").unwrap();
+        let cleanup_source = rootfs.clone();
+        *service.cleanup_executor.dispatch.lock().unwrap() = Some(Arc::new(move |_, _| {
+            let source = cleanup_source.clone();
+            Box::pin(async move {
+                tokio::fs::remove_file(source).await.unwrap();
+                Ok(())
+            })
+        }));
+
+        let before = database_rows(&service.db.lock().unwrap());
+        let error = service
+            .evict_cluster_deleted_sandbox(root_peer_observed_request(&id, SandboxState::Failed))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+        assert!(pplx_space_sbx_mgr_client::is_retained_filesystem_only_copy_status(&error));
+        assert_eq!(std::fs::read(&rootfs).unwrap(), b"unpublished work");
+        {
+            let db = service.db.lock().unwrap();
+            assert_eq!(database_rows(&db), before);
+            other_release::failed_after_runtime_death(&db, &id);
+        }
+
+        service
+            .evict_cluster_deleted_sandbox(root_peer_observed_request(&id, SandboxState::Failed))
+            .await
+            .unwrap();
+        assert!(!rootfs.exists());
+        assert!(
+            crate::db::read::sandbox(&service.db.lock().unwrap(), &id)
+                .unwrap()
+                .is_none()
+        );
+        service.shutdown_token.cancel();
+        service.task_tracker.close();
+        tokio::time::timeout(Duration::from_secs(5), service.task_tracker.wait())
+            .await
+            .expect("eviction and cleanup tasks must drain");
+    }
+
+    #[tokio::test]
+    async fn cluster_absent_eviction_waits_for_a_persisted_snapshot_upload() {
+        use crate::db::test_fixtures::{aged, database_rows, other_release};
+
+        for state in [SandboxState::Failed, SandboxState::Stopping] {
+            let conn = crate::db::test_conn();
+            let id = SandboxId::new().to_string();
+            if state == SandboxState::Failed {
+                insert_platform_owned_sandbox(&conn, &id, SandboxState::Created, None);
+                other_release::failed_after_runtime_death(&conn, &id);
+            } else {
+                insert_platform_owned_sandbox(&conn, &id, state, None);
+            }
+            aged::sandbox_state_changed_at(&conn, &id, "1000000000");
+            aged::sandbox_updated_at(&conn, &id, "1000000000");
+            let upload = insert_running_snapshot_upload_job(&conn, &id);
+            let mut service = service_with_runtime_probe(conn, false);
+            service.irrelevant_local_sandbox_eviction_enabled = true;
+            *service.cleanup_executor.dispatch.lock().unwrap() =
+                Some(Arc::new(|_, _| Box::pin(async { Ok(()) })));
+            let before = database_rows(&service.db.lock().unwrap());
+            let error = service
+                .evict_cluster_deleted_sandbox(root_peer_observed_request(&id, state))
+                .await
+                .unwrap_err();
+            assert_eq!(error.code(), tonic::Code::Aborted, "{state}");
+            assert!(error.message().contains("an upload of its artifacts"));
+            {
+                let db = service.db.lock().unwrap();
+                assert_eq!(database_rows(&db), before);
+                assert!(pplx_space_common_jobs::db::complete_job(db.raw(), &upload, 0).unwrap());
+            }
+            service
+                .evict_cluster_deleted_sandbox(root_peer_observed_request(&id, state))
+                .await
+                .unwrap();
+            assert!(
+                crate::db::read::sandbox(&service.db.lock().unwrap(), &id)
+                    .unwrap()
+                    .is_none()
+            );
+            service.shutdown_token.cancel();
+            service.task_tracker.close();
+            tokio::time::timeout(Duration::from_secs(5), service.task_tracker.wait())
+                .await
+                .expect("eviction and cleanup tasks must drain");
+        }
+    }
+
+    #[tokio::test]
     async fn cluster_absent_eviction_refuses_residents_without_a_node_execution_identity() {
         use crate::db::test_fixtures::{aged, other_release, state_write_fixtures::seed_runtime};
 
@@ -8330,10 +8436,7 @@ pub(crate) mod service_tests {
                 assert_eq!(refused.code(), tonic::Code::Aborted, "{state}");
                 drop(staging);
             }
-            if matches!(
-                state,
-                SandboxState::Started | SandboxState::Paused | SandboxState::Failed
-            ) {
+            {
                 let capture = service
                     .write_gate
                     .try_lock(&id, DrainCompatible::DrainSuspend)
