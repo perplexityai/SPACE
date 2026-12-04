@@ -2041,7 +2041,7 @@ async fn a_wake_of_a_sealed_sandbox_is_a_retryable_503_without_a_pod() -> TestRe
         &mut *tx,
         fixture.sandbox_id,
         token,
-        std::time::Duration::from_secs(60),
+        std::time::Duration::from_secs(300),
     )
     .await?
     .expect("eligible");
@@ -2052,32 +2052,48 @@ async fn a_wake_of_a_sealed_sandbox_is_a_retryable_503_without_a_pod() -> TestRe
         mock_kubernetes_client(pod_creates.clone()),
     );
     let controller = SandboxController::new(
-        crate::controllers::substrate::Substrate::from_kubernetes(substrate),
+        crate::controllers::substrate::Substrate::from_kubernetes(substrate.clone()),
     );
 
-    for action in [SandboxAction::Restore, SandboxAction::Wake] {
-        let sandbox = crate::controllers::sandbox::fetch_sandbox(&db.pool, fixture.sandbox_id)
-            .await?
-            .expect("sandbox row exists");
-        let error = controller
-            .action(
-                &Db::from(db.pool.clone()),
-                fixture.sandbox_id,
-                Some(&sandbox),
-                SandboxApiMetricIdentity::native(action.as_str()),
-                action,
-                None,
-                crate::controllers::substrate::ActivationClient::Native,
-            )
-            .await
-            .expect_err("a sealed row can't restore yet");
-        assert_eq!(
-            error.status(),
-            axum::http::StatusCode::SERVICE_UNAVAILABLE,
-            "{action:?}: {error:?}"
-        );
-        assert_eq!(fixture.lifecycle(&db.pool).await?.0, "suspended");
-    }
+    let sandbox = crate::controllers::sandbox::fetch_sandbox(&db.pool, fixture.sandbox_id)
+        .await?
+        .expect("sandbox row exists");
+    let restore_req = crate::models::SandboxActivationRequest {
+        blocking: Some(true),
+        ready_timeout_secs: Some(1),
+    };
+    let error = controller
+        .action(
+            &Db::from(db.pool.clone()),
+            fixture.sandbox_id,
+            Some(&sandbox),
+            SandboxApiMetricIdentity::native("restore"),
+            SandboxAction::Restore,
+            Some(restore_req),
+            crate::controllers::substrate::ActivationClient::Native,
+        )
+        .await
+        .expect_err("a sealed row can't restore while the seal outlives ready_timeout");
+    assert_eq!(error.status(), axum::http::StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(fixture.lifecycle(&db.pool).await?.0, "suspended");
+
+    let wake_err = crate::controllers::ControllerError::from(
+        pplx_space_substrate::SubstrateAdapter::wake_execution(
+            &substrate,
+            SandboxApiMetricIdentity::native("wake"),
+            &sandbox,
+            std::time::Duration::from_millis(50),
+            None,
+            pplx_space_substrate::RecoveryCharge::exempt_for_tests(),
+        )
+        .await
+        .expect_err("wake bounds its wait on an active seal"),
+    );
+    assert_eq!(
+        wake_err.status(),
+        axum::http::StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(fixture.lifecycle(&db.pool).await?.0, "suspended");
     assert!(pod_creates.lock().expect("pod creates").is_empty());
     assert!(memory_drop::sealed(&db.pool, fixture.sandbox_id).await?);
     Ok(())

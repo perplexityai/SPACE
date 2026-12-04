@@ -983,6 +983,8 @@ pub struct KubernetesSubstrate {
     /// The runtime environment policy the resume- and start-time upgrade
     /// decision reads, shared by clones.
     runtime_policy: pplx_space_substrate::runtime_upgrade::RuntimePolicyCache,
+    /// Optional restore-time checkpoint memory drop executor.
+    memory_drop: Option<Arc<dyn pplx_space_substrate::runtime_upgrade::RestoreMemoryDrop>>,
     /// Readiness, preserve-decision, suspend and connect budgets. Production
     /// takes the default, which is the constants each one names.
     budgets: SubstrateBudgets,
@@ -1072,6 +1074,7 @@ impl KubernetesSubstrate {
                     recovery_join_backoff: execution::RecoveryJoinBackoffPolicy::default(),
                     runtime_policy:
                         pplx_space_substrate::runtime_upgrade::RuntimePolicyCache::default(),
+                    memory_drop: None,
                     budgets: SubstrateBudgets::default(),
                     shutdown_token,
                     task_tracker,

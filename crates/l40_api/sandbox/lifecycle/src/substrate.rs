@@ -140,6 +140,36 @@ impl Substrate {
         self.capabilities().boots_required_environment && self.environment_placement().refuses()
     }
 
+    /// Attach the restore-time memory-drop executor when running on Kubernetes.
+    pub fn with_memory_drop(
+        self,
+        memory_drop: Option<
+            std::sync::Arc<dyn pplx_space_substrate::runtime_upgrade::RestoreMemoryDrop>,
+        >,
+    ) -> Self {
+        match self.inner {
+            Inner::Direct(substrate) => {
+                drop(memory_drop);
+                Self {
+                    inner: Inner::Direct(substrate),
+                }
+            }
+            #[cfg(feature = "kubernetes")]
+            Inner::Kubernetes(substrate) => Self {
+                inner: Inner::Kubernetes(Box::new((*substrate).with_memory_drop(memory_drop))),
+            },
+        }
+    }
+
+    /// Clear any cached runtime environment policy after a local admin write.
+    pub fn invalidate_runtime_policy_cache(&self) {
+        match &self.inner {
+            Inner::Direct(_) => {}
+            #[cfg(feature = "kubernetes")]
+            Inner::Kubernetes(substrate) => substrate.invalidate_runtime_policy_cache(),
+        }
+    }
+
     /// Run on the Direct substrate.
     pub fn from_direct(substrate: direct::DirectSubstrate) -> Self {
         Self {

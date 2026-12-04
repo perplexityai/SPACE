@@ -14,10 +14,37 @@ use pplx_space_runtime_environment_policy_store::RuntimeEnvironmentState;
 use pplx_space_sandbox_model::SandboxId;
 use pplx_space_substrate::SubstrateError;
 use pplx_space_substrate::runtime_upgrade::{
-    RuntimePlan, UpgradeActivation, attribute, decide, stranded_error,
+    RestoreMemoryDrop, RuntimePlan, UpgradeActivation, attribute, decide, stranded_error,
 };
+use std::collections::BTreeSet;
+use std::sync::Arc;
 
 impl KubernetesSubstrate {
+    pub fn with_memory_drop(mut self, memory_drop: Option<Arc<dyn RestoreMemoryDrop>>) -> Self {
+        self.memory_drop = memory_drop;
+        self
+    }
+
+    pub fn has_memory_drop(&self) -> bool {
+        self.memory_drop.is_some()
+    }
+
+    pub fn invalidate_runtime_policy_cache(&self) {
+        self.runtime_policy.invalidate();
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn cached_runtime_policy_for_test(
+        &self,
+    ) -> Result<
+        Arc<pplx_space_runtime_environment_policy_store::RuntimeEnvironmentPolicyRecord>,
+        SubstrateError,
+    > {
+        self.runtime_policy
+            .get(|| self.store.runtime_environment_policy_record())
+            .await
+    }
+
     /// The runtime upgrade an activation of `sandbox_id` asks the node for,
     /// or `None` to start or restore as recorded. A stranded sandbox is
     /// refused. `restore_storage_uri` is the restore's selected checkpoint,
@@ -31,10 +58,11 @@ impl KubernetesSubstrate {
         if !self.k8s.runtime_upgrade_at_activation.is_enabled() {
             return Ok(None);
         }
-        let policy = self
+        let policy_record = self
             .runtime_policy
-            .get(|| self.store.runtime_environment_policy())
+            .get(|| self.store.runtime_environment_policy_record())
             .await?;
+        let policy = &policy_record.policy;
         // Without a default the policy narrows nothing, so no evidence is
         // needed.
         if policy.default_environment.is_none() {
@@ -77,7 +105,8 @@ impl KubernetesSubstrate {
         let from_catalog = catalog
             .iter()
             .find(|environment| environment.reference == from);
-        let plan = match decide(&policy, activation, from, from_catalog) {
+        let empty_retired = BTreeSet::new();
+        let plan = match decide(policy, &empty_retired, activation, from, from_catalog) {
             // The cached policy may be up to its TTL old. Before asking the
             // node to discard a checkpoint's memory, decide again on the
             // policy as it is now: an environment allowed again in the
@@ -85,14 +114,25 @@ impl KubernetesSubstrate {
             RuntimePlan::ColdBootUpgrade(to_default)
                 if to_default.authorization(activation).memory_loss =>
             {
-                let current = self.store.runtime_environment_policy().await?;
-                decide(&current, activation, from, from_catalog)
+                let current = self
+                    .runtime_policy
+                    .refresh(|| self.store.runtime_environment_policy_record())
+                    .await?;
+                decide(
+                    &current.policy,
+                    &empty_retired,
+                    activation,
+                    from,
+                    from_catalog,
+                )
             }
             plan => plan,
         };
         record(sandbox_id, activation, plan);
         match plan {
-            RuntimePlan::AsRecorded | RuntimePlan::RestoreOnDefault(_) => Ok(None),
+            RuntimePlan::AsRecorded
+            | RuntimePlan::RestoreOnDefault(_)
+            | RuntimePlan::DropMemoryAndColdBoot(_) => Ok(None),
             RuntimePlan::ColdBootUpgrade(to_default) => {
                 let upgrade = to_default.wake_upgrade(
                     sandbox_id,
@@ -138,6 +178,7 @@ fn record(sandbox_id: SandboxId, activation: UpgradeActivation, plan: RuntimePla
     let to_default = match plan {
         RuntimePlan::AsRecorded => None,
         RuntimePlan::RestoreOnDefault(to_default)
+        | RuntimePlan::DropMemoryAndColdBoot(to_default)
         | RuntimePlan::ColdBootUpgrade(to_default)
         | RuntimePlan::Stranded(to_default) => Some(to_default),
     };
