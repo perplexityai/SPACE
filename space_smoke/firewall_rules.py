@@ -15,9 +15,9 @@ No Kind chart turns this path on, so the scenario turns it on for the run
 and puts it back. The settings are written under the public API mutation
 Lease, recorded on it before the first write, so a run killed before its
 restore leaves the record and the Lease's next holder (any Kind scenario's
-preflight) puts them back. With node-manager's binding on, a worker refuses
-every launch until it has accepted an assignment, so until a revision
-reaches a worker, sandboxes run only where one has.
+preflight) puts them back. With node-manager's binding on, a worker that
+has accepted no assignment launches unchecked; once it has, each launch is
+checked against it.
 
 The guest's pre-TPROXY guardrails drop every private destination, so the
 destinations the rules are judged against are a test-owned address outside
@@ -25,13 +25,13 @@ them (`DESTINATION`), on a dummy interface of each worker's host network
 namespace, where that worker's guests reach it. Probes run in the guest,
 because the rules match only traffic from the guest's tap.
 
-There is no abort: a run leaves its rollout unfinished, and the next run is
-inconclusive until the bench is recreated.
+Cleanup aborts any rollout a run started and left unfinished.
 """
 
 from __future__ import annotations
 
 import json
+import re
 import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
@@ -109,6 +109,7 @@ BLOCKED_PROBE = (
     "rc=$?; printf '\\nrc=%s\\n' \"$rc\""
 )
 KEPT_READS = 40
+NODE_REFUSAL = re.compile(r"round \d+: the node refused the install: (.+)", re.DOTALL)
 
 
 def drop_rule(rule_id: str, port: int) -> dict[str, object]:
@@ -125,6 +126,10 @@ def drop_rule(rule_id: str, port: int) -> dict[str, object]:
 
 def ruleset(*rules: Mapping[str, object]) -> dict[str, object]:
     return {"schema_version": 1, "rules": list(rules)}
+
+
+# Blocks a port nothing listens on, so every guest still reaches both destinations.
+UNUSED_RULE = drop_rule("block-unused-port", 18089)
 
 
 def rule_ids(revision: Mapping[str, Any]) -> list[str]:
@@ -163,6 +168,8 @@ class FirewallRulesControl(AdminApi, Protocol):
     def probe_from_node_shell(self, node_name: str, targets: Sequence[TcpTarget], *, timeout: float) -> list[Any]: ...
 
     def firewall_rules_readbacks(self, node_name: str, sandbox_id: str | None) -> list[FirewallRulesReadback]: ...
+
+    def firewall_rules_assignment_recorded(self, node_name: str) -> bool: ...
 
     def acquire_worker_cordon_mutation(self) -> Callable[[], None]: ...
 
@@ -210,6 +217,7 @@ class FirewallRulesAssertions:
         self._clock = clock
         self._restore: Compensation | None = None
         self._cordon_lock: Compensation | None = None
+        self._aborts: dict[str, Compensation] = {}
         self._workers: list[Worker] = []
         self._node_managers: dict[str, tuple[str, int]] = {}
         self._reads: list[object] = []
@@ -235,11 +243,11 @@ class FirewallRulesAssertions:
 
         if self._control.console_api("GET", RULES_PATH).status == 404:
             raise InconclusiveSmoke("the API serves no /admin/api/v1/firewall-rules: it predates firewall rules")
-        unfinished = self._get(f"{ROLLOUTS_PATH}?unfinished=true").get("rollouts") or []
+        unfinished = self._unfinished()
         if unfinished:
             raise InconclusiveSmoke(
-                "an unfinished firewall rollout is already on the bench and no abort exists: "
-                f"{[entry.get('id') for entry in unfinished]}; recreate the bench"
+                f"an unfinished firewall rollout is already on the bench: {[entry.get('id') for entry in unfinished]}; "
+                "abort it"
             )
         workers = [
             node for node in self._get(NODES_PATH)
@@ -320,12 +328,13 @@ class FirewallRulesAssertions:
             after == {**standing, **wanted}, "every workload must run the firewall rules settings", observed=after
         )
 
-    def withhold_report(self, worker: Worker) -> None:
-        """Have node-ctl drop every report from `worker`, which still fetches and syncs; put back with the rest."""
+    def withhold_report(self, worker: Worker | None) -> None:
+        """Have node-ctl drop every report from `worker`, which still fetches and syncs, or none; put back with the rest."""
 
-        self._control.set_firewall_rules_env({WITHHOLD_REPORT_KEY: worker.name}, restore=False)
+        name = worker.name if worker else None
+        self._control.set_firewall_rules_env({WITHHOLD_REPORT_KEY: name}, restore=False)
         after = self._control.firewall_rules_env().get(WITHHOLD_REPORT_KEY)
-        self._fixture.verify(after == worker.name, "node-ctl must run with the withheld report", observed=after)
+        self._fixture.verify(after == name, "node-ctl must run with the withheld report setting", observed=after)
 
     def restore_settings(self) -> None:
         """Put the recorded settings back, public API first, as a phase; cleanup retries a failure."""
@@ -385,44 +394,117 @@ class FirewallRulesAssertions:
     def push(self, revision: Mapping[str, Any], *, expected: str | None, reason: str) -> Pushed:
         """Push `revision` against `expected`; a lost reply is recovered by the run-unique reason, never retried."""
 
+        return self._start(ROLLOUTS_PATH, {"revision": dict(revision)}, revision, expected=expected, reason=reason)
+
+    def rollback(self, revision: Mapping[str, Any], *, expected: str, reason: str) -> Pushed:
+        """Roll back without naming a revision; `revision` is the ruleset it should restore."""
+
+        return self._start(f"{ROLLOUTS_PATH}:rollback", {}, revision, expected=expected, reason=reason)
+
+    def _start(
+        self, path: str, body: Mapping[str, Any], revision: Mapping[str, Any], *, expected: str | None, reason: str
+    ) -> Pushed:
         reason = f"{reason} [{uuid.uuid4()}]"
-        body = {"expected_adopted_revision_id": expected, "reason": reason, "revision": dict(revision)}
         try:
-            response = self._control.console_api("POST", ROLLOUTS_PATH, body)
+            response = self._control.console_api(
+                "POST", path, {**body, "expected_adopted_revision_id": expected, "reason": reason}
+            )
         except SmokeConfigurationError as error:
             return self._recover(reason, revision, error)
         self._fixture.record(f"push_{reason}", {"status": response.status, "body": response.body})
         if response.status in (502, 503, 504):
             return self._recover(reason, revision, response.body)
         if response.status == 403:
-            raise InconclusiveSmoke("privilege is denied: the admin API refuses a firewall rules push")
+            raise InconclusiveSmoke(f"privilege is denied: the admin API refuses POST {path}")
         self._fixture.verify(
             response.status == 201 and isinstance(response.body, dict),
             "the API must start the firewall rules rollout",
             status=response.status,
             body=response.body,
         )
-        return Pushed(
+        return self._started(Pushed(
             rollout_id=str(response.body["rollout_id"]),
             revision_id=str(response.body["revision_id"]),
             review=response.body["review"],
             revision=revision,
+        ))
+
+    def _started(self, pushed: Pushed) -> Pushed:
+        self._aborts[pushed.rollout_id] = self._scope.defer(
+            f"abort firewall rollout {pushed.rollout_id} unless it finished",
+            lambda: self._abort_unless_finished(pushed.rollout_id),
+            critical=True,
+        )
+        return pushed
+
+    def _unfinished(self) -> list[dict[str, Any]]:
+        return self._get(f"{ROLLOUTS_PATH}?unfinished=true").get("rollouts") or []
+
+    def abort(self, pushed: Pushed, *, adopted: str) -> None:
+        """Abort at a fresh generation: the slot is freed and each issued worker is assigned `adopted` anew."""
+
+        generation = int(self.rollout(pushed.rollout_id)["generation"])
+        response = self._post_abort(pushed.rollout_id, generation)
+        self._fixture.verify(
+            response.status == 200
+            and isinstance(response.body, dict)
+            and response.body.get("phase") == "aborted"
+            and int(response.body.get("generation") or 0) > generation,
+            f"the API must abort the rollout at generation {generation}",
+            status=response.status,
+            body=response.body,
+        )
+        self._aborts.pop(pushed.rollout_id).disarm()
+        unfinished = self._unfinished()
+        self._fixture.verify(not unfinished, "an abort must free the rollout slot", unfinished=unfinished)
+        issued = [item for item in self.items(pushed.rollout_id) if item.get("issued")]
+        self._fixture.verify(
+            bool(issued)
+            and all(
+                (item.get("current_assignment") or {}).get("revision_id") == adopted
+                and int((item.get("current_assignment") or {}).get("assignment_generation") or 0)
+                > int(item["issued"].get("assignment_generation") or 0)
+                for item in issued
+            ),
+            f"the abort must assign {adopted} at a new generation to each worker it was issued to",
+            items=issued,
         )
 
+    def _post_abort(self, rollout_id: str, generation: int) -> Any:
+        response = self._control.console_api(
+            "POST", f"{ROLLOUTS_PATH}/{rollout_id}:abort", {"reason": "space_smoke: abort"}, if_match=generation
+        )
+        self._fixture.record(f"abort_{rollout_id}_{generation}", {"status": response.status, "body": response.body})
+        return response
+
+    def _abort_unless_finished(self, rollout_id: str) -> None:
+        # A stale generation is a rollout that moved on meanwhile: read it again, once.
+        for _ in range(2):
+            rollout = self.rollout(rollout_id)
+            if rollout.get("finished_at"):
+                return
+            response = self._post_abort(rollout_id, int(rollout["generation"]))
+            finished = isinstance(response.body, dict) and response.body.get("refusal") == "finished"
+            if response.status == 200 or (response.status == 409 and finished):
+                return
+            if response.status != 412:
+                break
+        raise SmokeConfigurationError(f"could not abort firewall rollout {rollout_id}: {response.status} {response.body!r:.300}")
+
     def _recover(self, reason: str, revision: Mapping[str, Any], cause: object) -> Pushed:
-        unfinished = self._get(f"{ROLLOUTS_PATH}?unfinished=true").get("rollouts") or []
+        unfinished = self._unfinished()
         ours = [entry for entry in unfinished if entry.get("reason") == reason]
         self._fixture.record("push_recovery", {"cause": repr(cause)[:300], "found": ours})
         if not ours:
             # The push may never have reached the API; that proves nothing.
             raise InconclusiveSmoke(f"a firewall rules push got no answer and started no rollout: {cause!r:.300}")
         self._fixture.verify(len(ours) == 1, "one push must start one rollout", found=ours)
-        return Pushed(
+        return self._started(Pushed(
             rollout_id=str(ours[0]["id"]),
             revision_id=str(ours[0]["to_revision_id"]),
             review=None,
             revision=revision,
-        )
+        ))
 
     def _keep(self, read: object) -> None:
         self._reads.append({"at": round(self._clock(), 1), **(read if isinstance(read, dict) else {"read": read})})
@@ -493,19 +575,76 @@ class FirewallRulesAssertions:
         evidence = canary.get("evidence") or {}
         assignment = canary.get("current_assignment") or {}
         self._fixture.verify(
-            evidence.get("accepted_round") is not None and assignment.get("revision_id") == pushed.revision_id,
-            "the canary is done from an accepted report of a round on the pushed revision",
+            evidence.get("accepted_round") is not None
+            and assignment.get("revision_id") == pushed.revision_id
+            and assignment.get("assignment_generation") == canary["issued"].get("assignment_generation"),
+            "the canary is done from an accepted report of a round on the generation the rollout issued",
             canary=canary,
             revision_id=pushed.revision_id,
         )
-        others = [item for item in items if item is not canary]
-        self._fixture.verify(
-            all((item.get("current_assignment") or {}).get("revision_id") != pushed.revision_id for item in others),
-            "no other worker may be assigned the revision",
-            items=items,
-        )
         self.expect_node_managers_unchanged("before the canary's item was accepted done")
         return self.worker(str(canary["node_id"]))
+
+    def held_ruleset(self, pushed: Pushed, guest: Ecw, worker: Worker) -> str | None:
+        """Why `guest`, just launched on `worker`, launched checked: what `worker` was assigned or saved, or None.
+
+        When it returns None, the guest's slot must not hold `pushed`'s rules
+        yet. A record is only ever written, so one absent now was absent at
+        the launch.
+        """
+
+        item = self._item(pushed, worker)
+        recorded = self._control.firewall_rules_assignment_recorded(worker.name)
+        readbacks = self._control.firewall_rules_readbacks(worker.name, guest.sandbox.sandbox_id)
+        self._fixture.record(
+            f"unruled_{worker.name}", {"item": item, "recorded": recorded, "readbacks": [vars(r) for r in readbacks]}
+        )
+        if item.get("current_assignment") is not None or recorded:
+            return (
+                f"{worker.name} had already been assigned or accepted a firewall ruleset (assignment "
+                f"{item.get('current_assignment')}, saved record {recorded}), so its launch was checked"
+            )
+        expected = [f"space-firewall-rule:{rule_id}" for rule_id in rule_ids(pushed.revision)]
+        self._fixture.verify(
+            len(readbacks) == 1 and _comments(readbacks[0]) != expected,
+            f"a sandbox launched on {worker.name}, which has accepted nothing, must not enforce the canary's revision",
+            readbacks=[vars(r) for r in readbacks],
+        )
+        return None
+
+    def await_refused(self, pushed: Pushed, worker: Worker) -> None:
+        """`worker`'s item fails on node-manager's refusal to install the revision, nft's error given."""
+
+        deadline = self._clock() + ITEM_DONE_TIMEOUT_SECONDS
+        while True:
+            items = self.items(pushed.rollout_id)
+            self._guard_census(items)
+            issued = [item for item in items if item.get("issued")]
+            self._fixture.verify(
+                [item.get("node_id") for item in issued] == [worker.node_id] and issued[0].get("phase") != "done",
+                "only the canary may be issued the revision, and it must never be done",
+                items=items,
+            )
+            if issued[0].get("phase") == "failed":
+                break
+            self._fixture.verify(self._clock() < deadline, "the canary's item must fail", items=items)
+            self._wait(POLL_SECONDS)
+        item = issued[0]
+        assignment = item.get("current_assignment") or {}
+        refused = NODE_REFUSAL.fullmatch(str(item.get("last_error") or ""))
+        self._fixture.verify(
+            assignment.get("revision_id") == pushed.revision_id
+            and assignment.get("assignment_generation") == item["issued"].get("assignment_generation")
+            and refused is not None
+            and "gretap" in refused.group(1),
+            "the canary's item fails because the node refused the install, with nft's error",
+            item=item,
+        )
+
+    def _item(self, pushed: Pushed, worker: Worker) -> dict[str, Any]:
+        items = [item for item in self.items(pushed.rollout_id) if item.get("node_id") == worker.node_id]
+        self._fixture.verify(len(items) == 1, f"{worker.name} must be one of the rollout's targets", items=items)
+        return items[0]
 
     def hold_canary(self, pushed: Pushed, *, adopted: str | None) -> None:
         """For several revisits the rollout stays in canary, one worker issued, and the default unchanged."""
@@ -574,6 +713,7 @@ class FirewallRulesAssertions:
             )
             self._fixture.verify(self._clock() < deadline, "the promoted rollout must complete", rollout=rollout, items=items)
             self._wait(POLL_SECONDS)
+        self._aborts.pop(pushed.rollout_id).disarm()
         self.expect_node_managers_unchanged("before the completion was accepted")
         self._fixture.verify(
             sorted(str(item["node_id"]) for item in items) == targets

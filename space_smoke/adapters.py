@@ -1221,6 +1221,8 @@ FIREWALL_RULES_LISTENER_NAME = "space-smoke-fw-listener"
 # Outside every private range the guest's pre-TPROXY guardrails drop, and
 # outside the sandbox namespace policy's exceptions.
 FIREWALL_RULES_DESTINATION_NETWORK = ipaddress.IPv4Network("198.18.0.0/15")
+# Where a worker's node-manager saves the firewall assignment it accepted.
+FIREWALL_RULES_ASSIGNMENT_RECORD = "/space/run/node-manager/firewall-assignment.json"
 SELECTOR_KEY_ENV = "SPACE_SANDBOX_NODE_SELECTOR_KEY"
 SELECTOR_VALUE_ENV = "SPACE_SANDBOX_NODE_SELECTOR_VALUE"
 SELECTOR_LABELS_ENV = "SPACE_SANDBOX_NODE_SELECTOR_LABELS"
@@ -5114,6 +5116,17 @@ class KindHarness:
                 )
             )
         return readbacks
+
+    def firewall_rules_assignment_recorded(self, node_name: str) -> bool:
+        """Whether the worker's node-manager has a saved firewall assignment record."""
+
+        output = _require_ok(
+            self._node_shell_exec(
+                node_name, f"if test -e {FIREWALL_RULES_ASSIGNMENT_RECORD}; then echo yes; else echo no; fi\n", timeout=60
+            ),
+            f"look for the firewall assignment record on {node_name}",
+        )
+        return output.strip() == "yes"
 
     # --- node-ctl admission fence -------------------------------------------
 

@@ -1,35 +1,47 @@
 """A firewall rules rollout is promoted, completed and adopted only on authenticated reports."""
 
 import space_smoke as smoke
-from space_smoke.firewall_rules import ALLOWED_PORT, BLOCKED_PORT, drop_rule, ruleset
+from space_smoke.firewall_rules import (
+    ALLOWED_PORT,
+    BLOCKED_PORT,
+    UNUSED_RULE,
+    drop_rule,
+    ruleset,
+)
+from space_smoke.runtime import InconclusiveSmoke
 
 # A blocks only a port nothing listens on, so every guest reaches both
 # destinations under it. B adds the blocked port, C the allowed one.
-UNUSED = drop_rule("block-unused-port", 18089)
-REVISION_A = ruleset(UNUSED)
-REVISION_B = ruleset(UNUSED, drop_rule("block-blocked-port", BLOCKED_PORT))
-REVISION_C = ruleset(UNUSED, drop_rule("block-blocked-port", BLOCKED_PORT), drop_rule("block-allowed-port", ALLOWED_PORT))
+REVISION_A = ruleset(UNUSED_RULE)
+REVISION_B = ruleset(UNUSED_RULE, drop_rule("block-blocked-port", BLOCKED_PORT))
+REVISION_C = ruleset(
+    UNUSED_RULE, drop_rule("block-blocked-port", BLOCKED_PORT), drop_rule("block-allowed-port", ALLOWED_PORT)
+)
 
 
 # Turns the firewall rules path on for the run and puts it back
 # (`space_smoke/firewall_rules.py`). Ends inconclusive, naming the reason,
 # with fewer than two live workers, an unfinished rollout already on the
-# bench, a denied privilege, or no readback. Tear the bench down after a
-# run: no abort exists, and the run leaves C's rollout unfinished.
+# bench, a denied privilege, or no readback, and, after a full run, when
+# the other worker had already been assigned a ruleset, as any earlier
+# firewall rules run on the bench leaves it.
 @smoke.scenario(
     "local.firewall_rules_rollout_proves_and_adopts",
     tier="manual",
     manual_reason=(
         "Rolls the Internal API, every worker node-manager and node-ctl, the cluster controller and "
         "the public APIs to turn the firewall rules path on, and back, and withholds one worker's "
-        "reports; there is no abort, so the rollout it leaves unfinished makes every later run "
-        "inconclusive until the bench is recreated."
+        "reports. Run it first on a new bench: after any earlier firewall rules run it ends "
+        "inconclusive, as the other worker no longer launches unchecked."
     ),
     test_hooks="SPACE_NODECTL_TEST_FIREWALL_RULES_WITHHOLD_REPORT",
-    # Under 10 minutes on an idle bench: thirteen workload rollouts (six
-    # each way and the withheld report's, about 80 s per direction), three
-    # canaries and two completions at the run's controller timings, four
-    # creates, the probes and the holds. The 75 minutes before cleanup's 30
+    # Node readbacks aren't access; guests made during A's canary must not
+    # idle out before the rollback reads them back.
+    sandbox=smoke.SandboxConfig(timeout=1800),
+    # About 13 minutes on an idle bench: fourteen workload rollouts (six
+    # each way and two for the withheld report, about 80 s per direction),
+    # four canaries and three completions at the run's controller timings,
+    # four creates, the probes and the holds. The 75 minutes before cleanup's 30
     # absorb a few slow rollouts or waits, not every bound at once.
     timeout_minutes=105,
     # Cleanup may have to own the settings' six rollouts back.
@@ -37,15 +49,21 @@ REVISION_C = ruleset(UNUSED, drop_rule("block-blocked-port", BLOCKED_PORT), drop
 )
 def firewall_rules_rollout_proves_and_adopts(test: smoke.KindAdmin) -> None:
     """A revision A pushed against the default is proved on its canary,
-    promoted and completed, and adopted. B pushed against A is then done
-    on the canary only: its guests drop what B blocks while a guest on the
-    other worker, still on A, reaches it, and a new sandbox on the canary
-    launches under B while A is the default. Promoted at a fresh generation, B
-    completes on every saved target from their reports and becomes the
-    default, every guest and the other worker's idle slot enforcing it.
-    Last, with the other worker's reports withheld, C pushed against B and
-    promoted is installed there, but that worker's item never becomes done,
-    the rollout never completes and B stays the default."""
+    where new sandboxes launch under A and reach both destinations, while
+    one launches unchecked on the other worker, which has accepted no
+    ruleset. Promoted and completed, A is adopted and that sandbox enforces
+    it. B pushed against A is then done on the canary only: its guests drop
+    what B blocks while the other worker's guest, still on A, reaches it,
+    and a new sandbox on the canary launches under B while A is the default.
+    Promoted at a fresh generation, B completes on every saved target from
+    their reports and becomes the default, every guest and the other
+    worker's idle slot enforcing it. With the other worker's reports
+    withheld, C pushed against B and promoted is installed there, but that
+    worker's item never becomes done, the rollout never completes and B
+    stays the default. Aborted, C frees the rollout slot and the other
+    worker is moved back to B at a new generation. With reports flowing, a
+    rollback naming no revision restores B on every guest and idle slot and
+    completes, leaving no rollout unfinished."""
 
     firewall = test.firewall_rules
 
@@ -60,21 +78,28 @@ def firewall_rules_rollout_proves_and_adopts(test: smoke.KindAdmin) -> None:
     with test.phase("both test-owned destinations answer on every worker"):
         firewall.start_destinations()
 
-    with test.phase("bootstrap A against the standing default"):
+    with test.phase("push A against the standing default"):
         a = firewall.push(REVISION_A, expected=standing, reason="space_smoke firewall rules A")
         canary = firewall.await_canary_done(a)
-        firewall.promote(a)
-        firewall.await_completed(a)
         other = next(worker for worker in firewall.workers if worker != canary)
         test.record("canary", vars(canary))
 
-    with test.phase("baseline: guests on both workers reach both destinations under A"):
+    with test.phase("during A's canary, sandboxes launch under A on the canary and unchecked on the other worker"):
         guests = [firewall.create_guest(on=canary), firewall.create_guest(on=canary)]
         bystander = firewall.create_guest(on=other)
-        for guest, on in ((guests[0], canary), (guests[1], canary), (bystander, other)):
+        held = firewall.held_ruleset(a, bystander, other)
+        for guest in guests:
+            firewall.expect_rules(guest, canary, REVISION_A)
             firewall.expect_reachable(guest, BLOCKED_PORT)
             firewall.expect_reachable(guest, ALLOWED_PORT)
-            firewall.expect_rules(guest, on, REVISION_A)
+
+    with test.phase("promote A: adopted, and the unchecked sandbox enforces it"):
+        firewall.promote(a)
+        firewall.await_completed(a)
+        # Done is the other worker's pass settled, its leased slots included.
+        firewall.expect_rules(bystander, other, REVISION_A)
+        firewall.expect_reachable(bystander, BLOCKED_PORT)
+        firewall.expect_reachable(bystander, ALLOWED_PORT)
 
     with test.phase("push B against A"):
         b = firewall.push(REVISION_B, expected=a.revision_id, reason="space_smoke firewall rules B")
@@ -132,7 +157,30 @@ def firewall_rules_rollout_proves_and_adopts(test: smoke.KindAdmin) -> None:
         firewall.expect_blocked(bystander, ALLOWED_PORT)
         firewall.hold_withheld(c, other, adopted=b.revision_id)
 
+    with test.phase("abort C: the other worker goes back to B at a new generation"):
+        firewall.abort(c, adopted=b.revision_id)
+        firewall.await_rules(bystander, other, REVISION_B)
+        firewall.expect_blocked(bystander, BLOCKED_PORT)
+        firewall.expect_reachable(bystander, ALLOWED_PORT)
+        test.verify(firewall.adopted() == b.revision_id, "B must still be the default after the abort")
+
+    with test.phase("stop withholding, then roll back naming no revision: B restored and completed"):
+        firewall.withhold_report(None)
+        rollback = firewall.rollback(REVISION_B, expected=b.revision_id, reason="space_smoke firewall rules rollback")
+        test.verify(rollback.revision_id == b.revision_id, "a rollback after C's abort must target B", rollback=vars(rollback))
+        firewall.require_canary(rollback, canary)
+        firewall.await_canary_done(rollback)
+        firewall.promote(rollback)
+        firewall.await_completed(rollback)
+        for guest in guests:
+            firewall.expect_rules(guest, canary, REVISION_B)
+        firewall.expect_rules(bystander, other, REVISION_B)
+        for worker in firewall.workers:
+            firewall.expect_idle_rules(worker, REVISION_B)
+
     firewall.expect_node_managers_unchanged("by the end of the run")
 
     with test.phase("put the firewall rules settings back, the public API first"):
         firewall.restore_settings()
+    if held is not None:
+        raise InconclusiveSmoke(f"no sandbox launched unchecked: {held}")
