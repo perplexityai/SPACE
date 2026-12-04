@@ -209,7 +209,9 @@ pub(super) async fn refresh_sandbox_desired_state(
         let mut deferred = 0_u64;
         let mut budget_exhausted = false;
         for sandbox_id in candidates {
-            let local = &local_sandbox_state_by_id[sandbox_id];
+            let Some(local) = local_sandbox_state_by_id.get(sandbox_id) else {
+                continue;
+            };
             let widened_shape = !local_row_is_cluster_deleted_reclaimable(local, false);
             if widened_shape && !widened_available {
                 continue;
@@ -254,12 +256,14 @@ pub(super) async fn refresh_sandbox_desired_state(
                 }
                 Err(status) => status,
             };
-            let disposition = if widened_shape
-                && (status.code() == Code::Unimplemented
-                    || status.metadata().contains_key(
-                        pplx_space_sbx_mgr_client::IRRELEVANT_LOCAL_EVICTION_DISABLED_METADATA,
-                    )) {
+            let widening_unavailable = status.code() == Code::Unimplemented
+                || status.metadata().contains_key(
+                    pplx_space_sbx_mgr_client::IRRELEVANT_LOCAL_EVICTION_DISABLED_METADATA,
+                );
+            if widening_unavailable {
                 widened_available = false;
+            }
+            let disposition = if widened_shape && widening_unavailable {
                 // Feature availability is a node-level refusal, not per-id
                 // backoff. A new manager can accept this id on the next sync.
                 ClusterDeletedEvictDisposition::RetryNextSync
