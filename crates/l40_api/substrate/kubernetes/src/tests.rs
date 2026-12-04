@@ -5112,7 +5112,7 @@ mod kubernetes_tests {
         // renamed out from under a compatibility view.
         let create_trigger = format!(
             "CREATE TRIGGER node_reports_started
-                 AFTER UPDATE ON {}
+                 AFTER UPDATE OF pod_ip, state ON {}
                  FOR EACH ROW
                  WHEN (NEW.active AND NEW.state = 'running' AND NEW.pod_ip IS NOT NULL)
                  EXECUTE FUNCTION node_reports_started()",

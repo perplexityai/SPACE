@@ -176,16 +176,19 @@ where
 
 /// Whether the user restore `restore_lease_token` owns already activated in
 /// place on the sandbox's active execution of `generation`: the row left
-/// `restoring` for `started` or `paused`, and that execution is routable and
-/// still carries the owner's unexpired fence. Reads only; the caller holds the
-/// sandbox row lock from [`lock_dispatch_ownership`], which answered `false`.
+/// `restoring` for `started`, and that execution is routable and still carries
+/// the owner's unexpired fence. Reads only; the caller holds the sandbox row
+/// lock from [`lock_dispatch_ownership`], which answered `false`.
 ///
 /// The restore pod's runtime activates as the pod starts, before the owner's
 /// Wake, and the node's report of it (an activation-completed receipt, or a
 /// published `started`) moves the row out of `restoring` once the owner has
 /// recorded the pod's IP. Leaving `restoring` clears the row's restore lease
 /// token, so the owner's token no longer matches although nothing took its
-/// restore over. Every takeover leaves a mark on the execution this does not
+/// restore over. A `paused` row is not accepted: every fenced user restore
+/// targets `started`, so a `paused` row here means a user pause landed after
+/// `started` and sending the Wake would resume the paused VM while leaving the
+/// row `paused`. Every takeover leaves a mark on the execution this does not
 /// accept: the fenced takeover clears the fence, the takeover of a rolled-back
 /// restore binds it to its own token, a takeover by a re-drive that writes no
 /// fence needs the owner's fence to have lapsed first, and a later suspend
@@ -206,7 +209,7 @@ where
                FROM sandboxes s
                JOIN sandbox_k8s_executions e ON e.sandbox_id = s.id
               WHERE s.id = $1
-                AND LOWER(TRIM(s.lifecycle)) IN ('started', 'paused')
+                AND LOWER(TRIM(s.lifecycle)) = 'started'
                 AND s.evacuation_restore_target IS NULL
                 AND e.active
                 AND e.generation = $2

@@ -312,6 +312,20 @@ pub(super) async fn a_re_drive_with_the_switch_off_takes_no_fence_over(
     Ok(())
 }
 
+async fn active_fence_expiry(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<OffsetDateTime> {
+    let expiry = sqlx::query_scalar::<_, Option<OffsetDateTime>>(sql!(
+        "SELECT restore_dispatch_fence_expires_at
+           FROM sandbox_k8s_executions
+          WHERE sandbox_id = $1
+            AND active"
+    ))
+    .bind(sandbox_id)
+    .fetch_one(pool)
+    .await?
+    .ok_or("active execution must carry a fence expiry")?;
+    Ok(expiry)
+}
+
 /// A live owner's renewal moves its fence's expiry forward, so a re-drive
 /// keeps out while the owner renews. A fence that has expired is not renewed:
 /// a re-drive may already have taken the restore over, so the owner's next
@@ -323,23 +337,27 @@ pub(super) async fn a_renewed_fence_keeps_a_live_owners_restore(
     let store = fenced(fixture);
     let sandbox_id = SandboxId::new();
     let owner_token = owner_claims_restore_and_execution(&store, &fixture.pool, sandbox_id).await?;
-    let renew = || {
+    let renew = |ttl_secs: i64| {
         pplx_space_sandbox_store::restore_dispatch_fence::renew_unsent_user_restore_fence(
             &fixture.pool,
             sandbox_id,
             owner_token,
-            30,
+            ttl_secs,
         )
     };
+    assert!(renew(5).await?, "shortening a live fence must succeed");
+    let before_expiry = active_fence_expiry(&fixture.pool, sandbox_id).await?;
 
     // Act.
-    let renewed_live = renew().await?;
+    let renewed_live = renew(30).await?;
+    let after_expiry = active_fence_expiry(&fixture.pool, sandbox_id).await?;
     let kept = store.begin_restore_lifecycle(sandbox_id, false).await;
     expire_fence(&fixture.pool, sandbox_id).await?;
-    let renewed_expired = renew().await?;
+    let renewed_expired = renew(30).await?;
 
     // Assert.
     assert!(renewed_live, "a live owner renews its unexpired fence");
+    assert!(after_expiry > before_expiry, "renewal must extend the fence expiry");
     assert_in_flight(kept, "a renewed fence keeps the restore in flight");
     assert!(!renewed_expired, "an expired fence is not renewed");
     let takeover = store.begin_restore_lifecycle(sandbox_id, false).await?;
@@ -709,6 +727,8 @@ pub(super) async fn a_restore_activated_in_place_before_its_wake_still_sends_it(
     let other_generation = store
         .confirm_user_restore_dispatch(sandbox_id, Some(generation + 1), owner_token)
         .await?;
+    let fence_after_other_generation =
+        stored_restore_dispatch_fence_token(&fixture.pool, sandbox_id, generation).await?;
     let dispatch = store
         .confirm_user_restore_dispatch(sandbox_id, Some(generation), owner_token)
         .await?;
@@ -719,12 +739,46 @@ pub(super) async fn a_restore_activated_in_place_before_its_wake_still_sends_it(
         RestoreDispatch::TakenOver,
         "an in-place activation counts only for the execution the Wake is for"
     );
+    assert_eq!(
+        fence_after_other_generation,
+        Some(Some(owner_token)),
+        "a refused off-generation dispatch leaves the owner's fence intact"
+    );
     assert_eq!(dispatch, RestoreDispatch::ActivatedInPlace);
     assert_eq!(
         stored_restore_dispatch_fence_token(&fixture.pool, sandbox_id, generation).await?,
         Some(None),
         "the dispatch clears the owner's fence"
     );
+    Ok(())
+}
+
+/// A sandbox paused after its restore pod activated in place is refused to
+/// the stale restore owner: sending the owner's `started` Wake would resume
+/// the paused VM while leaving the row `paused`.
+pub(super) async fn a_restore_paused_after_activating_in_place_is_refused(
+    fixture: &PostgresStore,
+) -> TestResult {
+    // Arrange.
+    let store = fenced(fixture);
+    let sandbox_id = SandboxId::new();
+    let node_id = NodeId::new();
+    let owner_token = owner_claims_restore_and_execution(&store, &fixture.pool, sandbox_id).await?;
+    restore_pod_runs_on(&fixture.pool, sandbox_id, node_id).await?;
+    node_publishes_started(&fixture.pool, sandbox_id, node_id).await?;
+    let paused = pplx_space_sandbox_store::action_stamp::stamp_action_lifecycle(
+        &fixture.pool,
+        sandbox_id,
+        pplx_space_sandbox_store::action_stamp::ActionStamp::Pause,
+    )
+    .await?;
+    assert!(paused, "pausing a started sandbox must stamp paused");
+
+    // Act.
+    let dispatch = confirm_dispatch(&store, &fixture.pool, sandbox_id, owner_token).await?;
+
+    // Assert.
+    assert_eq!(dispatch, RestoreDispatch::TakenOver);
     Ok(())
 }
 
