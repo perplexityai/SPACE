@@ -216,7 +216,7 @@ where
                 AND e.state = 'running'
                 AND e.pod_ip IS NOT NULL
                 AND e.restore_dispatch_fence_token = $3
-                AND e.restore_dispatch_fence_expires_at > NOW()
+                AND e.restore_dispatch_fence_expires_at > clock_timestamp()
          )"
     ))
     .bind(sandbox_id)

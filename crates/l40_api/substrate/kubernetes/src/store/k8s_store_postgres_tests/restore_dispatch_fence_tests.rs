@@ -785,6 +785,57 @@ pub(super) async fn a_restore_paused_after_activating_in_place_is_refused(
     Ok(())
 }
 
+/// A fence that expires after the dispatch transaction opened (for example,
+/// while waiting on the sandbox row lock) is refused by `activated_in_place`
+/// rather than accepted against transaction-start `NOW()`.
+pub(super) async fn a_fence_expired_after_tx_start_is_refused_in_place(
+    fixture: &PostgresStore,
+) -> TestResult {
+    // Arrange.
+    let store = fenced(fixture);
+    let sandbox_id = SandboxId::new();
+    let node_id = NodeId::new();
+    let owner_token = owner_claims_restore_and_execution(&store, &fixture.pool, sandbox_id).await?;
+    let generation = active_generation(&fixture.pool, sandbox_id).await?;
+    restore_pod_runs_on(&fixture.pool, sandbox_id, node_id).await?;
+    node_publishes_started(&fixture.pool, sandbox_id, node_id).await?;
+
+    // Open a transaction so its NOW() freezes before the fence expiry, then
+    // set the expiry just past NOW() on another connection and wait past it.
+    let mut tx = fixture.pool.begin().await?;
+    let tx_now = sqlx::query_scalar::<_, OffsetDateTime>(sql!("SELECT NOW()"))
+        .fetch_one(&mut *tx)
+        .await?;
+    sqlx::query(sql!(
+        "UPDATE sandbox_k8s_executions
+            SET restore_dispatch_fence_expires_at = $2 + INTERVAL '50 milliseconds'
+          WHERE sandbox_id = $1
+            AND active"
+    ))
+    .bind(sandbox_id)
+    .bind(tx_now)
+    .execute(&fixture.pool)
+    .await?;
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+    // Act.
+    let accepted = pplx_space_sandbox_store::restore_dispatch_fence::activated_in_place(
+        &mut *tx,
+        sandbox_id,
+        generation,
+        owner_token,
+    )
+    .await?;
+    tx.rollback().await?;
+
+    // Assert.
+    assert!(
+        !accepted,
+        "a fence expired after transaction start must not be accepted in place"
+    );
+    Ok(())
+}
+
 /// How a re-drive took over the owner's restore before its own runtime
 /// activated and the node's report moved the row to `started`.
 #[derive(Debug, Clone, Copy)]
