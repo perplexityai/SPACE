@@ -3,8 +3,9 @@
 //! [`AutoLifecyclePolicy`] says which activity wakes a sandbox and which
 //! idle actions (pause, suspend, stop, delete) fire after how long, per
 //! condition set. The crate also holds the stage-chain shorthand
-//! (`pause@5m,delete@1d`), the per-sandbox runtime state that tracks activity
-//! and fired stages, and the public status derived from it.
+//! (`pause@5m,delete@1d`), [`format_policy`], the one-line text form of a
+//! policy that the CLIs print, the per-sandbox runtime state that tracks
+//! activity and fired stages, and the public status derived from it.
 
 use std::{collections::BTreeMap, fmt, str::FromStr};
 
@@ -14,6 +15,10 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use pplx_space_durations::{SimpleDuration, format_simple_duration, parse_simple_duration_secs};
+
+mod format;
+
+pub use format::format_policy;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
