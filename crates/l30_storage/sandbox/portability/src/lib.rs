@@ -108,84 +108,11 @@
 //! that earlier versions of this module documented are both closed by the
 //! immutable-row design.
 
+use capture_eligibility::{
+    artifact_identity_or_legacy, matching_ready_backup_exists, matching_ready_backup_of_type_exists,
+};
 use pplx_space_sandbox_model::SandboxLifecycle;
 use pplx_space_snapshot_model::ArtifactOrigin;
-
-/// Returns a self-contained `EXISTS(...)` SQL fragment evaluating to TRUE iff
-/// the sandbox row aliased as `sandbox_alias` has a `state='ready'` full
-/// snapshot of its **current** artifact registered in
-/// `snapshot_storage_locations`.
-///
-/// Freshness here is the marker, not a timestamp: the snapshot has to carry
-/// the artifact identity the sandbox currently points at. Whatever covers
-/// markerless rows is supplied by the legacy arm each composer pairs this
-/// with, and the three composers differ —
-/// [`fresh_ready_snapshot_exists`] compares against `placement_changed_at`,
-/// [`latest_full_snapshot_ready`] uses [`no_newer_full_snapshot`] and no
-/// timestamp at all, and [`current_suspend_snapshot_ready`] compares against
-/// `lifecycle_changed_at`. This fragment makes no claim about which.
-///
-/// `sandbox_alias` is the SQL alias for the `sandboxes` row in the calling
-/// query — pass the bare table name (`"sandboxes"`) when no alias is set.
-/// The fragment is safe to compose with `NOT`, `AND`, `OR`, etc.
-fn matching_ready_backup_exists(sandbox_alias: &str) -> String {
-    matching_ready_backup_of_type_exists(sandbox_alias, "full")
-}
-
-/// The kind-parameterized body behind [`matching_ready_backup_exists`] and
-/// [`current_disk_artifact_backup_ready`].
-///
-/// Only `snapshots.type` differs between the suspend path's durability proof
-/// and the stopped-evacuation path's, and both are the predicate that
-/// authorizes releasing a node — one after a memory snapshot, one after a disk
-/// artifact. Keeping them as one body means a correction to the shared shape
-/// (an extra `ssl` condition, a change to how orphaned locations count) cannot
-/// land on one and miss the other, which two visually identical copies invite:
-/// a diff touching either would read as complete.
-///
-/// `snapshot_type` is an in-crate literal, never caller data.
-fn matching_ready_backup_of_type_exists(sandbox_alias: &str, snapshot_type: &str) -> String {
-    let pinned = snapshot_is_current_local_artifact(sandbox_alias, "sn");
-    format!(
-        "EXISTS (\n\
-             SELECT 1\n\
-               FROM snapshots sn\n\
-               JOIN snapshot_storage_locations ssl ON ssl.snapshot_id = sn.id\n\
-              WHERE sn.sandbox_id = {sandbox_alias}.id\n\
-                AND ssl.orphaned_at IS NULL\n\
-                AND {pinned}\n\
-                AND sn.type = '{snapshot_type}'\n\
-                AND sn.state = 'ready'\n\
-         )"
-    )
-}
-
-/// Composes the exact-artifact-identity branch (used once a row carries an
-/// immutable `current_local_artifact_id`) with the nullable rollout-skew
-/// `legacy` branch, keyed on whether the row has an artifact identity yet.
-/// `exact` and `legacy` are each self-contained boolean SQL fragments.
-/// ## Only safe for a caller that reads this positively
-///
-/// The two branches become sibling `EXISTS` expressions, so a caller that
-/// *negates* the result gets `NOT (A OR B)`, which Postgres cannot flatten into
-/// an anti-join — each side becomes a `SubPlan`, and a branch whose correlation
-/// includes an inequality (the placement-freshness comparison, in every
-/// snapshot predicate here) cannot be hashed either, so it re-executes once per
-/// outer row, multiplying the work by the number of pinned sandboxes.
-///
-/// Every current caller of this helper reads it positively, which is why they
-/// still use it. A caller that needs to negate one must nest both branches
-/// inside a single correlated `EXISTS` instead — see
-/// [`inflight_suspend_upload_exists`], which was moved to that shape for
-/// exactly this reason.
-fn artifact_identity_or_legacy(sandbox_alias: &str, exact: &str, legacy: &str) -> String {
-    format!(
-        "(\n\
-             ({sandbox_alias}.current_local_artifact_id IS NOT NULL AND {exact})\n\
-             OR ({sandbox_alias}.current_local_artifact_id IS NULL AND {legacy})\n\
-         )"
-    )
-}
 
 pub fn fresh_ready_snapshot_exists(sandbox_alias: &str) -> String {
     let exact = matching_ready_backup_exists(sandbox_alias);
@@ -1094,7 +1021,7 @@ pub fn current_suspend_snapshot_ready(sandbox_alias: &str) -> String {
 /// call during rapid suspend/wake cycles. Code paths that have separately
 /// proven the row inactive should use
 /// [`exact_marker_snapshot_backup_current`] instead.
-fn current_suspend_origin_marker_snapshot_ready_with_guards(
+pub(crate) fn current_suspend_origin_marker_snapshot_ready_with_guards(
     sandbox_alias: &str,
     additional_guards: &str,
 ) -> String {
@@ -1279,7 +1206,7 @@ pub struct SuspendRevertEligibility {
     pub eligible: String,
 }
 
-fn suspend_revert_eligibility(
+pub(crate) fn suspend_revert_eligibility(
     sandbox_alias: &str,
     marker_current: String,
     newest_current: String,
@@ -2473,8 +2400,17 @@ pub fn drain_gate_blockers_for_node(node_param: &str) -> String {
     )
 }
 
+mod capture_eligibility;
+mod capture_order;
 pub mod execution_supersession;
+mod pinnable;
 
+pub use capture_eligibility::*;
+pub use capture_order::*;
+pub use pinnable::*;
+
+#[cfg(test)]
+mod capture_order_equivalence_tests;
 #[cfg(test)]
 mod drain_gate_differential_tests;
 #[cfg(test)]
