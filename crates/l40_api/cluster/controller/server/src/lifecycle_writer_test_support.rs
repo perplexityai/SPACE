@@ -206,6 +206,125 @@ pub(crate) async fn insert_execution(
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UnsettledUpgradePod {
+    Running,
+    NeverCreated,
+}
+
+/// Seed an hour-old `stopped` row placed on a registered node with an active
+/// generation-2 execution whose stay-stopped upgrade claim expired.
+pub(crate) async fn insert_unsettled_stopped_runtime_upgrade(
+    pool: &PgPool,
+    pod: UnsettledUpgradePod,
+) -> TestResult<SandboxId> {
+    let sandbox_id = SandboxId::new();
+    let node_id = insert_node(pool, None, None).await?;
+    let mut seed = SandboxSeed::new("stopped", "k8s");
+    seed.active_node_id = Some(node_id);
+    insert_sandbox(pool, sandbox_id, &seed).await?;
+    insert_execution(
+        pool,
+        sandbox_id,
+        ExecutionSeed {
+            generation: 1,
+            state: "stopped",
+            active: false,
+        },
+    )
+    .await?;
+    let running = pod == UnsettledUpgradePod::Running;
+    sqlx::query(sql!(
+        "INSERT INTO sandbox_k8s_executions
+            (sandbox_id, generation, pod_name, pod_namespace, state, active, pod_uid, pod_ip,
+             k8s_node_name, pod_materialized_at, activation_attempt_id, route_activation_id,
+             activation_attempt_expires_at, activation_attempt_target_state,
+             runtime_upgrade_operation_id, runtime_upgrade_target_environment_ref,
+             runtime_upgrade_authorization_id, created_at, updated_at)
+         SELECT $1, 2, $2, $3, CASE WHEN $7 THEN 'running' ELSE 'creating' END, TRUE,
+                CASE WHEN $7 THEN $8 END, CASE WHEN $7 THEN '10.0.0.2'::inet END,
+                CASE WHEN $7 THEN $9 END, CASE WHEN $7 THEN attempt.at END,
+                attempt.id, attempt.id, attempt.at, 'stopped', $4, $5, $6, attempt.at, attempt.at
+           FROM (SELECT space_uuid_v7() AS id, NOW() - INTERVAL '1 hour' AS at) attempt"
+    ))
+    .bind(sandbox_id)
+    .bind(pod_name(sandbox_id, 2))
+    .bind(KUBERNETES_NAMESPACE)
+    .bind(Uuid::now_v7())
+    .bind(format!("sha256:{}", "1".repeat(64)))
+    .bind(format!(
+        "runtime-environment-default:sha256:{}",
+        "0".repeat(64)
+    ))
+    .bind(running)
+    .bind(pod_uid(sandbox_id, 2))
+    .bind(WORKER_NODE_NAME)
+    .execute(pool)
+    .await?;
+    Ok(sandbox_id)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub(crate) struct UnsettledUpgradeRow {
+    pub(crate) lifecycle: String,
+    pub(crate) placement: String,
+    pub(crate) active_node_id: Option<NodeId>,
+    pub(crate) generation: Option<i64>,
+    pub(crate) target_state: Option<String>,
+    pub(crate) has_upgrade_record: bool,
+    pub(crate) snapshot: serde_json::Value,
+}
+
+pub(crate) async fn unsettled_upgrade_row(
+    pool: &PgPool,
+    sandbox_id: SandboxId,
+) -> TestResult<Option<UnsettledUpgradeRow>> {
+    Ok(sqlx::query_as::<_, UnsettledUpgradeRow>(sql!(
+        "SELECT s.lifecycle, s.placement, s.active_node_id, e.generation,
+                e.activation_attempt_target_state AS target_state,
+                (e.runtime_upgrade_operation_id IS NOT NULL
+                 AND e.runtime_upgrade_target_environment_ref IS NOT NULL
+                 AND e.runtime_upgrade_authorization_id IS NOT NULL) AS has_upgrade_record,
+                jsonb_build_array(
+                    s.lifecycle_changed_at::text, s.target_node_id, s.command_ready_pending,
+                    EXISTS (SELECT 1 FROM sandbox_quarantine_state q WHERE q.sandbox_id = s.id),
+                    (SELECT COUNT(*) FROM sandbox_k8s_executions x WHERE x.sandbox_id = s.id),
+                    e.state, e.pod_uid, e.terminated_at IS NOT NULL, e.updated_at::text,
+                    e.activation_attempt_id, e.route_activation_id,
+                    e.activation_attempt_expires_at::text, e.runtime_upgrade_operation_id,
+                    e.runtime_upgrade_target_environment_ref, e.runtime_upgrade_authorization_id
+                ) AS snapshot
+           FROM sandboxes s
+           LEFT JOIN sandbox_k8s_executions e ON e.sandbox_id = s.id AND e.active
+          WHERE s.id = $1"
+    ))
+    .bind(sandbox_id)
+    .fetch_optional(pool)
+    .await?)
+}
+
+pub(crate) fn assert_left_for_retry(
+    before: &UnsettledUpgradeRow,
+    after: Option<&UnsettledUpgradeRow>,
+    context: &str,
+) {
+    assert_eq!(after, Some(before), "{context}");
+    assert_eq!(
+        (
+            &*before.lifecycle,
+            &*before.placement,
+            before.generation,
+            before.target_state.as_deref()
+        ),
+        ("stopped", "on_node", Some(2), Some("stopped")),
+        "{context}"
+    );
+    assert!(
+        before.active_node_id.is_some() && before.has_upgrade_record,
+        "{context}: {before:?}"
+    );
+}
+
 /// Register a full snapshot in `state`, taken `offset_secs` after the row's
 /// last lifecycle change (negative: before it); a `ready` snapshot gets a
 /// durable storage location.

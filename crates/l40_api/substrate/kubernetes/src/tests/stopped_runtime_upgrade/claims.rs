@@ -1026,7 +1026,37 @@ async fn a_drain_settles_an_expired_upgrade_before_it_checks_the_node() -> Resul
     );
     assert!(s.node().abandons().is_empty());
 
+    async fn assert_stale_cleanup_skips(
+        id: pplx_space_sandbox_model::SandboxId,
+        sub: &crate::KubernetesSubstrate,
+    ) -> Result<(), BoxError> {
+        use pplx_space_sandbox_model::SandboxActivationAttemptId as AttemptId;
+        let cur = sub.store.leftover_stopped_upgrade(id).await?.unwrap();
+        let takeover = AttemptId::new();
+        let stale = crate::stopped_evacuation::LeftoverStoppedUpgrade {
+            activation_attempt_id: AttemptId::new(),
+            lease_live: true,
+            ..cur.clone()
+        };
+        let reserved = sub
+            .store
+            .reserve_expired_stopped_upgrade(
+                id,
+                cur.generation,
+                cur.activation_attempt_id,
+                takeover,
+            )
+            .await?;
+        assert!(reserved && !sub.remove_leftover_upgrade_pod(id, &stale).await?);
+        sub.store
+            .expire_activation_attempt_best_effort(id, cur.generation, takeover)
+            .await;
+        Ok(())
+    }
     s.end_the_lease().await?;
+    assert_stale_cleanup_skips(s.sandbox_id, &s.substrate).await?;
+    assert!(s.pods().exists(), "stale cleanup deleted the pod");
+
     assert!(
         !s.substrate
             .settle_expired_stopped_upgrade(s.sandbox_id)
@@ -1039,6 +1069,8 @@ async fn a_drain_settles_an_expired_upgrade_before_it_checks_the_node() -> Resul
         "abandoned before the pod was gone"
     );
     s.cache_the_pod();
+    assert_stale_cleanup_skips(s.sandbox_id, &s.substrate).await?;
+    assert!(s.node().abandons().is_empty(), "stale cleanup abandoned");
 
     assert!(
         s.substrate
@@ -1053,5 +1085,22 @@ async fn a_drain_settles_an_expired_upgrade_before_it_checks_the_node() -> Resul
     assert_eq!(target.as_deref(), Some("stopped"));
     assert!(!live, "the settle kept its reservation");
     assert_eq!(s.recorded_upgrade().await?.0, Some(operation));
+
+    // An unresolved post-dispatch abandon keeps its refreshed 300 s reservation
+    // so an upgrade retry can't take over while the node request is in flight.
+    s.node().refuse_abandons(tonic::Code::DeadlineExceeded);
+    s.substrate
+        .settle_expired_stopped_upgrade(s.sandbox_id)
+        .await
+        .unwrap_err();
+    let (_, _, live) = s
+        .active_execution()
+        .await?
+        .expect("the upgrade's execution");
+    assert!(live, "an unresolved abandon dropped its reservation");
+    assert!(
+        s.upgrade().await.is_err(),
+        "retry took over in-flight abandon"
+    );
     Ok(())
 }
