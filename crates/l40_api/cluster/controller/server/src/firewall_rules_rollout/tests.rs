@@ -337,11 +337,12 @@ async fn held(pool: &PgPool, node: NodeId) -> TestResult<bool> {
 
 /// Catches a wakeup queued with another reason, which the node wouldn't
 /// read as a firewall change; a held check that misses a backing-off
-/// trigger, so a question would reset its backoff; and a wakeup that resets
-/// it, as one racing a missing row's insertion could. The store's and the
-/// queue's tests cover the rest.
+/// trigger, so a question would reset its backoff; a wakeup that resets
+/// it, as one racing a missing row's insertion could; and a completion's
+/// wakeup that leaves it held, which nothing would ask again. The store's
+/// and the queue's tests cover the rest.
 #[tokio::test(flavor = "current_thread")]
-async fn the_wakeup_queues_firewall_rules_changed_and_leaves_a_held_trigger_alone() -> TestResult {
+async fn only_a_completions_wakeup_revives_a_held_trigger() -> TestResult {
     let Some(db) = try_pg_test_db().await? else {
         return Ok(());
     };
@@ -373,6 +374,13 @@ async fn the_wakeup_queues_firewall_rules_changed_and_leaves_a_held_trigger_alon
     assert_eq!(FirewallWakeup.wake(&mut *tx, node).await?, 1);
     tx.commit().await?;
     assert!(held(&db.pool, node).await?, "woken while backing off");
+    let mut tx = db.pool.begin().await?;
+    assert_eq!(RevivingWakeup.wake_all(&mut *tx, &[node]).await?, 1);
+    tx.commit().await?;
+    assert!(
+        !held(&db.pool, node).await?,
+        "a completion's wakeup left it held"
+    );
     Ok(())
 }
 

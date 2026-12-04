@@ -2,16 +2,21 @@
 //! names, and the round it's asked to verify. Run it in one `REPEATABLE READ`
 //! transaction so they come from one snapshot. It writes nothing and decides
 //! no authorization.
+//!
+//! [`assign_default`] saves a node that has no assignment on the default, in
+//! its own transaction, for a Fetch that found none to read again.
 
 use jiff::Timestamp;
 use pplx_space_accounts::NodeId;
 use pplx_space_firewall_rules_model::FirewallRuleRevision;
-use pplx_space_postgres_pool::{DbError, Executor};
+use pplx_space_postgres_pool::{Db, DbError, Executor, Tx};
 use pplx_space_sql_locator::sql;
 use time::OffsetDateTime;
 
-use crate::RevisionId;
+use crate::operator::begin;
 use crate::read::{StoredStateError, read_revision};
+use crate::start::lock_control_shared;
+use crate::{RevisionId, end_db_transaction};
 
 #[cfg(test)]
 mod tests;
@@ -87,6 +92,41 @@ where
         assignment,
         pending_round,
     })
+}
+
+/// Save `node` on the default at generation 1, as issuance first writes it,
+/// if it has no assignment. `true` when a default is set, so `node` now has
+/// an assignment, this call's or another writer's; with none nothing is
+/// written. Commits before it returns.
+///
+/// Shares the control lock and reads the default after it, at `READ
+/// COMMITTED`, so a completion either moves the saved node or committed
+/// first and its default is the one saved.
+pub async fn assign_default(db: &Db, node: NodeId) -> Result<bool, StoredStateError> {
+    let mut tx = begin(db).await?;
+    let saved = save_default(&mut tx, node).await;
+    end_db_transaction(tx, saved).await
+}
+
+async fn save_default(tx: &mut Tx<'_>, node: NodeId) -> Result<bool, StoredStateError> {
+    let default = lock_control_shared(&mut *tx)
+        .await
+        .map_err(DbError::from)?
+        .ok_or(StoredStateError::MissingControlRow)?;
+    let Some(default) = default else {
+        return Ok(false);
+    };
+    sqlx::query(sql!(
+        "INSERT INTO firewall_rules_node_assignments (node_id, assignment_generation, revision_id)
+         VALUES ($1, 1, $2)
+         ON CONFLICT (node_id) DO NOTHING"
+    ))
+    .bind(node)
+    .bind(default)
+    .execute((&mut *tx).into_sqlx())
+    .await
+    .map_err(DbError::from)?;
+    Ok(true)
 }
 
 /// A pending round as stored, decoded alike for Fetch and the round opener.

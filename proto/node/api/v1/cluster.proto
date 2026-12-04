@@ -229,13 +229,14 @@ service ClusterApi {
 
   // The calling worker's firewall assignment and pending verification round,
   // read from one snapshot. The server resolves the worker from the caller's
-  // reviewed node identity; the request names nothing. Read-only: fetching
-  // twice changes nothing. After the auth layer's UNAUTHENTICATED and
-  // UNAVAILABLE: PERMISSION_DENIED unless the caller holds the fetch authority
-  // and its reviewed node name maps to exactly one live worker registration
-  // whose UID matches; FAILED_PRECONDITION when that worker isn't enrolled or
-  // no enrollment predicate is approved; INTERNAL when the stored assignment
-  // can't be read.
+  // reviewed node identity; the request names nothing. A worker with no
+  // assignment is first saved on the adopted default, if there is one, at
+  // generation 1; otherwise fetching changes nothing. After the auth layer's
+  // UNAUTHENTICATED and UNAVAILABLE: PERMISSION_DENIED unless the caller holds
+  // the fetch authority and its reviewed node name maps to exactly one live
+  // worker registration whose UID matches; FAILED_PRECONDITION when that worker
+  // isn't enrolled or no enrollment predicate is approved; INTERNAL when the
+  // stored assignment can't be read.
   rpc FetchFirewallRules(FetchFirewallRulesRequest) returns (FetchFirewallRulesResponse);
 
   // Records the calling worker's observation as its answer to the round it

@@ -443,6 +443,43 @@ async fn fetch_returns_the_round_its_writer_opened() -> TestResult {
     Ok(())
 }
 
+/// Catches a Fetch that doesn't save a worker with no assignment on the
+/// adopted default, or answers from the read that found none.
+#[tokio::test(flavor = "current_thread")]
+async fn a_first_fetch_saves_the_default_and_returns_it() -> TestResult {
+    let Some(fixture) = cluster_fixture().await? else {
+        return Ok(());
+    };
+    let mut service = fixture.service;
+    let pool = fixture.db.pool.clone();
+    let pool = &pool;
+    let a = register(pool, "worker", "ready", "192.0.2.10", "worker-a", "uid-a").await?;
+    service.firewall_enrollment = Enrollment::EveryWorker;
+    let default = insert_revision(pool, SSH).await?;
+    sqlx::query(sql!(
+        "UPDATE firewall_rules_control SET enrollment_default_revision_id = $1"
+    ))
+    .bind(default)
+    .execute(pool)
+    .await?;
+    let token = projected_token("node-ctl-a");
+    let reviews = vec![(token.clone(), node_ctl_on("worker-a", "uid-a"))];
+    let mut harness = serve(service, reviews, true).await?;
+    assert_eq!(
+        fetch(&mut harness.client, Some(&token)).await?,
+        Ok(FetchFirewallRulesResponse {
+            node_id: a.to_string(),
+            assignment: Some(FirewallRulesAssignment {
+                generation: 1,
+                revision_id: default.to_string(),
+                revision: format!(r#"{{"schema_version":1,"rules":{SSH}}}"#),
+            }),
+            pending_round: None,
+        })
+    );
+    Ok(())
+}
+
 /// With the switch unset, an otherwise valid caller holding the authority is
 /// refused as before the switch existed; with it on, so is one without the
 /// authority, since enrollment alone must not open Fetch.

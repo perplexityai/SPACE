@@ -277,10 +277,10 @@ async fn check_canary(
     })
 }
 
-/// The wakeups an abort queues for the workers it moved off its candidate,
-/// on its transaction.
-pub trait AbortWakeup {
-    /// Queue each of `nodes`' wakeups on `tx`, the abort's open transaction,
+/// The wakeups an abort or a completion queues for the workers it moved, on
+/// its transaction.
+pub trait MoveWakeup {
+    /// Queue each of `nodes`' wakeups on `tx`, the mover's open transaction,
     /// returning how many it queued; any other number than all is an error.
     fn wake_all<C>(
         &mut self,
@@ -300,7 +300,7 @@ pub async fn abort_rollout(
     db: &Db,
     rollout_id: RolloutId,
     change: &PhaseChange,
-    wakeup: &mut impl AbortWakeup,
+    wakeup: &mut impl MoveWakeup,
 ) -> Result<PhaseChanged, ChangePhaseError> {
     let mut tx = begin(db).await?;
     let aborted = abort(&mut tx, rollout_id, change, wakeup).await;
@@ -311,7 +311,7 @@ async fn abort(
     tx: &mut Tx<'_>,
     rollout_id: RolloutId,
     change: &PhaseChange,
-    wakeup: &mut impl AbortWakeup,
+    wakeup: &mut impl MoveWakeup,
 ) -> Result<PhaseChanged, ChangePhaseError> {
     let mut operating = Operating::new(tx, rollout_id, change.actor);
     let header = operating.lock_header().await?;
@@ -335,11 +335,12 @@ async fn revert(
     tx: &mut Tx<'_>,
     rollout_id: RolloutId,
     revision: uuid::Uuid,
-    wakeup: &mut impl AbortWakeup,
+    wakeup: &mut impl MoveWakeup,
 ) -> Result<(), DbError> {
     // Unlocked items are safe: only issuance stamps one, under the rollout
-    // row this abort holds. No other writer locks more than one of these
-    // assignment rows, so their order doesn't matter.
+    // row this abort holds. Completion, the only other writer of many
+    // assignment rows, holds the same rollout row first, so their order
+    // doesn't matter.
     let moved = sqlx::query_scalar::<_, NodeId>(sql!(
         "UPDATE firewall_rules_node_assignments a
          SET assignment_generation = a.assignment_generation + 1,
@@ -357,6 +358,19 @@ async fn revert(
     .bind(revision)
     .fetch_all((&mut *tx).into_sqlx())
     .await?;
+    wake_moved(&mut *tx, &moved, wakeup).await
+}
+
+/// Wake the workers among `moved` through `wakeup`, in node order, after
+/// their assignment rows. The caller must pass its open transaction.
+pub(crate) async fn wake_moved<C>(
+    tx: &mut C,
+    moved: &[NodeId],
+    wakeup: &mut impl MoveWakeup,
+) -> Result<(), DbError>
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
     if moved.is_empty() {
         return Ok(());
     }
@@ -369,14 +383,14 @@ async fn revert(
          ORDER BY id
          FOR KEY SHARE"
     ))
-    .bind(&moved)
+    .bind(moved)
     .bind(NodeRole::Worker.as_str())
     .fetch_all((&mut *tx).into_sqlx())
     .await?;
     let woken = wakeup.wake_all(&mut *tx, &workers).await?;
     if woken != workers.len() as u64 {
         return Err(DbError::from(sqlx::Error::Protocol(format!(
-            "firewall rules abort woke {woken} nodes, not {}",
+            "firewall rules wakeup woke {woken} nodes, not {}",
             workers.len()
         ))));
     }
@@ -385,7 +399,7 @@ async fn revert(
 
 /// Lock waits must read what the lock's holder committed, whatever the
 /// role's default isolation.
-async fn begin(db: &Db) -> Result<Tx<'static>, DbError> {
+pub(crate) async fn begin(db: &Db) -> Result<Tx<'static>, DbError> {
     let mut tx = db.begin().await?;
     sqlx::query(sql!("SET TRANSACTION ISOLATION LEVEL READ COMMITTED"))
         .execute((&mut tx).into_sqlx())

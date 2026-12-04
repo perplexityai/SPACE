@@ -7,14 +7,13 @@
 //! the revision, finishes the rollout and releases the slot in one transaction.
 //!
 //! Firewall writers lock the `firewall_rules_control` row first, and a start
-//! reads its targets after it. A per-node enrollment writer, if one is
-//! added, must lock it `FOR SHARE` or stronger, so a node is either in a
-//! start's targets or enrolled after the start commits.
-//! `SPACE_FIREWALL_RULES_ENROLLMENT_ENABLED` has no writer: a worker that
-//! registers while a start runs is a target only if its registration
-//! committed before the start read them. A start locks no existing header or
-//! item, and leasing, renewal and the operator verbs never take the control
-//! row, so none waits on a start in a cycle.
+//! reads its targets after it. A per-node enrollment writer must lock it
+//! `FOR SHARE` or stronger, so a node is either in a start's targets or
+//! enrolled after the start commits; [`assign_default`](crate::assign_default)
+//! does. A worker that registers while a start runs is a target only if its
+//! registration committed before the start read them. A start locks no
+//! existing header or item, and leasing, renewal and the operator verbs never
+//! take the control row, so none waits on a start in a cycle.
 //!
 //! A lost response is an unknown outcome: there's no receipt or retry, and a
 //! repeated start is refused by the slot while the first is unfinished.
@@ -506,6 +505,24 @@ where
          FROM firewall_rules_control
          WHERE singleton
          FOR UPDATE"
+    ))
+    .fetch_optional(tx.into_sqlx())
+    .await
+}
+
+/// [`lock_control`], shared, for a writer that only needs the default to hold
+/// until it commits.
+pub(crate) async fn lock_control_shared<C>(
+    tx: &mut C,
+) -> Result<Option<Option<RevisionId>>, sqlx::Error>
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
+    sqlx::query_scalar::<_, Option<RevisionId>>(sql!(
+        "SELECT enrollment_default_revision_id
+         FROM firewall_rules_control
+         WHERE singleton
+         FOR SHARE"
     ))
     .fetch_optional(tx.into_sqlx())
     .await
