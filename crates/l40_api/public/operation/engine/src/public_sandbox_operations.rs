@@ -37,20 +37,19 @@ use tracing::Instrument;
 
 use crate::public_operation_driver::PublicOperationExecutionResult;
 use crate::public_operations::{ApiProduct, ClaimedPublicOperation, PublicOperationRequeueReason};
-use crate::sandbox_provisioning::FederatedSandboxCreateContext;
+use crate::sandbox_provisioning::{
+    CreateSandboxRequest as ControllerCreateSandboxRequest, FederatedSandboxCreateContext,
+    SandboxNetworkPolicyPatch as ControllerSandboxNetworkPolicyPatch,
+    UpdateSandboxRequest as ControllerUpdateSandboxRequest, sandbox_matches_federated_owner,
+};
 use pplx_space_sandbox_admission::client_concurrency::persisted_client_id_tag;
 use pplx_space_sandbox_lifecycle::action::SandboxAction;
-use pplx_space_sandbox_lifecycle::requests::{
-    CreateSandboxRequest as ControllerCreateSandboxRequest,
-    SandboxNetworkPolicyPatch as ControllerSandboxNetworkPolicyPatch,
-    UpdateSandboxRequest as ControllerUpdateSandboxRequest,
-};
 use pplx_space_sandbox_lifecycle::user_admission::{UserLifecycleRequest, admit_user_lifecycle};
 
-pub const CREATE_RETRY_AFTER: Duration = Duration::from_secs(5);
+const CREATE_RETRY_AFTER: Duration = Duration::from_secs(5);
 /// The floor of the spacing between checks by a native delete held off by a
 /// snapshot upload. The spacing grows with how long the delete has waited.
-pub const SNAPSHOT_UPLOAD_RETRY_AFTER: Duration = Duration::from_secs(3);
+const SNAPSHOT_UPLOAD_RETRY_AFTER: Duration = Duration::from_secs(3);
 /// How long a native delete is patient with snapshot uploads before failing
 /// with the upload conflict. It is an API bound, not a measure of the upload
 /// worker. It is sized against the worker's backoff ladder between attempts,
@@ -63,7 +62,7 @@ pub const SNAPSHOT_UPLOAD_RETRY_AFTER: Duration = Duration::from_secs(3);
 /// once the delete itself has been in flight this long, which bounds a run of
 /// backups that each leave a new row. Waiting on would hold the sandbox's
 /// queue until the M1 deadline.
-pub const SNAPSHOT_UPLOAD_WAIT_LIMIT: Duration = Duration::from_secs(10 * 60);
+pub(crate) const SNAPSHOT_UPLOAD_WAIT_LIMIT: Duration = Duration::from_secs(10 * 60);
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -76,7 +75,7 @@ pub struct CreateSandboxOperationPayload {
     /// Same mixed-version rule as `node_pool`: absent payloads serialize
     /// byte-identically and old payloads parse unchanged, while a present key
     /// is rejected by an older executor's `deny_unknown_fields`. Native create
-    /// admission sets it only while [`NATIVE_CREATE_CLIENT_ATTRIBUTION_ENV`] is
+    /// admission sets it only while `NATIVE_CREATE_CLIENT_ATTRIBUTION_ENV` is
     /// on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metric_client_id: Option<String>,
@@ -116,7 +115,7 @@ pub struct CreateSandboxOperationPayload {
     /// Same mixed-version rule as `node_pool`: absent payloads serialize
     /// byte-identically and old payloads parse unchanged, while a present key
     /// is rejected by an older executor's `deny_unknown_fields`. The admin
-    /// create sets it unless [`ADMIN_CREATE_REQUESTED_BY_ENV`] is off.
+    /// create sets it unless `ADMIN_CREATE_REQUESTED_BY_ENV` is off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requested_by_user_id: Option<UserId>,
 }
@@ -175,7 +174,7 @@ pub struct SandboxLifecycleOperationPayload {
     /// The activity the system's wake for a session was queued for, which
     /// the executor judges the sandbox's wake policy by when the wake runs.
     /// Only that wake carries it (see [`is_implicit_wake`]), and only while
-    /// [`IMPLICIT_WAKE_ACTIVITY_ENV`] is on.
+    /// `IMPLICIT_WAKE_ACTIVITY_ENV` is on.
     ///
     /// Same mixed-version rule as `CreateSandboxOperationPayload::node_pool`:
     /// an absent key serializes byte-identically to the payload older
@@ -222,10 +221,10 @@ impl From<ImplicitWakeActivity> for ExecutionActivityKind {
 /// before the field. Turn it on only once every `space-cluster-controller`
 /// replica runs a release that reads the field, and off again, letting the
 /// wakes queued with it drain, before rolling one back.
-pub const IMPLICIT_WAKE_ACTIVITY_ENV: &str = "SPACE_IMPLICIT_WAKE_ACTIVITY_ENABLED";
+pub(crate) const IMPLICIT_WAKE_ACTIVITY_ENV: &str = "SPACE_IMPLICIT_WAKE_ACTIVITY_ENABLED";
 
 /// Whether the API records the activity on the system's wakes it queues; see
-/// [`IMPLICIT_WAKE_ACTIVITY_ENV`].
+/// `IMPLICIT_WAKE_ACTIVITY_ENV`.
 pub fn implicit_wake_activity_enabled() -> bool {
     pplx_space_env_vars::env_flag_var(IMPLICIT_WAKE_ACTIVITY_ENV, false)
 }
@@ -246,10 +245,10 @@ pub fn implicit_wake_activity_enabled() -> bool {
 ///   field until it exits, shutdown drain included: wait until every such
 ///   replica has exited, then until the admin creates queued with the field
 ///   have finished, and only then roll the controller back.
-pub const ADMIN_CREATE_REQUESTED_BY_ENV: &str = "SPACE_ADMIN_CREATE_REQUESTED_BY_ENABLED";
+pub(crate) const ADMIN_CREATE_REQUESTED_BY_ENV: &str = "SPACE_ADMIN_CREATE_REQUESTED_BY_ENABLED";
 
 /// Whether admin creates record their requester; see
-/// [`ADMIN_CREATE_REQUESTED_BY_ENV`].
+/// `ADMIN_CREATE_REQUESTED_BY_ENV`.
 pub fn admin_create_requested_by_enabled() -> bool {
     pplx_space_env_vars::env_flag_var(ADMIN_CREATE_REQUESTED_BY_ENV, true)
 }
@@ -266,11 +265,11 @@ pub fn admin_create_requested_by_enabled() -> bool {
 /// one started with it on keeps sending the field until it exits, shutdown
 /// drain included: wait until every such replica has exited, then until the
 /// native creates queued with the field have finished, and only then roll back.
-pub const NATIVE_CREATE_CLIENT_ATTRIBUTION_ENV: &str =
+pub(crate) const NATIVE_CREATE_CLIENT_ATTRIBUTION_ENV: &str =
     "SPACE_NATIVE_CREATE_CLIENT_ATTRIBUTION_ENABLED";
 
 /// Whether native creates record their client; see
-/// [`NATIVE_CREATE_CLIENT_ATTRIBUTION_ENV`].
+/// `NATIVE_CREATE_CLIENT_ATTRIBUTION_ENV`.
 pub fn native_create_client_attribution_enabled() -> bool {
     pplx_space_env_vars::env_flag_var(NATIVE_CREATE_CLIENT_ATTRIBUTION_ENV, false)
 }
@@ -393,19 +392,13 @@ fn operation_sandbox_id(operation: &ClaimedPublicOperation) -> Option<String> {
 #[derive(Clone)]
 pub struct CreateSandboxOperationExecutor {
     pool: Db,
-    lifecycle: LifecycleController,
     provisioning: Arc<dyn SandboxProvisioning>,
 }
 
 impl CreateSandboxOperationExecutor {
-    pub fn new(
-        pool: impl Into<Db>,
-        lifecycle: LifecycleController,
-        provisioning: Arc<dyn SandboxProvisioning>,
-    ) -> Self {
+    pub fn new(pool: impl Into<Db>, provisioning: Arc<dyn SandboxProvisioning>) -> Self {
         Self {
             pool: pool.into(),
-            lifecycle,
             provisioning,
         }
     }
@@ -460,9 +453,7 @@ impl CreateSandboxOperationExecutor {
                 || (payload.federated_create.is_some()
                     && Some(existing.user_id) != operation.actor_user_id)
                 || payload.federated_create.as_ref().is_some_and(|context| {
-                    !self
-                        .provisioning
-                        .sandbox_matches_federated_owner(&existing, &context.owner())
+                    !sandbox_matches_federated_owner(&existing, &context.owner())
                 })
             {
                 return Err(CreateSandboxExecutionError::TargetOrgMismatch);
@@ -481,7 +472,8 @@ impl CreateSandboxOperationExecutor {
             // cleanup to tear down; that row is not a created sandbox.
             if payload.pool_claim.is_some()
                 && self
-                    .lifecycle
+                    .provisioning
+                    .lifecycle()
                     .substrate
                     .admitted_pool_cleanup_pending(existing.id)
                     .await?
@@ -986,7 +978,7 @@ fn materialize_owner_error(error: MaterializeOwnerError) -> ControllerError {
     db_contention_error(error.context(), error.database_error())
 }
 
-pub fn create_success_result(
+pub(crate) fn create_success_result(
     sandbox_id: PublicSandboxId,
     lifecycle: SandboxLifecycle,
     progress_message: &'static str,
@@ -1426,7 +1418,7 @@ impl CreateSandboxExecutionError {
 /// it, recorded if the driver fails it instead of requeueing it. A `cause`,
 /// not a `reason`: the driver's envelope keeps its own `reason`, naming the
 /// bound that ended the wait.
-pub const NODE_DRAINING_V2_CAUSE: &str = "node_draining_v2";
+pub(crate) const NODE_DRAINING_V2_CAUSE: &str = "node_draining_v2";
 
 /// `terminal_error.reason` of an operation that named a template the caller
 /// may use but that has no published release at all.
@@ -1437,7 +1429,7 @@ pub(crate) const TEMPLATE_HAS_NO_RELEASE_REASON: &str = "template_has_no_release
 /// and runtime. `terminal_error.message` names what matched nothing.
 pub(crate) const TEMPLATE_RELEASE_NOT_FOUND_REASON: &str = "template_release_not_found";
 
-pub fn controller_error_result(
+fn controller_error_result(
     operation: &ClaimedPublicOperation,
     error: ControllerError,
 ) -> PublicOperationExecutionResult {
@@ -1578,6 +1570,54 @@ fn terminal_error_json(operation: &ClaimedPublicOperation, message: String) -> s
         "kind": operation.kind.as_str(),
         "message": message,
     })
+}
+
+// The api's executor tests and route tests drive these executors through
+// `SandboxController` and its fixtures, so they reach these private items
+// through the wrappers below.
+
+/// `CREATE_RETRY_AFTER`, for tests in other crates.
+#[cfg(any(test, feature = "test-support"))]
+pub const CREATE_RETRY_AFTER_FOR_TESTS: Duration = CREATE_RETRY_AFTER;
+
+/// `SNAPSHOT_UPLOAD_RETRY_AFTER`, for tests in other crates.
+#[cfg(any(test, feature = "test-support"))]
+pub const SNAPSHOT_UPLOAD_RETRY_AFTER_FOR_TESTS: Duration = SNAPSHOT_UPLOAD_RETRY_AFTER;
+
+/// `SNAPSHOT_UPLOAD_WAIT_LIMIT`, for tests in other crates.
+#[cfg(any(test, feature = "test-support"))]
+pub const SNAPSHOT_UPLOAD_WAIT_LIMIT_FOR_TESTS: Duration = SNAPSHOT_UPLOAD_WAIT_LIMIT;
+
+/// `ADMIN_CREATE_REQUESTED_BY_ENV`, for tests in other crates.
+#[cfg(any(test, feature = "test-support"))]
+pub const ADMIN_CREATE_REQUESTED_BY_ENV_FOR_TESTS: &str = ADMIN_CREATE_REQUESTED_BY_ENV;
+
+/// `NATIVE_CREATE_CLIENT_ATTRIBUTION_ENV`, for tests in other crates.
+#[cfg(any(test, feature = "test-support"))]
+pub const NATIVE_CREATE_CLIENT_ATTRIBUTION_ENV_FOR_TESTS: &str =
+    NATIVE_CREATE_CLIENT_ATTRIBUTION_ENV;
+
+/// `NODE_DRAINING_V2_CAUSE`, for tests in other crates.
+#[cfg(any(test, feature = "test-support"))]
+pub const NODE_DRAINING_V2_CAUSE_FOR_TESTS: &str = NODE_DRAINING_V2_CAUSE;
+
+/// `create_success_result`, for tests in other crates.
+#[cfg(any(test, feature = "test-support"))]
+pub fn create_success_result_for_tests(
+    sandbox_id: PublicSandboxId,
+    lifecycle: SandboxLifecycle,
+    progress_message: &'static str,
+) -> PublicOperationExecutionResult {
+    create_success_result(sandbox_id, lifecycle, progress_message)
+}
+
+/// `controller_error_result`, for tests in other crates.
+#[cfg(any(test, feature = "test-support"))]
+pub fn controller_error_result_for_tests(
+    operation: &ClaimedPublicOperation,
+    error: ControllerError,
+) -> PublicOperationExecutionResult {
+    controller_error_result(operation, error)
 }
 
 pub mod inline;

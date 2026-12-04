@@ -11,8 +11,9 @@ publish.workspace = true
 workspace = true
 
 [features]
-# The test-only fork payload constructors, for other crates' tests through a
-# dev-dependency.
+# The test-only fork payload constructors and `public_sandbox_operations`'
+# `_for_tests` wrappers of private constants and results, for other crates'
+# tests through a dev-dependency.
 test-support = []
 # The environment overrides of `pplx_space_test_hooks::test_hook`, for tests
 # through a dev-dependency. Enabled from a normal dependency, a
@@ -48,7 +49,7 @@ pplx-space-guest-process = { workspace = true, features = ["serde"] }
 pplx-space-metrics-emit = { workspace = true }
 pplx-space-net-common = { workspace = true, features = ["serde"] }
 pplx-space-net-egress-profiles = { workspace = true }
-pplx-space-node-model = { workspace = true }
+pplx-space-node-model = { workspace = true, features = ["serde"] }
 pplx-space-observability = { workspace = true, default-features = false }
 pplx-space-postgres-pool = { workspace = true }
 pplx-space-public-api = { workspace = true, features = ["serde"] }
@@ -63,7 +64,7 @@ pplx-space-service-lifecycle = { workspace = true }
 pplx-space-snapshot-model = { workspace = true, features = ["serde"] }
 pplx-space-snapshot-store = { workspace = true }
 pplx-space-substrate = { workspace = true }
-pplx-space-template-model = { workspace = true }
+pplx-space-template-model = { workspace = true, features = ["serde"] }
 pplx-space-test-hooks = { workspace = true }
 
 [dev-dependencies]

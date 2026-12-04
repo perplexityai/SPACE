@@ -420,6 +420,82 @@ async fn external_work_has_an_overall_deadline() {
     );
 }
 
+mod cold_copy_tests {
+
+    use super::*;
+    use pplx_space_snapshot_model::SnapshotId;
+
+    #[test]
+    fn cleanup_failure_does_not_overturn_a_successful_fork() {
+        let result = successful_fork_result_after_retirement(
+            vec![ForkTargetOutcome::Failed {
+                code: 500,
+                message: "restore failed".to_string(),
+            }],
+            Err(ForkExecutionError::Retry(
+                "database unavailable".to_string(),
+            )),
+        )
+        .expect("completed fork must stay successful");
+
+        assert_eq!(result.state, OperationState::Succeeded);
+    }
+
+    #[test]
+    fn cold_copy_destination_uses_snapshot_identity_and_preserves_connection_query() {
+        let operation_id = pplx_space_public_api::OperationId::new();
+        let source_sandbox_id = SandboxId::new();
+        let fork_snapshot_id = deterministic_fork_uuid(operation_id.as_uuid(), b"snapshot");
+        assert_eq!(
+            fork_destination_uri(
+                "s3://snapshots/suspend/source?region=us-east-1&endpoint=http://s3:8333&path_style=true",
+                source_sandbox_id,
+                SnapshotId::from_uuid(fork_snapshot_id),
+            ),
+            format!(
+                "s3://snapshots/suspend/source/fork/{source_sandbox_id}/{fork_snapshot_id}?region=us-east-1&endpoint=http://s3:8333&path_style=true"
+            )
+        );
+    }
+
+    #[test]
+    fn cold_copy_database_identities_are_stable_per_operation() {
+        let operation_id = uuid::Uuid::now_v7();
+        assert_eq!(
+            deterministic_fork_uuid(operation_id, b"snapshot"),
+            deterministic_fork_uuid(operation_id, b"snapshot")
+        );
+        assert_ne!(
+            deterministic_fork_uuid(operation_id, b"snapshot"),
+            deterministic_fork_uuid(operation_id, b"location")
+        );
+    }
+
+    #[test]
+    fn copied_snapshot_is_initially_owned_by_the_existing_source_sandbox() {
+        let source = SandboxId::new();
+        let payload = ForkSandboxPayloadV1::new(
+            source,
+            crate::fork_operations::ForkRequest::from_wire(Some(60), Some(1)).unwrap(),
+            "e2b.example.test".to_string(),
+        );
+
+        assert_eq!(copied_snapshot_owner(&payload), source);
+    }
+
+    #[test]
+    fn terminal_cold_copy_cleanup_recovers_ids_before_payload_publication() {
+        let operation_id = pplx_space_public_api::OperationId::new();
+        assert_eq!(
+            terminal_copied_artifact_ids(operation_id),
+            (
+                SnapshotId::from_uuid(deterministic_fork_uuid(operation_id.as_uuid(), b"snapshot")),
+                deterministic_fork_uuid(operation_id.as_uuid(), b"location"),
+            )
+        );
+    }
+}
+
 #[test]
 fn kubernetes_copy_target_requires_a_substrate_node_id() {
     assert!(!active_copy_node_target_is_complete(

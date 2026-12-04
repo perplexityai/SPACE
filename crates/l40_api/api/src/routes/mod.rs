@@ -303,7 +303,6 @@ impl AppState {
             inline_operations.clone(),
             crate::public_sandbox_operations::CreateSandboxOperationExecutor::new(
                 pool.clone(),
-                sandbox_controller.lifecycle().clone(),
                 std::sync::Arc::new(sandbox_controller.clone()),
             ),
             crate::public_sandbox_operations::SandboxLifecycleOperationExecutor::new(

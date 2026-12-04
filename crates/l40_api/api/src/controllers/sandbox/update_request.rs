@@ -12,6 +12,7 @@ use pplx_space_auto_lifecycle::SandboxAutoLifecyclePatch;
 use pplx_space_events::{SandboxEvent, SandboxEventDetails, SandboxEventSource, SandboxEventType};
 use pplx_space_execution_spec::RuntimeKind;
 use pplx_space_postgres_pool::Db;
+use pplx_space_public_operation_engine::sandbox_provisioning::load_egress_profiles;
 use pplx_space_sandbox_model::SandboxId;
 use pplx_space_sandbox_store::{self as sandbox_store, FieldPatch};
 use pplx_space_sbx_mgr_client::proto::UpdateRequest;
@@ -155,7 +156,7 @@ impl SandboxController {
         } else {
             "inherit_template_default"
         };
-        let profiles = crate::egress_profiles::load(db, sandbox.id).await?;
+        let profiles = load_egress_profiles(db, sandbox.id).await?;
         let policy_override = crate::egress_profiles::compose_override(
             &self.egress_profiles.resolve(&profiles)?,
             policy_override,

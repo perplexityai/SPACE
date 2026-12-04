@@ -137,17 +137,19 @@ mod postgres {
                     gate.notified().await;
                 }
                 match state.script {
-                    Script::Succeed => crate::public_sandbox_operations::create_success_result(
-                        operation
-                            .target_id
-                            .as_deref()
-                            .expect("create has a target")
-                            .parse()
-                            .expect("target is a sandbox ID"),
-                        pplx_space_sandbox_model::SandboxLifecycle::Started,
-                        "sandbox created",
-                    )
-                    .into(),
+                    Script::Succeed => {
+                        crate::public_sandbox_operations::create_success_result_for_tests(
+                            operation
+                                .target_id
+                                .as_deref()
+                                .expect("create has a target")
+                                .parse()
+                                .expect("target is a sandbox ID"),
+                            pplx_space_sandbox_model::SandboxLifecycle::Started,
+                            "sandbox created",
+                        )
+                        .into()
+                    }
                     Script::Fail => OperationExecutionResult {
                         state: OperationState::Failed,
                         progress_message: "sandbox create failed".to_string(),
@@ -592,7 +594,6 @@ mod postgres {
         assert_eq!(operation.id, operation_id);
         let executor = CreateSandboxOperationExecutor::new(
             fixture.db.pool.clone(),
-            controller.lifecycle().clone(),
             Arc::new(controller.clone()),
         );
         let result: OperationExecutionResult = executor.execute(&operation).await.into();

@@ -6,15 +6,13 @@ use super::*;
 use crate::controllers::sandbox::SandboxController;
 use crate::controllers::substrate::{Substrate, SubstrateAdapter};
 #[cfg(feature = "kubernetes")]
-use crate::fork_operations::{ForkSandboxPayload, decode_fork_payload};
-use crate::fork_operations::{
-    ForkSandboxPayloadV1, ForkSourceLifecycle, ForkTargetConfig, ForkTargetOutcome,
-};
+use crate::fork_operations::{ForkSandboxPayload, ForkTargetOutcome, decode_fork_payload};
+use crate::fork_operations::{ForkSandboxPayloadV1, ForkSourceLifecycle, ForkTargetConfig};
 #[cfg(feature = "kubernetes")]
 use crate::public_operations::PublicOperationRequeueReason;
+use pplx_space_public_api::PublicErrorCode;
 #[cfg(feature = "kubernetes")]
-use pplx_space_public_api::PublicOperationResult;
-use pplx_space_public_api::{OperationState, PublicErrorCode};
+use pplx_space_public_api::{OperationState, PublicOperationResult};
 use pplx_space_public_operation_engine::fork_operation_store::ForkOperationStore;
 #[cfg(feature = "kubernetes")]
 use pplx_space_snapshot_model::{BackupAttemptId, SnapshotState};
@@ -108,12 +106,8 @@ async fn unfrozen_source_selects_capture(classed_fork: bool) -> pplx_space_test_
         ),
     );
     let controller = SandboxController::new(substrate.clone());
-    let executor = ForkSandboxOperationExecutor::new(
-        db.pool.clone(),
-        substrate,
-        controller.lifecycle().clone(),
-        Arc::new(controller),
-    );
+    let executor =
+        ForkSandboxOperationExecutor::new(db.pool.clone(), substrate, Arc::new(controller));
 
     let result = Box::pin(executor.execute(&claim_token, &operation)).await;
     if classed_fork {
@@ -262,12 +256,8 @@ async fn ready_capture_completes_in_one_claim_but_pending_upload_still_yields()
             ),
         );
         let controller = SandboxController::new(substrate.clone());
-        let executor = ForkSandboxOperationExecutor::new(
-            db.pool.clone(),
-            substrate,
-            controller.lifecycle().clone(),
-            Arc::new(controller),
-        );
+        let executor =
+            ForkSandboxOperationExecutor::new(db.pool.clone(), substrate, Arc::new(controller));
 
         let result = executor.execute(&claim_token, &operation).await;
 
@@ -440,12 +430,8 @@ async fn classed_copy_is_not_dispatched_after_its_source_is_restored()
         crate::controllers::substrate::direct::DirectSubstrate::new(db.pool.clone()),
     );
     let controller = SandboxController::new(substrate.clone());
-    let executor = ForkSandboxOperationExecutor::new(
-        db.pool.clone(),
-        substrate,
-        controller.lifecycle().clone(),
-        Arc::new(controller),
-    );
+    let executor =
+        ForkSandboxOperationExecutor::new(db.pool.clone(), substrate, Arc::new(controller));
 
     let result = Box::pin(executor.execute(&claim_token, &operation)).await;
 
@@ -466,76 +452,6 @@ mod cold_copy_tests {
     use super::*;
     use pplx_space_db_test_fixtures::try_pg_test_db;
     use pplx_space_snapshot_model::SnapshotId;
-
-    #[test]
-    fn cleanup_failure_does_not_overturn_a_successful_fork() {
-        let result = successful_fork_result_after_retirement(
-            vec![ForkTargetOutcome::Failed {
-                code: 500,
-                message: "restore failed".to_string(),
-            }],
-            Err(ForkExecutionError::Retry(
-                "database unavailable".to_string(),
-            )),
-        )
-        .expect("completed fork must stay successful");
-
-        assert_eq!(result.state, OperationState::Succeeded);
-    }
-
-    #[test]
-    fn cold_copy_destination_uses_snapshot_identity_and_preserves_connection_query() {
-        let operation_id = pplx_space_public_api::OperationId::new();
-        let source_sandbox_id = SandboxId::new();
-        let fork_snapshot_id = deterministic_fork_uuid(operation_id.as_uuid(), b"snapshot");
-        assert_eq!(
-            fork_destination_uri(
-                "s3://snapshots/suspend/source?region=us-east-1&endpoint=http://s3:8333&path_style=true",
-                source_sandbox_id,
-                SnapshotId::from_uuid(fork_snapshot_id),
-            ),
-            format!(
-                "s3://snapshots/suspend/source/fork/{source_sandbox_id}/{fork_snapshot_id}?region=us-east-1&endpoint=http://s3:8333&path_style=true"
-            )
-        );
-    }
-
-    #[test]
-    fn cold_copy_database_identities_are_stable_per_operation() {
-        let operation_id = uuid::Uuid::now_v7();
-        assert_eq!(
-            deterministic_fork_uuid(operation_id, b"snapshot"),
-            deterministic_fork_uuid(operation_id, b"snapshot")
-        );
-        assert_ne!(
-            deterministic_fork_uuid(operation_id, b"snapshot"),
-            deterministic_fork_uuid(operation_id, b"location")
-        );
-    }
-
-    #[test]
-    fn copied_snapshot_is_initially_owned_by_the_existing_source_sandbox() {
-        let source = SandboxId::new();
-        let payload = ForkSandboxPayloadV1::new(
-            source,
-            crate::fork_operations::ForkRequest::from_wire(Some(60), Some(1)).unwrap(),
-            "e2b.example.test".to_string(),
-        );
-
-        assert_eq!(copied_snapshot_owner(&payload), source);
-    }
-
-    #[test]
-    fn terminal_cold_copy_cleanup_recovers_ids_before_payload_publication() {
-        let operation_id = pplx_space_public_api::OperationId::new();
-        assert_eq!(
-            terminal_copied_artifact_ids(operation_id),
-            (
-                SnapshotId::from_uuid(deterministic_fork_uuid(operation_id.as_uuid(), b"snapshot")),
-                deterministic_fork_uuid(operation_id.as_uuid(), b"location"),
-            )
-        );
-    }
 
     #[tokio::test]
     async fn direct_fork_copy_fallback_requires_a_fresh_ready_node_status() {

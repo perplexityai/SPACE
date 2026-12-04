@@ -847,7 +847,6 @@ mod updates;
 #[cfg(test)]
 use responses::*;
 
-pub(crate) use org::sandbox_matches_federated_owner;
 pub use org::{SandboxAccessScope, SandboxPageCursor};
 pub use pplx_space_public_operation_engine::sandbox_provisioning::{
     FederatedSandboxCreateContext, RestoreForkDiskAsNewContext,

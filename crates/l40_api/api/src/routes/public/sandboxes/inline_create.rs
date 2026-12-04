@@ -52,7 +52,6 @@ impl InlineCreate {
             wait: wait_from_env()?,
             executor: Arc::new(CreateSandboxOperationExecutor::new(
                 state.pool.clone(),
-                state.sandbox_controller.lifecycle().clone(),
                 Arc::new(state.sandbox_controller.clone()),
             )),
             runner: state.inline_operations.clone(),

@@ -130,26 +130,6 @@ pub(crate) fn invalid_request() -> EgressProfileSelectionError {
 #[cfg(test)]
 mod tests;
 
-pub(crate) async fn load(
-    db: &pplx_space_postgres_pool::Db,
-    sandbox_id: pplx_space_sandbox_model::SandboxId,
-) -> Result<EgressProfileSelection, crate::controllers::ControllerError> {
-    use crate::controllers::ControllerError;
-    let value = pplx_space_sandbox_store::egress_profiles(db, sandbox_id)
-        .await
-        .map_err(|error| {
-            let pplx_space_sandbox_store::SandboxStoreError::Database(error) = error;
-            crate::controllers::db_contention_error(
-                "failed to read sandbox egress profiles",
-                &error,
-            )
-        })?
-        .ok_or_else(|| ControllerError::not_found("sandbox egress profiles not found"))?;
-    EgressProfileSelection::from_persisted(value).map_err(|error| {
-        ControllerError::internal(format!("invalid persisted egress profiles: {error}"))
-    })
-}
-
 /// The request's selection header. Outer `None`: a non-federated request,
 /// which applies no profiles and ignores the header after recording an
 /// invalid-request admission.

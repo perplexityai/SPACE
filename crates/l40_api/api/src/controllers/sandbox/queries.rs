@@ -48,6 +48,7 @@ use pplx_space_guest_process::{EnvMap, EnvSanitizationIssue};
 use pplx_space_net_common::{NetworkPolicyV1, TlsInterception};
 use pplx_space_postgres_pool::{Db, DbError, Tx};
 use pplx_space_public_api::OperationId;
+use pplx_space_public_operation_engine::sandbox_provisioning::org_byok_enabled;
 use pplx_space_sandbox_store::{self as sandbox_store, delete::delete_with_dependents};
 use pplx_space_sbx_mgr_client::operations as spaced_ops;
 use pplx_space_sbx_mgr_client::proto::{SpacedEnableFileChangesRequest, SpacedWaitReadyRequest};
@@ -345,18 +346,6 @@ impl From<crate::federated_identity::FederatedOwnerRecord> for SandboxCreateOwne
             email: owner.email,
         }
     }
-}
-
-/// Whether the owner org has BYOK (per-sandbox volume encryption) enabled.
-/// BYOK sandboxes must cold-create with an encrypted rootfs, so they bypass the
-/// warm pool — see [`crate::controllers::substrate::pool_eligible_for_create`].
-/// A missing org row defaults to `false` (pool-eligible); the create's own
-/// owner resolution is the authority on whether the org exists.
-pub(crate) async fn org_byok_enabled(db: &Db, org_id: OrgId) -> Result<bool, ControllerError> {
-    let enabled = pplx_space_accounts_store::organizations::organization_byok_enabled(db, org_id)
-        .await
-        .map_err(|err| db_contention_error("failed to read org BYOK flag", &err))?;
-    Ok(enabled.unwrap_or(false))
 }
 
 /// Cluster-wide opt-in for stamping `volume_encryption` on new sandboxes.
@@ -1023,18 +1012,6 @@ impl SandboxController {
             },
         )
         .await
-    }
-
-    /// Whether a failed adoption under `sandbox_id` still owes a pool cleanup
-    /// that will tear the sandbox down, so its row does not confirm a create.
-    pub async fn admitted_pool_cleanup_pending(
-        &self,
-        sandbox_id: SandboxId,
-    ) -> Result<bool, ControllerError> {
-        self.lifecycle
-            .substrate
-            .admitted_pool_cleanup_pending(sandbox_id)
-            .await
     }
 
     /// Decide, before a create is recorded, whether it may be admitted

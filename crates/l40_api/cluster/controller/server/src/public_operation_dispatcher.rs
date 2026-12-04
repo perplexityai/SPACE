@@ -297,7 +297,6 @@ impl NativePublicOperationExecutor {
             cluster_admission,
             create_sandbox: CreateSandboxOperationExecutor::new(
                 db.clone(),
-                controller.lifecycle().clone(),
                 Arc::new(controller.clone()),
             ),
             update_sandbox: UpdateSandboxOperationExecutor::new(
@@ -313,12 +312,7 @@ impl NativePublicOperationExecutor {
                 db.clone(),
                 crate::memory_drop_objects::from_env(),
             ),
-            fork_sandbox: ForkSandboxOperationExecutor::new(
-                db,
-                substrate,
-                controller.lifecycle().clone(),
-                Arc::new(controller),
-            ),
+            fork_sandbox: ForkSandboxOperationExecutor::new(db, substrate, Arc::new(controller)),
         }
     }
 

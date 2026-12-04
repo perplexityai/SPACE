@@ -4,10 +4,11 @@
 //! payload codec and the fork operation store; the operation and fork
 //! metrics; and the executors that act on a sandbox,
 //! [`public_sandbox_operations`] (create, update and lifecycle) and
-//! [`fork_operation_executor`]. The executors call the lifecycle controller
-//! directly and reach the rest of the api's sandbox controller through
-//! [`sandbox_provisioning`]. The template executor stays in
-//! `pplx-space-api`, which re-exports these modules at their old paths.
+//! [`fork_operation_executor`]. The executors reach the api's sandbox
+//! controller, and the lifecycle controller it holds, through
+//! [`sandbox_provisioning`]; the lifecycle executor holds the lifecycle
+//! controller alone. The template delete and memory-drop executors stay in
+//! `pplx-space-api`, which re-exports the moved modules at their old paths.
 //!
 //! The fork executor and its operation store put this crate on
 //! `pplx-space-accounts-store`'s and `pplx-space-snapshot-store`'s

@@ -8,7 +8,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::sandbox_provisioning::SandboxProvisioning;
 use pplx_space_events::{
     SandboxEventDetails, SandboxEventSource, SandboxEventType, emit_sandbox_event,
 };
@@ -16,13 +15,12 @@ use pplx_space_postgres_pool::Db;
 use pplx_space_public_api::{
     OperationState, PublicErrorCode, PublicForkOperationResult, PublicOperationResult,
 };
-use pplx_space_sandbox_lifecycle::controller::LifecycleController;
 use pplx_space_sandbox_model::{
     EcwCredentialEpoch, ExecutionGeneration, SandboxId, SandboxLifecycle,
 };
 use pplx_space_snapshot_model::{ArtifactKind, BackupAttemptId, BackupSource, SnapshotState};
 
-use pplx_space_substrate::controller_error::{ControllerError, db_contention_error};
+use pplx_space_substrate::controller_error::ControllerError;
 use pplx_space_substrate::metrics::sandbox::api::SandboxApiMetricIdentity;
 use pplx_space_substrate::{
     CopyDurableArtifact, DurableSnapshotError, NodeAddressing, OwnedNodeApiTarget, SnapshotRef,
@@ -39,8 +37,10 @@ use crate::fork_operations::{
 };
 use crate::public_operation_driver::PublicOperationExecutionResult;
 use crate::public_operations::{ClaimedPublicOperation, PublicOperationRequeueReason};
-use crate::sandbox_provisioning::{FederatedSandboxCreateContext, RestoreForkDiskAsNewContext};
-use pplx_space_sandbox_lifecycle::requests::CreateSandboxRequest;
+use crate::sandbox_provisioning::{
+    CreateSandboxRequest, FederatedSandboxCreateContext, RestoreForkDiskAsNewContext,
+    SandboxProvisioning, load_egress_profiles, org_byok_enabled,
+};
 use pplx_space_sandbox_lifecycle::substrate::Substrate;
 
 const RETRY_AFTER: Duration = Duration::from_secs(2);
@@ -151,7 +151,6 @@ fn classify_fork_attempt(
 pub struct ForkSandboxOperationExecutor {
     store: ForkOperationStore,
     substrate: Substrate,
-    lifecycle: LifecycleController,
     provisioning: Arc<dyn SandboxProvisioning>,
 }
 
@@ -186,13 +185,11 @@ impl ForkSandboxOperationExecutor {
     pub fn new(
         pool: impl Into<Db>,
         substrate: Substrate,
-        lifecycle: LifecycleController,
         provisioning: Arc<dyn SandboxProvisioning>,
     ) -> Self {
         Self {
             store: ForkOperationStore::new(pool),
             substrate,
-            lifecycle,
             provisioning,
         }
     }
@@ -350,7 +347,8 @@ impl ForkSandboxOperationExecutor {
                 );
                 continue;
             }
-            self.lifecycle
+            self.provisioning
+                .lifecycle()
                 .delete_control_plane(self.store.db(), target_id, Some(&target))
                 .await
                 .map_err(ForkExecutionError::retry_error)?;
@@ -466,14 +464,9 @@ impl ForkSandboxOperationExecutor {
                 "source sandbox does not belong to the authenticated organization",
             ));
         }
-        let org_byok_enabled = pplx_space_accounts_store::organizations::organization_byok_enabled(
-            self.store.db(),
-            operation.org_id,
-        )
-        .await
-        .map_err(|err| db_contention_error("failed to read org BYOK flag", &err))
-        .map_err(ForkExecutionError::retry_error)?
-        .unwrap_or(false);
+        let org_byok_enabled = org_byok_enabled(self.store.db(), operation.org_id)
+            .await
+            .map_err(ForkExecutionError::retry_error)?;
         validate_source_encryption(org_byok_enabled, source.volume_encryption)?;
         let lifecycle = source
             .lifecycle
@@ -489,9 +482,7 @@ impl ForkSandboxOperationExecutor {
             frozen_source_template_reference(&source_template_id, source.content_hash.as_deref())?;
         let execution_generation =
             frozen_execution_generation(source.active_execution_generation, lifecycle)?;
-        let source_egress_profiles = self
-            .provisioning
-            .load_egress_profiles(self.store.db(), source.id)
+        let source_egress_profiles = load_egress_profiles(self.store.db(), source.id)
             .await
             .map_err(ForkExecutionError::retry_error)?;
         let (egress_profiles, added_egress_profiles) = match payload.egress_profile_additions() {
@@ -1308,7 +1299,8 @@ impl ForkSandboxOperationExecutor {
             if sandbox.org_id != operation_org_id {
                 return Ok(());
             }
-            self.lifecycle
+            self.provisioning
+                .lifecycle()
                 .delete(self.store.db(), target_id, Some(sandbox))
                 .await
                 .map_err(ForkExecutionError::retry_error)?;
@@ -1468,11 +1460,11 @@ fn terminal_cleanup_target_ids(payload: &ForkSandboxPayloadV1) -> Vec<SandboxId>
     vec![payload.target_sandbox_id()]
 }
 
-pub fn deterministic_fork_uuid(operation_id: uuid::Uuid, label: &[u8]) -> uuid::Uuid {
+fn deterministic_fork_uuid(operation_id: uuid::Uuid, label: &[u8]) -> uuid::Uuid {
     uuid::Uuid::new_v5(&operation_id, label)
 }
 
-pub fn terminal_copied_artifact_ids(
+fn terminal_copied_artifact_ids(
     operation_id: pplx_space_public_api::OperationId,
 ) -> (SnapshotId, uuid::Uuid) {
     (
@@ -1499,7 +1491,7 @@ fn emit_fork_event(
     );
 }
 
-pub fn fork_destination_uri(
+fn fork_destination_uri(
     source: &str,
     source_sandbox_id: SandboxId,
     fork_snapshot_id: SnapshotId,
@@ -1512,7 +1504,7 @@ pub fn fork_destination_uri(
     }
 }
 
-pub fn copied_snapshot_owner(payload: &ForkSandboxPayloadV1) -> SandboxId {
+fn copied_snapshot_owner(payload: &ForkSandboxPayloadV1) -> SandboxId {
     payload.source_sandbox_id()
 }
 
@@ -1825,7 +1817,7 @@ fn emit_terminal_fork_observability(
     crate::metrics::sandbox_fork::completed(outcome);
 }
 
-pub fn successful_fork_result_after_retirement(
+fn successful_fork_result_after_retirement(
     results: Vec<ForkTargetOutcome>,
     retirement: Result<(), ForkExecutionError>,
 ) -> Result<PublicOperationExecutionResult, ForkExecutionError> {
@@ -1877,7 +1869,7 @@ fn failed(code: PublicErrorCode, message: String) -> PublicOperationExecutionRes
 }
 
 #[derive(Debug)]
-pub enum ForkExecutionError {
+enum ForkExecutionError {
     Terminal {
         code: PublicErrorCode,
         message: String,

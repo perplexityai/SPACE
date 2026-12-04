@@ -1,23 +1,28 @@
 //! [`SandboxProvisioning`] for [`SandboxController`]: one-line forwards to
-//! the controller's own methods, so the public operation executors reach the
-//! creates, the update and the federated and egress-profile reads without
-//! naming the controller. Each create forwards the response's lifecycle, the
-//! one field an executor reads.
+//! the controller's own methods and its lifecycle controller, so the public
+//! operation executors reach the creates, the update and the federated grant
+//! without naming the controller. The two creates forward the response's
+//! lifecycle, the one field the create executor reads; the fork restore
+//! forwards nothing, as the fork executor reads none.
 
 use pplx_space_postgres_pool::Db;
 use pplx_space_public_operation_engine::sandbox_provisioning::SandboxProvisioning;
+use pplx_space_sandbox_lifecycle::controller::LifecycleController;
 use pplx_space_sandbox_model::SandboxId;
 
 use super::{FederatedSandboxCreateContext, RestoreForkDiskAsNewContext, SandboxController};
 use crate::controllers::ControllerError;
 use crate::controllers::substrate::AdmittedPoolClaim;
-use crate::egress_profiles::EgressProfileSelection;
 use crate::federated_identity::{FederatedOwner, FederatedServiceGrant};
 use crate::metrics::sandbox::api::SandboxApiMetricIdentity;
 use crate::models::{CreateSandboxRequest, Sandbox, UpdateSandboxRequest, User};
 
 #[async_trait::async_trait]
 impl SandboxProvisioning for SandboxController {
+    fn lifecycle(&self) -> &LifecycleController {
+        SandboxController::lifecycle(self)
+    }
+
     async fn create_with_sandbox_id(
         &self,
         db: &Db,
@@ -71,10 +76,10 @@ impl SandboxProvisioning for SandboxController {
         req: &CreateSandboxRequest,
         metric_identity: SandboxApiMetricIdentity,
         restore: RestoreForkDiskAsNewContext<'_>,
-    ) -> Result<Option<String>, ControllerError> {
+    ) -> Result<(), ControllerError> {
         SandboxController::restore_fork_disk_as_new(self, db, actor, req, metric_identity, restore)
             .await
-            .map(|response| response.lifecycle)
+            .map(|_| ())
     }
 
     async fn update(
@@ -104,17 +109,5 @@ impl SandboxProvisioning for SandboxController {
         grant: &FederatedServiceGrant,
     ) -> Result<(), ControllerError> {
         SandboxController::upsert_federated_service_grant(self, db, sandbox_id, owner, grant).await
-    }
-
-    async fn load_egress_profiles(
-        &self,
-        db: &Db,
-        sandbox_id: SandboxId,
-    ) -> Result<EgressProfileSelection, ControllerError> {
-        crate::egress_profiles::load(db, sandbox_id).await
-    }
-
-    fn sandbox_matches_federated_owner(&self, sandbox: &Sandbox, owner: &FederatedOwner) -> bool {
-        super::sandbox_matches_federated_owner(sandbox, owner)
     }
 }

@@ -81,11 +81,7 @@ fn direct_sandbox_controller(pool: &PgPool) -> SandboxController {
 
 /// A create executor over `controller`, as production builds one.
 fn create_executor(pool: &PgPool, controller: SandboxController) -> CreateSandboxOperationExecutor {
-    CreateSandboxOperationExecutor::new(
-        pool.clone(),
-        controller.lifecycle().clone(),
-        Arc::new(controller),
-    )
+    CreateSandboxOperationExecutor::new(pool.clone(), Arc::new(controller))
 }
 
 #[cfg(feature = "kubernetes")]
@@ -231,13 +227,13 @@ async fn native_create_executor_preserves_operator_policy_across_replacements(
             );
             let result = Box::pin(unconfigured.execute(&operation)).await;
             assert_eq!(result.state, OperationState::Queued, "{result:?}");
-            assert_eq!(result.retry_after, Some(CREATE_RETRY_AFTER));
+            assert_eq!(result.retry_after, Some(CREATE_RETRY_AFTER_FOR_TESTS));
             assert!(fetch_sandbox(&db.pool, sandbox_id).await?.is_none());
         }
         let result = Box::pin(executor.execute(&operation)).await;
         assert_eq!(result.state, OperationState::Succeeded, "{result:?}");
         assert_eq!(
-            crate::egress_profiles::load(
+            pplx_space_public_operation_engine::sandbox_provisioning::load_egress_profiles(
                 &pplx_space_postgres_pool::Db::from(db.pool.clone()),
                 sandbox_id
             )
@@ -466,7 +462,7 @@ async fn unconfirmed_creating_row_retries_through_executor() -> TestResult {
     let result = executor.execute(&operation).await;
 
     assert_eq!(result.state, OperationState::Queued);
-    assert_eq!(result.retry_after, Some(CREATE_RETRY_AFTER));
+    assert_eq!(result.retry_after, Some(CREATE_RETRY_AFTER_FOR_TESTS));
     assert_eq!(
         result.requeue_reason,
         PublicOperationRequeueReason::TransientFailure,
@@ -604,7 +600,7 @@ async fn deleting_row_retries_through_executor() -> TestResult {
     let result = executor.execute(&operation).await;
 
     assert_eq!(result.state, OperationState::Queued);
-    assert_eq!(result.retry_after, Some(CREATE_RETRY_AFTER));
+    assert_eq!(result.retry_after, Some(CREATE_RETRY_AFTER_FOR_TESTS));
 
     Ok(())
 }
@@ -739,7 +735,7 @@ async fn existing_rows_are_classified_exhaustively_through_executor() -> TestRes
             "unexpected create-operation disposition for {lifecycle} with placement {placement:?}"
         );
         if expected_state == OperationState::Queued {
-            assert_eq!(result.retry_after, Some(CREATE_RETRY_AFTER));
+            assert_eq!(result.retry_after, Some(CREATE_RETRY_AFTER_FOR_TESTS));
             assert_eq!(
                 result.requeue_reason,
                 PublicOperationRequeueReason::TransientFailure,
@@ -801,7 +797,7 @@ async fn with_retry_deferral_off_a_drain_refusal_spends_an_attempt() -> TestResu
             .await?;
         let operation = claim.operations.pop().ok_or("the start is claimable")?;
         assert_eq!(operation.id, operation_id);
-        let result = controller_error_result(
+        let result = controller_error_result_for_tests(
             &operation,
             ControllerError::node_draining("sandbox cannot start yet: under a node drain"),
         );
@@ -829,7 +825,7 @@ async fn with_retry_deferral_off_a_drain_refusal_spends_an_attempt() -> TestResu
             Some(PublicErrorCode::ServiceUnavailable)
         );
         let error = error.ok_or("a failed operation carries its error envelope")?;
-        assert_eq!(error["cause"], NODE_DRAINING_V2_CAUSE, "{error}");
+        assert_eq!(error["cause"], NODE_DRAINING_V2_CAUSE_FOR_TESTS, "{error}");
         assert_eq!(error["reason"], "retry_attempts_exhausted", "{error}");
         assert_eq!(error["retry_reason"], "executor_requested_retry", "{error}");
     }
@@ -1163,7 +1159,7 @@ fn assert_waits_for_the_upload(name: &str, result: &PublicOperationExecutionResu
     assert!(
         result
             .retry_after
-            .is_some_and(|retry_after| retry_after >= SNAPSHOT_UPLOAD_RETRY_AFTER),
+            .is_some_and(|retry_after| retry_after >= SNAPSHOT_UPLOAD_RETRY_AFTER_FOR_TESTS),
         "{name}: {:?}",
         result.retry_after
     );
@@ -1257,7 +1253,7 @@ async fn a_delete_that_cannot_wait_fails_with_its_conflict() -> TestResult {
         /// The conflict it fails with, or `None` when it waits.
         conflict: Option<&'static str>,
     }
-    let past_limit = SNAPSHOT_UPLOAD_WAIT_LIMIT.as_secs() + 60;
+    let past_limit = SNAPSHOT_UPLOAD_WAIT_LIMIT_FOR_TESTS.as_secs() + 60;
     let native = Case {
         name: "native",
         actor: Some(user_id),

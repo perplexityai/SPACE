@@ -15,8 +15,6 @@
 //! - [`metrics`]: the reconnect, requested-size, node reconcile queue,
 //!   dormant activation, timeout update lock decision and wake completion
 //!   metric families;
-//! - [`requests`]: the controller's create and update inputs,
-//!   [`requests::CreateSandboxRequest`] and [`requests::UpdateSandboxRequest`];
 //! - [`timeout_policy`]: the auto-lifecycle policy a sandbox timeout sets,
 //!   built for both the ECW and the native `/v1` timeout routes;
 //! - [`reconcile_queue`]: the node reconcile queue;
@@ -43,7 +41,6 @@ pub mod metrics;
 pub mod reconcile_queue;
 pub mod reconnect;
 pub mod requested_size_metrics;
-pub mod requests;
 pub mod stamps;
 pub mod substrate;
 pub mod timeout_policy;

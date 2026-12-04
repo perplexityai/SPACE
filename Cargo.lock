@@ -8822,7 +8822,6 @@ dependencies = [
  "pplx-space-substrate-direct",
  "pplx-space-substrate-kubernetes",
  "pplx-space-substrate-placement",
- "pplx-space-template-model",
  "pplx-space-test-env",
  "prost-types",
  "serde",

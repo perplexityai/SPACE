@@ -597,7 +597,7 @@ fn native_create_rejects_zero_vcpu_before_operation_admission() {
 #[tokio::test]
 async fn native_create_records_no_client_with_the_attribution_switch_unset() -> TestDbResult<()> {
     if !pplx_space_test_env::enter_test_process(&[(
-        crate::public_sandbox_operations::NATIVE_CREATE_CLIENT_ATTRIBUTION_ENV,
+        crate::public_sandbox_operations::NATIVE_CREATE_CLIENT_ATTRIBUTION_ENV_FOR_TESTS,
         None,
     )]) {
         return Ok(());
@@ -630,7 +630,7 @@ async fn native_create_persists_default_policy_in_operation_payload() -> TestDbR
     // Turn client attribution on, in a spelling only the case-insensitive
     // parser reads as on.
     if !pplx_space_test_env::enter_test_process(&[(
-        crate::public_sandbox_operations::NATIVE_CREATE_CLIENT_ATTRIBUTION_ENV,
+        crate::public_sandbox_operations::NATIVE_CREATE_CLIENT_ATTRIBUTION_ENV_FOR_TESTS,
         Some(std::ffi::OsStr::new("On")),
     )]) {
         return Ok(());

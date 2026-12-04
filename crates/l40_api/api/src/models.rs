@@ -29,11 +29,11 @@ pub(crate) use pplx_space_accounts_store::{ApiKey, Cluster, Organization, User};
 pub use pplx_space_accounts_auth::ConsoleSignIn;
 
 mod sandbox_state;
-pub use pplx_space_sandbox_lifecycle::reconnect::SandboxActivationRequest;
-pub use pplx_space_sandbox_lifecycle::requests::{
+pub use pplx_space_public_operation_engine::sandbox_provisioning::{
     CreateSandboxRequest, FileChangeTrackingRequest, SandboxNetworkPolicyPatch,
     UpdateSandboxRequest,
 };
+pub use pplx_space_sandbox_lifecycle::reconnect::SandboxActivationRequest;
 use pplx_space_substrate::models::default_cluster_pool_enabled;
 pub use pplx_space_substrate::models::{ClusterPoolConfigRequest, ClusterPoolConfigResponse};
 pub use sandbox_state::{SandboxStateInput, TerminalSandboxState};

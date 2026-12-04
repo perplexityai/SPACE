@@ -1952,7 +1952,7 @@ async fn egress_profile_header_applies_only_to_federated_creates(
         assert_eq!(policy.allows_domain("sensor.example.test"), federated);
         assert!(!policy.allows_domain("unlisted.example.test"));
         assert_eq!(
-            crate::egress_profiles::load(
+            pplx_space_public_operation_engine::sandbox_provisioning::load_egress_profiles(
                 &pplx_space_postgres_pool::Db::from(fixture.pool.clone()),
                 sandbox_id
             )
