@@ -926,6 +926,48 @@ async fn resident_kubernetes_wake_acknowledges_and_records_requested_identity() 
     }
 }
 
+/// The simulator records each internal Wake it receives with the transition
+/// it answered, so a test can tell a repeated Wake, which a resumed resident
+/// answers `Noop`, from a second activation; a refused Wake records `None`.
+#[tokio::test]
+async fn internal_wakes_are_recorded_with_their_transitions() {
+    let (_dir, svc, internal, state) = fresh_pair("node-a");
+    svc.create_sandbox(Request::new(test_create_request("sbx-counted")))
+        .await
+        .unwrap();
+    svc.start_sandbox(Request::new(start_request("sbx-counted")))
+        .await
+        .unwrap();
+    state
+        .transition("sbx-counted", &[status::RUNNING], status::PAUSED)
+        .await
+        .unwrap();
+    let wake = || {
+        internal.wake_sandbox(Request::new(sbx::WakeRequest {
+            implicit_wake_source: 0,
+            sandbox_id: "sbx-counted".into(),
+            blocking: true,
+            start_context: None,
+            target_state: 0,
+            runtime_upgrade: None,
+        }))
+    };
+    wake().await.unwrap();
+    wake().await.unwrap();
+    state.fail_next_wake("sbx-counted".into()).await;
+    wake().await.unwrap_err();
+
+    assert_eq!(
+        state.wakes("sbx-counted").await,
+        [
+            Some(sbx::WakeTransition::Resume),
+            Some(sbx::WakeTransition::Noop),
+            None
+        ]
+    );
+    assert!(state.wakes("sbx-never-woken").await.is_empty());
+}
+
 /// The activation attempt is persisted with the generations, so a later wake
 /// or resume receipt repeats the attempt the simulator reported at start
 /// instead of minting a new one for an execution that did not change (receipt

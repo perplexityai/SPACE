@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
 use pplx_space_node_model::NodeManagedBy;
+use pplx_space_sbx_mgr_client::proto::WakeTransition;
 
 /// String values match the production `SandboxInfo.status` lexicon so existing
 /// clients can deserialize the simulator's responses unchanged.
@@ -143,6 +144,7 @@ pub struct SimState {
     inner: Arc<Mutex<HashMap<String, SandboxRecord>>>,
     transition_after_state_read: Arc<Mutex<HashMap<String, String>>>,
     failing_wakes: Arc<Mutex<HashSet<String>>>,
+    wakes: Arc<Mutex<HashMap<String, Vec<Option<WakeTransition>>>>>,
     refused_artifact_backups: Arc<Mutex<HashMap<String, tonic::Code>>>,
     refused_resource_updates: Arc<Mutex<HashMap<String, tonic::Code>>>,
     refused_create: Arc<Mutex<Option<tonic::Code>>>,
@@ -190,6 +192,7 @@ impl SimState {
             inner: Arc::new(Mutex::new(HashMap::new())),
             transition_after_state_read: Default::default(),
             failing_wakes: Default::default(),
+            wakes: Default::default(),
             refused_artifact_backups: Default::default(),
             refused_resource_updates: Default::default(),
             refused_create: Default::default(),
@@ -338,6 +341,30 @@ impl SimState {
 
     pub(crate) async fn take_wake_failure(&self, sandbox_id: &str) -> bool {
         self.failing_wakes.lock().await.remove(sandbox_id)
+    }
+
+    /// Record an internal Wake of `sandbox_id`: the transition it answered
+    /// with, or `None` when it refused the Wake.
+    pub(crate) async fn record_wake(&self, sandbox_id: &str, outcome: Option<WakeTransition>) {
+        self.wakes
+            .lock()
+            .await
+            .entry(sandbox_id.to_owned())
+            .or_default()
+            .push(outcome);
+    }
+
+    /// Every internal Wake of `sandbox_id` the simulator received, in order:
+    /// the transition it answered with, or `None` for one it refused. A test
+    /// counts the Wake RPCs an activation sent with its length, and the
+    /// activations they caused with the `Some` entries other than `Noop`.
+    pub async fn wakes(&self, sandbox_id: &str) -> Vec<Option<WakeTransition>> {
+        self.wakes
+            .lock()
+            .await
+            .get(sandbox_id)
+            .cloned()
+            .unwrap_or_default()
     }
 
     /// Refuse the next artifact backup enqueue for `sandbox_id` with `code`,

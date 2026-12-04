@@ -2002,7 +2002,7 @@ impl WorkerApiInternal for SimWorkerApiInternalService {
             .as_ref()
             .and_then(|context| context.expected_execution_generation);
         let requested_identity = req.start_context.and_then(|context| context.route_identity);
-        sim_wake(
+        let response = sim_wake(
             &self.state,
             &req.sandbox_id,
             requested_identity,
@@ -2010,7 +2010,13 @@ impl WorkerApiInternal for SimWorkerApiInternalService {
             activation_policy,
             expected_execution_generation,
         )
-        .await
+        .await;
+        let outcome = response
+            .as_ref()
+            .ok()
+            .and_then(|response| sbx::WakeTransition::try_from(response.get_ref().transition).ok());
+        self.state.record_wake(&req.sandbox_id, outcome).await;
+        response
     }
 }
 

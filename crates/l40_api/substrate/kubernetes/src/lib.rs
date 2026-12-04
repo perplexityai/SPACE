@@ -193,6 +193,22 @@ const RESTORE_EXECUTION_OWNERSHIP_TTL_SECS: i64 =
 /// crashed owner is reclaimable after this window; a healthy owner never has
 /// to heartbeat while it is waiting on the node.
 const ACTIVATION_ATTEMPT_LEASE_TTL_SECS: i64 = RESTORE_EXECUTION_OWNERSHIP_TTL_SECS;
+/// Tries of the route publication after a node acknowledged a legacy
+/// resident's Wake, the first included, before a lost lock race is answered
+/// as retryable.
+const ACKNOWLEDGED_ROUTE_PUBLISH_TRIES: u32 = 3;
+/// What a selected route's pod resolution records when one of its
+/// statements lost a lock race. A readiness deadline can hand it to the
+/// client, so it carries none of the database detail `substrate_db_error`
+/// logged.
+const SELECTED_ROUTE_LOCK_RACE: &str =
+    "selected route lookup conflicted with a concurrent database change";
+/// What the command-ready poll records when a selected route's pod
+/// resolution has not finished by the poll's deadline. Like
+/// [`SELECTED_ROUTE_LOCK_RACE`], it can reach the client, so it carries no
+/// apiserver or database detail.
+const SELECTED_ROUTE_RESOLUTION_TIMED_OUT: &str =
+    "selected route lookup did not finish before the readiness deadline";
 /// Bounded timeout for the single direct kube-apiserver `GET /pods/{name}` that
 /// runs as the correctness fallback once the reflector wait has used the full
 /// blocking-delete budget without confirming deletion (reflector lag / watch

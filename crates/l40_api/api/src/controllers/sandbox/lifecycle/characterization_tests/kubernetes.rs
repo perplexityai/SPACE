@@ -26,6 +26,8 @@ use crate::test_support::kubernetes::{
     pod_creates, start_kubernetes_sim_worker, substrate_over_pods, unavailable_apiserver,
 };
 
+mod lost_lock_race_tests;
+
 /// Bounds every action a test drives, so a regression that waits fails
 /// instead of hanging the test.
 const ACTION_BUDGET: Duration = Duration::from_secs(10);

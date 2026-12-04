@@ -1113,9 +1113,16 @@ impl KubernetesSubstrate {
                                 fence.execution.generation,
                                 route_activation_id,
                                 expected_pod_uid,
+                                wake_deadline,
                             )
                             .await
-                            .map_err(ControllerError::from)?;
+                            // The Wake has activated this slot: a retryable
+                            // answer would have the create path re-drive it in
+                            // place and then claim and activate other slots. A
+                            // permanent one ends the adoption, as at base.
+                            .map_err(|error| {
+                                ControllerError::from(error.demoted_after_side_effect())
+                            })?;
                     }
                 }
                 self.poll_connected_client_until_command_ready(

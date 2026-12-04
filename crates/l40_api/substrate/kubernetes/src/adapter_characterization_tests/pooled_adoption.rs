@@ -277,6 +277,74 @@ async fn started_pooled_adoption_publishes_a_legacy_route_after_the_wake_ack() -
     Ok(())
 }
 
+/// Make every publication of a route on an execution with none fail with
+/// `55P03`, the error a route publication that loses a lock race under
+/// `lock_timeout` raises.
+async fn refuse_route_publications(pool: &PgPool) -> TestResult {
+    let table = pplx_space_db_test_fixtures::physical_table("sandbox_k8s_executions")?;
+    sqlx::raw_sql(sqlx::AssertSqlSafe(sql!(format!(
+        "CREATE FUNCTION test_refuse_route_publication() RETURNS trigger
+         LANGUAGE plpgsql AS $$
+         BEGIN
+             RAISE EXCEPTION USING ERRCODE = '55P03',
+                 MESSAGE = 'injected lost lock race on route publication';
+         END $$;
+         CREATE TRIGGER test_refuse_route_publication
+         BEFORE UPDATE OF route_activation_id ON {table}
+         FOR EACH ROW
+         WHEN (OLD.route_activation_id IS NULL AND NEW.route_activation_id IS NOT NULL)
+         EXECUTE FUNCTION test_refuse_route_publication();"
+    ))))
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// A pooled adoption whose legacy route publication keeps losing a lock race
+/// after the Wake activated the slot fails with a permanent error, not the
+/// retryable contention one: the create path would answer a retryable error
+/// by claiming another slot and activating that too. The Wake is sent once,
+/// and the attempt stays held because the Wake landed.
+#[tokio::test(flavor = "current_thread")]
+async fn started_pooled_adoption_does_not_answer_a_lost_route_publication_race_retryably()
+-> TestResult {
+    if !pplx_space_node_api_sim::enter_sim_worker_process() {
+        return Ok(());
+    }
+    let db = pplx_space_db_test_fixtures::pg_test_db().await?;
+    let inputs = PooledInputs::new();
+    insert_unplaced_k8s_sandbox(&db.pool, inputs.claim.sandbox_id, "started").await?;
+    insert_claimed_pool_execution(&db.pool, &inputs.claim, None).await?;
+    refuse_route_publications(&db.pool).await?;
+    let worker = start_scripted_worker(ScriptedWorkerConfig::new(started_setup(&inputs))).await?;
+
+    let error = prepare(
+        &substrate_with_claimed_pod_store(&db.pool, worker.port),
+        &inputs,
+        true,
+    )
+    .await
+    .expect_err("a route that is never published must fail the adoption");
+
+    assert_eq!(
+        error.status(),
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "{error:?}"
+    );
+    assert!(
+        !error.is_lock_contention(),
+        "a lost race after the Wake must not be answered retryably: {error:?}"
+    );
+    assert_eq!(worker.received(WAKE).len(), 1, "the Wake is sent once");
+    let (attempt, route) = activation_ids(&db.pool, inputs.claim.sandbox_id).await?;
+    assert!(
+        attempt.is_some(),
+        "the landed Wake's attempt must stay held"
+    );
+    assert_eq!(route, None, "no route was published");
+    Ok(())
+}
+
 /// How long the node holds the first readiness probe after the pool's Wake,
 /// for a guest still slow to report ready.
 #[derive(Debug, Clone, Copy)]

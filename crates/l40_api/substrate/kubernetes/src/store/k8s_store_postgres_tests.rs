@@ -33,6 +33,7 @@ mod cleanup_recovery_lifecycle_matrix_tests;
 mod delete_publication_lock_order_tests;
 mod drain_recovery_gate_tests;
 mod lifecycle_writer_tests;
+mod lost_lock_race_tests;
 mod materialization_record_tests;
 mod memory_drop_fence_tests;
 mod node_registration_tests;
@@ -4844,6 +4845,7 @@ async fn activation_attempt_assignment_adopts_route_less_legacy_resident_after_a
             execution.generation,
             assigned,
             "replacement-pod-uid",
+            tokio::time::Instant::now() + Duration::from_secs(5),
         )
         .await;
     assert!(
@@ -4858,6 +4860,7 @@ async fn activation_attempt_assignment_adopts_route_less_legacy_resident_after_a
             execution.generation,
             assigned,
             "legacy-pod-uid",
+            tokio::time::Instant::now() + Duration::from_secs(5),
         )
         .await?;
     let (_, published_route) = active_fence(fixture, sandbox_id).await?;
