@@ -13,6 +13,20 @@
 //! capture instead of starting a new attempt, tagged by `reason`. A teardown
 //! that keeps replaying keeps its pod terminating, and wakes of its sandbox
 //! wait on that pod; the drive's log line names the sandbox.
+//!
+//! `sandbox.worker.earlier_release_state.count` is how many entries of each
+//! kind of node state that only earlier releases wrote the node holds under the
+//! sandbox cache root, tagged by `kind` (`EarlierReleaseState`), so the code
+//! that tolerates a kind can be removed once no node holds any. Every node
+//! counts the whole cache root at most every five minutes and emits all kinds,
+//! zeros included, when the sweep ends. A kind the sweep could not count gets
+//! no point; `sandbox.worker.earlier_release_state.count_failed`, emitted for
+//! every kind on every sweep, is then 1 for it and otherwise 0. A node shows no
+//! `count` series for a kind over a window longer than its sweep (five minutes
+//! plus ten seconds per pass) when it runs a binary that does not count,
+//! exports no metrics, has not finished a sweep since it started, or failed
+//! that kind (then `count_failed` is 1). Read the count per node over such a
+//! window, not as a sum at a finer rollup.
 
 use std::{fmt, str::FromStr, time::Instant};
 
@@ -26,6 +40,7 @@ use pplx_space_sbx_mgr_store::metrics::AutoLifecycleDeleteAdmissionReason;
 
 mod auto_lifecycle;
 mod cleanup;
+mod earlier_release_state;
 mod guest_bridge;
 mod health;
 mod ingress;
@@ -37,6 +52,7 @@ mod teardown_suspend;
 
 pub use auto_lifecycle::*;
 pub use cleanup::*;
+pub use earlier_release_state::*;
 pub use guest_bridge::*;
 pub use health::*;
 pub use ingress::*;

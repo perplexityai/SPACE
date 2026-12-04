@@ -991,6 +991,10 @@ pub async fn run(
     service.start_guest_update_recovery(shutdown_token.child_token(), &task_tracker);
     service.start_guest_configuration_observation(shutdown_token.child_token(), &task_tracker);
     service.start_teardown_suspend_resumer(shutdown_token.child_token(), &task_tracker);
+    task_tracker.spawn(crate::earlier_release_state::run(
+        PathBuf::from(pplx_space_host_layout::paths::SANDBOX_CACHE_DIR),
+        shutdown_token.child_token(),
+    ));
     task_tracker.spawn(
         snapshot_upload_worker
             .clone()
