@@ -508,6 +508,9 @@ fn touches_and_repeat_abandonment_refresh_last_seen_without_altering_recorded_at
 
     delete_sandbox(&conn, &sandbox_id).unwrap();
     assert!(abandoned_exists(&conn, &operation_id.to_string()));
+    // The deletion stamps the sandbox's retained rows with the wall clock;
+    // put them back on this test's synthetic one.
+    backdate_retained_runtime_upgrade_for_test(&conn, operation_id, 1_000, Some(9_000)).unwrap();
 
     let mut pruner = RuntimeUpgradeRetentionPruner::default();
     let guard_acquired = std::cell::Cell::new(false);
@@ -644,13 +647,21 @@ fn active_local_state_and_aliases_block_pruning_and_errors_reset_cursors() {
 
     let now = RETENTION.as_secs() + 10;
     let mut pruner = RuntimeUpgradeRetentionPruner::default();
+    // Only the operation whose sandbox holds nothing but another operation's
+    // recorded outcome is pruned: the three retained tables age apart, so
+    // an outcome holds back neither its sandbox's attempt outcomes nor its
+    // abandonments, and the outcomes themselves wait for their sandbox's row.
+    let first = pruner.next_batch(&conn, now, RETENTION).unwrap();
     assert_eq!(
-        pruner
-            .next_batch(&conn, now, RETENTION)
-            .unwrap()
-            .total_deleted(),
-        0
+        (
+            first.deleted_outcomes,
+            first.deleted_attempt_outcomes,
+            first.deleted_abandoned
+        ),
+        (0, 1, 1)
     );
+    assert!(!attempt_exists(&conn, &op_outcome, "a"));
+    assert!(!abandoned_exists(&conn, &ab_op_outcome));
 
     // Clear active state and verify a mid-batch SQLite abort rolls back the
     // transaction and resets cursors so page 1 is retried once cleared.
@@ -692,9 +703,14 @@ fn active_local_state_and_aliases_block_pruning_and_errors_reset_cursors() {
     let page2 = pruner.next_batch(&conn, now, RETENTION).unwrap();
     assert_eq!(
         page1.deleted_attempt_outcomes + page2.deleted_attempt_outcomes,
-        136
+        135
     );
-    assert_eq!(page1.deleted_abandoned + page2.deleted_abandoned, 6);
+    assert_eq!(page1.deleted_abandoned + page2.deleted_abandoned, 5);
+    assert_eq!(
+        page1.deleted_outcomes + page2.deleted_outcomes,
+        2,
+        "the recorded outcomes go once their sandbox's row is gone"
+    );
     assert!(attempt_exists(&conn, &op_sbx_alias, "a"));
     assert!(attempt_exists(&conn, &non_canonical_op, "a"));
     assert!(abandoned_exists(&conn, &ab_op_sbx_alias));
@@ -792,6 +808,13 @@ fn cross_table_operation_coupling_holds_across_attempts_and_pages() {
     // bounded sweeps drain all remaining attempts and then delete all three
     // abandonment rows.
     delete_sandbox(&conn, &resident_sandbox).unwrap();
+    // The deletion stamps the sandbox's retained rows with the wall clock;
+    // put them back on this test's synthetic one.
+    conn.execute(
+        "UPDATE sandbox_runtime_upgrade_abandoned SET last_seen_at = '1' WHERE sandbox_id = ?1",
+        [&resident_sandbox],
+    )
+    .unwrap();
     let later = RETENTION.as_secs() * 2 + 10;
     let mut deleted_attempts = 0;
     let mut deleted_abandoned = 0;

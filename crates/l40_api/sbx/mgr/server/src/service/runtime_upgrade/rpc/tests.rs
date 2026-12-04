@@ -104,7 +104,7 @@ impl Fixture {
     }
 
     /// Save `target` as the sandbox's consumer, as a sandbox already on it.
-    fn put_on(&self, target: &ExecutionMetadata) {
+    pub(in crate::service::runtime_upgrade) fn put_on(&self, target: &ExecutionMetadata) {
         crate::db::upsert_sandbox_execution_metadata(
             &self.service.db.lock().unwrap(),
             &self.sandbox_id,
@@ -288,7 +288,7 @@ async fn a_pods_upgrade_boots_in_the_pods_namespace_under_the_target() {
 /// the row goes, and kubelet's delayed retry of the same pod arrives with
 /// `stage_from`: it gets the rollback back before anything is staged, fenced
 /// or asked of node-manager, and a caller waiting on the attempt still reads
-/// its rollback, though the operation's report went with the row.
+/// its rollback, as the operation's report, which outlives the row, does.
 #[tokio::test]
 async fn a_rolled_back_attempts_staged_retry_stays_rolled_back_after_its_row_is_deleted() {
     let calls = Arc::new(Mutex::new(Vec::new()));
@@ -348,8 +348,8 @@ async fn a_rolled_back_attempts_staged_retry_stays_rolled_back_after_its_row_is_
     );
     assert_eq!(
         report(&f.service, &f.sandbox_id, operation_id).status,
-        RuntimeUpgradeStatus::Absent as i32,
-        "the operation's report went with the row"
+        RuntimeUpgradeStatus::RolledBack as i32,
+        "the operation's report outlives the row"
     );
     let own = report_for_attempt(&f.service, &f.sandbox_id, operation_id, POD_UID);
     assert_eq!(
@@ -730,7 +730,7 @@ fn roll_back_attempt(
 }
 
 /// Record a retired upgrade of the fixture's sandbox under `operation_id`.
-fn retire(
+pub(in crate::service::runtime_upgrade) fn retire(
     f: &Fixture,
     target: &ExecutionMetadata,
     operation_id: RuntimeUpgradeOperationId,
@@ -2859,12 +2859,12 @@ async fn with_attempt_finality_off_a_refused_activation_is_final_for_no_attempt(
     assert_eq!(retried.attempt_id, None);
 }
 
-/// A refused activation outlives the sandbox's row, as a rollback does, and
-/// stays visible: with the operation's report gone, `GetRuntimeUpgrade` for
-/// that attempt answers ABSENT naming it as `refused_attempt_id`, so a caller
-/// waiting on it settles while its retries are still refused, and it does
-/// so even once another attempt's refusal, or its upgrade in progress, is the
-/// operation's report again.
+/// A refused activation outlives the sandbox's row, as the operation's
+/// already-on-target report does, and stays visible: `GetRuntimeUpgrade` for
+/// that attempt names it as `refused_attempt_id`, so a caller waiting on it
+/// settles while its retries are still refused, and it does so, as ABSENT,
+/// once another attempt's refusal or upgrade in progress is the operation's
+/// report, or once the operation's outcome row is pruned ahead of the attempt.
 /// Another attempt sees nothing, and a request naming another sandbox for
 /// that attempt is told so by both RPCs, not handed the refusal.
 #[tokio::test]
@@ -2908,7 +2908,10 @@ async fn a_refused_activation_stays_reported_after_its_sandbox_row_is_deleted() 
     .unwrap_err();
     assert_eq!(stopped.code(), tonic::Code::InvalidArgument, "{stopped}");
     let reported = report_for_attempt(&f.service, &f.sandbox_id, operation_id, POD_UID);
-    assert_eq!(reported.status, RuntimeUpgradeStatus::Absent as i32);
+    assert_eq!(
+        reported.status,
+        RuntimeUpgradeStatus::AlreadyOnTarget as i32
+    );
     assert_eq!(reported.refused_attempt_id.as_deref(), Some(POD_UID));
     assert_eq!(
         reported.refused_attempt_failure.as_deref(),
@@ -2927,9 +2930,10 @@ async fn a_refused_activation_stays_reported_after_its_sandbox_row_is_deleted() 
         .unwrap_err();
     assert_eq!(blank.code(), tonic::Code::InvalidArgument, "{blank}");
 
-    // The sandbox is back, and another attempt's refusal is now the
-    // operation's report; it says nothing about this attempt, whose refused
-    // activation still does.
+    // The sandbox is back, and another attempt is refused; beside the
+    // operation's already-on-target outcome, which outlived the row, that
+    // refusal is the other attempt's alone, and this attempt's refused
+    // activation still speaks for it.
     {
         let db = f.service.db.lock().unwrap();
         crate::db::fixture::insert_test_sandbox(&db, &f.sandbox_id, SandboxState::Stopped);
@@ -2952,11 +2956,23 @@ async fn a_refused_activation_stays_reported_after_its_sandbox_row_is_deleted() 
         );
     }
     let latest = report(&f.service, &f.sandbox_id, operation_id);
-    assert_eq!(latest.status, RuntimeUpgradeStatus::Refused as i32);
-    assert_eq!(latest.attempt_id.as_deref(), Some(OTHER_POD_UID));
-    assert_eq!(latest.refused_attempt_id, None, "{latest:?}");
+    assert_eq!(latest.status, RuntimeUpgradeStatus::AlreadyOnTarget as i32);
+    assert_eq!(
+        latest.refused_attempt_id.as_deref(),
+        Some(POD_UID),
+        "{latest:?}"
+    );
+    let other = report_for_attempt(&f.service, &f.sandbox_id, operation_id, OTHER_POD_UID);
+    assert_eq!(
+        other.status,
+        RuntimeUpgradeStatus::Refused as i32,
+        "{other:?}"
+    );
     let reported = report_for_attempt(&f.service, &f.sandbox_id, operation_id, POD_UID);
-    assert_eq!(reported.status, RuntimeUpgradeStatus::Absent as i32);
+    assert_eq!(
+        reported.status,
+        RuntimeUpgradeStatus::AlreadyOnTarget as i32
+    );
     assert_eq!(reported.refused_attempt_id.as_deref(), Some(POD_UID));
     assert_eq!(
         reported.refused_attempt_failure.as_deref(),
@@ -3027,12 +3043,42 @@ async fn a_refused_activation_stays_reported_after_its_sandbox_row_is_deleted() 
     );
     assert_eq!(reported.refused_attempt_id.as_deref(), Some(POD_UID));
 
-    // Another sandbox naming this attempt is told so by both RPCs, from the
-    // kept row alone once the sandbox's row and its upgrade are gone, and the
-    // store refuses to begin the operation for it under a fresh attempt, so
-    // that sandbox never holds a report of the operation.
+    // Once the sandbox's row is gone and the operation's outcome row is pruned
+    // ahead of the later attempt row, `GetRuntimeUpgrade` for the refused
+    // attempt answers ABSENT naming `refused_attempt_id` and its failure, while
+    // an attempt with no refused activation sees plain ABSENT. Another sandbox
+    // naming this attempt is still told so by both RPCs from the kept attempt
+    // row alone, and the store refuses to begin the operation for it under a
+    // fresh attempt, so that sandbox never holds a report of the operation.
     let elsewhere = pplx_space_sandbox_model::SandboxId::new().to_string();
-    crate::db::delete_sandbox(&f.service.db.lock().unwrap(), &f.sandbox_id).unwrap();
+    {
+        let db = f.service.db.lock().unwrap();
+        crate::db::delete_sandbox(&db, &f.sandbox_id).unwrap();
+        db.execute(
+            "DELETE FROM sandbox_runtime_upgrade_outcomes WHERE operation_id = ?1",
+            [operation_id.to_string()],
+        )
+        .unwrap();
+    }
+    let pruned = report_for_attempt(&f.service, &f.sandbox_id, operation_id, POD_UID);
+    assert_eq!(
+        pruned.status,
+        RuntimeUpgradeStatus::Absent as i32,
+        "{pruned:?}"
+    );
+    assert_eq!(pruned.refused_attempt_id.as_deref(), Some(POD_UID));
+    assert_eq!(
+        pruned.refused_attempt_failure.as_deref(),
+        Some(refused.message())
+    );
+    let plain = report_for_attempt(&f.service, &f.sandbox_id, operation_id, "attempt-e");
+    assert_eq!(
+        plain.status,
+        RuntimeUpgradeStatus::Absent as i32,
+        "{plain:?}"
+    );
+    assert_eq!(plain.refused_attempt_id, None, "{plain:?}");
+    assert_eq!(plain.refused_attempt_failure, None, "{plain:?}");
     let read_elsewhere = || {
         f.service
             .get_runtime_upgrade(&internal_request(GetRuntimeUpgradeRequest {
@@ -4701,6 +4747,14 @@ async fn closure_recovery_guard_for_reused_operation() {
             assert!(crate::db::advance_runtime_upgrade(&db, op, a, b).unwrap());
         }
         crate::db::delete_sandbox(&db, &f.sandbox_id).unwrap();
+        // The upgraded outcome outlives the row and holds the operation to its
+        // sandbox; it's pruned once idle past the retention window, after
+        // which another sandbox may reuse the id.
+        db.execute(
+            "DELETE FROM sandbox_runtime_upgrade_outcomes WHERE operation_id = ?1",
+            [op.to_string()],
+        )
+        .unwrap();
         crate::db::fixture::insert_test_sandbox(&db, &second, SandboxState::Stopped);
     }
     // The new owner is still driving its fence when recovery resumes.

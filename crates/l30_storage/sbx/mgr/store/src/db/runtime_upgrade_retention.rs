@@ -1,12 +1,15 @@
-//! Bounded idle retention of runtime-upgrade attempt outcomes and abandonments.
+//! Bounded idle retention of runtime-upgrade outcomes, attempt outcomes and
+//! abandonments.
 //!
-//! `sandbox_runtime_upgrade_attempt_outcomes` and
-//! `sandbox_runtime_upgrade_abandoned` outlive `sandboxes` so delayed retries
-//! of a settled attempt and late calls for an abandoned operation keep getting
-//! their deterministic refusal after local copy eviction or deletion. Initial
-//! writes stamp `last_seen_at = recorded_at`, and refusal or repeat-abandon
-//! hits refresh `last_seen_at` monotonically under the same connection lock
-//! that read the record without changing `recorded_at`. Once neither the
+//! `sandbox_runtime_upgrade_outcomes`, `sandbox_runtime_upgrade_attempt_outcomes`
+//! and `sandbox_runtime_upgrade_abandoned` outlive `sandboxes` so delayed
+//! retries of an operation that reached its target or of a settled attempt,
+//! and late calls for an abandoned operation, keep getting their recorded
+//! answer after local copy eviction or deletion. Initial writes stamp
+//! `last_seen_at = recorded_at`, the deletion of the sandbox's row stamps it
+//! again, and replay, refusal or repeat-abandon hits refresh `last_seen_at`
+//! monotonically under the same connection lock that read the record without
+//! changing `recorded_at`. Once neither the
 //! sandbox nor the operation holds local state and `last_seen_at` (or
 //! `recorded_at` when `last_seen_at` is `NULL`) has aged past the retention
 //! window, [`RuntimeUpgradeRetentionPruner`] deletes the idle rows in bounded
@@ -104,6 +107,17 @@ pub fn touch_retained_runtime_upgrade_operation(
         ),
         params![operation_key, sandbox_id, seen_at, seen_secs],
     )?;
+    tx.execute(
+        concat!(
+            "UPDATE sandbox_runtime_upgrade_outcomes
+                SET last_seen_at = ?3
+              WHERE operation_id = ?1
+                AND sandbox_id = ?2
+                AND ",
+            stale_last_seen_sql!("last_seen_at", "?4"),
+        ),
+        params![operation_key, sandbox_id, seen_at, seen_secs],
+    )?;
     touch_attempt_outcomes_for_sandbox(&tx, &operation_key, sandbox_id, &seen_at, seen_secs)?;
     tx.commit()
 }
@@ -154,11 +168,13 @@ impl TableCursor {
     }
 }
 
-/// Cursor-based pruner over `sandbox_runtime_upgrade_attempt_outcomes` and
+/// Cursor-based pruner over `sandbox_runtime_upgrade_outcomes`,
+/// `sandbox_runtime_upgrade_attempt_outcomes` and
 /// `sandbox_runtime_upgrade_abandoned`. Retained or unparseable rows never
 /// starve newer rows behind them.
 #[derive(Debug, Default)]
 pub struct RuntimeUpgradeRetentionPruner {
+    outcomes: TableCursor,
     attempt_outcomes: TableCursor,
     abandoned: TableCursor,
 }
@@ -166,6 +182,8 @@ pub struct RuntimeUpgradeRetentionPruner {
 /// Summary of one [`RuntimeUpgradeRetentionPruner`] batch.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct RuntimeUpgradePruneBatch {
+    pub examined_outcomes: usize,
+    pub deleted_outcomes: usize,
     pub examined_attempt_outcomes: usize,
     pub deleted_attempt_outcomes: usize,
     pub examined_abandoned: usize,
@@ -174,7 +192,7 @@ pub struct RuntimeUpgradePruneBatch {
 
 impl RuntimeUpgradePruneBatch {
     pub const fn total_deleted(&self) -> usize {
-        self.deleted_attempt_outcomes + self.deleted_abandoned
+        self.deleted_outcomes + self.deleted_attempt_outcomes + self.deleted_abandoned
     }
 }
 
@@ -248,9 +266,11 @@ impl RuntimeUpgradeRetentionPruner {
         // every acquired per-sandbox guard held until `tx` commits or aborts.
         let mut sandbox_guards: BTreeMap<String, Option<G>> = BTreeMap::new();
         let tx = super::immediate_transaction(conn)?;
+        let outcome_page = load_outcome_page(&tx, &self.outcomes)?;
         let attempt_page = load_attempt_page(&tx, &self.attempt_outcomes)?;
         let abandoned_page = load_abandoned_page(&tx, &self.abandoned)?;
         let mut coupled_abandoned: BTreeMap<String, CoupledAbandoned> = BTreeMap::new();
+        let mut outcome_candidates = Vec::new();
         let mut attempt_candidates = Vec::new();
         let mut abandoned_candidates = Vec::new();
         {
@@ -263,6 +283,23 @@ impl RuntimeUpgradeRetentionPruner {
                 sandbox_guards.insert(sandbox_id.to_owned(), acquired);
                 is_idle
             };
+            if let Some((_, rows)) = &outcome_page {
+                for (rowid, operation_id, sandbox_id, recorded_at, last_seen_at) in rows {
+                    let Some(operation_id) = canonical_operation_id(operation_id) else {
+                        continue;
+                    };
+                    let Some(sandbox_id) = canonical_sandbox_id(sandbox_id) else {
+                        continue;
+                    };
+                    let Some(seen_at) = effective_seen_timestamp(recorded_at, last_seen_at) else {
+                        continue;
+                    };
+                    if !ensure_idle_sandbox(sandbox_id) {
+                        continue;
+                    }
+                    outcome_candidates.push((*rowid, operation_id, sandbox_id, seen_at));
+                }
+            }
             if let Some((_, rows)) = &attempt_page {
                 for (
                     recorded_seq,
@@ -332,6 +369,20 @@ impl RuntimeUpgradeRetentionPruner {
         };
 
         let mut report = RuntimeUpgradePruneBatch::default();
+        if let Some((through, rows)) = &outcome_page {
+            report.examined_outcomes = rows.len();
+            let mut delete = tx.prepare_cached(DELETE_OUTCOME_SQL)?;
+            for (rowid, operation_id, sandbox_id, seen_at) in outcome_candidates {
+                if seen_at >= cutoff {
+                    continue;
+                }
+                report.deleted_outcomes +=
+                    delete.execute(params![rowid, operation_id, sandbox_id])?;
+            }
+            self.outcomes.through = Some(*through);
+            self.outcomes
+                .advance(rows.len(), rows.last().map(|row| row.0), *through);
+        }
         if let Some((through, rows)) = &attempt_page {
             report.examined_attempt_outcomes = rows.len();
             let mut delete = tx.prepare_cached(DELETE_ATTEMPT_OUTCOME_SQL)?;
@@ -373,6 +424,43 @@ impl RuntimeUpgradeRetentionPruner {
 
 type RawAttemptRow = (i64, Value, Value, Value, Value, Value);
 type RawAbandonedRow = (i64, Value, Value, Value, Value);
+type RawOutcomeRow = RawAbandonedRow;
+
+fn load_outcome_page(
+    tx: &Connection,
+    cursor: &TableCursor,
+) -> Result<Option<(i64, Vec<RawOutcomeRow>)>> {
+    let through = match cursor.through {
+        Some(through) => Some(through),
+        None => tx.query_row(
+            "SELECT MAX(rowid) FROM sandbox_runtime_upgrade_outcomes",
+            [],
+            |row| row.get(0),
+        )?,
+    };
+    let Some(through) = through else {
+        return Ok(None);
+    };
+    let mut statement = tx.prepare_cached(
+        "SELECT rowid, operation_id, sandbox_id, recorded_at, last_seen_at
+           FROM sandbox_runtime_upgrade_outcomes
+          WHERE rowid >= ?1 AND rowid <= ?2
+          ORDER BY rowid
+          LIMIT 128",
+    )?;
+    let rows = statement
+        .query_map(params![cursor.next, through], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, Value>(1)?,
+                row.get::<_, Value>(2)?,
+                row.get::<_, Value>(3)?,
+                row.get::<_, Value>(4)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(Some((through, rows)))
+}
 
 fn load_attempt_page(
     tx: &Connection,
@@ -449,20 +537,28 @@ fn load_abandoned_page(
 
 /// Shared local-state guards for `?2 = operation_id` and `?3 = sandbox_id`.
 /// `sandboxes` covers `ON DELETE CASCADE` child tables (`sandbox_cleanup_episodes`,
-/// `sandbox_runtime_upgrades.sandbox_id`, `sandbox_runtime_upgrade_outcomes.sandbox_id`);
-/// tables without a foreign key to `sandboxes` (`sandbox_restore_transfer_scopes`,
-/// `auto_lifecycle_delete_outbox`, `local_artifacts`) and same-operation rows
-/// are checked explicitly.
+/// `sandbox_runtime_upgrades.sandbox_id`); tables without a foreign key to
+/// `sandboxes` (`sandbox_restore_transfer_scopes`, `auto_lifecycle_delete_outbox`,
+/// `local_artifacts`) and the operation's live row are checked explicitly. The
+/// three retained tables don't hold each other back: each row ages out on its
+/// own `last_seen_at`, which the sandbox row's deletion stamps on all of them.
 macro_rules! idle_guard_sql {
     () => {
         " AND NOT EXISTS (SELECT 1 FROM sandboxes WHERE id = ?3)
           AND NOT EXISTS (SELECT 1 FROM sandbox_runtime_upgrades WHERE operation_id = ?2)
-          AND NOT EXISTS (SELECT 1 FROM sandbox_runtime_upgrade_outcomes WHERE operation_id = ?2)
           AND NOT EXISTS (SELECT 1 FROM sandbox_restore_transfer_scopes WHERE sandbox_id = ?3)
           AND NOT EXISTS (SELECT 1 FROM auto_lifecycle_delete_outbox WHERE sandbox_id = ?3)
           AND NOT EXISTS (SELECT 1 FROM local_artifacts WHERE sandbox_id = ?3)"
     };
 }
+
+const DELETE_OUTCOME_SQL: &str = concat!(
+    "DELETE FROM sandbox_runtime_upgrade_outcomes
+      WHERE rowid = ?1
+        AND operation_id = ?2
+        AND sandbox_id = ?3",
+    idle_guard_sql!(),
+);
 
 const DELETE_ATTEMPT_OUTCOME_SQL: &str = concat!(
     "DELETE FROM sandbox_runtime_upgrade_attempt_outcomes
@@ -600,6 +696,13 @@ pub fn backdate_retained_runtime_upgrade_for_test(
     )?;
     tx.execute(
         "UPDATE sandbox_runtime_upgrade_abandoned
+            SET recorded_at = ?2,
+                last_seen_at = ?3
+          WHERE operation_id = ?1",
+        params![operation_key, recorded_text, seen_text],
+    )?;
+    tx.execute(
+        "UPDATE sandbox_runtime_upgrade_outcomes
             SET recorded_at = ?2,
                 last_seen_at = ?3
           WHERE operation_id = ?1",

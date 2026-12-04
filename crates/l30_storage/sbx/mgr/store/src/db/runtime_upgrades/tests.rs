@@ -1603,31 +1603,271 @@ fn each_attempts_rollback_or_refusal_is_kept_for_that_attempt() {
     // The report is still the operation's latest outcome.
     assert_eq!(report_with_attempt(&conn, operation_id), refused_c);
 
-    // Each attempt's outcome outlives the sandbox's row, so a delayed retry
-    // of it is still refused after the sandbox is staged again.
+    // Each attempt's outcome, and the operation's, outlives the sandbox's
+    // row, so a delayed retry of it is still refused after the sandbox is
+    // staged again.
     delete_sandbox(&conn, &id).unwrap();
     assert_eq!(attempt_outcome("attempt-b"), rolled_back("b's boot failed"));
-    assert_eq!(report_with_attempt(&conn, operation_id), None);
+    assert_eq!(report_with_attempt(&conn, operation_id), refused_c);
 }
 
+/// A sandbox's recorded outcomes outlive its row. Its claimed start becomes
+/// `attach`, since a staged copy can bring back the execution the claim
+/// recorded; a live row a release before this one retired is recorded
+/// `upgraded`; and every retained record is seen at the deletion, so the
+/// retention window counts from there.
 #[test]
-fn deleting_the_sandbox_deletes_its_recorded_outcomes() {
+fn deleting_the_sandbox_keeps_its_recorded_outcomes() {
     let conn = test_conn();
     let envs = environments();
     let id = sandbox(&conn, SandboxState::Stopped, &envs.source);
-    let operation_id = operation();
+    let on_target_op = operation();
     assert!(
         record_runtime_upgrade_already_on_target(
             &conn,
-            &on_target(operation_id, &id),
+            &on_target(on_target_op, &id),
             Some(new_runtime_upgrade_attempt_id().as_str())
         )
         .unwrap()
     );
+    assert!(claim_runtime_upgrade_activation(&conn, on_target_op, &id, started()).unwrap());
+    let retired_op = operation();
+    fenced(begin(&conn, retired_op, &id, envs.target_reference, false));
+    for (from, to) in [
+        (RuntimeUpgradePhase::Fenced, RuntimeUpgradePhase::Preserved),
+        (RuntimeUpgradePhase::Booting, RuntimeUpgradePhase::Verified),
+        (RuntimeUpgradePhase::Verified, RuntimeUpgradePhase::Retired),
+    ] {
+        if from == RuntimeUpgradePhase::Booting {
+            assert!(bind_runtime_upgrade_consumer(&conn, retired_op, &id, &envs.target).unwrap());
+        }
+        assert!(advance_runtime_upgrade(&conn, retired_op, from, to).unwrap());
+    }
+    conn.execute(
+        "UPDATE sandbox_runtime_upgrade_outcomes SET last_seen_at = '1'",
+        [],
+    )
+    .unwrap();
 
     delete_sandbox(&conn, &id).unwrap();
 
-    assert_eq!(report(&conn, operation_id), None);
+    assert_eq!(
+        report(&conn, on_target_op),
+        Some(RuntimeUpgradeStatus::AlreadyOnTarget {
+            activation: Some(RuntimeUpgradeActivationClaim::Attach)
+        })
+    );
+    assert_eq!(runtime_upgrade(&conn, retired_op).unwrap(), None);
+    assert_eq!(
+        report(&conn, retired_op),
+        Some(RuntimeUpgradeStatus::Upgraded)
+    );
+    assert_eq!(
+        upgraded_runtime_upgrade_sandbox(&conn, retired_op).unwrap(),
+        Some(id.clone())
+    );
+    let stale: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sandbox_runtime_upgrade_outcomes
+              WHERE sandbox_id = ?1 AND last_seen_at = '1'",
+            params![id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(stale, 0, "the deletion stamps every retained outcome");
+    assert!(runtime_upgrade_outcome_detached(&conn, on_target_op).unwrap());
+    assert!(runtime_upgrade_outcome_detached(&conn, retired_op).unwrap());
+    // Staged again, the operation records a new outcome, which speaks for the
+    // new copy.
+    insert_test_sandbox(&conn, &id, SandboxState::Stopped);
+    assert!(
+        record_runtime_upgrade_already_on_target(
+            &conn,
+            &on_target(on_target_op, &id),
+            Some(new_runtime_upgrade_attempt_id().as_str())
+        )
+        .unwrap()
+    );
+    assert!(!runtime_upgrade_outcome_detached(&conn, on_target_op).unwrap());
+    delete_sandbox(&conn, &id).unwrap();
+
+    // A later sighting than the deletion's clock stands: the stamp is
+    // monotonic, so a clock that stepped back never shortens the window.
+    let later = sandbox(&conn, SandboxState::Stopped, &envs.source);
+    let later_op = operation();
+    assert!(
+        record_runtime_upgrade_already_on_target(
+            &conn,
+            &on_target(later_op, &later),
+            Some(new_runtime_upgrade_attempt_id().as_str())
+        )
+        .unwrap()
+    );
+    conn.execute(
+        "UPDATE sandbox_runtime_upgrade_outcomes SET last_seen_at = '99999999999'
+          WHERE operation_id = ?1",
+        params![later_op.to_string()],
+    )
+    .unwrap();
+    delete_sandbox(&conn, &later).unwrap();
+    let kept: String = conn
+        .query_row(
+            "SELECT last_seen_at FROM sandbox_runtime_upgrade_outcomes WHERE operation_id = ?1",
+            params![later_op.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(kept, "99999999999");
+}
+
+/// A verified upgrade's boot already ran the sandbox under the target, so a
+/// deletion of the sandbox's row before its retirement records it `upgraded`
+/// too, and a retry after a restage never fences it again; a fencing one,
+/// whose boot may not have run, is recorded nothing.
+#[test]
+fn deleting_the_sandbox_keeps_a_verified_upgrade_but_not_a_fencing_one() {
+    let conn = test_conn();
+    let envs = environments();
+    let id = sandbox(&conn, SandboxState::Stopped, &envs.source);
+    let verified_op = operation();
+    fenced(begin(&conn, verified_op, &id, envs.target_reference, false));
+    assert!(
+        advance_runtime_upgrade(
+            &conn,
+            verified_op,
+            RuntimeUpgradePhase::Fenced,
+            RuntimeUpgradePhase::Preserved
+        )
+        .unwrap()
+    );
+    assert!(bind_runtime_upgrade_consumer(&conn, verified_op, &id, &envs.target).unwrap());
+    assert!(
+        advance_runtime_upgrade(
+            &conn,
+            verified_op,
+            RuntimeUpgradePhase::Booting,
+            RuntimeUpgradePhase::Verified
+        )
+        .unwrap()
+    );
+    let other = sandbox(&conn, SandboxState::Stopped, &envs.source);
+    let fencing_op = operation();
+    fenced(begin(
+        &conn,
+        fencing_op,
+        &other,
+        envs.target_reference,
+        false,
+    ));
+
+    delete_sandbox(&conn, &id).unwrap();
+    delete_sandbox(&conn, &other).unwrap();
+
+    assert_eq!(
+        report(&conn, verified_op),
+        Some(RuntimeUpgradeStatus::Upgraded)
+    );
+    assert_eq!(report(&conn, fencing_op), None);
+    insert_test_sandbox(&conn, &id, SandboxState::Stopped);
+    upsert_sandbox_execution_metadata(&conn, &id, &envs.source).unwrap();
+    assert!(matches!(
+        begin(&conn, verified_op, &id, envs.target_reference, false),
+        BeginRuntimeUpgrade::Upgraded
+    ));
+}
+
+/// A retired upgrade is done with its sandbox, as its live row and, once the
+/// sandbox's row is gone, as the `upgraded` outcome that row becomes: a retry
+/// after the sandbox is staged again can't fence the operation again, and the
+/// outcome keeps naming its sandbox.
+#[test]
+fn a_retired_upgrade_is_kept_as_an_upgraded_outcome_past_its_sandboxs_row() {
+    let conn = test_conn();
+    let envs = environments();
+    let id = sandbox(&conn, SandboxState::Stopped, &envs.source);
+    let other = sandbox(&conn, SandboxState::Stopped, &envs.source);
+    let operation_id = operation();
+    fenced(begin(
+        &conn,
+        operation_id,
+        &id,
+        envs.target_reference,
+        false,
+    ));
+    assert!(
+        advance_runtime_upgrade(
+            &conn,
+            operation_id,
+            RuntimeUpgradePhase::Fenced,
+            RuntimeUpgradePhase::Preserved
+        )
+        .unwrap()
+    );
+    assert!(bind_runtime_upgrade_consumer(&conn, operation_id, &id, &envs.target).unwrap());
+    assert!(
+        advance_runtime_upgrade(
+            &conn,
+            operation_id,
+            RuntimeUpgradePhase::Booting,
+            RuntimeUpgradePhase::Verified
+        )
+        .unwrap()
+    );
+    assert!(
+        advance_runtime_upgrade(
+            &conn,
+            operation_id,
+            RuntimeUpgradePhase::Verified,
+            RuntimeUpgradePhase::Retired
+        )
+        .unwrap()
+    );
+    assert_eq!(
+        report(&conn, operation_id),
+        Some(RuntimeUpgradeStatus::Upgraded)
+    );
+    assert!(runtime_upgrade_settled_for_sandbox(&conn, operation_id, &id).unwrap());
+    assert!(!runtime_upgrade_settled_for_sandbox(&conn, operation_id, &other).unwrap());
+
+    delete_sandbox(&conn, &id).unwrap();
+    insert_test_sandbox(&conn, &id, SandboxState::Stopped);
+    upsert_sandbox_execution_metadata(&conn, &id, &envs.source).unwrap();
+    assert!(matches!(
+        begin(&conn, operation_id, &id, envs.target_reference, false),
+        BeginRuntimeUpgrade::Upgraded
+    ));
+    assert!(matches!(
+        begin(&conn, operation_id, &other, envs.target_reference, false),
+        BeginRuntimeUpgrade::OperationNamesAnother
+    ));
+    // The same sandbox asking for another authorization is another request.
+    let row = get_sandbox(&conn, &id).unwrap().unwrap();
+    assert!(matches!(
+        begin_runtime_upgrade(
+            &conn,
+            NewRuntimeUpgrade {
+                operation_id,
+                sandbox_id: &id,
+                observed: ObservedSandbox::of(&row),
+                target_environment: envs.target_reference,
+                target_state: RuntimeUpgradeTargetState::Stopped,
+                authorization: &RuntimeUpgradeAuthorization {
+                    id: "another-authorization".to_string(),
+                    reason: "another".to_string(),
+                    memory_loss: false,
+                },
+                checkpoint_dir_identity: None,
+                previous_execution: &envs.source,
+                attempt_id: Some("attempt-z"),
+            },
+        )
+        .unwrap(),
+        BeginRuntimeUpgrade::OperationNamesAnother
+    ));
+    assert_eq!(
+        report(&conn, operation_id),
+        Some(RuntimeUpgradeStatus::Upgraded)
+    );
 }
 
 #[test]
@@ -2004,9 +2244,9 @@ fn a_refused_attempt_is_not_recorded_for_a_sandbox_that_moved_since_the_refusal(
             None,
             "{change}"
         );
-        // Decided from the row as it is now, the same refusal is recorded;
-        // a deleted sandbox's already-on-target outcome went with its row,
-        // and a cleanup still owns the sandbox.
+        // Decided from the row as it is now, the same refusal is recorded,
+        // a deleted sandbox's too, since its already-on-target outcome
+        // outlives the row; a cleanup still owns the sandbox.
         assert_eq!(
             record_runtime_upgrade_refused_attempt(
                 &conn,
@@ -2017,7 +2257,7 @@ fn a_refused_attempt_is_not_recorded_for_a_sandbox_that_moved_since_the_refusal(
                 get_sandbox(&conn, &id).unwrap().as_ref(),
             )
             .unwrap(),
-            !matches!(change, "deleted" | "cleanup"),
+            change != "cleanup",
             "{change}"
         );
     }

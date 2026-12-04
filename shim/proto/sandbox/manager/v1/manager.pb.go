@@ -1395,10 +1395,12 @@ const (
 	// The node holds no record of the operation: it never reached this node;
 	// every request for it was refused before fencing anything with nothing
 	// recorded (`RUNTIME_UPGRADE_STATUS_REFUSED` lists which refusals the node
-	// records); or the sandbox was deleted from this node since, with its upgrade
-	// records. An abandonment is kept apart from those records and outlives the
-	// sandbox's row, so ABSENT may come with `abandoned` set. Finality holds across
-	// the sandbox row's deletion too: an attempt's final outcome has no foreign key
+	// records); or its sandbox left this node and its records were pruned once
+	// idle past the node's retention window, until which the operation's outcome
+	// outlives the sandbox's row. An abandonment is kept apart from those records
+	// and may name an operation the node recorded nothing else for, so ABSENT may
+	// come with `abandoned` set. Finality holds across the sandbox row's deletion
+	// too: an attempt's final outcome has no foreign key
 	// and survives `delete_sandbox_child_rows`, so a `GetRuntimeUpgrade` naming this
 	// sandbox and that attempt gets it instead: a rollback or refusal as the status,
 	// whatever report stands since, and a refused activation with ABSENT, through

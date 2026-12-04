@@ -341,11 +341,11 @@ async fn with_finality_off_a_rolled_back_attempt_finds_its_sandbox_on_target_lat
     assert_eq!(retried.attempt_id, None);
 }
 
-/// After the sandbox's row is deleted, its attempts' final outcomes still
-/// hold the operation to its request: the same attempt with another
-/// authorization or target state, and a fresh attempt for another sandbox,
-/// are told they name another operation, and the original attempt still
-/// reads its rollback.
+/// After the sandbox's row is deleted, the operation's outcome and its
+/// attempts' final outcomes still hold the operation to its request: the same
+/// attempt with another authorization or target state, and a fresh attempt
+/// for another sandbox, are told they name another operation, and the
+/// original attempt still reads its rollback.
 #[tokio::test]
 async fn a_final_rollback_holds_its_operation_to_its_request_after_an_eviction() {
     let calls = Arc::new(Mutex::new(Vec::new()));
@@ -398,10 +398,25 @@ async fn a_final_rollback_holds_its_operation_to_its_request_after_an_eviction()
         }))
         .unwrap_err();
     assert_eq!(read.code(), tonic::Code::InvalidArgument, "{read}");
+    // The operation's rollback outlives the sandbox's row too and names its
+    // sandbox, so the other sandbox's unfiltered read is refused as well.
+    let unfiltered = f
+        .service
+        .get_runtime_upgrade(&internal_request(GetRuntimeUpgradeRequest {
+            sandbox_id: elsewhere.clone(),
+            operation_id: operation_id.to_string(),
+            attempt_id: None,
+        }))
+        .unwrap_err();
     assert_eq!(
-        report(&f.service, &elsewhere, operation_id).status,
-        RuntimeUpgradeStatus::Absent as i32,
-        "the other sandbox holds no report of the operation"
+        unfiltered.code(),
+        tonic::Code::InvalidArgument,
+        "{unfiltered}"
+    );
+    assert_eq!(
+        report(&f.service, &f.sandbox_id, operation_id).status,
+        RuntimeUpgradeStatus::RolledBack as i32,
+        "the operation's report outlives the row"
     );
     assert_own_rollback(&f, operation_id);
 }

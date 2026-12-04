@@ -294,6 +294,9 @@ pub enum BeginRuntimeUpgrade {
     OtherOperation(RuntimeUpgradeOperationId),
     /// A row with this operation id already exists.
     OperationExists,
+    /// The operation already upgraded its sandbox, whether or not the
+    /// sandbox's row is still the one it booted; a retry replays it.
+    Upgraded,
     /// The node recorded this operation id's outcome for another sandbox, or
     /// a final attempt outcome for another request.
     OperationNamesAnother,
@@ -668,6 +671,17 @@ pub fn begin_runtime_upgrade(
         || retained_request_differs(&tx, &identity)?
     {
         return Ok(BeginRuntimeUpgrade::OperationNamesAnother);
+    }
+    // An operation that upgraded its sandbox is done with it, whether or not
+    // the sandbox's row is still the one it booted; one that asks for anything
+    // else than its recorded request names another operation.
+    if upgraded_runtime_upgrade_sandbox(&tx, new.operation_id)?.is_some() {
+        if recorded_runtime_upgrade_request(&tx, new.operation_id)?
+            .is_some_and(|recorded| recorded != identity)
+        {
+            return Ok(BeginRuntimeUpgrade::OperationNamesAnother);
+        }
+        return Ok(BeginRuntimeUpgrade::Upgraded);
     }
     let Some(sandbox) = get_sandbox(&tx, new.sandbox_id)? else {
         return Ok(BeginRuntimeUpgrade::SandboxMissing);
@@ -1159,7 +1173,8 @@ fn finish_runtime_upgrade_rollback_in(
             SET outcome = excluded.outcome,
                 failure = excluded.failure,
                 recorded_at = excluded.recorded_at,
-                attempt_id = excluded.attempt_id
+                attempt_id = excluded.attempt_id,
+                detached_at = NULL
           WHERE sandbox_id = excluded.sandbox_id",
         params![
             operation_id.to_string(),
@@ -1405,11 +1420,13 @@ fn insert_already_on_target(
                 attempt_id = CASE
                     WHEN outcome = excluded.outcome THEN attempt_id
                     ELSE excluded.attempt_id
-                END
+                END,
+                detached_at = NULL
           WHERE sandbox_id = excluded.sandbox_id
             AND target_environment = excluded.target_environment
             AND target_state = excluded.target_state
-            AND authorization_id = excluded.authorization_id",
+            AND authorization_id = excluded.authorization_id
+            AND outcome != ?9",
         params![
             request.operation_id.to_string(),
             request.sandbox_id,
@@ -1419,6 +1436,7 @@ fn insert_already_on_target(
             request.authorization_id,
             now()?,
             attempt_id,
+            RecordedRuntimeUpgradeOutcome::Upgraded.as_str(),
         ],
     )?;
     Ok(changed == 1)
@@ -1506,7 +1524,8 @@ pub fn record_runtime_upgrade_refusal(
             SET outcome = excluded.outcome,
                 failure = excluded.failure,
                 recorded_at = excluded.recorded_at,
-                attempt_id = excluded.attempt_id
+                attempt_id = excluded.attempt_id,
+                detached_at = NULL
           WHERE sandbox_id = excluded.sandbox_id
             AND target_environment = excluded.target_environment
             AND target_state = excluded.target_state
@@ -1764,8 +1783,8 @@ db_private_outside_tests! {
 
 /// Record that the operation `operation_id` refused the attempt `attempt_id`
 /// after it reached its target for `sandbox_id`: the node upgraded the
-/// sandbox (the live row is retired), or found it there already (no live
-/// row, an already-on-target outcome), but the attempt's `UpgradeRuntime` for
+/// sandbox (an upgraded outcome, or a live row a release before it retired),
+/// or found it there already (no live row, an already-on-target outcome), but the attempt's `UpgradeRuntime` for
 /// a started target failed, so the sandbox doesn't run for that attempt. The
 /// refusal is final for that attempt, its
 /// [`RecordedAttemptOutcome::ActivationRefused`] outcome; `failure` says why.
@@ -1824,7 +1843,7 @@ pub fn record_runtime_upgrade_refused_attempt(
                FROM sandbox_runtime_upgrade_outcomes
               WHERE operation_id = ?1
                 AND sandbox_id = ?2
-                AND outcome = ?3
+                AND outcome IN (?3, ?4)
                 AND NOT EXISTS (
                     SELECT 1 FROM sandbox_runtime_upgrades WHERE operation_id = ?1
                 )",
@@ -1832,6 +1851,7 @@ pub fn record_runtime_upgrade_refused_attempt(
                 operation_id.to_string(),
                 sandbox_id,
                 RecordedRuntimeUpgradeOutcome::AlreadyOnTarget.as_str(),
+                RecordedRuntimeUpgradeOutcome::Upgraded.as_str(),
             ],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
@@ -1947,6 +1967,11 @@ pub enum RecordedRuntimeUpgradeOutcome {
     /// The request was refused before it fenced anything, for a reason no
     /// retry changes.
     Refused,
+    /// The sandbox booted under the target, recorded when the sandbox's row is
+    /// deleted, from the `retired` live row it outlives or a `verified` one
+    /// whose retirement was still owed. No retry of the operation moves the
+    /// sandbox again.
+    Upgraded,
 }
 
 impl RecordedRuntimeUpgradeOutcome {
@@ -1955,6 +1980,7 @@ impl RecordedRuntimeUpgradeOutcome {
             Self::RolledBack => "rolled_back",
             Self::AlreadyOnTarget => "already_on_target",
             Self::Refused => "refused",
+            Self::Upgraded => "upgraded",
         }
     }
 }
@@ -1977,6 +2003,7 @@ impl FromStr for RecordedRuntimeUpgradeOutcome {
             "rolled_back" => Ok(Self::RolledBack),
             "already_on_target" => Ok(Self::AlreadyOnTarget),
             "refused" => Ok(Self::Refused),
+            "upgraded" => Ok(Self::Upgraded),
             other => Err(RecordedRuntimeUpgradeOutcomeParseError(other.to_string())),
         }
     }
@@ -2169,6 +2196,7 @@ db_private_outside_tests! {
                 RecordedRuntimeUpgradeOutcome::AlreadyOnTarget => {
                     RuntimeUpgradeStatus::AlreadyOnTarget { activation }
                 }
+                RecordedRuntimeUpgradeOutcome::Upgraded => RuntimeUpgradeStatus::Upgraded,
             };
             Ok(RuntimeUpgradeReport {
                 sandbox_id,
@@ -2191,8 +2219,9 @@ db_private_outside_tests! {
 /// outcome names its attempt only while that attempt's row has the same
 /// outcome, failure and time. Times are whole seconds, so a rewrite with the
 /// same failure in the same second still names the old attempt. An
-/// already-on-target outcome has no attempt row of its own, and names its
-/// attempt unless that attempt's row says it rolled back or was refused.
+/// already-on-target or upgraded outcome has no attempt row of its own, and
+/// names its attempt unless that attempt's row says it rolled back or was
+/// refused.
 fn recorded_outcome_attempt(
     conn: &Connection,
     operation_id: RuntimeUpgradeOperationId,
@@ -2233,13 +2262,21 @@ fn recorded_outcome_attempt(
             false
         }
         (
-            RecordedRuntimeUpgradeOutcome::AlreadyOnTarget,
+            RecordedRuntimeUpgradeOutcome::AlreadyOnTarget
+            | RecordedRuntimeUpgradeOutcome::Upgraded,
             Some((RecordedAttemptOutcome::RolledBack | RecordedAttemptOutcome::Refused, _, _)),
         ) => false,
-        (RecordedRuntimeUpgradeOutcome::AlreadyOnTarget, _) => true,
+        (
+            RecordedRuntimeUpgradeOutcome::AlreadyOnTarget
+            | RecordedRuntimeUpgradeOutcome::Upgraded,
+            _,
+        ) => true,
     };
     Ok(agrees.then_some(attempt_id))
 }
+
+mod retained;
+pub use retained::*;
 
 #[cfg(test)]
 mod tests;

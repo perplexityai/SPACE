@@ -528,6 +528,48 @@ async fn a_copy_after_this_operations_outcome_is_left_to_the_upgrade() {
     .await;
 }
 
+/// An outcome kept from before the sandbox's row was deleted speaks for no
+/// copy staged since: the operation's retry replaces a backed-up stale copy
+/// another request staged in its place, as it would with no record.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_outcome_kept_past_its_sandboxs_row_lets_a_retry_replace_the_copy() {
+    with_cluster_api(BackupReadiness::backs(STALE), async || {
+        let (f, cleanups) = stale_copy(false, Some(STALE));
+        let operation_id = operation();
+        {
+            let db = f.service.db.lock().unwrap();
+            assert!(
+                crate::db::record_runtime_upgrade_already_on_target(
+                    &db,
+                    &crate::db::RuntimeUpgradeRequestIdentity {
+                        operation_id,
+                        sandbox_id: f.sandbox_id.clone(),
+                        target_environment: f.target_environment().environment().unwrap(),
+                        target_state: crate::db::RuntimeUpgradeTargetState::Started,
+                        authorization_id: authorization().authorization_id,
+                    },
+                    Some(&crate::db::new_runtime_upgrade_attempt_id()),
+                )
+                .unwrap()
+            );
+            // As the deletion of the row it was recorded for leaves it, with
+            // this copy staged since.
+            db.execute(
+                "UPDATE sandbox_runtime_upgrade_outcomes SET detached_at = '1'
+                  WHERE operation_id = ?1",
+                [operation_id.to_string()],
+            )
+            .unwrap();
+        }
+
+        let error = f.pod_upgrade_error(operation_id).await;
+
+        assert!(!error.message().contains("decided from"), "{error}");
+        f.assert_copy_evicted(&cleanups);
+    })
+    .await;
+}
+
 /// An operation that was only refused before it fenced anything, for another
 /// attempt, never touched the copy: a later attempt's upgrade still replaces a
 /// backed-up stale copy rather than being refused by the earlier refusal's
@@ -1542,11 +1584,11 @@ async fn a_refused_attempts_retry_stays_refused_after_another_attempt_restages_t
         let reported = report(&f.service, &f.sandbox_id, operation_id);
         assert_eq!(
             reported.status,
-            crate::proto::RuntimeUpgradeStatus::Absent as i32,
-            "nothing was fenced for the operation: {reported:?}"
+            crate::proto::RuntimeUpgradeStatus::Refused as i32,
+            "nothing was fenced for the operation, and its refusal outlives the evicted row: \
+             {reported:?}"
         );
-        // A caller waiting on attempt A gets A's refusal, as its retry did,
-        // though the operation's report went with the evicted row.
+        // A caller waiting on attempt A gets A's refusal, as its retry did.
         let for_a = report_for_attempt(&f.service, &f.sandbox_id, operation_id, ATTEMPT_A);
         assert_eq!(
             for_a.status,

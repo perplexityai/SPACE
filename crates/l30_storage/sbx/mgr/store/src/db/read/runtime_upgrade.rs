@@ -69,6 +69,34 @@ pub fn runtime_upgrade_report(
     crate::db::runtime_upgrade_report(conn, operation_id)
 }
 
+/// The sandbox `operation_id` upgraded on this node, if it did, whether or not
+/// that sandbox's row is still here.
+pub fn upgraded_runtime_upgrade_sandbox(
+    conn: &Connection,
+    operation_id: RuntimeUpgradeOperationId,
+) -> Result<Option<String>> {
+    crate::db::upgraded_runtime_upgrade_sandbox(conn, operation_id)
+}
+
+/// Whether `operation_id` is done with `sandbox_id` on this node, so a retry
+/// of it stages nothing; see the store's `runtime_upgrade_settled_for_sandbox`.
+pub fn runtime_upgrade_settled_for_sandbox(
+    conn: &Connection,
+    operation_id: RuntimeUpgradeOperationId,
+    sandbox_id: &str,
+) -> Result<bool> {
+    crate::db::runtime_upgrade_settled_for_sandbox(conn, operation_id, sandbox_id)
+}
+
+/// Whether `operation_id`'s recorded outcome was kept from before its
+/// sandbox's row was deleted, so it doesn't speak for a copy staged since.
+pub fn runtime_upgrade_outcome_detached(
+    conn: &Connection,
+    operation_id: RuntimeUpgradeOperationId,
+) -> Result<bool> {
+    crate::db::runtime_upgrade_outcome_detached(conn, operation_id)
+}
+
 /// What the operation behind a recorded outcome asked for, `None` without
 /// one; see [`RuntimeUpgradeRequestIdentity`].
 pub fn recorded_runtime_upgrade_request(
