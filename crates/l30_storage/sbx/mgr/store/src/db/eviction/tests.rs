@@ -358,7 +358,7 @@ fn claim_not_placed_here_never_ran_checks_all_witness_guards() {
         "UPDATE sandboxes SET requested_id_reuse_at = '200' WHERE id = ?1",
         "UPDATE sandboxes SET failure_reason = 'failed restore' WHERE id = ?1",
         "UPDATE sandboxes SET restore_origin = 'local' WHERE id = ?1",
-        "UPDATE sandboxes SET current_local_artifact_id = 'art-1', current_local_artifact_kind = 'full', current_local_artifact_origin = 'suspend' WHERE id = ?1",
+        "UPDATE sandboxes SET current_local_artifact_id = '00000000-0000-0000-0000-000000000001', current_local_artifact_kind = 'full', current_local_artifact_origin = 'suspend' WHERE id = ?1",
         "UPDATE sandboxes SET pool_template = 'base' WHERE id = ?1",
         "UPDATE sandboxes SET user = 'local' WHERE id = ?1",
     ] {
@@ -432,7 +432,7 @@ fn claim_not_placed_here_never_ran_checks_all_witness_guards() {
     let before = database_rows(&conn);
     assert_eq!(
         claim_not_placed_here_never_ran_for_eviction(&conn, &id, &witness).unwrap(),
-        LocalEvictionClaim::Moved
+        LocalEvictionClaim::UnbackedLocalArtifact
     );
     assert_eq!(database_rows(&conn), before);
     conn.execute(
@@ -540,7 +540,7 @@ fn claim_superseded_execution_requires_exact_generation_and_runtime_identity() {
         let before = database_rows(&conn);
         assert_eq!(
             claim_superseded_execution_for_eviction(&conn, &id, &exact).unwrap(),
-            LocalEvictionClaim::Moved
+            LocalEvictionClaim::UnbackedLocalArtifact
         );
         assert_eq!(database_rows(&conn), before);
         conn.execute(

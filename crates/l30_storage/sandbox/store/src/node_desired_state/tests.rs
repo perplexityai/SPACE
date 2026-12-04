@@ -181,6 +181,25 @@ async fn not_placed_here_never_ran_enforces_every_placement_and_transition_exclu
         BTreeSet::from([on_other, suspended_unplaced]),
         "only sandboxes placed elsewhere or cleanly unplaced with no transition/lease/unresolved-active-execution may be returned"
     );
+
+    // Moving `target_node_id` off `this_node` lifts the exclusion immediately.
+    sqlx::query(sql!(
+        "UPDATE sandboxes SET target_node_id = $2 WHERE id = $1"
+    ))
+    .bind(target_here)
+    .bind(other_node)
+    .execute(pool)
+    .await?;
+    let after_target_moved: BTreeSet<SandboxId> =
+        not_placed_here_never_ran(pool, &[target_here], this_node)
+            .await?
+            .into_iter()
+            .collect();
+    assert_eq!(
+        after_target_moved,
+        BTreeSet::from([target_here]),
+        "target_node_id exclusion must lift once target_node_id points elsewhere"
+    );
     Ok(())
 }
 

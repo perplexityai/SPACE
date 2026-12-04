@@ -10417,7 +10417,7 @@ pub(crate) mod service_tests {
      {
         use crate::db::test_fixtures::aged;
 
-        // 1. NotPlacedHereNeverRan with an unbacked local artifact -> Aborted, row kept.
+        // 1. NotPlacedHereNeverRan with an unbacked local artifact -> FailedPrecondition, row kept.
         {
             let conn = crate::db::test_conn();
             let id = SandboxId::new().to_string();
@@ -10445,7 +10445,11 @@ pub(crate) mod service_tests {
                 ))
                 .await
                 .expect_err("unbacked artifact must refuse not-placed-here eviction");
-            assert_eq!(err.code(), tonic::Code::Aborted, "{err}");
+            assert_eq!(err.code(), tonic::Code::FailedPrecondition, "{err}");
+            assert!(
+                err.message().contains("local artifact not backed up yet"),
+                "{err}"
+            );
             let row = crate::db::read::sandbox(&service.db.lock().unwrap(), &id)
                 .unwrap()
                 .unwrap();
@@ -10522,7 +10526,7 @@ pub(crate) mod service_tests {
             service.task_tracker.wait().await;
         }
 
-        // 4. SupersededExecution with an unbacked local artifact -> Aborted, row kept.
+        // 4. SupersededExecution with an unbacked local artifact -> FailedPrecondition, row kept.
         {
             let conn = crate::db::test_conn();
             let id = SandboxId::new().to_string();
@@ -10560,7 +10564,11 @@ pub(crate) mod service_tests {
                 ))
                 .await
                 .expect_err("unbacked artifact must refuse superseded eviction");
-            assert_eq!(err.code(), tonic::Code::Aborted, "{err}");
+            assert_eq!(err.code(), tonic::Code::FailedPrecondition, "{err}");
+            assert!(
+                err.message().contains("local artifact not backed up yet"),
+                "{err}"
+            );
             let row = crate::db::read::sandbox(&service.db.lock().unwrap(), &id)
                 .unwrap()
                 .unwrap();

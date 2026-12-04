@@ -508,6 +508,23 @@ fn a_retained_only_copy_does_not_disable_or_count_against_widened_eviction() {
 }
 
 #[test]
+fn unbacked_local_artifact_refusal_defers_for_flat_backoff_without_spending_resident_slot() {
+    let status = tonic::Status::failed_precondition(
+        "sandbox sbx-1 has a local artifact not backed up yet; refusing eviction",
+    );
+    assert_eq!(
+        cluster_deleted_evict_refusal_disposition(&status, DEFAULT_SYNC_INTERVAL),
+        ClusterDeletedEvictDisposition::Deferred(CLUSTER_DELETED_EVICT_BACKOFF)
+    );
+    let mut budget = ClusterDeletedEvictBudget::default();
+    assert!(budget.admit_request(true, true));
+    assert!(!budget.record_refusal(&status));
+    assert_eq!(budget.evicted(), 0);
+    // Resident slot is not consumed by a refusal: a subsequent resident request still admits.
+    assert!(budget.admit_request(true, true));
+}
+
+#[test]
 fn cluster_deleted_evict_horizon_is_capped_at_the_flat_backoff() {
     // A server that quotes a horizon longer than the flat back-off must
     // not be able to park an id for longer than the loop ever would.

@@ -27,26 +27,42 @@ MARKER = "space-smoke-not-placed-here-held"
 def not_placed_here_sandbox_evicted_only_with_both_opt_ins_and_no_exclusion(
     test: smoke.KindEcw,
 ) -> None:
-    """On the scenario sandbox's worker, a `created` row with a platform owner
-    for a second sandbox the cluster has started on the other worker, once the
-    row is past its 601 s minimum age: with both copies of
-    `SPACE_IRRELEVANT_LOCAL_SANDBOX_EVICTION_ENABLED` off, as the chart
-    renders them, the row and its cache directory are kept over two full
-    node-ctl runs. With both on while the cluster row's `target_node_id`
-    names this worker, they are kept over two more, and the target still
-    names it. With the target put back, the row and its directory are gone
-    within two node-ctl syncs, and the worker's sandbox-manager emits
-    `local_eviction_completed` with reason `not_placed_here_never_ran` from
-    `created`. The scenario's sandbox stays resident and answers a command
-    throughout, and the second sandbox stays started on the other worker and
-    answers one.
+    """On the scenario sandbox's worker, two `created` rows with a platform
+    owner for two sandboxes the cluster has started on the other worker (an
+    untouched victim and an exclusion sandbox), once both rows are past their
+    601 s minimum age: with any one of the three switches off (`node-ctl`
+    opt-in, `sandbox-manager` opt-in, or the `internal-api` partition switch),
+    both rows and their cache directories are kept across a completed sync.
+    With all three switches on while the exclusion sandbox's `target_node_id`
+    names this worker, the untouched victim's row and directory are gone within
+    two node-ctl syncs and `sandbox-manager` emits `local_eviction_completed`
+    with reason `not_placed_here_never_ran` from `created`, while the targeted
+    exclusion row is kept and its target still names this worker. After the
+    exclusion sandbox's target is put back, `node-ctl`'s network-policy sync
+    while it was targeted refreshed `sandboxes.updated_at`, restarting the
+    601 s waiting period (`CREATED_EVICTION_MIN_AGE` in
+    `crates/l40_api/sbx/mgr/server/src/service/eviction.rs:48`, enforced via
+    `check_eviction_quiescence` on `row.updated_at` at `:1712-1728`), so the
+    final kept window (`SYNC_SECONDS + TEARDOWN_SECONDS` <= 120 s, well inside
+    that 601 s refresh horizon) verifies that the write-refreshed record stays
+    present instead of waiting another 601 s. The scenario's sandbox stays
+    resident and both sandboxes on the other worker stay started and answer
+    commands throughout.
 
-    The other exclusions (active node, creating or restoring lifecycle,
-    restore lease, an active execution here or on no known node, a warm-pool
-    reservation), the restoring shape and the claim's identity fences are
-    the services' own tests to prove (the sandbox store's
-    `node_desired_state` tests, ClusterApi's, node-ctl's `facets/tests.rs`
-    and sandbox-manager's eviction tests)."""
+    That the `target_node_id` exclusion lifts immediately once `target_node_id`
+    points elsewhere and that eviction succeeds once the waiting period passes
+    are proven by the services' own tests:
+    `not_placed_here_never_ran_enforces_every_placement_and_transition_exclusion`
+    (`crates/l30_storage/sandbox/store/src/node_desired_state/tests.rs`),
+    `get_node_sandbox_desired_state_classifies_irrelevant_and_suppresses_implausible_batches`
+    (`crates/l40_api/internal/api/server/src/tests.rs`), and
+    `evict_irrelevant_sandbox_not_placed_here_checks_age_and_evicts_when_enabled`
+    (`crates/l40_api/sbx/mgr/server/src/service/tests.rs`). The other
+    exclusions (active node, creating or restoring lifecycle, restore lease, an
+    active execution here or on no known node, a warm-pool reservation), the
+    restoring shape, and the claim's identity fences are likewise covered by
+    those store, ClusterApi, `node-ctl` (`facets/tests.rs`), and
+    `sandbox-manager` eviction tests."""
 
     eviction = test.irrelevant_local_eviction
     control_id = test.sandbox.sandbox_id.removeprefix("sbx_")

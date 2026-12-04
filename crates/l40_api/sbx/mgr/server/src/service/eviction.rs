@@ -947,6 +947,13 @@ impl SandboxManagerService {
                                 "an upload of its artifacts",
                             )));
                         }
+                        Ok(Outcome::UnbackedLocalArtifact) => {
+                            return Err(Status::failed_precondition(format!(
+                                "sandbox {sandbox_id} has a local artifact not backed up yet; \
+                                 refusing eviction"
+                            ))
+                            .into());
+                        }
                         Err(error) => Err(error),
                     }
                 }

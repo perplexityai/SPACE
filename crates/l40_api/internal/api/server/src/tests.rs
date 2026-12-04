@@ -2865,8 +2865,51 @@ async fn get_node_sandbox_desired_state_classifies_irrelevant_sandboxes_from_loc
     }
 
     // Opted-out node (empty local_sandbox_facts) gets byte-for-byte the
-    // absent-list behavior: same threshold, deleted_suppressed metric only,
-    // and never triggers irrelevant_suppressed.
+    // absent-list behavior of main:
+    // 1. Discriminating case: 1 absent + 1 placed elsewhere with threshold 2
+    //    (combined count = 2 >= 2 would suppress if opted in, but absent-only
+    //    count = 1 < 2 MUST return the absent list and emit neither suppression metric).
+    {
+        let _guard = crate::metadata::override_deleted_partition_for_test(Some(true), Some(2));
+        let metrics = pplx_space_metrics_emit::test_capture::capture_counters_guard();
+        let mut req = build_request();
+        let missing_a = SandboxId::new().to_string();
+        req.get_mut().sandbox_ids = vec![
+            active_on_this.to_string(),
+            missing_a.clone(),
+            placed_elsewhere.to_string(),
+        ];
+        req.get_mut().local_sandbox_facts.clear();
+        let response = fixture
+            .service
+            .get_node_sandbox_desired_state(req)
+            .await?
+            .into_inner();
+        let counters = metrics.finish();
+        assert_eq!(
+            response.deleted_sandbox_ids,
+            vec![missing_a],
+            "opted-out node must NOT suppress deleted_sandbox_ids when absent count alone is below threshold"
+        );
+        assert!(response.irrelevant_sandboxes.is_empty());
+        assert_eq!(
+            counters
+                .iter()
+                .filter(|c| c.name == "reconcile.sandbox_desired_state.deleted_suppressed")
+                .count(),
+            0
+        );
+        assert_eq!(
+            counters
+                .iter()
+                .filter(|c| c.name == "reconcile.sandbox_desired_state.irrelevant_suppressed")
+                .count(),
+            0
+        );
+    }
+
+    // 2. At threshold on absent count alone (2 absent >= 2): suppresses
+    //    deleted_sandbox_ids, emits deleted_suppressed once and never irrelevant_suppressed.
     {
         let _guard = crate::metadata::override_deleted_partition_for_test(Some(true), Some(2));
         let metrics = pplx_space_metrics_emit::test_capture::capture_counters_guard();

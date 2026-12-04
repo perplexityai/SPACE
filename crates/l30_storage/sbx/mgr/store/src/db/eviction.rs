@@ -427,6 +427,9 @@ pub enum LocalEvictionClaim {
     RetainedFilesystemOnlyCopy,
     SuspendPublicationPending,
     SnapshotUploadInFlight,
+    /// Control-plane row still exists and at least one local artifact row has
+    /// `backup_completed_at IS NULL`.
+    UnbackedLocalArtifact,
 }
 
 /// Whether the eviction proof asserts the control-plane sandbox row is absent
@@ -486,7 +489,7 @@ fn check_local_eviction_preconditions(
                 if scope == EvictionProofScope::ClusterRowExists
                     && has_unbacked_local_artifact(tx, id)? =>
             {
-                Some(Outcome::Moved)
+                Some(Outcome::UnbackedLocalArtifact)
             }
             SandboxEraseSafety::Safe => None,
         },
