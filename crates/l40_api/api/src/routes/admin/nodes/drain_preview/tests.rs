@@ -2043,18 +2043,18 @@ async fn invalid_or_conflicting_evacuation_evidence_never_releases_a_placement()
     Ok(())
 }
 
-/// [`releasable_pin`] for each of `pins`: the first through it, the rest
-/// copied from it, its sandbox row and its snapshot with a fresh ID and their
-/// own sandbox and capture, in one statement each, so thousands take a
-/// moment.
+/// A sandbox row referencing `node` for each of `pins`: the first a
+/// [`releasable_pin`], the rest copies of its sandbox row with their own ID
+/// and capture, in one statement, but without their own snapshot. Returns
+/// the rest, or `None` for no `pins`.
 #[cfg(feature = "kubernetes")]
-async fn releasable_pins(
+async fn node_references<'a>(
     pool: &sqlx::PgPool,
     node: NodeId,
-    pins: &[(pplx_space_sandbox_model::SandboxId, uuid::Uuid)],
-) -> TestResult {
+    pins: &'a [(pplx_space_sandbox_model::SandboxId, uuid::Uuid)],
+) -> TestResult<Option<&'a [(pplx_space_sandbox_model::SandboxId, uuid::Uuid)]>> {
     let Some((&(first, artifact), rest)) = pins.split_first() else {
-        return Ok(());
+        return Ok(None);
     };
     releasable_pin(pool, node, first, artifact).await?;
     let ids: Vec<uuid::Uuid> = rest.iter().map(|(id, _)| id.as_uuid()).collect();
@@ -2072,6 +2072,25 @@ async fn releasable_pins(
     .bind(&artifacts)
     .execute(pool)
     .await?;
+    Ok(Some(rest))
+}
+
+/// [`releasable_pin`] for each of `pins`: the first through it, the rest
+/// copied from it, its sandbox row and its snapshot with a fresh ID and their
+/// own sandbox and capture, in one statement each, so thousands take a
+/// moment.
+#[cfg(feature = "kubernetes")]
+async fn releasable_pins(
+    pool: &sqlx::PgPool,
+    node: NodeId,
+    pins: &[(pplx_space_sandbox_model::SandboxId, uuid::Uuid)],
+) -> TestResult {
+    let Some(rest) = node_references(pool, node, pins).await? else {
+        return Ok(());
+    };
+    let (first, _) = pins[0];
+    let ids: Vec<uuid::Uuid> = rest.iter().map(|(id, _)| id.as_uuid()).collect();
+    let artifacts: Vec<uuid::Uuid> = rest.iter().map(|&(_, artifact)| artifact).collect();
     sqlx::query(sql!(
         "INSERT INTO snapshots
          SELECT copied.*
@@ -2218,37 +2237,31 @@ async fn more_evacuated_sandboxes_than_the_evidence_limit_can_be_clean() -> Test
 /// The control-plane allowance is the evidence limit plus one for each
 /// sandbox listed evacuated on a full capture, whether or not that sandbox
 /// references the node: one listed sandbox the control plane doesn't hold
-/// lets 2,049 references through, and 2,050 trip the limit, naming 2,049.
+/// lets 2,049 references through, and one more trips the limit, naming 2,049.
 #[cfg(feature = "kubernetes")]
 #[tokio::test(flavor = "current_thread")]
 async fn each_listed_evacuation_allows_one_more_reference() -> TestResult {
     let listed = pins(1);
-    let within = pins(drain_readiness::EVIDENCE_LIMIT + 1);
-    let over = pins(drain_readiness::EVIDENCE_LIMIT + 2);
     let Some(harness) = admin_router_harness_with(|state| {
-        state.v2_drain_probe = std::sync::Arc::new(ScriptedPreviews(BTreeMap::from([
-            ("within".to_owned(), Ok(evacuated_receipt(&listed, 0))),
-            ("over".to_owned(), Ok(evacuated_receipt(&listed, 0))),
-        ])));
+        state.v2_drain_probe = std::sync::Arc::new(ScriptedPreviews(BTreeMap::from([(
+            "listed".to_owned(),
+            Ok(evacuated_receipt(&listed, 0)),
+        )])));
     })
     .await?
     else {
         return Ok(());
     };
     let pool = &harness.db.pool;
-    let mut nodes = Vec::new();
-    for (name, references) in [("within", &within), ("over", &over)] {
-        let node = insert_node(pool, "worker", "k8s", name).await?;
-        heartbeat(pool, node).await?;
-        releasable_pins(pool, node, references).await?;
-        nodes.push(node);
-    }
+    let node = insert_node(pool, "worker", "k8s", "listed").await?;
+    heartbeat(pool, node).await?;
+    node_references(pool, node, &pins(drain_readiness::EVIDENCE_LIMIT + 1)).await?;
     let state = &without_jit(&harness).await?;
-    let preview = |node: NodeId| async move {
+    let preview = || async move {
         answer_of(preview_within(state, node, std::time::Duration::from_secs(30)).await).await
     };
 
-    let (status, body) = preview(nodes[0]).await;
+    let (status, body) = preview().await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(
         reasons(&body)
@@ -2257,7 +2270,8 @@ async fn each_listed_evacuation_allows_one_more_reference() -> TestResult {
         "{body}"
     );
 
-    let (status, body) = preview(nodes[1]).await;
+    node_references(pool, node, &pins(1)).await?;
+    let (status, body) = preview().await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["verdict"], "unknown", "{body}");
     assert_eq!(reasons(&body), [("evidence_limit", "postgres")], "{body}");
@@ -2316,7 +2330,7 @@ async fn too_many_references_no_evacuation_accounts_for_trip_the_limit() -> Test
     let pool = &harness.db.pool;
     let node = insert_node(pool, "worker", "k8s", "referenced").await?;
     heartbeat(pool, node).await?;
-    releasable_pins(pool, node, &unlisted).await?;
+    node_references(pool, node, &unlisted).await?;
     let state = without_jit(&harness).await?;
     let (status, body) =
         answer_of(preview_within(&state, node, std::time::Duration::from_secs(30)).await).await;
