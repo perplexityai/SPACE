@@ -216,21 +216,24 @@ pub(super) fn resident_eviction_suppression(
     if !irrelevant_local_sandbox_eviction_enabled {
         return None;
     }
-    let resident_total = local_states
-        .values()
-        .filter(|state| is_resident(state))
-        .count();
-    let mut resident_candidate_ids = BTreeSet::new();
-    for sandbox_id in deleted_sandbox_ids {
-        if let Some(state) = local_states.get(sandbox_id)
-            && is_resident(state)
-            && local_row_is_cluster_deleted_reclaimable(state, true)
+    let is_eligible_resident = |state: &SandboxInfo| {
+        is_resident(state)
             && state.pool_template.is_none()
             && state
                 .owner
                 .as_deref()
                 .and_then(|owner| SandboxOwner::parse(owner).ok())
                 .is_some_and(|owner| owner.is_platform_user())
+    };
+    let resident_total = local_states
+        .values()
+        .filter(|state| is_eligible_resident(state))
+        .count();
+    let mut resident_candidate_ids = BTreeSet::new();
+    for sandbox_id in deleted_sandbox_ids {
+        if let Some(state) = local_states.get(sandbox_id)
+            && is_eligible_resident(state)
+            && local_row_is_cluster_deleted_reclaimable(state, true)
         {
             resident_candidate_ids.insert(sandbox_id.as_str());
         }
@@ -238,13 +241,7 @@ pub(super) fn resident_eviction_suppression(
     for entry in irrelevant_sandboxes {
         if entry.reason == IrrelevantSandboxReason::ExecutionSuperseded as i32
             && let Some(state) = local_states.get(&entry.sandbox_id)
-            && is_resident(state)
-            && state.pool_template.is_none()
-            && state
-                .owner
-                .as_deref()
-                .and_then(|owner| SandboxOwner::parse(owner).ok())
-                .is_some_and(|owner| owner.is_platform_user())
+            && is_eligible_resident(state)
         {
             resident_candidate_ids.insert(entry.sandbox_id.as_str());
         }

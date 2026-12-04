@@ -594,7 +594,10 @@ pub struct SupersededExecutionWitness {
     pub execution_generation: ExecutionGeneration,
     pub state_changed_at: String,
     pub requested_id_reuse_at: Option<String>,
-    pub node_execution_id: Option<SandboxActivationAttemptId>,
+    /// Required because node-manager's delete path fences on the node execution
+    /// (`node-mgr execution_fence.rs`); a row without `node_execution_id`
+    /// cannot authorize a resident teardown.
+    pub node_execution_id: SandboxActivationAttemptId,
     pub pid: Option<u32>,
     pub owner: SandboxOwner,
 }
@@ -626,7 +629,7 @@ pub fn claim_superseded_execution_for_eviction(
                AND space_api_route_execution_generation = ?4
                AND state_changed_at = ?5
                AND requested_id_reuse_at IS ?6
-               AND node_execution_id IS ?7
+               AND node_execution_id = ?7
                AND pid IS ?8
                AND user = ?9
                AND pool_template IS NULL
@@ -658,7 +661,7 @@ pub fn claim_superseded_execution_for_eviction(
             i64::from(witness.execution_generation),
             witness.state_changed_at,
             witness.requested_id_reuse_at,
-            witness.node_execution_id.map(|id| id.to_string()),
+            witness.node_execution_id.to_string(),
             witness.pid,
             witness.owner.to_string(),
         ],

@@ -9945,6 +9945,28 @@ pub(crate) mod service_tests {
         let mut service = service_with_runtime_probe(conn, true);
         service.irrelevant_local_sandbox_eviction_enabled = true;
 
+        // Missing node_execution_id refuses even with exact generation.
+        let err = service
+            .evict_irrelevant_sandbox(root_irrelevant_evict_request(
+                &sandbox_id,
+                crate::proto::IrrelevantSandboxEvictionReason::ExecutionSuperseded,
+                Some(2),
+            ))
+            .await
+            .expect_err("missing node_execution_id must refuse");
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+
+        // Set node_execution_id so the delete fence can authorize teardown.
+        {
+            let db = service.db.lock().unwrap();
+            let node_execution_id = SandboxActivationAttemptId::new().to_string();
+            db.execute(
+                "UPDATE sandboxes SET node_execution_id = ?2 WHERE id = ?1",
+                [&sandbox_id, &node_execution_id],
+            )
+            .unwrap();
+        }
+
         // Wrong generation refuses.
         let err = service
             .evict_irrelevant_sandbox(root_irrelevant_evict_request(

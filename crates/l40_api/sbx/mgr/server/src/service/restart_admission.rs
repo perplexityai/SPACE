@@ -230,6 +230,7 @@ restart_rpcs! {
     SandboxPrepareTeardownSuspend => ("/space.sandbox.manager.v1.SandboxManager/PrepareTeardownSuspend", StateWriter),
     SandboxEnqueueArtifactBackup => ("/space.sandbox.manager.v1.SandboxManager/EnqueueArtifactBackup", StateWriter),
     SandboxEvictClusterDeletedSandbox => ("/space.sandbox.manager.v1.SandboxManager/EvictClusterDeletedSandbox", StateWriter),
+    SandboxEvictIrrelevantSandbox => ("/space.sandbox.manager.v1.SandboxManager/EvictIrrelevantSandbox", StateWriter),
     SandboxUpgradeRuntime => ("/space.sandbox.manager.v1.SandboxManager/UpgradeRuntime", StateWriter),
     SandboxGetRuntimeUpgrade => ("/space.sandbox.manager.v1.SandboxManager/GetRuntimeUpgrade", ReadOnly),
     SandboxAbandonRuntimeUpgrade => ("/space.sandbox.manager.v1.SandboxManager/AbandonRuntimeUpgrade", StateWriter),

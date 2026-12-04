@@ -1719,13 +1719,20 @@ impl SandboxManagerService {
                         row.space_api_route_identity.execution_generation
                     )));
                 }
+                let Some(node_execution_id) = row.node_execution_id else {
+                    return Err(Status::failed_precondition(format!(
+                        "sandbox {sandbox_id} has no node_execution_id; refusing \
+                         EXECUTION_SUPERSEDED eviction because node-manager fences resident \
+                         deletes on node_execution_id"
+                    )));
+                };
                 (
                     EvictionClaim::SupersededExecution(crate::db::SupersededExecutionWitness {
                         state,
                         execution_generation: expected_generation,
                         state_changed_at: state_changed_at.clone(),
                         requested_id_reuse_at,
-                        node_execution_id: row.node_execution_id,
+                        node_execution_id,
                         pid: row.pid,
                         owner: row.user.clone(),
                     }),
@@ -1782,21 +1789,23 @@ impl SandboxManagerService {
                     "irrelevant local sandbox: local presence evicted",
                 );
             }
-            let mut details = pplx_space_events::SandboxEventDetails::default()
-                .with_from_status(state_before)
-                .local_path(cache_dir);
-            if let Some(generation) = expected_generation_detail {
-                details = details.execution_generation(generation.to_string());
+            if !matches!(&result, Err(status) if status.code() == tonic::Code::Aborted) {
+                let mut details = pplx_space_events::SandboxEventDetails::default()
+                    .with_from_status(state_before)
+                    .local_path(cache_dir);
+                if let Some(generation) = expected_generation_detail {
+                    details = details.execution_generation(generation.to_string());
+                }
+                crate::sandbox_eviction::report_eviction_outcome(
+                    &sandbox_id,
+                    reason,
+                    state_before.lifecycle(),
+                    details,
+                    &result,
+                    "irrelevant-sandbox eviction: local delete failed; row left in deleting for \
+                     cleanup retry",
+                );
             }
-            crate::sandbox_eviction::report_eviction_outcome(
-                &sandbox_id,
-                reason,
-                state_before.lifecycle(),
-                details,
-                &result,
-                "irrelevant-sandbox eviction: local delete failed; row left in deleting for \
-                 cleanup retry",
-            );
             result
         };
         let teardown = self.task_tracker.spawn(teardown.instrument(span));

@@ -2174,10 +2174,27 @@ fn resident_eviction_suppression_combines_absent_and_superseded_lists() {
             execution_generation: Some(1),
         });
     }
+    // Adding 100 warm-pool donor VMs must not weaken the ceiling: resident_total
+    // counts only non-pool platform-user residents, so threshold stays 10.
+    for i in 0..100 {
+        let id = format!("pool-donor-{i}");
+        local_states.insert(
+            id.clone(),
+            SandboxInfo {
+                sandbox_id: id,
+                lifecycle: Some(SandboxLifecycleState::Started as i32),
+                owner: Some("user:00000000-0000-0000-0000-000000000001".to_string()),
+                pool_template: Some("base".to_string()),
+                execution_generation: Some(1),
+                ..Default::default()
+            },
+        );
+    }
     // 5 absent + 5 superseded = 10 residents >= max(10, 10/2) -> suppressed!
     let suppressed = resident_eviction_suppression(&deleted, &irrelevant, &local_states, true)
-        .expect("combined 10 resident candidates must trigger suppression");
+        .expect("combined 10 resident candidates must trigger suppression even with pool donors");
     assert_eq!(suppressed.resident_candidates, 10);
+    assert_eq!(suppressed.resident_total, 10);
     assert_eq!(suppressed.threshold, 10);
 
     // When suppressed, only NOT_PLACED_HERE_NEVER_RAN non-resident entries remain.

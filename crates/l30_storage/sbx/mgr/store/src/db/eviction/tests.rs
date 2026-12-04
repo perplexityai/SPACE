@@ -414,7 +414,7 @@ fn claim_superseded_execution_requires_exact_generation_and_runtime_identity() {
             execution_generation: gen2,
             state_changed_at: "100".to_string(),
             requested_id_reuse_at: None,
-            node_execution_id: Some(node_execution_id),
+            node_execution_id,
             pid: Some(4242),
             owner: platform_owner.clone(),
         };
@@ -451,7 +451,7 @@ fn claim_superseded_execution_requires_exact_generation_and_runtime_identity() {
         execution_generation: gen1,
         state_changed_at: "100".to_string(),
         requested_id_reuse_at: None,
-        node_execution_id: None,
+        node_execution_id: SandboxActivationAttemptId::new(),
         pid: None,
         owner: platform_owner,
     };
