@@ -8,6 +8,7 @@ use k8s_openapi::api::core::v1::Node;
 use kube::api::{Patch, PatchParams};
 
 use pplx_space_api::controllers::substrate::connect_internal_node_api_client_for_target;
+use pplx_space_sandbox_store::drain_terminate::evacuation_verdict::ReportedEvacuation;
 use pplx_space_sbx_mgr_client::proto::{DrainEvacuated, DrainNodeRequest, DrainNodeResponse};
 use uuid::Uuid;
 
@@ -241,25 +242,41 @@ async fn lock_v2_node(
 /// ([`pplx_space_sandbox_store::drain_terminate::release_durable_suspended`]),
 /// each with its execution on the node retired, and added to the drain's
 /// `evacuated_total`, so a row the node evicted before any report named it
-/// is counted too. Then nothing may name the
-/// node any more (the require-empty predicate,
+/// is counted too. Then nothing may name the node any more (the
+/// require-empty predicate,
 /// [`pplx_space_sandbox_store::drain_terminate::node_references`]), and
 /// `drain_status.terminate_instance` records `node_k8s.instance_id`, the
 /// instance to terminate. A refusal of the predicate records what holds the
-/// node in `drain_last_error` and commits the cleanup, the count included. A v2 drain never
-/// moves a stopped sandbox: the node reports one pending, so the fresh check
-/// never lets this run while the node holds one, and a stopped row that
-/// still names the node holds it like any other reference.
+/// node in `drain_last_error` and commits the cleanup, the count included.
+/// A v2 drain never moves a stopped sandbox: the node reports one pending,
+/// so the fresh check never lets this run while the node holds one, and a
+/// stopped row that still names the node holds it like any other reference.
+///
+/// The fence binds the fresh answer to the machine it came from: under the
+/// lock, the row must still carry the Kubernetes UID the tick listed, and
+/// the instance it listed when it listed one (`listed_uid`,
+/// `listed_instance`), which the `DrainNode` call re-read just before it
+/// was made. A registration that moved either since is another machine, or
+/// may be, and the fence is refused as moved; the next listing decides. An
+/// instance recorded since a listing that had none, under the same UID, is
+/// the same Kubernetes Node's, and is the instance fenced.
 pub(crate) async fn fence_v2_node(
     pool: &PgPool,
     node_id: NodeId,
     generation: i64,
+    listed_uid: Option<&str>,
+    listed_instance: Option<&str>,
 ) -> Result<Fence, sqlx::Error> {
     let mut tx = pool.begin().await?;
     let Some(node) = lock_v2_node(&mut tx, node_id).await? else {
         return Ok(Fence::Moved);
     };
     if !node.is_v2("terminating", generation) || node.fence.is_some() {
+        return Ok(Fence::Moved);
+    }
+    if node.k8s_node_uid.as_deref() != listed_uid
+        || listed_instance.is_some_and(|listed| node.instance_id.as_deref() != Some(listed))
+    {
         return Ok(Fence::Moved);
     }
     let Some(instance_id) = node.instance_id else {
@@ -450,66 +467,91 @@ where
 pub(crate) const DISK_NOT_RECORDED: &str =
     "a stopped sandbox's disk: drain v2 doesn't move stopped sandboxes";
 
-/// Record one evacuation the node on `node_id` reported, `evacuated`: a
-/// full snapshot through [`record_v2_evacuation`]. A v2 drain doesn't move a
-/// stopped sandbox, so a stopped sandbox's disk is never recorded
-/// ([`DISK_NOT_RECORDED`]): it stays unrecorded, and the drain isn't
-/// finished. No current node build reports one, so it is logged as an
-/// unexpected entry, on each tick that reads it.
-pub(crate) async fn record_v2_evacuated(
-    pool: &PgPool,
-    node_id: NodeId,
+/// The full artifact one entry of a `DrainNode` answer names, or why the
+/// entry isn't recorded. A v2 drain doesn't move a stopped sandbox, so a
+/// stopped sandbox's disk is never recorded ([`DISK_NOT_RECORDED`]): it
+/// stays unrecorded, and the drain isn't finished. No current node build
+/// reports one, so it is logged as an unexpected entry, on each tick that
+/// reads it.
+fn reported_full_artifact(
     evacuated: &DrainEvacuated,
-) -> Result<EvacuationRecord, String> {
+) -> Result<ReportedEvacuation, EvacuationRecord> {
     use pplx_space_sbx_mgr_client::proto::ArtifactKind;
-    let sandbox_id = SandboxId::from_str(&evacuated.sandbox_id)
-        .map_err(|error| format!("invalid sandbox id {}: {error}", evacuated.sandbox_id))?;
+    let not_yet = |reason: String| EvacuationRecord::NotYet(reason);
+    let sandbox_id = SandboxId::from_str(&evacuated.sandbox_id).map_err(|error| {
+        not_yet(format!(
+            "invalid sandbox id {}: {error}",
+            evacuated.sandbox_id
+        ))
+    })?;
     match ArtifactKind::try_from(evacuated.artifact_kind) {
         Ok(ArtifactKind::Full) => {}
         Ok(ArtifactKind::Disk) => {
             tracing::warn!(
-                node_id = %node_id,
                 sandbox_id = %sandbox_id,
                 artifact_id = evacuated.artifact_id,
                 "node_drain v2: unexpected evacuated entry: the node reported a stopped \
                  sandbox's disk, which a v2 drain doesn't move; not recording it"
             );
-            return Ok(EvacuationRecord::NotYet(DISK_NOT_RECORDED.to_owned()));
+            return Err(not_yet(DISK_NOT_RECORDED.to_owned()));
         }
         Ok(ArtifactKind::Unspecified) | Err(_) => {
-            return Err(format!("unknown artifact kind {}", evacuated.artifact_kind));
+            return Err(not_yet(format!(
+                "unknown artifact kind {} of reported artifact {}",
+                evacuated.artifact_kind, evacuated.artifact_id
+            )));
         }
     }
-    let artifact = Uuid::from_str(&evacuated.artifact_id)
-        .map_err(|error| format!("invalid artifact id {}: {error}", evacuated.artifact_id))?;
-    record_v2_evacuation(pool, node_id, sandbox_id, artifact).await
+    let artifact_id = Uuid::from_str(&evacuated.artifact_id).map_err(|error| {
+        not_yet(format!(
+            "invalid artifact id {}: {error}",
+            evacuated.artifact_id
+        ))
+    })?;
+    Ok(ReportedEvacuation {
+        sandbox_id,
+        artifact_id,
+    })
 }
 
-/// Record one full-snapshot evacuation the node on `node_id` reported:
-/// recorded once the sandbox no longer needs the node, by the sandbox
-/// store's one default-deny answer
-/// ([`pplx_space_sandbox_store::drain_terminate::evacuation_verdict`]), and
-/// not yet, with why, while it may. Writes nothing. A `stopped` row still
-/// homed on the node is never recorded
-/// ([`pplx_space_sandbox_store::drain_terminate::evacuation_verdict::STOPPED_HELD`]): a v2
-/// drain doesn't move it, so the drain stays unfinished with that reason
-/// rather than reaching `drained` and being held at the fence.
-pub(crate) async fn record_v2_evacuation(
+/// Record `evacuated`, the sandboxes one sealed `node_id`'s `DrainNode`
+/// answer lists finished, by the sandbox store's one default-deny answer for
+/// the whole report
+/// ([`pplx_space_sandbox_store::drain_terminate::evacuation_verdict::evacuation_verdicts`]):
+/// a suspended sandbox is recorded only once a user wake would restore
+/// exactly the reported artifact from the catalog, and any other only once
+/// it is gone or terminal or runs on a named other node. One read driven by
+/// the reported ids; it writes nothing. An entry that doesn't parse is
+/// never recorded, and says why. One answer per entry, in order.
+pub(crate) async fn record_v2_evacuations(
     pool: &PgPool,
     node_id: NodeId,
-    sandbox_id: SandboxId,
-    artifact: Uuid,
-) -> Result<EvacuationRecord, String> {
+    evacuated: &[DrainEvacuated],
+) -> Result<Vec<EvacuationRecord>, String> {
     use pplx_space_sandbox_store::drain_terminate::evacuation_verdict::{
-        EvacuationVerdict, evacuation_verdict,
+        EvacuationVerdict, evacuation_verdicts,
     };
-    match evacuation_verdict(pool, node_id, sandbox_id, artifact)
+    let parsed: Vec<Result<ReportedEvacuation, EvacuationRecord>> =
+        evacuated.iter().map(reported_full_artifact).collect();
+    let full: Vec<ReportedEvacuation> = parsed
+        .iter()
+        .filter_map(|entry| entry.as_ref().ok().copied())
+        .collect();
+    let mut verdicts = evacuation_verdicts(pool, node_id, &full)
         .await
         .map_err(|error| sqlx::Error::from(error).to_string())?
-    {
-        EvacuationVerdict::Released(_) => Ok(EvacuationRecord::Recorded),
-        EvacuationVerdict::Holds(reason) => Ok(EvacuationRecord::NotYet(reason)),
-    }
+        .into_iter();
+    Ok(parsed
+        .into_iter()
+        .map(|entry| match entry {
+            Ok(_) => match verdicts.next() {
+                Some(EvacuationVerdict::Released(_)) => EvacuationRecord::Recorded,
+                Some(EvacuationVerdict::Holds(reason)) => EvacuationRecord::NotYet(reason),
+                None => EvacuationRecord::NotYet("no verdict for it".to_owned()),
+            },
+            Err(record) => record,
+        })
+        .collect())
 }
 
 fn generation_i64(generation: u64) -> Result<i64, String> {
@@ -587,12 +629,12 @@ impl DrainV2Sink for V2Sink {
             .map_err(|status| DrainCallError::status(&status))
     }
 
-    async fn record_evacuation(
+    async fn record_evacuations(
         &self,
         node_id: NodeId,
-        evacuated: &DrainEvacuated,
-    ) -> Result<EvacuationRecord, String> {
-        record_v2_evacuated(&self.pool, node_id, evacuated).await
+        evacuated: &[DrainEvacuated],
+    ) -> Result<Vec<EvacuationRecord>, String> {
+        record_v2_evacuations(&self.pool, node_id, evacuated).await
     }
 
     async fn record_report(
@@ -675,10 +717,16 @@ impl DrainV2Sink for V2Sink {
             .map_err(|error| error.to_string())
     }
 
-    async fn fence(&self, node_id: NodeId, generation: u64) -> Result<Fence, String> {
-        fence_v2_node(&self.pool, node_id, generation_i64(generation)?)
-            .await
-            .map_err(|error| error.to_string())
+    async fn fence(&self, node: &V2Node, generation: u64) -> Result<Fence, String> {
+        fence_v2_node(
+            &self.pool,
+            node.id,
+            generation_i64(generation)?,
+            node.k8s_node_uid.as_deref(),
+            node.instance_id.as_deref(),
+        )
+        .await
+        .map_err(|error| error.to_string())
     }
 
     async fn record_dispatched(

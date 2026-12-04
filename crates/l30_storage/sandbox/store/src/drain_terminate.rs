@@ -20,8 +20,10 @@
 //! A v2 drain never moves a stopped sandbox: nothing here writes a stopped
 //! row, and one that still names the node holds it.
 //!
-//! Earlier, while the node drains, [`evacuation_verdict`] answers whether a
-//! sandbox the node reported evacuated still needs it.
+//! While the node drains, and on the terminating tick's fresh answer the
+//! fence follows, [`evacuation_verdict`] answers whether each sandbox the
+//! sealed node reports finished still needs it, for the whole report in one
+//! read.
 
 use std::sync::LazyLock;
 

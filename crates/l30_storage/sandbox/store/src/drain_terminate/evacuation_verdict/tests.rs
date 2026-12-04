@@ -1,6 +1,6 @@
 //! The evacuation verdict over every stored lifecycle, home, execution and
-//! durability fact: each cell's answer next to the one the controller gave
-//! before the verdict existed, and the reads against Postgres.
+//! catalog fact, each cell's answer beside the base verdict's, and the
+//! reads against Postgres, each beside what a user wake would load.
 
 use pplx_space_accounts::NodeId;
 use pplx_space_db_test_fixtures::{SEED_ORG_ID, SEED_USER_ID, try_pg_test_db};
@@ -12,24 +12,18 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use super::*;
+use crate::restore_source::{SuspendRestoreSnapshot, suspend_restore_storage_uri};
 
 /// Where the row is placed, relative to the draining node: its
 /// `active_node_id` and its `target_node_id` ([`Home::nodes`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Home {
-    /// Both name the node.
     Here,
-    /// Both name another node.
     Elsewhere,
-    /// Neither is set.
     Unplaced,
-    /// Active on the node, targeted at another one.
     ActiveHereTargetElsewhere,
-    /// Active on another node, targeted at this one.
     ActiveElsewhereTargetHere,
-    /// Active on the node, with no target.
     ActiveOnly,
-    /// Targeted at the node, with no active node.
     TargetOnly,
 }
 
@@ -58,66 +52,74 @@ impl Home {
     }
 }
 
-/// The row's active execution, by the node it is bound to.
+/// The row's marked artifact, as a cell sets it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Execution {
-    Here,
-    Elsewhere,
-    /// Active, its pod bound to no node yet.
-    Unbound,
+enum Marker {
     None,
+    Reported,
+    Other,
 }
 
-/// One cell of the table: the row's facts as the old answer and the new one
-/// see them. `fresh` is the restore selector's placement-freshness test,
-/// which the old answer asked of a row pinning nothing; the new one asks
-/// the terminate's source-release test, `release_durable`, instead.
+/// One cell of the table: the facts the base verdict read and the ones this
+/// one reads. `pinned_durable` and `release_durable` are the base's reads of
+/// a row marking another artifact and of one marking none (the terminate's
+/// old source-release test); `wake_selects` is this one's.
 #[derive(Clone, Copy, Debug)]
 struct Cell {
     lifecycle: &'static str,
     home: Home,
-    execution: Execution,
-    pin: Pin,
+    runs_elsewhere: bool,
+    marker: Marker,
     reported_durable: bool,
     pinned_durable: bool,
-    fresh: bool,
     release_durable: bool,
+    after_placement: bool,
+    wake_selects: bool,
 }
 
 const UNKNOWN_LIFECYCLE: &str = "hibernating";
 
+/// Every cell whose facts can hold together. A wake selects the reported
+/// artifact only when it is ready and stored, at or after the placement
+/// clock, and marked or unmarked (never under another marker); then the
+/// base's source-release test held too, since that test is satisfied by
+/// the newest full snapshot taken since the placement.
 fn cells() -> Vec<Cell> {
-    let lifecycles = StoredSandboxLifecycle::all_as_str().chain([UNKNOWN_LIFECYCLE]);
     let mut cells = Vec::new();
-    for lifecycle in lifecycles {
+    for lifecycle in StoredSandboxLifecycle::all_as_str().chain([UNKNOWN_LIFECYCLE]) {
         for home in Home::ALL {
-            for execution in [
-                Execution::Here,
-                Execution::Elsewhere,
-                Execution::Unbound,
-                Execution::None,
-            ] {
-                for pin in [Pin::None, Pin::Reported, Pin::Other] {
+            for runs_elsewhere in [false, true] {
+                for marker in [Marker::None, Marker::Reported, Marker::Other] {
                     for reported_durable in [false, true] {
-                        // What the pin's durability can be, given the pin.
-                        let pinned: &[bool] = match pin {
-                            Pin::None => &[false],
-                            Pin::Reported => &[reported_durable],
-                            Pin::Other => &[false, true],
+                        let pinned: &[bool] = match marker {
+                            Marker::None => &[false],
+                            Marker::Reported => &[reported_durable],
+                            Marker::Other => &[false, true],
                         };
                         for &pinned_durable in pinned {
-                            for fresh in [false, true] {
-                                for release_durable in [false, true] {
-                                    cells.push(Cell {
-                                        lifecycle,
-                                        home,
-                                        execution,
-                                        pin,
-                                        reported_durable,
-                                        pinned_durable,
-                                        fresh,
-                                        release_durable,
-                                    });
+                            for release_durable in [false, true] {
+                                for after_placement in [false, true] {
+                                    for wake_selects in [false, true] {
+                                        let possible = !wake_selects
+                                            || (reported_durable
+                                                && after_placement
+                                                && marker != Marker::Other
+                                                && (marker != Marker::None || release_durable));
+                                        if !possible || (after_placement && !reported_durable) {
+                                            continue;
+                                        }
+                                        cells.push(Cell {
+                                            lifecycle,
+                                            home,
+                                            runs_elsewhere,
+                                            marker,
+                                            reported_durable,
+                                            pinned_durable,
+                                            release_durable,
+                                            after_placement,
+                                            wake_selects,
+                                        });
+                                    }
                                 }
                             }
                         }
@@ -129,167 +131,331 @@ fn cells() -> Vec<Cell> {
     cells
 }
 
+const REPORTED: Uuid = Uuid::from_u128(0xa1);
+const SELECTED_URI: &str = "s3://test-bucket/verdict/selected?region=us-east-1";
+const OTHER_ARTIFACT: Uuid = Uuid::from_u128(0xb2);
+
 fn facts(node: NodeId, other: NodeId, cell: &Cell) -> EvacuationFacts {
     let (active_node_id, target_node_id) = cell.home.nodes(node, other);
     EvacuationFacts {
         lifecycle: cell.lifecycle.parse(),
         active_node_id,
         target_node_id,
-        pin: cell.pin,
-        runs_on_named_other_node: cell.execution == Execution::Elsewhere,
-        reported_artifact_durable: cell.reported_durable,
-        pinned_artifact_durable: cell.pinned_durable,
-        durable_for_source_release: cell.release_durable,
+        pin: match cell.marker {
+            Marker::None => Pin::None,
+            Marker::Reported => Pin::Reported,
+            Marker::Other => Pin::Other(OTHER_ARTIFACT),
+        },
+        runs_on_named_other_node: cell.runs_elsewhere,
+        reported_restorable: cell.reported_durable,
+        reported_after_placement: cell.after_placement,
+        selected_storage_uri: cell.wake_selects.then(|| SELECTED_URI.to_owned()),
     }
 }
 
-/// Where `home` places the row as the old answer and the verdict both read
-/// it: whether it is active on the node (`active_node_id`, the running
-/// guard), and its home, `target_node_id` else `active_node_id`, here or
-/// on another node (the home and the stopped guard).
-fn placement(home: Home) -> (bool, bool, bool) {
-    let node = NodeId::from_uuid(Uuid::from_u128(1));
-    let other = NodeId::from_uuid(Uuid::from_u128(2));
-    let (active, target) = home.nodes(node, other);
+/// Whether the base verdict (`evacuation_verdict::decide` before this
+/// change) released the cell: the reference the table measures this one
+/// against. It released a gone or terminal row; a running one not active
+/// here with an execution on a named other node; a suspended one pinning
+/// the reported artifact durable, pinning nothing or another artifact
+/// while homed elsewhere, pinning nothing with the reported artifact
+/// durable and the old source-release test holding, or pinning another
+/// artifact that was durable; a stopped one homed elsewhere or nowhere; any
+/// other known lifecycle homed elsewhere.
+fn base_released(node: NodeId, other: NodeId, cell: &Cell) -> bool {
+    let (active, target) = cell.home.nodes(node, other);
     let home = target.or(active);
-    (
-        active == Some(node),
-        home == Some(node),
-        home.is_some_and(|home| home != node),
-    )
-}
-
-/// The answer the controller gave before the verdict: whether it recorded
-/// the evacuation. Its own `match` on the lifecycle string, with a
-/// wildcard that recorded every lifecycle it didn't name, and its test for
-/// an execution elsewhere, `k8s_node_name IS DISTINCT FROM` the node's
-/// name, which an unbound execution passed. It read the running guard from
-/// `active_node_id`, and the home and the stopped guard from
-/// `target_node_id` else `active_node_id`.
-fn recorded_before(cell: &Cell) -> bool {
-    let (active_here, home_here, homed_elsewhere) = placement(cell.home);
-    let executes_elsewhere = matches!(cell.execution, Execution::Elsewhere | Execution::Unbound);
+    let homed_elsewhere = home.is_some_and(|home| home != node);
     match cell.lifecycle {
-        "suspended" => {}
-        "started" | "paused" | "suspending" if active_here => return false,
-        "started" | "paused" | "suspending" => return executes_elsewhere,
-        "stopped" if home_here => return false,
-        _ => return true,
-    }
-    match cell.pin {
-        Pin::Reported => cell.reported_durable,
-        _ if homed_elsewhere => true,
-        Pin::None => cell.reported_durable && cell.fresh,
-        Pin::Other => cell.pinned_durable,
+        UNKNOWN_LIFECYCLE => false,
+        "failed" | "deleted" => true,
+        "suspended" => match cell.marker {
+            Marker::Reported => cell.reported_durable,
+            Marker::None | Marker::Other if homed_elsewhere => true,
+            Marker::None => cell.reported_durable && cell.release_durable,
+            Marker::Other => cell.pinned_durable,
+        },
+        "started" | "paused" | "suspending" => active != Some(node) && cell.runs_elsewhere,
+        "stopped" => home != Some(node),
+        _ => homed_elsewhere,
     }
 }
 
-/// Why the cell's answer changes, if it does.
-fn change(cell: &Cell) -> Option<&'static str> {
-    let (active_here, _, homed_elsewhere) = placement(cell.home);
+/// The tightening this change adds to the base verdict for the cell: what
+/// must also hold for it to be released.
+fn tightening(node: NodeId, other: NodeId, cell: &Cell) -> bool {
+    let (active, target) = cell.home.nodes(node, other);
+    let homed_elsewhere = target.or(active).is_some_and(|home| home != node);
+    let runs_elsewhere = active != Some(node) && cell.runs_elsewhere;
     match cell.lifecycle {
-        UNKNOWN_LIFECYCLE => Some("a lifecycle this build doesn't know holds"),
-        "created" | "creating" | "starting" | "restoring" | "pausing" | "resuming" | "stopping"
-        | "deleting" | "checkpointing" | "quarantined"
-            if !homed_elsewhere =>
-        {
-            Some("a row in a lifecycle the drain doesn't settle, not homed elsewhere, holds")
-        }
-        "started" | "paused" | "suspending"
-            if !active_here && cell.execution == Execution::Unbound =>
-        {
-            Some("an execution bound to no node runs nowhere known yet, so it holds")
-        }
-        "suspended"
-            if cell.pin == Pin::None
-                && !homed_elsewhere
-                && cell.reported_durable
-                && cell.fresh != cell.release_durable =>
-        {
-            Some("a row pinning nothing is durable by the terminate's source-release test")
-        }
-        _ => None,
+        // A user wake must restore exactly the reported artifact: a durable
+        // other artifact, or a home elsewhere, no longer stands in.
+        "suspended" => cell.wake_selects,
+        // Unchanged.
+        "failed" | "deleted" | "started" | "paused" | "suspending" => true,
+        // A home elsewhere is no proof the sandbox left: an active
+        // execution bound to a named other node must back it.
+        _ => homed_elsewhere && runs_elsewhere,
     }
 }
 
-/// Every cell keeps its old answer but the ones [`change`] names. Each of
-/// those moves from recorded to held, but a row pinning nothing, which now
-/// follows the terminate's source-release test (recorded where it holds,
-/// held where it doesn't) instead of placement freshness. A row in a
-/// lifecycle the verdict doesn't release by name holds, so the default is
-/// to hold. The placements where the active and the target node differ
-/// keep the old answer's reads of each.
+/// Every cell is released exactly when the base verdict released it and
+/// the cell's tightening holds: the change only moves cells from released
+/// to held. Every hold names the reported artifact. The base released the
+/// mismatched-artifact case (a suspended row marking another artifact,
+/// durable, with the reported one absent), which now holds.
 #[test]
-fn every_cell_keeps_its_answer_but_the_listed_changes() {
+fn every_cell_is_the_base_verdict_tightened() {
     let node = NodeId::new();
     let other = NodeId::new();
-    let mut changed = 0;
+    let mut tightened = 0;
     for cell in cells() {
-        let verdict = decide(node, Some(&facts(node, other, &cell)));
+        let verdict = decide(node, REPORTED, Some(&facts(node, other, &cell)));
         let released = matches!(verdict, EvacuationVerdict::Released(_));
-        let before = recorded_before(&cell);
-        match change(&cell) {
-            None => assert_eq!(released, before, "{cell:?}: {verdict:?}"),
-            Some(why) => {
-                changed += 1;
-                assert_ne!(released, before, "{cell:?}: {why}: {verdict:?}");
-                if cell.lifecycle != "suspended" {
-                    assert!(
-                        !released,
-                        "{cell:?}: only a suspended row may newly release"
-                    );
-                } else {
-                    assert_eq!(released, cell.release_durable, "{cell:?}");
-                }
-            }
-        }
+        let base = base_released(node, other, &cell);
+        assert_eq!(
+            released,
+            base && tightening(node, other, &cell),
+            "{cell:?}: {verdict:?}"
+        );
+        tightened += usize::from(base && !released);
         if let EvacuationVerdict::Holds(reason) = &verdict {
-            assert!(!reason.is_empty(), "{cell:?}");
+            assert!(reason.contains(&REPORTED.to_string()), "{cell:?}: {reason}");
         }
     }
-    assert!(changed > 0);
+    assert!(tightened > 0);
+    let mismatched = Cell {
+        lifecycle: "suspended",
+        home: Home::TargetOnly,
+        runs_elsewhere: false,
+        marker: Marker::Other,
+        reported_durable: false,
+        pinned_durable: true,
+        release_durable: false,
+        after_placement: false,
+        wake_selects: false,
+    };
+    assert!(base_released(node, other, &mismatched));
+    assert_eq!(
+        decide(node, REPORTED, Some(&facts(node, other, &mismatched))),
+        EvacuationVerdict::Holds(format!(
+            "the catalog holds no ready full snapshot of the reported artifact {REPORTED} \
+             with a live storage location yet"
+        ))
+    );
+}
+
+/// A suspended row a wake would select the reported artifact for, but whose
+/// selected location the wake would refuse as no storage URI (an S3 URI
+/// without its region), holds, and says so.
+#[test]
+fn a_selected_location_a_wake_refuses_holds() {
+    let node = NodeId::new();
+    let other = NodeId::new();
+    let selected = Cell {
+        lifecycle: "suspended",
+        home: Home::TargetOnly,
+        runs_elsewhere: false,
+        marker: Marker::Reported,
+        reported_durable: true,
+        pinned_durable: true,
+        release_durable: true,
+        after_placement: true,
+        wake_selects: true,
+    };
+    let mut facts = facts(node, other, &selected);
+    assert_eq!(
+        decide(node, REPORTED, Some(&facts)),
+        EvacuationVerdict::Released(ReleaseReason::Durable)
+    );
+    facts.selected_storage_uri = Some("s3://test-bucket/verdict/no-region".to_owned());
+    let EvacuationVerdict::Holds(reason) = decide(node, REPORTED, Some(&facts)) else {
+        panic!("a location the wake refuses can't release the node");
+    };
+    assert!(reason.contains("isn't a storage URI"), "{reason}");
 }
 
 /// Released, each for its own reason: a gone row, a terminal one, the
-/// tombstone among them, and a `stopped` row on no node.
+/// tombstone among them, one running on a named other node, and a
+/// suspended one a wake restores from the reported artifact.
 #[test]
 fn the_release_reasons() {
     let node = NodeId::new();
     let other = NodeId::new();
     assert_eq!(
-        decide(node, None),
+        decide(node, REPORTED, None),
         EvacuationVerdict::Released(ReleaseReason::Gone)
     );
-    let cell = |lifecycle, home| Cell {
+    let cell = |lifecycle, home, runs_elsewhere, wake_selects| Cell {
         lifecycle,
         home,
-        execution: Execution::None,
-        pin: Pin::None,
-        reported_durable: false,
-        pinned_durable: false,
-        fresh: false,
-        release_durable: false,
+        runs_elsewhere,
+        marker: Marker::Reported,
+        reported_durable: wake_selects,
+        pinned_durable: wake_selects,
+        release_durable: wake_selects,
+        after_placement: wake_selects,
+        wake_selects,
     };
-    for (lifecycle, home, reason) in [
-        ("failed", Home::Here, ReleaseReason::Terminal),
-        ("deleted", Home::Here, ReleaseReason::Terminal),
-        ("stopped", Home::Unplaced, ReleaseReason::StoppedUnplaced),
-        ("stopped", Home::Elsewhere, ReleaseReason::HomedElsewhere),
-        ("restoring", Home::Elsewhere, ReleaseReason::HomedElsewhere),
+    for (lifecycle, home, runs_elsewhere, wake_selects, reason) in [
+        ("failed", Home::Here, false, false, ReleaseReason::Terminal),
+        ("deleted", Home::Here, false, false, ReleaseReason::Terminal),
+        (
+            "started",
+            Home::Elsewhere,
+            true,
+            false,
+            ReleaseReason::RunsElsewhere,
+        ),
+        (
+            "restoring",
+            Home::Elsewhere,
+            true,
+            false,
+            ReleaseReason::RunsElsewhere,
+        ),
+        (
+            "suspended",
+            Home::TargetOnly,
+            false,
+            true,
+            ReleaseReason::Durable,
+        ),
     ] {
         assert_eq!(
-            decide(node, Some(&facts(node, other, &cell(lifecycle, home)))),
+            decide(
+                node,
+                REPORTED,
+                Some(&facts(
+                    node,
+                    other,
+                    &cell(lifecycle, home, runs_elsewhere, wake_selects)
+                ))
+            ),
             EvacuationVerdict::Released(reason),
             "{lifecycle}"
         );
     }
-    assert_eq!(
-        decide(
-            node,
-            Some(&facts(node, other, &cell("stopped", Home::Here)))
-        ),
-        EvacuationVerdict::Holds(STOPPED_HELD.to_owned())
+}
+
+/// Every hold reason `decide` gives, by its exact text, each for one
+/// representative row: a lifecycle this build doesn't know; a running row
+/// active on the node (its suspend not projected yet), and one running
+/// nowhere the control plane knows of; a stopped row; a row in another
+/// known lifecycle with no execution on another node; and each reason of
+/// the `suspended` branch, in the order it checks them.
+#[test]
+fn each_hold_reason() {
+    let node = NodeId::new();
+    let other = NodeId::new();
+    let cell = |lifecycle, home, marker, reported_durable, after_placement| Cell {
+        lifecycle,
+        home,
+        runs_elsewhere: false,
+        marker,
+        reported_durable,
+        pinned_durable: false,
+        release_durable: false,
+        after_placement,
+        wake_selects: false,
+    };
+    let mut refused = facts(
+        node,
+        other,
+        &cell("suspended", Home::TargetOnly, Marker::Reported, true, true),
     );
+    refused.selected_storage_uri = Some("s3://test-bucket/verdict/no-region".to_owned());
+    let held = |lifecycle, home, marker, reported_durable, after_placement| {
+        facts(
+            node,
+            other,
+            &cell(lifecycle, home, marker, reported_durable, after_placement),
+        )
+    };
+    for (case, facts, reason) in [
+        (
+            "unknown lifecycle",
+            held(UNKNOWN_LIFECYCLE, Home::Here, Marker::None, false, false),
+            format!(
+                "the row's lifecycle {UNKNOWN_LIFECYCLE:?} is unknown to this controller \
+                 (reported artifact {REPORTED})"
+            ),
+        ),
+        (
+            "started, active here",
+            held("started", Home::Here, Marker::None, false, false),
+            format!(
+                "the node's suspend isn't projected onto the row yet (reported artifact \
+                 {REPORTED})"
+            ),
+        ),
+        (
+            "started, homed elsewhere, no execution elsewhere",
+            held("started", Home::Elsewhere, Marker::None, false, false),
+            format!(
+                "the row runs nowhere the control plane knows of yet (reported artifact \
+                 {REPORTED})"
+            ),
+        ),
+        (
+            "stopped",
+            held("stopped", Home::Here, Marker::None, false, false),
+            format!("{STOPPED_HELD} (reported artifact {REPORTED})"),
+        ),
+        (
+            "restoring, no execution elsewhere",
+            held("restoring", Home::Here, Marker::None, false, false),
+            format!(
+                "the row is restoring with no active execution bound to another node: it may \
+                 still need the node (reported artifact {REPORTED})"
+            ),
+        ),
+        (
+            "suspended, selected at a location a wake refuses",
+            refused,
+            format!(
+                "a wake would select the reported artifact {REPORTED}, but its storage \
+                 location isn't a storage URI a wake accepts"
+            ),
+        ),
+        (
+            "suspended, no ready full snapshot",
+            held("suspended", Home::TargetOnly, Marker::None, false, false),
+            format!(
+                "the catalog holds no ready full snapshot of the reported artifact {REPORTED} \
+                 with a live storage location yet"
+            ),
+        ),
+        (
+            "suspended, marks another artifact",
+            held("suspended", Home::TargetOnly, Marker::Other, true, true),
+            format!(
+                "the row marks artifact {OTHER_ARTIFACT}, not the reported artifact {REPORTED}"
+            ),
+        ),
+        (
+            "suspended, captured before the placement",
+            held("suspended", Home::TargetOnly, Marker::None, true, false),
+            format!(
+                "the reported artifact {REPORTED} was captured before the row's last \
+                 placement: a wake wouldn't restore it"
+            ),
+        ),
+        (
+            "suspended, not the newest full snapshot",
+            held("suspended", Home::TargetOnly, Marker::None, true, true),
+            format!(
+                "a newer full snapshot than the reported artifact {REPORTED} exists: a wake \
+                 wouldn't restore it"
+            ),
+        ),
+    ] {
+        assert_eq!(
+            decide(node, REPORTED, Some(&facts)),
+            EvacuationVerdict::Holds(reason),
+            "{case}"
+        );
+    }
 }
 
 const NODE_NAME: &str = "worker-evacuation-verdict.synthetic.internal";
@@ -393,83 +559,329 @@ async fn insert_execution(pool: &PgPool, id: SandboxId, node_name: Option<&str>)
     Ok(())
 }
 
-/// A running row homed on no node holds the node while its only active
-/// execution is bound to no node yet: it runs nowhere the control plane
-/// knows of. Once the execution is bound to another node by name it has
-/// moved on; bound to the draining node, it holds.
+/// A full snapshot of the row for `artifact`, in `state`, taken `age_secs`
+/// ago, stored at `uri`, its location orphaned or live.
+async fn snapshot_at(
+    pool: &PgPool,
+    id: SandboxId,
+    artifact: Uuid,
+    state: &str,
+    age_secs: i64,
+    uri: &str,
+    orphaned: bool,
+) -> TestResult {
+    let snapshot = full_snapshot(pool, id, artifact, state, age_secs).await?;
+    sqlx::query(sql!(
+        "UPDATE snapshot_storage_locations
+            SET storage_connection_string = $2,
+                orphaned_at = CASE WHEN $3 THEN NOW() END
+          WHERE snapshot_id = $1"
+    ))
+    .bind(snapshot)
+    .bind(uri)
+    .bind(orphaned)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Mark `artifact` the row's current full local artifact, as a suspend does.
+async fn mark(pool: &PgPool, id: SandboxId, artifact: Uuid) -> TestResult {
+    sqlx::query(sql!(
+        "UPDATE sandboxes
+            SET current_local_artifact_id = $2,
+                current_local_artifact_kind = 'full',
+                current_local_artifact_origin = 'suspend'
+          WHERE id = $1"
+    ))
+    .bind(id)
+    .bind(artifact)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+async fn verdict(
+    pool: &PgPool,
+    node: NodeId,
+    id: SandboxId,
+    artifact: Uuid,
+) -> TestResult<EvacuationVerdict> {
+    let reported = ReportedEvacuation {
+        sandbox_id: id,
+        artifact_id: artifact,
+    };
+    evacuation_verdicts(pool, node, &[reported])
+        .await?
+        .pop()
+        .ok_or_else(|| "one verdict per entry".into())
+}
+
+/// What a user wake of the suspended row would load: the placement-fresh
+/// selector's URI as the suspended row reads it, and the restore-retry
+/// selector's once a user wake claims the row (`restoring`, its
+/// `lifecycle_changed_at` moved to now by the trigger, the placement clock
+/// left, the restore marker cleared), the claim rolled back.
+async fn wake_loads(pool: &PgPool, id: SandboxId) -> TestResult<(Option<String>, Option<String>)> {
+    let fresh =
+        suspend_restore_storage_uri(pool, id, SuspendRestoreSnapshot::PlacementFresh).await?;
+    let mut tx = pool.begin().await?;
+    sqlx::query(sql!(
+        "UPDATE sandboxes SET lifecycle = 'restoring', evacuation_restore_target = NULL
+          WHERE id = $1"
+    ))
+    .bind(id)
+    .execute(&mut *tx)
+    .await?;
+    let retry =
+        suspend_restore_storage_uri(&mut *tx, id, SuspendRestoreSnapshot::RestoreRetrySource)
+            .await?;
+    tx.rollback().await?;
+    Ok((fresh, retry))
+}
+
+/// A suspended row's reported artifact X is released exactly when both
+/// user-wake selectors, on the same rows, load X; each case reads the
+/// verdict and both selectors. The row is placed an hour ago and its pin
+/// varies (here, elsewhere, none): no case depends on it. Released: X
+/// marked, newest, after the placement; X newest and unmarked; X with a
+/// newer failed retry of itself. Held, naming X: a newer marked Y (a
+/// durable Y doesn't stand in for X); a marked Y older than X (the
+/// selectors disagree); X before the placement (neither loads it); a newer
+/// upload in flight (the retry selector loads nothing); X unknown to the
+/// catalog while a marked Y is ready, which the base verdict released; X
+/// behind an orphaned location; the evacuation-restore marker with X not
+/// the newest, and with a newer upload in flight (the retry selector loads
+/// nothing).
 #[tokio::test(flavor = "current_thread")]
-async fn an_execution_bound_to_no_node_holds_the_node() -> TestResult {
+async fn a_suspended_row_releases_only_on_the_artifact_a_wake_restores() -> TestResult {
     let Some(db) = try_pg_test_db().await? else {
         return Ok(());
     };
     let pool = &db.pool;
     let node = insert_node(pool, NODE_NAME).await?;
-    insert_node(pool, "worker-elsewhere.synthetic.internal").await?;
-    let artifact = Uuid::now_v7();
-    let id = insert_sandbox(pool, "started", None).await?;
-    insert_execution(pool, id, None).await?;
-    let verdict = evacuation_verdict(pool, node, id, artifact).await?;
-    assert!(
-        matches!(verdict, EvacuationVerdict::Holds(_)),
-        "unbound: {verdict:?}"
-    );
-    for (name, released) in [
-        (NODE_NAME, false),
-        ("worker-elsewhere.synthetic.internal", true),
+    let other = insert_node(pool, "worker-elsewhere.synthetic.internal").await?;
+    const BEFORE_PLACEMENT: i64 = 7_200;
+    const AFTER_PLACEMENT: i64 = 600;
+    const NEWER: i64 = 300;
+    let uri = |name: &str| format!("s3://test-bucket/verdict/{name}?region=us-east-1");
+    for case in [
+        "X marked, newest",
+        "X unmarked, newest",
+        "X with a newer failed retry of itself",
+        "a newer marked Y",
+        "a marked Y older than X",
+        "X before the placement",
+        "a newer upload in flight",
+        "X unknown, a marked Y ready",
+        "X behind an orphaned location",
+        "the evacuation-restore marker, a newer Y ready",
+        "the evacuation-restore marker, a newer upload in flight",
     ] {
-        sqlx::query(sql!(
-            "UPDATE sandbox_k8s_executions SET k8s_node_name = $2 WHERE sandbox_id = $1"
-        ))
-        .bind(id)
-        .bind(name)
-        .execute(pool)
-        .await?;
-        let verdict = evacuation_verdict(pool, node, id, artifact).await?;
-        assert_eq!(
-            verdict == EvacuationVerdict::Released(ReleaseReason::RunsElsewhere),
-            released,
-            "{name}: {verdict:?}"
-        );
+        for home in [Some(node), Some(other), None] {
+            let id = insert_sandbox(pool, "suspended", home).await?;
+            sqlx::query(sql!(
+                "UPDATE sandboxes SET active_node_id = NULL WHERE id = $1"
+            ))
+            .bind(id)
+            .execute(pool)
+            .await?;
+            let x = Uuid::now_v7();
+            let y = Uuid::now_v7();
+            let (released, loads) = match case {
+                "X marked, newest" => {
+                    snapshot_at(pool, id, x, "ready", AFTER_PLACEMENT, &uri("x"), false).await?;
+                    mark(pool, id, x).await?;
+                    (true, (Some(uri("x")), Some(uri("x"))))
+                }
+                "X unmarked, newest" => {
+                    snapshot_at(pool, id, y, "ready", BEFORE_PLACEMENT, &uri("y"), false).await?;
+                    snapshot_at(pool, id, x, "ready", AFTER_PLACEMENT, &uri("x"), false).await?;
+                    (true, (Some(uri("x")), Some(uri("x"))))
+                }
+                "X with a newer failed retry of itself" => {
+                    snapshot_at(pool, id, x, "ready", AFTER_PLACEMENT, &uri("x"), false).await?;
+                    snapshot_at(pool, id, x, "failed", NEWER, &uri("x-retry"), false).await?;
+                    mark(pool, id, x).await?;
+                    (true, (Some(uri("x")), Some(uri("x"))))
+                }
+                "a newer marked Y" => {
+                    snapshot_at(pool, id, x, "ready", AFTER_PLACEMENT, &uri("x"), false).await?;
+                    snapshot_at(pool, id, y, "ready", NEWER, &uri("y"), false).await?;
+                    mark(pool, id, y).await?;
+                    (false, (Some(uri("y")), Some(uri("y"))))
+                }
+                "a marked Y older than X" => {
+                    snapshot_at(pool, id, y, "ready", AFTER_PLACEMENT, &uri("y"), false).await?;
+                    snapshot_at(pool, id, x, "ready", NEWER, &uri("x"), false).await?;
+                    mark(pool, id, y).await?;
+                    (false, (Some(uri("y")), Some(uri("x"))))
+                }
+                "X before the placement" => {
+                    snapshot_at(pool, id, x, "ready", BEFORE_PLACEMENT, &uri("x"), false).await?;
+                    (false, (None, None))
+                }
+                "a newer upload in flight" => {
+                    snapshot_at(pool, id, x, "ready", AFTER_PLACEMENT, &uri("x"), false).await?;
+                    snapshot_at(pool, id, y, "creating", NEWER, &uri("y"), false).await?;
+                    (false, (Some(uri("x")), None))
+                }
+                "X unknown, a marked Y ready" => {
+                    snapshot_at(pool, id, y, "ready", AFTER_PLACEMENT, &uri("y"), false).await?;
+                    mark(pool, id, y).await?;
+                    (false, (Some(uri("y")), Some(uri("y"))))
+                }
+                "X behind an orphaned location" => {
+                    snapshot_at(pool, id, x, "ready", AFTER_PLACEMENT, &uri("x"), true).await?;
+                    (false, (None, None))
+                }
+                "the evacuation-restore marker, a newer upload in flight" => {
+                    // Held: X is ready, after the placement and unmarked,
+                    // and the placement-fresh selector loads it, but a newer
+                    // full snapshot still uploads and the retry selector
+                    // loads nothing; the marker changes neither.
+                    sqlx::query(sql!(
+                        "UPDATE sandboxes SET evacuation_restore_target = 'started' WHERE id = $1"
+                    ))
+                    .bind(id)
+                    .execute(pool)
+                    .await?;
+                    snapshot_at(pool, id, x, "ready", AFTER_PLACEMENT, &uri("x"), false).await?;
+                    snapshot_at(pool, id, y, "creating", NEWER, &uri("y"), false).await?;
+                    (false, (Some(uri("x")), None))
+                }
+                _ => {
+                    sqlx::query(sql!(
+                        "UPDATE sandboxes SET evacuation_restore_target = 'started' WHERE id = $1"
+                    ))
+                    .bind(id)
+                    .execute(pool)
+                    .await?;
+                    snapshot_at(pool, id, x, "ready", AFTER_PLACEMENT, &uri("x"), false).await?;
+                    snapshot_at(pool, id, y, "ready", NEWER, &uri("y"), false).await?;
+                    (false, (Some(uri("y")), Some(uri("y"))))
+                }
+            };
+            let case = format!("{case}, home {home:?}");
+            let answer = verdict(pool, node, id, x).await?;
+            assert_eq!(
+                answer == EvacuationVerdict::Released(ReleaseReason::Durable),
+                released,
+                "{case}: {answer:?}"
+            );
+            if let EvacuationVerdict::Holds(reason) = &answer {
+                assert!(reason.contains(&x.to_string()), "{case}: {reason}");
+            }
+            assert_eq!(wake_loads(pool, id).await?, loads, "{case}");
+        }
     }
     Ok(())
 }
 
-/// A suspended row pinning no artifact, marked for an evacuation restore,
-/// with the reported artifact ready and stored but a newer full snapshot
-/// still uploading, holds the node: its restore waits on the newest
-/// snapshot, and the terminate wouldn't release it. Ready, it is released.
-/// The ready, reported snapshot is newer than the row's placement, so the
-/// placement-freshness test alone would have released it.
+/// A running row homed on no node, and one homed elsewhere, holds the node
+/// while its only active execution is bound to no node yet: it runs nowhere
+/// the control plane knows of. Once the execution is bound to another node
+/// by name it has moved on; bound to the draining node, it holds. A row in
+/// a transient lifecycle homed elsewhere holds without such an execution.
 #[tokio::test(flavor = "current_thread")]
-async fn a_marked_row_waits_for_its_newest_snapshot() -> TestResult {
+async fn only_an_execution_on_a_named_other_node_moves_a_running_row_on() -> TestResult {
     let Some(db) = try_pg_test_db().await? else {
         return Ok(());
     };
     let pool = &db.pool;
     let node = insert_node(pool, NODE_NAME).await?;
-    let id = insert_sandbox(pool, "suspended", Some(node)).await?;
-    sqlx::query(sql!(
-        "UPDATE sandboxes SET evacuation_restore_target = 'started' WHERE id = $1"
-    ))
-    .bind(id)
-    .execute(pool)
+    let other = insert_node(pool, "worker-elsewhere.synthetic.internal").await?;
+    let artifact = Uuid::now_v7();
+    for (lifecycle, home) in [("started", None), ("restoring", Some(other))] {
+        let id = insert_sandbox(pool, lifecycle, home).await?;
+        assert!(
+            matches!(
+                verdict(pool, node, id, artifact).await?,
+                EvacuationVerdict::Holds(_)
+            ),
+            "{lifecycle}: no execution"
+        );
+        insert_execution(pool, id, None).await?;
+        assert!(
+            matches!(
+                verdict(pool, node, id, artifact).await?,
+                EvacuationVerdict::Holds(_)
+            ),
+            "{lifecycle}: unbound"
+        );
+        for (name, released) in [
+            (NODE_NAME, false),
+            (
+                "worker-elsewhere.synthetic.internal",
+                lifecycle == "started" || home.is_some(),
+            ),
+        ] {
+            sqlx::query(sql!(
+                "UPDATE sandbox_k8s_executions SET k8s_node_name = $2 WHERE sandbox_id = $1"
+            ))
+            .bind(id)
+            .bind(name)
+            .execute(pool)
+            .await?;
+            let answer = verdict(pool, node, id, artifact).await?;
+            assert_eq!(
+                answer == EvacuationVerdict::Released(ReleaseReason::RunsElsewhere),
+                released,
+                "{lifecycle} on {name}: {answer:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// One read answers a whole report, in its order, a repeated entry each
+/// time it is listed: a gone row is released, a held row names its
+/// artifact.
+#[tokio::test(flavor = "current_thread")]
+async fn one_read_answers_the_whole_report_in_order() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    let node = insert_node(pool, NODE_NAME).await?;
+    let durable = insert_sandbox(pool, "suspended", None).await?;
+    let ready = Uuid::now_v7();
+    snapshot_at(
+        pool,
+        durable,
+        ready,
+        "ready",
+        60,
+        "s3://test-bucket/verdict/ready?region=us-east-1",
+        false,
+    )
     .await?;
-    let reported = Uuid::now_v7();
-    full_snapshot(pool, id, reported, "ready", 600).await?;
-    let newer = full_snapshot(pool, id, Uuid::now_v7(), "creating", 60).await?;
-    let verdict = evacuation_verdict(pool, node, id, reported).await?;
-    assert!(
-        matches!(verdict, EvacuationVerdict::Holds(_)),
-        "a newer snapshot uploading: {verdict:?}"
-    );
-    sqlx::query(sql!("UPDATE snapshots SET state = 'ready' WHERE id = $1"))
-        .bind(newer)
-        .execute(pool)
-        .await?;
+    let missing = Uuid::now_v7();
+    let entry = |sandbox_id, artifact_id| ReportedEvacuation {
+        sandbox_id,
+        artifact_id,
+    };
+    let gone = entry(SandboxId::new(), Uuid::now_v7());
+    let verdicts = evacuation_verdicts(
+        pool,
+        node,
+        &[gone, entry(durable, ready), entry(durable, missing), gone],
+    )
+    .await?;
+    assert_eq!(verdicts.len(), 4);
     assert_eq!(
-        evacuation_verdict(pool, node, id, reported).await?,
+        verdicts[0],
+        EvacuationVerdict::Released(ReleaseReason::Gone)
+    );
+    assert_eq!(
+        verdicts[1],
         EvacuationVerdict::Released(ReleaseReason::Durable)
     );
+    assert!(
+        matches!(&verdicts[2], EvacuationVerdict::Holds(reason) if reason.contains(&missing.to_string()))
+    );
+    assert_eq!(verdicts[3], verdicts[0]);
+    assert!(evacuation_verdicts(pool, node, &[]).await?.is_empty());
     Ok(())
 }
 
@@ -484,11 +896,15 @@ async fn batch_verdicts_preserve_missing_duplicate_and_mismatched_reports() -> T
     let artifact = Uuid::now_v7();
     full_snapshot(pool, id, artifact, "ready", 60).await?;
     let gone = SandboxId::new();
+    let entry = |sandbox_id, artifact_id| ReportedEvacuation {
+        sandbox_id,
+        artifact_id,
+    };
     let reports = [
-        (id, artifact),
-        (gone, artifact),
-        (id, Uuid::now_v7()),
-        (id, artifact),
+        entry(id, artifact),
+        entry(gone, artifact),
+        entry(id, Uuid::now_v7()),
+        entry(id, artifact),
     ];
     let mut tx = pool.begin().await?;
     sqlx::query(sql!(
@@ -507,8 +923,8 @@ async fn batch_verdicts_preserve_missing_duplicate_and_mismatched_reports() -> T
     assert_eq!(batch[3], batch[0]);
     for (report, actual) in reports.into_iter().zip(batch) {
         assert_eq!(
-            actual,
-            evacuation_verdict(&mut *tx, node, report.0, report.1).await?
+            [actual],
+            evacuation_verdicts(&mut *tx, node, &[report]).await?[..]
         );
     }
     assert!(evacuation_verdicts(&mut *tx, node, &[]).await?.is_empty());

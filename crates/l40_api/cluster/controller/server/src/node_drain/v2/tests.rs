@@ -20,6 +20,8 @@ struct FakeSink {
     /// The answer to each node's `DrainNode`, by whether the call cancels.
     responses: HashMap<(NodeId, bool), Result<DrainNodeResponse, String>>,
     records: HashMap<String, EvacuationRecord>,
+    /// When set, recording a report's evacuations fails with this.
+    record_error: Option<String>,
     cordon_error: Option<CordonFailure>,
     /// The cancel's finish's answer; `Ok(true)` when unset.
     finish_cancel: Option<Result<bool, String>>,
@@ -205,17 +207,28 @@ impl DrainV2Sink for FakeSink {
             .map_err(DrainCallError::other)
     }
 
-    async fn record_evacuation(
+    async fn record_evacuations(
         &self,
         _node_id: NodeId,
-        evacuated: &DrainEvacuated,
-    ) -> Result<EvacuationRecord, String> {
-        self.log(format!("record {}", evacuated.sandbox_id));
-        Ok(self
-            .records
-            .get(&evacuated.sandbox_id)
-            .cloned()
-            .unwrap_or(EvacuationRecord::Recorded))
+        evacuated: &[DrainEvacuated],
+    ) -> Result<Vec<EvacuationRecord>, String> {
+        let ids: Vec<&str> = evacuated
+            .iter()
+            .map(|entry| entry.sandbox_id.as_str())
+            .collect();
+        self.log(format!("record {}", ids.join(" ")));
+        if let Some(error) = &self.record_error {
+            return Err(error.clone());
+        }
+        Ok(evacuated
+            .iter()
+            .map(|entry| {
+                self.records
+                    .get(&entry.sandbox_id)
+                    .cloned()
+                    .unwrap_or(EvacuationRecord::Recorded)
+            })
+            .collect())
     }
 
     async fn record_report(
@@ -277,8 +290,8 @@ impl DrainV2Sink for FakeSink {
         Ok(true)
     }
 
-    async fn fence(&self, node_id: NodeId, generation: u64) -> Result<Fence, String> {
-        self.log(format!("fence {node_id} {generation}"));
+    async fn fence(&self, node: &V2Node, generation: u64) -> Result<Fence, String> {
+        self.log(format!("fence {} {generation}", node.id));
         if let Some(error) = &self.fence_error {
             return Err(error.clone());
         }
@@ -3674,4 +3687,98 @@ async fn auto_scaling_lifecycle_gates_dispatch() {
             );
         }
     }
+}
+
+/// While a wake wouldn't restore a finished sandbox's reported artifact, or
+/// a newer capture, from the catalog, the stored report names the sandbox and why, with the
+/// artifact, on every tick, keeping since when, and every `:terminate`
+/// refusal names them too: draining, then terminating twice. The refusal
+/// names at most its first few. A failed recording leaves every entry
+/// unrecorded, with why, rather than recorded.
+#[tokio::test]
+async fn an_unrestorable_artifact_is_named_across_ticks_and_terminates() {
+    use pplx_space_node_registration_store::drain_v2::StoredV2Unrecorded;
+    const WHY: &str = "a wake wouldn't restore the reported artifact \
+                       00000000-0000-7000-8000-00000000a001, or a newer capture, from the catalog";
+    let since = DB_NOW - 3_600;
+    let earlier = StoredV2Report {
+        reported_at: since,
+        evacuated_grew_at: since,
+        unrecorded: vec![StoredV2Unrecorded {
+            sandbox_id: "sb-one".to_owned(),
+            reason: WHY.to_owned(),
+            since,
+        }],
+        ..StoredV2Report::default()
+    };
+    let not_yet = |ids: &[&str]| {
+        ids.iter()
+            .map(|id| ((*id).to_owned(), EvacuationRecord::NotYet(WHY.to_owned())))
+            .collect::<HashMap<_, _>>()
+    };
+    for phase in ["draining", "terminating", "terminating"] {
+        let target = V2Node {
+            report: Some(earlier.clone()),
+            ..node(Some(phase), Some(5))
+        };
+        let ids = ["sb-one", "sb-two", "sb-three", "sb-four"];
+        let sink = FakeSink {
+            nodes: vec![target.clone()],
+            responses: HashMap::from([((target.id, false), Ok(response(5, &ids)))]),
+            records: not_yet(&ids),
+            ..FakeSink::default()
+        };
+        let report = run_tick(&sink, &FakeAuthority::ok()).await;
+        assert!(
+            report.drained.is_empty() && report.fenced.is_empty(),
+            "{phase}"
+        );
+        let stored = sink.stored();
+        assert_eq!(stored.unrecorded.len(), ids.len(), "{phase}");
+        assert_eq!(
+            stored.unrecorded[0],
+            StoredV2Unrecorded {
+                sandbox_id: "sb-one".to_owned(),
+                reason: WHY.to_owned(),
+                since,
+            },
+            "{phase}"
+        );
+        assert!(
+            stored.unrecorded[1..]
+                .iter()
+                .all(|entry| entry.since == DB_NOW),
+            "{phase}"
+        );
+        if phase == "terminating" {
+            let refused = format!(
+                "return {} 5 terminate refused: the node reports 0 pending, 0 blocked, and 4 \
+                 evacuated not yet recorded: sb-one: {WHY}; sb-two: {WHY}; sb-three: {WHY}",
+                target.id
+            );
+            assert!(sink.calls().contains(&refused), "{:?}", sink.calls());
+        }
+    }
+
+    let target = node(Some("draining"), Some(5));
+    let sink = FakeSink {
+        nodes: vec![target.clone()],
+        responses: HashMap::from([((target.id, false), Ok(response(5, &["sb-one", "sb-two"])))]),
+        record_error: Some("connection reset".to_owned()),
+        ..FakeSink::default()
+    };
+    run_tick(&sink, &FakeAuthority::ok()).await;
+    let reasons: Vec<String> = sink
+        .stored()
+        .unrecorded
+        .into_iter()
+        .map(|entry| format!("{}: {}", entry.sandbox_id, entry.reason))
+        .collect();
+    assert_eq!(
+        reasons,
+        [
+            "sb-one: recording failed: connection reset",
+            "sb-two: recording failed: connection reset"
+        ]
+    );
 }
