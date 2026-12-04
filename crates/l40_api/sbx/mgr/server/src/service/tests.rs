@@ -10637,6 +10637,406 @@ pub(crate) mod service_tests {
         }
     }
 
+    #[derive(Clone)]
+    struct SupersededReadinessStub {
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+        ready_ids: Arc<Vec<String>>,
+        unavailable: bool,
+    }
+
+    impl tonic::server::NamedService for SupersededReadinessStub {
+        const NAME: &'static str = "space.node.api.v1.ClusterApi";
+    }
+
+    impl<B> tower::Service<http::Request<B>> for SupersededReadinessStub
+    where
+        B: http_body::Body + Send + 'static,
+        B::Error: Into<tonic::codegen::StdError> + Send + 'static,
+    {
+        type Response = http::Response<tonic::body::Body>;
+        type Error = std::convert::Infallible;
+        type Future = futures_util::future::BoxFuture<'static, Result<Self::Response, Self::Error>>;
+
+        fn poll_ready(
+            &mut self,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, request: http::Request<B>) -> Self::Future {
+            let stub = self.clone();
+            Box::pin(async move {
+                Ok(
+                    if request.uri().path().ends_with("/GetArtifactBackupLocation") {
+                        crate::service::grpc_lifecycle::answer(
+                            request,
+                            move |req: pplx_space_node_api_client::proto::GetArtifactBackupLocationRequest| {
+                                stub.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                if stub.unavailable {
+                                    return Err(tonic::Status::unavailable(
+                                        "cluster-api unavailable",
+                                    ));
+                                }
+                                let ready = matches!(
+                                    req.readiness.as_ref().and_then(|q| q.artifact.as_ref()),
+                                    Some(
+                                        pplx_space_node_api_client::proto::backup_readiness_query::Artifact::LocalArtifact(
+                                            identity,
+                                        )
+                                    ) if stub.ready_ids.iter().any(|id| id == &identity.local_artifact_id)
+                                );
+                                Ok(
+                                    pplx_space_node_api_client::proto::GetArtifactBackupLocationResponse {
+                                        ready: Some(ready),
+                                        ..Default::default()
+                                    },
+                                )
+                            },
+                        )
+                        .await
+                    } else {
+                        tonic::Status::unimplemented(request.uri().path()).into_http()
+                    },
+                )
+            })
+        }
+    }
+
+    fn insert_unstamped_restored_artifact(
+        conn: &crate::db::Connection,
+        sandbox_id: &str,
+        artifact_id: &str,
+        local_path: &str,
+    ) {
+        conn.execute(
+            "INSERT INTO local_artifacts (
+                 local_artifact_id, sandbox_id, artifact_kind, artifact_origin,
+                 snapshot_name, local_path, created_at, last_touched_at,
+                 capture_time_comparable
+             ) VALUES (?1, ?2, 'full', 'suspend', NULL, ?3, '1000000000', '1000000000', 1)",
+            [artifact_id, sandbox_id, local_path],
+        )
+        .unwrap();
+    }
+
+    fn artifact_backup_completed_at(
+        conn: &crate::db::Connection,
+        artifact_id: &str,
+    ) -> Option<String> {
+        conn.query_row(
+            "SELECT backup_completed_at FROM local_artifacts WHERE local_artifact_id = ?1",
+            [artifact_id],
+            |row| row.get(0),
+        )
+        .unwrap()
+    }
+
+    fn setup_superseded_started_sandbox(
+        conn: &crate::db::Connection,
+        sandbox_id: &str,
+        generation: i64,
+    ) {
+        insert_platform_owned_sandbox(conn, sandbox_id, SandboxState::Started, None);
+        let node_execution_id = SandboxActivationAttemptId::new().to_string();
+        conn.execute(
+            "UPDATE sandboxes
+                SET space_api_route_execution_generation = CAST(?2 AS INTEGER),
+                    state_changed_at = '100',
+                    pid = 4242,
+                    node_execution_id = ?3
+              WHERE id = ?1",
+            [sandbox_id, &generation.to_string(), &node_execution_id],
+        )
+        .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn evict_irrelevant_sandbox_superseded_proves_and_stamps_restored_artifact_before_eviction()
+     {
+        const RESTORED_ART: &str = "0192f0c0-0000-7000-8000-00000000b001";
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let stub = SupersededReadinessStub {
+            calls: Arc::clone(&calls),
+            ready_ids: Arc::new(vec![RESTORED_ART.to_string()]),
+            unavailable: false,
+        };
+        let ran_in_child = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ran_flag = Arc::clone(&ran_in_child);
+        crate::service::grpc_lifecycle::with_cluster_api(stub, async move || {
+            ran_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            let conn = crate::db::test_conn();
+            let id = SandboxId::new().to_string();
+            setup_superseded_started_sandbox(&conn, &id, 2);
+            insert_unstamped_restored_artifact(&conn, &id, RESTORED_ART, "/space/cache/test/snap");
+            let mut service = service_with_runtime_probe(conn, true);
+            service.irrelevant_local_sandbox_eviction_enabled = true;
+
+            let stamped_before_cleanup = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let stamped_flag = Arc::clone(&stamped_before_cleanup);
+            let db_for_check = service.db.clone();
+            *service.cleanup_executor.dispatch.lock().unwrap() = Some(Arc::new(move |_, _| {
+                let db = db_for_check.lock().unwrap();
+                let stamped = artifact_backup_completed_at(&db, RESTORED_ART).is_some();
+                stamped_flag.store(stamped, std::sync::atomic::Ordering::SeqCst);
+                Box::pin(async { Ok(()) })
+            }));
+
+            service
+                .evict_irrelevant_sandbox(root_irrelevant_evict_request(
+                    &id,
+                    crate::proto::IrrelevantSandboxEvictionReason::ExecutionSuperseded,
+                    Some(2),
+                    Some(SandboxState::Started),
+                ))
+                .await
+                .expect("restored superseded VM with ready remote backup should evict");
+            assert!(
+                stamped_before_cleanup.load(std::sync::atomic::Ordering::SeqCst),
+                "backup_completed_at stamp must be written before the claim/cleanup runs"
+            );
+            assert!(
+                crate::db::get_sandbox(&service.db.lock().unwrap(), &id)
+                    .unwrap()
+                    .is_none()
+            );
+            service.shutdown_token.cancel();
+            service.task_tracker.close();
+            service.task_tracker.wait().await;
+        })
+        .await;
+        if !ran_in_child.load(std::sync::atomic::Ordering::SeqCst) {
+            assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn evict_irrelevant_sandbox_superseded_refuses_when_readiness_not_ready() {
+        const UNBACKED_ART: &str = "0192f0c0-0000-7000-8000-00000000b002";
+
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let stub = SupersededReadinessStub {
+            calls: Arc::clone(&calls),
+            ready_ids: Arc::new(Vec::new()),
+            unavailable: false,
+        };
+        let ran_in_child = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ran_flag = Arc::clone(&ran_in_child);
+        crate::service::grpc_lifecycle::with_cluster_api(stub, async move || {
+            ran_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            let conn = crate::db::test_conn();
+            let id = SandboxId::new().to_string();
+            setup_superseded_started_sandbox(&conn, &id, 2);
+            insert_unstamped_restored_artifact(&conn, &id, UNBACKED_ART, "/space/cache/test/snap");
+            let mut service = service_with_runtime_probe(conn, true);
+            service.irrelevant_local_sandbox_eviction_enabled = true;
+
+            let err = service
+                .evict_irrelevant_sandbox(root_irrelevant_evict_request(
+                    &id,
+                    crate::proto::IrrelevantSandboxEvictionReason::ExecutionSuperseded,
+                    Some(2),
+                    Some(SandboxState::Started),
+                ))
+                .await
+                .expect_err("not-ready backup must refuse superseded eviction");
+            assert_eq!(err.code(), tonic::Code::FailedPrecondition, "{err}");
+            assert!(err.message().contains("not backed up yet"), "{err}");
+            let db = service.db.lock().unwrap();
+            assert_eq!(
+                crate::db::read::sandbox(&db, &id).unwrap().unwrap().state,
+                SandboxStatus::from(SandboxState::Started)
+            );
+            assert!(artifact_backup_completed_at(&db, UNBACKED_ART).is_none());
+            drop(db);
+            service.shutdown_token.cancel();
+            service.task_tracker.close();
+            service.task_tracker.wait().await;
+        })
+        .await;
+        if !ran_in_child.load(std::sync::atomic::Ordering::SeqCst) {
+            assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn evict_irrelevant_sandbox_superseded_refuses_when_readiness_errors() {
+        const UNBACKED_ART: &str = "0192f0c0-0000-7000-8000-00000000b003";
+
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let stub = SupersededReadinessStub {
+            calls: Arc::clone(&calls),
+            ready_ids: Arc::new(Vec::new()),
+            unavailable: true,
+        };
+        let ran_in_child = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ran_flag = Arc::clone(&ran_in_child);
+        crate::service::grpc_lifecycle::with_cluster_api(stub, async move || {
+            ran_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            let conn = crate::db::test_conn();
+            let id = SandboxId::new().to_string();
+            setup_superseded_started_sandbox(&conn, &id, 2);
+            insert_unstamped_restored_artifact(&conn, &id, UNBACKED_ART, "/space/cache/test/snap");
+            let mut service = service_with_runtime_probe(conn, true);
+            service.irrelevant_local_sandbox_eviction_enabled = true;
+
+            let err = service
+                .evict_irrelevant_sandbox(root_irrelevant_evict_request(
+                    &id,
+                    crate::proto::IrrelevantSandboxEvictionReason::ExecutionSuperseded,
+                    Some(2),
+                    Some(SandboxState::Started),
+                ))
+                .await
+                .expect_err("readiness RPC error must fail closed and refuse superseded eviction");
+            assert_eq!(err.code(), tonic::Code::FailedPrecondition, "{err}");
+            assert!(err.message().contains("not backed up yet"), "{err}");
+            let db = service.db.lock().unwrap();
+            assert_eq!(
+                crate::db::read::sandbox(&db, &id).unwrap().unwrap().state,
+                SandboxStatus::from(SandboxState::Started)
+            );
+            assert!(artifact_backup_completed_at(&db, UNBACKED_ART).is_none());
+            drop(db);
+            service.shutdown_token.cancel();
+            service.task_tracker.close();
+            service.task_tracker.wait().await;
+        })
+        .await;
+        if !ran_in_child.load(std::sync::atomic::Ordering::SeqCst) {
+            assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn evict_irrelevant_sandbox_superseded_two_unstamped_artifacts_one_ready_one_not_refuses()
+    {
+        const ART_READY: &str = "0192f0c0-0000-7000-8000-00000000b010";
+        const ART_UNREADY: &str = "0192f0c0-0000-7000-8000-00000000b011";
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let stub = SupersededReadinessStub {
+            calls: Arc::clone(&calls),
+            ready_ids: Arc::new(vec![ART_READY.to_string()]),
+            unavailable: false,
+        };
+        let ran_in_child = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ran_flag = Arc::clone(&ran_in_child);
+        crate::service::grpc_lifecycle::with_cluster_api(stub, async move || {
+            ran_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            let conn = crate::db::test_conn();
+            let id = SandboxId::new().to_string();
+            setup_superseded_started_sandbox(&conn, &id, 2);
+            insert_unstamped_restored_artifact(&conn, &id, ART_READY, "/space/cache/test/snap-a");
+            insert_unstamped_restored_artifact(&conn, &id, ART_UNREADY, "/space/cache/test/snap-b");
+            let mut service = service_with_runtime_probe(conn, true);
+            service.irrelevant_local_sandbox_eviction_enabled = true;
+
+            let err = service
+                .evict_irrelevant_sandbox(root_irrelevant_evict_request(
+                    &id,
+                    crate::proto::IrrelevantSandboxEvictionReason::ExecutionSuperseded,
+                    Some(2),
+                    Some(SandboxState::Started),
+                ))
+                .await
+                .expect_err("second unready artifact must refuse superseded eviction");
+            assert_eq!(err.code(), tonic::Code::FailedPrecondition, "{err}");
+            assert!(err.message().contains("not backed up yet"), "{err}");
+            let db = service.db.lock().unwrap();
+            assert_eq!(
+                crate::db::read::sandbox(&db, &id).unwrap().unwrap().state,
+                SandboxStatus::from(SandboxState::Started)
+            );
+            assert!(
+                artifact_backup_completed_at(&db, ART_READY).is_some(),
+                "proven artifact may be stamped"
+            );
+            assert!(
+                artifact_backup_completed_at(&db, ART_UNREADY).is_none(),
+                "unready artifact must stay unstamped"
+            );
+            drop(db);
+            service.shutdown_token.cancel();
+            service.task_tracker.close();
+            service.task_tracker.wait().await;
+        })
+        .await;
+        if !ran_in_child.load(std::sync::atomic::Ordering::SeqCst) {
+            assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn evict_irrelevant_sandbox_skips_readiness_proof_for_not_placed_here_and_when_switch_off()
+     {
+        const ART_ID: &str = "0192f0c0-0000-7000-8000-00000000b020";
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let stub = SupersededReadinessStub {
+            calls: Arc::clone(&calls),
+            ready_ids: Arc::new(vec![ART_ID.to_string()]),
+            unavailable: false,
+        };
+        let ran_in_child = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ran_flag = Arc::clone(&ran_in_child);
+        crate::service::grpc_lifecycle::with_cluster_api(stub, async move || {
+            ran_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            // 1. NotPlacedHereNeverRan must not query readiness even with an unstamped artifact.
+            {
+                let conn = crate::db::test_conn();
+                let id = SandboxId::new().to_string();
+                insert_platform_owned_sandbox(&conn, &id, SandboxState::Created, None);
+                crate::db::test_fixtures::aged::sandbox_updated_at(&conn, &id, "1000000000");
+                crate::db::test_fixtures::aged::sandbox_state_changed_at(&conn, &id, "1000000000");
+                insert_unstamped_restored_artifact(&conn, &id, ART_ID, "/space/cache/test/snap");
+                let mut service = service_with_runtime_probe(conn, false);
+                service.irrelevant_local_sandbox_eviction_enabled = true;
+
+                let err = service
+                    .evict_irrelevant_sandbox(root_irrelevant_evict_request(
+                        &id,
+                        crate::proto::IrrelevantSandboxEvictionReason::NotPlacedHereNeverRan,
+                        None,
+                        Some(SandboxState::Created),
+                    ))
+                    .await
+                    .expect_err("not-placed-here with unstamped artifact must refuse");
+                assert_eq!(err.code(), tonic::Code::FailedPrecondition, "{err}");
+                assert!(err.message().contains("not backed up yet"), "{err}");
+                service.shutdown_token.cancel();
+                service.task_tracker.close();
+                service.task_tracker.wait().await;
+            }
+
+            // 2. ExecutionSuperseded with switch off must not query readiness.
+            {
+                let conn = crate::db::test_conn();
+                let id = SandboxId::new().to_string();
+                setup_superseded_started_sandbox(&conn, &id, 2);
+                insert_unstamped_restored_artifact(&conn, &id, ART_ID, "/space/cache/test/snap");
+                let mut service = service_with_runtime_probe(conn, true);
+                service.irrelevant_local_sandbox_eviction_enabled = false;
+
+                let err = service
+                    .evict_irrelevant_sandbox(root_irrelevant_evict_request(
+                        &id,
+                        crate::proto::IrrelevantSandboxEvictionReason::ExecutionSuperseded,
+                        Some(2),
+                        Some(SandboxState::Started),
+                    ))
+                    .await
+                    .expect_err("switch off must refuse without querying readiness");
+                assert_eq!(err.code(), tonic::Code::FailedPrecondition, "{err}");
+                service.shutdown_token.cancel();
+                service.task_tracker.close();
+                service.task_tracker.wait().await;
+            }
+        })
+        .await;
+        if !ran_in_child.load(std::sync::atomic::Ordering::SeqCst) {
+            assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        }
+    }
+
     pub(crate) fn runtime_fields(
         generation: ExecutionGeneration,
         slot: u32,

@@ -896,6 +896,36 @@ impl SandboxManagerService {
         ) {
             self.refuse_unrecorded_snapshots(sandbox_id)?;
         }
+        // A running VM whose last activation was restored from a remote backup
+        // keeps an unstamped `local_artifacts` row (`publish_restored_suspended_artifact`
+        // leaves `backup_completed_at` NULL and `mark_start_succeeded` unpins
+        // without stamping). Under the artifact lock and after all cheap local
+        // checks have passed, ask the control plane to prove each unstamped
+        // artifact backed and stamp what it proves before the transactional
+        // claim rechecks `has_unbacked_local_artifact`.
+        if matches!(claim, EvictionClaim::SupersededExecution(_)) {
+            let awaiting_backup = {
+                let db = self.db_conn()?;
+                crate::db::read::sandbox_view(&db, sandbox_id)
+                    .artifacts()
+                    .awaiting_backup_besides(None)
+                    .map_err(|error| Status::internal(format!("local artifact lookup: {error}")))?
+            };
+            if !awaiting_backup.is_empty()
+                && let Err(reason) = crate::sandbox_eviction::prove_local_artifact_backups(
+                    self,
+                    sandbox_id,
+                    &awaiting_backup,
+                )
+                .await
+            {
+                tracing::warn!(
+                    sandbox_id,
+                    reason = reason.as_str(),
+                    "superseded eviction: local artifact backup proof failed; leaving unstamped for claim check",
+                );
+            }
+        }
         #[cfg(test)]
         if artifact_guard.is_some() {
             crate::auto_lifecycle::AutoLifecycleCoordinator::rendezvous(

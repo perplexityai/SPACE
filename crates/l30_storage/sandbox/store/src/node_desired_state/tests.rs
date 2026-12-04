@@ -396,7 +396,7 @@ async fn superseded_executions_matches_backup_generation_fence_and_node_identity
     .await?;
     set_execution_node(pool, e2.id, None).await?;
 
-    // Excluded 4: g=1 retired and g=2 active, but g=1 was recorded on other_node.
+    // Excluded 4: g=1 retired and g=2 active on another node, but g=1 was recorded on other_node.
     let recorded_elsewhere = insert_sandbox(pool, "started").await?;
     let e = insert_execution(
         pool,
@@ -408,15 +408,17 @@ async fn superseded_executions_matches_backup_generation_fence_and_node_identity
     )
     .await?;
     set_execution_node(pool, e.id, Some("k8s-sup-other")).await?;
-    let _e2 =
-        insert_execution(pool, recorded_elsewhere, 2, "running", true, Some("uid-h2")).await?;
+    let e2 = insert_execution(pool, recorded_elsewhere, 2, "running", true, Some("uid-h2")).await?;
+    set_execution_node(pool, e2.id, Some("k8s-sup-other")).await?;
 
     // Excluded 5: g=1 recorded on k8s-sup-rereg-old (mapped to a different node_id)
-    // and queried by reregistered_new_id.
+    // and queried by reregistered_new_id; g=2 is active on another node so only
+    // the g=1 ownership check excludes it.
     let rereg_sandbox = insert_sandbox(pool, "started").await?;
     let e = insert_execution(pool, rereg_sandbox, 1, "suspended", false, Some("uid-i1")).await?;
     set_execution_node(pool, e.id, Some("k8s-sup-rereg-old")).await?;
-    let _e2 = insert_execution(pool, rereg_sandbox, 2, "running", true, Some("uid-i2")).await?;
+    let e2 = insert_execution(pool, rereg_sandbox, 2, "running", true, Some("uid-i2")).await?;
+    set_execution_node(pool, e2.id, Some("k8s-sup-other")).await?;
 
     let candidates = vec![
         (newer_active, gen1),
