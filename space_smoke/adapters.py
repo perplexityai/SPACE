@@ -55,7 +55,6 @@ from space_smoke.capabilities import (
     FencePolicy,
     NodeSnapshot,
     NodeCtlFacetRun,
-    RuntimeProcess,
     NodeCtlIdentity,
     NodeHolds,
     NodeTemplatePresence,
@@ -108,7 +107,6 @@ from space_smoke.capabilities import (
     RetentionSweeperConfig,
     ColdEvictionConfig,
     SnapshotReaperConfig,
-    SandboxPodBuild,
     SandboxPodPlacement,
     ScenarioWarmPoolRow,
     SnapshotRecord,
@@ -1084,14 +1082,10 @@ NODE_API = "node-api"
 WORKER_NODE_CTL_DAEMONSET = f"space-{NODE_CTL}"
 UNANSWERED_TEMPLATE_EVICT_AFTER_ENV = "SPACE_NODECTL_UNANSWERED_TEMPLATE_EVICT_AFTER_SECS"
 UNANSWERED_TEMPLATE_EVICT_AFTER_BOUNDS = (10, 600)
-# The worker sandbox-manager DaemonSet, and the one key the cluster-absent
-# eviction scenario sets on it and on the worker node-ctl DaemonSet: each
-# service reads it once at start (`irrelevant_local_sandbox_eviction_enabled`
-# in sandbox-manager's service, the candidate selection in node-ctl's
-# sandbox desired-state facet).
+# The key the cluster-absent eviction scenario sets on the worker
+# sandbox-manager and node-ctl DaemonSets; each service reads it once at start.
 WORKER_SANDBOX_MANAGER_DAEMONSET = f"space-{NODE_SANDBOX_MANAGER}"
 IRRELEVANT_LOCAL_EVICTION_ENV = "SPACE_IRRELEVANT_LOCAL_SANDBOX_EVICTION_ENABLED"
-IRRELEVANT_LOCAL_EVICTION_VALUES = ("true", "false")
 # The node-manager DaemonSets (worker and builder), on which the
 # execution-environment admission may set `ALLOWED_ENVIRONMENTS_ENV`
 # (`space_smoke/execution_environment.py`).
@@ -9414,11 +9408,10 @@ class KindHarness:
 
     # --- cluster-absent local sandbox eviction --------------------------------
     #
-    # One key, `IRRELEVANT_LOCAL_EVICTION_ENV`, on the worker node-ctl and
-    # sandbox-manager DaemonSets, each under its own Lease (node-ctl's is the
-    # one above). The captured literals go back verbatim. The local rows the
-    # cluster has no record of come from sandbox-manager's own `Create`
-    # (`space_smoke.sandbox_manager_socket`).
+    # One key on the worker node-ctl and sandbox-manager DaemonSets, each under
+    # its own Lease (node-ctl's is the one above); the scenario restores the
+    # captured literals. The rows the cluster has no record of come from
+    # sandbox-manager's own `Create` (`space_smoke.sandbox_manager_socket`).
 
     def acquire_sandbox_manager_mutation(self) -> Callable[[], None]:
         context_hash = hashlib.sha256(self.config.context.encode()).hexdigest()[:16]
@@ -9434,55 +9427,30 @@ class KindHarness:
 
         return release
 
-    def _irrelevant_local_eviction_daemonset(self, component: str) -> tuple[str, _LeaseOwnership | None, str]:
+    def _eviction_daemonset(self, component: str) -> tuple[str, _LeaseOwnership | None]:
         if component == NODE_CTL:
-            return WORKER_NODE_CTL_DAEMONSET, self._node_ctl_lease_ownership, "worker node-ctl"
+            return WORKER_NODE_CTL_DAEMONSET, self._node_ctl_lease_ownership
         if component == NODE_SANDBOX_MANAGER:
-            return (
-                WORKER_SANDBOX_MANAGER_DAEMONSET,
-                self._sandbox_manager_lease_ownership,
-                "worker sandbox-manager",
-            )
+            return WORKER_SANDBOX_MANAGER_DAEMONSET, self._sandbox_manager_lease_ownership
         raise ValueError(f"refusing the eviction opt-in on {component!r}, not node-ctl or sandbox-manager")
 
     def irrelevant_local_eviction_env(self, component: str) -> str | None:
-        daemonset, _, _ = self._irrelevant_local_eviction_daemonset(component)
+        daemonset, _ = self._eviction_daemonset(component)
         return self._daemonset_env_literal(daemonset, component, IRRELEVANT_LOCAL_EVICTION_ENV)
 
     def set_irrelevant_local_eviction_env(self, component: str, value: str | None) -> None:
-        daemonset, ownership, what = self._irrelevant_local_eviction_daemonset(component)
+        daemonset, ownership = self._eviction_daemonset(component)
         self._set_daemonset_env(
-            {daemonset: value}, component, IRRELEVANT_LOCAL_EVICTION_ENV, ownership=ownership, what=what
+            {daemonset: value},
+            component,
+            IRRELEVANT_LOCAL_EVICTION_ENV,
+            ownership=ownership,
+            what=f"worker {component}",
         )
 
     def running_irrelevant_local_eviction_env(self, node_name: str, component: str) -> str | None:
-        self._irrelevant_local_eviction_daemonset(component)
+        self._eviction_daemonset(component)
         return self._node_service_env(node_name, component).get(IRRELEVANT_LOCAL_EVICTION_ENV)
-
-    def sandbox_pod_build(self, sandbox_id: str) -> SandboxPodBuild | None:
-        result = self.kubectl(
-            "get", "pods", "-l", f"space.pplx.net/sandbox-id={_sql_uuid(sandbox_id)}", "-o", "json",
-            timeout=15,
-            namespace=KIND_SANDBOX_NAMESPACE,
-        )
-        pods = [
-            pod
-            for pod in json.loads(_require_ok(result, "read the sandbox pod's build") or "{}").get("items", [])
-            if pod.get("spec", {}).get("nodeName")
-        ]
-        if len(pods) != 1:
-            return None
-        annotations = pods[0].get("metadata", {}).get("annotations", {}) or {}
-        template = str(annotations.get("space.pplx.net/template", ""))
-        content_hash = str(annotations.get("space.pplx.net/content-hash", ""))
-        if not template or not re.fullmatch(r"(?:sha256|blake3):[0-9a-f]{64}", content_hash):
-            raise RuntimeError(
-                f"sandbox {sandbox_id}'s pod names no template and full content hash: "
-                f"template={template!r} content_hash={content_hash!r}"
-            )
-        return SandboxPodBuild(
-            node_name=str(pods[0]["spec"]["nodeName"]), template=_template_name(template), content_hash=content_hash
-        )
 
     def _sandbox_manager_relay(self, node_name: str) -> list[str]:
         return relay_argv(
@@ -9497,28 +9465,34 @@ class KindHarness:
             groups=(),
         )
 
-    def create_cluster_absent_sandbox(
-        self, node_name: str, sandbox_id: str, *, template: str, content_hash: str, start: bool
-    ) -> None:
+    def create_cluster_absent_sandbox(self, like_sandbox_id: str, sandbox_id: str, *, start: bool) -> str:
         self._require_isolated_kind("on-node operations")
-        if not re.fullmatch(r"(?:sha256|blake3):[0-9a-f]{64}", content_hash):
-            raise ValueError(f"refusing content hash {content_hash!r}")
+        pod = self._sandbox_pod_json(like_sandbox_id) or {}
+        node_name = str(pod.get("spec", {}).get("nodeName") or "")
+        annotations = pod.get("metadata", {}).get("annotations", {}) or {}
+        template = str(annotations.get("space.pplx.net/template", ""))
+        content_hash = str(annotations.get("space.pplx.net/content-hash", ""))
+        if not node_name or not template or not re.fullmatch(r"(?:sha256|blake3):[0-9a-f]{64}", content_hash):
+            raise RuntimeError(
+                f"sandbox {like_sandbox_id} has no bound pod naming a template and full content hash: "
+                f"node={node_name!r} template={template!r} content_hash={content_hash!r}"
+            )
         requested = _sql_uuid(sandbox_id)
-        request = sandbox_manager_socket.encode_create_request(
+        created = sandbox_manager_socket.create(
+            self._sandbox_manager_relay(node_name),
             template=_template_name(template),
             content_hash=content_hash,
             owner=f"user:{uuid.uuid4()}",
             sandbox_id=requested,
-            autostart=start,
+            start=start,
+            timeout=240 if start else 120,
         )
-        created = sandbox_manager_socket.create(
-            self._sandbox_manager_relay(node_name), request, timeout=240 if start else 120
-        )
-        if _sql_uuid(created.sandbox_id) != requested:
-            raise RuntimeError(f"sandbox-manager created {created.sandbox_id}, not the requested {requested}")
+        if _sql_uuid(created) != requested:
+            raise RuntimeError(f"sandbox-manager created {created}, not the requested {requested}")
+        return node_name
 
     def evict_cluster_deleted_while_disabled(
-        self, node_name: str, sandbox_id: str
+        self, node_name: str, sandbox_id: str, observed_lifecycle: str
     ) -> ClusterDeletedEvictionAnswer:
         self._require_isolated_kind("on-node operations")
         running = self.running_irrelevant_local_eviction_env(node_name, NODE_SANDBOX_MANAGER)
@@ -9527,31 +9501,26 @@ class KindHarness:
                 f"refusing a cluster-deleted eviction on {node_name}: its sandbox-manager runs with "
                 f"{IRRELEVANT_LOCAL_EVICTION_ENV}={running!r}, so the call could evict"
             )
-        answer = sandbox_manager_socket.evict_cluster_deleted(
-            self._sandbox_manager_relay(node_name), _sql_uuid(sandbox_id)
-        )
-        return ClusterDeletedEvictionAnswer(
-            code=answer.code, details=answer.details[:500], disabled_marker=answer.disabled_marker
+        return sandbox_manager_socket.evict_cluster_deleted(
+            self._sandbox_manager_relay(node_name), _sql_uuid(sandbox_id), observed_lifecycle=observed_lifecycle
         )
 
-    def sandbox_runtime_process(self, node_name: str, sandbox_id: str) -> RuntimeProcess | None:
-        script = _SANDBOX_RUNTIME_PROCESS_SCRIPT.replace("__SANDBOX__", _sql_uuid(sandbox_id))
+    def _firecracker_process(
+        self, node_name: str, *, sandbox_id: str = "", pid: int | None = None
+    ) -> tuple[int, int] | None:
+        script = _FIRECRACKER_PROCESS_SCRIPT.replace("__PID__", "" if pid is None else str(int(pid)))
+        script = script.replace("__SANDBOX__", _sql_uuid(sandbox_id) if sandbox_id else "")
         result = self._node_shell_exec(node_name, script, timeout=30)
         if result.returncode == 3:
             return None
-        pid, start_ticks = _require_ok(result, f"read sandbox {sandbox_id}'s runtime on {node_name}").split()
-        return RuntimeProcess(pid=int(pid), start_ticks=int(start_ticks))
+        found, start_ticks = _require_ok(result, f"read a Firecracker on {node_name}").split()
+        return int(found), int(start_ticks)
 
-    def runtime_process_alive(self, node_name: str, process: RuntimeProcess) -> bool:
-        script = (
-            _RUNTIME_PROCESS_ALIVE_SCRIPT.replace("__PID__", str(int(process.pid)))
-            .replace("__START__", str(int(process.start_ticks)))
-        )
-        result = self._node_shell_exec(node_name, script, timeout=30)
-        if result.returncode == 3:
-            return False
-        _require_ok(result, f"check process {process.pid} on {node_name}")
-        return True
+    def sandbox_runtime_process(self, node_name: str, sandbox_id: str) -> tuple[int, int] | None:
+        return self._firecracker_process(node_name, sandbox_id=sandbox_id)
+
+    def runtime_process_alive(self, node_name: str, process: tuple[int, int]) -> bool:
+        return self._firecracker_process(node_name, pid=process[0]) == process
 
     # --- node-manager's execution allowlist ----------------------------------
     #
@@ -11713,28 +11682,19 @@ def _scenario_warm_pool_row(payload: Any) -> ScenarioWarmPoolRow:
         ready_slots=int(payload.get("ready_slots") or 0),
         claimed_slots=int(payload.get("claimed_slots") or 0),
     )
-# Prints `<pid> <start ticks>` of the Firecracker the sandbox's own `fc.pid`
-# link names, or exits 3 when the link names no live Firecracker. The start
-# time is `/proc/<pid>/stat` field 22, read after the parenthesized comm, so
-# the 20th field from the state on.
-_SANDBOX_RUNTIME_PROCESS_SCRIPT = r"""set -eu
-target="$(readlink /space/run/firecracker/sandboxes/__SANDBOX__/fc.pid 2>/dev/null || true)"
-pid="${target#/proc/}"
+# Prints `<pid> <start ticks>` of the live Firecracker at `__PID__`, or else
+# the one the sandbox's own `fc.pid` link names, and exits 3 without one; a
+# zombie has no exe link and reads as gone. The start time is
+# `/proc/<pid>/stat` field 22, the 20th after the parenthesized comm.
+_FIRECRACKER_PROCESS_SCRIPT = r"""set -eu
+pid=__PID__
+[ -n "$pid" ] || pid="$(readlink /space/run/firecracker/sandboxes/__SANDBOX__/fc.pid 2>/dev/null || true)"
+pid="${pid#/proc/}"
 case "$pid" in ''|*[!0-9]*) exit 3 ;; esac
-exe="$(basename "$(readlink "/proc/$pid/exe" 2>/dev/null || true)")"
-[ "$exe" = firecracker ] || exit 3
+[ "$(basename "$(readlink "/proc/$pid/exe" 2>/dev/null || true)")" = firecracker ] || exit 3
 stat="$(cat "/proc/$pid/stat" 2>/dev/null)" || exit 3
 set -- ${stat##*) }
 printf '%s %s\n' "$pid" "${20}"
-"""
-# Exits 0 while that exact process, pid and start time, is a live Firecracker,
-# and 3 once it is gone; a zombie has no exe link and reads as gone.
-_RUNTIME_PROCESS_ALIVE_SCRIPT = r"""set -eu
-stat="$(cat /proc/__PID__/stat 2>/dev/null)" || exit 3
-set -- ${stat##*) }
-[ "${20}" = __START__ ] || exit 3
-exe="$(basename "$(readlink /proc/__PID__/exe 2>/dev/null || true)")"
-[ "$exe" = firecracker ] || exit 3
 """
 # Kills only the process the sandbox's own `fc.pid` link names, and only if it
 # is Firecracker.

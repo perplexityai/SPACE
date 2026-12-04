@@ -1414,37 +1414,11 @@ class UnansweredTemplateEvictionControl(NodeCtlFacetControl, Protocol):
 
 
 @dataclass(frozen=True)
-class SandboxPodBuild:
-    """The worker a sandbox's execution pod is bound to, and the build it runs.
-
-    From the pod's `space.pplx.net/template` and `space.pplx.net/content-hash`
-    annotations, which the shim's own create reads.
-    """
-
-    node_name: str
-    template: str
-    content_hash: str
-
-
-@dataclass(frozen=True)
-class RuntimeProcess:
-    """A sandbox's Firecracker, by pid and kernel start time.
-
-    Found through the sandbox's own `fc.pid` link on the worker. The start
-    time (`/proc/<pid>/stat` field 22) tells a reused pid from the same process.
-    """
-
-    pid: int
-    start_ticks: int
-
-
-@dataclass(frozen=True)
 class ClusterDeletedEvictionAnswer:
     """sandbox-manager's answer to one `EvictClusterDeletedSandbox`.
 
-    `code` is the gRPC status name, `OK` when it accepted the eviction;
-    `disabled_marker` is whether the answer carried the trailer that names the
-    opt-in as the reason (`space-irrelevant-local-eviction-disabled`).
+    `code` is the gRPC status name, `OK` when accepted; `disabled_marker` is
+    whether it carried the trailer naming the opt-in as the reason.
     """
 
     code: str
@@ -1455,102 +1429,57 @@ class ClusterDeletedEvictionAnswer:
 class IrrelevantLocalEvictionControl(NodeCtlFacetControl, Protocol):
     """Kind-only operations for evicting local sandboxes the cluster reports absent.
 
-    Both sandbox-manager and node-ctl read
-    `SPACE_IRRELEVANT_LOCAL_SANDBOX_EVICTION_ENABLED` once at start, so the
-    scenario overrides that one key on the worker node-ctl and sandbox-manager
-    DaemonSets, each under its own mutation Lease, and puts the captured
-    literals back. The local rows the cluster has no record of are made through
-    sandbox-manager's own `Create`, as root on the worker, with a platform-user
-    owner and an id no control plane minted
-    (`create_cluster_absent_sandbox`). The observables are the worker's
-    `space-sbxmgr list`, the sandbox's cache directory, and its Firecracker
-    process; sandbox-manager's and node-ctl's logs are failure evidence only.
+    `component` is `node-ctl` or `sandbox-manager`: each reads
+    `SPACE_IRRELEVANT_LOCAL_SANDBOX_EVICTION_ENABLED` once at start from its
+    worker DaemonSet, written only under that DaemonSet's mutation Lease. A
+    runtime process is `(pid, start ticks)` of a live Firecracker.
     """
 
-    def acquire_node_ctl_mutation(self) -> Callable[[], None]:
-        """Take the cluster-visible worker node-ctl DaemonSet Lease; returns its release."""
-        ...
+    def acquire_node_ctl_mutation(self) -> Callable[[], None]: ...
 
-    def acquire_sandbox_manager_mutation(self) -> Callable[[], None]:
-        """Take the cluster-visible worker sandbox-manager DaemonSet Lease; returns its release."""
-        ...
+    def acquire_sandbox_manager_mutation(self) -> Callable[[], None]: ...
 
     def irrelevant_local_eviction_env(self, component: str) -> str | None:
-        """The key's literal on the worker DaemonSet of `component`, None if unset."""
+        """The key's literal on that worker DaemonSet, None if unset."""
         ...
 
     def set_irrelevant_local_eviction_env(self, component: str, value: str | None) -> None:
-        """Set the key (None unsets) on that worker DaemonSet and await its rollout."""
+        """Set the key (None unsets) and await the rollout."""
         ...
 
-    def running_irrelevant_local_eviction_env(self, node_name: str, component: str) -> str | None:
-        """The key's literal on the `component` pod running on that worker, None if unset."""
-        ...
+    def running_irrelevant_local_eviction_env(self, node_name: str, component: str) -> str | None: ...
 
-    def restart_node_service(self, node_name: str, component: str, *, timeout: float) -> str:
-        """Delete that node service's pod and wait for its Ready replacement on the same node."""
-        ...
+    def sandbox_pod_placement(self, sandbox_id: str) -> SandboxPodPlacement | None: ...
 
-    def sandbox_pod_build(self, sandbox_id: str) -> SandboxPodBuild | None:
-        """The bound execution pod's worker and build, None unless exactly one pod is bound."""
-        ...
-
-    def create_cluster_absent_sandbox(
-        self, node_name: str, sandbox_id: str, *, template: str, content_hash: str, start: bool
-    ) -> None:
-        """Create a local sandbox under `sandbox_id`, which the control plane has no record of.
-
-        sandbox-manager's `Create` as root on the worker, for a fresh random
-        platform-user owner and the caller's fresh random id, cold, auto
-        lifecycle off. `start` boots it and returns once the guest is ready;
-        otherwise the row stays `created`.
-        """
+    def create_cluster_absent_sandbox(self, like_sandbox_id: str, sandbox_id: str, *, start: bool) -> str:
+        """sandbox-manager's own `Create`, as root on `like_sandbox_id`'s worker and of its pod's build,
+        of `sandbox_id` for a fresh platform-user owner, cold, auto lifecycle off. Returns the worker."""
         ...
 
     def evict_cluster_deleted_while_disabled(
-        self, node_name: str, sandbox_id: str
+        self, node_name: str, sandbox_id: str, observed_lifecycle: str
     ) -> ClusterDeletedEvictionAnswer:
-        """Send `EvictClusterDeletedSandbox` for the id as root, as node-ctl would.
-
-        Refuses, before sending, unless the worker's running sandbox-manager
-        reads the opt-in as off, so the call can only be refused.
-        """
+        """`EvictClusterDeletedSandbox` as root, as node-ctl sends it; refused before sending
+        unless the worker's running sandbox-manager reads the opt-in as off."""
         ...
 
-    def node_sandbox_state(self, node_name: str, sandbox_id: str) -> str | None:
-        """The sandbox's row state in that node's sandbox-manager, or None without a row."""
-        ...
+    def node_sandbox_state(self, node_name: str, sandbox_id: str) -> str | None: ...
 
-    def sandbox_cache_dir_present(self, node_name: str, sandbox_id: str) -> bool:
-        """Whether the sandbox's directory under the worker's sandbox cache exists."""
-        ...
+    def sandbox_cache_dir_present(self, node_name: str, sandbox_id: str) -> bool: ...
 
-    def sandbox_runtime_process(self, node_name: str, sandbox_id: str) -> RuntimeProcess | None:
+    def sandbox_runtime_process(self, node_name: str, sandbox_id: str) -> tuple[int, int] | None:
         """The Firecracker the sandbox's `fc.pid` link names, None without a live one."""
         ...
 
-    def runtime_process_alive(self, node_name: str, process: RuntimeProcess) -> bool:
-        """Whether that exact process, pid and start time, is still a live Firecracker."""
-        ...
+    def runtime_process_alive(self, node_name: str, process: tuple[int, int]) -> bool: ...
 
-    def node_sandbox_delete(
-        self, node_name: str, sandbox_id: str, *, discard_reason: str | None
-    ) -> Any:
-        """`space-sbxmgr delete --blocking`, as root on the node; cleanup only.
-
-        Returns the command result (`returncode`, `detail()`).
-        """
-        ...
+    def node_sandbox_delete(self, node_name: str, sandbox_id: str, *, discard_reason: str | None) -> Any: ...
 
     def sandbox_manager_log(
         self, sandbox_id: str, *, node_names: Collection[str] | None = None, since_time: str
-    ) -> list[str]:
-        """sandbox-manager's lines naming the sandbox since `since_time`. Failure evidence only."""
-        ...
+    ) -> list[str]: ...
 
-    def node_ctl_log(self, node_name: str, *, since_time: str) -> str:
-        """That worker's node-ctl log since `since_time`. Failure evidence only."""
-        ...
+    def node_ctl_log(self, node_name: str, *, since_time: str) -> str: ...
 
 
 @dataclass(frozen=True)
