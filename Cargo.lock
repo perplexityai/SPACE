@@ -4931,6 +4931,7 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.20",
+ "tracing",
 ]
 
 [[package]]
@@ -5534,6 +5535,7 @@ dependencies = [
  "pplx-space-accounts",
  "pplx-space-accounts-store",
  "pplx-space-admin-audit-store",
+ "pplx-space-admin-protocol",
  "pplx-space-api",
  "pplx-space-api-route",
  "pplx-space-artifact-model",

@@ -20,6 +20,7 @@ pplx-space-template-model = { workspace = true, optional = true }
 serde = { workspace = true, features = ["derive"], optional = true }
 serde_json = { workspace = true, optional = true }
 thiserror = { workspace = true, optional = true }
+tracing = { workspace = true, optional = true }
 
 [features]
 default = []
@@ -27,6 +28,7 @@ serde = [
     "dep:serde",
     "dep:serde_json",
     "dep:thiserror",
+    "dep:tracing",
     "pplx-space-accounts/serde",
     "pplx-space-execution-spec/serde",
     "dep:pplx-space-node-drain",

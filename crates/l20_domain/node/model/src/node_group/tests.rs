@@ -292,3 +292,17 @@ fn template_policy_round_trips_canonical_strings() {
         );
     }
 }
+
+/// Audit consumers read `to_state` positionally, and the admin routes and the
+/// cluster controller's seed both render it here, so the text is pinned.
+#[test]
+fn group_state_summary_renders_org_policy_and_default() {
+    assert_eq!(
+        group_state_summary(None, NodeGroupTemplatePolicy::Default, true),
+        "org=generic policy=default default=true"
+    );
+    assert_eq!(
+        group_state_summary(Some(org(7)), NodeGroupTemplatePolicy::Restricted, false),
+        format!("org={} policy=restricted default=false", org(7))
+    );
+}

@@ -82,12 +82,13 @@ use std::time::Duration;
 use futures_util::StreamExt;
 use tokio_util::sync::CancellationToken;
 
-use pplx_space_api::routes::admin::audit::{
+use pplx_space_admin_protocol::audit::{
     SYSTEM_ACTOR_NODE_GROUP_LABELER, SystemNodeGroupAuditEntry, record_node_group_system,
 };
-use pplx_space_api::routes::admin::node_groups::group_state_summary;
 use pplx_space_durations::PositiveDuration;
-use pplx_space_node_model::{NodeGroupName, NodeGroupNameParseError, NodeGroupTemplatePolicy};
+use pplx_space_node_model::{
+    NodeGroupName, NodeGroupNameParseError, NodeGroupTemplatePolicy, group_state_summary,
+};
 use pplx_space_postgres_pool::DbError;
 
 use crate::env_config;

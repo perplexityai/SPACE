@@ -341,7 +341,7 @@ impl<S: NodeGroupSink, L: WorkerNodeLabels> Reconciler<S, L> {
                 // Nothing existed to transition from — this is a create, and
                 // `node-group-create` leaves `from_state` unset too.
                 from_state: None,
-                // Rendered by the admin surface's own formatter, so an
+                // Rendered by the formatter the admin routes use, so an
                 // operator-created group and this one cannot drift apart in
                 // the trail. The three arguments are constants rather than
                 // read back from the row because the seeded shape is

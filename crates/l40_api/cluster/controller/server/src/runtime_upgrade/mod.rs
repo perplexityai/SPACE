@@ -394,7 +394,7 @@ impl Drivers {
 /// aren't among them until production [`SandboxUpgradeDispatcher`] and
 /// [`SandboxMemoryDropDispatcher`] implementations are wired. A driver added
 /// here adds its kind to
-/// `pplx_space_api::routes::admin::RUNTIME_UPGRADE_DRIVEN_KINDS` too, so the
+/// `pplx_space_runtime_upgrade_campaign_store::RUNTIME_UPGRADE_DRIVEN_KINDS` too, so the
 /// admin API starts campaigns of it; a test holds the two equal. Building
 /// them reads nothing: a disabled loop never asks them anything.
 /// `boots_twins` is whether this cluster's pods boot the environment a
