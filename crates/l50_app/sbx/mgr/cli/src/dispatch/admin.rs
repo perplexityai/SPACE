@@ -5,91 +5,6 @@ pub(super) async fn handle(
     client: &mut pplx_space_sbx_mgr_client::SandboxManagerGrpcClient,
 ) {
     match command {
-        Commands::Templates => {
-            let template_defaults: HashMap<String, AutoLifecyclePolicy> =
-                match connect_template_manager().await {
-                    Ok(mut template_client) => template_client
-                        .list_templates(
-                            pplx_space_template_mgr_client::proto::ListTemplatesRequest::default(),
-                        )
-                        .await
-                        .ok()
-                        .map(|response| {
-                            response
-                                .into_inner()
-                                .templates
-                                .into_iter()
-                                .filter_map(|template| {
-                                    template.default_auto_lifecycle.map(|policy| {
-                                        (
-                                            template.name,
-                                            AutoLifecyclePolicy::try_from(&policy).unwrap_or_else(
-                                                |_| AutoLifecyclePolicy::disabled(),
-                                            ),
-                                        )
-                                    })
-                                })
-                                .collect()
-                        })
-                        .unwrap_or_default(),
-                    Err(_) => HashMap::new(),
-                };
-
-            let resp = client
-                .list_templates(ListTemplatesRequest::default())
-                .await
-                .unwrap_or_else(|e| exit_error(e))
-                .into_inner();
-
-            if resp.templates.is_empty() {
-                println!("No templates found.");
-                return;
-            }
-
-            let mut table = Table::new();
-            table.load_style(UTF8_FULL_CONDENSED);
-            table.set_header(vec![
-                "ID",
-                "DESCRIPTION",
-                "BASE",
-                "BUILT AT",
-                "SIZE",
-                "SHA256 (1MB)",
-                "AUTO DEFAULT",
-            ]);
-
-            for t in &resp.templates {
-                let size = if t.size_bytes > 1_000_000_000 {
-                    format!("{:.1} GB", t.size_bytes as f64 / 1_000_000_000.0)
-                } else {
-                    format!("{:.0} MB", t.size_bytes as f64 / 1_000_000.0)
-                };
-                let hash_prefix = t.sha256.chars().take(12).collect::<String>();
-                let hash = if t.sha256.chars().count() > 12 {
-                    format!("{hash_prefix}...")
-                } else {
-                    t.sha256.clone()
-                };
-                table.add_row(vec![
-                    t.id.clone(),
-                    t.description.clone(),
-                    if t.base.is_empty() {
-                        "-".into()
-                    } else {
-                        t.base.clone()
-                    },
-                    t.built_at.clone(),
-                    size,
-                    hash,
-                    template_defaults
-                        .get(&t.id)
-                        .map_or_else(|| "-".into(), format_policy),
-                ]);
-            }
-
-            println!("{table}");
-        }
-
         Commands::TemplateSetAutoLifecycle {
             template,
             auto_lifecycle,
@@ -507,23 +422,6 @@ pub(super) async fn handle(
             }
             if failures > 0 {
                 exit_message(format!("{failures} gateway(s) failed or unavailable"));
-            }
-        }
-
-        Commands::Cleanup => {
-            let resp = client
-                .cleanup(CleanupRequest {})
-                .await
-                .unwrap_or_else(|e| exit_error(e))
-                .into_inner();
-
-            if resp.cleaned_ids.is_empty() {
-                println!("Nothing to clean up.");
-            } else {
-                for id in &resp.cleaned_ids {
-                    println!("Cleaned up: {}", sandbox_label(id));
-                }
-                println!("Released {} entries.", resp.cleaned_ids.len());
             }
         }
         _ => unreachable!("command routed to wrong dispatch group"),

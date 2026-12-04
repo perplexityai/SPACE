@@ -138,20 +138,6 @@ impl SandboxManager for SandboxManagerService {
         SandboxManagerService::get_disk_usage(self, request).await
     }
 
-    async fn cleanup(
-        &self,
-        request: Request<CleanupRequest>,
-    ) -> Result<Response<CleanupResponse>, Status> {
-        SandboxManagerService::cleanup(self, request).await
-    }
-
-    async fn list_templates(
-        &self,
-        request: Request<ListTemplatesRequest>,
-    ) -> Result<Response<ListTemplatesResponse>, Status> {
-        SandboxManagerService::list_templates(self, request).await
-    }
-
     async fn pause(
         &self,
         request: Request<PauseRequest>,
