@@ -2141,6 +2141,113 @@ fn attached_stream_limiter_removes_zero_count_scoped_entries() {
     assert_eq!(limiter.tracked_orgs(), 0);
     assert_eq!(limiter.tracked_sandboxes(), 0);
 }
+
+const ATTACHED_CHURN_THREADS: usize = 8;
+const ATTACHED_CHURN_ITERATIONS: usize = 5_000;
+const ATTACHED_CHURN_HOLD_SPINS: usize = 100;
+
+/// Acquires and drops permits for `sessions` (one per thread) in tight loops
+/// and returns the most permits the test held at once. The live count rises
+/// after a grant and falls before the drop, so it never overstates them. Each
+/// thread spins without yielding while its permit is counted, so permits held
+/// at the same time are more likely to be counted together.
+fn churn_attached_permits(
+    limiter: &Arc<AttachedStreamLimiter>,
+    sessions: Vec<AttachedSession>,
+) -> usize {
+    let live = Arc::new(AtomicUsize::new(0));
+    let max_live = Arc::new(AtomicUsize::new(0));
+    let threads = sessions
+        .into_iter()
+        .map(|session| {
+            let limiter = Arc::clone(limiter);
+            let live = Arc::clone(&live);
+            let max_live = Arc::clone(&max_live);
+            std::thread::spawn(move || {
+                for _ in 0..ATTACHED_CHURN_ITERATIONS {
+                    let Ok(permit) = limiter.try_acquire_attached(&session) else {
+                        continue;
+                    };
+                    let now = live.fetch_add(1, Ordering::SeqCst) + 1;
+                    max_live.fetch_max(now, Ordering::SeqCst);
+                    for _ in 0..ATTACHED_CHURN_HOLD_SPINS {
+                        std::hint::spin_loop();
+                    }
+                    live.fetch_sub(1, Ordering::SeqCst);
+                    drop(permit);
+                }
+            })
+        })
+        .collect::<Vec<_>>();
+    for thread in threads {
+        thread.join().unwrap();
+    }
+    assert_eq!(live.load(Ordering::SeqCst), 0);
+    max_live.load(Ordering::SeqCst)
+}
+
+#[test]
+fn attached_stream_limiter_holds_org_cap_while_permits_churn() {
+    const CAP: usize = 1;
+
+    let limiter = Arc::new(AttachedStreamLimiter::new(usize::MAX, CAP, usize::MAX));
+    let org_id = OrgId::new();
+    // A sandbox per thread, so only the org cap can refuse.
+    let sessions = (0..ATTACHED_CHURN_THREADS)
+        .map(|_| {
+            let mut session =
+                attached_session(DataPlaneSessionId::new_for_kind(SessionKind::Terminal), 1);
+            session.org_id = org_id;
+            session
+        })
+        .collect();
+
+    let max_live = churn_attached_permits(&limiter, sessions);
+
+    assert!(
+        max_live <= CAP,
+        "{max_live} permits were live at once under an org cap of {CAP}"
+    );
+    assert_eq!(limiter.active_total(), 0);
+    assert!(
+        limiter.by_org.get(&org_id).is_none(),
+        "an org entry outlived every permit for its org"
+    );
+}
+
+#[test]
+fn attached_stream_limiter_holds_sandbox_cap_while_permits_churn() {
+    const CAP: usize = 1;
+
+    let limiter = Arc::new(AttachedStreamLimiter::new(usize::MAX, usize::MAX, CAP));
+    let org_id = OrgId::new();
+    let sandbox_id = SandboxId::new();
+    let sessions = (0..ATTACHED_CHURN_THREADS)
+        .map(|_| {
+            let mut session =
+                attached_session(DataPlaneSessionId::new_for_kind(SessionKind::Terminal), 1);
+            session.org_id = org_id;
+            session.sandbox_id = sandbox_id;
+            session
+        })
+        .collect();
+
+    let max_live = churn_attached_permits(&limiter, sessions);
+
+    assert!(
+        max_live <= CAP,
+        "{max_live} permits were live at once under a sandbox cap of {CAP}"
+    );
+    assert_eq!(limiter.active_total(), 0);
+    assert!(
+        limiter.by_sandbox.get(&sandbox_id).is_none(),
+        "a sandbox entry outlived every permit for its sandbox"
+    );
+    assert!(
+        limiter.by_org.get(&org_id).is_none(),
+        "an org entry outlived every permit for its org"
+    );
+}
 #[test]
 fn native_session_limiter_allows_one_terminal_or_process_attach() {
     let limiter = Arc::new(NativeSessionAttachLimiter::default());
