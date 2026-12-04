@@ -258,9 +258,7 @@ impl NewSnapshot {
     }
 
     /// Set the generation of the execution that captured the bytes, which
-    /// orders this capture against the sandbox's others. An earlier backup
-    /// of the same artifact that recorded one takes precedence (see
-    /// [`insert`]).
+    /// orders this capture against the sandbox's others.
     pub fn with_generation(mut self, generation: Option<ExecutionGeneration>) -> Self {
         self.generation = generation;
         self
@@ -960,41 +958,32 @@ pub async fn artifact_registered_by_another_attempt(
 }
 
 /// Whether `snapshot_id` is still the latest ready suspend attempt of
-/// `sandbox_id`, with a live storage location, and an unpinned restore won't
-/// refuse the sandbox's history as unordered. This is the proof an unpinned
+/// `sandbox_id`, with a live storage location. This is the proof an unpinned
 /// local cache needs: a ready backup of an older attempt cannot show which
-/// generation that cache contains, and an unordered history refuses to restore
-/// off its node.
+/// generation that cache contains.
 pub async fn is_latest_ready_suspend(
     executor: impl Executor<'_>,
     sandbox_id: SandboxId,
     snapshot_id: SnapshotId,
 ) -> Result<bool, CheckBackupError> {
-    static IS_LATEST: LazyLock<String> = LazyLock::new(|| {
-        let unordered = pplx_space_sandbox_portability::restore_order_unordered("sb");
-        sql!(format!(
-            "SELECT COALESCE((
-                 SELECT s.id = $2
-                    AND ssl.orphaned_at IS NULL
-                    AND (sb.current_local_artifact_id IS NOT NULL OR NOT {unordered})
-                 FROM snapshots s
-                 JOIN snapshot_storage_locations ssl ON ssl.snapshot_id = s.id
-                 JOIN sandboxes sb ON sb.id = s.sandbox_id
-                 WHERE s.sandbox_id = $1
-                   AND s.type = 'full'
-                   AND (s.artifact_origin IS NULL OR s.artifact_origin = 'suspend')
-                   AND s.state = 'ready'
-                 ORDER BY s.timestamp DESC, s.id DESC
-                 LIMIT 1
-             ), FALSE)"
-        ))
-    });
-    Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(IS_LATEST.as_str()))
-        .bind(sandbox_id)
-        .bind(snapshot_id)
-        .fetch_one(executor.into_sqlx())
-        .await
-        .map_err(DbError::from)?)
+    Ok(sqlx::query_scalar(sql!(
+        "SELECT COALESCE((
+             SELECT s.id = $2 AND ssl.orphaned_at IS NULL
+             FROM snapshots s
+             JOIN snapshot_storage_locations ssl ON ssl.snapshot_id = s.id
+             WHERE s.sandbox_id = $1
+               AND s.type = 'full'
+               AND (s.artifact_origin IS NULL OR s.artifact_origin = 'suspend')
+               AND s.state = 'ready'
+             ORDER BY s.timestamp DESC
+             LIMIT 1
+         ), FALSE)"
+    ))
+    .bind(sandbox_id)
+    .bind(snapshot_id)
+    .fetch_one(executor.into_sqlx())
+    .await
+    .map_err(DbError::from)?)
 }
 
 /// Up to `limit` snapshot ids greater than `after` (all ids when `None`), in
@@ -1286,20 +1275,14 @@ pub enum InsertOutcome {
     AlreadyRegistered,
 }
 
-/// Hash seed for serializing concurrent registrations of the same
-/// `(sandbox_id, local_artifact_id)` so capture generation inheritance and
-/// monotonic attempt timestamps cannot race.
-const CAPTURE_GENERATION_LOCK_SEED: i64 = 581_204_337;
-
 /// Insert one snapshot and its single durable storage location.
 ///
 /// The operation is idempotent for the same durable identity and exact URI,
 /// and reports which case it took so a caller can admit a new registration
 /// under conditions a replay doesn't have to meet again. Reusing the snapshot
-/// id for different content or a different location is a domain conflict. A
-/// new registration for an artifact that already recorded a capture generation
-/// inherits that generation. The caller owns the transaction so the two-table
-/// mutation cannot be committed partially.
+/// id for different content or a different location is a domain conflict. The
+/// caller owns the transaction so the two-table mutation cannot be committed
+/// partially.
 ///
 /// The caller must pass its open `READ COMMITTED` transaction; other isolation
 /// levels are rejected so lock-then-read route guards see committed stages/orphans.
@@ -1311,7 +1294,6 @@ where
     for<'a> &'a mut C: Executor<'a>,
 {
     let artifact = snapshot.artifact.as_ref();
-    let local_artifact_id = artifact.and_then(SnapshotArtifact::local_artifact_id);
     let execution = snapshot
         .execution_metadata
         .as_ref()
@@ -1322,34 +1304,14 @@ where
         .as_ref()
         .map(SnapshotContentHash::as_stored);
 
-    // Enforce READ COMMITTED and serialize per-artifact capture generation and
-    // per-snapshot staging/registration before writing rows.
+    // Enforce READ COMMITTED and serialize per-snapshot staging/registration before writing rows.
     let snapshot_id = snapshot.id;
     orphan_locations::require_read_committed(&mut *tx).await?;
-    if let Some(artifact_id) = local_artifact_id {
-        sqlx::query(sql!(
-            "SELECT pg_advisory_xact_lock(hashtextextended($1::text, $2))"
-        ))
-        .bind(artifact_id.as_uuid())
-        .bind(CAPTURE_GENERATION_LOCK_SEED)
-        .execute((&mut *tx).into_sqlx())
-        .await
-        .map_err(DbError::from)?;
-    }
     orphan_locations::lock_snapshot_stage(&mut *tx, snapshot_id).await?;
 
     // Keep the conflict target implicit: snapshots has both a primary key on
     // id and a unique constraint on (id, org_id), and concurrent idempotent
     // inserts may collide on either one.
-    //
-    // Probe `existing` (`snapshots`) before `parent` (`sandboxes FOR KEY SHARE`)
-    // so an idempotent replay never reverses `finalize_backup_attempt`'s
-    // `snapshots -> sandboxes` lock order (`40P01`). For new rows without an
-    // explicit caller timestamp, `FOR KEY SHARE` serializes behind an in-flight
-    // restore claim (`FOR UPDATE` on `sandboxes`), and `GREATEST(NOW(), ...)`
-    // stamps exact `NOW()` on first registrations while flooring retries and
-    // in-flight restores at `restoring.lifecycle_changed_at` and
-    // `prior_artifact.timestamp_floor`.
     let inserted_id: Option<Uuid> = sqlx::query_scalar(sql!(
         "INSERT INTO snapshots
              (id, sandbox_id, type, state, source_node_id, vcpu, memory_mib,
@@ -1357,62 +1319,10 @@ where
               local_artifact_id, artifact_kind, artifact_origin,
               artifact_snapshot_name, runtime, runtime_version, guest_os,
               guest_arch, state_format_name, state_format_version,
-              execution_metadata, generation, written_off_node, \"timestamp\")
-         SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11,
-                $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22,
-                COALESCE(
-                    (SELECT recorded.generation
-                       FROM snapshots recorded
-                      WHERE $12::UUID IS NOT NULL
-                        AND recorded.sandbox_id = $2
-                        AND recorded.local_artifact_id = $12
-                        AND recorded.artifact_kind = $13
-                        AND recorded.generation IS NOT NULL
-                      ORDER BY recorded.timestamp, recorded.id
-                      LIMIT 1),
-                    $23),
-                $24,
-                COALESCE(
-                    $25,
-                    CASE
-                        WHEN LOWER(TRIM(parent.lifecycle)) = 'restoring' THEN
-                            GREATEST(
-                                NOW(),
-                                COALESCE(parent.lifecycle_changed_at, NOW()),
-                                COALESCE(prior_artifact.timestamp_floor, '-infinity'::timestamptz)
-                            )
-                        ELSE GREATEST(
-                            NOW(),
-                            COALESCE(prior_artifact.timestamp_floor, '-infinity'::timestamptz)
-                        )
-                    END)
-           FROM (SELECT 1) AS one
-           LEFT JOIN (
-               SELECT id
-                 FROM snapshots
-                WHERE id = $1
-                  FOR KEY SHARE
-           ) AS existing ON TRUE
-           LEFT JOIN LATERAL (
-               SELECT lifecycle, lifecycle_changed_at
-                 FROM sandboxes
-                WHERE id = $2
-                  AND existing.id IS NULL
-                  AND $25::TIMESTAMPTZ IS NULL
-                  FOR KEY SHARE
-           ) AS parent ON existing.id IS NULL AND $25::TIMESTAMPTZ IS NULL
-           LEFT JOIN LATERAL (
-               SELECT MAX(prior.\"timestamp\") + INTERVAL '1 microsecond' AS timestamp_floor
-                 FROM snapshots prior
-                WHERE $12::UUID IS NOT NULL
-                  AND prior.sandbox_id = $2
-                  AND prior.type = $3
-                  AND prior.local_artifact_id = $12
-                  AND prior.artifact_kind IS NOT DISTINCT FROM $13
-                  AND existing.id IS NULL
-                  AND $25::TIMESTAMPTZ IS NULL
-           ) AS prior_artifact ON existing.id IS NULL AND $25::TIMESTAMPTZ IS NULL AND $12::UUID IS NOT NULL
-          WHERE existing.id IS NULL
+              execution_metadata, generation, written_off_node, timestamp)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11,
+                 $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24,
+                 COALESCE($25, NOW()))
          ON CONFLICT DO NOTHING
          RETURNING id"
     ))
@@ -1427,7 +1337,11 @@ where
     .bind(snapshot.template_id.as_ref().map(TemplateName::as_str))
     .bind(content_hash)
     .bind(snapshot.org_id)
-    .bind(local_artifact_id.map(LocalArtifactId::as_uuid))
+    .bind(
+        artifact
+            .and_then(SnapshotArtifact::local_artifact_id)
+            .map(LocalArtifactId::as_uuid),
+    )
     .bind(artifact.map(|artifact| artifact.kind().as_str()))
     .bind(artifact.map(|artifact| artifact.origin().as_str()))
     .bind(

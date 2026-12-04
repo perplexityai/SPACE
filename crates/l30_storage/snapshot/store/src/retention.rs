@@ -12,9 +12,7 @@ use std::time::Duration;
 
 use pplx_space_postgres_pool::{DbError, Executor};
 use pplx_space_sandbox_model::SandboxId;
-use pplx_space_sandbox_portability::{
-    snapshot_is_live_capture_restore_source, snapshot_is_live_restore_source,
-};
+use pplx_space_sandbox_portability::snapshot_is_live_restore_source;
 use pplx_space_snapshot_model::SnapshotId;
 use pplx_space_sql_locator::sql;
 use sqlx::FromRow;
@@ -49,8 +47,7 @@ pub async fn candidates(
     min_age: Option<Duration>,
 ) -> Result<Vec<Candidate>, DbError> {
     static CANDIDATES: LazyLock<String> = LazyLock::new(|| {
-        let legacy_restore_source = snapshot_is_live_restore_source("sb", "s");
-        let capture_restore_source = snapshot_is_live_capture_restore_source("sb", "s");
+        let restore_source = snapshot_is_live_restore_source("sb", "s");
         sql!(format!(
             "SELECT
                  s.id AS snapshot_id,
@@ -65,26 +62,15 @@ pub async fn candidates(
                  EXTRACT(EPOCH FROM (NOW() - s.timestamp))::BIGINT AS age_secs
              FROM (
                  SELECT id, sandbox_id, type, state, timestamp, local_artifact_id, artifact_kind,
-                        artifact_origin, generation
+                        artifact_origin
                    FROM snapshots
                   WHERE id >= $5::UUID AND id <= $6::UUID
                     AND id = ANY($3::UUID[])
-                  ORDER BY id ASC
                   OFFSET 0
              ) s
              JOIN LATERAL (
                  SELECT id, lifecycle, lifecycle_changed_at, placement_changed_at,
-                        current_local_artifact_id, current_local_artifact_kind,
-                        EXISTS (
-                            SELECT 1
-                              FROM snapshots tagged
-                             WHERE tagged.sandbox_id = s.sandbox_id
-                               AND tagged.type = 'full'
-                               AND (tagged.generation IS NOT NULL
-                                    OR tagged.local_artifact_id IS NOT NULL
-                                    OR tagged.artifact_origin IS NOT NULL)
-                             OFFSET 0
-                        ) AS has_capture_metadata
+                        current_local_artifact_id, current_local_artifact_kind
                    FROM sandboxes
                   WHERE id = s.sandbox_id
                   OFFSET 0
@@ -98,6 +84,7 @@ pub async fn candidates(
              WHERE s.state = 'ready'
                AND ($4::BIGINT IS NULL
                     OR s.timestamp < NOW() - make_interval(secs => $4::BIGINT))
+               AND NOT {restore_source}
                AND ((s.type = 'disk' AND s.artifact_origin = 'stop')
                     OR (s.type = 'full'
                         AND EXISTS (
@@ -117,11 +104,6 @@ pub async fn candidates(
                             OFFSET ($1 - 1)
                             LIMIT 1
                         )))
-               AND NOT CASE
-                   WHEN $1 >= 1 AND sb.lifecycle <> 'restoring' AND NOT sb.has_capture_metadata
-                       THEN {legacy_restore_source}
-                   ELSE {capture_restore_source}
-               END
              ORDER BY s.id ASC
              LIMIT $2",
         ))
@@ -263,7 +245,7 @@ where
     for<'a> &'a mut C: Executor<'a>,
 {
     static CLAIM_SAFETY: LazyLock<String> = LazyLock::new(|| {
-        let restore_source = snapshot_is_live_capture_restore_source("sb", "cur");
+        let restore_source = snapshot_is_live_restore_source("sb", "cur");
         sql!(format!(
             "SELECT ((cur.type = 'disk' AND cur.artifact_origin IS NOT DISTINCT FROM 'stop')
                      OR (cur.type = 'full'
