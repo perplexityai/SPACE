@@ -15,7 +15,8 @@
 //! binds the delivery's node ID, durably before it is acknowledged, and an
 //! assignment for any other node is refused after that. A record that can't
 //! be read leaves the store unavailable, refusing deliveries and launches
-//! until a delivery rereads it.
+//! until a delivery rereads it. A reread replaces any armed pass with a fresh
+//! one of the record, or none without one.
 //!
 //! An uncertain result, such as an inconclusive readback, a job that ended
 //! without a result or a store that can't confirm it, is only its slot's: the
@@ -565,11 +566,16 @@ impl FirewallSync {
         }
     }
 
-    /// Arms the record's pass, if it can be read.
+    /// Replaces any armed pass with a fresh one of the record, if it can be
+    /// read: a reread record may not be the one armed.
     fn arm_recorded(&self) {
-        if let Ok(Some(recorded)) = self.assignments.current() {
-            self.wanted
-                .send_if_modified(|wanted| arm(wanted, recorded.node_id, recorded.generation));
+        if let Ok(recorded) = self.assignments.current() {
+            self.wanted.send_modify(|wanted| {
+                *wanted = None;
+                if let Some(recorded) = recorded {
+                    arm(wanted, recorded.node_id, recorded.generation);
+                }
+            });
         }
     }
 
@@ -581,7 +587,8 @@ impl FirewallSync {
 
     fn update(&self, generation: u64, edit: impl FnOnce(&mut Wanted)) {
         self.wanted.send_if_modified(|wanted| match wanted {
-            Some(wanted) if wanted.generation == generation => {
+            // Unclaimed, it is a fresh pass armed after this run claimed its own.
+            Some(wanted) if wanted.generation == generation && wanted.claimed => {
                 edit(wanted);
                 true
             }

@@ -12,12 +12,13 @@ use tokio::sync::oneshot;
 use tonic::{Code, Request, Response};
 
 use super::*;
+use crate::firewall::assignment::tests::make_unavailable;
 use crate::firewall::rules::install::InstallOutcome;
 use crate::proto::{FirewallRulesAssignment, FirewallRulesCensus, FirewallRulesSlotOutcome};
 use crate::service::tests::service_tests::service_for_unit_tests;
 use crate::slot_pool::firewall_rules::tests::{
-    BOUND, FakeHost, Fault, Hook, NODE, bounded, busy, document, fake_nft, heal, hook, installed,
-    poison, set_slot,
+    BOUND, FakeHost, Fault, Hook, NODE, bounded, busy, document, fake_nft, heal, hold_store, hook,
+    installed, poison, set_slot,
 };
 use crate::slot_pool::{
     NamespaceIdentity, NetworkPoolConfig, NotRun, SlotFirewallAttempt, SlotState, SlotStoreError,
@@ -412,6 +413,58 @@ async fn an_unreadable_record_refuses_deliveries_until_reread() {
     std::fs::remove_file(&path).unwrap();
     let accepted = sync(&service, delivery(12)).await.unwrap();
     assert_eq!(accepted.accepted_generation, Some(12));
+}
+
+// Catches a reopened store that keeps the lost record's pass, or lets that
+// pass's run fill in the fresh one, so none reaches an older generation or
+// another node's, in an emptied record or a replaced one.
+#[tokio::test]
+async fn a_reopened_record_runs_its_own_pass() {
+    let other = NodeId::from_uuid(Uuid::from_u128(2));
+    // Whether the delivery that reopens the store replays its record or
+    // follows an emptied one.
+    let cases = [
+        (false, NODE, 11),
+        (false, other, 12),
+        (true, NODE, 11),
+        (true, other, 12),
+    ];
+    for (replaced, node, generation) in cases {
+        let leased = [SlotState::Leased; 2];
+        let bound = bind_slots(BoundSlots::All, None, Some(12), WAIT, &leased).await;
+        let binding = bound.service.firewall_sync.clone().unwrap();
+        // A redelivered 12's run then lists, held on the pool's store lock.
+        let release = hold_store(&bound.service.pool);
+        sync(&bound.service, delivery(12)).await.unwrap();
+        let mut wanted = binding.wanted.subscribe();
+        bounded(wanted.wait_for(|wanted| wanted.as_ref().is_some_and(|w| w.claimed)))
+            .await
+            .unwrap();
+        make_unavailable(&binding.assignments);
+        std::fs::remove_file(&bound.path).unwrap();
+        let document = document(generation);
+        if replaced {
+            let incoming = IncomingAssignment {
+                node_id: node,
+                ..incoming(generation, &document)
+            };
+            let store = FirewallAssignments::open(&bound.path).unwrap();
+            store.accept(node, incoming).unwrap();
+        }
+        let request = SyncFirewallRulesRequest {
+            node_id: node.to_string(),
+            ..delivery(generation)
+        };
+        sync(&bound.service, request).await.unwrap();
+        drop(release);
+        let matched = Some(Outcome::Matched);
+        let swept = passed(&bound.service, generation).await.unwrap();
+        assert_eq!(
+            swept,
+            [(0, matched), (1, matched)],
+            "{replaced} {node} {generation}"
+        );
+    }
 }
 
 // Catches a restart that leaves the bound slot on older rules until a

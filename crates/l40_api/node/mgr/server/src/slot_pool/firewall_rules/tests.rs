@@ -241,6 +241,19 @@ fn unwind_lease(conn: &Connection, row: &slots::SlotRow, now: u64) {
     wrote("finish reset", reset.unwrap());
 }
 
+/// Holds the pool's store lock until the returned sender sends or drops.
+pub(crate) fn hold_store(pool: &Arc<NetworkPool>) -> std::sync::mpsc::Sender<()> {
+    let (pool, (held, holding)) = (pool.clone(), std::sync::mpsc::channel());
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        let _db = pool.db.lock().unwrap();
+        let _ = held.send(());
+        let _ = released.recv_timeout(BOUND);
+    });
+    holding.recv_timeout(BOUND).unwrap();
+    release
+}
+
 /// Holds the slot as other work would, until dropped.
 pub(crate) fn busy(pool: &Arc<NetworkPool>, slot_id: u32) -> impl Send {
     SlotGuard::try_acquire(pool, slot_id).unwrap()
