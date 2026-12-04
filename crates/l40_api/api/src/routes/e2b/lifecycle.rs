@@ -114,29 +114,26 @@ pub(super) fn e2b_policy_for_resume_update(
         return None;
     }
     let current_config = e2b_lifecycle_config_from_policy(current_policy);
-    let updated_policy = e2b_auto_lifecycle_policy(
-        timeout_secs
+    let updated_policy = crate::e2b::E2bLifecycleConfig {
+        timeout_secs: timeout_secs
             .or(current_config.map(|config| config.timeout_secs))
             .unwrap_or(ECW_RESPONSE_DEFAULT_TIMEOUT_SECS),
-        auto_pause
+        auto_pause: auto_pause
             .or(current_config.map(|config| config.auto_pause))
             .unwrap_or(false),
-        current_config
+        auto_resume: current_config
             .map(|config| config.auto_resume)
             .unwrap_or(false),
-    );
+        delete_after_secs: current_config.and_then(|config| config.delete_after_secs),
+    }
+    .policy();
     (updated_policy != *current_policy).then_some(updated_policy)
 }
 
 pub(super) fn e2b_policy_for_refresh(
     current_policy: &AutoLifecyclePolicy,
 ) -> Option<AutoLifecyclePolicy> {
-    let config = e2b_lifecycle_config_from_policy(current_policy)?;
-    Some(e2b_auto_lifecycle_policy(
-        config.timeout_secs,
-        config.auto_pause,
-        config.auto_resume,
-    ))
+    e2b_lifecycle_config_from_policy(current_policy).map(|config| config.policy())
 }
 
 fn touch_observed_at_now() -> Result<prost_types::Timestamp, E2bApiError> {

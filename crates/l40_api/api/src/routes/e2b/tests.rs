@@ -3222,6 +3222,18 @@ fn e2b_resume_honors_timeout_and_auto_pause() {
 }
 
 #[test]
+fn e2b_resume_and_refresh_keep_trailing_delete_stage() {
+    let current = crate::e2b::access_idle_policy_with_delete(45, true, true, Some(3_600));
+    let resumed = e2b_policy_for_resume_update(&current, Some(120), None)
+        .expect("timeout should update policy");
+    assert_eq!(
+        resumed,
+        crate::e2b::access_idle_policy_with_delete(120, true, true, Some(3_600))
+    );
+    assert_eq!(e2b_policy_for_refresh(&current), Some(current));
+}
+
+#[test]
 fn e2b_timeout_update_preserves_e2b_pause_resume_flags() {
     let policy = e2b_auto_lifecycle_policy(45, true, true);
     let updated = crate::e2b::policy_for_timeout_update(&policy, 120);
@@ -6851,7 +6863,7 @@ async fn template_build_rejects_another_orgs_inputs(
 #[tokio::test]
 async fn unsupported_connect_policy_and_local_reset_remain_terminal_preconditions() {
     for message in [
-        "connect requires a single AccessIdle stage",
+        "connect requires an AccessIdle stage, optionally followed by Delete",
         "local lifecycle policy overrides cluster timeout",
     ] {
         let response = super::controller_error(crate::controllers::ControllerError::from(

@@ -797,23 +797,32 @@ fn effective_stage_deadline(
     }
 }
 
-/// Extend only the supported single-stage access policy; ordinary activity
-/// remains truthful and explicit policy replacement can independently reset it.
+/// Extend only a single access-idle stage, optionally followed by an
+/// access-idle Delete stage after a Suspend. The floor applies to every
+/// access-idle deadline, so it can only move the delete stage later.
+/// Ordinary activity remains truthful and explicit policy replacement can
+/// independently reset it.
 pub fn extend_access_deadline(
     state: &mut AutoLifecycleRuntimeState,
     policy: &AutoLifecyclePolicy,
     minimum: u64,
 ) -> Result<bool, Status> {
-    let [stage] = policy.stages.as_slice() else {
-        return Err(Status::failed_precondition(
-            "connect requires a single AccessIdle stage",
-        ));
+    let stage = match policy.stages.as_slice() {
+        [stage] if stage.condition_set == ACCESS_IDLE_CONDITION_SET => stage,
+        [stage, delete]
+            if stage.condition_set == ACCESS_IDLE_CONDITION_SET
+                && delete.condition_set == ACCESS_IDLE_CONDITION_SET
+                && stage.action == AutoLifecycleIdleAction::Suspend
+                && delete.action == AutoLifecycleIdleAction::Delete =>
+        {
+            stage
+        }
+        _ => {
+            return Err(Status::failed_precondition(
+                "connect requires an AccessIdle stage, optionally followed by Delete",
+            ));
+        }
     };
-    if stage.condition_set != ACCESS_IDLE_CONDITION_SET {
-        return Err(Status::failed_precondition(
-            "connect requires a single AccessIdle stage",
-        ));
-    }
     let condition = state
         .conditions
         .get(&ACCESS_IDLE_CONDITION_SET)
