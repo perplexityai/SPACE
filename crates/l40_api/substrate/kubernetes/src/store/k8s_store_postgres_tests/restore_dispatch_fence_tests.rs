@@ -35,6 +35,8 @@ async fn owner_claims_restore_and_execution(
                 SandboxActivationAttemptId::new(),
                 SandboxTransitionTargetState::Started,
             )),
+            None,
+            None,
         )
         .await?;
     Ok(token)
@@ -438,6 +440,8 @@ pub(super) async fn an_owners_rollback_before_its_wake_lets_the_next_claim_take_
                 SandboxActivationAttemptId::new(),
                 SandboxTransitionTargetState::Started,
             )),
+            None,
+            None,
         )
         .await?;
     assert!(

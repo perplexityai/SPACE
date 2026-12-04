@@ -21,11 +21,13 @@ use pplx_space_sandbox_test_fixtures::{insert_running_k8s_execution, insert_unpl
 
 mod activating_client;
 pub(super) mod environment_placement;
+mod leftover_upgrade_pod;
 mod native_pod_failover;
 mod node_instance;
 mod runtime_upgrade_dispatch;
 mod runtime_upgrade_fixture;
 mod slot_headroom;
+pub(super) mod stopped_runtime_upgrade;
 mod stopped_start_stale_pod;
 mod substrate_scope;
 
@@ -680,10 +682,10 @@ mod kubernetes_tests {
             nodes,
         );
 
-        assert!(substrate.started_recovery_source_node_available("healthy"));
+        assert!(substrate.local_source_node_available("healthy"));
         for unavailable in ["blocked", "wrong-selector", "full"] {
             assert!(
-                !substrate.started_recovery_source_node_available(unavailable),
+                !substrate.local_source_node_available(unavailable),
                 "{unavailable} must not receive a direct nodeName restore"
             );
         }
@@ -4991,6 +4993,8 @@ mod kubernetes_tests {
                     pplx_space_sandbox_model::SandboxActivationAttemptId::new(),
                     SandboxTransitionTargetState::Started,
                 )),
+                None,
+                None,
             )
             .await?;
         sqlx::query(sql!(
@@ -13015,6 +13019,7 @@ mod kubernetes_tests {
                 activation_attempt_id: Some(operation),
                 route_activation_id: selected,
                 activating_client_id: None,
+                records_stopped_runtime_upgrade: false,
             };
             let action = activation_wake_action(
                 &execution,
@@ -13052,6 +13057,7 @@ mod kubernetes_tests {
             activation_attempt_id: None,
             route_activation_id,
             activating_client_id: None,
+            records_stopped_runtime_upgrade: false,
         };
         assert!(matches!(
             activation_wake_action(

@@ -54,9 +54,14 @@ pub(super) use runtime_attribution::attribution_update;
 mod restore_dispatch_fence;
 mod runtime_upgrade;
 mod started_recovery;
+mod stopped_evacuation;
 mod suspend;
 
+pub(super) use activation_fence::{
+    RecordedRuntimeUpgrade, StoppedRuntimeUpgradeClaim, StoppedUpgradeRecord,
+};
 pub(super) use restore_source::RestoreSnapshotChoice;
+pub use stopped_evacuation::{LeftoverStoppedUpgrade, StoppedEvacuationOpening};
 
 #[derive(Clone)]
 pub(super) struct K8sStore {
@@ -358,6 +363,8 @@ pub(super) struct ActiveExecutionStatusRow {
     pub(super) route_activation_id: Option<SandboxActivationAttemptId>,
     /// The sandbox's record of whose activation created its runtime.
     pub(super) activating_client_id: Option<pplx_space_accounts::ClientId>,
+    /// Whether this execution records a stay-stopped runtime upgrade.
+    pub(super) records_stopped_runtime_upgrade: bool,
 }
 
 impl TryFrom<pplx_space_sandbox_store::k8s_executions::ActiveExecutionStatus>
@@ -389,6 +396,7 @@ impl TryFrom<pplx_space_sandbox_store::k8s_executions::ActiveExecutionStatus>
             activation_attempt_id: status.activation_attempt_id,
             route_activation_id: status.route_activation_id,
             activating_client_id: status.activating_client_id,
+            records_stopped_runtime_upgrade: status.records_stopped_runtime_upgrade,
         })
     }
 }
