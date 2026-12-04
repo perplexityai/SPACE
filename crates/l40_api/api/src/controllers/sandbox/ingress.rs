@@ -11,6 +11,7 @@ use pplx_space_auto_lifecycle::AutoLifecyclePolicy;
 use pplx_space_node_api_client::activation::IngressActivation;
 use pplx_space_node_api_client::proto::ImplicitWakeActivity;
 use pplx_space_postgres_pool::Db;
+use pplx_space_sandbox_lifecycle::implicit_wake::ImplicitWakeQueue;
 use pplx_space_sandbox_model::{SandboxId, SandboxLifecycle};
 use pplx_space_substrate::fetch_sandbox;
 use std::{sync::Arc, time::Duration};
@@ -26,9 +27,9 @@ struct Activator {
 struct StoredAccess {
     db: Db,
     controller: SandboxController,
-    /// Runs a wake it queues in this process when offered; `None` leaves
-    /// every wake queued for the dispatcher.
-    inline: Option<crate::inline_operations::InlineLifecycle>,
+    /// Queues, or joins, the wake a session waits for, for the sandbox row
+    /// read here.
+    wakes: Arc<dyn ImplicitWakeQueue>,
 }
 
 #[derive(Clone, Copy)]
@@ -105,7 +106,7 @@ impl ActivationOwners {
 pub(crate) fn ingress_activation(
     db: impl Into<Db>,
     controller: SandboxController,
-    inline: crate::inline_operations::InlineLifecycle,
+    wakes: Arc<dyn ImplicitWakeQueue>,
     tasks: TaskTracker,
     shutdown: CancellationToken,
 ) -> Arc<dyn IngressActivation> {
@@ -113,7 +114,7 @@ pub(crate) fn ingress_activation(
         backend: Arc::new(StoredAccess {
             db: db.into(),
             controller,
-            inline: Some(inline),
+            wakes,
         }),
         owners: ActivationOwners {
             tasks,
@@ -136,17 +137,12 @@ impl AccessBackend for StoredAccess {
         else {
             return Ok(false);
         };
-        crate::routes::public::sessions::queue_implicit_wake(
-            &self.db,
-            self.inline.as_ref(),
-            &sandbox,
-            activity,
-            crate::public_sandbox_operations::implicit_wake_activity_enabled(),
-        )
-        .await
-        .map_err(|error| {
-            Status::unavailable(format!("could not queue the command wake: {error:?}"))
-        })
+        self.wakes
+            .queue_implicit_wake(&sandbox, activity)
+            .await
+            .map_err(|error| {
+                Status::unavailable(format!("could not queue the command wake: {error:?}"))
+            })
     }
     async fn observe(&self, id: SandboxId) -> Result<Observation, Status> {
         let sandbox = fetch_sandbox(&self.db, id)

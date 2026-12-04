@@ -6,6 +6,8 @@
 //! - [`user_admission`]: user lifecycle admission, with its record of
 //!   admissions behind the `test-support` feature;
 //! - [`drain_gate`]: the node-drain gates;
+//! - [`implicit_wake`]: the queue guest access hands a waiting session's
+//!   implicit wake to, which the api implements;
 //! - [`stamps`]: the best-effort lifecycle stamps an action writes after its
 //!   substrate call;
 //! - [`reconnect`]: reconnect classification, the activation options and
@@ -31,6 +33,7 @@ use std::time::Duration;
 
 pub mod action;
 pub mod drain_gate;
+pub mod implicit_wake;
 pub mod metrics;
 pub mod reconcile_queue;
 pub mod reconnect;
