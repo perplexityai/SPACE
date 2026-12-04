@@ -77,19 +77,6 @@ async fn worker_selection_reads_only_direct_nodes() -> TestResult {
         "pull-on-create candidates"
     );
 
-    let pooled = fixture
-        .substrate
-        .pooled_worker_candidates("seed", Some("hash-seed"), "fc")
-        .await?;
-    assert_eq!(
-        pooled
-            .iter()
-            .map(|candidate| candidate.id)
-            .collect::<HashSet<_>>(),
-        only_direct,
-        "pool candidates"
-    );
-
     // With every heartbeat stale, create falls back to the last-known
     // inventory statement.
     sqlx::query(sql!(

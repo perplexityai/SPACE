@@ -18,8 +18,6 @@ metric_vocabulary!(
         LastKnownCreate => "last_known_create",
         /// A create that pulls the template onto the node.
         PullCreate => "pull_create",
-        /// A warm-pool member to adopt.
-        PoolAdoption => "pool_adoption",
         /// A restore on the node holding the sandbox's local state.
         RestoreSource => "restore_source",
         /// A restore from durable storage on another node.

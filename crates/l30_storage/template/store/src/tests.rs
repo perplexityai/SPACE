@@ -8,9 +8,7 @@ use pplx_space_test_env::TestResult;
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use super::{
-    base_snapshot_policies, build_jobs, pool_policies, publication_grants, release_tags, templates,
-};
+use super::{base_snapshot_policies, build_jobs, publication_grants, release_tags, templates};
 
 fn seed_org() -> OrgId {
     OrgId::from_uuid(SEED_ORG_ID)
@@ -391,13 +389,6 @@ async fn tag_and_policy_deletes_reach_only_their_template_or_release() -> TestRe
 
     for template in ["kept", "dropped"] {
         sqlx::query(
-            "INSERT INTO template_pool_policies (template, target_count, boot_mode)
-             VALUES ($1, 2, 'cold')",
-        )
-        .bind(template)
-        .execute(&db.pool)
-        .await?;
-        sqlx::query(
             "INSERT INTO template_base_snapshot_policies (template, ensure_base_snapshot)
              VALUES ($1, TRUE)",
         )
@@ -414,14 +405,8 @@ async fn tag_and_policy_deletes_reach_only_their_template_or_release() -> TestRe
         .await?;
     }
     let dropped_name = name("dropped");
-    pool_policies::delete(&db.pool, &dropped_name).await?;
     base_snapshot_policies::delete(&db.pool, &dropped_name).await?;
     super::default_auto_lifecycle_policies::delete(&db.pool, &dropped_name).await?;
-    assert!(pool_policies::get(&db.pool, &dropped_name).await?.is_none());
-    let pool = pool_policies::get(&db.pool, &name("kept"))
-        .await?
-        .expect("the kept pool policy");
-    assert_eq!((pool.target_count, pool.boot_mode.as_str()), (2, "cold"));
     assert!(
         base_snapshot_policies::get_present(&db.pool, &dropped_name)
             .await?
@@ -1032,8 +1017,6 @@ async fn update_route_writes_leave_a_template_that_is_not_present() -> TestResul
         !super::default_auto_lifecycle_policies::upsert_if_present(&db.pool, &retiring, &lifecycle)
             .await?
     );
-    assert!(pool_policies::upsert_if_present(&db.pool, &live, 2, "cold").await?);
-    assert!(!pool_policies::upsert_if_present(&db.pool, &retiring, 2, "cold").await?);
     let snapshot = base_snapshot_policies::upsert_if_present(&db.pool, &live, true, 2, 512)
         .await?
         .expect("a present template's policy");
@@ -1048,7 +1031,6 @@ async fn update_route_writes_leave_a_template_that_is_not_present() -> TestResul
     );
     let policies_of_retiring: i64 = sqlx::query_scalar(
         "SELECT (SELECT COUNT(*) FROM template_default_auto_lifecycle_policies WHERE template = $1)
-              + (SELECT COUNT(*) FROM template_pool_policies WHERE template = $1)
               + (SELECT COUNT(*) FROM template_base_snapshot_policies WHERE template = $1)",
     )
     .bind("retiring")

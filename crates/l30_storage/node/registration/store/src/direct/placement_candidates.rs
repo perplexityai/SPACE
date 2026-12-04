@@ -1,7 +1,7 @@
 //! The Direct substrate's placement reads: the live, registered Direct
-//! workers (`nodes` joined to a live `node_direct` row) a create or a pooled
-//! claim may be placed on, each with what the environment gate would refuse
-//! it for, and how many workers a start could place on.
+//! workers (`nodes` joined to a live `node_direct` row) a create may be
+//! placed on, each with what the environment gate would refuse it for, and
+//! how many workers a start could place on.
 //!
 //! Each candidate statement also joins `node_status_snapshots`
 //! (`pplx-space-node-status-store`'s) and the template inventory and runtime
@@ -32,19 +32,6 @@ use sqlx::FromRow;
 pub struct GatedCandidateRow {
     pub id: NodeId,
     pub node_api_endpoint: String,
-    pub environment_refusal: Option<String>,
-}
-
-/// A worker whose warm pool a pooled claim may draw on, with the build its
-/// inventory row reports and, as [`GatedCandidateRow::environment_refusal`],
-/// what the environment gate would refuse it for.
-#[derive(Debug, Clone, PartialEq, Eq, FromRow)]
-pub struct PooledCandidateRow {
-    pub id: NodeId,
-    pub node_api_endpoint: String,
-    pub content_hash: String,
-    pub vcpu: Option<i32>,
-    pub memory_mib: Option<i32>,
     pub environment_refusal: Option<String>,
 }
 
@@ -611,153 +598,6 @@ pub async fn pull_on_create_worker_candidates(
         .bind(binds.refuse)
         .bind(binds.template)
         .bind(binds.content_hash)
-        .bind(binds.release_environment)
-        .bind(binds.release_kernel_digest)
-        .bind(binds.catalog.environment_refs)
-        .bind(binds.catalog.runtime_digests)
-        .bind(binds.catalog.stock_kernel_digests)
-        .bind(binds.catalog.allows_pinned_kernels)
-        .fetch_all(executor.into_sqlx())
-        .await?,
-    )
-}
-
-/// What [`pooled_worker_candidates`] binds.
-#[derive(Debug, Clone, Copy)]
-pub struct PooledCandidateBinds<'a> {
-    /// `$1`: the template.
-    pub template: &'a str,
-    /// `$2`: the build's content hash, or `None` for any build.
-    pub content_hash: Option<&'a str>,
-    /// `$3`: the runtime.
-    pub runtime: &'a str,
-    /// `$4`: the substrate whose nodes are read.
-    pub managed_by: SubstrateKind,
-    /// `$5`: whether the environment gate refuses.
-    pub refuse: bool,
-    /// `$6`: the release's environment, for an inventory row that names none.
-    pub release_environment: Option<&'a str>,
-    /// `$7`: the release's guest kernel digest, when the row records no
-    /// `sha256:` kernel digest in `node_template_components`.
-    pub release_kernel_digest: Option<&'a str>,
-    /// `$8..=$11`: compiled environment metadata.
-    pub catalog: EnvironmentCatalogBinds<'a>,
-}
-
-/// The workers with a fresh, `ready` snapshot whose warm pool of the build
-/// has a current member, fullest pool first. With the gate refusing, only
-/// those it doesn't refuse.
-pub async fn pooled_worker_candidates(
-    executor: impl Executor<'_>,
-    binds: PooledCandidateBinds<'_>,
-) -> Result<Vec<PooledCandidateRow>, DbError> {
-    static POOLED_WORKER_CANDIDATES: LazyLock<String> = LazyLock::new(|| {
-        format!(
-            "SELECT n.id, nd.node_api_endpoint, nti.content_hash, nti.vcpu, nti.memory_mib,
-                    environment_gate.refusal AS environment_refusal
-             FROM nodes n
-             JOIN node_direct nd ON nd.node_id = n.id
-             JOIN node_status_snapshots nss ON nss.node_id = n.id
-             JOIN node_template_inventory nti ON nti.node_id = n.id
-             CROSS JOIN LATERAL (
-                 SELECT COALESCE(nti.execution_metadata->>'environment', $6::TEXT) AS environment
-             ) bound_env
-             LEFT JOIN runtime_environments re ON re.environment_ref = bound_env.environment
-             LEFT JOIN LATERAL (
-                 SELECT entry.runtime_digest, entry.stock_kernel_digest, entry.allows_pinned_kernel
-                 FROM unnest($8::text[], $9::text[], $10::text[], $11::bool[])
-                      AS entry(environment_ref, runtime_digest, stock_kernel_digest, allows_pinned_kernel)
-                 WHERE entry.environment_ref = bound_env.environment
-                 LIMIT 1
-             ) catalog_env ON TRUE
-             LEFT JOIN LATERAL (
-                 {pinned_kernel}
-             ) pinned_kernel ON COALESCE(catalog_env.allows_pinned_kernel, FALSE)
-             CROSS JOIN LATERAL (
-                 {environment_gate}
-             ) environment_gate
-             WHERE n.managed_by = $4
-               AND n.role = 'worker'
-               AND nd.deleted_at IS NULL
-               AND COALESCE(n.state, 'registered') = 'registered'
-               AND nss.reachable IS TRUE
-               AND nss.stale_after > NOW()
-               AND nss.scheduling_status = 'ready'
-               AND (($5::BOOLEAN IS TRUE AND bound_env.environment IS NOT NULL)
-                    OR $3 = 'fc' OR (
-                    nss.reachable IS TRUE
-                    AND nss.scheduling_status = 'ready'
-                    AND nss.stale_after > NOW()
-                    AND nss.execution_inventory_status = 'complete'
-                    AND nss.execution_inventory_received_at + (nss.stale_after - nss.observed_at) > NOW()
-                    AND EXISTS (
-                        SELECT 1 FROM node_runtime_guests guest
-                        WHERE guest.node_id = n.id
-                          AND guest.runtime = $3
-                          AND guest.guest_os = nti.guest_os
-                          AND guest.guest_arch = nti.arch
-                    )
-               ))
-               AND nti.template_name = $1
-               AND ($2::TEXT IS NULL OR nti.content_hash = $2)
-               AND (($3 = 'fc' AND nti.runtime IS NULL) OR nti.runtime = $3)
-               AND (
-                    ($5::BOOLEAN IS TRUE AND bound_env.environment IS NOT NULL)
-                    OR ($3 = 'fc' AND NOT EXISTS (
-                        SELECT 1 FROM node_runtime_installations inventory WHERE inventory.node_id = n.id
-                    ))
-                    OR EXISTS (
-                        SELECT 1 FROM node_runtime_installations runtime
-                        WHERE runtime.node_id = n.id AND runtime.runtime = $3
-                    )
-               )
-               AND NOT EXISTS (
-                    SELECT 1
-                    FROM node_template_components requested
-                    WHERE requested.node_id = nti.node_id
-                      -- On, environment_gate handles bound stock kernels via
-                      -- usable_environment_refs and pinned custom guest kernels
-                      -- via node_artifact_components.
-                      AND {bound_kernel_exempt}
-                      AND requested.template_name = nti.template_name
-                      AND requested.content_hash = nti.content_hash
-                      AND NOT EXISTS (
-                          SELECT 1
-                          FROM node_artifact_components installed
-                          WHERE installed.node_id = n.id
-                            AND installed.kind = requested.kind
-                            AND installed.role_key = requested.role_key
-                            AND (
-                                (requested.digest IS NOT NULL AND installed.digest = requested.digest)
-                                OR (
-                                    requested.digest IS NULL
-                                    AND (requested.version IS NULL OR installed.version = requested.version)
-                                    AND (requested.format IS NULL OR installed.format = requested.format)
-                                )
-                            )
-                      )
-               )
-               AND nti.pool_current > 0
-               AND ($5::BOOLEAN IS FALSE OR environment_gate.refusal IS NULL)
-             ORDER BY nti.pool_current DESC, random()",
-            pinned_kernel = nti_pinned_kernel_sql("$2", "$6", "$7"),
-            environment_gate = environment_gate_sql(
-                &environment_refusal("nss", "bound_env.environment"),
-                "$8",
-                "$9",
-            ),
-            bound_kernel_exempt = bound_kernel_exempt_sql("$5"),
-        )
-    });
-    Ok(
-        sqlx::query_as::<_, PooledCandidateRow>(sqlx::AssertSqlSafe(sql!(
-            POOLED_WORKER_CANDIDATES.as_str()
-        )))
-        .bind(binds.template)
-        .bind(binds.content_hash)
-        .bind(binds.runtime)
-        .bind(binds.managed_by)
-        .bind(binds.refuse)
         .bind(binds.release_environment)
         .bind(binds.release_kernel_digest)
         .bind(binds.catalog.environment_refs)

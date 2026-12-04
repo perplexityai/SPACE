@@ -128,11 +128,6 @@ async fn on_replaces_the_component_check_for_bound_work() -> TestResult {
                 BTreeSet::new(),
                 "{template}: {gate} keeps the component check"
             );
-            assert_eq!(
-                pooled(&gated(&fixture, gate), template).await?,
-                BTreeSet::new(),
-                "{template} pool: {gate} keeps the component check"
-            );
         }
     }
     let on = gated(&fixture, On);
@@ -141,13 +136,11 @@ async fn on_replaces_the_component_check_for_bound_work() -> TestResult {
         BTreeSet::from([node]),
         "evidence listing E1 stands in for the component check"
     );
-    assert_eq!(pooled(&on, BOUND_E1).await?, BTreeSet::from([node]));
     assert_eq!(
         cached_create(&on, UNBOUND, CreateBootMode::Cold).await?,
         BTreeSet::new(),
         "unbound work keeps the component check"
     );
-    assert_eq!(pooled(&on, UNBOUND).await?, BTreeSet::new());
 
     // Without the ready node, only the last-known fallback can place it.
     forget_templates(&fixture.pool, node).await?;
@@ -163,8 +156,8 @@ async fn on_replaces_the_component_check_for_bound_work() -> TestResult {
 
     // Mixed-version safety: when a newer worker certifies an environment (`E1`
     // here isn't in the compiled catalog) and publishes its managed stock
-    // kernel with a SHA-256 digest in `node_template_components` only, cached,
-    // pooled, and last-known placement still rely on `usable_environment_refs`.
+    // kernel with a SHA-256 digest in `node_template_components` only, cached
+    // and last-known placement still rely on `usable_environment_refs`.
     publish_template_builds(
         &fixture.pool,
         node,
@@ -192,7 +185,6 @@ async fn on_replaces_the_component_check_for_bound_work() -> TestResult {
         cached_create(&on, BOUND_E1, CreateBootMode::Cold).await?,
         BTreeSet::from([node]),
     );
-    assert_eq!(pooled(&on, BOUND_E1).await?, BTreeSet::from([node]));
     forget_templates(&fixture.pool, node).await?;
     assert_eq!(
         cached_create(&on, BOUND_E1, CreateBootMode::Cold).await?,
@@ -262,19 +254,6 @@ async fn cached_for(
     }
 }
 
-async fn pooled_for(
-    substrate: &DirectSubstrate,
-    template: &str,
-    runtime: &str,
-) -> TestResult<BTreeSet<NodeId>> {
-    Ok(substrate
-        .pooled_worker_candidates(template, Some(HASH), runtime)
-        .await?
-        .into_iter()
-        .map(|candidate| candidate.id)
-        .collect())
-}
-
 async fn pull_for(
     substrate: &DirectSubstrate,
     template: &str,
@@ -327,11 +306,6 @@ async fn on_replaces_the_runtime_and_guest_projections_for_bound_work() -> TestR
                     "{missing:?} {template}: {gate} keeps the projection check"
                 );
                 assert_eq!(
-                    pooled_for(&gated(&fixture, gate), template, runtime).await?,
-                    BTreeSet::new(),
-                    "{missing:?} {template} pool: {gate} keeps the projection check"
-                );
-                assert_eq!(
                     pull_for(&gated(&fixture, gate), template, runtime).await?,
                     BTreeSet::new(),
                     "{missing:?} {template} pull: {gate} keeps the projection check"
@@ -345,19 +319,9 @@ async fn on_replaces_the_runtime_and_guest_projections_for_bound_work() -> TestR
             "{missing:?}: evidence listing E1 stands in for the projection"
         );
         assert_eq!(
-            pooled_for(&on, BOUND_E1, runtime).await?,
-            BTreeSet::from([node]),
-            "{missing:?} pool"
-        );
-        assert_eq!(
             cached_for(&on, UNBOUND, runtime).await?,
             BTreeSet::new(),
             "{missing:?}: unbound work keeps the projection check"
-        );
-        assert_eq!(
-            pooled_for(&on, UNBOUND, runtime).await?,
-            BTreeSet::new(),
-            "{missing:?} unbound pool"
         );
         assert_eq!(
             pull_for(&on, BOUND_E1, runtime).await?,
@@ -426,11 +390,6 @@ async fn on_keeps_the_check_for_a_missing_component_other_than_the_kernel() -> T
             cached_create(&gated(&fixture, gate), BOUND_E1, CreateBootMode::Cold).await?,
             BTreeSet::new(),
             "{gate}: a missing rootfs excludes the ready node and the fallback's"
-        );
-        assert_eq!(
-            pooled(&gated(&fixture, gate), BOUND_E1).await?,
-            BTreeSet::new(),
-            "{gate}: pool"
         );
     }
     Ok(())
@@ -703,7 +662,6 @@ async fn on_keeps_the_kernel_check_for_a_pinned_custom_guest_kernel() -> TestRes
             cached_create(&on, template, CreateBootMode::Cold).await?,
             expected
         );
-        assert_eq!(pooled(&on, template).await?, expected);
         assert_eq!(pull_create(&on, template).await?, expected);
     }
 
@@ -714,7 +672,6 @@ async fn on_keeps_the_kernel_check_for_a_pinned_custom_guest_kernel() -> TestRes
             cached_create(&substrate, "custom-e1", CreateBootMode::Cold).await?,
             legacy_holders
         );
-        assert_eq!(pooled(&substrate, "custom-e1").await?, legacy_holders);
     }
 
     // Dropping ready custom-capable holders falls back to last-known degraded,
@@ -733,7 +690,7 @@ async fn on_keeps_the_kernel_check_for_a_pinned_custom_guest_kernel() -> TestRes
     )
     .await?;
     // A holder whose published kernel row omits `digest` cannot suppress the
-    // release pin: `stock_only` is refused across cached, pooled, and pull.
+    // release pin: `stock_only` is refused across cached and pull.
     publish_template_builds(
         &fixture.pool,
         stock_only,
@@ -759,7 +716,6 @@ async fn on_keeps_the_kernel_check_for_a_pinned_custom_guest_kernel() -> TestRes
             .await?
             .is_empty(),
     );
-    assert!(pooled(&on, "custom-e1").await?.is_empty());
     assert_eq!(
         pull_create(&on, "custom-e1").await?,
         BTreeSet::from([with_custom, custom_without_stock_e1]),
@@ -806,14 +762,6 @@ async fn on_keeps_the_kernel_check_for_a_pinned_custom_guest_kernel() -> TestRes
     }
     assert_eq!(
         on.create_candidates_from_cache("meta-only-custom", None, "fc", CreateBootMode::Cold)
-            .await?
-            .into_iter()
-            .map(|row| row.id)
-            .collect::<BTreeSet<_>>(),
-        BTreeSet::from([with_custom]),
-    );
-    assert_eq!(
-        on.pooled_worker_candidates("meta-only-custom", None, "fc")
             .await?
             .into_iter()
             .map(|row| row.id)

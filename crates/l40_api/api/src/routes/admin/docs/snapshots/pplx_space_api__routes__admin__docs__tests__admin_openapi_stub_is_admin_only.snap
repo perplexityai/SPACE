@@ -225,11 +225,6 @@ expression: paths_by_method
   "/templates/{template_name}/builds/{job_id}": [
     "get"
   ],
-  "/templates/{template_name}/pool": [
-    "delete",
-    "get",
-    "post"
-  ],
   "/users/{user_id}": [
     "delete",
     "get",

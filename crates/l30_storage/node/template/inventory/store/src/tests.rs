@@ -2,10 +2,7 @@
 
 use pplx_space_db_test_fixtures::{TestDbResult, pg_test_db};
 use sqlx::PgPool;
-use sqlx::types::Json;
 use uuid::Uuid;
-
-use pplx_space_template_model::TemplateName;
 
 use super::*;
 
@@ -142,118 +139,6 @@ async fn node_scoped_deletes_touch_only_their_rows() -> TestDbResult<()> {
     assert_eq!(removed, 1);
     assert_eq!(node_template_build_count(pool, node, "gamma").await?, 1);
     assert_eq!(template_inventory_rows(pool, "alpha").await?, 1);
-    Ok(())
-}
-
-struct PoolInventory<'a> {
-    node_id: NodeId,
-    template: &'a str,
-    content_hash: &'a str,
-    pool_target: Option<i32>,
-    pool_current: i32,
-    sandbox_ids: &'a [String],
-}
-
-async fn insert_pool_inventory(pool: &PgPool, input: PoolInventory<'_>) -> TestDbResult<()> {
-    sqlx::query(
-        "INSERT INTO node_template_inventory (
-             node_id, template_name, content_hash, runtime,
-             pool_target, pool_current, pool_pending, pool_sandbox_ids
-         )
-         VALUES ($1, $2, $3, 'fc', $4, $5, 0, $6)",
-    )
-    .bind(input.node_id)
-    .bind(input.template)
-    .bind(input.content_hash)
-    .bind(input.pool_target)
-    .bind(input.pool_current)
-    .bind(Json(input.sandbox_ids))
-    .execute(pool)
-    .await?;
-    Ok(())
-}
-
-async fn insert_node_with_role(pool: &PgPool, role: &str) -> TestDbResult<NodeId> {
-    let node_id = NodeId::new();
-    sqlx::query(
-        "INSERT INTO nodes (id, address, role, managed_by, state)
-         VALUES ($1, '10.0.0.10'::INET, $2, 'space', 'ready')",
-    )
-    .bind(node_id)
-    .bind(role)
-    .execute(pool)
-    .await?;
-    Ok(node_id)
-}
-
-/// The observed pool sums the counts of the builder's current build once per
-/// row, not once per sandbox id, and leaves out a stale build's rows.
-#[tokio::test(flavor = "current_thread")]
-async fn template_pool_observed_does_not_multiply_counts_by_sandbox_ids() -> TestDbResult<()> {
-    let db = pg_test_db().await?;
-    let pool = &db.pool;
-    let template = TemplateName::parse("seed")?;
-    insert_template(pool, template.as_str(), "generic", None).await?;
-
-    let builder_id = insert_node_with_role(pool, "builder").await?;
-    insert_pool_inventory(
-        pool,
-        PoolInventory {
-            node_id: builder_id,
-            template: template.as_str(),
-            content_hash: "sha256:current",
-            pool_target: None,
-            pool_current: 0,
-            sandbox_ids: &[],
-        },
-    )
-    .await?;
-
-    let worker_id = insert_node_with_role(pool, "worker").await?;
-    let sandbox_ids = (0..15)
-        .map(|index| format!("sandbox-{index}"))
-        .collect::<Vec<_>>();
-    insert_pool_inventory(
-        pool,
-        PoolInventory {
-            node_id: worker_id,
-            template: template.as_str(),
-            content_hash: "sha256:current",
-            pool_target: Some(15),
-            pool_current: 15,
-            sandbox_ids: &sandbox_ids,
-        },
-    )
-    .await?;
-
-    let stale_worker_id = insert_node_with_role(pool, "worker").await?;
-    insert_pool_inventory(
-        pool,
-        PoolInventory {
-            node_id: stale_worker_id,
-            template: template.as_str(),
-            content_hash: "sha256:old",
-            pool_target: Some(100),
-            pool_current: 100,
-            sandbox_ids: &["stale-sandbox".to_string()],
-        },
-    )
-    .await?;
-
-    let observed = template_pool_observed(pool, &template)
-        .await?
-        .expect("pool should be observed");
-
-    assert_eq!(observed.pool_target, Some(15));
-    assert_eq!(observed.pool_current, 15);
-    assert_eq!(observed.pool_pending, 0);
-    assert_eq!(observed.pool_sandbox_ids.len(), 15);
-    assert!(
-        !observed
-            .pool_sandbox_ids
-            .iter()
-            .any(|id| id == "stale-sandbox")
-    );
     Ok(())
 }
 

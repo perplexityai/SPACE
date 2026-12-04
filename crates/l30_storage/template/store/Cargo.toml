@@ -25,6 +25,8 @@ postgres = [
     "template_build_jobs",
     "template_default_auto_lifecycle_policies",
     "template_encrypted_fields",
+    # No production code reads or writes template_pool_policies; the table
+    # and its rows stay.
     "template_pool_policies",
     "template_release_tags",
     "template_system_publication_grants",

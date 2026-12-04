@@ -121,7 +121,7 @@ fn pull_on_create_candidates_get_longer_request_timeout() {
 }
 
 #[test]
-fn pool_adoption_retries_stale_and_transient_candidate_errors() {
+fn template_policy_errors_retry_the_next_worker_candidate() {
     for code in [
         Code::ResourceExhausted,
         Code::NotFound,
@@ -134,7 +134,7 @@ fn pool_adoption_retries_stale_and_transient_candidate_errors() {
         let status = tonic::Status::new(code, "candidate failed");
         assert!(
             should_try_next_worker_candidate(&status),
-            "{code:?} should try the next pool candidate"
+            "a template policy error with {code:?} should try the next worker"
         );
     }
 
@@ -147,7 +147,7 @@ fn pool_adoption_retries_stale_and_transient_candidate_errors() {
         let status = tonic::Status::new(code, "permanent failure");
         assert!(
             !should_try_next_worker_candidate(&status),
-            "{code:?} should fail the pool claim"
+            "a template policy error with {code:?} should not move to the next worker"
         );
     }
 }
@@ -228,53 +228,6 @@ fn direct_delete_preserves_suspend_publication_refusal() {
         direct_delete_error(sandbox_id, tonic::Status::aborted("other conflict")),
         SubstrateError::Failed { .. }
     ));
-}
-
-#[test]
-fn pool_resource_value_rejects_negative_inventory_before_adoption() {
-    assert_eq!(
-        DirectSubstrate::pool_resource_value(None, "vcpu").unwrap(),
-        None
-    );
-    assert_eq!(
-        DirectSubstrate::pool_resource_value(Some(4), "vcpu").unwrap(),
-        Some(4)
-    );
-    DirectSubstrate::pool_resource_value(Some(-1), "vcpu").unwrap_err();
-}
-
-#[test]
-fn direct_pool_candidate_shape_pairs_inventory_dimensions() {
-    let candidate = DirectPoolCandidate {
-        id: NodeId::new(),
-        node_api_endpoint: "http://127.0.0.1:9800".to_string(),
-        content_hash: "sha256:pooled".to_string(),
-        vcpu: Some(4),
-        memory_mib: Some(8192),
-        environment_refusal: None,
-    };
-
-    assert_eq!(
-        DirectSubstrate::pool_candidate_shape(&candidate).unwrap(),
-        Some(PooledExecutionPoolShape::new(4, 8192, Default::default()))
-    );
-}
-
-#[test]
-fn direct_pool_candidate_shape_rejects_half_populated_inventory() {
-    for (vcpu, memory_mib) in [(Some(4), None), (None, Some(8192))] {
-        let candidate = DirectPoolCandidate {
-            id: NodeId::new(),
-            node_api_endpoint: "http://127.0.0.1:9800".to_string(),
-            content_hash: "sha256:pooled".to_string(),
-            vcpu,
-            memory_mib,
-            environment_refusal: None,
-        };
-
-        DirectSubstrate::pool_candidate_shape(&candidate)
-            .expect_err("incomplete shape inventory must be rejected");
-    }
 }
 
 #[test]
@@ -1037,8 +990,8 @@ async fn stored_route_provenance(pool: &PgPool, sandbox_id: SandboxId) -> TestRe
 }
 
 /// Store a Direct route identity (substrate `space`, no pod UID) on `node_id`
-/// for a sandbox that has none, through the guarded write owned restores and
-/// pooled claims use. Unlike them it writes no route provenance:
+/// for a sandbox that has none, through the guarded write owned restores
+/// use. Unlike them it writes no route provenance:
 /// `direct_receipt_clear_backfills_missing_provenance_before_delete` needs
 /// none.
 async fn seed_route_identity(
@@ -3875,130 +3828,6 @@ async fn direct_start_rejects_wrong_worker_receipt_and_clears_stale_identity() -
     Ok(())
 }
 
-#[tokio::test(flavor = "current_thread")]
-async fn pooled_claim_rollback_clears_direct_route_identity() -> TestResult {
-    if !pplx_space_node_api_sim::enter_sim_worker_process() {
-        return Ok(());
-    }
-
-    let Some(fixture) = postgres_fixture().await? else {
-        return Ok(());
-    };
-    let sandbox_id = SandboxId::new();
-    let node_id = NodeId::new();
-    let (server, state) = start_sim_worker(node_id).await?;
-    state
-        .insert_new(creating_record(sandbox_id))
-        .await
-        .map_err(|error| format!("seed pooled direct sandbox: {error}"))?;
-    insert_sandbox(&fixture.pool, sandbox_id, Some(node_id)).await?;
-    insert_ready_worker(&fixture.pool, node_id, server.endpoint(), "9.0.0").await?;
-    seed_route_identity(&fixture.pool, sandbox_id, node_id, 1, 1, Uuid::now_v7()).await?;
-
-    fixture
-        .substrate
-        .rollback_pooled_execution_claim(&PooledExecutionClaim {
-            claim_id: Uuid::now_v7(),
-            pool_slot_id: None,
-            sandbox_id,
-            content_hash: "hash-seed".to_string(),
-            template_release_id: None,
-            pod_name: sandbox_id.to_string(),
-            pod_uid: None,
-            execution_generation: 1,
-            pod_ip: String::new(),
-            vcpu: None,
-            memory_mib: None,
-            disk_mib: None,
-            disk_io_limits: Default::default(),
-            active_node_id: Some(node_id),
-            route_identity: None,
-        })
-        .await?;
-
-    let identity_exists = route_identity(&fixture.pool, sandbox_id).await?.is_some();
-    assert!(!identity_exists, "rollback must clear the strict receipt");
-    drop(server);
-    Ok(())
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn pooled_claim_persists_route_receipt_after_api_sandbox_insert() -> TestResult {
-    let Some(fixture) = postgres_fixture().await? else {
-        return Ok(());
-    };
-    let sandbox_id = SandboxId::new();
-    let node_id = NodeId::new();
-    insert_sandbox(&fixture.pool, sandbox_id, Some(node_id)).await?;
-    let route_identity = parse_direct_route_identity(
-        sandbox_id,
-        pplx_space_sbx_mgr_client::proto::SpaceApiRouteIdentity {
-            route_generation: Some(3),
-            current_node_id: Some(node_id.to_string()),
-            substrate_kind: pplx_space_sbx_mgr_client::proto::SandboxSubstrateKind::Direct as i32,
-            execution_generation: Some(3),
-            activation_attempt_id: Some(Uuid::now_v7().to_string()),
-            ..Default::default()
-        },
-    )?;
-    let claim = PooledExecutionClaim {
-        claim_id: Uuid::now_v7(),
-        pool_slot_id: None,
-        sandbox_id,
-        content_hash: "hash-seed".to_string(),
-        template_release_id: None,
-        pod_name: sandbox_id.to_string(),
-        pod_uid: None,
-        execution_generation: 3,
-        pod_ip: String::new(),
-        vcpu: None,
-        memory_mib: None,
-        disk_mib: None,
-        disk_io_limits: Default::default(),
-        active_node_id: Some(node_id),
-        route_identity: Some(route_identity.clone()),
-    };
-    let actor = pplx_space_substrate::ActorRef::new(
-        UserId::new(),
-        OrgId::new(),
-        Email::parse("pooled-receipt@example.com".to_string())?,
-    );
-    let env = std::collections::BTreeMap::new();
-    let auto_lifecycle = AutoLifecyclePolicy::disabled();
-    let policy = NetworkPolicyV1::deny_all();
-    let request = PooledExecutionClaimRequest {
-        metric_identity:
-            pplx_space_substrate::metrics::sandbox::api::SandboxApiMetricIdentity::native("create"),
-        actor: &actor,
-        template: "seed",
-        content_hash: Some("hash-seed"),
-        template_release_id: None,
-        runtime: "fc",
-        vcpu: None,
-        memory_mib: None,
-        env: &env,
-        auto_lifecycle: &auto_lifecycle,
-        network_policy_override: None,
-        network_policy_generation: 1,
-        template_network_policy: &policy,
-        template_network_policy_generation: 1,
-        volume_encryption: false,
-        client_id: None,
-    };
-    let mut transaction = fixture.pool.begin().await?;
-
-    fixture
-        .substrate
-        .persist_pooled_execution_claim(&mut *transaction, &request, &claim)
-        .await?;
-    transaction.commit().await?;
-
-    let identity = stored_route_identity(&fixture.pool, sandbox_id).await?;
-    let persisted = (identity.route_generation, identity.execution_generation);
-    assert_eq!(persisted, (3, 3));
-    Ok(())
-}
-
 #[rstest::rstest]
 #[case::source_start_refused(true, true)]
 #[case::source_unsupported(false, true)]
@@ -4586,86 +4415,6 @@ async fn implicit_access_wake_refuses_when_the_cluster_policy_denies_it() -> Tes
         Err(error) => error,
     };
     assert_eq!(error.status(), axum::http::StatusCode::CONFLICT);
-    Ok(())
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn pooled_claim_checks_capability_before_adopting_and_retains_its_generation() -> TestResult {
-    if !pplx_space_node_api_sim::enter_sim_worker_process() {
-        return Ok(());
-    }
-    let Some(fixture) = postgres_fixture().await? else {
-        return Ok(());
-    };
-    let actor = pplx_space_substrate::ActorRef::new(
-        UserId::new(),
-        OrgId::new(),
-        Email::parse("pool@example.com".to_owned())?,
-    );
-    let env = std::collections::BTreeMap::new();
-    let policy = suspend_on_access_idle(60, true);
-    let network = NetworkPolicyV1::deny_all();
-    let request = PooledExecutionClaimRequest {
-        metric_identity:
-            pplx_space_substrate::metrics::sandbox::api::SandboxApiMetricIdentity::native("create"),
-        actor: &actor,
-        template: "seed",
-        content_hash: Some("hash-seed"),
-        template_release_id: None,
-        runtime: "fc",
-        vcpu: None,
-        memory_mib: None,
-        env: &env,
-        auto_lifecycle: &policy,
-        network_policy_override: None,
-        network_policy_generation: 1,
-        template_network_policy: &network,
-        template_network_policy_generation: 1,
-        volume_encryption: false,
-        client_id: None,
-    };
-    for supported in [false, true] {
-        let node = NodeId::new();
-        let id = SandboxId::new();
-        let builder = SimWorkerHarness::builder(node.to_string()).with_internal_api();
-        let worker = if supported {
-            builder
-        } else {
-            builder.without_activation_policy_support()
-        }
-        .start()
-        .await?;
-        insert_ready_worker(&fixture.pool, node, worker.endpoint(), "9.0.0").await?;
-        publish_template_inventory(&fixture.pool, node, "seed", "hash-seed", "9.0.0", 1, None)
-            .await?;
-        let mut donor = creating_record(id).with_pool_template(Some("seed".to_owned()));
-        donor.status = "paused".to_owned();
-        donor.content_hash = Some("hash-seed".to_owned());
-        let owner = donor.user.clone();
-        worker.state().insert_new(donor).await?;
-        let result = fixture.substrate.claim_pooled_execution(&request).await?;
-        let resident = worker.state().get(&id.to_string()).await?;
-        if supported {
-            let claim = result.claim.expect("supported donor should be adopted");
-            let identity = claim
-                .route_identity
-                .expect("Direct adoption must return an identity");
-            assert_eq!(
-                resident.execution_generation,
-                Some(identity.execution_generation().get())
-            );
-            assert_eq!(resident.pool_template, None);
-            assert_eq!(resident.status, "paused");
-        } else {
-            assert!(result.claim.is_none());
-            assert_eq!(resident.pool_template.as_deref(), Some("seed"));
-            assert_eq!(resident.user, owner);
-            assert_eq!(resident.status, "paused");
-        }
-        // This worker is gone before the next case; keep its inventory out of selection.
-        publish_template_inventory(&fixture.pool, node, "seed", "hash-seed", "9.0.0", 0, None)
-            .await?;
-    }
     Ok(())
 }
 

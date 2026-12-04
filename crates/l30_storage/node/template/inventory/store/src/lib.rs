@@ -35,9 +35,8 @@ pub use publish::{
     upsert_published_template_components, upsert_published_templates,
 };
 pub use template::{
-    ReleaseShape, TemplatePoolObserved, TemplateVariant, agreed_build_environment,
-    release_build_shape, template_inventory_rows, template_pool_observed, template_snapshot_shape,
-    template_variants,
+    ReleaseShape, TemplateVariant, agreed_build_environment, release_build_shape,
+    template_inventory_rows, template_snapshot_shape, template_variants,
 };
 
 /// One build cached on a node, as the admin node-template inventory lists it.

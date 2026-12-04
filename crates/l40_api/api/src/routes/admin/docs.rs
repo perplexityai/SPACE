@@ -834,23 +834,6 @@ fn insert_template_admin_paths(paths: &mut Map<String, Value>) {
         }),
     );
     paths.insert(
-        "/templates/{template_name}/pool".to_string(),
-        json!({
-            "get": {
-                "summary": "Get template warm-pool policy and observed status",
-                "responses": { "200": { "description": "Template pool status" } }
-            },
-            "post": {
-                "summary": "Create or update a template warm-pool policy",
-                "responses": { "200": { "description": "Template pool policy" } }
-            },
-            "delete": {
-                "summary": "Delete a template warm-pool policy",
-                "responses": { "204": { "description": "Deleted" } }
-            }
-        }),
-    );
-    paths.insert(
         "/template-releases".to_string(),
         json!({
             "get": {
