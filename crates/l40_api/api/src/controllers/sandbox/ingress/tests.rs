@@ -112,6 +112,34 @@ impl AccessBackend for Backend {
         Ok(self.outcome)
     }
 }
+/// The [`ImplicitWakeQueue`] [`StoredAccess`] hands its row to: records the
+/// sandbox and activity it is asked for and answers `answer`, or fails with
+/// [`WakeRefusal`] when that is `None`.
+struct Wakes {
+    answer: Option<bool>,
+    asked: Mutex<Vec<(SandboxId, ExecutionActivityKind)>>,
+}
+#[derive(Debug)]
+struct WakeRefusal;
+#[tonic::async_trait]
+impl ImplicitWakeQueue for Wakes {
+    async fn queue_implicit_wake(
+        &self,
+        sandbox: &pplx_space_sandbox_store::direct::sandbox_listing::Sandbox,
+        activity: ExecutionActivityKind,
+    ) -> Result<bool, pplx_space_sandbox_lifecycle::implicit_wake::ImplicitWakeQueueError> {
+        self.asked.lock().unwrap().push((sandbox.id, activity));
+        self.answer.ok_or_else(|| {
+            pplx_space_sandbox_lifecycle::implicit_wake::ImplicitWakeQueueError::new(WakeRefusal)
+        })
+    }
+}
+fn wakes(answer: Option<bool>) -> Arc<Wakes> {
+    Arc::new(Wakes {
+        answer,
+        asked: Mutex::new(Vec::new()),
+    })
+}
 fn fixture(state: Observation, outcome: AccessOutcome) -> (Arc<Backend>, Activator) {
     let backend = Arc::new(Backend {
         state: Mutex::new(state),
@@ -383,7 +411,7 @@ async fn stored_ingress_access_resumes_paused_execution_before_reporting_ready()
         controller: SandboxController::new(Substrate::from_direct(
             crate::controllers::substrate::direct::DirectSubstrate::new(db.pool.clone()),
         )),
-        inline: None,
+        wakes: wakes(Some(true)),
     };
     for (wake_enabled, pause_after_observation, worker_allows_access) in [
         (true, false, true),
@@ -517,6 +545,70 @@ async fn a_queued_implicit_wake_is_judged_for_the_activity_the_resolver_names() 
     );
 }
 
+/// The stored backend answers no for a sandbox with no row, without asking
+/// the queue; otherwise it hands the row it read and the activity to the
+/// queue, answers what the queue answers, and reports a queue failure as
+/// unavailable, with the queue's error.
+#[tokio::test(flavor = "current_thread")]
+async fn stored_implicit_wake_hands_the_sandbox_row_to_the_wake_queue()
+-> pplx_space_test_env::TestResult {
+    let db = pplx_space_db_test_fixtures::pg_test_db().await?;
+    let stored = |wakes: Arc<Wakes>| StoredAccess {
+        db: Db::from(db.pool.clone()),
+        controller: SandboxController::new(Substrate::from_direct(
+            crate::controllers::substrate::direct::DirectSubstrate::new(db.pool.clone()),
+        )),
+        wakes,
+    };
+
+    let queue = wakes(Some(true));
+    let missing = stored(queue.clone())
+        .queue_implicit_wake(SandboxId::new(), ExecutionActivityKind::Command)
+        .await?;
+    assert!(!missing, "a sandbox with no row is not worth waiting for");
+    assert!(
+        queue.asked.lock().unwrap().is_empty(),
+        "a sandbox with no row asks for no wake"
+    );
+
+    let id = SandboxId::new();
+    pplx_space_sandbox_store::insert_unplaced(
+        &db.pool,
+        &seed_create(id, "space", &AutoLifecyclePolicy::disabled()),
+        false,
+        None,
+        0,
+    )
+    .await?;
+    for (answer, activity) in [
+        (true, ExecutionActivityKind::Command),
+        (false, ExecutionActivityKind::Access),
+    ] {
+        let queue = wakes(Some(answer));
+        let queued = stored(queue.clone())
+            .queue_implicit_wake(id, activity)
+            .await?;
+        assert_eq!(queued, answer, "{activity:?}");
+        assert_eq!(*queue.asked.lock().unwrap(), vec![(id, activity)]);
+    }
+
+    let queue = wakes(None);
+    let error = stored(queue.clone())
+        .queue_implicit_wake(id, ExecutionActivityKind::Command)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::Unavailable);
+    assert_eq!(
+        error.message(),
+        format!("could not queue the command wake: {WakeRefusal:?}")
+    );
+    assert_eq!(
+        *queue.asked.lock().unwrap(),
+        vec![(id, ExecutionActivityKind::Command)]
+    );
+    Ok(())
+}
+
 /// Ingress access to a suspended sandbox that may wake on access admits that
 /// access wake once, before it reaches for the runtime; one whose policy
 /// refuses the wake is refused before that and admits nothing.
@@ -533,7 +625,7 @@ async fn stored_ingress_access_to_a_suspended_sandbox_admits_its_access_wake()
         controller: SandboxController::new(Substrate::from_direct(
             crate::controllers::substrate::direct::DirectSubstrate::new(db.pool.clone()),
         )),
-        inline: None,
+        wakes: wakes(Some(true)),
     };
     for (wake_enabled, expected) in [
         (
