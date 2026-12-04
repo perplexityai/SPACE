@@ -788,3 +788,141 @@ fn extract_tar_payload_selects_requested_nested_directory_contents() {
         b"tool bytes",
     );
 }
+
+/// Every path under `root`, relative to it, with what it is: a directory,
+/// a file's contents or a link's target.
+fn staged_tree(root: &Path) -> std::collections::BTreeMap<PathBuf, String> {
+    fn walk(root: &Path, directory: &Path, tree: &mut std::collections::BTreeMap<PathBuf, String>) {
+        for entry in fs::read_dir(directory).unwrap() {
+            let path = entry.unwrap().path();
+            let metadata = fs::symlink_metadata(&path).unwrap();
+            let staged = if metadata.is_symlink() {
+                format!("link {}", fs::read_link(&path).unwrap().display())
+            } else if metadata.is_dir() {
+                walk(root, &path, tree);
+                "directory".to_owned()
+            } else {
+                format!(
+                    "file {}",
+                    String::from_utf8(fs::read(&path).unwrap()).unwrap()
+                )
+            };
+            tree.insert(path.strip_prefix(root).unwrap().to_path_buf(), staged);
+        }
+    }
+    let mut tree = std::collections::BTreeMap::new();
+    walk(root, root, &mut tree);
+    tree
+}
+
+/// A tree with a directory, a nested file, a link and an unselected sibling,
+/// each entry spelled with `prefix` in front.
+fn tree_archive(prefix: &str) -> tempfile::NamedTempFile {
+    let paths = [
+        "tree/",
+        "tree/sub/",
+        "tree/sub/file",
+        "tree/link",
+        "other/file",
+    ]
+    .map(|path| format!("{prefix}{path}"));
+    let mut entries = vec![
+        (tar::EntryType::Directory, paths[0].as_str(), ""),
+        (tar::EntryType::Directory, paths[1].as_str(), ""),
+        (tar::EntryType::Regular, paths[2].as_str(), "file"),
+        (tar::EntryType::Symlink, paths[3].as_str(), "sub/file"),
+        (tar::EntryType::Regular, paths[4].as_str(), "other"),
+    ];
+    if !prefix.is_empty() {
+        // `tar -C dir .` writes the directory itself first.
+        entries.insert(0, (tar::EntryType::Directory, prefix, ""));
+    }
+    tar_archive(&entries)
+}
+
+#[test]
+fn source_path_selects_entries_spelled_with_a_leading_dot() {
+    let plain = tree_archive("");
+    let dotted = tree_archive("./");
+    let plain_staging = tempfile::tempdir().unwrap();
+    let dotted_staging = tempfile::tempdir().unwrap();
+
+    let plain_tree = extract_tar_payload(plain.path(), plain_staging.path(), Some("tree")).unwrap();
+    let dotted_tree = extract_tar_payload(dotted.path(), dotted_staging.path(), Some("tree"))
+        .unwrap_or_else(|err| panic!("./tree/... with source path tree: {err}"));
+
+    assert_eq!(dotted_tree, dotted_staging.path().join("tree"));
+    assert_eq!(plain_tree, plain_staging.path().join("tree"));
+    assert_eq!(
+        staged_tree(dotted_staging.path()),
+        staged_tree(plain_staging.path())
+    );
+    assert_eq!(fs::read(dotted_tree.join("link")).unwrap(), b"file");
+}
+
+#[test]
+fn a_source_path_with_a_leading_dot_selects_as_without_it() {
+    let archive = tree_archive("");
+    let plain_staging = tempfile::tempdir().unwrap();
+    extract_tar_payload(archive.path(), plain_staging.path(), Some("tree")).unwrap();
+
+    for source in ["./tree", "./tree/", "././tree"] {
+        let staging = tempfile::tempdir().unwrap();
+
+        let tree = extract_tar_payload(archive.path(), staging.path(), Some(source))
+            .unwrap_or_else(|err| panic!("source path {source}: {err}"));
+
+        assert_eq!(tree, staging.path().join("tree"), "{source}");
+        assert_eq!(
+            staged_tree(staging.path()),
+            staged_tree(plain_staging.path()),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn source_path_selects_entries_spelled_with_and_without_a_leading_dot() {
+    let archive = tar_archive(&[
+        (tar::EntryType::Regular, "./tree/a", "a"),
+        (tar::EntryType::Regular, "tree/b", "b"),
+    ]);
+    let staging = tempfile::tempdir().unwrap();
+
+    let tree = extract_tar_payload(archive.path(), staging.path(), Some("tree")).unwrap();
+
+    assert_eq!(fs::read(tree.join("a")).unwrap(), b"a");
+    assert_eq!(fs::read(tree.join("b")).unwrap(), b"b");
+}
+
+#[test]
+fn source_path_applies_the_link_check_to_entries_with_a_leading_dot() {
+    for prefix in ["", "./"] {
+        let link = format!("{prefix}prefix/tree/link");
+        let archive = tar_archive(&[(tar::EntryType::Symlink, link.as_str(), "../../outside")]);
+        let staging = tempfile::tempdir().unwrap();
+
+        let result = extract_tar_payload(archive.path(), staging.path(), Some("prefix/tree"));
+
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "tar payload symlink target escapes staging root: tree/link -> ../../outside",
+            "{link}"
+        );
+        assert_eq!(fs::read_dir(staging.path()).unwrap().count(), 0, "{link}");
+
+        // A guard on the check order: the entry path is refused for its `..`
+        // before selection, so a leading `./` never reaches selection.
+        let parent = format!("{prefix}../x");
+        let archive = tar_archive(&[(tar::EntryType::Regular, parent.as_str(), "x")]);
+        let staging = tempfile::tempdir().unwrap();
+
+        let result = extract_tar_payload(archive.path(), staging.path(), Some("tree"));
+
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            format!("tar payload contains unsafe entry path: {parent}")
+        );
+        assert_eq!(fs::read_dir(staging.path()).unwrap().count(), 0, "{parent}");
+    }
+}

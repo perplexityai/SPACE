@@ -24,8 +24,11 @@ pub struct TarExtractError(String);
 ///
 /// With `source_path`, only the entries at or below that archive path are
 /// written, under `dst/<its last component>`, and the call fails when none
-/// match. Without it, every entry is written and the archive must hold
-/// exactly one top-level entry, whose path is returned.
+/// match; leading `.` components of an entry path and of `source_path` are
+/// ignored when matching. Without it, every entry is written and the archive
+/// must hold exactly one top-level entry, whose path is returned. An archive
+/// spelled `./...` also holds the `./` entry itself, which stages nothing, so
+/// its one top-level entry is counted among the entries under `./`.
 ///
 /// `dst` must be an empty directory that nothing else writes to while this
 /// runs: each parent is checked to be a real directory just before a write,
@@ -119,6 +122,9 @@ fn extract_requested_tar_payload(
 }
 
 fn requested_tar_entry_target(path: &Path, source_path: &Path, staged: &Path) -> Option<PathBuf> {
+    // `tar -C dir .` spells every entry `./…`; select it as if spelled without.
+    let path = without_leading_cur_dirs(path);
+    let source_path = without_leading_cur_dirs(source_path);
     path.strip_prefix(source_path).ok().map(|relative_path| {
         if relative_path.is_empty() {
             staged.to_path_buf()
@@ -126,6 +132,14 @@ fn requested_tar_entry_target(path: &Path, source_path: &Path, staged: &Path) ->
             staged.join(relative_path)
         }
     })
+}
+
+fn without_leading_cur_dirs(path: &Path) -> &Path {
+    let mut components = path.components();
+    while components.clone().next() == Some(std::path::Component::CurDir) {
+        components.next();
+    }
+    components.as_path()
 }
 
 fn extract_matching_tar_entries(
