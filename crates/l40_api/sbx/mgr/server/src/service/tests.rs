@@ -10004,6 +10004,108 @@ pub(crate) mod service_tests {
         assert!(crate::db::get_sandbox(&db, &sandbox_id).unwrap().is_none());
     }
 
+    #[tokio::test]
+    async fn evict_irrelevant_sandbox_respects_handoff_quiescence_after_pool_adoption() {
+        let conn = crate::db::test_conn();
+        let sandbox_id = SandboxId::new();
+        let id = sandbox_id.to_string();
+        insert_pool_donor(&conn, sandbox_id);
+        crate::db::test_fixtures::aged::sandbox_quiet_since_epoch(&conn, &id);
+        crate::db::test_fixtures::aged::sandbox_state_changed_at(&conn, &id, "1000000000");
+        let mut service = service_for_teardown_test(conn);
+        service.irrelevant_local_sandbox_eviction_enabled = true;
+
+        // Adopting an old pool donor stamps requested_id_reuse_at in the handoff transaction.
+        let adopted = service
+            .adopt_pool_sandbox(internal_request(pool_adoption_request(None)))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(adopted.sandbox_id, id);
+
+        {
+            let db = service.db.lock().unwrap();
+            db.execute(
+                "UPDATE sandboxes SET space_api_route_execution_generation = 2 WHERE id = ?1",
+                [&id],
+            )
+            .unwrap();
+        }
+
+        // ExecutionSuperseded must refuse until the handoff quiescence window passes.
+        let err = service
+            .evict_irrelevant_sandbox(root_irrelevant_evict_request(
+                &id,
+                crate::proto::IrrelevantSandboxEvictionReason::ExecutionSuperseded,
+                Some(2),
+            ))
+            .await
+            .expect_err("freshly adopted pool VM must not be evicted as superseded");
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+        assert!(err.message().contains("quiescence window"), "{err}");
+
+        // NotPlacedHereNeverRan also refuses when a Created row has a fresh handoff timestamp.
+        let created_id = SandboxId::new().to_string();
+        {
+            let db = service.db.lock().unwrap();
+            insert_platform_owned_sandbox(&db, &created_id, SandboxState::Created, None);
+            crate::db::test_fixtures::aged::sandbox_quiet_since_epoch(&db, &created_id);
+            crate::db::test_fixtures::aged::sandbox_state_changed_at(
+                &db,
+                &created_id,
+                "1000000000",
+            );
+            assert!(
+                crate::db::record_requested_id_reuse(&db, &created_id, SandboxState::Created)
+                    .unwrap()
+            );
+        }
+        let err = service
+            .evict_irrelevant_sandbox(root_irrelevant_evict_request(
+                &created_id,
+                crate::proto::IrrelevantSandboxEvictionReason::NotPlacedHereNeverRan,
+                None,
+            ))
+            .await
+            .expect_err("freshly handed-off created row must not be evicted");
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+        assert!(err.message().contains("quiescence window"), "{err}");
+
+        // Once the handoff timestamp ages past quiescence, both proofs are accepted.
+        {
+            let db = service.db.lock().unwrap();
+            db.execute(
+                "UPDATE sandboxes SET requested_id_reuse_at = '1000000000' WHERE id IN (?1, ?2)",
+                [&id, &created_id],
+            )
+            .unwrap();
+        }
+        *service.cleanup_executor.dispatch.lock().unwrap() =
+            Some(Arc::new(|_, _| Box::pin(async { Ok(()) })));
+        service
+            .evict_irrelevant_sandbox(root_irrelevant_evict_request(
+                &id,
+                crate::proto::IrrelevantSandboxEvictionReason::ExecutionSuperseded,
+                Some(2),
+            ))
+            .await
+            .expect("aged adopted pool VM should evict when superseded");
+        service
+            .evict_irrelevant_sandbox(root_irrelevant_evict_request(
+                &created_id,
+                crate::proto::IrrelevantSandboxEvictionReason::NotPlacedHereNeverRan,
+                None,
+            ))
+            .await
+            .expect("aged handed-off created row should evict when not placed here");
+        service.shutdown_token.cancel();
+        service.task_tracker.close();
+        service.task_tracker.wait().await;
+        let db = service.db.lock().unwrap();
+        assert!(crate::db::get_sandbox(&db, &id).unwrap().is_none());
+        assert!(crate::db::get_sandbox(&db, &created_id).unwrap().is_none());
+    }
+
     pub(crate) fn runtime_fields(
         generation: ExecutionGeneration,
         slot: u32,

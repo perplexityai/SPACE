@@ -216,15 +216,7 @@ pub(super) fn resident_eviction_suppression(
     if !irrelevant_local_sandbox_eviction_enabled {
         return None;
     }
-    let is_eligible_resident = |state: &SandboxInfo| {
-        is_resident(state)
-            && state.pool_template.is_none()
-            && state
-                .owner
-                .as_deref()
-                .and_then(|owner| SandboxOwner::parse(owner).ok())
-                .is_some_and(|owner| owner.is_platform_user())
-    };
+    let is_eligible_resident = |state: &SandboxInfo| is_resident(state) && is_cluster_owned(state);
     let resident_total = local_states
         .values()
         .filter(|state| is_eligible_resident(state))
@@ -275,13 +267,7 @@ pub(super) fn select_irrelevant_sandbox_evict_candidates<'a>(
             let Some(state) = local_states.get(&entry.sandbox_id) else {
                 return false;
             };
-            if state.pool_template.is_some()
-                || !state
-                    .owner
-                    .as_deref()
-                    .and_then(|owner| SandboxOwner::parse(owner).ok())
-                    .is_some_and(|owner| owner.is_platform_user())
-            {
+            if !is_cluster_owned(state) {
                 return false;
             }
             if suppress_residents && is_resident(state) {
