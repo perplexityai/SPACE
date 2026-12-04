@@ -56,6 +56,8 @@ crates/l40_api/oci/image/mount/**
 crates/l10_foundation/root/command/**
 # The OCI registry resolver build-manager pulls base images through.
 crates/l10_foundation/oci/registry/**
+# The tar extraction build-manager stages recipe copy payloads through.
+crates/l10_foundation/tar/extract/**
 crates/l40_api/cluster/controller/**
 # The cluster-controller's leader election, which
 # local.leader_election_brownout_keeps_one_leader drives.

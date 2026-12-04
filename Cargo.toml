@@ -183,6 +183,7 @@ members = [
     "crates/l10_foundation/cpu/admission",
     "crates/l10_foundation/host/cpu",
     "crates/l10_foundation/oci/registry",
+    "crates/l10_foundation/tar/extract",
     "crates/l40_api/data/plane/server",
     "crates/l40_api/data/plane/sessions",
     "crates/test_support/db/test/fixtures",
@@ -516,6 +517,7 @@ pplx-space-cpu-arch = { path = "crates/l10_foundation/cpu/arch" }
 pplx-space-cpu-admission = { path = "crates/l10_foundation/cpu/admission" }
 pplx-space-host-cpu = { path = "crates/l10_foundation/host/cpu" }
 pplx-space-oci-registry = { path = "crates/l10_foundation/oci/registry" }
+pplx-space-tar-extract = { path = "crates/l10_foundation/tar/extract" }
 pplx-space-data-plane-server = { path = "crates/l40_api/data/plane/server" }
 pplx-space-data-plane-sessions = { path = "crates/l40_api/data/plane/sessions" }
 pplx-space-db-migrate = { path = "crates/l30_storage/db/migrate" }
