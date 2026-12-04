@@ -12439,6 +12439,165 @@ mod kubernetes_tests {
         Ok(())
     }
 
+    /// The sandbox of `terminal_selected_pod_requires_current_suspend_evidence`'s
+    /// `Current` case: `started`, its generation-1 execution `recovering` on
+    /// `selected-pod-uid` under a started recovery, and its node's local
+    /// suspend observation matching a `creating` suspend upload, so the
+    /// local-backup-pending read answers that a backup is pending.
+    async fn seed_pending_local_suspend_backup(
+        pool: &PgPool,
+        sandbox_id: SandboxId,
+    ) -> Result<(), BoxError> {
+        let artifact_id = Uuid::now_v7();
+        let node_id = NodeId::new();
+        insert_unplaced_k8s_sandbox(pool, sandbox_id, "started").await?;
+        pplx_space_node_test_fixtures::insert_ready_worker_node(pool, node_id).await?;
+        set_suspend_artifact_marker(pool, sandbox_id, artifact_id).await?;
+        record_test_pod_node(pool, sandbox_id, node_id).await?;
+        insert_suspend_snapshot(
+            pool,
+            sandbox_id,
+            SnapshotId::new(),
+            "s3://space-test/suspend-snapshots/backup-race?region=us-east-1",
+            artifact_id,
+            pplx_space_snapshot_model::SnapshotState::Creating,
+            Some(node_id),
+        )
+        .await?;
+        insert_routed_execution(
+            pool,
+            sandbox_id,
+            1,
+            "selected-suspend-pod",
+            SandboxActivationAttemptId::new(),
+            0,
+            Some("selected-pod-uid"),
+            Some("127.0.0.1"),
+            true,
+        )
+        .await?;
+        claim_test_started_recovery(pool, sandbox_id, 1).await?;
+        let published = local_suspend_publication(sandbox_id, artifact_id, 1, "selected-pod-uid");
+        let mut tx = pplx_space_postgres_pool::Db::from(pool.clone())
+            .begin()
+            .await?;
+        publish_sandbox_states(&mut tx, node_id, std::slice::from_ref(&published)).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// A substrate over its own one-connection pool on `db`, whose statements
+    /// give up on a lock after 100 ms as the role-level `lock_timeout` makes
+    /// them, reading the selected suspend pod as stopped.
+    async fn substrate_with_lock_timeout_over_stopped_pod(
+        db: &pplx_space_db_test_fixtures::TestDb,
+    ) -> Result<KubernetesSubstrate, BoxError> {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .after_connect(|conn, _| {
+                Box::pin(async move {
+                    sqlx::query("SET lock_timeout = '100ms'")
+                        .execute(conn)
+                        .await?;
+                    Ok(())
+                })
+            })
+            .connect(&db.database_url)
+            .await?;
+        Ok(substrate_with_store_and_client(
+            pool,
+            kubernetes_client_returning_live_pod(Pod {
+                metadata: kube::api::ObjectMeta {
+                    name: Some("selected-suspend-pod".to_string()),
+                    namespace: Some("space".to_string()),
+                    uid: Some("selected-pod-uid".to_string()),
+                    ..Default::default()
+                },
+                status: Some(PodStatus {
+                    phase: Some("Succeeded".to_string()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+        ))
+    }
+
+    /// Hold `ACCESS EXCLUSIVE` on the node observation table until `blocker`
+    /// ends, as DDL on it would. Of the statements these tests run, only the
+    /// local-backup-pending read touches that table.
+    async fn lock_node_observations(
+        blocker: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    ) -> Result<(), BoxError> {
+        sqlx::query(sql!(
+            "LOCK TABLE node_facet_observed_status IN ACCESS EXCLUSIVE MODE"
+        ))
+        .execute(&mut **blocker)
+        .await?;
+        Ok(())
+    }
+
+    fn assert_retryable_contention(error: SubstrateError, what: &str) {
+        assert!(
+            matches!(error, SubstrateError::LockContention { .. }),
+            "{what}: a lost lock race must classify as contention, got {error:?}"
+        );
+        let surfaced: ControllerError = error.into();
+        assert_eq!(surfaced.status(), StatusCode::SERVICE_UNAVAILABLE, "{what}");
+        assert!(surfaced.is_lock_contention(), "{what}");
+    }
+
+    /// A started recovery that would replace a stopped pod first reads
+    /// whether that pod's local suspend backup is pending. A lost lock race on
+    /// that read is the retryable contention error, before the pod is deleted
+    /// or a successor claimed, and the same claim, once the lock is free,
+    /// waits for the backup.
+    #[tokio::test(flavor = "current_thread")]
+    async fn started_recovery_answers_a_lost_race_on_the_suspend_backup_check_as_contention()
+    -> Result<(), BoxError> {
+        let db = pplx_space_db_test_fixtures::pg_test_db_with_max_connections(3).await?;
+        let sandbox_id = SandboxId::new();
+        seed_pending_local_suspend_backup(&db.pool, sandbox_id).await?;
+        let substrate = substrate_with_lock_timeout_over_stopped_pod(&db).await?;
+        let sandbox = fetch_sandbox(&db.pool, sandbox_id)
+            .await?
+            .ok_or("the seeded sandbox is visible")?;
+        let ensure = || {
+            substrate.ensure_pod_exists(
+                &sandbox,
+                None,
+                None,
+                None,
+                PodMaterializationOwnership::new(
+                    Some(StartedRecoveryOwnership::ExistingExecution { generation: 1 }),
+                    None,
+                    None,
+                ),
+            )
+        };
+
+        let mut blocker = db.pool.begin().await?;
+        lock_node_observations(&mut blocker).await?;
+        let error = Box::pin(ensure())
+            .await
+            .expect_err("the backup read must not read past an exclusive table lock");
+        assert_retryable_contention(error, "started recovery handoff");
+        blocker.rollback().await?;
+        assert_eq!(
+            active_execution_row(&db.pool, sandbox_id).await?.generation,
+            1,
+            "the lost race must leave generation one in place"
+        );
+
+        let error = Box::pin(ensure())
+            .await
+            .expect_err("a pending backup must hold the handoff");
+        assert!(
+            matches!(error, SubstrateError::SuspendInFlight { .. }),
+            "{error:?}"
+        );
+        Ok(())
+    }
+
     /// A start that stored its pod's IP but left the execution `created`
     /// (as one did before the selected-route refresh promoted it) is healed
     /// by the next selected-route resolution, though the IP is unchanged:

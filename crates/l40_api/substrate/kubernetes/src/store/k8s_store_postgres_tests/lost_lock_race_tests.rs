@@ -1,6 +1,8 @@
-//! Lost lock races on the activation path's route statements: the route
+//! Lost lock races on the activation path's store reads and writes: the route
 //! publication and its check after a legacy resident's Wake was acknowledged,
-//! and the selected route's dial-address refresh before the Wake.
+//! the selected route's dial-address refresh before the Wake, and the
+//! local-backup-pending read the selected-route resolution and the
+//! started-recovery handoff run on a stopped pod.
 //!
 //! Each race is a real `55P03`: the store under test runs on its own
 //! one-connection pool whose `lock_timeout` bounds every lock wait, while a
@@ -377,6 +379,41 @@ async fn selected_route_pod_ip_refresh_answers_a_lost_lock_race_as_retryable() -
             )
             .await?,
         "the same refresh lands once the lock is free"
+    );
+    Ok(())
+}
+
+/// The local-backup-pending read, which the selected-route resolution and
+/// the started-recovery handoff run on a stopped pod, answers a lost lock
+/// race as retryable. A plain read takes no row lock, so it loses a race
+/// only to a lock on the whole table, as DDL takes; the lock blocks the read
+/// whatever rows exist.
+#[tokio::test]
+async fn local_suspend_backup_read_answers_a_lost_lock_race_as_retryable() -> TestResult {
+    let fixture = postgres_store_with_max_connections(3).await?;
+    let (store, _) = bounded_store(&fixture, "SET lock_timeout = '100ms'").await?;
+    let sandbox_id = SandboxId::new();
+    let generation = ExecutionGeneration::new(1)?;
+    let pod_uid = PodUid::parse("backup-race-pod-uid")?;
+
+    let mut blocker = fixture.pool.begin().await?;
+    sqlx::query(sql!(
+        "LOCK TABLE node_facet_observed_status IN ACCESS EXCLUSIVE MODE"
+    ))
+    .execute(&mut *blocker)
+    .await?;
+    let error = store
+        .local_suspend_backup_pending(sandbox_id, generation, &pod_uid)
+        .await
+        .expect_err("the backup read must not read past an exclusive table lock");
+    assert_retryable_contention(error, "local suspend backup read");
+
+    blocker.rollback().await?;
+    assert!(
+        !store
+            .local_suspend_backup_pending(sandbox_id, generation, &pod_uid)
+            .await?,
+        "the same read answers once the lock is free"
     );
     Ok(())
 }

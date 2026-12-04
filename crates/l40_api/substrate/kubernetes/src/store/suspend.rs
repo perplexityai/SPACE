@@ -268,9 +268,7 @@ impl K8sStore {
             expected_pod_uid,
         )
         .await
-        .map_err(|error| SubstrateError::Failed {
-            message: format!("failed to observe local suspend backup: {error}"),
-        })
+        .db_context("failed to observe local suspend backup")
     }
 
     pub(crate) async fn committed_suspend_artifact(
