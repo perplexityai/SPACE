@@ -371,6 +371,19 @@ impl RecoveryCharge {
         self.live.take()
     }
 
+    /// Keep the entry reservation this charge carries, if it's still here.
+    #[cfg(feature = "kubernetes")]
+    pub fn keep_live(&self) {
+        self.live.keep();
+    }
+
+    /// Irrevocably latch `pod_may_exist` on the entry reservation this charge
+    /// carries, if it's still here.
+    #[cfg(feature = "kubernetes")]
+    pub fn pin_live_pod_may_exist(&self) {
+        self.live.pin_pod_may_exist();
+    }
+
     /// This activation with its cap decided as `cap`: a lease winner turns
     /// [`CapPolicy::ReserveAtClaim`] into `Reserved` once it has reserved, or
     /// into `Check` when it may reuse a pod.

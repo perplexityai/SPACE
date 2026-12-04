@@ -50,6 +50,19 @@ impl LiveHandoff {
             live.keep();
         }
     }
+
+    /// Irrevocably mark the held reservation (if still here) as covering an
+    /// entered pod materialization.
+    pub fn pin_pod_may_exist(&self) {
+        if let Some(live) = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_mut()
+        {
+            live.pin_pod_may_exist();
+        }
+    }
 }
 
 /// One admitted activation's member in the pending set.
@@ -76,8 +89,11 @@ pub struct LiveReservation {
     timing: PendingTiming,
     renewer: Option<JoinHandle<()>>,
     /// Set by [`Self::keep`] or [`Self::pod_may_exist`], so `Drop` leaves the
-    /// member to lapse; cleared by [`Self::no_pod_yet`].
+    /// member to lapse; cleared by [`Self::no_pod_yet`] unless pinned.
     kept: bool,
+    /// Latched once pod materialization actually begins so a later superseded
+    /// redrive that fails pre-pod cannot clear `kept`.
+    pinned_pod_may_exist: bool,
 }
 
 impl LiveReservation {
@@ -96,6 +112,7 @@ impl LiveReservation {
             timing,
             renewer: None,
             kept: false,
+            pinned_pod_may_exist: false,
         };
         reservation.start_renewing();
         reservation
@@ -182,11 +199,21 @@ impl LiveReservation {
         self.kept = true;
     }
 
+    /// Irrevocably mark that pod materialization has started under this
+    /// reservation: `Drop` lets the member lapse after one TTL even if a
+    /// superseded redrive later calls [`Self::no_pod_yet`].
+    pub fn pin_pod_may_exist(&mut self) {
+        self.kept = true;
+        self.pinned_pod_may_exist = true;
+    }
+
     /// Undo [`Self::pod_may_exist`]: the reservation no longer covers that
     /// pod (a rolled-back warm-pool adoption, which the reflector counts if
     /// it's still there), and stands for a create that has no pod yet.
     pub fn no_pod_yet(&mut self) {
-        self.kept = false;
+        if !self.pinned_pod_may_exist {
+            self.kept = false;
+        }
     }
 
     /// A pod exists, or may exist: stop renewing and let the member lapse

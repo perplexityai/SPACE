@@ -1,7 +1,5 @@
 use super::pod_ops::{ActivationWakeFailure, WakeDispatchStatus};
-use super::support::{
-    activation_wake_action, ready_wait_bounds, remaining_ready_window, wake_request_route_identity,
-};
+use super::support::{activation_wake_action, remaining_ready_window, wake_request_route_identity};
 use super::wait_ready::CommandReadyPod;
 use super::*;
 use crate::metrics::sandbox::api::{RestoreClaimLap, WakeCoalesceOutcome};
@@ -92,7 +90,7 @@ impl RecoveryJoinBackoff {
 }
 
 /// Outcome of a bounded follower join on the user restore lease.
-enum UserRestoreJoin {
+pub(super) enum UserRestoreJoin {
     /// The lease owner completed the restore with a routable execution.
     Completed(Box<ExecutionBinding>),
     /// The lease lapsed without a routable outcome; the caller may retry its
@@ -203,20 +201,6 @@ enum LapsedRestoreReclaim {
 /// to fail its wake at once.
 const MIN_RESTORE_RECLAIM_WINDOW: Duration = Duration::from_secs(1);
 
-/// The error for a request whose sandbox left `restoring` other than for
-/// `started`: the error a wake would give a state that can't be woken, and
-/// otherwise (a rollback to `suspended`, say) a retryable `RestoreInFlight`,
-/// so the retry acts on the current state.
-fn left_restoring_error(sandbox: &Sandbox) -> SubstrateError {
-    match ensure_wake_recovery_lifecycle(sandbox) {
-        Err(error) => error,
-        Ok(()) => SubstrateError::restore_in_flight(format!(
-            "sandbox {} went {} before its restore reached started; retry the same sandbox",
-            sandbox.id, sandbox.lifecycle
-        )),
-    }
-}
-
 #[derive(Clone)]
 struct RestoreClaimHandling {
     preclaimed: Option<RestoreClaim>,
@@ -256,6 +240,8 @@ struct PreparedWakeDrive {
     intent: RestoreIntent,
     cleanup_on_failure: bool,
     join_deadline: Instant,
+    pod_materialization_entered: Arc<AtomicBool>,
+    live: pplx_space_substrate::client_live_cap::LiveHandoff,
 }
 
 impl RestoreClaimHandling {
@@ -473,7 +459,7 @@ impl KubernetesSubstrate {
 
     /// One routable pod observation, as reported by either follower join,
     /// turned into the binding callers route on.
-    fn binding_for_routable_pod(
+    pub(super) fn binding_for_routable_pod(
         &self,
         generation: i64,
         pod_name: String,
@@ -512,6 +498,9 @@ impl KubernetesSubstrate {
             } => self
                 .binding_for_routable_pod(generation, pod_name, &pod_ip)
                 .map(Some),
+            UserRestoreObservation::MemoryDropped => {
+                Err(super::store::memory_dropped_restore_pending())
+            }
             UserRestoreObservation::InFlight { .. }
             | UserRestoreObservation::Claimable
             | UserRestoreObservation::StartedUnroutable => Ok(None),
@@ -626,7 +615,7 @@ impl KubernetesSubstrate {
         lease_remaining: Duration,
     ) -> Result<StartedRecoveryJoin, SubstrateError> {
         let lease_deadline = Instant::now() + lease_remaining;
-        let (_, phase_deadline) = ready_wait_bounds(timeout.min(lease_remaining));
+        let (_, phase_deadline) = self.budgets.ready_wait_bounds(timeout.min(lease_remaining));
         let join = async {
             let mut backoff = RecoveryJoinBackoff::new(self.recovery_join_backoff);
             loop {
@@ -785,6 +774,41 @@ impl KubernetesSubstrate {
         })
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "explicit started-recovery redrive inputs"
+    )]
+    async fn redrive_started_recovery_with_live(
+        &self,
+        sandbox: &Sandbox,
+        retired_generation: Option<i64>,
+        join_deadline: Instant,
+        metric_identity: crate::metrics::sandbox::api::SandboxApiMetricIdentity,
+        charge: &RecoveryCharge,
+        live: &pplx_space_substrate::client_live_cap::LiveHandoff,
+        pod_materialization_entered: &AtomicBool,
+        wake_activity: Option<ExecutionActivityKind>,
+    ) -> Result<ExecutionActivation, SubstrateError> {
+        if pod_materialization_entered.load(Ordering::Acquire) {
+            live.pin_pod_may_exist();
+        }
+        let delegated = pplx_space_substrate::client_live_cap::LiveHandoff::new(live.take());
+        let result = self
+            .redrive_started_recovery_after_suspend(
+                sandbox,
+                retired_generation,
+                join_deadline,
+                metric_identity,
+                charge.clone().with_live(&delegated),
+                wake_activity,
+            )
+            .await;
+        if result.is_ok() {
+            delegated.keep();
+        }
+        result
+    }
+
     /// Redrive the restore of a sandbox whose started recovery a suspend
     /// superseded, for an access request. The binding is handed out only once
     /// the row is `started` (see `join_restore_before_dial`): if the redrive's
@@ -797,16 +821,21 @@ impl KubernetesSubstrate {
         metric_identity: crate::metrics::sandbox::api::SandboxApiMetricIdentity,
         charge: RecoveryCharge,
     ) -> Result<ExecutionBinding, ControllerError> {
-        self.redrive_started_recovery_after_suspend(
-            sandbox,
-            retired_generation,
-            join_deadline,
-            metric_identity,
-            charge,
-            None,
-        )
-        .await
-        .map_err(ControllerError::from)?;
+        let result = self
+            .redrive_started_recovery_after_suspend(
+                sandbox,
+                retired_generation,
+                join_deadline,
+                metric_identity,
+                charge.clone(),
+                None,
+            )
+            .await
+            .map_err(ControllerError::from);
+        if result.is_ok() {
+            charge.keep_live();
+        }
+        result?;
         self.binding_once_started(sandbox.id, join_deadline).await
     }
 
@@ -823,6 +852,7 @@ impl KubernetesSubstrate {
         sandbox_id: SandboxId,
         join_deadline: Instant,
         lease_remaining_hint: Option<Duration>,
+        sealed_wait: bool,
         backoff: &mut RecoveryJoinBackoff,
     ) -> Result<UserRestoreJoin, SubstrateError> {
         let _wait = pplx_space_substrate::wake_trace::RestoreWait::start();
@@ -832,13 +862,9 @@ impl KubernetesSubstrate {
             .await
             .is_err()
         {
-            return Err(SubstrateError::RestoreInFlight {
-                message: format!(
-                    "sandbox restore is already in flight for sandbox {sandbox_id}; \
-                     retry the same sandbox after the restore lease expires"
-                ),
-                lease_remaining: last_lease_deadline.map(remaining_ready_window),
-            });
+            return self
+                .finish_timed_out_user_restore_wait(sandbox_id, last_lease_deadline, sealed_wait)
+                .await;
         }
         let mut receiver = self.restore_waiters.subscribe(sandbox_id)?;
         let join = async {
@@ -852,6 +878,9 @@ impl KubernetesSubstrate {
                         return Ok(UserRestoreJoin::Completed(Box::new(
                             self.binding_for_routable_pod(generation, pod_name, &pod_ip)?,
                         )));
+                    }
+                    UserRestoreObservation::MemoryDropped => {
+                        return Err(super::store::memory_dropped_restore_pending());
                     }
                     UserRestoreObservation::InFlight { lease_remaining } => {
                         last_lease_deadline = Some(Instant::now() + lease_remaining);
@@ -874,13 +903,14 @@ impl KubernetesSubstrate {
         let joined = tokio::time::timeout_at(join_deadline, join).await;
         match joined {
             Ok(result) => result,
-            Err(_) => Err(SubstrateError::RestoreInFlight {
-                message: format!(
-                    "sandbox restore is already in flight for sandbox {sandbox_id}; \
-                     retry the same sandbox after the restore lease expires"
-                ),
-                lease_remaining: last_lease_deadline.map(remaining_ready_window),
-            }),
+            Err(_) => {
+                self.finish_timed_out_user_restore_wait(
+                    sandbox_id,
+                    last_lease_deadline,
+                    sealed_wait,
+                )
+                .await
+            }
         }
     }
 
@@ -909,7 +939,7 @@ impl KubernetesSubstrate {
         timeout: Duration,
         charge: RecoveryCharge,
     ) -> Result<pplx_space_substrate::RuntimeClient, ControllerError> {
-        let (_, join_deadline) = ready_wait_bounds(timeout);
+        let (_, join_deadline) = self.budgets.ready_wait_bounds(timeout);
         let sandbox = self
             .store
             .require_sandbox(sandbox_id)
@@ -920,7 +950,7 @@ impl KubernetesSubstrate {
             SandboxLifecycle::Restoring => {
                 let mut backoff = RecoveryJoinBackoff::new(self.recovery_join_backoff);
                 while let UserRestoreJoin::Claimable = self
-                    .wait_for_user_restore(sandbox_id, join_deadline, None, &mut backoff)
+                    .wait_for_user_restore(sandbox_id, join_deadline, None, false, &mut backoff)
                     .await
                     .map_err(ControllerError::from)?
                 {
@@ -937,9 +967,34 @@ impl KubernetesSubstrate {
                     }
                 }
             }
-            _ => return Err(ControllerError::from(left_restoring_error(&sandbox))),
+            _ => return Err(self.left_restoring_error(&sandbox).await),
         }
         self.dial_once_started(sandbox_id, join_deadline).await
+    }
+
+    /// The error for a request whose sandbox left `restoring` other than for
+    /// `started`: the disk-pinned `503` when a memory drop committed on
+    /// `suspended`, the error a wake would give a state that can't be woken,
+    /// and otherwise (a rollback to `suspended`, say) a retryable
+    /// `RestoreInFlight`, so the retry acts on the current state.
+    async fn left_restoring_error(&self, sandbox: &Sandbox) -> ControllerError {
+        if normalize_lifecycle(&sandbox.lifecycle) == "suspended" {
+            match self.store.is_memory_dropped_disk_pin(sandbox.id).await {
+                Ok(true) => {
+                    return ControllerError::from(super::store::memory_dropped_restore_pending());
+                }
+                Ok(false) => {}
+                Err(error) => return ControllerError::from(error),
+            }
+        }
+        let error = match ensure_wake_recovery_lifecycle(sandbox) {
+            Err(error) => error,
+            Ok(()) => SubstrateError::restore_in_flight(format!(
+                "sandbox {} went {} before its restore reached started; retry the same sandbox",
+                sandbox.id, sandbox.lifecycle
+            )),
+        };
+        ControllerError::from(error)
     }
 
     /// Reclaim a `restoring` row whose owner's lease and execution ownership
@@ -1029,7 +1084,7 @@ impl KubernetesSubstrate {
         metric_identity: crate::metrics::sandbox::api::SandboxApiMetricIdentity,
         charge: RecoveryCharge,
     ) -> Result<pplx_space_substrate::RuntimeClient, ControllerError> {
-        let (_, join_deadline) = ready_wait_bounds(timeout);
+        let (_, join_deadline) = self.budgets.ready_wait_bounds(timeout);
         self.wake_execution_with_metric_identity(sandbox, timeout, metric_identity, charge)
             .await
             .map_err(ControllerError::from)?;
@@ -1076,6 +1131,11 @@ impl KubernetesSubstrate {
                         .binding_for_routable_pod(generation, pod_name, &pod_ip)
                         .map_err(ControllerError::from);
                 }
+                UserRestoreObservation::MemoryDropped => {
+                    return Err(ControllerError::from(
+                        super::store::memory_dropped_restore_pending(),
+                    ));
+                }
                 UserRestoreObservation::InFlight { .. } => {}
                 UserRestoreObservation::Claimable => {
                     let sandbox = self
@@ -1088,7 +1148,7 @@ impl KubernetesSubstrate {
                         continue;
                     }
                     if !is_restoring_lifecycle(&sandbox.lifecycle) {
-                        return Err(ControllerError::from(left_restoring_error(&sandbox)));
+                        return Err(self.left_restoring_error(&sandbox).await);
                     }
                 }
                 UserRestoreObservation::StartedUnroutable => {
@@ -1130,8 +1190,9 @@ impl KubernetesSubstrate {
         timeout: Duration,
         charge: RecoveryCharge,
     ) -> Result<ExecutionBinding, ControllerError> {
+        let mut unstarted_live = UnstartedLiveHandoffGuard::new(&charge);
         let sandbox_id = sandbox.id;
-        let (_, join_deadline) = ready_wait_bounds(timeout);
+        let (_, join_deadline) = self.budgets.ready_wait_bounds(timeout);
         let lifecycle =
             parse_sandbox_lifecycle(&sandbox.lifecycle).map_err(ControllerError::from)?;
         if lifecycle == SandboxLifecycle::Suspending {
@@ -1147,11 +1208,15 @@ impl KubernetesSubstrate {
                 .map_err(ControllerError::from)?
             {
                 StartedRecoveryClaimOutcome::Owned(ownership) => Some(ownership),
-                StartedRecoveryClaimOutcome::Joined(binding) => return Ok(*binding),
+                StartedRecoveryClaimOutcome::Joined(binding) => {
+                    unstarted_live.disarm();
+                    return Ok(*binding);
+                }
                 StartedRecoveryClaimOutcome::SupersededBySuspend {
                     sandbox,
                     retired_generation,
                 } => {
+                    unstarted_live.disarm();
                     return self
                         .redrive_suspended_recovery_for_access(
                             &sandbox,
@@ -1188,13 +1253,14 @@ impl KubernetesSubstrate {
             return Err(error.into());
         }
 
-        let (wait_budget, phase_deadline) = ready_wait_bounds(timeout);
+        let (wait_budget, phase_deadline) = self.budgets.ready_wait_bounds(timeout);
         let requested_attempt_id = pplx_space_sandbox_model::SandboxActivationAttemptId::new();
         let activation_assignment = ActivationAttemptAssignment::new(
             requested_attempt_id,
             SandboxTransitionTargetState::Started,
             charge.attribution().key().clone(),
         );
+        let pod_materialization_entered = Arc::new(AtomicBool::new(false));
         let wait = async {
             // Boxed: `ensure_pod_exists` is a large future; inlining it here
             // overflows the test thread's stack.
@@ -1213,7 +1279,8 @@ impl KubernetesSubstrate {
                         None,
                         Some(activation_assignment.clone()),
                     )
-                    .with_charge(&charge),
+                    .with_charge(&charge)
+                    .with_pod_materialization_entered(Arc::clone(&pod_materialization_entered)),
                 ),
             )
             .await
@@ -1310,6 +1377,10 @@ impl KubernetesSubstrate {
             }),
         };
 
+        if pod_materialization_entered.load(Ordering::Acquire) {
+            unstarted_live.disarm();
+        }
+
         if result.is_err()
             && let Some(generation) = started_recovery_generation
             && let Some(sandbox) = self.suspended_or_restoring_sandbox(sandbox_id).await?
@@ -1323,6 +1394,7 @@ impl KubernetesSubstrate {
                     )
                     .await;
             }
+            unstarted_live.disarm();
             return self
                 .redrive_suspended_recovery_for_access(
                     &sandbox,
@@ -1349,6 +1421,9 @@ impl KubernetesSubstrate {
                     *activation_attempt_id,
                 )
                 .await;
+        }
+        if result.is_ok() {
+            unstarted_live.disarm();
         }
         result
             .map(|(binding, _)| binding)
@@ -1395,6 +1470,7 @@ impl KubernetesSubstrate {
         options: ActivationOptions,
         intent: RestoreIntent,
     ) -> Result<ActivationCompletion, SubstrateError> {
+        let mut unstarted_live = UnstartedLiveHandoffGuard::new(&intent.charge);
         let target_state = intent.target.state();
         if !options.blocking {
             return Err(SubstrateError::Conflict {
@@ -1428,7 +1504,7 @@ impl KubernetesSubstrate {
         // instead of erroring: exactly one caller drives node work while the
         // rest wait for its outcome inside the readiness budget, re-claiming
         // only if the lease lapses without a routable result.
-        let (_, join_deadline) = ready_wait_bounds(options.ready_timeout);
+        let (_, join_deadline) = self.budgets.ready_wait_bounds(options.ready_timeout);
         let mut join_backoff = RecoveryJoinBackoff::new(self.recovery_join_backoff);
         let restore_claim = loop {
             let claim = match intent.claim {
@@ -1443,24 +1519,25 @@ impl KubernetesSubstrate {
             };
             match claim {
                 Ok(restore_claim) => break restore_claim,
-                Err(err @ SubstrateError::RestoreInFlight { .. })
-                    if !intent.claim.joins_in_flight() =>
+                Err(err)
+                    if intent.claim.joins_in_flight()
+                        && joinable_in_flight_claim(&err).is_some() =>
                 {
-                    return Err(err);
-                }
-                Err(SubstrateError::RestoreInFlight {
-                    lease_remaining, ..
-                }) => {
+                    let Some((lease_remaining, sealed)) = joinable_in_flight_claim(&err) else {
+                        return Err(err);
+                    };
                     match self
                         .wait_for_user_restore(
                             sandbox_id,
                             join_deadline,
                             lease_remaining,
+                            sealed,
                             &mut join_backoff,
                         )
                         .await?
                     {
                         UserRestoreJoin::Completed(_) => {
+                            unstarted_live.disarm();
                             return Ok(ActivationCompletion::Joined);
                         }
                         UserRestoreJoin::Claimable => {
@@ -1479,6 +1556,7 @@ impl KubernetesSubstrate {
                         .await?
                         .is_some()
                     {
+                        unstarted_live.disarm();
                         return Ok(ActivationCompletion::Joined);
                     }
                     return Err(err);
@@ -1505,13 +1583,25 @@ impl KubernetesSubstrate {
             return Err(err);
         }
         // The drive creates the pod under the cap this claim decided, and
-        // with `Reserved` reserves nothing of its own: the charge carries this
-        // reservation into the wake's detached leader.
+        // with `Reserved` reserves nothing of its own: the charge carries any
+        // newly acquired or entry-held reservation into the wake's detached leader.
         let mut intent = intent;
-        intent.charge = charge.with_live(&pplx_space_substrate::client_live_cap::LiveHandoff::new(
-            live,
-        ));
-        let sandbox = self.store.require_sandbox(sandbox_id).await?;
+        intent.charge = match live {
+            Some(live) => charge.with_live(
+                &pplx_space_substrate::client_live_cap::LiveHandoff::new(Some(live)),
+            ),
+            None => charge,
+        };
+        unstarted_live.replace_charge(&intent.charge);
+        let sandbox = match self.store.require_sandbox(sandbox_id).await {
+            Ok(sandbox) => sandbox,
+            Err(err) => {
+                self.release_rejected_restore_claim(sandbox_id, restore_claim)
+                    .await;
+                return Err(err);
+            }
+        };
+        unstarted_live.disarm();
         let activation = self
             .wake_execution_inner(
                 &sandbox,
@@ -1579,6 +1669,7 @@ impl KubernetesSubstrate {
         intent: &RestoreIntent,
         restore_claim_handling: RestoreClaimHandling,
     ) -> Result<ExecutionActivation, SubstrateError> {
+        let mut unstarted_live = UnstartedLiveHandoffGuard::new(&intent.charge);
         // Fail terminal lifecycles fast, before joining a run some other
         // caller started for a still-wakeable row.
         ensure_wake_recovery_lifecycle(sandbox)?;
@@ -1595,6 +1686,7 @@ impl KubernetesSubstrate {
             && intent.coalesces
             && intent.target.activity().is_none();
         if !coalesce {
+            unstarted_live.disarm();
             return self
                 .wake_execution_uncoalesced(
                     sandbox,
@@ -1607,7 +1699,7 @@ impl KubernetesSubstrate {
         }
 
         let sandbox_id = sandbox.id;
-        let (_, join_deadline) = ready_wait_bounds(timeout);
+        let (_, join_deadline) = self.budgets.ready_wait_bounds(timeout);
         let wait_deadline = join_deadline + COALESCED_RUN_PUBLISH_GRACE;
         let mut rerace_backoff = RecoveryJoinBackoff::new(self.recovery_join_backoff);
         let mut wake_sandbox = sandbox.clone();
@@ -1615,6 +1707,8 @@ impl KubernetesSubstrate {
             let outcome = self
                 .wake_coalescer
                 .join_or_start(sandbox_id, wait_deadline, || {
+                    unstarted_live.disarm();
+                    let run_live = UnstartedLiveHandoffGuard::new(&intent.charge);
                     let substrate = self.clone();
                     let run_sandbox = wake_sandbox.clone();
                     let handling = restore_claim_handling.clone();
@@ -1626,6 +1720,8 @@ impl KubernetesSubstrate {
                     pplx_space_substrate::wake_trace::scope(
                         wake_trace,
                         pplx_space_substrate::retry_deferral::scope(retry_deferral, async move {
+                            let mut run_live = run_live;
+                            run_live.disarm();
                             substrate
                                 .wake_execution_uncoalesced(
                                     &run_sandbox,
@@ -1656,6 +1752,7 @@ impl KubernetesSubstrate {
                         metric_identity,
                         WakeCoalesceOutcome::Owned,
                     );
+                    unstarted_live.disarm();
                     return Ok(activation);
                 }
                 Ok(WorkOutcome::Joined(activation)) => {
@@ -1663,6 +1760,7 @@ impl KubernetesSubstrate {
                         metric_identity,
                         WakeCoalesceOutcome::Joined,
                     );
+                    unstarted_live.disarm();
                     return Ok(ExecutionActivation::joined(activation.binding));
                 }
                 Ok(WorkOutcome::Failed {
@@ -1716,12 +1814,19 @@ impl KubernetesSubstrate {
                     // lease-derived retry hint the pre-coalescer follower
                     // path carried: the client's Retry-After should track
                     // the live owner's lease, not a flat constant.
-                    let lease_remaining = self
+                    let snap = self
                         .store
-                        .fetch_restore_ownership_snapshot(sandbox_id)
+                        .fetch_restore_ownership_snapshot_view(sandbox_id)
                         .await
-                        .ok()
-                        .map(|(_, _, remaining_secs)| remaining_secs)
+                        .ok();
+                    if snap.as_ref().is_some_and(|s| s.memory_dropped) {
+                        return Err(super::store::memory_dropped_restore_pending());
+                    }
+                    if snap.as_ref().is_some_and(|s| s.memory_drop_sealed) {
+                        return Err(super::store::memory_drop_in_progress());
+                    }
+                    let lease_remaining = snap
+                        .map(|s| s.ownership_remaining_secs)
                         .filter(|remaining_secs| *remaining_secs > 0.0)
                         .map(Duration::from_secs_f64);
                     return Err(SubstrateError::RestoreInFlight {
@@ -1745,6 +1850,7 @@ impl KubernetesSubstrate {
         intent: &RestoreIntent,
         restore_claim_handling: RestoreClaimHandling,
     ) -> Result<ExecutionActivation, SubstrateError> {
+        let mut unstarted_live = UnstartedLiveHandoffGuard::new(&intent.charge);
         let sandbox_id = sandbox.id;
         ensure_wake_recovery_lifecycle(sandbox)?;
         // A user-initiated wake/restore takeover clears the
@@ -1760,7 +1866,7 @@ impl KubernetesSubstrate {
         // `started` row at generation ≥ 2 without restore context would
         // otherwise refuse. Evacuation and preclaimed callers keep the
         // fail-fast shape: the drain owns its own retry loop.
-        let (_, join_deadline) = ready_wait_bounds(timeout);
+        let (_, join_deadline) = self.budgets.ready_wait_bounds(timeout);
         let mut join_backoff = RecoveryJoinBackoff::new(self.recovery_join_backoff);
         let mut refreshed_sandbox = None;
         let mut conflict_started = None;
@@ -1776,25 +1882,26 @@ impl KubernetesSubstrate {
                 .await
             {
                 Ok(prepared) => break prepared,
-                Err(err @ SubstrateError::RestoreInFlight { .. })
-                    if restore_claim_handling.preclaimed.is_some()
-                        || !intent.claim.joins_in_flight() =>
+                Err(err)
+                    if restore_claim_handling.preclaimed.is_none()
+                        && intent.claim.joins_in_flight()
+                        && joinable_in_flight_claim(&err).is_some() =>
                 {
-                    return Err(err);
-                }
-                Err(SubstrateError::RestoreInFlight {
-                    lease_remaining, ..
-                }) => {
+                    let Some((lease_remaining, sealed)) = joinable_in_flight_claim(&err) else {
+                        return Err(err);
+                    };
                     match self
                         .wait_for_user_restore(
                             sandbox_id,
                             join_deadline,
                             lease_remaining,
+                            sealed,
                             &mut join_backoff,
                         )
                         .await?
                     {
                         UserRestoreJoin::Completed(binding) => {
+                            unstarted_live.disarm();
                             return Ok(ExecutionActivation::joined(*binding));
                         }
                         UserRestoreJoin::Claimable => {
@@ -1814,6 +1921,7 @@ impl KubernetesSubstrate {
                         && intent.claim.joins_completed_on_conflict() =>
                 {
                     if let Some(binding) = self.completed_user_restore_binding(sandbox_id).await? {
+                        unstarted_live.disarm();
                         return Ok(ExecutionActivation::joined(binding));
                     }
                     let sandbox = self.store.require_sandbox(sandbox_id).await?;
@@ -1871,7 +1979,6 @@ impl KubernetesSubstrate {
             crate::metrics::sandbox::api::restore_claim_lap(metric_identity, lap);
         };
         let mut intent = intent.clone();
-        // A reservation the request took at entry, carried by its charge.
         let mut live = intent.charge.take_live();
         // The claim-winner decides its live cap, then pays the deferred
         // activation charge; a refusal or rejection releases the claim it just
@@ -1895,6 +2002,9 @@ impl KubernetesSubstrate {
                 Err(err) => Err(err),
             };
             if let Err(err) = charged {
+                if let Some(mut live) = live {
+                    live.no_pod_yet();
+                }
                 self.release_rejected_restore_claim(sandbox_id, won_claim)
                     .await;
                 return Err(err);
@@ -1915,12 +2025,15 @@ impl KubernetesSubstrate {
             intent.charge = intent.charge.after_charge();
         }
         let cleanup_on_failure = restore_claim_handling.cleanup_on_failure;
-        // From here the drive may create the pod, so the reservation, whether
-        // this winner's or one the request took and its charge carried,
-        // lapses rather than releasing if the leader stops.
+        // Mark `pod_may_exist` up front in case shutdown aborts the detached task;
+        // pre-pod failures restore `no_pod_yet` to release the slot immediately.
         if let Some(live) = live.as_mut() {
             live.pod_may_exist();
         }
+        let live = pplx_space_substrate::client_live_cap::LiveHandoff::new(live);
+        let live_for_drive = live.clone();
+        let pod_materialization_entered = Arc::new(AtomicBool::new(false));
+        let pod_materialization_entered_for_drive = Arc::clone(&pod_materialization_entered);
         let shutdown_token = self.shutdown_token.clone();
         let sandbox_id = prepared.sandbox.id;
         let leader_span = tracing::info_span!("substrate.wake.leader", sandbox_id = %sandbox_id);
@@ -1936,6 +2049,8 @@ impl KubernetesSubstrate {
                     intent,
                     cleanup_on_failure,
                     join_deadline,
+                    pod_materialization_entered: pod_materialization_entered_for_drive,
+                    live: live_for_drive,
                 }));
                 // The reservation rides with the detached leader, so a
                 // disconnected caller doesn't uncount a restore still running.
@@ -1958,10 +2073,13 @@ impl KubernetesSubstrate {
                         result
                     }
                 };
-                // As in the inline restore: a failed drive may have left its
-                // pod, so the count lapses after one TTL either way.
-                if let Some(live) = live {
-                    live.keep();
+                // Keep the reservation TTL once pod materialization starts; release immediately on pre-pod error.
+                if let Some(mut live) = live.take() {
+                    if result.is_ok() || pod_materialization_entered.load(Ordering::Acquire) {
+                        live.keep();
+                    } else {
+                        live.no_pod_yet();
+                    }
                 }
                 result
             })
@@ -1983,6 +2101,8 @@ impl KubernetesSubstrate {
             intent,
             cleanup_on_failure,
             join_deadline,
+            pod_materialization_entered,
+            live,
         } = drive;
         let target_state = intent.target.state();
         let wake_activity = intent.target.activity();
@@ -2007,12 +2127,14 @@ impl KubernetesSubstrate {
                     retired_generation,
                 } => {
                     return self
-                        .redrive_started_recovery_after_suspend(
+                        .redrive_started_recovery_with_live(
                             &sandbox,
                             retired_generation,
                             join_deadline,
                             metric_identity,
-                            intent.charge.clone(),
+                            &intent.charge,
+                            &live,
+                            &pod_materialization_entered,
                             wake_activity,
                         )
                         .await;
@@ -2051,7 +2173,7 @@ impl KubernetesSubstrate {
         // margin above the caller's requested wait (capped at
         // `CREATE_READY_BUDGET`), so the caller's effective readiness wait
         // is never shortened by the margin.
-        let (wait_budget, phase_deadline) = ready_wait_bounds(timeout);
+        let (wait_budget, phase_deadline) = self.budgets.ready_wait_bounds(timeout);
         let requested_attempt_id = pplx_space_sandbox_model::SandboxActivationAttemptId::new();
         let activation_assignment = ActivationAttemptAssignment::new(
             requested_attempt_id,
@@ -2064,6 +2186,9 @@ impl KubernetesSubstrate {
         // the lifecycle cleanup decision without being reduced to a plain
         // `SubstrateError`.
         let wake_was_dispatched = AtomicBool::new(false);
+        let memory_drop_entered = AtomicBool::new(false);
+        let memory_drop_owned_by_task = AtomicBool::new(false);
+        let pod_step_entered = AtomicBool::new(false);
         // With the dispatch fence on, a user restore proves on its execution
         // that it hasn't sent its Wake and renews that proof while this future
         // lives; the Wake goes out only after ownership is confirmed under the
@@ -2073,7 +2198,7 @@ impl KubernetesSubstrate {
             .restore_claim
             .and_then(RestoreClaim::restore_lease_token)
             .filter(|_| self.store.restore_dispatch_fence().is_enabled());
-        let _fence_renewal = restore_dispatch.and_then(|restore_lease_token| {
+        let mut fence_renewal = restore_dispatch.and_then(|restore_lease_token| {
             self.store
                 .renew_unsent_user_restore_fence_until_dropped(sandbox_id, restore_lease_token)
         });
@@ -2083,25 +2208,60 @@ impl KubernetesSubstrate {
             } else if prepared.restore_started
                 || normalize_lifecycle(&sandbox.lifecycle) == "restoring"
             {
-                Some(self.suspend_restore_plan(&sandbox, intent.snapshot).await?)
+                match self.suspend_restore_plan(&sandbox, intent.snapshot).await {
+                    Ok(plan) => Some(plan),
+                    Err(err) => {
+                        if self
+                            .store
+                            .is_memory_dropped_disk_pin(sandbox.id)
+                            .await
+                            .unwrap_or(false)
+                        {
+                            memory_drop_entered.store(true, Ordering::Release);
+                        }
+                        return Err(err);
+                    }
+                }
             } else {
                 None
             };
-            // Decided before the pod exists, so a stranded sandbox is refused
-            // before anything is placed. Every restore here lands in the
-            // started lifecycle except a drain's evacuation, which keeps the
-            // sandbox's lifecycle and its environment.
+            // Decided before pod creation; drain evacuations pass `allow_wake_upgrade = false`
+            // while still enforcing retired-memory drop.
             let runtime_upgrade = match &restore_plan {
-                Some(plan) if intent.allows_runtime_upgrade => {
-                    self.activation_runtime_upgrade(
-                        sandbox_id,
-                        UpgradeActivation::Restore,
-                        plan.storage_uri.as_deref(),
-                    )
-                    .await?
+                Some(plan) if target_state != SandboxLifecycle::Stopped => {
+                    match self
+                        .decide_activation_runtime_with_wake_upgrade(
+                            sandbox_id,
+                            UpgradeActivation::Restore,
+                            plan.storage_uri.as_deref(),
+                            intent.allows_runtime_upgrade,
+                        )
+                        .await?
+                    {
+                        super::runtime_upgrade::ActivationRuntimePlan::NoWakeUpgrade => None,
+                        super::runtime_upgrade::ActivationRuntimePlan::WakeUpgrade(upgrade) => {
+                            Some(upgrade)
+                        }
+                        super::runtime_upgrade::ActivationRuntimePlan::DropMemoryAndColdBoot(
+                            to_default,
+                        ) => {
+                            memory_drop_entered.store(true, Ordering::Release);
+                            return self
+                                .execute_restore_memory_drop(
+                                    sandbox_id,
+                                    prepared.restore_claim,
+                                    &mut fence_renewal,
+                                    to_default,
+                                    &memory_drop_owned_by_task,
+                                    phase_deadline,
+                                )
+                                .await;
+                        }
+                    }
                 }
                 _ => None,
             };
+            pod_step_entered.store(true, Ordering::Release);
             // Boxed: `ensure_pod_exists` is a large future; inlining it here
             // overflows the test thread's stack.
             let (activation_attempt_id, joined_attempt_id) = match Box::pin(
@@ -2130,7 +2290,8 @@ impl KubernetesSubstrate {
                             .as_ref()
                             .and_then(|plan| plan.expected_local_artifact_id),
                     )
-                    .with_charge(&intent.charge),
+                    .with_charge(&intent.charge)
+                    .with_pod_materialization_entered(Arc::clone(&pod_materialization_entered)),
                 ),
             )
             .await
@@ -2376,20 +2537,24 @@ impl KubernetesSubstrate {
 
             Ok((binding, owned_attempt))
         };
+        let mut wait_budget_elapsed = false;
+        let on_wait_elapsed = |elapsed: &mut bool| {
+            *elapsed = true;
+            SubstrateError::Timeout {
+                message: format!(
+                    "sandbox wake did not reach readiness within {}s; the node is still \
+                     waking/restoring — retry the same sandbox to converge",
+                    wait_budget.as_secs()
+                ),
+                phase: None,
+            }
+        };
         let result = if let Some(generation) = started_recovery_generation
             && intent.redrives_started_recovery
         {
             tokio::select! {
-                result = tokio::time::timeout(wait_budget, wait) => match result {
-                    Ok(inner) => inner,
-                    Err(_elapsed) => Err(SubstrateError::Timeout {
-                        message: format!(
-                            "sandbox wake did not reach readiness within {}s; the node is still \
-                             waking/restoring — retry the same sandbox to converge",
-                            wait_budget.as_secs()
-                        ),
-                        phase: None,
-                    }),
+                result = tokio::time::timeout(wait_budget, wait) => {
+                    result.unwrap_or_else(|_| Err(on_wait_elapsed(&mut wait_budget_elapsed)))
                 },
                 sandbox = self.wait_for_started_recovery_superseded_by_suspend(sandbox_id) => {
                     let sandbox = sandbox?;
@@ -2403,31 +2568,35 @@ impl KubernetesSubstrate {
                             .await;
                     }
                     return self
-                        .redrive_started_recovery_after_suspend(
+                        .redrive_started_recovery_with_live(
                             &sandbox,
                             Some(generation),
                             join_deadline,
                             metric_identity,
-                            intent.charge.clone(),
+                            &intent.charge,
+                            &live,
+                            &pod_materialization_entered,
                             wake_activity,
                         )
                         .await;
                 }
             }
         } else {
-            match tokio::time::timeout(wait_budget, wait).await {
-                Ok(inner) => inner,
-                Err(_elapsed) => Err(SubstrateError::Timeout {
-                    message: format!(
-                        "sandbox wake did not reach readiness within {}s; the node is still \
-                         waking/restoring — retry the same sandbox to converge",
-                        wait_budget.as_secs()
-                    ),
-                    phase: None,
-                }),
-            }
+            tokio::time::timeout(wait_budget, wait)
+                .await
+                .unwrap_or_else(|_| Err(on_wait_elapsed(&mut wait_budget_elapsed)))
         };
-        drop(_fence_renewal);
+        drop(fence_renewal);
+        if memory_drop_owned_by_task.load(Ordering::Acquire)
+            && let Err(err) = result
+        {
+            if wait_budget_elapsed {
+                return Err(self
+                    .in_flight_detached_restore_memory_drop(sandbox_id)
+                    .await);
+            }
+            return Err(err);
+        }
         let wake_dispatch = if wake_was_dispatched.load(Ordering::Acquire) {
             WakeDispatchStatus::MayHaveLanded
         } else {
@@ -2470,12 +2639,14 @@ impl KubernetesSubstrate {
                     .await;
             }
             return self
-                .redrive_started_recovery_after_suspend(
+                .redrive_started_recovery_with_live(
                     &sandbox,
                     Some(generation),
                     join_deadline,
                     metric_identity,
-                    intent.charge.clone(),
+                    &intent.charge,
+                    &live,
+                    &pod_materialization_entered,
                     wake_activity,
                 )
                 .await;
@@ -2488,6 +2659,23 @@ impl KubernetesSubstrate {
             &result,
         )
         .await;
+
+        let pre_pod_failure = result.is_err()
+            && (memory_drop_entered.load(Ordering::Acquire)
+                || !pod_step_entered.load(Ordering::Acquire));
+        if cleanup_on_failure && pre_pod_failure {
+            self.cleanup_pre_pod_restore_failure(
+                sandbox_id,
+                prepared.restore_claim,
+                activation_assignment.assigned(),
+                memory_drop_entered.load(Ordering::Acquire),
+                wait_budget_elapsed,
+                result.as_ref().err(),
+                wake_dispatch,
+            )
+            .await;
+        }
+        let cleanup_on_failure = cleanup_on_failure && !pre_pod_failure;
 
         if cleanup_on_failure
             && restore_failure_should_revert_to_suspended(
@@ -2692,6 +2880,16 @@ pub(super) fn wake_failure_should_release_restore_lease(
         ))
 }
 
+fn joinable_in_flight_claim(err: &SubstrateError) -> Option<(Option<Duration>, bool)> {
+    match err {
+        SubstrateError::RestoreInFlight {
+            lease_remaining, ..
+        } => Some((*lease_remaining, false)),
+        _ if super::store::is_memory_drop_in_progress(err) => Some((None, true)),
+        _ => None,
+    }
+}
+
 /// Root rollback invariant for failed restores: only a fresh
 /// `suspended -> restoring` claim may return to `suspended`, and only on a
 /// clean failure.
@@ -2702,6 +2900,41 @@ pub(super) fn restore_failure_should_revert_to_suspended(
 ) -> bool {
     matches!(claim, Some(RestoreClaim::FreshFromSuspended { .. }))
         && wake_failure_should_revert_to_suspended(err, dispatch)
+}
+
+/// Releases an entry-held [`LiveHandoff`] immediately (`no_pod_yet`) if the
+/// restore or wake attempt exits or cancels before handing `live` to a
+/// detached pod-materializing leader or joining a completed restore.
+struct UnstartedLiveHandoffGuard {
+    charge: RecoveryCharge,
+    disarmed: bool,
+}
+
+impl UnstartedLiveHandoffGuard {
+    fn new(charge: &RecoveryCharge) -> Self {
+        Self {
+            charge: charge.clone(),
+            disarmed: false,
+        }
+    }
+
+    fn replace_charge(&mut self, charge: &RecoveryCharge) {
+        self.charge = charge.clone();
+    }
+
+    fn disarm(&mut self) {
+        self.disarmed = true;
+    }
+}
+
+impl Drop for UnstartedLiveHandoffGuard {
+    fn drop(&mut self) {
+        if !self.disarmed
+            && let Some(mut live) = self.charge.take_live()
+        {
+            live.no_pod_yet();
+        }
+    }
 }
 
 #[cfg(test)]

@@ -1087,6 +1087,29 @@ impl KubernetesSubstrate {
         }
     }
 
+    /// Rebind background task tracking and cooperative cancellation to a
+    /// caller-owned lifecycle scope while keeping reflector caches warm.
+    pub fn with_lifecycle(
+        mut self,
+        shutdown_token: CancellationToken,
+        task_tracker: TaskTracker,
+    ) -> Self {
+        self.restore_waiters = RestoreWaiters::new(
+            self.store.clone(),
+            shutdown_token.clone(),
+            task_tracker.clone(),
+        );
+        self.wake_coalescer = Arc::new(pplx_space_work_coalescer::WorkCoalescer::with_tracker(
+            task_tracker.clone(),
+        ));
+        self.pod_get_coalescer = Arc::new(pplx_space_work_coalescer::WorkCoalescer::with_tracker(
+            task_tracker.clone(),
+        ));
+        self.shutdown_token = shutdown_token;
+        self.task_tracker = task_tracker;
+        self
+    }
+
     /// Reconcile kube Nodes carrying the sandbox selector into the SPACE
     /// `nodes` / `node_k8s` tables. Selected nodes are upserted; stale ready
     /// rows absent from the full watcher-backed Node membership are demoted

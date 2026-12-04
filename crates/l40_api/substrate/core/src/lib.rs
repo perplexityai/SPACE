@@ -1286,6 +1286,11 @@ pub trait SubstrateAdapter: Send + Sync {
     /// execution.
     fn check_node_pool_placement(&self, node_pool: &NodePoolName) -> Result<(), SubstrateError>;
 
+    /// Whether this substrate enforces runtime-environment memory retirement on
+    /// restore. Substrates without restore-time memory retirement return
+    /// [`SubstrateError::Unsupported`] so admin retirement refuses with 501.
+    fn check_environment_memory_retirement(&self) -> Result<(), SubstrateError>;
+
     /// Create the active execution object for a newly-created sandbox.
     ///
     /// Implementations may return a binding if the endpoint is known

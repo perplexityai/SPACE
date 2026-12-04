@@ -161,6 +161,29 @@ impl Substrate {
         }
     }
 
+    /// Rebind background substrate tasks and cooperative cancellation to
+    /// `shutdown_token` and `task_tracker`.
+    pub fn with_lifecycle(
+        self,
+        shutdown_token: CancellationToken,
+        task_tracker: TaskTracker,
+    ) -> Self {
+        match self.inner {
+            Inner::Direct(substrate) => {
+                drop((shutdown_token, task_tracker));
+                Self {
+                    inner: Inner::Direct(substrate),
+                }
+            }
+            #[cfg(feature = "kubernetes")]
+            Inner::Kubernetes(substrate) => Self {
+                inner: Inner::Kubernetes(Box::new(
+                    (*substrate).with_lifecycle(shutdown_token, task_tracker),
+                )),
+            },
+        }
+    }
+
     /// Clear any cached runtime environment policy after a local admin write.
     pub fn invalidate_runtime_policy_cache(&self) {
         match &self.inner {
@@ -670,6 +693,14 @@ impl SubstrateAdapter for Substrate {
             Inner::Direct(substrate) => substrate.check_node_pool_placement(node_pool),
             #[cfg(feature = "kubernetes")]
             Inner::Kubernetes(substrate) => substrate.check_node_pool_placement(node_pool),
+        }
+    }
+
+    fn check_environment_memory_retirement(&self) -> Result<(), SubstrateError> {
+        match &self.inner {
+            Inner::Direct(substrate) => substrate.check_environment_memory_retirement(),
+            #[cfg(feature = "kubernetes")]
+            Inner::Kubernetes(substrate) => substrate.check_environment_memory_retirement(),
         }
     }
 

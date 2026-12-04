@@ -622,6 +622,14 @@ impl SandboxController {
             .check_node_pool_placement(node_pool)
     }
 
+    /// Whether the substrate enforces runtime-environment memory retirement on
+    /// restore (see [`SubstrateAdapter::check_environment_memory_retirement`]).
+    pub fn check_environment_memory_retirement(&self) -> Result<(), SubstrateError> {
+        self.lifecycle
+            .substrate
+            .check_environment_memory_retirement()
+    }
+
     /// Clear any cached runtime environment policy after a local admin write.
     pub fn invalidate_runtime_policy_cache(&self) {
         self.lifecycle.substrate.invalidate_runtime_policy_cache();
