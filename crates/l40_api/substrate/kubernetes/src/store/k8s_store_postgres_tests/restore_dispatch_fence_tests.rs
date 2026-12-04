@@ -357,7 +357,10 @@ pub(super) async fn a_renewed_fence_keeps_a_live_owners_restore(
 
     // Assert.
     assert!(renewed_live, "a live owner renews its unexpired fence");
-    assert!(after_expiry > before_expiry, "renewal must extend the fence expiry");
+    assert!(
+        after_expiry > before_expiry,
+        "renewal must extend the fence expiry"
+    );
     assert_in_flight(kept, "a renewed fence keeps the restore in flight");
     assert!(!renewed_expired, "an expired fence is not renewed");
     let takeover = store.begin_restore_lifecycle(sandbox_id, false).await?;
