@@ -152,6 +152,7 @@ COPY --from=rust-build /artifacts/etc/space-runtime-supervisor-compatibility /op
 COPY --from=rust-build /artifacts/bin/space-rtmgr-svc        /opt/space/bin/space-rtmgr-svc
 COPY --from=rust-build /artifacts/bin/space-rtmgr            /opt/space/bin/space-rtmgr
 COPY --from=rust-build /artifacts/bin/space-nodemgr-svc      /opt/space/bin/space-nodemgr-svc
+COPY --from=rust-build /artifacts/bin/space-nodemgr-nft-check /opt/space/bin/space-nodemgr-nft-check
 COPY --from=rust-build /artifacts/bin/space-sbxmgr          /opt/space/bin/space-sbxmgr
 COPY --from=rust-build /artifacts/bin/space-nodectl         /opt/space/bin/space-nodectl
 COPY --from=rust-build /artifacts/bin/space-sbxmgr-svc       /opt/space/bin/space-sbxmgr-svc

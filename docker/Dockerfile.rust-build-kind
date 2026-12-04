@@ -101,6 +101,7 @@ RUN hooks="$(cat test-hook-features)" && \
       --bin space-rtmgr-svc \
       --bin space-rtmgr \
       --bin space-nodemgr-svc \
+      --bin space-nodemgr-nft-check \
       --bin space-sbxmgr \
       --bin space-nodectl \
       --bin space-sbxmgr-svc \
@@ -184,6 +185,7 @@ RUN cargo build --locked --release ${SPACE_KIND_CARGO_EXCLUDE:+--workspace --exc
       --bin space-rtmgr-svc \
       --bin space-rtmgr \
       --bin space-nodemgr-svc \
+      --bin space-nodemgr-nft-check \
       --bin space-sbxmgr \
       --bin space-nodectl \
       --bin space-sbxmgr-svc \
@@ -235,6 +237,7 @@ COPY --from=build /workspace/target/release/space-runtime-supervisor-compatibili
 COPY --from=build /workspace/target/release/space-rtmgr-svc /artifacts/bin/space-rtmgr-svc
 COPY --from=build /workspace/target/release/space-rtmgr /artifacts/bin/space-rtmgr
 COPY --from=build /workspace/target/release/space-nodemgr-svc /artifacts/bin/space-nodemgr-svc
+COPY --from=build /workspace/target/release/space-nodemgr-nft-check /artifacts/bin/space-nodemgr-nft-check
 COPY --from=build /workspace/target/release/space-sbxmgr /artifacts/bin/space-sbxmgr
 COPY --from=build /workspace/target/release/space-nodectl /artifacts/bin/space-nodectl
 COPY --from=build /workspace/target/release/space-sbxmgr-svc /artifacts/bin/space-sbxmgr-svc
