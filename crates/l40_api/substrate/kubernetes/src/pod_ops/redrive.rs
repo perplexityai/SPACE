@@ -144,8 +144,12 @@ pub(super) fn classify_precondition_reread(
 /// when present, the restore lease. A dropped leader can outlive its lease and
 /// execution generations are reused by retries; either fence changing makes
 /// the delayed cleanup a no-op before it can retire the successor's claim.
+///
+/// A successor that renders a runtime upgrade disarms the guard before its
+/// create is sent: that pod's shim may boot the upgrade, so it and its claim
+/// stay for the operation's retry.
 struct RedriveClaimGuard {
-    handles: Option<(K8sStore, KubernetesState)>,
+    handles: Option<(K8sStore, KubernetesState, TaskTracker)>,
     span: tracing::Span,
     sandbox_id: SandboxId,
     pod_name: String,
@@ -163,13 +167,14 @@ impl RedriveClaimGuard {
     fn armed(
         store: &K8sStore,
         k8s: &KubernetesState,
+        task_tracker: &TaskTracker,
         sandbox_id: SandboxId,
         claim: &SandboxExecutionClaim,
         restore_lease_token: Option<Uuid>,
         activation_attempt_id: Option<pplx_space_sandbox_model::SandboxActivationAttemptId>,
     ) -> Self {
         Self {
-            handles: Some((store.clone(), k8s.clone())),
+            handles: Some((store.clone(), k8s.clone(), task_tracker.clone())),
             span: tracing::Span::current(),
             sandbox_id,
             pod_name: claim.row.pod_name.clone(),
@@ -186,7 +191,7 @@ impl RedriveClaimGuard {
 
 impl Drop for RedriveClaimGuard {
     fn drop(&mut self) {
-        let Some((store, k8s)) = self.handles.take() else {
+        let Some((store, k8s, task_tracker)) = self.handles.take() else {
             return;
         };
         let sandbox_id = self.sandbox_id;
@@ -200,7 +205,7 @@ impl Drop for RedriveClaimGuard {
             "re-drive dropped mid-flight; retiring creating claim in background"
         );
         let span = tracing::info_span!(parent: &self.span, "substrate.wake.redrive_cleanup", sandbox_id = %sandbox_id, generation);
-        tokio::spawn(
+        task_tracker.spawn(
             async move {
                 let retired = match store
                     .abandon_unmaterialized_create_claim_by_generation(
@@ -315,6 +320,7 @@ impl KubernetesSubstrate {
         suspend_restore_storage_uri: Option<&str>,
         restore_lease_token: Option<Uuid>,
         client_id: Option<&ClientId>,
+        runtime_upgrade: Option<&super::super::pod_runtime_upgrade::PodUpgrade>,
     ) -> Result<RedriveOutcome, SubstrateError> {
         let mut metric = RedriveMetricGuard {
             path,
@@ -329,6 +335,7 @@ impl KubernetesSubstrate {
                 suspend_restore_storage_uri,
                 restore_lease_token,
                 client_id,
+                runtime_upgrade,
             )
             .await;
         metric.outcome = Some(redrive_metric_outcome(&result));
@@ -378,6 +385,7 @@ impl KubernetesSubstrate {
         // The label of the successor pod: the client of the activation that
         // drives this re-drive.
         client_id: Option<&ClientId>,
+        runtime_upgrade: Option<&super::super::pod_runtime_upgrade::PodUpgrade>,
     ) -> Result<RedriveOutcome, SubstrateError> {
         let pod_name = &claim.row.pod_name;
         let activation_attempt_id = claim.row.activation_attempt_id;
@@ -609,11 +617,25 @@ impl KubernetesSubstrate {
         let mut claim_guard = RedriveClaimGuard::armed(
             &self.store,
             &self.k8s,
+            &self.task_tracker,
             sandbox.id,
             claim,
             restore_lease_token,
             activation_attempt_id,
         );
+        // Set once a create rendering a runtime upgrade is sent: its pod may
+        // exist and its shim may be booting the upgrade or rolling it back,
+        // so from then on no failure or cancellation deletes the pod or
+        // retires its claim. The claim stays `creating`, and a retry of the
+        // operation hydrates the pod it finds at the claim's name, or creates
+        // it when none is there, and reads the upgrade's outcome, as after the
+        // fresh create's persistence failure. One exception: a persist that
+        // finds this materialization's ownership revoked (`Ok(None)` below)
+        // still deletes the pod and forgets its tracking. That's safe because
+        // another activation owns the execution, so nothing of this attempt
+        // waits on the pod, and the node's settle rolls back a boot the
+        // delete interrupts.
+        let mut upgrade_pod_sent = false;
         let redrive_result: Result<RedriveOutcome, SubstrateError> = async {
             // Build the successor context directly: keep the portable S3
             // snapshot and the source-node annotation (provenance for later
@@ -630,6 +652,10 @@ impl KubernetesSubstrate {
                 suspend_restore_source_node: source_node_annotation.as_deref(),
                 direct_node_name: None,
                 preferred_node_name: None,
+                // The successor renders this materialization's upgrade, if
+                // any. The predecessor it replaces was never bound to a node,
+                // so no shim ran whatever upgrade that pod carried.
+                runtime_upgrade,
             });
             let auto_lifecycle = self
                 .store
@@ -656,6 +682,10 @@ impl KubernetesSubstrate {
                 .resolve_pod_environment(sandbox, &cross_node_context)
                 .await?;
 
+            if runtime_upgrade.is_some() {
+                upgrade_pod_sent = true;
+                claim_guard.disarm();
+            }
             let cross_node_pod = match create_sandbox_pod(
                 &self.k8s,
                 self.sandbox_pod_request(
@@ -689,7 +719,18 @@ impl KubernetesSubstrate {
                     );
                     return Ok(RedriveOutcome::PodRetained { cross_node: true });
                 }
+                Err(err) if upgrade_pod_sent && !create_rejected_by_api_server(&err) => {
+                    return Err(SubstrateError::restore_in_flight(format!(
+                        "failed to re-create restore pod cross-node: {err}; Kubernetes may have \
+                         committed pod {pod_name}, which carries the runtime upgrade, so it and \
+                         its execution are kept for a retry"
+                    )));
+                }
                 Err(err) => {
+                    // A create the API server refused left no pod, so the
+                    // claim is retired below as for a successor without an
+                    // upgrade.
+                    upgrade_pod_sent = false;
                     return Err(SubstrateError::Failed {
                         message: format!("failed to re-create restore pod cross-node: {err}"),
                     });
@@ -712,7 +753,9 @@ impl KubernetesSubstrate {
                 Ok(None) => {
                     // Materialization ownership was revoked between the two
                     // creates; drop the cross-node pod we just made and let the
-                    // winner drive.
+                    // winner drive. Also for a pod carrying a runtime upgrade:
+                    // the winner owns the execution, and the node's settle
+                    // rolls back a boot this delete interrupts.
                     self.delete_pod_and_forget_tracking(
                         sandbox.id,
                         pod_name,
@@ -722,6 +765,10 @@ impl KubernetesSubstrate {
                     .await?;
                     Ok(RedriveOutcome::OwnershipLost)
                 }
+                Err(error) if upgrade_pod_sent => Err(SubstrateError::restore_in_flight(format!(
+                    "{error}; cross-node restore pod {pod_name} carries the runtime upgrade \
+                         and may be running it, so it and its execution are kept for a retry"
+                ))),
                 Err(error) => {
                     // Mirror the fresh-create path: never leave an untracked
                     // pod behind a failed persist.
@@ -747,10 +794,12 @@ impl KubernetesSubstrate {
         }
         .await;
         // Reached only when the block ran to completion; a drop mid-block
-        // leaves the guard armed and its `Drop` retires the claim.
+        // leaves the guard armed, unless an upgrade's create was sent, and
+        // its `Drop` retires the claim.
         claim_guard.disarm();
 
         match redrive_result {
+            Err(err) if upgrade_pod_sent => Err(err),
             Ok(outcome) => {
                 if matches!(outcome, RedriveOutcome::Redriven(_)) {
                     tracing::info!(

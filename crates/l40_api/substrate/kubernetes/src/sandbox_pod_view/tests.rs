@@ -160,18 +160,21 @@ fn view_keeps_every_consumer_field_and_drops_the_rest() {
         view.container_statuses(),
         &SandboxContainerStatuses {
             containers: Box::new([SandboxContainerState {
+                name: "sandbox".into(),
                 terminated: Some(SandboxContainerTerminated {
                     finished_at: Some(ts("2026-10-01T00:04:00Z")),
                 }),
                 ..Default::default()
             }]),
             init_containers: Box::new([SandboxContainerState {
+                name: "init".into(),
                 waiting: Some(SandboxContainerWaiting {
                     reason: Some("ContainerCreating".into()),
                 }),
                 ..Default::default()
             }]),
             ephemeral_containers: Box::new([SandboxContainerState {
+                name: "debug".into(),
                 running: true,
                 ..Default::default()
             }]),
