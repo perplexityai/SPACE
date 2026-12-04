@@ -222,6 +222,21 @@ guest, so it cannot show that a request above the node's guest maximum was
 capped. To check a guest's memory, read it inside the sandbox, for example
 `MemTotal` in `/proc/meminfo`, which sits slightly below the allocation.
 
+## Delete window at create
+
+The reserved metadata key `space.delete_after` adds a delete window to a
+sandbox that suspends on timeout. Its value is a duration such as `30d` (one
+number followed by `s`, `m`, `h` or `d`). After the sandbox has had no access
+for that long, it is due for deletion. The window must be longer than `timeout`
+and requires `autoPause`; otherwise create returns HTTP 400. ECW consumes the
+key, so it does not appear in the sandbox's stored metadata.
+
+Later timeout, connect and refresh calls, and resumes that keep `autoPause`,
+change only the suspend timeout and keep the delete window. A timeout at or
+past the window moves deletion to one second after the suspend, so deletion
+never comes earlier than the window. A resume with `autoPause=false` deletes on
+timeout instead and drops the window.
+
 ## Compatibility contract
 
 ECW supports the E2B-shaped sandbox create, list, inspect, delete, connect,

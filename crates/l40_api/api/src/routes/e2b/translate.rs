@@ -14,8 +14,9 @@ use std::net::IpAddr;
 use crate::controllers::ControllerError;
 use crate::controllers::sandbox::list_page::ListPage;
 
+#[cfg(test)]
+pub(super) use crate::e2b::auto_lifecycle_policy as e2b_auto_lifecycle_policy;
 pub(super) use crate::e2b::{
-    auto_lifecycle_policy as e2b_auto_lifecycle_policy,
     lifecycle_config_from_policy as e2b_lifecycle_config_from_policy, with_ecw_dns_resolver_allows,
 };
 
@@ -28,6 +29,7 @@ pub(super) struct CreateSandboxTranslation {
 const NETWORK_POLICY_METADATA_KEY: &str = "network.policy";
 const TLS_INTERCEPTION_METADATA_KEY: &str = "network.tls_interception";
 const RESOURCES_METADATA_KEY: &str = "space.resources";
+const DELETE_AFTER_METADATA_KEY: &str = "space.delete_after";
 
 #[derive(Debug, Default, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -59,6 +61,14 @@ pub(super) fn translate_create_request(
     // The native field is `resources.<name>`; ECW's is the reserved
     // `space.resources` metadata key.
     .map_err(|error| E2bApiError::bad_request(format!("space.{error}")))?;
+    let delete_after_secs = req
+        .metadata
+        .remove(DELETE_AFTER_METADATA_KEY)
+        .map(|raw| pplx_space_durations::parse_simple_duration_secs(&raw))
+        .transpose()
+        .map_err(|error| {
+            E2bApiError::bad_request(format!("invalid space.delete_after: {error}"))
+        })?;
     let mut unsupported = Vec::new();
     let network_policy = if let Some(raw) = req.metadata.remove(NETWORK_POLICY_METADATA_KEY) {
         if req.network.is_some()
@@ -136,7 +146,26 @@ pub(super) fn translate_create_request(
     let timeout_secs = req.timeout.unwrap_or(ECW_DEFAULT_CREATE_TIMEOUT_SECS);
     let auto_pause = req.auto_pause.unwrap_or(false);
     let auto_resume = parse_e2b_auto_resume(req.auto_resume.as_ref())?;
-    let auto_lifecycle = e2b_auto_lifecycle_policy(timeout_secs, auto_pause, auto_resume);
+    // A delete window trails the suspend on timeout as a later access-idle stage.
+    if let Some(delete_after_secs) = delete_after_secs {
+        if !auto_pause {
+            return Err(E2bApiError::bad_request(
+                "space.delete_after requires autoPause",
+            ));
+        }
+        if delete_after_secs <= u64::from(timeout_secs.max(1)) {
+            return Err(E2bApiError::bad_request(
+                "space.delete_after must be longer than timeout",
+            ));
+        }
+    }
+    let auto_lifecycle = crate::e2b::E2bLifecycleConfig {
+        timeout_secs,
+        auto_pause,
+        auto_resume,
+        delete_after_secs,
+    }
+    .policy();
 
     Ok(CreateSandboxTranslation {
         native: CreateSandboxRequest {

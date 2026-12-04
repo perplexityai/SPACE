@@ -2104,6 +2104,42 @@ fn create_translation_rejects_invalid_resource_overrides() {
 }
 
 #[test]
+fn create_translation_appends_delete_window() {
+    let create = |delete_after: &str, auto_pause: bool| {
+        let mut request = base_create_request();
+        request.timeout = Some(900);
+        request.auto_pause = Some(auto_pause);
+        request
+            .metadata
+            .insert("space.delete_after".into(), delete_after.into());
+        translate_create_request(request)
+    };
+    let translated = create("30d", true).unwrap();
+    assert_eq!(
+        translated.native.auto_lifecycle,
+        Some(crate::e2b::access_idle_policy_with_delete(
+            900,
+            true,
+            false,
+            Some(30 * 86_400)
+        ))
+    );
+    assert!(
+        !translated
+            .native
+            .metadata
+            .contains_key("space.delete_after")
+    );
+    for (delete_after, auto_pause) in [("30d", false), ("15m", true), ("soon", true)] {
+        assert_eq!(
+            create(delete_after, auto_pause).unwrap_err().status,
+            StatusCode::BAD_REQUEST,
+            "{delete_after}"
+        );
+    }
+}
+
+#[test]
 fn create_translation_maps_supported_fields() {
     let mut request = base_create_request();
     request.template_id = Some("tmpl-123".to_string());
