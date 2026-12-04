@@ -2,6 +2,8 @@
 //! Destruction requires both the original inode and a still-private root.
 //! Sharing a root revokes that authority: a cache peer could graft another
 //! sandbox's real directories beneath it without changing the root inode.
+//! The cache and run roots open as `CloneTree::open` opens them; a refused
+//! root is an `Io` error.
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io;
@@ -9,11 +11,12 @@ use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use nix::fcntl::{OFlag, open, openat};
+use nix::fcntl::{OFlag, openat};
 use nix::sys::stat::Mode;
 use nix::unistd::{UnlinkatFlags, unlinkat};
 
 use crate::proto::CloneDirectoryIdentity;
+use crate::service::trusted_paths;
 
 const DIRECTORY: OFlag = OFlag::O_RDONLY
     .union(OFlag::O_DIRECTORY)
@@ -60,7 +63,7 @@ pub(crate) fn dispose_with_hook(
     after_pin: impl FnOnce(),
 ) -> Result<(), CloneDisposalError> {
     require_empty_run_directory(run, id)?;
-    let cache = File::from(open(cache, DIRECTORY, Mode::empty())?);
+    let cache = trusted_paths::open_directory(cache).map_err(trusted_paths::io_error)?;
     let root = match openat(&cache, id, DIRECTORY, Mode::empty()) {
         Ok(fd) => File::from(fd),
         Err(nix::errno::Errno::ENOENT) => {
@@ -103,7 +106,7 @@ pub(crate) fn dispose_with_hook(
 }
 
 fn require_empty_run_directory(run: &Path, id: &str) -> Result<(), CloneDisposalError> {
-    let run = File::from(open(run, DIRECTORY, Mode::empty())?);
+    let run = trusted_paths::open_directory(run).map_err(trusted_paths::io_error)?;
     let mut entries = match nix::dir::Dir::openat(&run, id, DIRECTORY, Mode::empty()) {
         Ok(entries) => entries,
         Err(nix::errno::Errno::ENOENT) => return Ok(()),
@@ -121,7 +124,7 @@ fn require_empty_run_directory(run: &Path, id: &str) -> Result<(), CloneDisposal
 }
 
 fn remove_run_directory(run: &Path, id: &str) -> Result<(), CloneDisposalError> {
-    let run = File::from(open(run, DIRECTORY, Mode::empty())?);
+    let run = trusted_paths::open_directory(run).map_err(trusted_paths::io_error)?;
     // Cloning creates only an empty run directory, never a runtime. Do not
     // recursively remove an unexpected execution or follow a replacement.
     match unlinkat(&run, id, UnlinkatFlags::RemoveDir) {

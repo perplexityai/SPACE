@@ -78,8 +78,10 @@ pub(super) mod service_tests {
     #[test]
     fn prepared_clone_disposal_retries_filesystem_failure_without_releasing_authority() {
         let temp = tempfile::tempdir().unwrap();
-        let cache = temp.path().join("cache");
-        let run = temp.path().join("run");
+        // The roots are opened without following any symlinked component.
+        let root = temp.path().canonicalize().unwrap();
+        let cache = root.join("cache");
+        let run = root.join("run");
         std::fs::create_dir(&run).unwrap();
         let req = crate::proto::CleanupPreparedCloneRequest {
             sandbox_id: SandboxId::new().to_string(),
