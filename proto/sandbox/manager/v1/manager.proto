@@ -108,10 +108,9 @@ service SandboxManager {
   rpc EnqueueArtifactBackup(EnqueueArtifactBackupRequest) returns (EnqueueArtifactBackupResponse);
 
   // Remove the entire local presence (wake-cache snapshot, instance
-  // rootfs, node-local DB rows) of a suspended sandbox whose cluster row
-  // no longer exists. Callers must have an authoritative cluster signal
-  // that the sandbox was deleted; the handler enforces that the local row
-  // is still `suspended` and quiescent before tearing down.
+  // rootfs, node-local DB rows, and any runtime) of an eligible, quiescent
+  // sandbox. Callers must have an authoritative signal that the cluster
+  // sandbox row no longer exists.
   rpc EvictClusterDeletedSandbox(EvictClusterDeletedSandboxRequest) returns (EvictClusterDeletedSandboxResponse);
 
   // Internal-only: move a stopped or suspended sandbox with a local disk to
@@ -1319,6 +1318,10 @@ message EnqueueArtifactBackupResponse {
 
 message EvictClusterDeletedSandboxRequest {
   string sandbox_id = 1;
+  // Lifecycle the caller used to classify and limit candidates. A different
+  // local lifecycle defers the eviction; older requests without this witness
+  // retain access only to the original eviction policy.
+  optional SandboxLifecycleState observed_lifecycle = 2;
 }
 
 message EvictClusterDeletedSandboxResponse {}

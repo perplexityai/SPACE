@@ -140,8 +140,8 @@ fn cluster_deleted_evict_selects_suspended_and_quarantined_but_not_started_or_ab
         local_state(present_quarantined_id, "quarantined"),
     ]);
 
-    let candidates =
-        select_cluster_deleted_evict_candidates(&deleted, &local_states, 25, |_| false);
+    let (candidates, _) =
+        select_cluster_deleted_evict_candidates(&deleted, &local_states, 25, false, |_| false);
 
     assert_eq!(candidates, vec![suspended_id, quarantined_id, stopped_id]);
 }
@@ -188,8 +188,8 @@ fn cluster_deleted_evict_selects_failed_restoring_but_not_live_restoring() {
         (failed_state_id.to_string(), failed_state),
     ]);
 
-    let candidates =
-        select_cluster_deleted_evict_candidates(&deleted, &local_states, 25, |_| false);
+    let (candidates, _) =
+        select_cluster_deleted_evict_candidates(&deleted, &local_states, 25, false, |_| false);
 
     assert_eq!(candidates, vec![failed_restoring_id]);
 }
@@ -223,10 +223,13 @@ fn cluster_deleted_evict_selects_terminal_teardown_suspend_but_not_a_publishable
         (other_failure_id.to_string(), other_failure),
     ]);
 
-    let candidates =
-        select_cluster_deleted_evict_candidates(&deleted, &local_states, 25, |_| false);
-
-    assert_eq!(candidates, vec![terminal_id]);
+    for enabled in [false, true] {
+        let (candidates, _) =
+            select_cluster_deleted_evict_candidates(&deleted, &local_states, 25, enabled, |_| {
+                false
+            });
+        assert_eq!(candidates, vec![terminal_id]);
+    }
 }
 
 #[test]
@@ -266,8 +269,8 @@ fn cluster_deleted_evict_requires_platform_owner_and_no_pool() {
         (pool_id.to_string(), pool_state),
     ]);
 
-    let candidates =
-        select_cluster_deleted_evict_candidates(&deleted, &local_states, 25, |_| false);
+    let (candidates, _) =
+        select_cluster_deleted_evict_candidates(&deleted, &local_states, 25, false, |_| false);
 
     assert_eq!(candidates, vec![platform_id]);
 }
@@ -284,7 +287,8 @@ fn cluster_deleted_evict_is_oldest_first_and_windowed() {
         local_state(newer_id, "suspended"),
     ]);
 
-    let candidates = select_cluster_deleted_evict_candidates(&deleted, &local_states, 1, |_| false);
+    let (candidates, _) =
+        select_cluster_deleted_evict_candidates(&deleted, &local_states, 1, false, |_| false);
 
     assert_eq!(candidates, vec![older_id]);
 }
@@ -302,12 +306,137 @@ fn cluster_deleted_evict_rotates_past_backed_off_candidates() {
         local_state(drainable, "suspended"),
     ]);
 
-    let candidates =
-        select_cluster_deleted_evict_candidates(&deleted, &local_states, 1, |sandbox_id| {
+    let (candidates, _) =
+        select_cluster_deleted_evict_candidates(&deleted, &local_states, 1, false, |sandbox_id| {
             sandbox_id == stuck_oldest
         });
 
     assert_eq!(candidates, vec![drainable]);
+}
+
+#[test]
+fn cluster_deleted_resident_ceiling_keeps_small_draining_nodes_eligible() {
+    for (resident_count, absent_count, threshold, suppress) in [
+        (4, 4, 10, false),
+        (18, 9, 10, false),
+        (18, 10, 10, true),
+        (14, 14, 10, true),
+        (24, 11, 12, false),
+        (24, 12, 12, true),
+    ] {
+        let ids = (0..resident_count)
+            .map(|i| format!("runtime-{i:02}"))
+            .collect::<Vec<_>>();
+        let mut local_states = ids
+            .iter()
+            .enumerate()
+            .map(|(i, id)| local_state(id, ["started", "paused", "stopping"][i % 3]))
+            .collect::<BTreeMap<_, _>>();
+        local_states.extend([local_state("old-stopped", "stopped")]);
+        let mut deleted = ids[..absent_count].to_vec();
+        deleted.extend([ids[0].clone(), "old-stopped".into()]);
+        for index in 0..30 {
+            let (id, mut state) = local_state(&format!("pool-{index}"), "paused");
+            state.pool_template = Some("seed".into());
+            deleted.push(id.clone());
+            local_states.insert(id, state);
+            let (id, state) =
+                local_state_with_owner(&format!("operator-{index}"), "started", "root@local");
+            deleted.push(id.clone());
+            local_states.insert(id, state);
+        }
+        let (candidates, suppression) =
+            select_cluster_deleted_evict_candidates(&deleted, &local_states, 100, true, |_| false);
+        assert_eq!(candidates.first(), Some(&"old-stopped"));
+        assert_eq!(
+            candidates.len(),
+            if suppress { 1 } else { 1 + absent_count }
+        );
+        assert_eq!(
+            suppression,
+            suppress.then_some(ResidentEvictionSuppression {
+                resident_candidates: absent_count,
+                resident_total: resident_count,
+                threshold,
+            }),
+        );
+    }
+}
+
+#[test]
+fn cluster_deleted_resident_attempts_do_not_spend_the_success_budget() {
+    let mut budget = ClusterDeletedEvictBudget::default();
+    for status in ["started", "paused", "stopping", "started", "paused"] {
+        let (_, local) = local_state("resident", status);
+        assert!(budget.admit_request(true, is_resident(&local)));
+        assert!(!budget.record_refusal(&tonic::Status::deadline_exceeded("still running")));
+    }
+    let (_, stopping) = local_state("stopping", "stopping");
+    assert!(!budget.admit_request(true, is_resident(&stopping)));
+    let (_, created) = local_state("created", "created");
+    for _ in 0..25 {
+        assert!(!budget.success_cap_reached());
+        assert!(budget.admit_request(true, is_resident(&created)));
+        budget.record_success();
+    }
+    assert!(budget.success_cap_reached());
+}
+
+#[test]
+fn cluster_deleted_unavailable_widening_skips_only_new_requests_for_the_sync() {
+    let mut disabled = tonic::Status::failed_precondition("disabled");
+    disabled.metadata_mut().insert(
+        pplx_space_sbx_mgr_client::IRRELEVANT_LOCAL_EVICTION_DISABLED_METADATA,
+        tonic::metadata::MetadataValue::from_static("true"),
+    );
+    for refusal in [disabled, tonic::Status::unimplemented("old manager")] {
+        let mut budget = ClusterDeletedEvictBudget::default();
+        assert!(budget.admit_request(true, true));
+        assert!(budget.record_refusal(&refusal));
+        assert!(!budget.admit_request(true, true));
+        assert!(!budget.admit_request(true, false));
+        assert!(budget.admit_request(false, false));
+        assert!(ClusterDeletedEvictBudget::default().admit_request(true, true));
+    }
+}
+
+#[test]
+fn cluster_deleted_widening_does_not_displace_existing_candidates() {
+    let local_states = BTreeMap::from([
+        local_state("a-created", "created"),
+        local_state("b-stopping", "stopping"),
+        local_state("c-restoring", "restoring"),
+        local_state("d-suspending", "suspending"),
+        local_state("e-failed", "failed"),
+        local_state("f-healthy", "started"),
+        local_state("z-stopped", "stopped"),
+    ]);
+    let deleted = local_states
+        .keys()
+        .filter(|id| *id != "f-healthy")
+        .cloned()
+        .collect::<Vec<_>>();
+    let (off, _) =
+        select_cluster_deleted_evict_candidates(&deleted, &local_states, 100, false, |_| false);
+    assert_eq!(off, vec!["z-stopped"]);
+    let (on, _) =
+        select_cluster_deleted_evict_candidates(&deleted, &local_states, 4, true, |_| false);
+    assert_eq!(
+        on,
+        vec!["z-stopped", "a-created", "b-stopping", "c-restoring"]
+    );
+    let (all, _) =
+        select_cluster_deleted_evict_candidates(&deleted, &local_states, 100, true, |_| false);
+    assert_eq!(
+        all,
+        vec![
+            "z-stopped",
+            "a-created",
+            "b-stopping",
+            "c-restoring",
+            "e-failed"
+        ]
+    );
 }
 
 /// node-ctl's default poll, the sync interval the eviction tests run at
@@ -351,6 +480,9 @@ fn cluster_deleted_evict_refusal_without_a_horizon_keeps_the_flat_backoff() {
     // as do the other non-failure codes.
     for status in [
         tonic::Status::failed_precondition("sandbox is an unclaimed pool slot"),
+        pplx_space_sbx_mgr_client::retained_filesystem_only_copy_status(
+            "retained filesystem may be the only copy".to_string(),
+        ),
         tonic::Status::not_found("row gone"),
         tonic::Status::unimplemented("old sbx-manager"),
         tonic::Status::unavailable("draining"),
@@ -361,6 +493,18 @@ fn cluster_deleted_evict_refusal_without_a_horizon_keeps_the_flat_backoff() {
             ClusterDeletedEvictDisposition::Deferred(CLUSTER_DELETED_EVICT_BACKOFF)
         );
     }
+}
+
+#[test]
+fn a_retained_only_copy_does_not_disable_or_count_against_widened_eviction() {
+    let status = pplx_space_sbx_mgr_client::retained_filesystem_only_copy_status(
+        "retained filesystem may be the only copy".to_string(),
+    );
+    let mut budget = ClusterDeletedEvictBudget::default();
+    assert!(budget.admit_request(true, false));
+    assert!(!budget.record_refusal(&status));
+    assert_eq!(budget.evicted(), 0);
+    assert!(budget.admit_request(true, false));
 }
 
 #[test]

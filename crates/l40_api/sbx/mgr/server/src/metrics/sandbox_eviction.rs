@@ -42,8 +42,19 @@ pub fn tick(result: &str, started_at: Instant, candidates: u64) {
 /// - `stale_upgrade_copy` — a runtime upgrade decided from another
 ///   checkpoint found this suspended copy, proven backed for its exact
 ///   pinned artifact, and evicted it to stage the decided checkpoint.
-pub fn evicted(reason: &str) {
-    counter("sandbox.evict.evicted", 1, &[tag("reason", reason)]);
+///
+/// `local_shape` is the observed sandbox lifecycle immediately before removal.
+/// For cluster-deleted eviction, `suspending` comes only from the existing
+/// path for a permanently refused teardown backup.
+pub fn evicted(reason: &str, local_shape: crate::state::SandboxState) {
+    counter(
+        "sandbox.evict.evicted",
+        1,
+        &[
+            tag("reason", reason),
+            tag("local_shape", local_shape.as_str()),
+        ],
+    );
 }
 
 /// Age of the sandbox's last local transition when its local presence

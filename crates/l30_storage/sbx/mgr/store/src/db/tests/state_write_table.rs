@@ -373,7 +373,7 @@ const EDGE_SOURCES: &[(&str, &[Node], Node)] = &[
     ("STOP_COMPLETE", &[Stopping], Stopped),
     ("AUTO_LIFECYCLE_STOP_SUSPENDED", &[Suspended], Stopped),
     ("DELETE_ADMISSION", &[Creating, Created, Starting, Started, Stopping, Stopped, Pausing, Paused, Resuming, Checkpointing, Suspending, Suspended, Restoring, CleanupRequired, CleanupFailed, Quarantined, Failed], Deleting),
-    ("EVICTION_CLAIM", &[Stopped, Suspending, Suspended, Restoring, Quarantined], Deleting),
+    ("EVICTION_CLAIM", &[Created, Started, Stopping, Stopped, Paused, Suspending, Suspended, Restoring, Quarantined, Failed], Deleting),
     ("CLEANUP_COMPLETE_CREATED", &[CleanupRequired, CleanupFailed], Created),
     ("CLEANUP_COMPLETE_STOPPED", &[CleanupRequired, CleanupFailed], Stopped),
     ("CLEANUP_COMPLETE_SUSPENDED", &[CleanupRequired, CleanupFailed], Suspended),

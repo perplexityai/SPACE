@@ -24,6 +24,11 @@ pub fn state_changed_at_witness(conn: &Connection, id: &str) -> Result<Option<St
     crate::db::sandbox_state_changed_at_witness(conn, id)
 }
 
+/// The last handoff to a new request or owner, not a lifecycle transition.
+pub fn requested_id_reuse_at(conn: &Connection, id: &str) -> Result<Option<String>> {
+    crate::db::eviction::requested_id_reuse_at(conn, id)
+}
+
 /// The route-identity provenance columns an adoption decision compares.
 /// Unlike [`sandbox`], a missing row is an error.
 pub fn route_identity_adoption(

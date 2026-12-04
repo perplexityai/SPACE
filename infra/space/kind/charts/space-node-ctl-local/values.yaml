@@ -2,6 +2,9 @@
 # (node registration) and runs the Kubernetes node-local controller. One
 # release per role: `space` and `space-builder` (`--set node.role=builder`).
 
+# Candidate selection only; sandbox-manager independently enforces its own gate.
+irrelevantLocalSandboxEvictionEnabled: false
+
 image:
   repository: space-worker
   tag: local

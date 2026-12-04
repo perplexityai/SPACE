@@ -104,9 +104,10 @@ const QUARANTINE_RECOVERY_CLAIM_HEARTBEAT: std::time::Duration =
 // filesystem stall. The staging-lock wait is bounded separately and far more
 // tightly, by `ORPHAN_STAGING_ADMISSION_WAIT`. `Duration` arithmetic is not const,
 // so the budget is composed in seconds and converted once, here.
-const QUARANTINE_RECOVERY_OPERATION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(
-    2 * crate::snapshot_restore::RESTORE_TRANSFER_WAIT_MAX_TOTAL.as_secs() + 2 * 60 * 60,
-);
+pub(super) const QUARANTINE_RECOVERY_OPERATION_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(
+        2 * crate::snapshot_restore::RESTORE_TRANSFER_WAIT_MAX_TOTAL.as_secs() + 2 * 60 * 60,
+    );
 
 /// How long an orphan restore waits for the sandbox's staging lock before giving
 /// the attempt up.

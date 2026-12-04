@@ -99,6 +99,7 @@ pub fn claim_pool_sandbox(
         "UPDATE sandboxes
          SET pool_template = NULL,
              user = ?1,
+             requested_id_reuse_at = ?3,
              process_env_json = ?2,
              updated_at = ?3
          WHERE id = ?4

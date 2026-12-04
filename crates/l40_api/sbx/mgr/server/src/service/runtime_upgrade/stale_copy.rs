@@ -296,9 +296,10 @@ impl crate::service::SandboxManagerService {
         crate::sandbox_eviction::report_eviction_outcome(
             sandbox_id,
             crate::sandbox_eviction::EvictReason::StaleUpgradeCopy,
+            crate::state::SandboxState::Suspended,
             pplx_space_events::SandboxEventDetails::default()
                 .local_artifact_id(pinned.artifact_id.to_string()),
-            &reported,
+            (&reported).into(),
             "stale suspended copy eviction for a runtime upgrade failed",
         );
         // The claim refuses a row that changed or is held as

@@ -68,6 +68,7 @@ knownEgress:
   domains: ""
 
 # Cluster-deleted eviction quiescence: unset (600 s); Kind's is in values-kind.yaml.
+irrelevantLocalSandboxEvictionEnabled: false
 
 # The window an operator's discard delete (`space-sbxmgr delete
 # --discard-retained-filesystem`) refuses within, from the suspend attempt's

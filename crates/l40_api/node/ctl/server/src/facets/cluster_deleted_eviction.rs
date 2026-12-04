@@ -9,6 +9,52 @@ use super::*;
 /// radius of a bad cluster answer; the backlog drains across syncs.
 pub(super) const CLUSTER_DELETED_EVICTS_PER_SYNC: usize = 25;
 
+/// Cap requests, not successful replies: a timed-out request can proceed detached.
+const CLUSTER_DELETED_RESIDENT_REQUESTS_PER_SYNC: usize = 5;
+
+#[derive(Default)]
+pub(super) struct ClusterDeletedEvictBudget {
+    evicted: u64,
+    resident_requests: usize,
+    widening_unavailable: bool,
+}
+
+impl ClusterDeletedEvictBudget {
+    pub(super) fn evicted(&self) -> u64 {
+        self.evicted
+    }
+
+    pub(super) fn success_cap_reached(&self) -> bool {
+        self.evicted >= CLUSTER_DELETED_EVICTS_PER_SYNC as u64
+    }
+
+    pub(super) fn admit_request(&mut self, widened: bool, resident: bool) -> bool {
+        if (widened && self.widening_unavailable)
+            || (resident && self.resident_requests >= CLUSTER_DELETED_RESIDENT_REQUESTS_PER_SYNC)
+        {
+            return false;
+        }
+        if resident {
+            self.resident_requests += 1;
+        }
+        true
+    }
+
+    pub(super) fn record_success(&mut self) {
+        self.evicted += 1;
+    }
+
+    /// Returns whether this refusal means the manager cannot accept the new path.
+    pub(super) fn record_refusal(&mut self, status: &tonic::Status) -> bool {
+        let unavailable = status.code() == Code::Unimplemented
+            || status.metadata().contains_key(
+                pplx_space_sbx_mgr_client::IRRELEVANT_LOCAL_EVICTION_DISABLED_METADATA,
+            );
+        self.widening_unavailable |= unavailable;
+        unavailable
+    }
+}
+
 /// How many candidates one sync may examine while filling the eviction
 /// cap. Wider than the cap so rows that defer within one sync cannot
 /// monopolize the window; the per-candidate backoff below handles rows
@@ -93,72 +139,108 @@ pub(super) const CLUSTER_DELETED_EVICT_SYNC_BUDGET: std::time::Duration =
 pub(super) const CLUSTER_DELETED_EVICT_RPC_TIMEOUT: std::time::Duration =
     std::time::Duration::from_secs(10);
 
-/// Pick which cluster-deleted sandbox ids to evict locally this tick:
-/// only ids whose local sbx-manager row is currently `suspended` (the
-/// leaked wake-cache shape), `restoring` with a persisted staging
-/// failure (the row a failed cross-node restore retains on the target
-/// "for retry" — a retry can never come once the cluster row is gone, and
-/// no other path reclaims it), or `suspending` with a permanently refused
-/// teardown backup (the row a pod teardown leaves when the sandbox was
-/// deleted mid-activation, whose suspend can never publish), owned by a
-/// platform user (`user:<uuid>` —
-/// positive evidence the cluster minted the sandbox; local-provenance
-/// rows like `root@local` or `tmplmgr@local` never had a cluster row, so
-/// its absence proves nothing about them), and not a pool slot. A
-/// `restoring` row without the failure marker is a first-attempt restore
-/// and is left alone, as is a `suspending` row without the terminal
-/// teardown-backup marker, and anything else mid-transition, failed, or
-/// already absent locally. Neither marker is a liveness proof — a retry of
-/// the failed restore reuses the row without clearing it. sbx-manager re-checks the owner, pool and quiescence guards, takes
-/// the staging lock non-blocking to prove no retry pull is live, and claims
-/// the row at the exact version it read before tearing anything down — but
-/// it makes no cluster call of its own: the `deleted_sandbox_ids` report
-/// this selection is drawn from IS the authority that the cluster row is
-/// gone, so getting that report right is this caller's responsibility, not
-/// something sbx-manager can recover from.
-/// Oldest first — UUIDv7 ids sort by creation time — so the largest
-/// accumulated dead weight drains ahead of fresh arrivals.
+/// Offer only non-pool platform sandboxes the control plane reports absent.
+/// The manager rechecks the observed lifecycle, owner, age and local locks
+/// before claiming a row; it relies on the report for cluster absence.
+/// Try the original eligible shapes first, then the opt-in shapes, oldest
+/// UUIDv7 first within each group.
 pub(super) fn select_cluster_deleted_evict_candidates<'a>(
     deleted_sandbox_ids: &'a [String],
     local_states: &BTreeMap<String, SandboxInfo>,
     window: usize,
+    irrelevant_local_sandbox_eviction_enabled: bool,
     is_backed_off: impl Fn(&str) -> bool,
-) -> Vec<&'a str> {
+) -> (Vec<&'a str>, Option<ResidentEvictionSuppression>) {
     let mut candidates = deleted_sandbox_ids
         .iter()
-        .filter(|sandbox_id| !is_backed_off(sandbox_id))
         .filter(|sandbox_id| {
             local_states.get(*sandbox_id).is_some_and(|state| {
-                local_row_is_cluster_deleted_reclaimable(state)
-                    && state.pool_template.is_none()
-                    && state
-                        .owner
-                        .as_deref()
-                        .and_then(|owner| SandboxOwner::parse(owner).ok())
-                        .is_some_and(|owner| owner.is_platform_user())
+                local_row_is_cluster_deleted_reclaimable(
+                    state,
+                    irrelevant_local_sandbox_eviction_enabled,
+                ) && is_cluster_owned(state)
             })
         })
         .map(String::as_str)
         .collect::<Vec<_>>();
     candidates.sort_unstable();
     candidates.dedup();
+    // Decide before per-id backoff and the window: neither should make an
+    // implausible absent report look safe on the next sync. This is separate
+    // from the control plane's ceiling on all absent IDs.
+    let suppression = if irrelevant_local_sandbox_eviction_enabled {
+        let resident_total = local_states
+            .values()
+            .filter(|state| is_resident(state) && is_cluster_owned(state))
+            .count();
+        let resident_candidates = candidates
+            .iter()
+            .filter(|id| is_resident(&local_states[**id]))
+            .count();
+        let threshold = 10.max(resident_total / 2);
+        (resident_candidates >= threshold).then_some(ResidentEvictionSuppression {
+            resident_candidates,
+            resident_total,
+            threshold,
+        })
+    } else {
+        None
+    };
+    candidates.retain(|id| {
+        !is_backed_off(id) && (suppression.is_none() || !is_resident(&local_states[*id]))
+    });
+    // Keep shipped cleanup ahead of opted-in shapes, even against an old
+    // sbx-manager that does not know the disabled refusal signal.
+    candidates.sort_unstable_by_key(|id| {
+        (
+            !local_row_is_cluster_deleted_reclaimable(&local_states[*id], false),
+            *id,
+        )
+    });
     candidates.truncate(window);
-    candidates
+    (candidates, suppression)
 }
 
-/// The local row shapes a cluster-deleted report may reclaim: a
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct ResidentEvictionSuppression {
+    pub(super) resident_candidates: usize,
+    pub(super) resident_total: usize,
+    pub(super) threshold: usize,
+}
+
+fn is_cluster_owned(state: &SandboxInfo) -> bool {
+    state.pool_template.is_none()
+        && state
+            .owner
+            .as_deref()
+            .and_then(|owner| SandboxOwner::parse(owner).ok())
+            .is_some_and(|owner| owner.is_platform_user())
+}
+
+pub(super) fn is_resident(state: &SandboxInfo) -> bool {
+    use pplx_space_sbx_mgr_client::proto::SandboxLifecycleState::{Paused, Started, Stopping};
+    matches!(
+        state
+            .observed_status()
+            .ok()
+            .and_then(|status| status.unowned()),
+        Some(Started | Paused | Stopping)
+    )
+}
+
+/// The original row shapes a cluster-deleted report may reclaim: a
 /// stopped rootfs, a suspended wake-cache copy, a failed cross-node restore's retained
 /// `restoring` row (identified by any persisted `failure_reason`; a
 /// whitespace-only reason is treated as no marker, matching sbx-manager),
 /// or a `suspending` row whose teardown suspend had its durable backup
 /// permanently refused, or a quarantined row retained for a deleted sandbox.
 ///
-/// The `suspending` shape matches one exact reason rather than "any
-/// failure", because that is the only `suspending` failure that ends the
-/// row's own publication path for good. Other reasons sit on suspends
-/// recovery can still finish, and offering them would spend eviction
-/// budget and back-off slots on ids sbx-manager is bound to refuse.
-pub(super) fn local_row_is_cluster_deleted_reclaimable(state: &SandboxInfo) -> bool {
+/// The opt-in also offers additional states. The manager requires the
+/// relevant operation window to have expired before claiming those rows.
+pub(super) fn local_row_is_cluster_deleted_reclaimable(
+    state: &SandboxInfo,
+    irrelevant_local_sandbox_eviction_enabled: bool,
+) -> bool {
     use pplx_space_sbx_mgr_client::proto::SandboxLifecycleState;
     match state
         .observed_status()
@@ -170,10 +252,20 @@ pub(super) fn local_row_is_cluster_deleted_reclaimable(state: &SandboxInfo) -> b
             | SandboxLifecycleState::Suspended
             | SandboxLifecycleState::Quarantined,
         ) => true,
-        Some(SandboxLifecycleState::Restoring) => state
-            .failure_reason
-            .as_deref()
-            .is_some_and(|reason| !reason.trim().is_empty()),
+        Some(
+            SandboxLifecycleState::Created
+            | SandboxLifecycleState::Stopping
+            | SandboxLifecycleState::Started
+            | SandboxLifecycleState::Paused
+            | SandboxLifecycleState::Failed,
+        ) => irrelevant_local_sandbox_eviction_enabled,
+        Some(SandboxLifecycleState::Restoring) => {
+            irrelevant_local_sandbox_eviction_enabled
+                || state
+                    .failure_reason
+                    .as_deref()
+                    .is_some_and(|reason| !reason.trim().is_empty())
+        }
         Some(SandboxLifecycleState::Suspending) => {
             state.failure_reason.as_deref()
                 == Some(

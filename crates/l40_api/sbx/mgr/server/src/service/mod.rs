@@ -277,6 +277,7 @@ pub struct SandboxManagerService {
     network_policy_reconciler_started: Arc<AtomicBool>,
     cleanup_locks: CleanupLockMap,
     cluster_deleted_eviction_quiescence: Duration,
+    irrelevant_local_sandbox_eviction_enabled: bool,
     /// Shared attempt capacity for foreground cleanup and durable retries.
     /// Excess work remains in SQLite until a slot is available.
     cleanup_sem: Arc<tokio::sync::Semaphore>,
@@ -1777,6 +1778,10 @@ impl SandboxManagerService {
                 std::env::var("SPACE_SBX_CLUSTER_DELETED_QUIESCENCE_SECS")
                     .ok()
                     .as_deref(),
+            ),
+            irrelevant_local_sandbox_eviction_enabled: pplx_space_env_vars::env_flag_var(
+                "SPACE_IRRELEVANT_LOCAL_SANDBOX_EVICTION_ENABLED",
+                false,
             ),
             cleanup_sem: Arc::new(tokio::sync::Semaphore::new(DEFAULT_CLEANUP_CONCURRENCY_CAP)),
             guest_update_sem: Arc::new(tokio::sync::Semaphore::new(1)),

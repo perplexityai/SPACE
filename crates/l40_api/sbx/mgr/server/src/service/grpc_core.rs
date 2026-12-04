@@ -430,6 +430,12 @@ impl SandboxManagerService {
                     &resolved_template.template_dir,
                     resolved_template.content_hash.as_deref(),
                 )?;
+                // An absence report can predate a retry that reuses this id.
+                // Serialize reuse with eviction, including when no policy
+                // change or lifecycle transition is required.
+                let sandbox_id = requested_id.to_string();
+                let wake_lock = self.auto_lifecycle.wake_lock(&sandbox_id);
+                let _guard = wake_lock.lock().await;
                 if let Some(mut existing) = self.lookup_requested_sandbox(requested_id)? {
                     let identity = super::activation_support::space_api_route_identity_from_create_request(req)?;
                     super::activation_support::validate_route_identity_sandbox(&identity, &existing.id)?;
@@ -470,9 +476,6 @@ impl SandboxManagerService {
                     }
 
                     if auto_lifecycle_changed {
-                        let sandbox_id = existing.id.clone();
-                        let wake_lock = self.auto_lifecycle.wake_lock(&sandbox_id);
-                        let _guard = wake_lock.lock().await;
                         {
                             let db = self.db_conn()?;
                             existing = crate::db::read::sandbox(&db, &sandbox_id)
@@ -521,6 +524,18 @@ impl SandboxManagerService {
                                         ))
                                     })?;
                             }
+                        }
+                    }
+
+                    {
+                        let db = self.db_conn()?;
+                        let state = existing.state.unowned().ok_or_else(|| {
+                            Status::unavailable("sandbox is being cleaned up; retry create")
+                        })?;
+                        if !crate::db::record_requested_id_reuse(&db, &sandbox_id, state)
+                            .map_err(|error| Status::internal(format!("record requested-id reuse: {error}")))?
+                        {
+                            return Err(Status::unavailable("sandbox changed during requested-id reuse; retry create"));
                         }
                     }
 

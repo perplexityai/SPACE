@@ -378,6 +378,146 @@ pub fn claim_stopped_sandbox_for_eviction(
     Ok(changed == 1)
 }
 
+/// Restart the handoff clock on requested-id Create without changing the
+/// lifecycle or the legacy idle clock used by stopped/suspended cleanup.
+pub fn record_requested_id_reuse(
+    conn: &Connection,
+    id: &str,
+    expected_state: SandboxState,
+) -> Result<bool> {
+    Ok(conn.execute(
+        sql!(
+            "UPDATE sandboxes SET requested_id_reuse_at = ?1
+              WHERE id = ?2 AND unowned_state = ?3"
+        ),
+        params![now()?, id, expected_state.as_str()],
+    )? == 1)
+}
+
+/// The last handoff of this row to a new request or owner, if any.
+pub(crate) fn requested_id_reuse_at(conn: &Connection, id: &str) -> Result<Option<String>> {
+    conn.query_row(
+        sql!("SELECT requested_id_reuse_at FROM sandboxes WHERE id = ?1"),
+        params![id],
+        |row| row.get(0),
+    )
+}
+
+/// The local identity for an opt-in cluster-absent eviction. The caller
+/// checks age, owner and pool status while reading the row and its witnesses.
+#[derive(Clone, Debug)]
+pub struct ClusterAbsentEvictionWitness {
+    pub state: SandboxState,
+    pub state_changed_at: String,
+    pub requested_id_reuse_at: Option<String>,
+    pub updated_at: Option<String>,
+    pub node_execution_id: Option<SandboxActivationAttemptId>,
+    pub execution_generation: Option<ExecutionGeneration>,
+    pub pid: Option<u32>,
+    pub current_local_artifact_id: Option<LocalArtifactId>,
+    pub failure_reason: Option<String>,
+    pub owner: SandboxOwner,
+}
+
+/// What the transaction found when claiming an absent sandbox.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ClusterAbsentEvictionClaim {
+    Claimed,
+    Moved,
+    RetainedFilesystemOnlyCopy,
+    SuspendPublicationPending,
+    SnapshotUploadInFlight,
+}
+
+/// Claim precisely the observed local episode. No clock that a live resident
+/// loop refreshes is required for a resident or stuck Stopping row.
+/// Recheck erase safety, persisted uploads, and unretired upgrades in the
+/// same transaction as the claim.
+pub fn claim_cluster_absent_sandbox_for_eviction(
+    conn: &Connection,
+    id: &str,
+    witness: &ClusterAbsentEvictionWitness,
+) -> Result<ClusterAbsentEvictionClaim> {
+    use ClusterAbsentEvictionClaim as Outcome;
+
+    if !witness.owner.is_platform_user() {
+        return Ok(Outcome::Moved);
+    }
+    let tx = immediate_transaction(conn)?;
+    // Upload admission holds the sandbox's artifact lock
+    // (enqueue_artifact_backup_authorized for regular, named, and by-ID
+    // backups, enqueue_suspend_snapshot_reupload, drive_teardown_suspend_inner,
+    // and complete_suspend_snapshot_publication) or its cleanup fence
+    // (ensure_suspend_backup_before_cleanup for MarkSuspended recovery).
+    // Eviction holds both before opening this transaction, so no upload
+    // can be persisted between the check below and the change to deleting.
+    let refusal = match get_sandbox(&tx, id)? {
+        None => Some(Outcome::Moved),
+        Some(row) => match row.erase_safety() {
+            SandboxEraseSafety::RetainedFilesystemOnlyCopy => {
+                Some(Outcome::RetainedFilesystemOnlyCopy)
+            }
+            SandboxEraseSafety::SuspendPublicationPending => {
+                Some(Outcome::SuspendPublicationPending)
+            }
+            SandboxEraseSafety::Safe if !row.state.is_unowned(witness.state) => {
+                Some(Outcome::Moved)
+            }
+            SandboxEraseSafety::Safe if snapshot_upload_in_flight(&tx, id)? => {
+                Some(Outcome::SnapshotUploadInFlight)
+            }
+            SandboxEraseSafety::Safe => None,
+        },
+    };
+    if let Some(refusal) = refusal {
+        tx.commit()?;
+        return Ok(refusal);
+    }
+    let changed = tx.execute(
+        &sql!(format!(
+            "UPDATE sandboxes
+              SET state = 'deleting', state_changed_at = ?1, updated_at = ?1,
+                  restore_origin = NULL, restore_phase = NULL, restore_storage_uri = NULL
+              WHERE id = ?2 AND unowned_state = ?3
+                AND unowned_state IN ('created','stopping','restoring','started','paused','failed')
+                AND state_changed_at = ?4 AND requested_id_reuse_at IS ?5
+                AND (?6 IS NULL OR updated_at = ?6)
+                AND node_execution_id IS ?7 AND space_api_route_execution_generation IS ?8
+                AND pid IS ?9 AND failure_reason IS ?10 AND user = ?11
+                AND pool_template IS NULL
+                AND NOT EXISTS (
+                  SELECT 1 FROM sandbox_runtime_upgrades
+                  WHERE sandbox_id = ?2 AND phase IN {UNRETIRED_UPGRADE_PHASES_SQL}
+                )
+                AND current_local_artifact_id IS ?12
+                AND (unowned_state != 'restoring' OR current_local_artifact_id IS NULL)"
+        )),
+        params![
+            now()?,
+            id,
+            witness.state.as_str(),
+            witness.state_changed_at,
+            witness.requested_id_reuse_at,
+            witness.updated_at,
+            witness.node_execution_id.map(|id| id.to_string()),
+            witness.execution_generation.map(i64::from),
+            witness.pid,
+            witness.failure_reason,
+            witness.owner.to_string(),
+            witness.current_local_artifact_id.map(|id| id.to_string()),
+        ],
+    )?;
+    if changed == 1 {
+        teardown_jobs::fail_active(&tx, id, TeardownSuspendFailure::Deleting)?;
+    }
+    tx.commit()?;
+    Ok(if changed == 1 {
+        Outcome::Claimed
+    } else {
+        Outcome::Moved
+    })
+}
+
 /// Claim a `suspending` row whose teardown suspend is terminally stuck, for
 /// the cluster-deleted eviction.
 ///

@@ -541,6 +541,7 @@ async fn a_cluster_deleted_eviction_refuses_the_only_copy_and_leaves_it_for_a_di
 
     let mut eviction = Request::new(crate::proto::EvictClusterDeletedSandboxRequest {
         sandbox_id: id.clone(),
+        observed_lifecycle: None,
     });
     eviction
         .extensions_mut()

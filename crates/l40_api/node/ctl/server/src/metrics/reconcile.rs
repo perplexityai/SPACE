@@ -47,6 +47,11 @@ pub fn cluster_deleted_evict(result: ClusterDeletedEvictResult) {
     );
 }
 
+/// One per sync in which the resident-runtime ceiling refused every resident candidate.
+pub fn cluster_deleted_residents_suppressed() {
+    counter("reconcile.cluster_deleted_residents_suppressed", 1, &[]);
+}
+
 /// Disposition of a failed sandbox desired-state apply sub-op (port exposure,
 /// loopback-bridge open, snapshot, auto-lifecycle) from node-ctl. Closed so a
 /// typo'd literal cannot mint a new metric series silently.

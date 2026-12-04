@@ -50,6 +50,8 @@ spec:
           env:
             {{- include "space-node-service.env.identity" . | nindent 12 }}
             {{- include "space-node-service.env.clusterApi" . | nindent 12 }}
+            - name: SPACE_IRRELEVANT_LOCAL_SANDBOX_EVICTION_ENABLED
+              value: {{ .Values.irrelevantLocalSandboxEvictionEnabled | quote }}
             {{- with .Values.firewallRules }}
             {{- /* Rendered only when set, as space-internal-api-local's runtimeDesiredState is. */}}
             {{- if and (not (kindIs "invalid" .enabled)) (not (empty (toString .enabled))) }}
