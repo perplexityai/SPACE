@@ -1954,6 +1954,14 @@ impl IntoResponse for EcwProxyError {
     }
 }
 
+/// Caps attached streams in total, per org and per sandbox, and counts them
+/// per kind. Permits from `try_acquire_label` count only toward the total and
+/// their kind. Each counter in `by_org` and `by_sandbox` equals the number of
+/// permits for its key that have not yet released it, plus any acquisition in
+/// progress that has counted against it and not yet rolled back. Every such
+/// permit holds the counter that is in the map. Once every permit for a key
+/// has finished dropping and no acquisition for that key is in progress, the
+/// key has no entry.
 pub(super) struct AttachedStreamLimiter {
     pub(super) max_attached: usize,
     pub(super) max_per_org: usize,
@@ -1992,32 +2000,26 @@ impl AttachedStreamLimiter {
             .clone();
         let kind_count = kind_counter.fetch_add(1, Ordering::AcqRel) + 1;
 
+        // Each scoped entry is released before the next map is touched, and
+        // a refusal is rolled back only after its entry is released.
         let org_key = attached.org_id;
-        let org_counter = self
-            .by_org
-            .entry(org_key)
-            .or_insert_with(|| Arc::new(AtomicUsize::new(0)))
-            .clone();
-        if !try_increment_bounded(&org_counter, self.max_per_org) {
+        let Some(org_counter) = try_increment_entry(&self.by_org, org_key, self.max_per_org) else {
             decrement_counter(&kind_counter);
             decrement_counter(&self.total);
             return Err(AttachedStreamLimit::Org);
-        }
+        };
 
         let sandbox_key = attached.sandbox_id;
-        let sandbox_counter = self
-            .by_sandbox
-            .entry(sandbox_key)
-            .or_insert_with(|| Arc::new(AtomicUsize::new(0)))
-            .clone();
-        if !try_increment_bounded(&sandbox_counter, self.max_per_sandbox) {
+        let Some(sandbox_counter) =
+            try_increment_entry(&self.by_sandbox, sandbox_key, self.max_per_sandbox)
+        else {
             if decrement_counter(&org_counter) == 0 {
                 remove_zero_counter(&self.by_org, &org_key, &org_counter);
             }
             decrement_counter(&kind_counter);
             decrement_counter(&self.total);
             return Err(AttachedStreamLimit::Sandbox);
-        }
+        };
 
         crate::metrics::stream_active("all", self.total.load(Ordering::Acquire));
         crate::metrics::stream_active(kind, kind_count);
@@ -2179,17 +2181,36 @@ impl AttachedStreamLimit {
     }
 }
 
-pub(super) fn try_increment_bounded(counter: &AtomicUsize, max: usize) -> bool {
-    loop {
-        let current = counter.load(Ordering::Acquire);
-        if current >= max {
-            return false;
+/// Increments `key`'s counter in `counters` if it is below `max`, inserting a
+/// counter at 1 for a vacant key, and returns that counter. Returns `None` and
+/// leaves the map unchanged at the cap.
+pub(super) fn try_increment_entry<K>(
+    counters: &DashMap<K, Arc<AtomicUsize>>,
+    key: K,
+    max: usize,
+) -> Option<Arc<AtomicUsize>>
+where
+    K: Eq + std::hash::Hash,
+{
+    // The entry holds the shard lock until the match ends. Every increment
+    // happens under that lock, so a plain load then fetch_add is enough: a
+    // drop can only lower the count in between.
+    match counters.entry(key) {
+        dashmap::mapref::entry::Entry::Occupied(entry) => {
+            let counter = entry.get();
+            if counter.load(Ordering::Acquire) >= max {
+                return None;
+            }
+            counter.fetch_add(1, Ordering::AcqRel);
+            Some(Arc::clone(counter))
         }
-        if counter
-            .compare_exchange(current, current + 1, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
-            return true;
+        dashmap::mapref::entry::Entry::Vacant(entry) => {
+            if max == 0 {
+                return None;
+            }
+            Some(Arc::clone(
+                entry.insert(Arc::new(AtomicUsize::new(1))).value(),
+            ))
         }
     }
 }
@@ -2281,25 +2302,8 @@ impl UnauthenticatedUpgradeLimiter {
         self: &Arc<Self>,
         ip: IpAddr,
     ) -> Result<UnauthenticatedUpgradeGuard, ()> {
-        // The entry holds the shard lock until the match ends. Every increment
-        // happens under that lock, so a plain load then fetch_add is enough: a
-        // drop can only lower the count in between. A refusal leaves the
-        // count as it was.
-        let counter = match self.counts.entry(ip) {
-            dashmap::mapref::entry::Entry::Occupied(entry) => {
-                let counter = entry.get();
-                if counter.load(Ordering::Acquire) >= self.cap_per_ip {
-                    return Err(());
-                }
-                counter.fetch_add(1, Ordering::AcqRel);
-                Arc::clone(counter)
-            }
-            dashmap::mapref::entry::Entry::Vacant(entry) => {
-                if self.cap_per_ip == 0 {
-                    return Err(());
-                }
-                Arc::clone(entry.insert(Arc::new(AtomicUsize::new(1))).value())
-            }
+        let Some(counter) = try_increment_entry(&self.counts, ip, self.cap_per_ip) else {
+            return Err(());
         };
         Ok(UnauthenticatedUpgradeGuard {
             limiter: Arc::clone(self),
