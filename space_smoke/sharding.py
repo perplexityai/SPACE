@@ -32,6 +32,9 @@ from space_smoke.registry import Scenario, ScenarioRegistry
 # btrfs-send restore failures, the inline recovery pair and the encrypted
 # forks) and the trimmed orphaned-restore-pod GC use the median of two Pull
 # CI runs on one tree (2026-11-30), halves rounded up.
+# The restore dispatch fence's in-place activation uses one local Kind run on
+# a 32-CPU host (2026-12-04), to be replaced by the CI median once CI has run
+# it.
 _DURATION_SECONDS = {
     "ecw": {
         "ecw.access_idle_reconnect_preserves_workspace": 21,
@@ -98,6 +101,7 @@ _DURATION_SECONDS = {
         "local.private_template_build_isolation": 50,
         "local.rate_limiters_enforce_and_fail_open": 49,
         "local.reconcile_queue_gc_prunes_only_gone_nodes": 12,
+        "local.restore_dispatch_fence_in_place_activation": 660,
         "local.restarted_btrfs_send_is_rejected_and_retried": 29,
         "local.retention_claim_finish_forward": 71,
         "local.retention_restore_source_guard": 43,

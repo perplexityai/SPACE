@@ -52,6 +52,7 @@ from space_smoke.capabilities import (
     SandboxPodBoundaryRender,
     CensusPublication,
     FencePolicy,
+    NativeWakeOutcome,
     NodeSnapshot,
     NodeCtlFacetRun,
     NodeCtlIdentity,
@@ -1179,6 +1180,15 @@ SELECTOR_KEY_ENV = "SPACE_SANDBOX_NODE_SELECTOR_KEY"
 SELECTOR_VALUE_ENV = "SPACE_SANDBOX_NODE_SELECTOR_VALUE"
 SELECTOR_LABELS_ENV = "SPACE_SANDBOX_NODE_SELECTOR_LABELS"
 ADMISSION_ENABLED_ENV = "SPACE_CLUSTER_ACTIVATION_ADMISSION_ENABLED"
+# The restore dispatch fence's switch, on both processes that own a
+# Kubernetes user restore: the public API (ECW connect) and the cluster
+# controller (queued native wakes).
+RESTORE_DISPATCH_FENCE_ENV = "SPACE_RESTORE_DISPATCH_FENCE_ENABLED"
+RESTORE_DISPATCH_FENCE_ENV_KEYS: tuple[str, ...] = (
+    f"api:{RESTORE_DISPATCH_FENCE_ENV}",
+    f"controller:{RESTORE_DISPATCH_FENCE_ENV}",
+)
+_NATIVE_OPERATION_TERMINAL_STATES = frozenset({"succeeded", "failed", "canceled", "expired"})
 # Non-pool sandbox pods: `build_pool_pod` stamps `pool-role`, a user create does not.
 POOL_ROLE_LABEL = "space.pplx.net/pool-role"
 KIND_SANDBOX_POD_SELECTOR = "app.kubernetes.io/name=space-sandbox,!space.pplx.net/pool-role"
@@ -5274,6 +5284,91 @@ class KindHarness:
 
     def sandbox_pod_count(self) -> int:
         return len(self.live_sandbox_pods())
+
+    # --- restore dispatch fence -----------------------------------------------
+
+    def restore_dispatch_fence_env(self) -> dict[str, str | None]:
+        """`api:<key>` / `controller:<key>` literals of the restore dispatch fence switch."""
+
+        api = self._deployment_env_literals(self._public_api_deployment(), (RESTORE_DISPATCH_FENCE_ENV,))
+        controller = self._deployment_env_literals(self._controller_deployment(), (RESTORE_DISPATCH_FENCE_ENV,))
+        return {
+            **{f"api:{k}": v for k, v in api.items()},
+            **{f"controller:{k}": v for k, v in controller.items()},
+        }
+
+    def set_restore_dispatch_fence(self, *, enabled: bool) -> None:
+        value = "true" if enabled else "false"
+        self._apply_renderer_env(
+            {key: value for key in RESTORE_DISPATCH_FENCE_ENV_KEYS},
+            allowed=RESTORE_DISPATCH_FENCE_ENV_KEYS,
+            controller_first=True,
+            what="restore-dispatch-fence",
+        )
+
+    def restore_restore_dispatch_fence_env(self, standing: Mapping[str, str | None]) -> None:
+        # The captured literals go back verbatim, whatever spelling of on or
+        # off they had; only the keys are checked.
+        self._apply_renderer_env(
+            standing,
+            allowed=RESTORE_DISPATCH_FENCE_ENV_KEYS,
+            controller_first=False,
+            what="restore-dispatch-fence",
+        )
+
+    def native_wake(self, sandbox_id: str, *, timeout: float) -> NativeWakeOutcome:
+        self._require_isolated_kind("native wake")
+        public_id = f"sbx_{_sql_uuid(sandbox_id)}"
+        request = Request(
+            self.config.api_url.rstrip("/") + f"/v1/sandboxes/{quote(public_id, safe='')}:wake",
+            method="POST",
+            headers={
+                "Authorization": "Bearer " + self._admin_token(),
+                "Idempotency-Key": f"space-smoke-wake-{secrets.token_hex(8)}",
+            },
+        )
+        started = time.monotonic()
+        try:
+            with _URL_OPEN(request, timeout=30) as response:
+                status = int(response.status)
+                payload = json.load(response)
+        except HTTPError as error:
+            detail = error.read(2_000).decode(errors="replace").strip()
+            return NativeWakeOutcome(error.code, "", "", None, (), time.monotonic() - started, detail[:300])
+        except (URLError, OSError, ValueError) as error:
+            reason = getattr(error, "reason", error)
+            return NativeWakeOutcome(0, "", "", None, (), time.monotonic() - started, str(reason)[:300])
+        operation_id = payload.get("operation_id") if isinstance(payload, dict) else None
+        if not isinstance(operation_id, str) or not operation_id:
+            raise RuntimeError("native :wake returned no operation_id")
+        deadline = started + timeout
+        while True:
+            operation = self._admin_v1("GET", f"operations/{quote(operation_id, safe='')}")
+            state = operation.get("state") if isinstance(operation, dict) else None
+            state = state if isinstance(state, str) else ""
+            if state in _NATIVE_OPERATION_TERMINAL_STATES or time.monotonic() >= deadline:
+                break
+            time.sleep(0.5)
+        elapsed = time.monotonic() - started
+        code = operation.get("terminal_error_code") if isinstance(operation, dict) else None
+        events = self._admin_v1("GET", f"operations/{quote(operation_id, safe='')}/events?limit=100")
+        event_types = tuple(
+            str(event.get("event_type"))
+            for event in (events.get("data") if isinstance(events, dict) else None) or []
+            if isinstance(event, dict)
+        )
+        detail = ""
+        if state != "succeeded" and isinstance(operation, dict):
+            detail = str(operation.get("terminal_error") or operation.get("progress_message") or "")[:300]
+        return NativeWakeOutcome(
+            status,
+            operation_id,
+            state,
+            code if isinstance(code, str) else None,
+            event_types,
+            elapsed,
+            detail,
+        )
 
     def native_create_sandbox(self, *, template: str, metadata: Mapping[str, str]) -> str:
         self._require_isolated_kind("native create")

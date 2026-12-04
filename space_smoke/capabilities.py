@@ -1602,6 +1602,50 @@ class NodeSelectorExtrasControl(Protocol):
 
 
 @dataclass(frozen=True)
+class NativeWakeOutcome:
+    """One native `:wake` as the kind admin, followed to its operation's end.
+
+    `status` is the `:wake` request's HTTP status (0 = transport failure);
+    `state` is the operation's last state, empty when no operation was
+    accepted or it was not read; `event_types` are the operation's events in
+    order, so a requeued attempt shows beside the success that followed it.
+    """
+
+    status: int
+    operation_id: str
+    state: str
+    terminal_error_code: str | None
+    event_types: tuple[str, ...]
+    elapsed_seconds: float
+    detail: str = ""
+
+
+class RestoreDispatchFenceControl(Protocol):
+    """Kind-only operations for the restore dispatch fence scenario.
+
+    The fence's switch (`SPACE_RESTORE_DISPATCH_FENCE_ENABLED`) is literal
+    Deployment env on the public API and the cluster controller (`api:<KEY>` /
+    `controller:<KEY>`), captured before it is written and restored to the
+    captured values; the native wake is the public `/v1` route as the kind
+    admin.
+    """
+
+    def acquire_public_api_mutation(self) -> Callable[[], None]: ...
+
+    def restore_dispatch_fence_env(self) -> dict[str, str | None]: ...
+
+    def set_restore_dispatch_fence(self, *, enabled: bool) -> None: ...
+
+    def restore_restore_dispatch_fence_env(self, standing: Mapping[str, str | None]) -> None: ...
+
+    def wait_public_api_ready(self, *, timeout: float) -> None: ...
+
+    def native_wake(self, sandbox_id: str, *, timeout: float) -> NativeWakeOutcome:
+        """`POST /v1/sandboxes/{id}:wake` once, then its operation to a terminal state or `timeout`."""
+        ...
+
+
+@dataclass(frozen=True)
 class NodeCtlIdentity:
     """The node-ctl pod on a worker, its uid and the ServiceAccount its token names."""
 

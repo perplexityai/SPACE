@@ -30,6 +30,7 @@ from space_smoke.capabilities import (
     NodeSelectorExtrasControl,
     NodeCtlFacetControl,
     PendingBackupControl,
+    RestoreDispatchFenceControl,
     RetainedOnlyCopyControl,
     TeardownRestartControl,
     OrphanedRestorePodGcControl,
@@ -117,6 +118,7 @@ from space_smoke.node_groups import NodeGroupAssertions
 from space_smoke.node_fence import NodeFenceAssertions
 from space_smoke.node_selector_extras import NodeSelectorExtrasAssertions
 from space_smoke.orphaned_restore_pod_gc import OrphanedRestorePodGcAssertions
+from space_smoke.restore_dispatch_fence import RestoreDispatchFenceAssertions
 from space_smoke.warm_pool_worker_readiness import WarmPoolWorkerReadinessAssertions
 from space_smoke.orphaned_sandbox_lost import OrphanedSandboxLostAssertions
 from space_smoke.unanswered_template_eviction import UnansweredTemplateEvictionAssertions
@@ -3327,6 +3329,23 @@ class KindEcw(Ecw, KindAdmin):
                 self, self._node_selector_extras_control, self._rate_limit_probe, self._context.scope
             )
         return self._node_selector_extras_assertions
+
+    _restore_dispatch_fence_control: RestoreDispatchFenceControl | None = None
+    _restore_dispatch_fence_assertions: RestoreDispatchFenceAssertions | None = None
+
+    @property
+    def restore_dispatch_fence(self) -> RestoreDispatchFenceAssertions:
+        """Privileged assertions for user restores with the restore dispatch fence on."""
+
+        if self._restore_dispatch_fence_control is None:
+            raise SmokeConfigurationError(
+                "restore dispatch fence control is only available on the kind backend"
+            )
+        if self._restore_dispatch_fence_assertions is None:
+            self._restore_dispatch_fence_assertions = RestoreDispatchFenceAssertions(
+                self, self._restore_dispatch_fence_control, self._context.scope
+            )
+        return self._restore_dispatch_fence_assertions
 
     _node_group_control: NodeGroupControl | None = None
     _node_group_assertions: NodeGroupAssertions | None = None
