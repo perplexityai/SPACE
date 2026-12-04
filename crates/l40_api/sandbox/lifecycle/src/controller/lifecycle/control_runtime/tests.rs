@@ -5,7 +5,7 @@ use super::*;
 /// unreachable-runtime error.
 #[test]
 fn the_control_fallback_passes_admission_refusals_through() {
-    use crate::controllers::substrate::ActivationRejectionKind;
+    use crate::substrate::ActivationRejectionKind;
     for kind in [
         ActivationRejectionKind::RateLimited,
         ActivationRejectionKind::EmptyCluster,

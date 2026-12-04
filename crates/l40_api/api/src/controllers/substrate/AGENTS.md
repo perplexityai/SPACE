@@ -43,7 +43,9 @@ lifecycle transitions, leases, generation allocation, retries and failure
 exits, repair, drain and evacuation are core logic. It belongs once, in shared
 code outside `crates/l40_api/substrate/direct/src/lib.rs` and
 `crates/l40_api/substrate/kubernetes/src/` that calls the adapter, such as the
-sandbox controller (`controllers/sandbox/`) and `pplx-space-sandbox-store`.
+sandbox controller (`controllers/sandbox/`), the lifecycle controller
+(`crates/l40_api/sandbox/lifecycle/src/controller/`) and
+`pplx-space-sandbox-store`.
 Much of it still lives in the adapters. That code is debt: don't extend it, and
 put new core logic in shared code.
 

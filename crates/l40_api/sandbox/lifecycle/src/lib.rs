@@ -19,19 +19,29 @@
 //! - [`reconcile_queue`]: the node reconcile queue;
 //! - [`substrate`]: the `Substrate` wrapper over the Direct and Kubernetes
 //!   adapters, which every sandbox call goes through;
+//! - [`controller`]: the lifecycle controller,
+//!   [`controller::LifecycleController`], with the actions, deletes, updates
+//!   and wake completion it runs over the wrapper;
+//! - [`port_exposure`]: [`port_exposure::SandboxPortExposure`], the port
+//!   exposure row the controller re-arms after a wake;
 //! - [`DEFAULT_BLOCKING_WAIT_TIMEOUT`]: the budget for blocking waits, which
-//!   [`reconnect`] clamps a caller's ready timeout to.
+//!   [`reconnect`] clamps a caller's ready timeout to;
+//! - [`sandbox_store_db_error`]: the database error a sandbox-store verb
+//!   failed with.
 //!
 //! The reconcile queue lives here, not in the api, because lifecycle, guest
 //! access, the api's other handlers and the cluster controller all enqueue
 //! node reconciles through it. The timeout policy lives here because the ECW
 //! and native API surfaces both build a sandbox's timeout policy from it.
 
+use pplx_space_postgres_pool::DbError;
 use std::time::Duration;
 
 pub mod action;
+pub mod controller;
 pub mod drain_gate;
 pub mod metrics;
+pub mod port_exposure;
 pub mod reconcile_queue;
 pub mod reconnect;
 pub mod requested_size_metrics;
@@ -46,3 +56,10 @@ pub mod user_admission;
 /// structured, retryable response — with the sandbox id — before tonic severs
 /// the channel with a bare `Cancelled` (the opaque 408 cliff).
 pub const DEFAULT_BLOCKING_WAIT_TIMEOUT: Duration = pplx_space_substrate::NODE_RPC_BLOCKING_BUDGET;
+
+/// The [`DbError`] a sandbox-store verb failed with: the store's error wraps
+/// exactly one, so its classification reaches the caller unchanged.
+pub fn sandbox_store_db_error(error: pplx_space_sandbox_store::SandboxStoreError) -> DbError {
+    let pplx_space_sandbox_store::SandboxStoreError::Database(error) = error;
+    error
+}
