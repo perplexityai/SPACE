@@ -566,6 +566,15 @@ impl SubstrateAdapter for KubernetesSubstrate {
         })
     }
 
+    async fn upgrade_stopped_runtime(
+        &self,
+        sandbox_id: SandboxId,
+        timeout: Duration,
+    ) -> Result<pplx_space_substrate::runtime_upgrade::StoppedRuntimeUpgrade, SubstrateError> {
+        self.upgrade_stopped_runtime_on_kubernetes(sandbox_id, timeout)
+            .await
+    }
+
     async fn restore_execution(
         &self,
         metric_identity: crate::metrics::sandbox::api::SandboxApiMetricIdentity,
