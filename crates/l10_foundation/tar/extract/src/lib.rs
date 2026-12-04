@@ -2,10 +2,11 @@
 //!
 //! [`extract_tar_payload`] writes either the whole archive or one subtree of
 //! it. It refuses empty, absolute and `..` entry paths, hard links, device,
-//! FIFO and other special entries, symlink targets that lexically leave the
-//! destination, and any write whose parent is not a real directory. It never
-//! replaces an existing entry. Files keep the archive's read, write and
-//! execute bits but not its set-ID or sticky bits, and the archive's
+//! FIFO and other special entries, a non-directory entry, other than a
+//! regular one, whose path ends in `/`, symlink targets that lexically leave
+//! the destination, and any write whose parent is not a real directory. It
+//! never replaces an existing entry. Files keep the archive's read, write
+//! and execute bits but not its set-ID or sticky bits, and the archive's
 //! ownership is never applied.
 
 use std::fs;
@@ -30,6 +31,9 @@ pub struct TarExtractError(String);
 /// runs: each parent is checked to be a real directory just before a write,
 /// and the result is read back from `dst`. A refused entry stops the call,
 /// and entries written before it stay in `dst`.
+///
+/// A regular entry whose path ends in `/` is staged as a directory, and any
+/// other non-directory entry whose path ends in `/` is refused.
 ///
 /// Symlink targets are checked lexically, against the link's own position
 /// in `dst`; links are not resolved, so callers copy them as links.
@@ -172,7 +176,10 @@ fn unpack_tar_entry_to_target(
     dst: &Path,
     target: &Path,
 ) -> Result<(), TarExtractError> {
-    if entry_type.is_dir() {
+    // A regular entry whose path ends in `/` is a directory, whatever the
+    // header format; old v7 and GNU archives write directories that way.
+    // Stage it as one, rather than let `tar` create it.
+    if entry_type.is_dir() || (entry_type.is_file() && entry.path_bytes().ends_with(b"/")) {
         return create_staged_tar_dirs(dst, target);
     }
 
@@ -244,6 +251,15 @@ fn validate_supported_tar_entry(
         return Err(TarExtractError(format!(
             "tar payload contains unsupported entry type {entry_type:?}: {}",
             path.display()
+        )));
+    }
+    if !entry_type.is_file() && !entry_type.is_dir() && entry.path_bytes().ends_with(b"/") {
+        let archive_path = entry
+            .path()
+            .map_err(|err| TarExtractError(format!("read tar entry path: {err}")))?;
+        return Err(TarExtractError(format!(
+            "tar payload entry ends in '/' but is not a directory: {}",
+            archive_path.display()
         )));
     }
     Ok(())

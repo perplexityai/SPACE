@@ -9,13 +9,26 @@ fn extract_tar_payload(
     super::extract_tar_payload(archive, dst, source_path, "extract test payload")
 }
 
-pub(super) fn tar_archive(entries: &[(tar::EntryType, &str, &str)]) -> tempfile::NamedTempFile {
+fn tar_archive(entries: &[(tar::EntryType, &str, &str)]) -> tempfile::NamedTempFile {
+    let entries = entries
+        .iter()
+        .map(|&(kind, path, contents)| (kind, path, contents, 0o755))
+        .collect::<Vec<_>>();
+    tar_archive_with_modes(tar::Header::new_gnu, &entries)
+}
+
+/// An archive of `(kind, path, contents, mode)` entries, with headers made by
+/// `new_header`.
+fn tar_archive_with_modes(
+    new_header: fn() -> tar::Header,
+    entries: &[(tar::EntryType, &str, &str, u32)],
+) -> tempfile::NamedTempFile {
     let archive = tempfile::NamedTempFile::new().expect("archive temp file");
     let mut builder = tar::Builder::new(archive.reopen().expect("reopen archive"));
-    for &(kind, path, contents) in entries {
-        let mut header = tar::Header::new_gnu();
+    for &(kind, path, contents, mode) in entries {
+        let mut header = new_header();
         header.set_entry_type(kind);
-        header.set_mode(0o755);
+        header.set_mode(mode);
         // Preserve leading `./` components that append_data would normalize away.
         assert!(path.len() <= 100);
         header.as_mut_bytes()[..path.len()].copy_from_slice(path.as_bytes());
@@ -166,6 +179,192 @@ fn extract_tar_payload_never_replaces_existing_entries() {
                     assert!(path.symlink_metadata().unwrap().is_dir());
                 }
             }
+        }
+    }
+}
+
+/// A mode that no default directory mode has, so a test sees whether an
+/// entry's mode was applied.
+const SLASH_ENTRY_MODE: u32 = 0o701;
+
+/// The mode a directory created in staging gets.
+fn staged_directory_mode() -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let directory = temp.path().join("directory");
+    fs::create_dir(&directory).unwrap();
+    let mode = fs::metadata(directory).unwrap().permissions().mode() & 0o7777;
+    assert!(mode != SLASH_ENTRY_MODE, "staged directory mode {mode:#o}");
+    mode
+}
+
+fn assert_mode(path: &Path, expected: u32, case: &str) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mode = fs::symlink_metadata(path).unwrap().permissions().mode() & 0o7777;
+    assert!(
+        mode == expected,
+        "{case}: mode {mode:#o}, expected {expected:#o}"
+    );
+}
+
+/// A regular entry whose path ends in `/` is a directory under every header
+/// format; old v7 and GNU archives write directories that way.
+#[test]
+fn a_regular_entry_ending_in_a_slash_is_a_directory() {
+    for new_header in [tar::Header::new_gnu, tar::Header::new_old] {
+        assert_slash_entries_are_directories(new_header);
+    }
+}
+
+#[test]
+fn a_ustar_regular_entry_ending_in_a_slash_is_a_directory() {
+    assert_slash_entries_are_directories(tar::Header::new_ustar);
+}
+
+/// Extract a regular entry and an explicit directory entry whose path ends in
+/// `/`, with headers made by `new_header`, and check each is a new directory.
+fn assert_slash_entries_are_directories(new_header: fn() -> tar::Header) {
+    let expected_mode = staged_directory_mode();
+    for source in [None, Some("prefix/tree")] {
+        for kind in [tar::EntryType::Directory, tar::EntryType::Regular] {
+            let archive = tar_archive_with_modes(
+                new_header,
+                &[(kind, "prefix/tree/directory/", "", SLASH_ENTRY_MODE)],
+            );
+            let staging = tempfile::tempdir().unwrap();
+
+            let result = extract_tar_payload(archive.path(), staging.path(), source);
+
+            result.unwrap_or_else(|err| panic!("{source:?} {kind:?}: {err}"));
+            let directory = staging.path().join(if source.is_some() {
+                "tree/directory"
+            } else {
+                "prefix/tree/directory"
+            });
+            assert!(
+                directory.symlink_metadata().unwrap().is_dir(),
+                "{source:?} {kind:?}"
+            );
+            assert_mode(&directory, expected_mode, &format!("{source:?} {kind:?}"));
+        }
+    }
+}
+
+#[test]
+fn a_regular_entry_ending_in_a_slash_keeps_an_existing_directory_mode() {
+    let expected_mode = staged_directory_mode();
+    for new_header in [tar::Header::new_gnu, tar::Header::new_old] {
+        for source in [None, Some("prefix/tree")] {
+            for kind in [tar::EntryType::Directory, tar::EntryType::Regular] {
+                let archive = tar_archive_with_modes(
+                    new_header,
+                    &[
+                        (
+                            tar::EntryType::Directory,
+                            "prefix/tree/directory",
+                            "",
+                            0o755,
+                        ),
+                        (kind, "prefix/tree/directory/", "", SLASH_ENTRY_MODE),
+                    ],
+                );
+                let staging = tempfile::tempdir().unwrap();
+
+                let result = extract_tar_payload(archive.path(), staging.path(), source);
+
+                result.unwrap_or_else(|err| panic!("{source:?} {kind:?}: {err}"));
+                let directory = staging.path().join(if source.is_some() {
+                    "tree/directory"
+                } else {
+                    "prefix/tree/directory"
+                });
+                assert_mode(&directory, expected_mode, &format!("{source:?} {kind:?}"));
+            }
+        }
+    }
+}
+
+#[test]
+fn a_regular_entry_ending_in_a_slash_over_a_link_is_refused_as_a_directory_is() {
+    let expected_mode = staged_directory_mode();
+    for new_header in [tar::Header::new_gnu, tar::Header::new_old] {
+        for source in [None, Some("prefix/tree")] {
+            for kind in [tar::EntryType::Directory, tar::EntryType::Regular] {
+                let archive = tar_archive_with_modes(
+                    new_header,
+                    &[
+                        (tar::EntryType::Directory, "prefix/tree/real", "", 0o755),
+                        (tar::EntryType::Symlink, "prefix/tree/link", "real", 0o777),
+                        (kind, "prefix/tree/link/", "", SLASH_ENTRY_MODE),
+                    ],
+                );
+                let staging = tempfile::tempdir().unwrap();
+
+                let result = extract_tar_payload(archive.path(), staging.path(), source);
+
+                let tree = staging.path().join(if source.is_some() {
+                    "tree"
+                } else {
+                    "prefix/tree"
+                });
+                assert_eq!(
+                    result.unwrap_err().to_string(),
+                    format!(
+                        "tar payload parent is not a real directory: {}",
+                        tree.join("link").display()
+                    ),
+                    "{source:?} {kind:?}"
+                );
+                assert_eq!(fs::read_link(tree.join("link")).unwrap(), Path::new("real"));
+                assert_mode(
+                    &tree.join("real"),
+                    expected_mode,
+                    &format!("{source:?} {kind:?}"),
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_symlink_entry_ending_in_a_slash_is_refused() {
+    let headers: [fn() -> tar::Header; 3] = [
+        tar::Header::new_gnu,
+        tar::Header::new_old,
+        tar::Header::new_ustar,
+    ];
+    for new_header in headers {
+        for source in [None, Some("prefix/tree")] {
+            let archive = tar_archive_with_modes(
+                new_header,
+                &[
+                    (tar::EntryType::Directory, "prefix/tree/real", "", 0o755),
+                    (tar::EntryType::Symlink, "prefix/tree/link/", "real", 0o777),
+                ],
+            );
+            let staging = tempfile::tempdir().unwrap();
+
+            let result = extract_tar_payload(archive.path(), staging.path(), source);
+
+            let tree = if source.is_some() {
+                "tree"
+            } else {
+                "prefix/tree"
+            };
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                "tar payload entry ends in '/' but is not a directory: prefix/tree/link/",
+                "{source:?}"
+            );
+            assert_eq!(
+                fs::symlink_metadata(staging.path().join(tree).join("link"))
+                    .unwrap_err()
+                    .kind(),
+                std::io::ErrorKind::NotFound,
+                "{source:?}"
+            );
         }
     }
 }
