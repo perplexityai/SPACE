@@ -1,5 +1,5 @@
-//! `sandbox_k8s_executions` rows: [`seed_execution`] and
-//! [`force_execution`].
+//! `sandbox_k8s_executions` rows: [`seed_execution`], and `force_execution`
+//! for this crate's own tests.
 
 use std::net::IpAddr;
 
@@ -103,8 +103,9 @@ pub async fn seed_execution(
 /// The columns [`force_execution`] sets; `None` leaves a column as it is. A
 /// nullable column takes `Some(None)` to write SQL NULL. The table has no
 /// triggers, so `updated_at` changes only when forced.
+#[cfg(test)]
 #[derive(Clone, Debug, Default)]
-pub struct ExecutionForce {
+pub(crate) struct ExecutionForce {
     pub state: Option<String>,
     pub active: Option<bool>,
     pub pod_uid: Option<Option<String>>,
@@ -125,7 +126,12 @@ pub struct ExecutionForce {
 /// test should run the store verb that makes the transition whenever one
 /// can produce the state; the guard it keeps is part of what the test
 /// exercises.
-pub async fn force_execution(
+///
+/// Crate-private, and built only for this crate's tests: outside this crate,
+/// the only raw writes it offers to an existing row are the reason modules'
+/// scenarios, which name why.
+#[cfg(test)]
+pub(crate) async fn force_execution(
     executor: impl Executor<'_>,
     sandbox_id: SandboxId,
     generation: i64,

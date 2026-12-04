@@ -298,11 +298,11 @@ async fn generation_6_pod_uid_recorded_unstamped_records_the_uid() -> TestResult
     );
     assert_eq!(materialized().await?, [Some(true)]);
     // With the UID gone, only a stamp could still read as materialized.
-    crate::force_execution(
+    crate::executions::force_execution(
         &db.pool,
         sandbox_id,
         6,
-        crate::ExecutionForce {
+        crate::executions::ExecutionForce {
             pod_uid: Some(None),
             ..Default::default()
         },
