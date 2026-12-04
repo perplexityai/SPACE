@@ -48,8 +48,9 @@ pub(super) const EVIDENCE_LIMIT: usize = 2048;
 /// this bounds the cost of the proof, not what it proves. On the wire each
 /// costs about 126 bytes (its row and its entry), about 1 MiB at the limit,
 /// which leaves the rest of the answer's 3 MiB budget (see
-/// [`EVIDENCE_LIMIT`]) for the lists that carry text. In Postgres, each read takes the IDs as one array
-/// parameter in the preview's one read-only snapshot.
+/// [`EVIDENCE_LIMIT`]) for the lists that carry text. In Postgres, each read
+/// takes the IDs as one array parameter in the preview's one read-only
+/// snapshot.
 pub(super) const EVACUATED_LIMIT: usize = 8192;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]

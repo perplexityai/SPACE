@@ -398,8 +398,15 @@ impl SandboxManagerService {
             rows: reads.rows.iter().map(DrainRow::evidence).collect(),
             findings: findings
                 .into_iter()
+                // Each finding is also a blocked entry with the same text,
+                // which `report` counts, so these cuts aren't counted again.
                 .map(|finding| DrainFinding {
-                    detail: bounded_text(finding.detail),
+                    detail: bounded_text(
+                        finding.detail,
+                        "finding",
+                        finding.sandbox_id.as_deref(),
+                        &mut 0,
+                    ),
                     ..finding
                 })
                 .collect(),
@@ -1142,7 +1149,8 @@ pub(super) fn report(
     pool_members: &BTreeSet<String>,
 ) -> DrainReport {
     let timestamp = |seconds: i64| prost_types::Timestamp { seconds, nanos: 0 };
-    DrainReport {
+    let mut cut = 0;
+    let report = DrainReport {
         evacuated: plan
             .evacuated
             .into_iter()
@@ -1165,7 +1173,7 @@ pub(super) fn report(
                 wait: wait.wait.kind() as i32,
                 running: plan.started.contains(&wait.sandbox_id),
                 pool_member: pool_members.contains(&wait.sandbox_id),
-                reason: bounded_text(wait.reason()),
+                reason: bounded_text(wait.reason(), "pending", Some(&wait.sandbox_id), &mut cut),
                 reason_code: wait.wait.reason_code() as i32,
                 sandbox_id: wait.sandbox_id,
             })
@@ -1174,21 +1182,37 @@ pub(super) fn report(
             .blocked
             .into_iter()
             .map(|reason| DrainBlocked {
-                reason: bounded_text(reason),
+                reason: bounded_text(reason, "blocked", None, &mut cut),
             })
             .collect(),
+    };
+    if cut > 0 {
+        tracing::info!(
+            cut,
+            limit = DRAIN_TEXT_LIMIT,
+            "node drain: report texts cut to the limit; each whole text is logged at debug"
+        );
     }
+    report
 }
 
 /// `text`, cut to at most [`DRAIN_TEXT_LIMIT`] bytes on a character
-/// boundary, ending in `…` when cut. A cut text is logged whole first.
-pub(super) fn bounded_text(mut text: String) -> String {
+/// boundary, ending in `…` when cut. A cut text is logged whole at debug,
+/// with its `entry` kind and sandbox, and counted in `cut`.
+pub(super) fn bounded_text(
+    mut text: String,
+    entry: &'static str,
+    sandbox_id: Option<&str>,
+    cut: &mut usize,
+) -> String {
     if text.len() > DRAIN_TEXT_LIMIT {
-        tracing::info!(
+        tracing::debug!(
+            entry,
+            sandbox_id = sandbox_id.unwrap_or_default(),
             %text,
-            limit = DRAIN_TEXT_LIMIT,
             "node drain: report text cut to the limit"
         );
+        *cut += 1;
         let end = text.floor_char_boundary(DRAIN_TEXT_LIMIT.saturating_sub('…'.len_utf8()));
         text.truncate(end);
         text.push('…');

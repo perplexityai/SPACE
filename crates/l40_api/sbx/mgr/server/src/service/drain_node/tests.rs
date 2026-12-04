@@ -6122,5 +6122,10 @@ fn report_text_is_cut_to_the_drain_text_limit() {
     assert!(blocked.len() <= DRAIN_TEXT_LIMIT, "{}", blocked.len());
     assert!(blocked.ends_with("é…"), "{blocked}");
     let within = "x".repeat(DRAIN_TEXT_LIMIT);
-    assert_eq!(bounded_text(within.clone()), within);
+    let mut cut = 0;
+    assert_eq!(
+        bounded_text(within.clone(), "blocked", None, &mut cut),
+        within
+    );
+    assert_eq!(cut, 0);
 }
