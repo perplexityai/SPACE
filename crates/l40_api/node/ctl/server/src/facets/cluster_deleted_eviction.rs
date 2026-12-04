@@ -218,13 +218,13 @@ fn is_cluster_owned(state: &SandboxInfo) -> bool {
 }
 
 pub(super) fn is_resident(state: &SandboxInfo) -> bool {
-    use pplx_space_sbx_mgr_client::proto::SandboxLifecycleState::{Paused, Started};
+    use pplx_space_sbx_mgr_client::proto::SandboxLifecycleState::{Paused, Started, Stopping};
     matches!(
         state
             .observed_status()
             .ok()
             .and_then(|status| status.unowned()),
-        Some(Started | Paused)
+        Some(Started | Paused | Stopping)
     )
 }
 
