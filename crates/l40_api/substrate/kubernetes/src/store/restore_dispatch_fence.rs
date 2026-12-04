@@ -97,9 +97,11 @@ impl K8sStore {
     }
 
     /// Confirm, as the owner sends its Wake, that the sandbox is still
-    /// `restoring` under `restore_lease_token`, and clear its fence. Returns
-    /// `false` when another restore took the row over or it left `restoring`:
-    /// the Wake must not be sent.
+    /// `restoring` under `restore_lease_token`, or that its restore already
+    /// activated in place on the execution of `generation` it was sent for,
+    /// and clear its fence. Returns [`RestoreDispatch::TakenOver`] when
+    /// another restore took the row over or it left `restoring` some other
+    /// way: the Wake must not be sent.
     ///
     /// Holds the sandbox row lock the takeover also takes, so the two
     /// serialize: a takeover that commits first changes the token this checks,
@@ -107,30 +109,47 @@ impl K8sStore {
     pub(crate) async fn confirm_user_restore_dispatch(
         &self,
         sandbox_id: SandboxId,
+        generation: Option<i64>,
         restore_lease_token: Uuid,
-    ) -> Result<bool, SubstrateError> {
+    ) -> Result<RestoreDispatch, SubstrateError> {
         let mut tx = self
             .pool
             .begin()
             .await
             .db_context("failed to start restore dispatch transaction")?;
-        let owned = restore_dispatch_fence::lock_dispatch_ownership(
+        let dispatch = match restore_dispatch_fence::lock_dispatch_ownership(
             &mut tx,
             sandbox_id,
             restore_lease_token,
         )
         .await
-        .db_context("failed to lock sandbox for restore dispatch")?;
-        if owned != Some(true) {
-            return Ok(false);
-        }
+        .db_context("failed to lock sandbox for restore dispatch")?
+        {
+            None => return Ok(RestoreDispatch::TakenOver),
+            Some(true) => RestoreDispatch::Owned,
+            Some(false) => match generation {
+                Some(generation)
+                    if restore_dispatch_fence::activated_in_place(
+                        &mut tx,
+                        sandbox_id,
+                        generation,
+                        restore_lease_token,
+                    )
+                    .await
+                    .db_context("failed to read whether the restore activated in place")? =>
+                {
+                    RestoreDispatch::ActivatedInPlace
+                }
+                _ => return Ok(RestoreDispatch::TakenOver),
+            },
+        };
         restore_dispatch_fence::clear_for_dispatch(&mut tx, sandbox_id)
             .await
             .db_context("failed to clear the restore's dispatch fence")?;
         tx.commit()
             .await
             .db_context("failed to commit restore dispatch")?;
-        Ok(true)
+        Ok(dispatch)
     }
 
     /// Expire the fence `restore_lease_token` holds, in the transaction that
@@ -208,6 +227,28 @@ impl K8sStore {
             );
         }
         Ok(claim)
+    }
+}
+
+/// What [`K8sStore::confirm_user_restore_dispatch`] found as the owner of a
+/// user restore came to send its Wake.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RestoreDispatch {
+    /// The row is still `restoring` under the owner's token.
+    Owned,
+    /// The node reported the runtime the owner's pod activated, which moved
+    /// the row out of `restoring` and cleared its token; no other restore
+    /// took it over. The Wake reaches that runtime.
+    ActivatedInPlace,
+    /// Another restore took the row over, or it left `restoring` some other
+    /// way: the Wake must not be sent.
+    TakenOver,
+}
+
+impl RestoreDispatch {
+    /// Whether the owner may send its Wake.
+    pub(crate) const fn may_send(self) -> bool {
+        !matches!(self, Self::TakenOver)
     }
 }
 

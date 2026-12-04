@@ -2,6 +2,7 @@
 //! action, and its dispatch status.
 
 use super::*;
+use crate::store::RestoreDispatch;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct SelectedWakeOutcome {
@@ -500,22 +501,35 @@ impl KubernetesSubstrate {
                         };
                     }
                     if let Some((_, client)) = connection.as_mut() {
-                        // The last point at which nothing can be running for
-                        // this restore on the node: a re-drive that took the
-                        // restore over from an owner it judged dead has
-                        // changed the token, and this Wake must not go out.
-                        if let Some(restore_lease_token) = restore_dispatch.take()
-                            && !self
+                        // The last point before this owner's Wake: a re-drive
+                        // that took the restore over from an owner it judged
+                        // dead has changed the token, and this Wake must not
+                        // go out. The runtime this owner's pod activated may
+                        // already have moved the row out of `restoring`; the
+                        // Wake then reaches that runtime.
+                        if let Some(restore_lease_token) = restore_dispatch.take() {
+                            let dispatch = self
                                 .store
-                                .confirm_user_restore_dispatch(sandbox_id, restore_lease_token)
-                                .await?
-                        {
-                            return Err(SubstrateError::RestoreInFlight {
-                                message: format!(
-                                    "sandbox {sandbox_id}'s restore was taken over before its Wake was sent"
-                                ),
-                                lease_remaining: None,
-                            });
+                                .confirm_user_restore_dispatch(
+                                    sandbox_id,
+                                    expected_route_identity.execution_generation,
+                                    restore_lease_token,
+                                )
+                                .await?;
+                            if !dispatch.may_send() {
+                                return Err(SubstrateError::RestoreInFlight {
+                                    message: format!(
+                                        "sandbox {sandbox_id}'s restore was taken over before its Wake was sent"
+                                    ),
+                                    lease_remaining: None,
+                                });
+                            }
+                            if dispatch == RestoreDispatch::ActivatedInPlace {
+                                tracing::info!(
+                                    %sandbox_id,
+                                    "restore activated in place before its Wake was sent"
+                                );
+                            }
                         }
                         // Once the RPC future is polled, transport failure does
                         // not prove the server skipped the request. Preserve
