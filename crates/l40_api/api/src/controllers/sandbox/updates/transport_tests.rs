@@ -222,7 +222,7 @@ impl Fixture {
     ) -> Result<(), ControllerError> {
         self.controller
             .lifecycle
-            .send_access_idle_deadline(
+            .send_access_idle_deadline_for_tests(
                 client,
                 self.sandbox,
                 GENERATION,
@@ -411,9 +411,8 @@ async fn a_blackholed_worker_redial_is_untransmitted_and_replayed_once() -> Test
             },
         );
     assert!(timed_out, "{status:?}");
-    assert_eq!(
-        classify_access_idle_send_failure(&status),
-        AccessIdleSendFailure::Untransmitted,
+    assert!(
+        access_idle_send_failure_is_untransmitted_for_tests(&status),
         "{status:?}"
     );
 

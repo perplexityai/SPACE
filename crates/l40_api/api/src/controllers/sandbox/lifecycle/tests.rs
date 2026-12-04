@@ -5,64 +5,17 @@ use sqlx::PgPool;
 
 use pplx_space_node_model::SubstrateKind;
 use pplx_space_node_registration_store::direct::registry::{RegistryNodeWrite, register_node};
-use pplx_space_sandbox_store::action_stamp::{ActionStamp, stamp_action_lifecycle};
+use pplx_space_sandbox_store::action_stamp::ActionStamp;
 
 use pplx_space_db_test_fixtures::{SEED_ORG_ID, SEED_USER_ID, pg_test_db_with_max_connections};
 
 use super::*;
 
+use pplx_space_sandbox_test_fixtures::insert_pooled_sandbox;
 use pplx_space_test_env::TestResult;
 
 #[cfg(feature = "kubernetes")]
 mod kubernetes;
-
-/// Insert `sandbox_id` as a warm-pool adoption does, `paused` and `on_node`
-/// with `active_node_id` as its active and target node, and then, with
-/// `stamp`, end that action on it.
-///
-/// A copy of this lives in `crates/l40_api/sandbox/lifecycle/src/controller/lifecycle/tests.rs`; change both
-/// until they move into the sandbox test-fixtures crate.
-async fn insert_pooled_sandbox(
-    pool: &PgPool,
-    sandbox_id: SandboxId,
-    managed_by: &str,
-    active_node_id: Option<NodeId>,
-    network_policy_override_json: Option<&serde_json::Value>,
-    stamp: Option<ActionStamp>,
-) -> TestResult {
-    let mut tx = pool.begin().await?;
-    sandbox_store::insert_pooled(
-        &mut *tx,
-        &sandbox_store::SandboxCreate {
-            id: sandbox_id,
-            name: None,
-            user_id: pplx_space_accounts::UserId::from_uuid(SEED_USER_ID),
-            org_id: OrgId::from_uuid(SEED_ORG_ID),
-            managed_by,
-            template: "seed",
-            content_hash: "hash-seed",
-            vcpu: None,
-            memory_mib: None,
-            disk_mib: None,
-            disk_io_limits: pplx_space_execution_spec::DiskIoLimits::default(),
-            env: &std::collections::BTreeMap::new(),
-            metadata: &sandbox_store::SandboxMetadata::new(),
-            auto_lifecycle: &pplx_space_auto_lifecycle::AutoLifecyclePolicy::disabled(),
-            network_policy_override_json,
-            egress_profiles: &[],
-            activating_client_id: None,
-        },
-        active_node_id,
-    )
-    .await?;
-    tx.commit().await?;
-    if let Some(stamp) = stamp
-        && !stamp_action_lifecycle(pool, sandbox_id, stamp).await?
-    {
-        return Err(format!("the paused row takes {stamp:?}").into());
-    }
-    Ok(())
-}
 
 /// Insert `sandbox_id` as a Direct create does, `creating` and unplaced
 /// with the default network policy override, and finish the create as
@@ -265,7 +218,7 @@ async fn persisted_delete_intent_denies_later_fork_admission() -> TestResult {
     )
     .await?;
 
-    begin_delete_against_active_fork(&Db::from(db.pool.clone()), sandbox_id).await?;
+    begin_delete_against_active_fork_for_tests(&Db::from(db.pool.clone()), sandbox_id).await?;
 
     let source_sandbox_id = sandbox_id;
     let request = crate::fork_operations::ForkRequest::from_wire(Some(300), Some(1))?;
@@ -719,7 +672,7 @@ async fn resume_uses_resolved_runtime_without_async_observation() -> TestResult 
             .await?;
         let request = controller
             .lifecycle
-            .resume_request_with_current_policy(
+            .resume_request_with_current_policy_for_tests(
                 &Db::from(db.pool.clone()),
                 id,
                 &mut client,
@@ -755,7 +708,7 @@ async fn delete_of_a_row_a_memory_drop_holds_sealed_is_retryable() -> TestResult
     let sandbox_id = SandboxId::new();
     seal_for_a_memory_drop(&db.pool, sandbox_id).await?;
 
-    let error = begin_delete_against_active_fork(&Db::from(db.pool.clone()), sandbox_id)
+    let error = begin_delete_against_active_fork_for_tests(&Db::from(db.pool.clone()), sandbox_id)
         .await
         .expect_err("a sealed row refuses the delete");
     assert_eq!(error.status(), axum::http::StatusCode::SERVICE_UNAVAILABLE);
@@ -767,7 +720,8 @@ async fn delete_of_a_row_a_memory_drop_holds_sealed_is_retryable() -> TestResult
     assert_eq!(lifecycle, "suspended");
 
     pplx_space_sandbox_test_fixtures::aged::restore_lease_lapsed(&db.pool, sandbox_id).await?;
-    let previous = begin_delete_against_active_fork(&Db::from(db.pool.clone()), sandbox_id).await?;
+    let previous =
+        begin_delete_against_active_fork_for_tests(&Db::from(db.pool.clone()), sandbox_id).await?;
     assert_eq!(
         previous,
         Some(pplx_space_sandbox_model::SandboxLifecycle::Suspended)

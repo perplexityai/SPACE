@@ -217,7 +217,8 @@ async fn wake_completion_cas_outcome_for_every_prior_lifecycle() -> TestResult {
 
     // The Wake and Restore arms pick the fence from the running substrate's
     // capabilities; the table below runs those constants. Direct's side of
-    // the Wake arm's choice is pinned by the controller-level
+    // the Wake arm's choice is pinned by `pplx-space-api`'s lifecycle
+    // characterization test
     // `wake_completion_outcome_maps_to_the_wake_response`; the Kubernetes
     // side, like the Restore arm, is observable only in the race.
     assert_eq!(

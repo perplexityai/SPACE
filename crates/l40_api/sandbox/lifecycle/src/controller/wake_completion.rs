@@ -227,7 +227,7 @@ impl Drop for WakeCompletionGuard {
 /// execution hydration) until the execution is routable, then runs the
 /// fenced completion CAS ([`sandbox_store::wake::complete_redriven_wake`]).
 /// Bounded by `budget`.
-pub fn wake_completion_redrive(
+pub(super) fn wake_completion_redrive(
     db: Db,
     substrate: Substrate,
     sandbox_id: SandboxId,
@@ -337,6 +337,18 @@ async fn enqueue_open_port_exposure_reconcile(db: &Db, sandbox_id: SandboxId) {
             "shielded wake completion failed to enqueue exposure reconciliation"
         ),
     }
+}
+
+/// `wake_completion_redrive`, for tests in other crates.
+#[cfg(any(test, feature = "test-support"))]
+pub fn wake_completion_redrive_for_tests(
+    db: Db,
+    substrate: Substrate,
+    sandbox_id: SandboxId,
+    action: WakeCompletionAction,
+    budget: Duration,
+) -> BoxFuture<'static, ()> {
+    wake_completion_redrive(db, substrate, sandbox_id, action, budget)
 }
 
 /// Redrive loop, parameterized over the hydration probe so the Postgres

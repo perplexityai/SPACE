@@ -458,7 +458,7 @@ pub fn non_resident_lifecycle_exclusion(sandbox_alias: &str) -> String {
 /// predicate refuses the terminator on every tick, is indefinitely. Delete stays
 /// reachable throughout, and for a structural reason rather than a set-membership
 /// one: the user-API lifecycle gate that would refuse it,
-/// `controllers::sandbox::lifecycle::ensure_resolved_node_not_draining`,
+/// `pplx_space_sandbox_lifecycle::drain_gate::ensure_resolved_node_not_draining`,
 /// dispatches on `SandboxAction` at all four of its call sites, and delete is
 /// not a `SandboxAction` variant at all. Other `blocks_placement` readers exist
 /// that take no `SandboxAction` — the service-route guard, the wake gate — but

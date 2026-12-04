@@ -226,10 +226,10 @@ impl GuestAccess<'_> {
             if sandbox_port_exposure_ready_on_node(&exposure, sandbox.active_node_id) {
                 return Ok(exposure);
             }
-            return self
-                .lifecycle
-                .reconcile_sandbox_port_exposure(db, sandbox, exposure)
-                .await;
+            self.lifecycle
+                .reconcile_sandbox_port_exposure(db, exposure.sandbox_id)
+                .await?;
+            return Ok(exposure);
         }
 
         self.open_sandbox_port(

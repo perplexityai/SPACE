@@ -1,68 +1,18 @@
 use pplx_space_accounts::NodeId;
-use pplx_space_accounts::OrgId;
 use pplx_space_sandbox_model::SandboxId;
 use sqlx::PgPool;
 
 use pplx_space_node_model::SubstrateKind;
 use pplx_space_node_registration_store::direct::registry::{RegistryNodeWrite, register_node};
-use pplx_space_sandbox_store::action_stamp::{ActionStamp, stamp_action_lifecycle};
+use pplx_space_sandbox_store::action_stamp::ActionStamp;
 use pplx_space_sandbox_store::delete::delete_with_dependents;
 
-use pplx_space_db_test_fixtures::{
-    SEED_ORG_ID, SEED_USER_ID, pg_test_db_with_max_connections, raise_sqlstate,
-};
+use pplx_space_db_test_fixtures::{pg_test_db_with_max_connections, raise_sqlstate};
 
 use super::*;
 
+use pplx_space_sandbox_test_fixtures::insert_pooled_sandbox;
 use pplx_space_test_env::TestResult;
-
-/// Insert `sandbox_id` as a warm-pool adoption does, `paused` and `on_node`
-/// with `active_node_id` as its active and target node, and then, with
-/// `stamp`, end that action on it.
-///
-/// A copy of this lives in `crates/l40_api/api/src/controllers/sandbox/lifecycle/tests.rs`; change both
-/// until they move into the sandbox test-fixtures crate.
-async fn insert_pooled_sandbox(
-    pool: &PgPool,
-    sandbox_id: SandboxId,
-    managed_by: &str,
-    active_node_id: Option<NodeId>,
-    network_policy_override_json: Option<&serde_json::Value>,
-    stamp: Option<ActionStamp>,
-) -> TestResult {
-    let mut tx = pool.begin().await?;
-    sandbox_store::insert_pooled(
-        &mut *tx,
-        &sandbox_store::SandboxCreate {
-            id: sandbox_id,
-            name: None,
-            user_id: pplx_space_accounts::UserId::from_uuid(SEED_USER_ID),
-            org_id: OrgId::from_uuid(SEED_ORG_ID),
-            managed_by,
-            template: "seed",
-            content_hash: "hash-seed",
-            vcpu: None,
-            memory_mib: None,
-            disk_mib: None,
-            disk_io_limits: pplx_space_execution_spec::DiskIoLimits::default(),
-            env: &std::collections::BTreeMap::new(),
-            metadata: &sandbox_store::SandboxMetadata::new(),
-            auto_lifecycle: &pplx_space_auto_lifecycle::AutoLifecyclePolicy::disabled(),
-            network_policy_override_json,
-            egress_profiles: &[],
-            activating_client_id: None,
-        },
-        active_node_id,
-    )
-    .await?;
-    tx.commit().await?;
-    if let Some(stamp) = stamp
-        && !stamp_action_lifecycle(pool, sandbox_id, stamp).await?
-    {
-        return Err(format!("the paused row takes {stamp:?}").into());
-    }
-    Ok(())
-}
 
 /// `sandbox_id`'s stored lifecycle; an error when it has no row.
 async fn lifecycle_of(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<String> {

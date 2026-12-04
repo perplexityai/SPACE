@@ -1609,7 +1609,7 @@ async fn redrive_completes_only_a_restoring_row() -> TestResult {
             // A zero budget makes exactly one attempt: read, probe, fenced CAS.
             bounded(
                 lifecycle,
-                wake_completion_redrive(
+                wake_completion_redrive_for_tests(
                     Db::from(pool.clone()),
                     substrate,
                     sandbox_id,

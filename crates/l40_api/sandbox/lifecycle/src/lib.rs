@@ -12,7 +12,8 @@
 //!   [`reconnect::SandboxActivationRequest`];
 //! - [`requested_size_metrics`]: the requested-size classification and
 //!   recording;
-//! - [`metrics`]: the reconnect, requested-size and node reconcile queue
+//! - [`metrics`]: the reconnect, requested-size, node reconcile queue,
+//!   dormant activation, timeout update lock decision and wake completion
 //!   metric families;
 //! - [`timeout_policy`]: the auto-lifecycle policy a sandbox timeout sets,
 //!   built for both the ECW and the native `/v1` timeout routes;
@@ -22,12 +23,8 @@
 //! - [`controller`]: the lifecycle controller,
 //!   [`controller::LifecycleController`], with the actions, deletes, updates
 //!   and wake completion it runs over the wrapper;
-//! - [`port_exposure`]: [`port_exposure::SandboxPortExposure`], the port
-//!   exposure row the controller re-arms after a wake;
 //! - [`DEFAULT_BLOCKING_WAIT_TIMEOUT`]: the budget for blocking waits, which
-//!   [`reconnect`] clamps a caller's ready timeout to;
-//! - [`sandbox_store_db_error`]: the database error a sandbox-store verb
-//!   failed with.
+//!   [`reconnect`] clamps a caller's ready timeout to.
 //!
 //! The reconcile queue lives here, not in the api, because lifecycle, guest
 //! access, the api's other handlers and the cluster controller all enqueue
@@ -41,7 +38,6 @@ pub mod action;
 pub mod controller;
 pub mod drain_gate;
 pub mod metrics;
-pub mod port_exposure;
 pub mod reconcile_queue;
 pub mod reconnect;
 pub mod requested_size_metrics;
@@ -59,7 +55,9 @@ pub const DEFAULT_BLOCKING_WAIT_TIMEOUT: Duration = pplx_space_substrate::NODE_R
 
 /// The [`DbError`] a sandbox-store verb failed with: the store's error wraps
 /// exactly one, so its classification reaches the caller unchanged.
-pub fn sandbox_store_db_error(error: pplx_space_sandbox_store::SandboxStoreError) -> DbError {
+pub(crate) fn sandbox_store_db_error(
+    error: pplx_space_sandbox_store::SandboxStoreError,
+) -> DbError {
     let pplx_space_sandbox_store::SandboxStoreError::Database(error) = error;
     error
 }

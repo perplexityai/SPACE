@@ -232,7 +232,7 @@ fn classify_deadline_execution(
 
 /// Where a failed deadline RPC leaves the worker's state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AccessIdleSendFailure {
+pub(super) enum AccessIdleSendFailure {
     /// The dial failed locally, so no request bytes reached the worker.
     Untransmitted,
     /// The transport broke after the worker may have applied the update.
@@ -243,7 +243,7 @@ pub enum AccessIdleSendFailure {
 
 /// Uses the plain touch path's temporary-transport predicate so both access
 /// paths agree on which failures are outages rather than worker verdicts.
-pub fn classify_access_idle_send_failure(status: &tonic::Status) -> AccessIdleSendFailure {
+pub(super) fn classify_access_idle_send_failure(status: &tonic::Status) -> AccessIdleSendFailure {
     if pplx_space_common_grpc::is_client_connect_failure(status) {
         AccessIdleSendFailure::Untransmitted
     } else if pplx_space_common_grpc::is_temporary_tcp_failure(status) {
@@ -251,6 +251,13 @@ pub fn classify_access_idle_send_failure(status: &tonic::Status) -> AccessIdleSe
     } else {
         AccessIdleSendFailure::Rejected
     }
+}
+
+/// Whether `classify_access_idle_send_failure` reads `status` as a request
+/// that never reached the worker, for tests in other crates.
+#[cfg(any(test, feature = "test-support"))]
+pub fn access_idle_send_failure_is_untransmitted_for_tests(status: &tonic::Status) -> bool {
+    classify_access_idle_send_failure(status) == AccessIdleSendFailure::Untransmitted
 }
 
 pub(super) fn unconfirmed_access_idle_update() -> ControllerError {
@@ -632,7 +639,7 @@ impl super::LifecycleController {
         Ok((client, generation))
     }
 
-    pub async fn send_access_idle_deadline(
+    async fn send_access_idle_deadline(
         &self,
         mut client: RuntimeClient,
         sandbox_id: SandboxId,
@@ -684,6 +691,28 @@ impl super::LifecycleController {
                 }
             }
         }
+    }
+
+    /// `send_access_idle_deadline`, for tests in other crates.
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn send_access_idle_deadline_for_tests(
+        &self,
+        client: RuntimeClient,
+        sandbox_id: SandboxId,
+        generation: i64,
+        observed_at: prost_types::Timestamp,
+        deadline: tokio::time::Instant,
+        operation: AccessIdleOperation,
+    ) -> Result<(), ControllerError> {
+        self.send_access_idle_deadline(
+            client,
+            sandbox_id,
+            generation,
+            observed_at,
+            deadline,
+            operation,
+        )
+        .await
     }
 
     /// The update may already have applied, so this only reads: resending a

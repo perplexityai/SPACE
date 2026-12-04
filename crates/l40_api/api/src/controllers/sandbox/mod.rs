@@ -701,6 +701,13 @@ impl SandboxController {
     }
 }
 
+/// The [`DbError`] a sandbox-store verb failed with: the store's error wraps
+/// exactly one, so its classification reaches the caller unchanged.
+fn sandbox_store_db_error(error: pplx_space_sandbox_store::SandboxStoreError) -> DbError {
+    let pplx_space_sandbox_store::SandboxStoreError::Database(error) = error;
+    error
+}
+
 /// Fetch a [`SandboxWakeSignal`] with a single primary-key point read.
 ///
 /// The signal is the lifecycle plus the recency of the last lifecycle flip
@@ -827,8 +834,6 @@ mod responses;
 pub(crate) mod spaced;
 pub(crate) use ingress::ingress_activation;
 pub(crate) use lifecycle::reconnect::record_reconnect_attempt;
-#[cfg(test)]
-mod wake_completion;
 pub use spaced::{
     SpacedFileChunkStream, SpacedFileEventStream, SpacedFileInfoStream, SpacedListOptions,
     SpacedProcessEventStream,
@@ -843,7 +848,7 @@ use responses::*;
 
 pub(crate) use org::sandbox_matches_federated_owner;
 pub use org::{SandboxAccessScope, SandboxPageCursor};
-use pplx_space_sandbox_lifecycle::{DEFAULT_BLOCKING_WAIT_TIMEOUT, sandbox_store_db_error};
+use pplx_space_sandbox_lifecycle::DEFAULT_BLOCKING_WAIT_TIMEOUT;
 pub use pplx_space_substrate::fetch_sandbox;
 pub(crate) use queries::org_byok_enabled;
 #[cfg(all(test, feature = "kubernetes"))]

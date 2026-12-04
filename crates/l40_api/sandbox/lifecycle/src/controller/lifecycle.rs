@@ -190,7 +190,7 @@ fn fork_in_progress_conflict() -> ControllerError {
     )
 }
 
-pub async fn begin_delete_against_active_fork(
+async fn begin_delete_against_active_fork(
     db: &Db,
     sandbox_id: SandboxId,
 ) -> Result<Option<pplx_space_sandbox_model::SandboxLifecycle>, ControllerError> {
@@ -254,7 +254,7 @@ pub async fn begin_delete_against_active_fork(
     Ok(previous_lifecycle)
 }
 
-pub async fn restore_lifecycle_after_failed_delete(
+async fn restore_lifecycle_after_failed_delete(
     db: &Db,
     sandbox_id: SandboxId,
     lifecycle: pplx_space_sandbox_model::SandboxLifecycle,
@@ -280,7 +280,7 @@ pub async fn restore_lifecycle_after_failed_delete(
     }
 }
 
-pub async fn restore_lifecycle_after_failed_finalize_delete(
+async fn restore_lifecycle_after_failed_finalize_delete(
     db: &Db,
     sandbox_id: SandboxId,
     previous_lifecycle: Option<pplx_space_sandbox_model::SandboxLifecycle>,
@@ -569,7 +569,7 @@ pub fn keep_live(live: Option<LiveReservation>) {
 /// A dormant sandbox gets a new runtime for certain, so its live slot is
 /// reserved first (`CapPolicy::Reserved`), before any token is spent. Hold the
 /// returned reservation until the wake ends, and keep it if the wake succeeds.
-pub async fn charge_implicit_activation(
+async fn charge_implicit_activation(
     admission: Option<
         &std::sync::Arc<pplx_space_sandbox_admission::cluster_admission::ClusterSandboxAdmission>,
     >,
@@ -627,7 +627,7 @@ pub(super) async fn charge_control_wake_activation(
 }
 
 impl super::LifecycleController {
-    pub async fn resume_request_with_current_policy(
+    async fn resume_request_with_current_policy(
         &self,
         db: &Db,
         id: SandboxId,
@@ -713,7 +713,7 @@ impl super::LifecycleController {
     /// token, then charge the cluster bucket. The reservation is `None` when
     /// the action isn't charged here or no cap applies; hold it until the
     /// action ends, and keep it if the action succeeds.
-    pub async fn admit_action_cluster_activation(
+    async fn admit_action_cluster_activation(
         &self,
         action: SandboxAction,
         lifecycle: Option<SandboxLifecycle>,
@@ -2171,6 +2171,78 @@ impl super::LifecycleController {
     }
 }
 
+// The api's tests of the delete guard, the implicit activation charge and the
+// action admission drive them through `SandboxController` and its fixtures,
+// so they reach these private steps through the wrappers below.
+
+/// `begin_delete_against_active_fork`, for tests in other crates.
+#[cfg(any(test, feature = "test-support"))]
+pub async fn begin_delete_against_active_fork_for_tests(
+    db: &Db,
+    sandbox_id: SandboxId,
+) -> Result<Option<SandboxLifecycle>, ControllerError> {
+    begin_delete_against_active_fork(db, sandbox_id).await
+}
+
+/// `restore_lifecycle_after_failed_delete`, for tests in other crates.
+#[cfg(any(test, feature = "test-support"))]
+pub async fn restore_lifecycle_after_failed_delete_for_tests(
+    db: &Db,
+    sandbox_id: SandboxId,
+    lifecycle: SandboxLifecycle,
+) -> Result<(), ControllerError> {
+    restore_lifecycle_after_failed_delete(db, sandbox_id, lifecycle).await
+}
+
+/// `restore_lifecycle_after_failed_finalize_delete`, for tests in other
+/// crates.
+#[cfg(any(test, feature = "test-support"))]
+pub async fn restore_lifecycle_after_failed_finalize_delete_for_tests(
+    db: &Db,
+    sandbox_id: SandboxId,
+    previous_lifecycle: Option<SandboxLifecycle>,
+) -> Result<(), ControllerError> {
+    restore_lifecycle_after_failed_finalize_delete(db, sandbox_id, previous_lifecycle).await
+}
+
+/// `charge_implicit_activation`, for tests in other crates.
+#[cfg(any(test, feature = "test-support"))]
+pub async fn charge_implicit_activation_for_tests(
+    admission: Option<
+        &std::sync::Arc<pplx_space_sandbox_admission::cluster_admission::ClusterSandboxAdmission>,
+    >,
+    sandbox: &Sandbox,
+) -> Result<Option<LiveReservation>, ControllerError> {
+    charge_implicit_activation(admission, sandbox).await
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl super::LifecycleController {
+    /// `resume_request_with_current_policy`, for tests in other crates.
+    pub async fn resume_request_with_current_policy_for_tests(
+        &self,
+        db: &Db,
+        id: SandboxId,
+        client: &mut RuntimeClient,
+        activation: crate::substrate::ActivationOptions,
+    ) -> Result<ResumeRequest, ControllerError> {
+        self.resume_request_with_current_policy(db, id, client, activation)
+            .await
+    }
+
+    /// `admit_action_cluster_activation`, for tests in other crates.
+    pub async fn admit_action_cluster_activation_for_tests(
+        &self,
+        action: SandboxAction,
+        lifecycle: Option<SandboxLifecycle>,
+        sandbox_id: SandboxId,
+        attribution: &ActivationAttribution,
+    ) -> Result<Option<LiveReservation>, ControllerError> {
+        self.admit_action_cluster_activation(action, lifecycle, sandbox_id, attribution)
+            .await
+    }
+}
+
 mod control_runtime;
 mod port_reconcile;
 use crate::reconnect;
@@ -2192,6 +2264,6 @@ mod start_pin_postgres_tests;
 // ordering invariant (drain check must run before any substrate call that can
 // implicit-recover a pod) is not unit-testable here because the `Substrate`
 // enum dispatches to concrete `direct::DirectSubstrate` / kubernetes impls and
-// isn't injectable from outside the controllers module. The fix is verifiable
+// isn't injectable from outside the `substrate` module. The fix is verifiable
 // by reading the function body — the gate is the first statement. Building a
 // substrate mock so this can be asserted is tracked separately.

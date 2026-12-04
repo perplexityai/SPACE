@@ -25,11 +25,13 @@
 //! - `wake_completion`: the shielded completion of a wake or restore whose
 //!   request was cancelled.
 //!
-//! It holds only what those need, so it never reaches back into the
-//! controller. The controller keeps a one-line delegate (`lifecycle_delegates`)
-//! for each of these that is `pub` or that code outside the lifecycle calls
-//! through the controller. Guest access calls `reconcile_sandbox_port_exposure`
-//! on the lifecycle directly.
+//! It holds only what those need, so it never reaches back into the api's
+//! `SandboxController`. That controller keeps a one-line delegate (in the
+//! api's `controllers/sandbox/lifecycle_delegates.rs`) for each `pub` method
+//! here but two kinds: `reconcile_sandbox_port_exposure`, which guest access
+//! calls on the lifecycle directly, and the `_for_tests` wrappers of private
+//! steps, which exist only for tests (`test-support`) and which the api's
+//! tests call on the lifecycle.
 
 use crate::substrate::Substrate;
 use crate::{DEFAULT_BLOCKING_WAIT_TIMEOUT, sandbox_store_db_error};
@@ -44,7 +46,10 @@ pub struct LifecycleController {
 
 pub mod lifecycle;
 pub mod updates;
-pub mod wake_completion;
+mod wake_completion;
+
+#[cfg(any(test, feature = "test-support"))]
+pub use wake_completion::wake_completion_redrive_for_tests;
 
 #[cfg(test)]
 mod touch_auto_lifecycle_tests;
