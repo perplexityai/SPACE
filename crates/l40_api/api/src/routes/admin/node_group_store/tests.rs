@@ -20,6 +20,7 @@ use uuid::Uuid;
 
 use super::*;
 
+use crate::controllers::DbErrorLike as _;
 use crate::routes::admin::test_fixtures::{TestResult, postgres_fixture};
 
 /// Orgs seeded by the baseline migration's fixture data.
@@ -33,7 +34,7 @@ fn group_name(value: &str) -> NodeGroupName {
 
 /// Register a ready Kubernetes worker and, given a group, mirror it into the
 /// node's row as the node-group label sync does.
-async fn insert_node_in_group(
+pub(in crate::routes::admin) async fn insert_node_in_group(
     pool: &PgPool,
     group_id: impl Into<Option<NodeGroupId>>,
 ) -> TestResult<NodeId> {
@@ -96,7 +97,10 @@ async fn insert_template(
 }
 
 /// Create a sandbox as a create does and start it on `node`; return its id.
-async fn start_on(pool: &PgPool, node: NodeId) -> TestResult<SandboxId> {
+pub(in crate::routes::admin) async fn start_on(
+    pool: &PgPool,
+    node: NodeId,
+) -> TestResult<SandboxId> {
     let id = SandboxId::new();
     let env = BTreeMap::new();
     let metadata = BTreeMap::new();
@@ -757,5 +761,136 @@ async fn delete_blocked_by_node_fk() -> TestResult {
         violated_constraint(&err).as_deref(),
         Some("nodes_node_group_id_fkey")
     );
+    tx.rollback().await?;
+    pool.close().await;
+    Ok(())
+}
+
+#[test]
+fn scope_counts_invariant_matrix() {
+    // (generic, dedicated, holds, can_create_dedicated, can_dedicate_generic, can_delete_generic)
+    let cases = [
+        (0, 0, true, false, false, false),
+        (1, 0, true, true, false, true),
+        (2, 0, true, true, true, true),
+        (1, 1, true, true, false, false),
+        (2, 1, true, true, true, true),
+        (0, 1, false, false, false, false),
+        (0, 2, false, false, false, false),
+    ];
+
+    for (generic, dedicated, holds, can_create, can_dedicate, can_delete) in cases {
+        let counts = NodeGroupScopeCounts { generic, dedicated };
+        assert_eq!(
+            counts.preserves_generic_group_invariant(),
+            holds,
+            "{counts:?}"
+        );
+        assert_eq!(counts.allows_creating_dedicated(), can_create, "{counts:?}");
+        assert_eq!(
+            counts.allows_dedicating_generic(),
+            can_dedicate,
+            "{counts:?}"
+        );
+        assert_eq!(counts.allows_deleting_generic(), can_delete, "{counts:?}");
+    }
+}
+
+/// `lock_generic_group_invariant` holds a transaction-scoped advisory lock until
+/// commit/rollback so concurrent writers block (or hit `lock_timeout` as a
+/// retryable lock-not-available error), and `scope_counts_in_tx` observes the
+/// caller transaction's own uncommitted inserts.
+#[tokio::test(flavor = "current_thread")]
+async fn generic_group_invariant_lock_and_scope_counts_in_tx() -> TestResult {
+    let Some(fixture) = postgres_fixture().await? else {
+        return Ok(());
+    };
+    let pool = &fixture.pool;
+    let db = Db::from(pool.clone());
+
+    let mut tx1 = db.begin().await?;
+    pplx_space_node_group_store::locks::lock_generic_group_invariant(&mut tx1).await?;
+    let empty_counts = scope_counts_in_tx(&mut tx1).await?;
+    assert_eq!(
+        empty_counts,
+        NodeGroupScopeCounts {
+            generic: 0,
+            dedicated: 0,
+        }
+    );
+    assert!(!empty_counts.allows_creating_dedicated());
+
+    // A dedicated group alone counts toward `dedicated`, never `generic`, so it
+    // doesn't satisfy the generic-group prerequisite on its own.
+    insert_node_group(
+        &mut tx1,
+        &group_name("workers-org-a"),
+        Some(OrgId::from_uuid(ORG_A)),
+        NodeGroupTemplatePolicy::Default,
+        false,
+    )
+    .await?;
+    let dedicated_only_counts = scope_counts_in_tx(&mut tx1).await?;
+    assert_eq!(
+        dedicated_only_counts,
+        NodeGroupScopeCounts {
+            generic: 0,
+            dedicated: 1,
+        }
+    );
+    assert!(!dedicated_only_counts.allows_creating_dedicated());
+
+    // A non-default generic (`org_id IS NULL`) group satisfies `generic` without
+    // needing `is_default = TRUE`.
+    insert_node_group(
+        &mut tx1,
+        &group_name("workers-generic"),
+        None,
+        NodeGroupTemplatePolicy::Default,
+        false,
+    )
+    .await?;
+    let mixed_counts = scope_counts_in_tx(&mut tx1).await?;
+    assert_eq!(
+        mixed_counts,
+        NodeGroupScopeCounts {
+            generic: 1,
+            dedicated: 1,
+        }
+    );
+    assert!(mixed_counts.allows_creating_dedicated());
+
+    let mut tx2 = db.begin().await?;
+    let contended = acquire_generic_group_invariant_lock_bounded(
+        &mut tx2,
+        std::time::Duration::from_millis(50),
+    )
+    .await
+    .expect_err("second transaction must time out via lowered local lock_timeout");
+    assert!(
+        contended.is_lock_not_available(),
+        "expected 55P03 lock_not_available, got {contended:?}"
+    );
+    tx2.rollback().await?;
+
+    tx1.commit().await?;
+
+    let mut tx3 = db.begin().await?;
+    acquire_generic_group_invariant_lock(&mut tx3).await?;
+    let restored_timeout: String =
+        sqlx::query_scalar(pplx_space_sql_locator::sql!("SHOW lock_timeout"))
+            .fetch_one((&mut tx3).into_sqlx())
+            .await?;
+    assert_eq!(restored_timeout, "0");
+    assert_eq!(
+        scope_counts_in_tx(&mut tx3).await?,
+        NodeGroupScopeCounts {
+            generic: 1,
+            dedicated: 1,
+        }
+    );
+    tx3.commit().await?;
+
+    pool.close().await;
     Ok(())
 }

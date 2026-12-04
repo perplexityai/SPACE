@@ -10,11 +10,12 @@
 //! singleton-default move.
 //!
 //! This module keeps the pool-bound group reads ([`AdminNodeGroupStore`]),
-//! the constraint-name mapping, and the helpers that do more than forward to
-//! one store verb: id generation on insert, the occupancy count's mapping,
-//! and the writes that clear the allowlist or the incumbent default in the
-//! same transaction. Handlers call the single-statement verbs directly: the
-//! default-row and group-row locks, the generic-group check and the delete
+//! the constraint-name mapping, the scope-count invariant
+//! ([`NodeGroupScopeCounts`]), and the helpers that do more than forward to
+//! one store verb: id generation on insert, the scope and occupancy counts'
+//! mappings, and the writes that clear the allowlist or the incumbent default
+//! in the same transaction. Handlers call the single-statement verbs directly:
+//! the invariant, default-row and group-row locks and the delete
 //! (`pplx-space-node-group-store`), the template `FOR SHARE` read
 //! (`pplx-space-template-store`'s `templates::share_lock_visibilities`), the
 //! stranded cached-template count
@@ -25,10 +26,11 @@
 use pplx_space_accounts::OrgId;
 
 use std::collections::HashMap;
+use std::time::Duration;
 
 use pplx_space_node_model::NodeGroupId;
 use pplx_space_node_model::{NodeGroupName, NodeGroupTemplatePolicy};
-use pplx_space_postgres_pool::{Db, DbError, Tx};
+use pplx_space_postgres_pool::{Db, DbError, Executor, Tx};
 
 use super::node_store::SandboxOccupancy;
 
@@ -85,13 +87,96 @@ pub(super) fn violated_constraint(err: &DbError) -> Option<String> {
     err.constraint().map(str::to_string)
 }
 
-/// Insert a new group. The id is an application-generated UUIDv7; all
-/// cross-field invariants (policy requires org, default must be generic) are
-/// pre-validated by the handler, so a CHECK violation here is a bug — only
-/// the unique violations (name, singleton default) are expected runtime
-/// conflicts.
+/// Counts of generic (`org_id IS NULL`) and org-dedicated (`org_id IS NOT NULL`)
+/// rows in `node_groups`, read inside a transaction holding
+/// [`pplx_space_node_group_store::locks::lock_generic_group_invariant`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct NodeGroupScopeCounts {
+    pub generic: usize,
+    pub dedicated: usize,
+}
+
+impl NodeGroupScopeCounts {
+    /// Cluster write-side invariant: dedicated node groups must never coexist
+    /// with zero generic node groups (`NOT (dedicated > 0 && generic == 0)`).
+    /// Zero total groups (`generic == 0 && dedicated == 0`) remains valid for
+    /// initial bootstrap and full cluster teardown.
+    pub(super) const fn preserves_generic_group_invariant(self) -> bool {
+        !(self.dedicated > 0 && self.generic == 0)
+    }
+
+    pub(super) const fn allows_creating_dedicated(self) -> bool {
+        Self {
+            generic: self.generic,
+            dedicated: self.dedicated.saturating_add(1),
+        }
+        .preserves_generic_group_invariant()
+    }
+
+    pub(super) const fn allows_dedicating_generic(self) -> bool {
+        let Some(remaining_generic) = self.generic.checked_sub(1) else {
+            return false;
+        };
+        Self {
+            generic: remaining_generic,
+            dedicated: self.dedicated.saturating_add(1),
+        }
+        .preserves_generic_group_invariant()
+    }
+
+    pub(super) const fn allows_deleting_generic(self) -> bool {
+        let Some(remaining_generic) = self.generic.checked_sub(1) else {
+            return false;
+        };
+        Self {
+            generic: remaining_generic,
+            dedicated: self.dedicated,
+        }
+        .preserves_generic_group_invariant()
+    }
+}
+
+/// Maximum wait on [`pplx_space_node_group_store::locks::lock_generic_group_invariant`]
+/// when the session has no shorter `lock_timeout` configured, so contended
+/// admin mutations fail fast with `55P03` (`503 Service Unavailable`) instead
+/// of holding pooled connections until `statement_timeout`.
+const INVARIANT_LOCK_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Acquire [`pplx_space_node_group_store::locks::lock_generic_group_invariant`]
+/// under [`INVARIANT_LOCK_TIMEOUT`] (never raising a shorter session
+/// `lock_timeout`), then restore the transaction's previous `lock_timeout`.
+pub(super) async fn acquire_generic_group_invariant_lock(tx: &mut Tx<'_>) -> Result<(), DbError> {
+    acquire_generic_group_invariant_lock_bounded(tx, INVARIANT_LOCK_TIMEOUT).await
+}
+
+pub(super) async fn acquire_generic_group_invariant_lock_bounded(
+    tx: &mut Tx<'_>,
+    timeout: Duration,
+) -> Result<(), DbError> {
+    let saved = tx.lower_local_lock_timeout(timeout).await?;
+    pplx_space_node_group_store::locks::lock_generic_group_invariant(&mut *tx).await?;
+    tx.restore_local_lock_timeout(saved).await
+}
+
+/// Count generic (`org_id IS NULL`) and org-dedicated (`org_id IS NOT NULL`)
+/// groups inside an open transaction that already holds
+/// [`pplx_space_node_group_store::locks::lock_generic_group_invariant`].
+pub(super) async fn scope_counts_in_tx(tx: &mut Tx<'_>) -> Result<NodeGroupScopeCounts, DbError> {
+    let (generic, dedicated) =
+        pplx_space_node_group_store::node_group_scope_counts(&mut *tx).await?;
+    Ok(NodeGroupScopeCounts {
+        generic: usize::try_from(generic).unwrap_or(0),
+        dedicated: usize::try_from(dedicated).unwrap_or(0),
+    })
+}
+
+/// Insert a new group on `executor` (a pooled connection or an open
+/// transaction). The id is an application-generated UUIDv7; all cross-field
+/// invariants (policy requires org, default must be generic) are pre-validated
+/// by the handler, so a CHECK violation here is a bug — only the unique
+/// violations (name, singleton default) are expected runtime conflicts.
 pub(super) async fn insert_node_group(
-    db: &Db,
+    executor: impl Executor<'_>,
     name: &NodeGroupName,
     org_id: Option<OrgId>,
     template_policy: NodeGroupTemplatePolicy,
@@ -99,7 +184,7 @@ pub(super) async fn insert_node_group(
 ) -> Result<NodeGroupId, DbError> {
     let id = NodeGroupId::new();
     pplx_space_node_group_store::insert_node_group(
-        db,
+        executor,
         pplx_space_node_group_store::NewNodeGroup {
             id,
             name,
@@ -215,4 +300,4 @@ pub(super) async fn replace_compat_in_tx(
 /// helpers and store verbs the handlers call (residue counts,
 /// restricted-release reset, default move).
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

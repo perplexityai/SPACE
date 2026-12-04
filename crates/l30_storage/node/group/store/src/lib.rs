@@ -5,12 +5,13 @@
 //! cluster-controller's node-group mirror and labeler run their statements
 //! through these verbs. [`groups`] reads group rows with their worker counts,
 //! and locks one for an admin route's guarded write; [`locks`] holds the
-//! default-row lock `:set-default` takes first and the table lock the
-//! labeler's default-group seed takes. The locking verbs take the caller's
-//! transaction and their locks hold until it ends; every other verb takes any
-//! executor, so it composes into that transaction. The callers keep their
-//! `lock_timeout` settings, the template `FOR SHARE` read stays with the admin
-//! routes, and so do the decisions about which verbs a request runs.
+//! generic-group invariant lock, the default-row lock `:set-default` takes
+//! first and the table lock the labeler's default-group seed takes. The
+//! locking verbs take the caller's transaction and their locks hold until it
+//! ends; every other verb takes any executor, so it composes into that
+//! transaction. The callers keep their `lock_timeout` settings, the template
+//! `FOR SHARE` read stays with the admin routes, and so do the decisions about
+//! which verbs a request runs.
 //!
 //! What nodes cache is `pplx-space-node-template-inventory-store`'s; the
 //! `nodes.node_group_id` membership the mirror writes stays with the mirror.
@@ -70,16 +71,6 @@ pub async fn insert_node_group(
     Ok(())
 }
 
-/// Whether any generic (org-less) node group exists.
-pub async fn generic_node_group_exists(executor: impl Executor<'_>) -> Result<bool, DbError> {
-    let count: i64 = sqlx::query_scalar(sql!(
-        "SELECT COUNT(*) FROM node_groups WHERE org_id IS NULL"
-    ))
-    .fetch_one(executor.into_sqlx())
-    .await?;
-    Ok(count > 0)
-}
-
 /// Every group's name and id, unordered.
 pub async fn node_group_names(
     executor: impl Executor<'_>,
@@ -106,6 +97,18 @@ pub async fn default_node_group(
 pub async fn non_default_node_group_count(executor: impl Executor<'_>) -> Result<i64, DbError> {
     Ok(sqlx::query_scalar::<_, i64>(sql!(
         "SELECT COUNT(*) FROM node_groups WHERE NOT is_default"
+    ))
+    .fetch_one(executor.into_sqlx())
+    .await?)
+}
+
+/// Counts of generic (`org_id IS NULL`) and org-dedicated (`org_id IS NOT NULL`)
+/// groups in `node_groups`, without touching `nodes` or sorting rows.
+pub async fn node_group_scope_counts(executor: impl Executor<'_>) -> Result<(i64, i64), DbError> {
+    Ok(sqlx::query_as::<_, (i64, i64)>(sql!(
+        "SELECT COUNT(*) FILTER (WHERE org_id IS NULL),
+                COUNT(*) FILTER (WHERE org_id IS NOT NULL)
+           FROM node_groups"
     ))
     .fetch_one(executor.into_sqlx())
     .await?)
