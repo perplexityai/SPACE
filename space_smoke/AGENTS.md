@@ -81,6 +81,11 @@ Postgres rows:
   tombstone sweep in `scripts/tests/lib/bootstrap-kind-stack.sh`): a
   restarted Kind worker's Node returns under a tombstoned row, and no API
   clears a tombstone.
+- `runtime_environments` rows upserted with synthetic bindings and edges, and
+  `runtime_environments`, `runtime_environment_policy` and
+  `runtime_environment_states` restored to a captured snapshot
+  (`seed_runtime_environments`, `restore_runtime_environments`): no API seeds
+  catalog rows no worker published or clears the cluster default.
 
 Node database files:
 
@@ -118,7 +123,7 @@ Kubernetes objects:
 - One sandbox pod deleted, and a ResourceQuota pinned to the sandbox
   namespace's pod count (`delete_sandbox_pod`, `pin_namespace_pod_count`):
   faults under concurrent restores.
-- A smoke-only annotation on one pending sandbox pod
+- A smoke-only annotation on one sandbox pod
   (`fence_managed_sandbox_pod_watch`): a marker that bounds the harness's own
   pod watch. No API writes one.
 
