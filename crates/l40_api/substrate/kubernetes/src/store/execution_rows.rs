@@ -626,6 +626,22 @@ impl K8sStore {
             });
         }
         refuse_started_recovery_under_v2_drain(sandbox_id, lifecycle, drain)?;
+        if matches!(
+            lifecycle,
+            SandboxLifecycle::Suspended | SandboxLifecycle::Restoring
+        ) && pplx_space_sandbox_store::memory_drop::pinned_to_disk(&mut tx, sandbox_id)
+            .await
+            .db_context("failed to check memory-drop disk pin before execution claim")?
+        {
+            return Err(super::restore_lease::memory_dropped_restore_pending());
+        }
+        if lifecycle == SandboxLifecycle::Suspended
+            && pplx_space_sandbox_store::memory_drop::sealed(&mut tx, sandbox_id)
+                .await
+                .db_context("failed to check memory-drop seal before execution claim")?
+        {
+            return Err(super::restore_lease::memory_drop_in_progress());
+        }
         if let Some(restore_lease_token) = restore_lease_token {
             let renewed = pplx_space_sandbox_store::wake::renew_restore_lease_for_execution_claim(
                 &mut tx,

@@ -34,6 +34,7 @@ mod delete_publication_lock_order_tests;
 mod drain_recovery_gate_tests;
 mod lifecycle_writer_tests;
 mod materialization_record_tests;
+mod memory_drop_fence_tests;
 mod node_registration_tests;
 mod owned_restore_completion_tests;
 mod restore_dispatch_fence_tests;

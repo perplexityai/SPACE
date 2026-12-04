@@ -824,12 +824,26 @@ impl SubstrateAdapter for KubernetesSubstrate {
             }
         }
 
+        let entrypoint_charged = matches!(
+            normalize_lifecycle(&sandbox.lifecycle).as_str(),
+            "created" | "stopped"
+        );
         let sandbox = self
             .store
             .require_sandbox(sandbox.id)
             .await
             .map_err(ControllerError::from)?;
         Self::should_allow_access_recovery(&sandbox, activity)?;
+        if is_suspended_lifecycle(&sandbox.lifecycle) {
+            let charge = if entrypoint_charged {
+                charge.after_charge()
+            } else {
+                charge
+            };
+            return self
+                .wake_and_dial_once_started(&sandbox, timeout, metric_identity, charge)
+                .await;
+        }
         if is_restoring_lifecycle(&sandbox.lifecycle) {
             return self
                 .join_restore_before_dial(sandbox.id, metric_identity, timeout, charge)

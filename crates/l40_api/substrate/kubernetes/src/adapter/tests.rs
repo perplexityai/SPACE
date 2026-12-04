@@ -609,3 +609,341 @@ fn unconfirmed_suspend_delete_never_authorizes_retirement() {
     suspend_pod_deletion_confirmation(K8sBlockingDeleteOutcome::NotFound, "sandbox-pod", 30)
         .unwrap();
 }
+
+async fn seed_suspended_wake_on_access_sandbox(
+    pool: &sqlx::PgPool,
+) -> pplx_space_test_env::TestResult<(SandboxId, Sandbox, Sandbox)> {
+    use pplx_space_auto_lifecycle::{
+        AutoLifecycleConditionSet, AutoLifecycleConditionSetId, AutoLifecycleIdleAction,
+        AutoLifecycleStage, AutoLifecycleWakePolicy, AutoLifecycleWakeSource,
+    };
+    use pplx_space_sandbox_test_fixtures::{
+        ExecutionSeed, insert_unplaced_k8s_sandbox, seed_execution,
+    };
+    use pplx_space_snapshot_model::{ArtifactOrigin, SnapshotId, SnapshotKind, SnapshotState};
+
+    let sandbox_id = SandboxId::new();
+    insert_unplaced_k8s_sandbox(pool, sandbox_id, "started").await?;
+
+    let policy = AutoLifecyclePolicy {
+        wake: AutoLifecycleWakePolicy {
+            on: vec![AutoLifecycleWakeSource::Access],
+        },
+        condition_sets: BTreeMap::from([(
+            AutoLifecycleConditionSetId::AccessIdle,
+            AutoLifecycleConditionSet::access_idle(),
+        )]),
+        stages: vec![AutoLifecycleStage {
+            condition_set: AutoLifecycleConditionSetId::AccessIdle,
+            at: 60,
+            action: AutoLifecycleIdleAction::Suspend,
+        }],
+    };
+    assert!(pplx_space_sandbox_store::set_auto_lifecycle_policy(pool, sandbox_id, &policy).await?);
+    let stale_started = pplx_space_substrate::fetch_sandbox(pool, sandbox_id)
+        .await?
+        .expect("started sandbox row");
+
+    let pod_uid = PodUid::parse("suspend-uid-g1")?;
+    seed_execution(
+        pool,
+        sandbox_id,
+        ExecutionSeed {
+            generation: 1,
+            pod_uid: Some(pod_uid.as_str().to_owned()),
+            k8s_node_name: Some(format!("worker-gone-{sandbox_id}")),
+            state: "running".to_owned(),
+            active: true,
+            ..ExecutionSeed::default()
+        },
+    )
+    .await?;
+
+    assert!(
+        pplx_space_sandbox_store::suspend::claim(
+            pool,
+            sandbox_id,
+            ExecutionGeneration::new(1)?,
+            &pod_uid,
+            SandboxLifecycle::Started,
+        )
+        .await?
+    );
+
+    let artifact_id = LocalArtifactId::new();
+    let snapshot_id = SnapshotId::new();
+    let mut snap_tx = pool.begin().await?;
+    let (_, outcome) = pplx_space_snapshot_store::insert(
+        &mut *snap_tx,
+        &pplx_space_snapshot_store::NewSnapshot::new(
+            snapshot_id,
+            sandbox_id,
+            SnapshotKind::Full,
+            SnapshotState::Ready,
+            pplx_space_accounts::OrgId::from_uuid(uuid::Uuid::from_u128(1)),
+            pplx_space_artifact_model::ExactStorageUri::parse(&format!(
+                "s3://space-test/{sandbox_id}/{snapshot_id}?region=us-east-1"
+            ))?,
+        )
+        .with_artifact(pplx_space_snapshot_store::SnapshotArtifact::new(
+            Some(artifact_id),
+            ArtifactKind::Full,
+            ArtifactOrigin::Suspend,
+            None,
+        )?)
+        .with_generation(Some(ExecutionGeneration::new(1)?)),
+    )
+    .await?;
+    snap_tx.commit().await?;
+    assert_eq!(outcome, pplx_space_snapshot_store::InsertOutcome::Created);
+
+    assert!(
+        pplx_space_sandbox_store::k8s_executions::retire::finish_generation(
+            pool,
+            sandbox_id,
+            1,
+            "terminated"
+        )
+        .await?
+    );
+    let mut fin_tx = pool.begin().await?;
+    pplx_space_sandbox_store::suspend::finalize_with_committed_artifact(
+        &mut *fin_tx,
+        sandbox_id,
+        artifact_id,
+        ArtifactKind::Full,
+    )
+    .await?;
+    fin_tx.commit().await?;
+
+    let suspended = pplx_space_substrate::fetch_sandbox(pool, sandbox_id)
+        .await?
+        .expect("suspended sandbox row");
+    assert_eq!(suspended.lifecycle, "suspended");
+    Ok((sandbox_id, stale_started, suspended))
+}
+
+#[tokio::test]
+async fn access_runtime_client_fences_wake_on_access_against_open_and_committed_memory_drop_seal()
+-> pplx_space_test_env::TestResult {
+    use crate::metrics::sandbox::api::SandboxApiMetricIdentity;
+    use crate::test_fixtures::{mock_kubernetes_client, substrate_with_store_and_client};
+    use pplx_space_sandbox_store::memory_drop;
+    use pplx_space_sql_locator::sql;
+    use pplx_space_substrate::{
+        ActivationAttribution, ChargeState, ExecutionActivityKind, RecoveryCharge, SubstrateAdapter,
+    };
+
+    let uncapped_charge = || {
+        RecoveryCharge::uncapped(
+            ChargeState::Exempt,
+            ActivationAttribution::inherit_unresolved(),
+        )
+    };
+
+    let Some(db) = pplx_space_db_test_fixtures::try_pg_test_db_with_max_connections(5).await?
+    else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    let (sandbox_id, stale_started, suspended) =
+        seed_suspended_wake_on_access_sandbox(pool).await?;
+
+    let pod_creates = Arc::new(Mutex::new(Vec::new()));
+    let substrate = Arc::new(substrate_with_store_and_client(
+        pool.clone(),
+        mock_kubernetes_client(Arc::clone(&pod_creates)),
+    ));
+
+    // 1. Open seal -> `access_runtime_client` called with a stale `started`
+    //    snapshot (captured just before suspend finished) must re-fetch the
+    //    `suspended` row, route through the restore-lease claim, block on the
+    //    open seal's row lock, and refuse once the seal commits without
+    //    creating a pod or an active execution row.
+    let mut seal_tx = pool.begin().await?;
+    let seal_pid: i32 = sqlx::query_scalar(sql!("SELECT pg_backend_pid()"))
+        .fetch_one(&mut *seal_tx)
+        .await?;
+    let token = uuid::Uuid::now_v7();
+    let candidate = memory_drop::seal(&mut *seal_tx, sandbox_id, token, Duration::from_secs(60))
+        .await?
+        .expect("eligible suspended row must seal");
+
+    let substrate_for_open = Arc::clone(&substrate);
+    let stale_for_open = stale_started.clone();
+    let open_charge = uncapped_charge();
+    let access_task = tokio::spawn(async move {
+        substrate_for_open
+            .access_runtime_client(
+                SandboxApiMetricIdentity::native("runtime_client"),
+                &stale_for_open,
+                ExecutionActivityKind::Access,
+                Duration::from_millis(500),
+                open_charge,
+            )
+            .await
+    });
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let blocked: bool = sqlx::query_scalar(sql!(
+            "SELECT EXISTS (
+                 SELECT 1
+                   FROM pg_stat_activity
+                  WHERE datname = current_database()
+                    AND wait_event_type = 'Lock'
+                    AND $1 = ANY(pg_blocking_pids(pid))
+             )"
+        ))
+        .bind(seal_pid)
+        .fetch_one(pool)
+        .await?;
+        if blocked {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for access_runtime_client to block on open memory-drop seal"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    seal_tx.commit().await?;
+    let open_err = match tokio::time::timeout(Duration::from_secs(5), access_task).await?? {
+        Ok(_) => panic!("wake-on-access blocked on open seal must refuse once seal commits"),
+        Err(err) => err,
+    };
+    assert_eq!(
+        open_err.status(),
+        axum::http::StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert!(
+        open_err
+            .to_string()
+            .contains("memory drop of it is in progress"),
+        "unexpected error: {open_err:?}"
+    );
+    assert!(pod_creates.lock().unwrap().is_empty());
+
+    // 2. Committed seal -> both a stale `started` snapshot and a fresh
+    //    `suspended` snapshot refuse with 503 and create no pod or execution.
+    for snapshot in [&stale_started, &suspended] {
+        let err = match substrate
+            .access_runtime_client(
+                SandboxApiMetricIdentity::native("runtime_client"),
+                snapshot,
+                ExecutionActivityKind::Access,
+                Duration::from_millis(500),
+                uncapped_charge(),
+            )
+            .await
+        {
+            Ok(_) => panic!("sealed row must refuse wake-on-access"),
+            Err(err) => err,
+        };
+        assert_eq!(err.status(), axum::http::StatusCode::SERVICE_UNAVAILABLE);
+        assert!(
+            err.to_string().contains("memory drop of it is in progress"),
+            "unexpected error: {err:?}"
+        );
+    }
+    assert!(pod_creates.lock().unwrap().is_empty());
+
+    // 3. Committed memory drop (`disk` pin) -> `access_runtime_client` with a
+    //    stale `started` snapshot refuses with 503 (`memory was dropped`).
+    let disk_artifact = LocalArtifactId::new();
+    assert!(memory_drop::commit(pool, sandbox_id, token, &candidate, disk_artifact).await?);
+    let dropped_err = match substrate
+        .access_runtime_client(
+            SandboxApiMetricIdentity::native("runtime_client"),
+            &stale_started,
+            ExecutionActivityKind::Access,
+            Duration::from_millis(500),
+            uncapped_charge(),
+        )
+        .await
+    {
+        Ok(_) => panic!("memory-dropped row must refuse wake-on-access"),
+        Err(err) => err,
+    };
+    assert_eq!(
+        dropped_err.status(),
+        axum::http::StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert!(
+        dropped_err.to_string().contains("memory was dropped"),
+        "unexpected error: {dropped_err:?}"
+    );
+    assert!(pod_creates.lock().unwrap().is_empty());
+    let active_on_fenced: i64 = sqlx::query_scalar(sql!(
+        "SELECT COUNT(*) FROM sandbox_k8s_executions WHERE sandbox_id = $1 AND active"
+    ))
+    .bind(sandbox_id)
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(active_on_fenced, 0);
+
+    // 4. Non-vacuity control on the same fixture shape: once a seal is released
+    //    before commit, `access_runtime_client` with a stale `started` snapshot
+    //    claims `restoring` under a restore lease and submits the restore Pod.
+    let (unsealed_id, unsealed_stale_started, _) =
+        seed_suspended_wake_on_access_sandbox(pool).await?;
+    let release_token = uuid::Uuid::now_v7();
+    let mut release_tx = pool.begin().await?;
+    memory_drop::seal(
+        &mut *release_tx,
+        unsealed_id,
+        release_token,
+        Duration::from_secs(60),
+    )
+    .await?
+    .expect("control row must seal");
+    release_tx.commit().await?;
+    assert!(memory_drop::release(pool, unsealed_id, release_token).await?);
+
+    let substrate_for_control = Arc::clone(&substrate);
+    let control_charge = uncapped_charge();
+    let control_task = tokio::spawn(async move {
+        substrate_for_control
+            .access_runtime_client(
+                SandboxApiMetricIdentity::native("runtime_client"),
+                &unsealed_stale_started,
+                ExecutionActivityKind::Access,
+                Duration::from_secs(5),
+                control_charge,
+            )
+            .await
+    });
+
+    let pod_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while pod_creates.lock().unwrap().is_empty() {
+        assert!(
+            tokio::time::Instant::now() < pod_deadline,
+            "unsealed control row must submit a restore Pod"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let (control_lifecycle, control_lease): (String, Option<uuid::Uuid>) = sqlx::query_as(sql!(
+        "SELECT lifecycle, restore_lease_token FROM sandboxes WHERE id = $1"
+    ))
+    .bind(unsealed_id)
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(control_lifecycle, "restoring");
+    assert!(
+        control_lease.is_some(),
+        "wake-on-access of re-fetched suspended row must hold a restore lease"
+    );
+    let active_on_control: i64 = sqlx::query_scalar(sql!(
+        "SELECT COUNT(*) FROM sandbox_k8s_executions WHERE sandbox_id = $1 AND active"
+    ))
+    .bind(unsealed_id)
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(active_on_control, 1);
+
+    control_task.abort();
+    let _ = control_task.await;
+    Ok(())
+}
