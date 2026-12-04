@@ -31,9 +31,10 @@
 //! Promotion, pause, resume and abort are an operator's. The controller
 //! writes the rollout's phase only to complete it: every rolling tick, once
 //! every saved target is done, [`complete_rollout`] finishes it and adopts its
-//! revision. An abort moves each target still on the rollout's revision to
-//! the adopted one, if there is one, and queues the workers' wakeups itself,
-//! reviving held ones, since no check follows to ask them.
+//! revision, moving the other live workers to it and queuing their wakeups
+//! with [`RevivingWakeup`]. An abort moves each target still on the rollout's
+//! revision to the adopted one, if there is one, and queues the workers'
+//! wakeups itself, reviving held ones, since no check follows to ask them.
 //!
 //! It runs only where [`settings::ENABLED_ENV`] turns it on, which only Kind
 //! allows: no production pacing, lease or check policy is approved. Before
@@ -45,9 +46,11 @@
 use std::time::Duration;
 
 use pplx_space_accounts::NodeId;
-use pplx_space_cluster_trigger_queue::{enqueue_unless_held_tx, wakeup_held_tx};
+use pplx_space_cluster_trigger_queue::{
+    enqueue_triggers_tx, enqueue_unless_held_tx, wakeup_held_tx,
+};
 use pplx_space_firewall_rules_store::{
-    Check, CheckPolicy, Completion, HeaderPhase, Issuance, LeasedTarget, OpenRefusal,
+    Check, CheckPolicy, Completion, HeaderPhase, Issuance, LeasedTarget, MoveWakeup, OpenRefusal,
     RecheckWakeup, Refusal, Requeue, RolloutId, Unproven, Wait, Wakeup, Work, all_targets_done,
     check_target, complete_rollout, fail_target, issue_and_release, issue_canary_and_release,
     lease_checks, lease_first_canary, lease_targets, redrive_expired, requeue, rollout_has_failed,
@@ -93,6 +96,25 @@ impl RecheckWakeup for FirewallWakeup {
         for<'a> &'a mut C: Executor<'a>,
     {
         wakeup_held_tx(tx, node).await
+    }
+}
+
+/// Queues each worker a completion moved with `FirewallRulesChanged`,
+/// reviving a held trigger: no check asks a moved worker once it clears. The
+/// API's abort wakeup does the same.
+pub(crate) struct RevivingWakeup;
+
+impl MoveWakeup for RevivingWakeup {
+    async fn wake_all<C>(&mut self, tx: &mut C, nodes: &[NodeId]) -> Result<u64, DbError>
+    where
+        for<'a> &'a mut C: Executor<'a>,
+    {
+        enqueue_triggers_tx(
+            tx,
+            nodes.iter().copied(),
+            ReconcileReason::FirewallRulesChanged,
+        )
+        .await
     }
 }
 
@@ -290,10 +312,11 @@ pub(crate) async fn tick(pool: &PgPool, config: &Config) -> Result<Vec<Handled>,
 /// Complete `rollout` if every saved target is done. Every rolling tick
 /// tries, leased or not, so a rollout proven before a controller stopped
 /// completes on any leader's next tick. The unlocked read spares the control
-/// lock, which starts wait on, while completion can't happen.
+/// lock, which starts and first-fetch saves wait on, while completion can't
+/// happen.
 async fn complete(conn: &mut PgConnection, rollout: RolloutId) {
     let completion = match all_targets_done(&mut *conn, rollout).await {
-        Ok(true) => complete_rollout(conn, rollout).await,
+        Ok(true) => complete_rollout(conn, rollout, &mut RevivingWakeup).await,
         Ok(false) => return,
         Err(error) => Err(error.into()),
     };
