@@ -2,9 +2,10 @@
 //! Selected names are durable; fresh policy composition uses current definitions.
 //!
 //! The profiles and their rules are in `pplx-space-net-egress-profiles`, which
-//! this module re-exports. This module reads the environment, the request
-//! header and the saved selection, and records each result's admission metric
-//! and warning. The controller holds the profiles as `EgressProfilesHandle`,
+//! this module re-exports. This module reads the environment and the request
+//! header, and records each result's admission metric and warning; the saved
+//! selection is read by
+//! `pplx_space_public_operation_engine::sandbox_provisioning::load_egress_profiles`. The controller holds the profiles as `EgressProfilesHandle`,
 //! whose methods are the recording wrappers. `resolve` and `compose_override`
 //! return their errors as `ControllerError`s; callers map the other selection
 //! errors to responses.

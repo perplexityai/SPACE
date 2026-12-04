@@ -11,9 +11,10 @@
 //!   [`SandboxNetworkPolicyPatch`];
 //! - the create contexts, [`FederatedSandboxCreateContext`] and
 //!   [`RestoreForkDiskAsNewContext`];
-//! - the reads and the ownership guard that the executors and the api's
-//!   create path share: [`load_egress_profiles`],
-//!   [`sandbox_matches_federated_owner`] and [`org_byok_enabled`].
+//! - the reads and the ownership guard that the executors share with the
+//!   api's controller: [`load_egress_profiles`] (also its update path),
+//!   [`sandbox_matches_federated_owner`] (also its owner-scope check) and
+//!   [`org_byok_enabled`] (also its create path).
 //!
 //! The api re-exports the types at their old paths.
 

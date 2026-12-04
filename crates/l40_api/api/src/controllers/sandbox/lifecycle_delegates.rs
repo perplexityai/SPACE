@@ -2,10 +2,11 @@
 //! its callers keep calling the controller: one for every `pub` method but
 //! `reconcile_sandbox_port_exposure`, which guest access calls on the
 //! lifecycle directly, and the test-only `_for_tests` wrappers. Every `pub`
-//! delegate stays even where nothing in this repository calls it any more,
-//! as for `delete`, `delete_control_plane` and `rollback` now that the public
-//! operation executors reach the lifecycle through `SandboxProvisioning`:
-//! mains outside this repository may call it.
+//! delegate stays even where no production code in this repository calls it
+//! any more, as for `delete`, `delete_control_plane` and `rollback` now that
+//! the public operation executors call the lifecycle controller directly or
+//! through `SandboxProvisioning::lifecycle`: mains outside this repository may
+//! call it.
 
 use super::SandboxController;
 use super::lifecycle::SandboxAction;
