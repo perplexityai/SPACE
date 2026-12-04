@@ -19,8 +19,9 @@ kubernetes = [
     "pplx-space-substrate-placement/kubernetes",
     "dep:pplx-space-substrate-kubernetes",
 ]
-# The record of user lifecycle admissions and the drain gate's state read,
-# which other crates' tests use through a dev-dependency.
+# The record of user lifecycle admissions, the drain gate's state read and the
+# controller's `_for_tests` wrappers of private steps, which other crates'
+# tests use through a dev-dependency.
 test-support = []
 
 [dependencies]
