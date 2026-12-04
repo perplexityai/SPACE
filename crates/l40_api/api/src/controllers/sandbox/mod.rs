@@ -9,8 +9,6 @@ use pplx_space_node_model::NodePoolName;
 use pplx_space_postgres_pool::{Db, DbError};
 use pplx_space_sandbox_model::{SandboxId, SandboxLifecycle};
 use pplx_space_sandbox_teardown::observed_states::ObservedSpacedVersion;
-#[cfg(test)]
-use pplx_space_sbx_mgr_client::proto::{AutoLifecycleTouchResult, TouchAutoLifecycleResponse};
 use pplx_space_template_model::{
     TemplateDesiredState, TemplateName, TemplateReference, TemplateTag, TemplateVisibility,
 };
@@ -836,7 +834,6 @@ mod responses;
 pub(crate) mod spaced;
 pub(crate) use ingress::ingress_activation;
 pub(crate) use lifecycle::reconnect::record_reconnect_attempt;
-mod wake_completion;
 pub use spaced::{
     SpacedFileChunkStream, SpacedFileEventStream, SpacedFileInfoStream, SpacedListOptions,
     SpacedProcessEventStream,

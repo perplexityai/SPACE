@@ -1,7 +1,7 @@
 //! [`SandboxController`]'s one-line delegates to [`LifecycleController`], so
-//! its callers keep calling the controller: one for every `pub` method, and
-//! for every other method that code outside the lifecycle calls through the
-//! controller.
+//! its callers keep calling the controller: one for every `pub` method but
+//! `reconcile_sandbox_port_exposure`, which guest access calls on the
+//! lifecycle directly, and the test-only `_for_tests` wrappers.
 
 use super::SandboxController;
 use super::lifecycle::SandboxAction;

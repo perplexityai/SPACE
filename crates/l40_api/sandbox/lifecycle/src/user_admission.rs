@@ -1,6 +1,6 @@
 //! Admission of the lifecycle requests users make.
 //!
-//! The cancelled-wake redrive (`controllers::sandbox::wake_completion`) finishes a wake that
+//! The cancelled-wake redrive (`controller::wake_completion`) finishes a wake that
 //! `SandboxController::action` already admitted, so it does not ask again.
 
 use pplx_space_public_api::SandboxLifecycleAction;

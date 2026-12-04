@@ -9,13 +9,13 @@
 //! passes and its hydrate-then-converge repair runs (~10 minutes), even
 //! though the sandbox has been serving the whole time.
 //!
-//! [`WakeCompletionGuard`] closes that gap with the same idiom the create
+//! `WakeCompletionGuard` closes that gap with the same idiom the create
 //! path uses for cancelled pod creation (`CancelGuard` in the Kubernetes
 //! substrate): a drop-guard armed just before the substrate wake call and
 //! defused on every explicit exit — substrate error return or the completion
 //! CAS committing. A `Drop` while armed therefore means the request future
 //! was cancelled, and the guard spawns one bounded, fire-and-forget redrive
-//! ([`redrive_wake_completion`]) that finishes the job: poll the substrate's
+//! (`redrive_wake_completion`) that finishes the job: poll the substrate's
 //! kube-verified execution hydration until the execution is routable, then
 //! run a routability-fenced completion CAS. Everything the redrive writes is
 //! guard-railed the same way the sweeper's repair is — the CAS claims
@@ -36,7 +36,7 @@
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
-use crate::metrics::sandbox::api::{WakeCompletionAction, WakeCompletionRedriveOutcome};
+use crate::metrics::wake_completion::{WakeCompletionAction, WakeCompletionRedriveOutcome};
 use futures_util::future::BoxFuture;
 use pplx_space_events::{
     SandboxEvent, SandboxEventDetails, SandboxEventSource, SandboxEventTrigger, SandboxEventType,
@@ -46,7 +46,7 @@ use pplx_space_sandbox_model::{SandboxId, SandboxLifecycle};
 use pplx_space_sandbox_store as sandbox_store;
 use tokio::sync::Semaphore;
 
-use crate::controllers::substrate::{Substrate, SubstrateAdapter, SubstrateCapabilities};
+use crate::substrate::{Substrate, SubstrateAdapter, SubstrateCapabilities};
 
 /// How often the redrive re-checks the row and re-attempts hydration. The
 /// node-side restore this waits on takes seconds to low tens of seconds;
@@ -79,7 +79,7 @@ static REDRIVE_SLOTS: LazyLock<Arc<Semaphore>> =
 /// to converge a row nothing else picked up. The slack past the TTL covers
 /// hydration polling after expiry.
 pub(super) fn redrive_budget() -> Duration {
-    crate::controllers::substrate::NODE_RPC_TIMEOUT + Duration::from_secs(60)
+    crate::substrate::NODE_RPC_TIMEOUT + Duration::from_secs(60)
 }
 
 /// Whether the cancellation shield applies to this wake: only restore-shaped
@@ -165,12 +165,12 @@ impl Drop for WakeCompletionGuard {
         let Some(completion) = self.completion.take() else {
             return;
         };
-        crate::metrics::sandbox::api::wake_completion_cancelled(self.action);
+        crate::metrics::wake_completion::wake_completion_cancelled(self.action);
         // Drop must never panic: without a Tokio runtime (teardown paths,
         // non-async test code) there is nowhere to run the redrive — shed
         // and let the sweeper backstop the row.
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-            crate::metrics::sandbox::api::wake_completion_redrive(
+            crate::metrics::wake_completion::wake_completion_redrive(
                 WakeCompletionRedriveOutcome::Shed,
             );
             tracing::warn!(
@@ -188,7 +188,7 @@ impl Drop for WakeCompletionGuard {
                 // Cancel storm: every slot is already redriving. Shed rather
                 // than amplify — the sweeper backstops this row exactly as it
                 // did before the shield existed.
-                crate::metrics::sandbox::api::wake_completion_redrive(
+                crate::metrics::wake_completion::wake_completion_redrive(
                     WakeCompletionRedriveOutcome::Shed,
                 );
                 tracing::warn!(
@@ -254,7 +254,7 @@ pub(super) fn wake_completion_redrive(
             hydrate,
         )
         .await;
-        crate::metrics::sandbox::api::wake_completion_redrive(outcome);
+        crate::metrics::wake_completion::wake_completion_redrive(outcome);
         match outcome {
             WakeCompletionRedriveOutcome::Completed => tracing::warn!(
                 sandbox_id = %sandbox_id,
@@ -337,6 +337,18 @@ async fn enqueue_open_port_exposure_reconcile(db: &Db, sandbox_id: SandboxId) {
             "shielded wake completion failed to enqueue exposure reconciliation"
         ),
     }
+}
+
+/// `wake_completion_redrive`, for tests in other crates.
+#[cfg(any(test, feature = "test-support"))]
+pub fn wake_completion_redrive_for_tests(
+    db: Db,
+    substrate: Substrate,
+    sandbox_id: SandboxId,
+    action: WakeCompletionAction,
+    budget: Duration,
+) -> BoxFuture<'static, ()> {
+    wake_completion_redrive(db, substrate, sandbox_id, action, budget)
 }
 
 /// Redrive loop, parameterized over the hydration probe so the Postgres

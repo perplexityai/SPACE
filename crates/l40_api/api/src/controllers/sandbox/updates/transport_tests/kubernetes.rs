@@ -47,7 +47,7 @@ impl KubernetesFixture {
     ) -> Result<(), ControllerError> {
         self.controller
             .lifecycle
-            .send_access_idle_deadline(
+            .send_access_idle_deadline_for_tests(
                 client,
                 self.sandbox,
                 GENERATION,

@@ -31,9 +31,9 @@ use pplx_space_test_env::TestResult;
 use sqlx::PgPool;
 
 use super::*;
-use crate::controllers::sandbox::wake_completion::wake_completion_redrive;
 use crate::public_sandbox_operations::ImplicitWakeActivity;
 use crate::test_support::direct_substrate;
+use pplx_space_sandbox_lifecycle::controller::wake_completion_redrive_for_tests;
 
 #[cfg(feature = "kubernetes")]
 mod kubernetes;
@@ -1974,7 +1974,7 @@ async fn observed_only_delete_removes_the_resident_on_the_observing_node() -> Te
 
 async fn redrive(pool: &PgPool, sandbox_id: SandboxId) {
     // A zero budget makes exactly one attempt: read, probe, fenced CAS.
-    wake_completion_redrive(
+    wake_completion_redrive_for_tests(
         Db::from(pool.clone()),
         direct_substrate(pool),
         sandbox_id,
@@ -2072,13 +2072,13 @@ async fn delete_intent_and_its_compensations_over_every_stored_lifecycle() -> Te
 
             let (result, moved_to) = match writer {
                 Writer::Intent => (
-                    begin_delete_against_active_fork(&Db::from(pool.clone()), sandbox_id)
+                    begin_delete_against_active_fork_for_tests(&Db::from(pool.clone()), sandbox_id)
                         .await
                         .map(|_| ()),
                     SandboxLifecycle::Deleting,
                 ),
                 Writer::FailedDelete => (
-                    restore_lifecycle_after_failed_delete(
+                    restore_lifecycle_after_failed_delete_for_tests(
                         &Db::from(pool.clone()),
                         sandbox_id,
                         target,
@@ -2087,7 +2087,7 @@ async fn delete_intent_and_its_compensations_over_every_stored_lifecycle() -> Te
                     target,
                 ),
                 Writer::FailedFinalize => (
-                    restore_lifecycle_after_failed_finalize_delete(
+                    restore_lifecycle_after_failed_finalize_delete_for_tests(
                         &Db::from(pool.clone()),
                         sandbox_id,
                         Some(target),

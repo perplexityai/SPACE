@@ -209,9 +209,7 @@ async fn lifecycle_and_placement(
 /// Refusals leave both `lifecycle` and `placement` untouched.
 #[tokio::test(flavor = "current_thread")]
 async fn wake_completion_cas_outcome_for_every_prior_lifecycle() -> TestResult {
-    use crate::controllers::substrate::{
-        Substrate, SubstrateCapabilities, direct::DirectSubstrate,
-    };
+    use crate::substrate::{Substrate, SubstrateCapabilities, direct::DirectSubstrate};
     use WakeLifecycleCompletion::{Completed, Lost, SupersededBySuspend};
 
     let db = pg_test_db().await?;
@@ -219,7 +217,8 @@ async fn wake_completion_cas_outcome_for_every_prior_lifecycle() -> TestResult {
 
     // The Wake and Restore arms pick the fence from the running substrate's
     // capabilities; the table below runs those constants. Direct's side of
-    // the Wake arm's choice is pinned by the controller-level
+    // the Wake arm's choice is pinned by `pplx-space-api`'s lifecycle
+    // characterization test
     // `wake_completion_outcome_maps_to_the_wake_response`; the Kubernetes
     // side, like the Restore arm, is observable only in the race.
     assert_eq!(
@@ -229,9 +228,7 @@ async fn wake_completion_cas_outcome_for_every_prior_lifecycle() -> TestResult {
     #[cfg(feature = "kubernetes")]
     assert_eq!(
         Substrate::from_kubernetes(
-            crate::controllers::substrate::kubernetes::test_fixtures::substrate_with_store(
-                pool.clone()
-            ),
+            crate::substrate::kubernetes::test_fixtures::substrate_with_store(pool.clone()),
         )
         .capabilities(),
         SubstrateCapabilities::KUBERNETES
@@ -353,14 +350,14 @@ async fn wake_completion_cas_outcome_for_every_prior_lifecycle() -> TestResult {
 async fn wake_completion_redrive_on_kubernetes_hydrates_before_completing() -> TestResult {
     use axum::http::StatusCode;
 
-    use crate::controllers::sandbox::wake_completion::wake_completion_redrive;
-    use crate::controllers::substrate::Substrate;
-    use crate::controllers::substrate::kubernetes::test_fixtures::sandbox_pod;
-    use crate::controllers::substrate::kubernetes::test_fixtures::substrate_with_store_and_client;
-    use crate::controllers::substrate::kubernetes::test_fixtures::{
+    use crate::controller::wake_completion::wake_completion_redrive;
+    use crate::metrics::wake_completion::WakeCompletionAction;
+    use crate::substrate::Substrate;
+    use crate::substrate::kubernetes::test_fixtures::sandbox_pod;
+    use crate::substrate::kubernetes::test_fixtures::substrate_with_store_and_client;
+    use crate::substrate::kubernetes::test_fixtures::{
         kube_status, pod_reply, scripted_kube_client,
     };
-    use crate::metrics::sandbox::api::WakeCompletionAction;
     use pplx_space_sandbox_store::k8s_executions::transition::compare_and_set_active_state;
     use pplx_space_sandbox_test_fixtures::insert_running_k8s_execution;
 
