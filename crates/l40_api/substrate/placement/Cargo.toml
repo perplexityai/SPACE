@@ -21,6 +21,7 @@ kubernetes = [
     "dep:pplx-space-node-model",
     "dep:pplx-space-sandbox-model",
     "dep:pplx-space-sandbox-pod",
+    "dep:pplx-space-substrate",
     "dep:pplx-space-template-model",
     "dep:uuid",
 ]
@@ -43,7 +44,7 @@ pplx-space-node-template-inventory-store = { workspace = true }
 pplx-space-postgres-pool = { workspace = true }
 pplx-space-sandbox-model = { workspace = true, optional = true }
 pplx-space-sandbox-pod = { workspace = true, optional = true }
-pplx-space-substrate = { workspace = true }
+pplx-space-substrate = { workspace = true, optional = true }
 pplx-space-template-model = { workspace = true, optional = true }
 pplx-space-template-release-store = { workspace = true }
 

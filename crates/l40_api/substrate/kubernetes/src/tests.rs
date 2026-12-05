@@ -13,7 +13,7 @@ use k8s_openapi::api::core::v1::PodStatus;
 
 pub(crate) use kubernetes_tests::{
     conflict_then_created_kubernetes_client, insert_ready_full_snapshot_relative_to_lifecycle,
-    paused_restore_test_subject,
+    paused_restore_test_subject, substrate_with_node_cache_and_config,
 };
 pub(crate) use pplx_space_node_api_sim::start_sequenced_wake_worker;
 use pplx_space_node_api_sim::start_sim_worker;
@@ -8606,7 +8606,7 @@ mod kubernetes_tests {
         }
     }
 
-    fn substrate_with_node_cache_and_config(
+    pub(crate) fn substrate_with_node_cache_and_config(
         nodes: &[Arc<Node>],
         nodes_ready: bool,
         sandbox_pod_config: SandboxPodConfigValues,
@@ -8680,7 +8680,8 @@ mod kubernetes_tests {
         ];
         let substrate = substrate_with_node_cache_and_config(&nodes, true, config);
 
-        let shortlist = substrate.restore_node_shortlist(SandboxId::new(), "source-node", None);
+        let shortlist =
+            substrate.restore_node_shortlist(SandboxId::new(), "source-node", None, None);
 
         assert_eq!(shortlist[0], "source-node", "the source stays pinned first");
         assert!(
@@ -8704,7 +8705,8 @@ mod kubernetes_tests {
         )];
         let substrate = substrate_with_node_cache_and_config(&nodes, true, config);
 
-        let shortlist = substrate.restore_node_shortlist(SandboxId::new(), "source-node", None);
+        let shortlist =
+            substrate.restore_node_shortlist(SandboxId::new(), "source-node", None, None);
 
         assert!(shortlist.iter().any(|node| node == "fallback-rolling"));
     }
@@ -8842,8 +8844,12 @@ mod kubernetes_tests {
         )
         .expect("a generic group admits a generic template");
 
-        let shortlist =
-            substrate.restore_node_shortlist(SandboxId::new(), "source-node", Some(&placement));
+        let shortlist = substrate.restore_node_shortlist(
+            SandboxId::new(),
+            "source-node",
+            Some(&placement),
+            None,
+        );
 
         for name in ["in-set-a", "in-set-b", "in-set-c", "in-set-d"] {
             assert!(
@@ -8898,7 +8904,7 @@ mod kubernetes_tests {
 
         // Ungated, every fallback is a candidate — so the exclusions below are
         // this filter's doing and not some other narrowing in the chain.
-        let ungated = substrate.restore_node_shortlist(SandboxId::new(), "source-node", None);
+        let ungated = substrate.restore_node_shortlist(SandboxId::new(), "source-node", None, None);
         for name in [
             "fallback-in-set",
             "fallback-out-of-set",
@@ -8910,8 +8916,12 @@ mod kubernetes_tests {
             );
         }
 
-        let shortlist =
-            substrate.restore_node_shortlist(SandboxId::new(), "source-node", Some(&placement));
+        let shortlist = substrate.restore_node_shortlist(
+            SandboxId::new(),
+            "source-node",
+            Some(&placement),
+            None,
+        );
 
         assert_eq!(shortlist[0], "source-node", "the source stays pinned first");
         assert!(
@@ -8982,7 +8992,8 @@ mod kubernetes_tests {
         ];
         let substrate = substrate_with_node_cache_and_config(&nodes, true, config);
 
-        let shortlist = substrate.restore_node_shortlist(SandboxId::new(), "source-node", None);
+        let shortlist =
+            substrate.restore_node_shortlist(SandboxId::new(), "source-node", None, None);
 
         assert_eq!(
             shortlist.len(),
