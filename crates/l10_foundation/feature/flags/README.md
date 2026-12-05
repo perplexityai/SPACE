@@ -147,6 +147,7 @@ can match on beyond the subject.
 | `space-native-hidden-operations` | boolean | SPACE org id | `operation_id` | off |
 | `space-native-inline-operations` | boolean | SPACE org id | none | on |
 | `space-snapshot-retention-config` | JSON object | cluster id | none | env-configured limits |
+| `space-idle-delete-enabled` | boolean | cluster id | none | off |
 | `space-template-sparse-aware-reads` | boolean | template name | none | on |
 
 Each fallback is chosen so that losing the flag backend cannot turn a
