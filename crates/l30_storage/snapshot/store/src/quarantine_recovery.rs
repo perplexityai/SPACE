@@ -7,7 +7,7 @@ use std::sync::LazyLock;
 use pplx_space_postgres_pool::{DbError, Executor};
 use pplx_space_sandbox_model::SandboxId;
 use pplx_space_sandbox_portability::{
-    pre_quarantine_suspend_snapshot_current, quarantine_recovery_suspend_snapshot_current,
+    pre_quarantine_suspend_capture_current, quarantine_recovery_suspend_capture_current,
 };
 use pplx_space_snapshot_model::{LocalArtifactId, SnapshotId};
 use pplx_space_sql_locator::sql;
@@ -34,7 +34,7 @@ pub async fn exact_artifact_snapshot(
     local_artifact_id: LocalArtifactId,
 ) -> Result<Option<RecoverySnapshot>, DbError> {
     static EXACT_ARTIFACT_SNAPSHOT: LazyLock<String> = LazyLock::new(|| {
-        let current = quarantine_recovery_suspend_snapshot_current("current_sandbox", "snapshot");
+        let current = quarantine_recovery_suspend_capture_current("current_sandbox", "snapshot");
         sql!(format!(
             "SELECT snapshot.id AS snapshot_id,
                 snapshot.local_artifact_id,
@@ -69,7 +69,7 @@ pub async fn pre_quarantine_snapshot(
     quarantine_entered_at: OffsetDateTime,
 ) -> Result<Option<RecoverySnapshot>, DbError> {
     static PRE_QUARANTINE_SNAPSHOT: LazyLock<String> = LazyLock::new(|| {
-        let current = pre_quarantine_suspend_snapshot_current("current_sandbox", "snapshot", "$2");
+        let current = pre_quarantine_suspend_capture_current("current_sandbox", "snapshot", "$2");
         sql!(format!(
             "SELECT snapshot.id AS snapshot_id,
                 snapshot.local_artifact_id,
