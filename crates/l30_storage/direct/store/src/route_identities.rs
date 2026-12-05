@@ -2,7 +2,7 @@
 //! takes now, one row per sandbox.
 //!
 //! A row is written when the substrate records a route (a node's accepted
-//! receipt, an owned restore's identity, or a pooled claim's) and deleted
+//! receipt or an owned restore's identity) and deleted
 //! when the substrate clears the route or with its `sandboxes` row; the
 //! `sandboxes` row's lifecycle and placement stay with
 //! `pplx-space-sandbox-store`.

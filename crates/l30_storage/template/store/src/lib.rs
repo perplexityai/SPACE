@@ -17,8 +17,8 @@
 //! * [`publication_grants`]: one build submission's authority to publish
 //!   (`template_system_publication_grants`,
 //!   `template_tenant_publication_grants`).
-//! * [`pool_policies`], [`default_auto_lifecycle_policies`] and
-//!   [`base_snapshot_policies`]: the per-template policies of the same names.
+//! * [`default_auto_lifecycle_policies`] and [`base_snapshot_policies`]: the
+//!   per-template policies of the same names.
 //!
 //! The releases themselves and their storage locations are
 //! `pplx-space-template-release-store`'s.
@@ -68,7 +68,6 @@ pub mod build_blobs;
 pub mod build_jobs;
 pub mod build_jobs_store;
 pub mod default_auto_lifecycle_policies;
-pub mod pool_policies;
 pub mod publication_grants;
 pub mod release_tags;
 pub mod templates;

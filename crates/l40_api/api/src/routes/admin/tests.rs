@@ -80,7 +80,6 @@ fn admin_route_patterns_are_valid() {
                         "/templates/{template_name}/base-snapshot-policy:reconcile",
                         axum::routing::post(h),
                     )
-                    .route("/templates/{template_name}/pool", get(h).post(h).delete(h))
                     .route("/template-releases", get(h))
                     .route("/template-releases/{release_id}", axum::routing::delete(h))
                     .route("/template-releases/{release_id}/tag", put(h))
@@ -157,7 +156,6 @@ fn admin_route_patterns_are_valid() {
                     "/templates/{template_name}/base-snapshot-policy:reconcile",
                     axum::routing::post(h),
                 )
-                .route("/templates/{template_name}/pool", get(h).post(h).delete(h))
                 .route("/template-releases", get(h))
                 .route("/template-releases/{release_id}", axum::routing::delete(h))
                 .route("/template-releases/{release_id}/tag", put(h))

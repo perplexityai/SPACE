@@ -18,7 +18,7 @@ async fn runtime_candidates_require_fresh_positive_evidence() -> TestResult {
     )
     .await?;
     insert_template_if_absent(&fixture.pool, "seed").await?;
-    // The seed build, published as a Cloud Hypervisor build with a warm pool member.
+    // The seed build, published as a Cloud Hypervisor build.
     let accepted = pplx_space_node_template_inventory_store::upsert_published_templates(
         &fixture.pool,
         node,
@@ -83,15 +83,6 @@ async fn runtime_candidates_require_fresh_positive_evidence() -> TestResult {
             expected,
             "pull: {status:?}, {age_seconds:?}"
         );
-        let pool = fixture
-            .substrate
-            .pooled_worker_candidates("seed", Some("hash-seed"), "ch")
-            .await?;
-        assert_eq!(
-            !pool.is_empty(),
-            expected,
-            "pool: {status:?}, {age_seconds:?}"
-        );
     }
     // The node's one state format, reported again as create-only.
     let mut tx = fixture.pool.begin().await?;
@@ -144,13 +135,6 @@ async fn runtime_candidates_require_fresh_positive_evidence() -> TestResult {
         fixture
             .substrate
             .pull_on_create_worker_candidates("seed", Some("hash-seed"), "ch")
-            .await?
-            .is_empty()
-    );
-    assert!(
-        fixture
-            .substrate
-            .pooled_worker_candidates("seed", Some("hash-seed"), "ch")
             .await?
             .is_empty()
     );

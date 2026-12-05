@@ -43,9 +43,9 @@ use crate::{
     },
     middleware::auth::AuthUser,
     models::{
-        CreatePoolApiRequest, CreateTemplateRequest, NetworkPolicyStatus, NullablePatch,
-        SystemTemplateBuildRequest, TemplateBaseSnapshotPolicyRequest, TemplateBuildClientContext,
-        TemplateBuildConfig, TemplateBuildCopyStep, TemplateBuildListEntry, TemplateBuildOrigin,
+        CreateTemplateRequest, NetworkPolicyStatus, NullablePatch, SystemTemplateBuildRequest,
+        TemplateBaseSnapshotPolicyRequest, TemplateBuildClientContext, TemplateBuildConfig,
+        TemplateBuildCopyStep, TemplateBuildListEntry, TemplateBuildOrigin,
         TemplateBuildPackageManager, TemplateBuildRecipe, TemplateBuildRequest,
         TemplateBuildSource, TemplateBuildStartResponse, TemplateBuildStateResponse,
         TemplateBuildStatusResponse, TemplateBuildStep, TemplateOperationResponse,
@@ -329,8 +329,6 @@ fn template_response(row: TemplateRow) -> TemplateResponse {
         runtime_version: row.runtime_version,
         arch: row.arch,
         has_base_snapshot: row.has_base_snapshot,
-        pool_target: row.pool_target.and_then(|value| u32::try_from(value).ok()),
-        pool_current: row.pool_current.and_then(|value| u32::try_from(value).ok()),
         artifact_size_bytes: row
             .artifact_size_bytes
             .and_then(|value| u64::try_from(value).ok()),
@@ -415,8 +413,8 @@ async fn enqueue_template_refs_for_nodes_tx(
 }
 
 /// Discovery read plus enqueue writes, for the callers that have already
-/// *issued* a write by the time they get here — `delete_template_pool`'s
-/// `DELETE` may have matched no row — and so classify both the same way.
+/// *issued* a write by the time they get here, and so classify both the same
+/// way.
 ///
 /// The two handlers that can reach the discovery read having written nothing —
 /// `update_template` on a request that carries no field, and
@@ -2870,192 +2868,6 @@ pub async fn reconcile_base_snapshot_policy(
             })
             .into_response(),
     }
-}
-
-pub async fn upsert_template_pool(
-    State(state): State<AppState>,
-    Extension(AuthUser(actor)): Extension<AuthUser>,
-    Path(template_name): Path<TemplateName>,
-    Json(request): Json<CreatePoolApiRequest>,
-) -> impl IntoResponse {
-    if let Err(error) = require_template_admin(&state.pool, &actor).await {
-        return error.into_response();
-    }
-    let boot_mode = request.boot_mode.unwrap_or_else(|| "cold".to_string());
-    if boot_mode != "cold" && boot_mode != "snapshot" {
-        return api_error(
-            StatusCode::BAD_REQUEST,
-            "boot_mode must be 'cold' or 'snapshot'",
-        )
-        .into_response();
-    }
-    let target_count = request.target_count.unwrap_or(3);
-    if target_count == 0 {
-        return api_error(
-            StatusCode::BAD_REQUEST,
-            "target_count must be greater than 0",
-        )
-        .into_response();
-    }
-    let mut tx = match begin_tx(
-        &state.pool,
-        Some(&template_name),
-        "failed to begin template pool upsert",
-    )
-    .await
-    {
-        Ok(tx) => tx,
-        Err(response) => return response.into_response(),
-    };
-    let result = async {
-        let upserted = pplx_space_template_store::pool_policies::upsert_if_present(
-            &mut tx,
-            &template_name,
-            target_count as i32,
-            &boot_mode,
-        )
-        .await?;
-        if !upserted {
-            return Ok(false);
-        }
-        let mut refs = vec![ReconcileRef::template_desired_state(template_name.clone())];
-        if boot_mode == "snapshot" {
-            refs.push(ReconcileRef::template_base_snapshot_policy(
-                template_name.clone(),
-            ));
-        }
-        enqueue_template_refs_tx(
-            &mut tx,
-            &refs,
-            pplx_space_state_reconciliation::ReconcileReason::TemplatePoolPolicyUpdated,
-        )
-        .await?;
-        tx.commit().await?;
-        Ok::<_, DbError>(true)
-    }
-    .await;
-    match result {
-        Ok(true) => Json(serde_json::json!({
-            "ok": true,
-            "template": template_name.to_string(),
-            "target_count": target_count,
-            "boot_mode": boot_mode,
-        }))
-        .into_response(),
-        Ok(false) => api_error(StatusCode::NOT_FOUND, "Template not found").into_response(),
-        Err(error) => contention_response(ContentionScope::Writing, &error)
-            .unwrap_or_else(|| {
-                tracing::error!(%error, template = template_name.as_str(), "failed to upsert template pool");
-                api_error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "failed to upsert template pool",
-                )
-            })
-            .into_response(),
-    }
-}
-
-pub async fn delete_template_pool(
-    State(state): State<AppState>,
-    Extension(AuthUser(actor)): Extension<AuthUser>,
-    Path(template_name): Path<TemplateName>,
-) -> impl IntoResponse {
-    if let Err(error) = require_template_admin(&state.pool, &actor).await {
-        return error.into_response();
-    }
-    let mut tx = match begin_tx(
-        &state.pool,
-        Some(&template_name),
-        "failed to begin template pool delete",
-    )
-    .await
-    {
-        Ok(tx) => tx,
-        Err(response) => return response.into_response(),
-    };
-    let result = async {
-        pplx_space_template_store::pool_policies::delete(&mut tx, &template_name).await?;
-        enqueue_template_refs_tx(
-            &mut tx,
-            &[ReconcileRef::template_desired_state(template_name.clone())],
-            pplx_space_state_reconciliation::ReconcileReason::TemplatePoolPolicyDeleted,
-        )
-        .await?;
-        tx.commit().await
-    }
-    .await;
-    match result {
-        Ok(()) => Json(serde_json::json!({"ok": true, "template": template_name.to_string()}))
-            .into_response(),
-        Err(error) => contention_response(ContentionScope::Writing, &error)
-            .unwrap_or_else(|| {
-                tracing::error!(%error, template = template_name.as_str(), "failed to delete template pool");
-                api_error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "failed to delete template pool",
-                )
-            })
-            .into_response(),
-    }
-}
-
-pub async fn template_pool_status(
-    State(state): State<AppState>,
-    Extension(AuthUser(actor)): Extension<AuthUser>,
-    Path(template_name): Path<TemplateName>,
-) -> impl IntoResponse {
-    if let Err(error) = require_template_admin(&state.pool, &actor).await {
-        return error.into_response();
-    }
-    let policy = match pplx_space_template_store::pool_policies::get(&state.pool, &template_name)
-        .await
-    {
-        Ok(policy) => policy,
-        Err(error) => {
-            if let Some(response) = contention_response(ContentionScope::ReadOnly, &error) {
-                return response.into_response();
-            }
-            tracing::error!(%error, template = template_name.as_str(), "failed to load template pool policy");
-            return api_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "failed to load template pool status",
-            )
-            .into_response();
-        }
-    };
-    let observed = match pplx_space_node_template_inventory_store::template_pool_observed(
-        &state.pool,
-        &template_name,
-    )
-    .await
-    {
-        Ok(observed) => observed,
-        Err(error) => {
-            if let Some(response) = contention_response(ContentionScope::ReadOnly, &error) {
-                return response.into_response();
-            }
-            tracing::error!(%error, template = template_name.as_str(), "failed to load observed template pool status");
-            return api_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "failed to load template pool status",
-            )
-            .into_response();
-        }
-    };
-    Json(serde_json::json!({
-        "template": template_name.to_string(),
-        "policy": policy.map(|policy| serde_json::json!({
-            "target_count": policy.target_count,
-            "boot_mode": policy.boot_mode,
-        })),
-        "observed": observed.map(|observed| serde_json::json!({
-            "pool_target": observed.pool_target,
-            "pool_current": observed.pool_current,
-            "pool_pending": observed.pool_pending,
-            "sandbox_ids": observed.pool_sandbox_ids,
-        })),
-    }))
-    .into_response()
 }
 
 #[cfg(test)]
