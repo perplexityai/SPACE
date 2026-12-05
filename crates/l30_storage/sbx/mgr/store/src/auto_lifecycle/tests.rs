@@ -792,6 +792,18 @@ fn connect_floor_extends_suspend_and_keeps_trailing_delete_stage() {
         (delete.2, delete.3),
         (AutoLifecycleIdleAction::Delete, 1000)
     );
+    // A floor at the delete window keeps the Suspend first.
+    assert!(super::extend_access_deadline(&mut state, &policy, 1000).unwrap());
+    let suspend = due_stage(&policy, &state, 1000).unwrap();
+    assert_eq!(
+        (suspend.2, suspend.3),
+        (AutoLifecycleIdleAction::Suspend, 1000)
+    );
+    let delete = due_stage(&policy, &state, 1001).unwrap();
+    assert_eq!(
+        (delete.2, delete.3),
+        (AutoLifecycleIdleAction::Delete, 1001)
+    );
 
     policy.stages[0].action = AutoLifecycleIdleAction::Pause;
     super::extend_access_deadline(&mut state, &policy, 1000).unwrap_err();

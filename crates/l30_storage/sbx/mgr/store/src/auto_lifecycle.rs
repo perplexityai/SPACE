@@ -6,8 +6,8 @@ use std::{
 use pplx_space_auto_lifecycle::{
     AutoLifecycleActivitySource, AutoLifecycleConditionKind, AutoLifecycleConditionRuntimeState,
     AutoLifecycleConditionSet, AutoLifecycleConditionSetId, AutoLifecycleIdleAction,
-    AutoLifecyclePolicy, AutoLifecycleRuntimeState, AutoLifecycleStatus, AutoLifecycleTransition,
-    AutoLifecycleWakeSource,
+    AutoLifecyclePolicy, AutoLifecycleRuntimeState, AutoLifecycleStage, AutoLifecycleStatus,
+    AutoLifecycleTransition, AutoLifecycleWakeSource,
 };
 use tonic::Status;
 
@@ -785,21 +785,39 @@ pub fn clear_error(state: &mut AutoLifecycleRuntimeState, policy: &AutoLifecycle
 
 fn effective_stage_deadline(
     state: &AutoLifecycleRuntimeState,
-    condition: AutoLifecycleConditionSetId,
+    previous: Option<&AutoLifecycleStage>,
+    stage: &AutoLifecycleStage,
     epoch: u64,
-    window: u64,
 ) -> u64 {
-    let deadline = epoch.saturating_add(window).min(i64::MAX as u64);
-    if condition == ACCESS_IDLE_CONDITION_SET {
-        deadline.max(state.access_extended_until.unwrap_or(0))
-    } else {
-        deadline
+    let deadline = epoch.saturating_add(stage.at).min(i64::MAX as u64);
+    if stage.condition_set != ACCESS_IDLE_CONDITION_SET {
+        return deadline;
     }
+    let deadline = deadline.max(state.access_extended_until.unwrap_or(0));
+    // A Delete trailing a Suspend stays after the Suspend's floored deadline.
+    match previous {
+        Some(suspend)
+            if stage.action == AutoLifecycleIdleAction::Delete
+                && suspend.condition_set == ACCESS_IDLE_CONDITION_SET
+                && suspend.action == AutoLifecycleIdleAction::Suspend =>
+        {
+            let after_suspend = effective_stage_deadline(state, None, suspend, epoch)
+                .saturating_add(1)
+                .min(i64::MAX as u64);
+            deadline.max(after_suspend)
+        }
+        _ => deadline,
+    }
+}
+
+fn previous_stage(policy: &AutoLifecyclePolicy, index: usize) -> Option<&AutoLifecycleStage> {
+    policy.stages.get(index.checked_sub(1)?)
 }
 
 /// Extend only a single access-idle stage, optionally followed by an
 /// access-idle Delete stage after a Suspend. The floor applies to every
-/// access-idle deadline, so it can only move the delete stage later.
+/// access-idle deadline, and the Delete stays at least one second after the
+/// floored Suspend, so the Suspend always comes due first.
 /// Ordinary activity remains truthful and explicit policy replacement can
 /// independently reset it.
 pub fn extend_access_deadline(
@@ -832,7 +850,7 @@ pub fn extend_access_deadline(
         .epoch_at
         .ok_or_else(|| Status::failed_precondition("AccessIdle has no activity epoch"))?;
     let minimum = minimum.min(i64::MAX as u64);
-    if minimum <= effective_stage_deadline(state, ACCESS_IDLE_CONDITION_SET, epoch, stage.at) {
+    if minimum <= effective_stage_deadline(state, None, stage, epoch) {
         return Ok(false);
     }
     state.access_extended_until = Some(state.access_extended_until.unwrap_or(0).max(minimum));
@@ -870,7 +888,8 @@ pub fn due_stage(
         }
         // Deadlines share SQLite's signed integer range. Clamp addition too:
         // even a valid delay can overflow when combined with its epoch.
-        let due_at = effective_stage_deadline(state, stage.condition_set, epoch_at, stage.at);
+        let due_at =
+            effective_stage_deadline(state, previous_stage(policy, index), stage, epoch_at);
         if due_at > now {
             continue;
         }
@@ -915,9 +934,9 @@ fn compute_next_auto_event(
                 Some(last) if index as u32 <= last => None,
                 _ => Some(effective_stage_deadline(
                     state,
-                    stage.condition_set,
+                    previous_stage(policy, index),
+                    stage,
                     epoch_at,
-                    stage.at,
                 )),
             }
         })
