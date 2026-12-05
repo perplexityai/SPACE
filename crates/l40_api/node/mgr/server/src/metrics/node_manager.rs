@@ -84,8 +84,6 @@ metric_vocabulary!(
         BindingEnded => "binding_ended",
         /// The node-wide pass was still running at the end of the wait.
         PassRunning => "pass_running",
-        /// The node has accepted no assignment yet.
-        NoAssignment => "no_assignment",
         /// The assignment record could not be read or confirmed.
         StoreUnavailable => "store_unavailable",
         /// The launch's own slot did not read back as a conclusive match.
