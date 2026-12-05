@@ -33,6 +33,10 @@ impl WakeDispatchStatus {
 pub(crate) struct ActivationWakeFailure {
     pub(crate) error: SubstrateError,
     pub(crate) dispatch: WakeDispatchStatus,
+    /// The pre-Wake dispatch check found the restore taken over, so no Wake
+    /// went out from this attempt and another owner now drives the restore.
+    /// Set only for that refusal, never for another `RestoreInFlight`.
+    pub(crate) restore_taken_over: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -53,6 +57,10 @@ impl ActivationWakeFailure {
 
     pub(crate) const fn operation_release_is_safe(&self) -> bool {
         self.dispatch.operation_release_is_safe()
+    }
+
+    pub(crate) const fn restore_was_taken_over(&self) -> bool {
+        self.restore_taken_over
     }
 
     pub(crate) fn into_error(self) -> SubstrateError {
@@ -329,6 +337,7 @@ impl KubernetesSubstrate {
                     .map_err(|error| ActivationWakeFailure {
                         error,
                         dispatch: WakeDispatchStatus::NotDispatched,
+                        restore_taken_over: false,
                     })?;
                 let request = build_request(&route_identity, activation_policy.into());
                 let outcome = self
@@ -355,6 +364,7 @@ impl KubernetesSubstrate {
                                     message: "acknowledged legacy route has no Pod UID".to_string(),
                                 },
                                 dispatch: WakeDispatchStatus::MayHaveLanded,
+                                restore_taken_over: false,
                             })?;
                     self.store
                         .publish_legacy_route_identity_after_ack(
@@ -368,6 +378,7 @@ impl KubernetesSubstrate {
                         .map_err(|error| ActivationWakeFailure {
                             error,
                             dispatch: WakeDispatchStatus::MayHaveLanded,
+                            restore_taken_over: false,
                         })?;
                 }
                 Ok((outcome, Some(route_identity)))
@@ -405,6 +416,7 @@ impl KubernetesSubstrate {
         let mut last_pod_ip = None;
         let mut wake_may_have_landed = false;
         let mut last_pre_dispatch_error = None;
+        let mut restore_taken_over = false;
         let mut on_dispatch = Some(on_dispatch);
         let wait = async {
             let started_at = Instant::now();
@@ -517,6 +529,7 @@ impl KubernetesSubstrate {
                                 )
                                 .await?;
                             if !dispatch.may_send() {
+                                restore_taken_over = true;
                                 return Err(SubstrateError::RestoreInFlight {
                                     message: format!(
                                         "sandbox {sandbox_id}'s restore was taken over before its Wake was sent"
@@ -647,6 +660,7 @@ impl KubernetesSubstrate {
         };
         result.map_err(|error| ActivationWakeFailure {
             error,
+            restore_taken_over,
             dispatch: if wake_may_have_landed {
                 WakeDispatchStatus::MayHaveLanded
             } else {
