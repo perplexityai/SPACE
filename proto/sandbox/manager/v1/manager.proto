@@ -1177,10 +1177,9 @@ message CreateSnapshotSource {
   oneof source {
     CurrentSandboxSnapshotSource current_sandbox = 1;
     DurableArtifactSnapshotSource durable_artifact = 2;
-    // An older receiver sees an unset source and rejects the operation instead
-    // of silently copying the artifact without its class.
-    ClassedDurableArtifactSnapshotSource classed_durable_artifact = 3;
   }
+  reserved 3;
+  reserved "classed_durable_artifact";
 }
 
 message DurableArtifactSnapshotSource {
@@ -1193,7 +1192,8 @@ message DurableArtifactSnapshotSource {
 message PublishedDurableArtifact {
   string storage_uri = 1;
   uint64 bytes_published = 2;
-  optional ForkDiskStorageClass verified_disk_storage_class = 3;
+  reserved 3;
+  reserved "verified_disk_storage_class";
 }
 
 message CreateTemplateBaseSnapshotRequest {
@@ -2310,17 +2310,4 @@ message GetExecutionCapabilitiesResponse {
 message EnvironmentCreateInput {
   string reference = 1;
   string template = 2;
-}
-
-message ClassedDurableArtifactSnapshotSource {
-  DurableArtifactSnapshotSource artifact = 1;
-  ForkDiskStorageClass storage_class = 2;
-}
-
-// Provider-neutral storage tiers. Both are readable without a restore step;
-// COLD costs less to store and more to read.
-enum ForkDiskStorageClass {
-  FORK_DISK_STORAGE_CLASS_UNSPECIFIED = 0;
-  FORK_DISK_STORAGE_CLASS_HOT = 1;
-  FORK_DISK_STORAGE_CLASS_COLD = 2;
 }
