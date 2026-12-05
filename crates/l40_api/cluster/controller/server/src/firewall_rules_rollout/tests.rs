@@ -135,7 +135,10 @@ async fn tick_once(pool: &PgPool) -> TestResult<Vec<Handled>> {
 
 /// The steps a tick took, in order.
 fn steps(handled: &[Handled]) -> Vec<(NodeId, Step)> {
-    handled.iter().map(|done| (done.node, done.step)).collect()
+    handled
+        .iter()
+        .map(|done| (done.node, done.step.clone()))
+        .collect()
 }
 
 /// The round a tick asked of `node`.
@@ -186,6 +189,7 @@ fn every_step_ends_its_lease_as_the_table_says() {
             | Check::Retried {
                 unproven:
                     Unproven::RulesMismatch { .. }
+                    | Unproven::InstallRefused { .. }
                     | Unproven::NoProof { .. }
                     | Unproven::CensusUnowned { .. }
                     | Unproven::WakeHeld,
@@ -194,6 +198,7 @@ fn every_step_ends_its_lease_as_the_table_says() {
             | Check::Charged {
                 unproven:
                     Unproven::RulesMismatch { .. }
+                    | Unproven::InstallRefused { .. }
                     | Unproven::NoProof { .. }
                     | Unproven::CensusUnowned { .. }
                     | Unproven::WakeHeld,
@@ -202,6 +207,7 @@ fn every_step_ends_its_lease_as_the_table_says() {
             | Check::Failed {
                 unproven:
                     Unproven::RulesMismatch { .. }
+                    | Unproven::InstallRefused { .. }
                     | Unproven::NoProof { .. }
                     | Unproven::CensusUnowned { .. }
                     | Unproven::WakeHeld,
@@ -300,6 +306,11 @@ fn every_step_ends_its_lease_as_the_table_says() {
     ];
     let judged = [
         Unproven::RulesMismatch { round: 1 },
+        Unproven::InstallRefused {
+            round: 1,
+            slot_id: 0,
+            error: String::new(),
+        },
         Unproven::NoProof { round: 1 },
         Unproven::CensusUnowned { round: 1 },
         Unproven::WakeHeld,
@@ -308,12 +319,12 @@ fn every_step_ends_its_lease_as_the_table_says() {
     .flat_map(|unproven| {
         [
             check(Check::Retried {
-                unproven,
+                unproven: unproven.clone(),
                 asked: round,
                 attempts: 1,
             }),
             check(Check::Charged {
-                unproven,
+                unproven: unproven.clone(),
                 attempts: 1,
             }),
             check(Check::Failed {
@@ -324,7 +335,7 @@ fn every_step_ends_its_lease_as_the_table_says() {
     })
     .map(|step| (step, Ending::Ended));
     for (step, expected) in table.into_iter().chain(judged) {
-        assert_eq!(ending(step), expected, "{step:?}");
+        assert_eq!(ending(&step), expected, "{step:?}");
     }
 }
 
@@ -606,7 +617,7 @@ async fn rolling_issues_within_the_limit_until_targets_prove() -> TestResult {
     let issued = |handled: Vec<Handled>| {
         handled
             .iter()
-            .map(|done| match done.step {
+            .map(|done| match &done.step {
                 Step::Issue(Issuance::Issued(_)) => done.node,
                 other => panic!("{} wasn't issued: {other:?}", done.node),
             })

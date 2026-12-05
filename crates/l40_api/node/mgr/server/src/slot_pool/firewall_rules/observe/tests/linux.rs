@@ -44,12 +44,16 @@ fn reads_real_tables_and_leaves_drift_alone() {
                 (NODE, 12),
                 host,
                 Arc::new(nft),
-                |_, _| false,
+                |_, _| None,
                 SWEEP_BUDGET,
             ))
             .unwrap()
     });
-    let outcomes: Vec<_> = observed.slots.iter().map(|slot| slot.outcome).collect();
+    let outcomes: Vec<_> = observed
+        .slots
+        .iter()
+        .map(|slot| slot.outcome.clone())
+        .collect();
     let mismatch = SlotOutcome::Failed(Failure::RulesMismatch);
     assert_eq!(outcomes, [SlotOutcome::Verified, mismatch]);
     assert!(observed.census.complete(), "{:?}", observed.census);

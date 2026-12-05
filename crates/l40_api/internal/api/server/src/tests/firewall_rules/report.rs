@@ -50,6 +50,7 @@ fn slot(
         slot_generation: Some(slot_generation),
         outcome: outcome.into(),
         reason: reason.into(),
+        error: String::new(),
     }
 }
 
@@ -297,7 +298,8 @@ async fn reporter(max_connections: u32) -> TestResult<Option<Reporter>> {
 /// with every slot outcome and census gap kind, is stored as reported with
 /// the round's original issue time, and Fetch no longer offers it. Catches a
 /// decoder that refuses unfavorable evidence, decodes a slot outcome or
-/// reason as another's, or decodes two gap kinds as one; a swap of two
+/// reason as another's, drops an install error or refuses a refusal an older
+/// node-ctl relays without one, or decodes two gap kinds as one; a swap of two
 /// host-wide gap kinds stores the same sorted document, and is
 /// `each_gap_kind_decodes_to_its_own_gap`'s. Also catches a write that stores
 /// another time, leaves part of the pending tuple, or drops a census gap, the
@@ -347,6 +349,12 @@ async fn report_answers_the_round_its_opener_opened() -> TestResult {
         slot(6, 4, Slot::Unknown, Reason::NamespaceUnreadable),
         slot(7, 6, Slot::Unknown, Reason::TableUnreadable),
         slot(8, 8, Slot::Unknown, Reason::Unconfirmed),
+        FirewallRulesSlotEvidence {
+            error: "nft said no".into(),
+            ..slot(10, 9, Slot::Failed, Reason::InstallRefused)
+        },
+        // As an older node-ctl relays it, without the error.
+        slot(11, 9, Slot::Failed, Reason::InstallRefused),
     ]);
     let item = || {
         sqlx::query_scalar::<_, String>(sql!(
@@ -416,6 +424,8 @@ async fn report_answers_the_round_its_opener_opened() -> TestResult {
                 {"slot_id": 7, "slot_generation": 6, "outcome": "unknown", "reason": "table_unreadable"},
                 {"slot_id": 8, "slot_generation": 8, "outcome": "unknown", "reason": "unconfirmed"},
                 {"slot_id": 9, "slot_generation": 2, "outcome": "failed", "reason": "rules_mismatch"},
+                {"slot_id": 10, "slot_generation": 9, "outcome": "failed", "reason": {"install_refused": {"error": "nft said no"}}},
+                {"slot_id": 11, "slot_generation": 9, "outcome": "failed", "reason": {"install_refused": {"error": ""}}},
             ],
         })
     );
@@ -841,10 +851,10 @@ async fn report_writes_only_for_an_authorized_callers_own_worker() -> TestResult
 /// reads as 0. Catches a round or generation of 0 judged before the report
 /// is decoded, and a decoder that defaults an unset field or enum or refuses
 /// a round or generation of 0, alone or together, accepts an unknown enum
-/// value, a reason or gap slot that doesn't fit, a complete census with gaps
-/// or extra namespaces, or a bare census standing in for evidence, and a
-/// report the store refuses, here a duplicate slot, answered as anything but
-/// INVALID_ARGUMENT. The store's own tests cover each of its refusals.
+/// value, a reason, install error or gap slot that doesn't fit, a complete
+/// census with gaps or extra namespaces, or a bare census standing in for
+/// evidence, and a report the store refuses, here a duplicate slot, answered
+/// as anything but INVALID_ARGUMENT. The store's own tests cover each of its refusals.
 #[tokio::test(flavor = "current_thread")]
 async fn malformed_reports_write_nothing() -> TestResult {
     let Some(mut r) = reporter(2).await? else {
@@ -869,7 +879,7 @@ async fn malformed_reports_write_nothing() -> TestResult {
     ];
     let before = row(pool, r.node).await?;
     type Malform = fn(&mut ReportFirewallRulesRequest);
-    let malformations: [(&str, Malform); 20] = [
+    let malformations: [(&str, Malform); 21] = [
         ("node_id unset", |q| q.node_id.clear()),
         ("round unset", |q| q.round = None),
         ("generation unset", |q| q.assignment_generation = None),
@@ -908,6 +918,7 @@ async fn malformed_reports_write_nothing() -> TestResult {
         ("failed with an unknown's reason", |q| {
             q.slots[3].reason = Reason::TableUnreadable.into();
         }),
+        ("an error on a mismatch", |q| q.slots[3].error = "x".into()),
         ("duplicate slot", |q| q.slots[3].slot_id = Some(2)),
         ("node_id not a node", |q| q.node_id = "worker-a".into()),
     ];

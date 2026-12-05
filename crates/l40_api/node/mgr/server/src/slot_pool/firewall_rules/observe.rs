@@ -92,7 +92,7 @@ pub struct SlotEvidence {
     pub outcome: SlotOutcome,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SlotOutcome {
     Verified,
     /// Mismatched while apply work for this target and generation was pending.
@@ -101,9 +101,24 @@ pub enum SlotOutcome {
     Unknown(Unknown),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Failure {
     RulesMismatch,
+    /// An install of this generation failed on the slot and none has verified
+    /// there since, with nft's error.
+    InstallRefused {
+        error: String,
+    },
+}
+
+/// What the slot apply knows of a target that its table can't show.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Apply {
+    /// Apply work for this target and generation is still to run.
+    Pending,
+    /// An install of this generation failed on the slot with this error, and
+    /// none has verified there since.
+    Refused(String),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -140,7 +155,7 @@ struct Reached {
 
 impl NetworkPool {
     /// Observes `generation` if it is still the accepted assignment for `node_id`.
-    /// On a live host no slot is `Applying`.
+    /// On a live host no slot is `Applying` or refused.
     pub async fn observe_firewall_rules(
         self: &Arc<Self>,
         assignments: &Arc<FirewallAssignments>,
@@ -149,7 +164,7 @@ impl NetworkPool {
     ) -> Result<FirewallObservation, Refusal> {
         let (host, nft) = (Arc::new(Live), Arc::new(nft));
         let request = (node_id, generation);
-        let not_applying = |_: u32, _: &SlotTarget| false;
+        let not_applying = |_: u32, _: &SlotTarget| None;
         self.observe_firewall_rules_with(
             assignments,
             request,
@@ -161,15 +176,15 @@ impl NetworkPool {
         .await
     }
 
-    /// `applying` says whether apply work for a target is pending; `budget`
-    /// is how long the sweep keeps starting reads.
+    /// `applying` says what the slot apply knows of a target; `budget` is how
+    /// long the sweep keeps starting reads.
     pub(crate) async fn observe_firewall_rules_with(
         self: &Arc<Self>,
         assignments: &Arc<FirewallAssignments>,
         request: (NodeId, u64),
         host: Arc<dyn SlotHost>,
         nft: Arc<Nft<'static>>,
-        applying: impl Fn(u32, &SlotTarget) -> bool + Send + 'static,
+        applying: impl Fn(u32, &SlotTarget) -> Option<Apply> + Send + 'static,
         budget: Duration,
     ) -> Result<FirewallObservation, Refusal> {
         let (pool, assignments) = (self.clone(), assignments.clone());
@@ -202,7 +217,7 @@ fn observe_blocking(
     (node_id, generation): (NodeId, u64),
     host: &dyn SlotHost,
     nft: &Nft<'_>,
-    applying: &dyn Fn(u32, &SlotTarget) -> bool,
+    applying: &dyn Fn(u32, &SlotTarget) -> Option<Apply>,
     deadline: Instant,
 ) -> Result<FirewallObservation, Refusal> {
     let desired = runnable(assignments.current(), node_id, generation)?;
@@ -224,8 +239,8 @@ fn observe_blocking(
             SlotOutcome::Unknown(Unknown::Unconfirmed)
         } else {
             let path = host.namespace_path(&record.info);
-            let pending = || applying(slot_id, &target);
-            let (outcome, pinned) = read(&desired.revision, &path, nft, pending);
+            let applied = || applying(slot_id, &target);
+            let (outcome, pinned) = read(&desired.revision, &path, nft, applied);
             target.namespace = pinned.as_ref().map(|(_, namespace)| *namespace);
             reached.push(Reached {
                 index: slots.len(),
@@ -259,7 +274,7 @@ fn read(
     revision: &FirewallRuleRevision,
     path: &Path,
     nft: &Nft<'_>,
-    pending: impl Fn() -> bool,
+    applied: impl Fn() -> Option<Apply>,
 ) -> (SlotOutcome, Option<(File, NamespaceIdentity)>) {
     let (netns, namespace) = match pin(path) {
         Ok(pinned) => pinned,
@@ -272,12 +287,15 @@ fn read(
         }
     };
     let readback = verify_with(revision, &netns, nft);
-    let outcome = match &readback {
-        Verification::Match => SlotOutcome::Verified,
-        Verification::Inconclusive(_) => SlotOutcome::Unknown(Unknown::TableUnreadable),
-        // Asked after the read, so work that finished during it isn't pending.
-        Verification::Mismatch(_) if pending() => SlotOutcome::Applying,
-        Verification::Mismatch(_) => SlotOutcome::Failed(Failure::RulesMismatch),
+    // Asked after the read, so work that finished during it isn't pending.
+    let outcome = match (&readback, applied()) {
+        // Only a failure whose readback didn't match is remembered, so a match
+        // now is a later install's.
+        (Verification::Match, _) => SlotOutcome::Verified,
+        (_, Some(Apply::Refused(error))) => SlotOutcome::Failed(Failure::InstallRefused { error }),
+        (Verification::Inconclusive(_), _) => SlotOutcome::Unknown(Unknown::TableUnreadable),
+        (Verification::Mismatch(_), Some(Apply::Pending)) => SlotOutcome::Applying,
+        (Verification::Mismatch(_), None) => SlotOutcome::Failed(Failure::RulesMismatch),
     };
     if readback != Verification::Match {
         tracing::debug!(path = %path.display(), ?readback, "observed firewall table differs");
@@ -341,8 +359,8 @@ fn finalize(pool: &NetworkPool, reached: &[Reached], slots: &mut Vec<SlotEvidenc
             account(slots, &mut entries, record, Unknown::Unconfirmed);
             continue;
         };
-        let outcome = slots.get(index).map(|slot| slot.outcome);
-        if gone || outcome == Some(SlotOutcome::Unknown(Unknown::NamespaceMissing)) {
+        let outcome = slots.get(index).map(|slot| &slot.outcome);
+        if gone || outcome == Some(&SlotOutcome::Unknown(Unknown::NamespaceMissing)) {
             gaps.push(CensusGap::Missing { slot_id });
             account(slots, &mut entries, record, Unknown::NamespaceMissing);
         } else if !stands {
