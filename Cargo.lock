@@ -6662,6 +6662,8 @@ dependencies = [
  "pplx-space-common-grpc",
  "pplx-space-observability",
  "pplx-space-request-id",
+ "pplx-space-request-spans",
+ "pplx-space-span-hook",
  "pplx-space-uds-peer-auth",
  "serde_json",
  "tempfile",
@@ -8553,6 +8555,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "pplx-space-request-spans"
+version = "0.8.2"
+dependencies = [
+ "pplx-space-span-hook",
+ "tracing",
+]
+
+[[package]]
 name = "pplx-space-rollout-queue"
 version = "0.8.2"
 dependencies = [
@@ -9921,6 +9931,14 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.20",
  "uuid",
+]
+
+[[package]]
+name = "pplx-space-span-hook"
+version = "0.8.2"
+dependencies = [
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
