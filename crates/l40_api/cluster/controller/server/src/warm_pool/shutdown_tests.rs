@@ -620,6 +620,8 @@ async fn delete_slot_pod_fences_ready_slot_when_sigterm_finalize_grace_expires()
     assert_eq!(swept.deleted_stale_claimed_slots, 1);
     assert!(store.live_slot_ids(&[ready_slot.id]).await?.is_empty());
     assert_eq!(successor_deleted.load(Ordering::SeqCst), 2);
+    macro_rules! step { [$($t:tt)*] => { $($t)* }; }
+    step![let c_pod = "space-sbx-ready-conflict-delete-g1"; let c_slot = seed_config_and_open_slot(&db.pool, &store, 0x73, c_pod, Some("worker-degraded")).await?; sqlx::query(sql!("UPDATE kubernetes_pool_slots SET state = 'claimed', claimed_at = NOW() - INTERVAL '10m' WHERE id = $1")).bind(c_slot.id).execute(&db.pool).await?; let (exp, suid, c_step) = (format!("/api/v1/namespaces/space/pods/{c_pod}"), c_slot.pod_uid.unwrap(), Arc::new(AtomicUsize::new(0))); let step_svc = Arc::clone(&c_step); let conflict_kube = mock_kube_client(move |req: Request<KubeBody>| { let (exp, suid, step) = (exp.clone(), suid.clone(), Arc::clone(&step_svc)); async move { match (req.method().clone(), req.uri().path()) { (Method::DELETE, p) if p == exp => kubernetes_failure_response(StatusCode::CONFLICT, "Conflict"), (Method::GET, p) if p == exp => { let mut pod = Pod::default(); pod.metadata.uid = Some([suid.as_str(), "u2"][step.fetch_add(1, Ordering::SeqCst).min(1)].into()); kubernetes_json_response(StatusCode::OK, &pod) } (m, p) => Err(format!("unexpected K8s call: {m} {p}").into()) } } }); let successor = shutdown_test_reconciler(conflict_kube, &db.pool, store.clone(), Duration::ZERO, DEFAULT_RECONCILE_K8S_IO_TIMEOUT, None, CancellationToken::new()); let swept0 = successor.delete_stale_claimed_slots().await?; assert!(swept0.deleted_stale_claimed_slots == 0 && !store.live_slot_ids(&[c_slot.id]).await?.is_empty()); let swept = successor.delete_stale_claimed_slots().await?; assert!(swept.deleted_stale_claimed_slots == 1 && store.live_slot_ids(&[c_slot.id]).await?.is_empty() && c_step.load(Ordering::SeqCst) == 2);];
     Ok(())
 }
 
@@ -721,7 +723,7 @@ async fn delete_slot_pod_fences_open_slot_on_timeout_or_unstructured_proxy_error
         );
         assert_eq!(
             store
-                .stale_unbound_claimed_slot_exists(slot.id, Duration::ZERO)
+                .fence_stale_unbound_claimed_slot_for_delete(slot.id, Duration::ZERO)
                 .await?,
             expect_fenced,
             "fenced slot must remain tracked as a stale unbound claim for sweep retry"

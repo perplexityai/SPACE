@@ -138,6 +138,22 @@ pub async fn initialize(
     Ok(inserted.rows_affected() == 1)
 }
 
+/// The highest execution generation the sandbox has reserved, or `None` when
+/// it has no provenance.
+pub async fn last_execution_generation(
+    executor: impl Executor<'_>,
+    sandbox_id: SandboxId,
+) -> Result<Option<i64>, DbError> {
+    Ok(sqlx::query_scalar::<_, i64>(sql!(
+        "SELECT last_execution_generation
+           FROM sandbox_direct_route_provenance
+          WHERE sandbox_id = $1"
+    ))
+    .bind(sandbox_id.as_uuid())
+    .fetch_optional(executor.into_sqlx())
+    .await?)
+}
+
 /// Reserves the next generation for an activation: sets both columns to one
 /// past the higher of the two and returns them. Returns `None` when the
 /// sandbox has no provenance.

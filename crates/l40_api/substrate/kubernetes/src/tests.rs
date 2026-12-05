@@ -13,7 +13,8 @@ use k8s_openapi::api::core::v1::PodStatus;
 
 pub(crate) use kubernetes_tests::{
     conflict_then_created_kubernetes_client, insert_ready_full_snapshot_relative_to_lifecycle,
-    paused_restore_test_subject, substrate_with_node_cache_and_config,
+    paused_restore_test_subject, stamp_test_sandbox_lifecycle,
+    substrate_with_node_cache_and_config,
 };
 pub(crate) use pplx_space_node_api_sim::start_sequenced_wake_worker;
 use pplx_space_node_api_sim::start_sim_worker;
@@ -1379,6 +1380,12 @@ mod kubernetes_tests {
             "B/B initialization does not depend on the split-receipt capability"
         );
         Ok(())
+    }
+
+    type TRes = Result<(), BoxError>;
+    pub(crate) async fn stamp_test_sandbox_lifecycle(p: &PgPool, id: SandboxId, lc: &str) -> TRes {
+        macro_rules! step { [$($t:tt)*] => {{ $($t)* }}; }
+        step![use pplx_space_sandbox_store::{action_stamp::{ActionStamp::{Pause, Resume, Stop, Suspend}, *}, restore_lease::claim_user_restore}; let s = match lc { "creating" => return Ok(()), "started" => Resume, "stopped" => Stop, "paused" => Pause, "suspended" | "restoring" => Suspend, other => return Err(format!("unexpected test lifecycle {other}").into()) }; assert!(stamp_action_lifecycle(p, id, s).await?); if lc == "restoring" { claim_user_restore(p, id, 60, Uuid::now_v7(), 0, None).await?.ok_or("refused")?; } Ok(())]
     }
 
     /// The sandbox's active execution as the Kubernetes substrate reads it
@@ -5967,7 +5974,7 @@ mod kubernetes_tests {
                 "recovering",
             )
             .await?;
-        if published != 1 {
+        if published.is_none() {
             return Err("the owner must publish its recovering execution".into());
         }
 
@@ -6205,9 +6212,11 @@ mod kubernetes_tests {
         let execution = SandboxExecutionRow {
             generation: 1,
             pod_name: "space-sbx-test-g1".to_string(),
+            pod_uid: None,
             pod_materialized: false,
             state: ActiveExecutionState::Creating,
             create_age_expired: false,
+            updated_at: time::OffsetDateTime::UNIX_EPOCH,
             activation_attempt_id: None,
             route_activation_id: None,
         };
@@ -6281,9 +6290,11 @@ mod kubernetes_tests {
         let execution = SandboxExecutionRow {
             generation: 3,
             pod_name: "space-sbx-test-g3".to_string(),
+            pod_uid: None,
             pod_materialized: false,
             state: ActiveExecutionState::Creating,
             create_age_expired: false,
+            updated_at: time::OffsetDateTime::UNIX_EPOCH,
             activation_attempt_id: Some(operation),
             route_activation_id: Some(route),
         };
@@ -6952,10 +6963,8 @@ mod kubernetes_tests {
                     assert!(moved, "{case}: the node has a row to drain");
                     drain_v2::start_v2_drain(&mut *pool.acquire().await?, node_id, 600).await?;
                 }
-                pplx_space_sandbox_store::create::record_created_placement(
-                    &pool, sandbox_id, node_id,
-                )
-                .await?;
+                use pplx_space_sandbox_store::wake::record_pod_node_placement;
+                record_pod_node_placement(&mut *pool.acquire().await?, sandbox_id, node_id).await?;
             }
             let error = tokio::time::timeout(Duration::from_secs(5), wake(Duration::from_secs(60)))
                 .await
@@ -13168,9 +13177,11 @@ mod kubernetes_tests {
                 pod_ip: Some("127.0.0.1".to_string()),
                 k8s_node_name: None,
                 current_node_id: None,
+                pod_node_placed: false,
                 state,
                 lifecycle: lifecycle.to_string(),
                 create_age_expired: false,
+                updated_at: time::OffsetDateTime::UNIX_EPOCH,
                 activation_attempt_id: Some(operation),
                 route_activation_id: selected,
                 activating_client_id: None,
@@ -13205,9 +13216,11 @@ mod kubernetes_tests {
             pod_ip: Some("127.0.0.1".to_string()),
             k8s_node_name: None,
             current_node_id: None,
+            pod_node_placed: false,
             state: ActiveExecutionState::Running,
             lifecycle: "started".to_string(),
             create_age_expired: false,
+            updated_at: time::OffsetDateTime::UNIX_EPOCH,
             activation_attempt_id: None,
             route_activation_id,
             activating_client_id: None,
@@ -13438,9 +13451,11 @@ mod kubernetes_tests {
         let row = |state, pod_materialized, route_initialized: bool| SandboxExecutionRow {
             generation: 1,
             pod_name: "space-sbx-test-g1".to_string(),
+            pod_uid: None,
             pod_materialized,
             state,
             create_age_expired: false,
+            updated_at: time::OffsetDateTime::UNIX_EPOCH,
             activation_attempt_id: None,
             route_activation_id: route_initialized.then(SandboxActivationAttemptId::new),
         };
@@ -15489,7 +15504,7 @@ mod kubernetes_tests {
                     // persisted its identity.
                     let mut tx = race_pool.begin().await?;
                     pplx_space_sandbox_store::k8s_executions::pod_placement::claim_pod_materialization(
-                        &mut *tx, sandbox_id, 1,
+                        &mut *tx, sandbox_id, 1, None,
                     )
                     .await?;
                     tx.commit().await?;

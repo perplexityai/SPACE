@@ -148,6 +148,21 @@ fn ownership_lost_with_upgrade(
     }
 }
 
+fn materialization_ownership_lost(
+    (id, pod): (SandboxId, &str),
+    upgrade: Option<&PodUpgrade>,
+    restore_lease: Option<uuid::Uuid>,
+) -> Result<(), SubstrateError> {
+    if let Some(u) = upgrade {
+        return Err(ownership_lost_with_upgrade(id, pod, u));
+    }
+    if restore_lease.is_some() {
+        let msg = format!("sandbox {id}'s restore lost pod {pod} ownership; retry");
+        return Err(SubstrateError::restore_in_flight(msg));
+    }
+    Ok(())
+}
+
 /// What a materialization knows of a pod carrying its runtime upgrade, for
 /// the error [`KubernetesSubstrate::ensure_pod_exists`] reports.
 struct UpgradePodWitness {
@@ -205,25 +220,17 @@ impl KubernetesSubstrate {
         upgrade: Option<&PodUpgrade>,
         existing: &SandboxPodView,
     ) -> Result<(), SubstrateError> {
-        self.remember_pod_node_placement(
-            sandbox_id,
-            existing,
-            PlacementRetryDisposition::RetryConverges,
-        )
-        .await?;
-        let pod_ip = assigned_pod_ip(existing)?.map(|ip| ip.to_string());
-        if self
-            .store
-            .persist_pod_metadata(
-                sandbox_id,
-                claim.row.generation,
-                existing.uid(),
-                pod_ip.as_deref(),
-                existing.client_id().as_ref(),
-            )
-            .await?
-            .is_none()
-        {
+        let f = (claim.row.generation, claim.row.pod_fence());
+        if !self.rem_conv_meta((sandbox_id, f, existing)).await? {
+            if self
+                .store
+                .is_revoked_pod(sandbox_id, claim.row.generation, existing.uid())
+            {
+                return Err(SubstrateError::restore_in_flight(format!(
+                    "sandbox {sandbox_id} pod {} was revoked during hydration; retry",
+                    claim.row.pod_name
+                )));
+            }
             tracing::warn!(
                 sandbox_id = %sandbox_id,
                 generation = claim.row.generation,
@@ -253,6 +260,12 @@ impl KubernetesSubstrate {
         upgrade: Option<&PodUpgrade>,
         upgrade_kept: bool,
     ) -> Result<Option<StalePodReason>, SubstrateError> {
+        if self
+            .store
+            .is_unadopted_revoked_pod((sandbox.id, &claim.row), pod.uid())
+        {
+            return Ok(Some(StalePodReason::PodDeleting));
+        }
         // A kept pod's upgrade is there only to settle that pod
         // (`PodMaterializationOwnership::runtime_upgrade_kept`), so the pod
         // is kept whatever its phase or deletion: replacing it would render
@@ -295,14 +308,72 @@ impl KubernetesSubstrate {
         ))
     }
 
+    pub(super) async fn del_revoked_if_match(
+        &self,
+        (id, r, op): (SandboxId, &SandboxExecutionRow, &'static str),
+        own: (Option<uuid::Uuid>, Option<SandboxActivationAttemptId>),
+        ex: &SandboxPodView,
+    ) -> Result<Option<bool>, SubstrateError> {
+        use FencedPodDeleteOutcome::{Deleted, NotFound, PreconditionFailed};
+        if !self.store.is_unadopted_revoked_pod((id, r), ex.uid()) {
+            return Ok(None);
+        }
+        let Some(uid) = ex.uid().and_then(|u| PodUid::parse(u).ok()) else {
+            return Ok(Some(false));
+        };
+        let key = (id, r.generation);
+        if !self
+            .store
+            .can_delete_revoked_pod(key, uid.as_str(), r.updated_at, own)
+            .await?
+        {
+            return Ok(Some(false));
+        }
+        let k8s = &self.k8s;
+        match retry_kube_throttling(op, || delete_sandbox_pod_if_uid(k8s, &r.pod_name, &uid)).await
+        {
+            Ok(()) => Ok(Some(true)),
+            Err(e) => match classify_fenced_pod_delete_error(&e) {
+                Some(NotFound | Deleted) => Ok(Some(true)),
+                Some(PreconditionFailed) => Ok(Some(false)),
+                None => Err(kube_error_for_substrate(
+                    "failed to delete stale sandbox pod",
+                    e,
+                )),
+            },
+        }
+    }
+
+    async fn del_revoked_or_yield(
+        &self,
+        k: (SandboxId, &SandboxExecutionRow, &'static str),
+        own: (Option<uuid::Uuid>, Option<SandboxActivationAttemptId>),
+        ex: &SandboxPodView,
+        upgrade: Option<&PodUpgrade>,
+        witness: &mut UpgradePodWitness,
+    ) -> Result<Option<bool>, SubstrateError> {
+        let Some(ok) = self.del_revoked_if_match(k, own, ex).await? else {
+            return Ok(None);
+        };
+        if ok {
+            return Ok(Some(true));
+        }
+        witness.state = UpgradePod::MayRun;
+        let own_k = (k.0, k.1.pod_name.as_str());
+        materialization_ownership_lost(own_k, upgrade, own.0).map(|()| Some(false))
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn cleanup_stale_existing_pod_after_create_error(
         &self,
         sandbox: &Sandbox,
         claim: &SandboxExecutionClaim,
+        own: (Option<uuid::Uuid>, Option<SandboxActivationAttemptId>),
         existing: &SandboxPodView,
         suspend_restore_storage_uri: Option<&str>,
         upgrade: Option<&PodUpgrade>,
         upgrade_kept: bool,
+        witness: &mut UpgradePodWitness,
     ) -> Result<bool, SubstrateError> {
         let Some(reason) = self
             .stale_pod_reason_for_execution(
@@ -324,7 +395,23 @@ impl KubernetesSubstrate {
             reason = %reason,
             "pod create recovery found stale Kubernetes sandbox pod; replacing it"
         );
-        if let Err(err) = delete_sandbox_pod_with_throttle_retry(
+        let (op, r) = ("delete_stale_sandbox_pod_after_create_error", &claim.row);
+        let (rk, k) = ((sandbox.id, r, op), (sandbox.id, r.generation));
+        if let Some(ok) = self.del_revoked_if_match(rk, own, existing).await? {
+            let ret = ok
+                && self
+                    .store
+                    .revoked_step((k, (existing.uid(), r.updated_at), own))
+                    .await?
+                    .retired();
+            if let Some(u) = existing.uid().filter(|_| ok) {
+                self.store.clear_revoked_pod(k.0, k.1, u);
+            }
+            if !ret && upgrade.is_some() {
+                witness.state = UpgradePod::MayRun;
+            }
+            return Ok(true);
+        } else if let Err(err) = delete_sandbox_pod_with_throttle_retry(
             &self.k8s,
             &claim.row.pod_name,
             "delete_stale_sandbox_pod_after_create_error",
@@ -763,7 +850,7 @@ impl KubernetesSubstrate {
         // `has_required_source_pin` is false once a prior retry already
         // re-drove cross-node, so this converges without looping.
         if !claim.created && suspend_restore_storage_uri.is_some() {
-            let existing_pod = match self.lookup_sandbox_pod(&pod_name) {
+            let mut existing_pod = match self.lookup_sandbox_pod(&pod_name) {
                 Some(existing) => Some(existing),
                 // Cache miss on a *persisted* claim (`created`: pod_uid set,
                 // pod_ip NULL): the pod exists on the apiserver, but a retry can
@@ -801,37 +888,40 @@ impl KubernetesSubstrate {
             // skipping it would strand that pod behind the create-in-flight
             // return for the full stale-create age instead. A pod the runtime
             // upgrade rules reject isn't hydrated: the create-in-flight check
-            // below replaces it. An upgrade's pod is confirmed from the API
-            // before it's recorded, since the reflector can still hold a pod
-            // the API has removed or replaced; only upgrade materializations
-            // pay that read.
-            if let Some(existing) = existing_pod
-                .as_ref()
-                .filter(|existing| !existing.has_required_source_pin())
-                .filter(|existing| {
-                    runtime_upgrade_stale_reason(
-                        existing,
-                        runtime_upgrade.as_ref(),
-                        &sandbox.lifecycle,
-                    )
+            // below replaces it. Both paths confirm the pod from the API
+            // before recording it, since the reflector can still hold a pod
+            // the API has removed or replaced.
+            let inf = execution_pod_create_in_flight(claim.row.state);
+            let lv = |p: &SandboxPodView| !p.is_deleting() && terminal_pod_phase(p).is_none();
+            let mg = |p: &_| pod_matches_execution_generation(p, sandbox.id, claim.row.generation);
+            let plain = |p: &SandboxPodView| {
+                runtime_upgrade.is_none()
+                    && !p.has_annotation(SandboxPodKey::RuntimeUpgradeOperationId)
+            };
+            let ok_upg = |p: &SandboxPodView| {
+                runtime_upgrade_stale_reason(p, runtime_upgrade.as_ref(), &sandbox.lifecycle)
                     .is_none()
-                })
-                .filter(|existing| {
-                    execution_pod_create_in_flight(claim.row.state)
-                        && pod_matches_execution_generation(
-                            existing,
-                            sandbox.id,
-                            claim.row.generation,
-                        )
-                })
-            {
-                if runtime_upgrade.is_none()
-                    && !existing.has_annotation(SandboxPodKey::RuntimeUpgradeOperationId)
-                {
+            };
+            let not_rev = |p: &SandboxPodView| {
+                !self
+                    .store
+                    .is_unadopted_revoked_pod((sandbox.id, &claim.row), p.uid())
+            };
+            let um_plain = |p: &SandboxPodView| {
+                !p.has_required_source_pin() && lv(p) && mg(p) && plain(p) && not_rev(p)
+            };
+            if inf && existing_pod.as_deref().is_some_and(um_plain) {
+                let r = fetch_sandbox_pod_uncached(&self.k8s, &pod_name).await;
+                existing_pod = r.map_err(|e| kube_error_for_substrate("verify restore pod", e))?;
+                if let Some(existing) = existing_pod.as_ref().filter(|p| um_plain(p) && ok_upg(p)) {
                     self.hydrate_execution_pod(sandbox.id, &claim, None, existing)
                         .await?;
                     return Ok(());
                 }
+            } else if let Some(existing) = existing_pod
+                .as_ref()
+                .filter(|p| inf && !p.has_required_source_pin() && mg(p) && ok_upg(p) && not_rev(p))
+            {
                 let live = fetch_sandbox_pod_uncached(&self.k8s, &pod_name)
                     .await
                     .map_err(|err| {
@@ -903,13 +993,15 @@ impl KubernetesSubstrate {
                     // itself re-verifies the pod with an authoritative GET
                     // before any teardown. Its successor renders the upgrade.
                     witness.unsent_fresh_pod = None;
+                    let u = existing_pod.as_deref().and_then(SandboxPodView::uid);
+                    let src = (suspend_restore_source_node, u);
                     let redriven =
                         Box::pin(self.redrive_unschedulable_restore_cross_node_recorded(
                             crate::metrics::sandbox::restore::RedrivePath::Retry,
                             &sandbox,
                             &claim,
                             claim_lifecycle,
-                            suspend_restore_source_node,
+                            src,
                             suspend_restore_storage_uri,
                             restore_lease_token,
                             pod_client.as_ref(),
@@ -931,9 +1023,12 @@ impl KubernetesSubstrate {
                     match redriven {
                         RedriveOutcome::Redriven(cross_node_pod) => {
                             keep_live(live);
-                            self.remember_pod_node_placement(
+                            let g = claim.row.generation;
+                            let exp = cross_node_pod.uid().map(|u| (g, (Some(u), None), Some(u)));
+                            self.rem_exec_place(
                                 sandbox.id,
                                 &cross_node_pod,
+                                exp,
                                 PlacementRetryDisposition::RetryConverges,
                             )
                             .await?;
@@ -1040,7 +1135,12 @@ impl KubernetesSubstrate {
                     kube_error_for_substrate("failed to read the runtime upgrade's pod", err)
                 })?;
             match existing {
-                Some(existing) if existing.carries_runtime_upgrade(upgrade.operation_id) => {
+                Some(existing)
+                    if existing.carries_runtime_upgrade(upgrade.operation_id)
+                        && !self
+                            .store
+                            .is_unadopted_revoked_pod((sandbox.id, &claim.row), existing.uid()) =>
+                {
                     self.hydrate_execution_pod(
                         sandbox.id,
                         &claim,
@@ -1087,10 +1187,12 @@ impl KubernetesSubstrate {
                 .clone()
                 .or_else(|| self.lookup_sandbox_pod(&pod_name))
                 .is_some_and(|pod| {
-                    (runtime_upgrade_kept
-                        && runtime_upgrade.as_ref().is_some_and(|upgrade| {
-                            !pod.carries_runtime_upgrade(upgrade.operation_id)
-                        }))
+                    self.store
+                        .is_unadopted_revoked_pod((sandbox.id, &claim.row), pod.uid())
+                        || (runtime_upgrade_kept
+                            && runtime_upgrade.as_ref().is_some_and(|upgrade| {
+                                !pod.carries_runtime_upgrade(upgrade.operation_id)
+                            }))
                         || runtime_upgrade_stale_reason(
                             &pod,
                             runtime_upgrade.as_ref(),
@@ -1131,6 +1233,7 @@ impl KubernetesSubstrate {
                         kube_error_for_substrate("failed to verify stale creating pod", err)
                     })?,
             };
+            let mut rev_f = None;
             let replacement_reason = if let Some(existing) = existing.as_ref() {
                 if existing.has_annotation(SandboxPodKey::RuntimeUpgradeOperationId) {
                     witness.state = UpgradePod::MayRun;
@@ -1155,7 +1258,20 @@ impl KubernetesSubstrate {
                     );
                     // A pod deleted here may still be terminating.
                     witness.unsent_fresh_pod = None;
-                    if let Err(err) = delete_sandbox_pod_with_throttle_retry(
+                    let rk = (sandbox_id, &claim.row, "delete_stale_create_pod");
+                    let att = activation_attempt
+                        .as_ref()
+                        .and_then(ActivationAttemptAssignment::assigned_id);
+                    let (own, upg) = ((restore_lease_token, att), runtime_upgrade.as_ref());
+                    if let Some(ok) = self
+                        .del_revoked_or_yield(rk, own, existing, upg, witness)
+                        .await?
+                    {
+                        if !ok {
+                            return Ok(());
+                        }
+                        rev_f = Some(((existing.uid(), claim.row.updated_at), own));
+                    } else if let Err(err) = delete_sandbox_pod_with_throttle_retry(
                         &self.k8s,
                         &pod_name,
                         "delete_stale_create_pod",
@@ -1193,13 +1309,14 @@ impl KubernetesSubstrate {
             let replaced_pod_name = pod_name.clone();
             let Some(replacement_claim) = self
                 .store
-                .replace_active_execution_claim_if_generation(
+                .replace_claim_fenced(
                     sandbox_id,
                     replaced_generation,
                     "replaced",
                     activation_attempt
                         .as_ref()
                         .map(ActivationAttemptAssignment::request),
+                    rev_f,
                 )
                 .await?
             else {
@@ -1209,6 +1326,10 @@ impl KubernetesSubstrate {
                         &claim.row.pod_name,
                         upgrade,
                     ));
+                }
+                if restore_lease_token.is_some() {
+                    let sp = (sandbox_id, claim.row.pod_name.as_str());
+                    return materialization_ownership_lost(sp, None, restore_lease_token);
                 }
                 return Ok(());
             };
@@ -1309,7 +1430,21 @@ impl KubernetesSubstrate {
                     );
                     // A pod deleted here may still be terminating.
                     witness.unsent_fresh_pod = None;
-                    if let Err(err) = delete_sandbox_pod_with_throttle_retry(
+                    let rk = (sandbox_id, &claim.row, "delete_stale_sandbox_pod");
+                    let att = activation_attempt
+                        .as_ref()
+                        .and_then(ActivationAttemptAssignment::assigned_id);
+                    let (own, upg, mut rev_f) =
+                        ((restore_lease_token, att), runtime_upgrade.as_ref(), None);
+                    if let Some(ok) = self
+                        .del_revoked_or_yield(rk, own, &existing, upg, witness)
+                        .await?
+                    {
+                        if !ok {
+                            return Ok(());
+                        }
+                        rev_f = Some(((existing.uid(), claim.row.updated_at), own));
+                    } else if let Err(err) = delete_sandbox_pod_with_throttle_retry(
                         &self.k8s,
                         &pod_name,
                         "delete_stale_sandbox_pod",
@@ -1323,6 +1458,10 @@ impl KubernetesSubstrate {
                         ));
                     }
                     if started_recovery_requires_handoff {
+                        if let Some(((Some(u), _), _)) = rev_f {
+                            self.store
+                                .clear_revoked_pod(sandbox_id, claim.row.generation, u);
+                        }
                         if !self
                             .replace_started_recovery_pod(
                                 &sandbox,
@@ -1346,13 +1485,14 @@ impl KubernetesSubstrate {
                         let replaced_pod_name = pod_name.clone();
                         let Some(replacement_claim) = self
                             .store
-                            .replace_active_execution_claim_if_generation(
+                            .replace_claim_fenced(
                                 sandbox_id,
                                 replaced_generation,
                                 "replaced",
                                 activation_attempt
                                     .as_ref()
                                     .map(ActivationAttemptAssignment::request),
+                                rev_f,
                             )
                             .await?
                         else {
@@ -1362,6 +1502,14 @@ impl KubernetesSubstrate {
                                     &claim.row.pod_name,
                                     upgrade,
                                 ));
+                            }
+                            if restore_lease_token.is_some() {
+                                let f = materialization_ownership_lost;
+                                return f(
+                                    (sandbox_id, &claim.row.pod_name),
+                                    None,
+                                    restore_lease_token,
+                                );
                             }
                             return Ok(());
                         };
@@ -1622,30 +1770,35 @@ impl KubernetesSubstrate {
             return Err(error);
         }
 
-        if !self
+        let retain_att = if activation_attempt.is_some() || restore_lease_token.is_some() {
+            claim.row.activation_attempt_id
+        } else {
+            None
+        };
+        let materialization_own = (restore_lease_token, retain_att);
+        let Some(claim_updated_at) = self
             .store
-            .claim_active_execution_pod_materialization(
+            .claim_active_execution_pod_materialization_owned(
                 sandbox.id,
                 claim.row.generation,
                 claim_lifecycle,
+                materialization_own,
             )
             .await?
-        {
+        else {
             tracing::debug!(
                 sandbox_id = %sandbox.id,
                 pod_name = %claim.row.pod_name,
                 generation = claim.row.generation,
                 "skipping Kubernetes sandbox pod create for replaced execution generation"
             );
-            if let Some(upgrade) = runtime_upgrade.as_ref() {
-                return Err(ownership_lost_with_upgrade(
-                    sandbox.id,
-                    &claim.row.pod_name,
-                    upgrade,
-                ));
-            }
-            return Ok(());
-        }
+            return materialization_ownership_lost(
+                (sandbox.id, &claim.row.pod_name),
+                runtime_upgrade.as_ref(),
+                restore_lease_token,
+            );
+        };
+        claim.row.updated_at = claim_updated_at;
 
         // From the POST on, the apiserver may commit the pod even if this
         // future is cancelled, so a drop lets the member lapse instead.
@@ -1710,10 +1863,12 @@ impl KubernetesSubstrate {
                     .cleanup_stale_existing_pod_after_create_error(
                         &sandbox,
                         &claim,
+                        materialization_own,
                         &existing,
                         suspend_restore_storage_uri,
                         runtime_upgrade.as_ref(),
                         runtime_upgrade_kept,
+                        witness,
                     )
                     .await
                 {
@@ -1721,15 +1876,14 @@ impl KubernetesSubstrate {
                     // retired the execution, so no pod at the name is this
                     // materialization's to wait on: answer retryably.
                     Ok(true) => {
-                        if let Some(upgrade) = runtime_upgrade.as_ref() {
+                        if runtime_upgrade.is_some() || restore_lease_token.is_some() {
                             keep_live(live);
-                            return Err(ownership_lost_with_upgrade(
-                                sandbox.id,
-                                &claim.row.pod_name,
-                                upgrade,
-                            ));
                         }
-                        return Ok(());
+                        return materialization_ownership_lost(
+                            (sandbox.id, &claim.row.pod_name),
+                            runtime_upgrade.as_ref(),
+                            restore_lease_token,
+                        );
                     }
                     Ok(false) => {}
                     Err(error) => {
@@ -1754,10 +1908,12 @@ impl KubernetesSubstrate {
                             .cleanup_stale_existing_pod_after_create_error(
                                 &sandbox,
                                 &claim,
+                                materialization_own,
                                 &existing,
                                 suspend_restore_storage_uri,
                                 runtime_upgrade.as_ref(),
                                 runtime_upgrade_kept,
+                                witness,
                             )
                             .await
                         {
@@ -1777,7 +1933,14 @@ impl KubernetesSubstrate {
                                         ),
                                     });
                                 }
-                                return Ok(());
+                                if restore_lease_token.is_some() {
+                                    keep_live(live);
+                                }
+                                return materialization_ownership_lost(
+                                    (sandbox.id, &claim.row.pod_name),
+                                    None,
+                                    restore_lease_token,
+                                );
                             }
                             Ok(false) => {}
                             Err(error) => {
@@ -1849,13 +2012,12 @@ impl KubernetesSubstrate {
         let pod_ip = assigned_pod_ip(&pod)?.map(|ip| ip.to_string());
         match self
             .store
-            .persist_materialized_pod_metadata(
+            .persist_materialized_pod_metadata_owned(
                 sandbox.id,
-                claim.row.generation,
+                (claim.row.generation, claim_updated_at),
                 claim_lifecycle,
-                pod.uid(),
-                pod_ip.as_deref(),
-                pod.client_id().as_ref(),
+                materialization_own,
+                (pod.uid(), pod_ip.as_deref(), pod.client_id().as_ref()),
             )
             .await
         {
@@ -1875,27 +2037,22 @@ impl KubernetesSubstrate {
                         generation = claim.row.generation,
                         "deleting Kubernetes sandbox pod created after materialization ownership was revoked"
                     );
-                    self.delete_pod_and_forget_tracking(
-                        sandbox.id,
-                        &claim.row.pod_name,
-                        claim.row.generation,
-                        PodTrackingCleanupCause::ExplicitTeardown,
-                    )
-                    .await?;
+                    let r = &claim.row;
+                    let k = (sandbox.id, r.pod_name.as_str(), r.generation);
+                    let own = (restore_lease_token, r.activation_attempt_id);
+                    let a = ((k, Some(claim_lifecycle)), &*pod, claim_updated_at, own);
+                    self.del_revoked_pod(a).await?;
                 }
                 // The caller would otherwise wait on this pod's upgrade, which
                 // no pod at the name runs now and no execution of this
                 // materialization owns, until its readiness deadline. Answer
                 // retryably instead; the activation that owns the execution
                 // drives it.
-                if let Some(upgrade) = runtime_upgrade.as_ref() {
-                    return Err(ownership_lost_with_upgrade(
-                        sandbox.id,
-                        &claim.row.pod_name,
-                        upgrade,
-                    ));
-                }
-                return Ok(());
+                return materialization_ownership_lost(
+                    (sandbox.id, &claim.row.pod_name),
+                    runtime_upgrade.as_ref(),
+                    restore_lease_token,
+                );
             }
             Err(error) => {
                 // A created pod carrying a runtime upgrade may already be
@@ -1910,6 +2067,12 @@ impl KubernetesSubstrate {
                          materialization metadata was not persisted",
                         claim.row.pod_name
                     )));
+                }
+                let inf = SubstrateError::restore_in_flight;
+                match self.live_pod_tracked(sandbox.id, pod.uid()).await {
+                    Ok(true) => return Ok(()),
+                    Err(se) => return Err(inf(format!("{error}; {se}"))),
+                    Ok(false) => {}
                 }
                 let Some(pod_uid) = pod.uid() else {
                     return Err(SubstrateError::restore_in_flight(format!(
@@ -2010,7 +2173,7 @@ impl KubernetesSubstrate {
                         &sandbox,
                         &claim,
                         claim_lifecycle,
-                        suspend_restore_source_node,
+                        (suspend_restore_source_node, placement_pod.uid()),
                         suspend_restore_storage_uri,
                         restore_lease_token,
                         pod_client.as_ref(),
@@ -2095,10 +2258,13 @@ impl KubernetesSubstrate {
             crate::metrics::sandbox::restore::placement_directed(sample);
         }
 
+        let (g, u) = (claim.row.generation, placement_pod.uid());
+        let exp = u.map(|u| (g, (Some(u), None), Some(u)));
         let _ = self
-            .remember_pod_node_placement(
+            .rem_exec_place(
                 sandbox.id,
                 &placement_pod,
+                exp,
                 PlacementRetryDisposition::RetryConverges,
             )
             .await?;

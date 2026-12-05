@@ -171,6 +171,7 @@ pub(super) struct FencedTeardown {
     /// The node the execution row places it on, which
     /// [`RetireStopRoute::Node`] stops through.
     node_name: Option<String>,
+    observed_updated_at: time::OffsetDateTime,
     /// The pod the check *proved* is there, if any — which is what the delete
     /// carries as its precondition.
     ///
@@ -197,6 +198,9 @@ pub(super) enum PodFenceCheck {
     AlreadyRetired,
     Mismatch(PodFenceMismatch),
 }
+
+type RbFence = pplx_space_sandbox_store::create::CreateRollbackFence;
+type SubRes<T> = Result<T, SubstrateError>;
 
 impl KubernetesSubstrate {
     /// Delete-mode teardown for a sandbox the caller observed with no active
@@ -285,6 +289,51 @@ impl KubernetesSubstrate {
         }
         self.delete_execution_with_no_active_execution(sandbox_id, source_node_id)
             .await
+    }
+
+    /// Delete-mode teardown fenced to the sandbox row and execution a failed `create` owned.
+    pub async fn delete_execution_fenced(&self, id: SandboxId, f_args: RbFence) -> SubRes<bool> {
+        use pplx_space_sandbox_store::create::create_rollback_row_matches as ok_r;
+        use {PodFenceMismatch::PodIdentityUnverified as Unv, RetireExecutionOutcome as R};
+        let ((_, (_, _, g_exp), att, _), st, op) = (f_args, &self.store, ExecutionTeardown::Delete);
+        for pass in [0u8, 1] {
+            if !st.sandbox_row(id).await?.is_some_and(|r| ok_r(&r, f_args)) {
+                return Ok(false);
+            }
+            let Some(a) = st.active_execution_status(id).await? else {
+                let no_exec = RetireFence::NoExecution;
+                return Ok(matches!(
+                    self.teardown_execution(id, op, &no_exec).await?,
+                    R::Retired
+                ));
+            };
+            let (ra, aa, g) = (a.route_activation_id, a.activation_attempt_id, a.generation);
+            let a_ok = att.is_none_or(|x| aa.is_none_or(|c| c == x) && ra.is_none_or(|r| r == x));
+            let Ok(pod_name) = PodName::parse(&a.pod_name) else {
+                return Ok(false);
+            };
+            if !g_exp.is_none_or(|e| g == e) || !a_ok {
+                return Ok(false);
+            }
+            let mut pf = PodIdentityFence::new(pod_name).with_generation(g);
+            (pf.pod_uid, pf.activation_attempt_id) = (a.pod_uid.clone(), aa);
+            pf.recorded = RecordedExecution::Read {
+                pod_uid: a.pod_uid,
+                route_activation_id: ra,
+            };
+            let out = self
+                .teardown_execution(id, op, &RetireFence::Pod(pf))
+                .await?;
+            match out {
+                R::Retired => return Ok(true),
+                R::PodIdentityChanged {
+                    mismatch: Unv,
+                    progress: TeardownProgress::NothingMutated,
+                } if pass == 0 => {}
+                R::PodIdentityChanged { .. } => return Ok(false),
+            }
+        }
+        Ok(false)
     }
 
     /// Delete the pod a stopped re-placement left running, once the drain has
@@ -398,6 +447,7 @@ impl KubernetesSubstrate {
                         .as_deref()
                         .and_then(SandboxPodView::client_id)
                         .as_ref(),
+                    Some(active.updated_at),
                 )
                 .await;
             }
@@ -414,6 +464,7 @@ impl KubernetesSubstrate {
             pod_uid: active.pod_uid.clone(),
             generation: active.generation,
             node_name: active.k8s_node_name,
+            observed_updated_at: active.updated_at,
         })))
     }
 
@@ -538,10 +589,17 @@ impl KubernetesSubstrate {
         identity: &ExecutionIdentity,
         observed_uid: &str,
         observed_client: Option<&pplx_space_accounts::ClientId>,
+        expected_updated_at: Option<time::OffsetDateTime>,
     ) {
         match self
             .store
-            .backfill_missing_pod_uid(sandbox_id, identity, observed_uid, observed_client)
+            .backfill_missing_pod_uid_at(
+                sandbox_id,
+                identity,
+                observed_uid,
+                observed_client,
+                expected_updated_at,
+            )
             .await
         {
             Ok(_) => tracing::info!(
@@ -849,6 +907,7 @@ impl KubernetesSubstrate {
                         &fenced.identity,
                         observed_uid,
                         materialized.client_id().as_ref(),
+                        Some(fenced.observed_updated_at),
                     )
                     .await;
                 }

@@ -162,14 +162,15 @@ fn classify_precondition_reread_covers_all_post_conflict_shapes() {
 
     // Absent -> fall through to the successor POST.
     assert_eq!(
-        classify_precondition_reread(None, Some("source-node")),
+        classify_precondition_reread(None, Some("source-node"), "uid-2"),
         PreconditionReread::Absent
     );
     // Bound on the source -> retain, same-node.
     assert_eq!(
         classify_precondition_reread(
             Some(&SandboxPodView::from(pod(Some("source-node"), true, false))),
-            Some("source-node")
+            Some("source-node"),
+            "uid-2",
         ),
         PreconditionReread::Retain { cross_node: false }
     );
@@ -177,7 +178,8 @@ fn classify_precondition_reread_covers_all_post_conflict_shapes() {
     assert_eq!(
         classify_precondition_reread(
             Some(&SandboxPodView::from(pod(Some("other-node"), true, false))),
-            Some("source-node")
+            Some("source-node"),
+            "uid-2",
         ),
         PreconditionReread::Retain { cross_node: true }
     );
@@ -185,32 +187,53 @@ fn classify_precondition_reread_covers_all_post_conflict_shapes() {
     assert_eq!(
         classify_precondition_reread(
             Some(&SandboxPodView::from(pod(None, false, false))),
-            Some("source-node")
+            Some("source-node"),
+            "uid-2",
         ),
         PreconditionReread::Retain { cross_node: true }
     );
-    // Still required-pinned + Unschedulable -> retry with fresh identity,
-    // never retained (regression guard for the status-only RV bump).
+    // Still required-pinned + Unschedulable on the SAME UID -> retry with fresh
+    // identity, never retained (regression guard for the status-only RV bump).
     assert_eq!(
         classify_precondition_reread(
             Some(&SandboxPodView::from(pod(None, true, true))),
-            Some("source-node")
+            Some("source-node"),
+            "uid-2",
         ),
         PreconditionReread::RetryDelete {
             uid: "uid-2".to_string(),
             resource_version: "rv-2".to_string(),
         }
     );
-    // Still required-pinned but undecided -> also retry, never retained.
+    // Still required-pinned but undecided on the SAME UID -> also retry.
     assert_eq!(
         classify_precondition_reread(
             Some(&SandboxPodView::from(pod(None, true, false))),
-            Some("source-node")
+            Some("source-node"),
+            "uid-2",
         ),
         PreconditionReread::RetryDelete {
             uid: "uid-2".to_string(),
             resource_version: "rv-2".to_string(),
         }
+    );
+    // Different UID while still required-pinned + unbound -> foreign successor,
+    // never retried against the foreign UID.
+    assert_eq!(
+        classify_precondition_reread(
+            Some(&SandboxPodView::from(pod(None, true, true))),
+            Some("source-node"),
+            "uid-1",
+        ),
+        PreconditionReread::ForeignPinned
+    );
+    assert_eq!(
+        classify_precondition_reread(
+            Some(&SandboxPodView::from(pod(None, true, false))),
+            Some("source-node"),
+            "uid-1",
+        ),
+        PreconditionReread::ForeignPinned
     );
     // Still required-pinned but the apiserver exposed no UID/RV to
     // precondition on -> Indeterminate, never Absent: deferring is
@@ -234,7 +257,8 @@ fn classify_precondition_reread_covers_all_post_conflict_shapes() {
                 Some("uid-2"),
                 None
             ))),
-            Some("source-node")
+            Some("source-node"),
+            "uid-2",
         ),
         PreconditionReread::Indeterminate,
         "a pinned, unbound pod missing its resourceVersion must defer, not POST a successor"
@@ -245,7 +269,8 @@ fn classify_precondition_reread_covers_all_post_conflict_shapes() {
                 None,
                 Some("rv-2")
             ))),
-            Some("source-node")
+            Some("source-node"),
+            "uid-2",
         ),
         PreconditionReread::Indeterminate,
         "a pinned, unbound pod missing its UID must defer, not POST a successor"
@@ -345,12 +370,15 @@ fn routable_pod(sandbox_id: SandboxId, generation: i64) -> Pod {
             uid: Some("pod-uid-1".to_string()),
             ..Default::default()
         },
+        spec: Some(k8s_openapi::api::core::v1::PodSpec {
+            node_name: Some("worker-1".to_string()),
+            ..Default::default()
+        }),
         status: Some(PodStatus {
             phase: Some("Running".to_string()),
             pod_ip: Some("10.90.0.9".to_string()),
             ..Default::default()
         }),
-        ..Default::default()
     }
 }
 
@@ -366,7 +394,7 @@ fn restored_pod_routability_accepts_matching_running_pod() {
     )
     .expect("matching Running pod with IP is routable");
     assert_eq!(identity.pod_ip, "10.90.0.9");
-    assert_eq!(identity.pod_uid.as_deref(), Some("pod-uid-1"));
+    assert!(&*identity.pod_uid == "pod-uid-1" && &*identity.node_name == "worker-1");
 }
 
 /// Every single-field violation must reject: the hydration write is
@@ -416,6 +444,9 @@ fn restored_pod_routability_rejects_every_mismatch() {
     assert!(
         restored_pod_routability(&SandboxPodView::from(no_ip.clone()), sandbox_id, 2).is_none()
     );
+
+    macro_rules! step { [$($t:tt)*] => { $($t)* }; }
+    step![let (mut no_node, mut no_uid) = (routable_pod(sandbox_id, 2), routable_pod(sandbox_id, 2)); no_node.spec.as_mut().unwrap().node_name = None; no_uid.metadata.uid = None; for bad in [no_node, no_uid] { assert!(restored_pod_routability(&SandboxPodView::from(bad), sandbox_id, 2).is_none()); }];
 
     // No annotations at all.
     let mut bare = routable_pod(sandbox_id, 2);
@@ -1018,8 +1049,7 @@ mod stopped_restore_plan_tests {
         let db = pplx_space_db_test_fixtures::pg_test_db().await?;
         let pool = db.pool.clone();
         let sandbox_id = SandboxId::new();
-        insert_stopped_sandbox(&pool, sandbox_id).await?;
-        place_on_node(&pool, sandbox_id, "holder-node").await?;
+        insert_placed_stopped(&pool, sandbox_id, "holder-node").await?;
         let lingering_pod_name = format!("space-sbx-{sandbox_id}-g1");
         // Generation 1 ran as the lingering pod until the stop retired it.
         let generation = seed::claim_execution(&pool, sandbox_id, &lingering_pod_name).await?;
@@ -1082,6 +1112,11 @@ mod stopped_restore_plan_tests {
 
     async fn insert_stopped_sandbox(pool: &PgPool, sandbox_id: SandboxId) -> TestResult {
         seed::stopped_sandbox(pool, sandbox_id).await
+    }
+
+    async fn insert_placed_stopped(pool: &PgPool, id: SandboxId, node: &str) -> TestResult<NodeId> {
+        macro_rules! step { [$($t:tt)*] => {{ $($t)* }}; }
+        step![seed::creating_sandbox(pool, id).await?; let n = place_on_node(pool, id, node).await?; seed::stamp(pool, id, ActionStamp::Stop).await.map(|()| n)]
     }
 
     /// Give the sandbox a live `active_node_id` -> `node_k8s` mapping, and
@@ -1194,8 +1229,7 @@ mod stopped_restore_plan_tests {
 
         // Node only: unchanged from before this selector existed.
         let node_only = SandboxId::new();
-        insert_stopped_sandbox(&pool, node_only).await?;
-        place_on_node(&pool, node_only, "holder-node").await?;
+        insert_placed_stopped(&pool, node_only, "holder-node").await?;
         let sandbox = fetch_sandbox(&pool, node_only)
             .await?
             .expect("node-only sandbox should exist");
@@ -1336,8 +1370,7 @@ mod stopped_restore_plan_tests {
         );
         let uri = "s3://space-test/re-placed-stopped-disk?region=us-east-1";
         let sandbox_id = SandboxId::new();
-        insert_stopped_sandbox(&pool, sandbox_id).await?;
-        place_on_node(&pool, sandbox_id, "destination-node").await?;
+        insert_placed_stopped(&pool, sandbox_id, "destination-node").await?;
         publish_ready_disk_artifact(&pool, sandbox_id, LocalArtifactId::new(), uri).await?;
         let sandbox = fetch_sandbox(&pool, sandbox_id)
             .await?
@@ -1587,8 +1620,7 @@ mod stopped_restore_plan_tests {
         let retried_uri = "s3://space-test/re-place-retried?region=us-east-1";
 
         let sandbox_id = SandboxId::new();
-        insert_stopped_sandbox(&pool, sandbox_id).await?;
-        let node_id = place_on_node(&pool, sandbox_id, "drained-node").await?;
+        let node_id = insert_placed_stopped(&pool, sandbox_id, "drained-node").await?;
         let pin = LocalArtifactId::new();
         publish_ready_disk_artifact(&pool, sandbox_id, pin, pinned_uri).await?;
         // A newer ready disk row for another artifact, then the pin put back,
@@ -1639,8 +1671,8 @@ mod stopped_restore_plan_tests {
         // claimed yet.
         let suspended_evacuation = SandboxId::new();
         seed::creating_sandbox(&pool, suspended_evacuation).await?;
-        seed::stamp(&pool, suspended_evacuation, ActionStamp::Pause).await?;
         let node_id = place_on_node(&pool, suspended_evacuation, "suspend-drained-node").await?;
+        seed::stamp(&pool, suspended_evacuation, ActionStamp::Pause).await?;
         seed::force_drain(&pool, node_id).await?;
         if !pplx_space_sandbox_store::drain::claim_evacuation_suspend(
             &pool,
@@ -1671,8 +1703,7 @@ mod stopped_restore_plan_tests {
         .await?;
 
         let released = SandboxId::new();
-        insert_stopped_sandbox(&pool, released).await?;
-        let node_id = place_on_node(&pool, released, "released-node").await?;
+        let node_id = insert_placed_stopped(&pool, released, "released-node").await?;
         seed::force_drain(&pool, node_id).await?;
         claim_stopped_evacuation(&pool, released, node_id, None).await?;
         publish_ready_disk_artifact(&pool, released, LocalArtifactId::new(), pinned_uri).await?;

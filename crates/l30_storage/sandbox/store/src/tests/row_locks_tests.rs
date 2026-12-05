@@ -176,6 +176,16 @@ async fn no_key_update_row_locks_report_the_row_and_let_key_share_through_until_
         row_locks::lock_active_node_id_no_key_update(&mut *tx, missing).await?,
         None
     );
+    assert_eq!(
+        row_locks::lock_lifecycle_no_key_update(&mut *tx, placed_id).await?,
+        Some("started".to_string())
+    );
+    assert!(share_blocked(pool, placed).await?);
+    assert!(!key_share_blocked(pool, placed).await?);
+    assert_eq!(
+        row_locks::lock_lifecycle_no_key_update(&mut *tx, missing).await?,
+        None
+    );
     tx.rollback().await?;
     Ok(())
 }

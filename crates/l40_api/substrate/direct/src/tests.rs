@@ -4812,5 +4812,118 @@ async fn wake_keeps_generation_observed_during_resident_transition(
     Ok(())
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn delete_execution_fenced_refuses_replacement_and_blocks_concurrent_activation() -> TestResult
+{
+    use pplx_space_sandbox_store::{create as sbx_create, get as get_sbx};
+    use pplx_space_substrate::{ActorRef, SandboxResources, TemplateRef};
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    if !pplx_space_node_api_sim::enter_sim_worker_process() {
+        return Ok(());
+    }
+    let Some(fixture) = postgres_fixture().await? else {
+        return Ok(());
+    };
+    let (pool, sub, node_id) = (&fixture.pool, &fixture.substrate, NodeId::new());
+    let (server, state) = start_sim_worker(node_id).await?;
+    insert_ready_worker(pool, node_id, server.endpoint(), "9.0.0").await?;
+    insert_template_inventory(pool, node_id, "seed", "hash-seed", "9.0.0").await?;
+    let email = Email::parse("direct-rb-fence@example.com".to_string())?;
+    let actor = ActorRef::new(UserId::new(), OrgId::new(), email);
+    let template = TemplateName::parse("seed")?;
+    let (boot_mode, runtime) = (CreateBootMode::Cold, "fc");
+    let template_ref = TemplateRef {
+        template: &template,
+        content_hash: Some("hash-seed"),
+        boot_mode,
+        runtime,
+    };
+    let resources = SandboxResources {
+        vcpu: None,
+        memory_mib: None,
+        disk_mib: None,
+    };
+    let env = std::collections::BTreeMap::new();
+    let auto_lifecycle = AutoLifecyclePolicy::disabled();
+    let network_policy = NetworkPolicyV1::deny_all();
+    let metric_identity =
+        pplx_space_substrate::metrics::sandbox::api::SandboxApiMetricIdentity::native("create");
+    let (sandbox_a, sandbox_b, mut fences) = (SandboxId::new(), SandboxId::new(), Vec::new());
+    for (sandbox_id, wait_until_ready) in [(sandbox_a, false), (sandbox_b, true)] {
+        insert_creating_sandbox(pool, sandbox_id, SubstrateKind::Space, None).await?;
+        let req = CreateExecutionRequest {
+            metric_identity,
+            sandbox_id,
+            actor: &actor,
+            template_ref: &template_ref,
+            resources: &resources,
+            env: &env,
+            auto_lifecycle: &auto_lifecycle,
+            network_policy_override: None,
+            network_policy_generation: 1,
+            template_network_policy: &network_policy,
+            template_network_policy_generation: 1,
+            disk_io_limits: Default::default(),
+            restore_from: None,
+            wait_until_ready,
+            command_ready_wait: None,
+            volume_encryption: false,
+            node_pool: None,
+            client_id: None,
+        };
+        let out = sub.create_execution(req).await?;
+        let (placed, b) = (out.active_node_id.unwrap(), out.binding.unwrap());
+        let g = i64::try_from(b.execution_generation)?;
+        sbx_create::record_created_placement_if_unplaced_creating(pool, sandbox_id, placed).await?;
+        let p = Some(placed);
+        assert!(
+            sbx_create::finalize_created(pool, sandbox_id, "started", "on_node", p, true, None)
+                .await?
+        );
+        let row = get_sbx(pool, sandbox_id).await?.unwrap();
+        fences.push((row.created_at, (p, None, Some(g)), None, false));
+    }
+    let (fence_a, fence_b) = (fences[0], fences[1]);
+    assert_eq!(fence_a.1.2, Some(2));
+    sub.reserve_direct_activation_route_identity(sandbox_a, node_id)
+        .await?;
+    let claimed_a = AtomicBool::new(false);
+    assert!(
+        !sub.delete_execution_fenced(sandbox_a, fence_a, &claimed_a)
+            .await?
+    );
+    assert!(
+        !claimed_a.load(Relaxed) && state.get(&sandbox_a.to_string()).await?.status == "running"
+    );
+    assert_eq!(
+        get_sbx(pool, sandbox_a).await?.unwrap().lifecycle,
+        "started"
+    );
+    let claimed_b = AtomicBool::new(false);
+    assert!(
+        sub.claim_create_rollback_delete(sandbox_b, fence_b, &claimed_b)
+            .await?
+    );
+    assert!(claimed_b.load(Relaxed));
+    let conflict = sub
+        .reserve_direct_activation_route_identity(sandbox_b, node_id)
+        .await;
+    assert!(matches!(conflict, Err(SubstrateError::Conflict { .. })));
+    assert!(
+        sub.delete_execution_fenced(sandbox_b, fence_b, &claimed_b)
+            .await?
+    );
+    state.get(&sandbox_b.to_string()).await.unwrap_err();
+    let mut tx = pool.begin().await?;
+    assert!(
+        sbx_create::delete_failed_create_if_owned_or_claimed(&mut *tx, sandbox_b, fence_b, true)
+            .await?
+    );
+    tx.commit().await?;
+    assert!(get_sbx(pool, sandbox_b).await?.is_none());
+    drop(server);
+    Ok(())
+}
+
 mod environment_gate;
 mod runtime_evidence;

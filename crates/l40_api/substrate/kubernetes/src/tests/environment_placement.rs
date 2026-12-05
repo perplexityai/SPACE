@@ -59,7 +59,7 @@ async fn sandbox(
     published_environment: Option<&str>,
 ) -> Result<Sandbox, BoxError> {
     let id = SandboxId::new();
-    insert_unplaced_k8s_sandbox(pool, id, lifecycle).await?;
+    insert_unplaced_k8s_sandbox(pool, id, "creating").await?;
     record_work(
         pool,
         id,
@@ -68,6 +68,7 @@ async fn sandbox(
         published_environment,
     )
     .await?;
+    super::stamp_test_sandbox_lifecycle(pool, id, lifecycle).await?;
     Ok(Sandbox {
         id,
         content_hash: Some(HASH.to_string()),
@@ -790,9 +791,11 @@ async fn every_pod_build_path_renders_the_environment() {
     let execution = SandboxExecutionRow {
         generation: 1,
         pod_name: "space-sbx-env-g1".to_string(),
+        pod_uid: None,
         pod_materialized: false,
         state: ActiveExecutionState::Creating,
         create_age_expired: false,
+        updated_at: time::OffsetDateTime::UNIX_EPOCH,
         activation_attempt_id: None,
         route_activation_id: None,
     };
@@ -1048,6 +1051,10 @@ async fn a_materialized_on_demand_pod_requires_its_release_environment() -> Resu
         0,
     )
     .await?;
+    // No prior state, so the recovery materializes on demand rather than
+    // restoring: only the release binding is left.
+    record_work(&db.pool, id, Some(E1), None, None).await?;
+    pplx_space_sandbox_teardown::observed_states::delete(&db.pool, id).await?;
     if !pplx_space_sandbox_store::action_stamp::stamp_started_after_start(
         &db.pool,
         id,
@@ -1057,10 +1064,6 @@ async fn a_materialized_on_demand_pod_requires_its_release_environment() -> Resu
     {
         return Err("the create didn't start".into());
     }
-    // No prior state, so the recovery materializes on demand rather than
-    // restoring: only the release binding is left.
-    record_work(&db.pool, id, Some(E1), None, None).await?;
-    pplx_space_sandbox_teardown::observed_states::delete(&db.pool, id).await?;
     // The execution the recovery tracks: generation 2, its pod running,
     // after generation 1 was replaced.
     {
@@ -1162,7 +1165,7 @@ async fn a_cross_node_redrive_successor_requires_its_checkpoint_environment() ->
             &sandbox,
             &claim,
             SandboxLifecycle::Restoring,
-            Some("source-node"),
+            (Some("source-node"), None),
             Some(URI),
             None,
             None,
@@ -1398,9 +1401,11 @@ async fn restore_shortlist_drops_fallbacks_without_the_required_environment() {
     let execution = SandboxExecutionRow {
         generation: 2,
         pod_name: "space-sbx-upgrade-shortlist-g2".to_string(),
+        pod_uid: None,
         pod_materialized: false,
         state: ActiveExecutionState::Creating,
         create_age_expired: false,
+        updated_at: time::OffsetDateTime::UNIX_EPOCH,
         activation_attempt_id: None,
         route_activation_id: None,
     };

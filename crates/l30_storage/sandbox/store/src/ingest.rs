@@ -743,7 +743,11 @@ pub async fn release_completed_activations(
                 SET activation_attempt_id = NULL,
                     activation_attempt_expires_at = NULL,
                     activation_attempt_target_state = NULL,
-                    updated_at = NOW()
+                    updated_at = GREATEST(
+                        NOW(),
+                        clock_timestamp(),
+                        execution.updated_at + INTERVAL '1 microsecond'
+                    )
                FROM locked
               WHERE execution.id = locked.execution_id
                 -- Execution-only writers can change these without the sandbox lock.

@@ -910,7 +910,10 @@ async fn without_retirement_the_sweeper_cleanup_keeps_a_restore_pod_that_came_up
     insert_execution(
         &db.pool,
         sandbox_id,
-        ExecutionSeed::running(pod_name, "late-serve-uid"),
+        ExecutionSeed {
+            place_sandbox: true,
+            ..ExecutionSeed::running(pod_name, "late-serve-uid")
+        },
     )
     .await?;
     // What the lifecycle-only revert leaves: the restore's execution still
@@ -993,7 +996,10 @@ async fn sweeper_revert_cleanup_deletes_a_restore_pod_that_bound_after_its_check
     insert_execution(
         &db.pool,
         sandbox_id,
-        ExecutionSeed::running(pod_name, "late-bind-uid"),
+        ExecutionSeed {
+            place_sandbox: true,
+            ..ExecutionSeed::running(pod_name, "late-bind-uid")
+        },
     )
     .await?;
     // What the revert leaves here: its execution retired as an abandoned
@@ -1071,5 +1077,45 @@ async fn sweeper_revert_cleanup_deletes_a_restore_pod_that_bound_after_its_check
         Some(source_uri),
         "the next wake must restore from the durable pre-restore snapshot"
     );
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn delete_execution_fenced_steps_aside_when_successor_attempt_claims_published_route()
+-> TestResult {
+    use pplx_space_sandbox_model::SandboxActivationAttemptId;
+    use pplx_space_sandbox_store::k8s_executions::activation_fence as af;
+    let db = pplx_space_db_test_fixtures::pg_test_db().await?;
+    let (sid, pn) = (SandboxId::new(), "space-sbx-fenced-create-g1");
+    insert_unplaced_k8s_sandbox(&db.pool, sid, "creating").await?;
+    insert_execution(
+        &db.pool,
+        sid,
+        ExecutionSeed::running(pn, "fenced-create-uid"),
+    )
+    .await?;
+    let att_old = SandboxActivationAttemptId::new();
+    let att_new = SandboxActivationAttemptId::new();
+    let mut tx = db.pool.begin().await?;
+    let c1 = af::claim_attempt_adopting_legacy_route(&mut *tx, sid, 1, att_old, "started", 60);
+    assert!(c1.await?.is_some());
+    let c2 = af::publish_acknowledged_legacy_route(&mut *tx, sid, 1, att_old, "fenced-create-uid");
+    assert!(c2.await?.is_some());
+    let c3 = af::claim_attempt_with_published_route(&mut *tx, sid, 1, att_new, "started", 60);
+    assert!(c3.await?.is_some());
+    tx.commit().await?;
+    let row = pplx_space_sandbox_store::get(&db.pool, sid)
+        .await?
+        .expect("seeded sandbox row");
+    let (client, log) = scripted_kube_client(move |_| {
+        let mut pod = (*sandbox_pod_on_node(pn, WORKER_NODE, 1, "Running")).clone();
+        pod.metadata.uid = Some("fenced-create-uid".to_string());
+        pod_reply(&pod)
+    });
+    let substrate = substrate_with_store_and_client(db.pool.clone(), client);
+    let f = (row.created_at, (None, None, Some(1)), Some(att_old), false);
+    assert!(!substrate.delete_execution_fenced(sid, f).await?);
+    assert!(requests_matching(&log, &Method::DELETE).is_empty());
+    assert_eq!(active_execution_count(&db.pool, sid).await?, 1);
     Ok(())
 }

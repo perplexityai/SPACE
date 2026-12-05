@@ -150,6 +150,82 @@ pub async fn finish_generation_attempt(
         > 0)
 }
 
+type DbB = Result<bool, DbError>;
+type AttKey = (SandboxId, i64, SandboxActivationAttemptId);
+type AttVal<'a> = (Option<&'a str>, Option<time::OffsetDateTime>, &'a str);
+fn trim(s: Option<&str>) -> Option<&str> {
+    s.map(str::trim).filter(|u| !u.is_empty())
+}
+/// [`finish_generation_attempt`] when `pod_uid` is blank/`NULL`, `pod_ip IS NULL`, and `updated_at == expected_updated_at`.
+pub async fn finish_unrecorded_generation_attempt(
+    ex: impl Executor<'_>,
+    id: SandboxId,
+    g: i64,
+    att: SandboxActivationAttemptId,
+    ts: time::OffsetDateTime,
+    state: &str,
+) -> Result<bool, DbError> {
+    finish_att(ex, (id, g, att), (None, Some(ts), state)).await
+}
+/// [`finish_generation_attempt`] fenced on `expected_pod_uid` (or unrecorded at `expected_unrecorded_updated_at`).
+pub async fn finish_generation_attempt_and_pod_uid(
+    ex: impl Executor<'_>,
+    id: SandboxId,
+    g: i64,
+    att: SandboxActivationAttemptId,
+    uid: &str,
+    ts: Option<time::OffsetDateTime>,
+    state: &str,
+) -> Result<bool, DbError> {
+    let Some(u) = trim(Some(uid)) else {
+        return Ok(false);
+    };
+    finish_att(ex, (id, g, att), (Some(u), ts, state)).await
+}
+async fn finish_att(e: impl Executor<'_>, (id, g, a): AttKey, (u, t, s): AttVal<'_>) -> DbB {
+    let q = sql!(
+        "UPDATE sandbox_k8s_executions SET active = FALSE, state = $1, pod_ip = NULL, terminated_at = COALESCE(terminated_at, NOW()), updated_at = GREATEST(NOW(), clock_timestamp(), updated_at + INTERVAL '1 microsecond') WHERE sandbox_id = $2 AND active AND generation = $3 AND activation_attempt_id = $4 AND (($5::TEXT IS NOT NULL AND NULLIF(BTRIM(pod_uid, E' \t\n\r\x0b\x0c'), '') = $5::TEXT) OR (NULLIF(BTRIM(pod_uid, E' \t\n\r\x0b\x0c'), '') IS NULL AND pod_ip IS NULL AND $6::TIMESTAMPTZ IS NOT NULL AND updated_at = $6))"
+    );
+    let q = sqlx::query(q).bind(s).bind(id).bind(g);
+    let q = q.bind(a).bind(u).bind(t);
+    Ok(q.execute(e.into_sqlx()).await?.rows_affected() > 0)
+}
+/// [`finish_generation`] for explicit teardown (`Delete`/`Retire`) fenced by `(expected_pod_uid, expected_pod_ip, expected_updated_at)`.
+pub async fn finish_generation_pod_uid(
+    ex: impl Executor<'_>,
+    id: SandboxId,
+    g: i64,
+    exp_uid: Option<&str>,
+    exp_ip: Option<&str>,
+    exp_ts: Option<time::OffsetDateTime>,
+    state: &str,
+) -> Result<bool, DbError> {
+    let u = sql!(
+        "UPDATE sandbox_k8s_executions SET active = FALSE, state = $1, pod_ip = NULL, terminated_at = COALESCE(terminated_at, NOW()), updated_at = GREATEST(NOW(), clock_timestamp(), updated_at + INTERVAL '1 microsecond') WHERE sandbox_id = $2 AND active AND generation = $3 AND NULLIF(BTRIM(pod_uid, E' \t\n\r\x0b\x0c'), '') IS NOT DISTINCT FROM $4::TEXT AND pod_ip IS NOT DISTINCT FROM $5::INET AND (($6::TIMESTAMPTZ IS NULL AND ($4::TEXT IS NOT NULL OR (pod_ip IS NULL AND state IN ('suspended', 'recovery_failed')))) OR ($6::TIMESTAMPTZ IS NOT NULL AND updated_at = $6)) AND ($4::TEXT IS NOT NULL OR pod_ip IS NULL OR state NOT IN ('creating', 'recovering'))"
+    );
+    let q = sqlx::query(u).bind(state).bind(id).bind(g);
+    let q = q.bind(trim(exp_uid)).bind(trim(exp_ip)).bind(exp_ts);
+    Ok(q.execute(ex.into_sqlx()).await?.rows_affected() > 0)
+}
+/// [`finish_generation`] for passive missing-pod observations fenced by `expected_pod_uid` and `creating_claim_ttl`.
+pub async fn finish_missing_pod_generation_pod_uid(
+    ex: impl Executor<'_>,
+    id: SandboxId,
+    g: i64,
+    exp_uid: Option<&str>,
+    exp_ts: Option<time::OffsetDateTime>,
+    ttl: std::time::Duration,
+    state: &str,
+) -> Result<bool, DbError> {
+    let ttl = ttl.as_secs_f64().min(f64::from(i32::MAX));
+    let u = sql!(
+        "UPDATE sandbox_k8s_executions SET active = FALSE, state = $1, pod_ip = NULL, terminated_at = COALESCE(terminated_at, NOW()), updated_at = GREATEST(NOW(), clock_timestamp(), updated_at + INTERVAL '1 microsecond') WHERE sandbox_id = $2 AND active AND generation = $3 AND state NOT IN ('suspended', 'recovery_failed', 'recovering') AND NULLIF(BTRIM(pod_uid, E' \t\n\r\x0b\x0c'), '') IS NOT DISTINCT FROM $4::TEXT AND ($5::TIMESTAMPTZ IS NULL OR updated_at = $5) AND ($4::TEXT IS NOT NULL OR state <> 'creating' OR updated_at <= GREATEST(NOW(), clock_timestamp()) - make_interval(secs => $6))"
+    );
+    let q = sqlx::query(u).bind(state).bind(id).bind(g);
+    let q = q.bind(trim(exp_uid)).bind(exp_ts).bind(ttl);
+    Ok(q.execute(ex.into_sqlx()).await?.rows_affected() > 0)
+}
+
 /// Retire `sandbox_id`'s active execution at `generation` as `replaced`
 /// while it is still an unmaterialized `creating` claim (no pod UID or IP)
 /// held by `activation_attempt_id` (`None` matches an execution holding

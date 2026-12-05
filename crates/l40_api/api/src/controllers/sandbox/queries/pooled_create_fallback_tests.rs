@@ -131,4 +131,29 @@ fn a_pooled_create_answers_retryable_only_when_its_claim_was_released() {
         StatusCode::NOT_FOUND,
         "demotion must only strip a retryable disposition, not rewrite a status"
     );
+    let (d2, s503, s500) = (
+        Duration::from_secs(2),
+        StatusCode::SERVICE_UNAVAILABLE,
+        StatusCode::INTERNAL_SERVER_ERROR,
+    );
+    let e_unavail = ControllerError::service_unavailable("unavailable").with_retry_after(d2);
+    let e_shed = ControllerError::rate_limited("shed").with_retry_after_header(d2);
+    let e_lock = ControllerError::lock_contention();
+    for (err, ok) in [
+        (e_unavail, s503),
+        (e_shed, StatusCode::TOO_MANY_REQUESTS),
+        (e_lock, s503),
+    ] {
+        let rem = post_rollback_controller_error(err.clone(), true);
+        let ret = post_rollback_controller_error(err, false);
+        assert!(
+            rem.status() == ok && rem.retry_after().is_none() && rem.retry_after_header().is_none()
+        );
+        assert!(ret.status() == s500 && !ret.is_lock_contention());
+        assert!(ret.retry_after().is_none() && ret.retry_after_header().is_none());
+    }
+    let cf = post_rollback_controller_error(ControllerError::conflict("conflict"), false);
+    assert_eq!(cf.status(), StatusCode::CONFLICT);
+    macro_rules! step { [$($t:tt)*] => {{ $($t)* }}; }
+    step![macro_rules! msg { [$($v:ident)*] => { [$($v { message: String::new() }),*] }; } macro_rules! adm { [$($k:ident : $c:expr => $s:ident)*] => { [$((AdmissionRejected { message: String::new(), retry_after: Some(Duration::from_secs(3)), kind: K::$k, live_cap: $c }, S::$s)),*] }; } macro_rules! oth { [$($v:ident : $($f:ident = $e:expr),+);+] => { [$($v { message: String::new(), $($f: $e),+ }),+] }; } use {crate::controllers::substrate::ActivationRejectionKind as K, StatusCode as S, SubstrateError::*}; let (att, s500, s503, pre, con, s501, f) = (pplx_space_sandbox_model::SandboxActivationAttemptId::new(), S::INTERNAL_SERVER_ERROR, S::SERVICE_UNAVAILABLE, S::PRECONDITION_FAILED, S::CONFLICT, S::NOT_IMPLEMENTED, on_demand_create_terminal_error); let (cases, no_h) = (|| msg![Unavailable KubeApiUnavailable SandboxNoPod Unschedulable RestoreUploadSettling RestoreSourcePending SuspendInFlight NodeDeleteNotAdmitted Cancelled LockContention].into_iter().chain(oth![Timeout: phase = None; NodeSealed: orphaned = false; NodeSealed: orphaned = true; RestoreInFlight: lease_remaining = Some(Duration::from_secs(2)); ActivationInFlight: lease_remaining = Duration::from_secs(1), same_target = false, owner_attempt_id = att]).map(|e| (e, s503)).chain(adm![NoFreeSlot:false=>SERVICE_UNAVAILABLE UnscheduledPodBacklog:false=>SERVICE_UNAVAILABLE RateLimited:false=>TOO_MANY_REQUESTS EmptyCluster:false=>TOO_MANY_REQUESTS LiveCap:true=>TOO_MANY_REQUESTS]), |e: &ControllerError| (e.retry_after(), e.retry_after_header(), e.retry_after_cause()) == (None, None, None)); for ((e_rem, exp), (e_ret, _)) in cases().zip(cases()) { let (rem, ret) = (f(e_rem, true), f(e_ret, false)); assert!(rem.status() == exp && no_h(&rem) && ret.status() == s500 && no_h(&ret) && !(ret.is_lock_contention() || ret.is_cluster_admission_rejection() || ret.is_live_cap_refusal())); } for (det, exp) in msg![NotFound InvalidRequest FailedPrecondition RestoreContextUnavailable Failed Conflict RetainedFilesystemOnlyCopy NodeTombstoned EvacuationClaimLost Unsupported].into_iter().zip([S::NOT_FOUND, S::BAD_REQUEST, pre, pre, s500, con, con, con, con, s501]) { let out = f(det, false); assert!(out.status() == exp && no_h(&out)); }]
 }

@@ -54,7 +54,10 @@ async fn suspend_keeps_a_wake_that_claimed_after_the_suspend_committed() -> Test
         return Err("the suspending row takes the artifact pin".into());
     }
     insert_running_k8s_execution(pool, sandbox_id, 1, POD_NAME, POD_UID, None, true).await?;
-    if compare_and_set_active_state(pool, sandbox_id, 1, "suspended", "running").await? != 1 {
+    if compare_and_set_active_state(pool, sandbox_id, 1, "suspended", "running")
+        .await?
+        .is_none()
+    {
         return Err("the seeded execution is not running".into());
     }
     sqlx::query(sql!(

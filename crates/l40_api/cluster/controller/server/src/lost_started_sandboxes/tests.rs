@@ -1175,7 +1175,7 @@ mod postgres_backed {
                 node,
             )
             .await?;
-            if !cleared {
+            if cleared.is_none() {
                 return Err("the absent pod matched no execution".into());
             }
         }

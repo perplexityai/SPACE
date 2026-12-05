@@ -87,6 +87,7 @@ async fn restoring_with_pod(
     let pod_name = format!("space-sbx-{}-g1", sandbox_id.as_uuid().simple());
     let seed = ExecutionSeed {
         pod_ip: Some(POD_IP),
+        place_sandbox: true,
         ..ExecutionSeed::running(&pod_name, POD_UID)
     };
     let seed = match pod {
@@ -181,8 +182,9 @@ async fn evacuation_restoring_row(pool: &PgPool, sandbox_id: SandboxId) -> TestR
     if !draining {
         return Err("no node to drain".into());
     }
-    insert_unplaced_k8s_sandbox(pool, sandbox_id, "started").await?;
+    insert_unplaced_k8s_sandbox(pool, sandbox_id, "creating").await?;
     create::record_created_placement(pool, sandbox_id, node_id).await?;
+    super::super::tests::stamp_test_sandbox_lifecycle(pool, sandbox_id, "started").await?;
     if !drain::claim_evacuation_suspend(pool, sandbox_id, node_id, SandboxLifecycle::Started)
         .await?
     {

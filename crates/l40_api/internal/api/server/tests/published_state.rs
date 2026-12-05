@@ -716,7 +716,7 @@ async fn claim_legacy_resident_attempt(
     )
     .await?;
     tx.commit().await?;
-    if claimed != Some(attempt) {
+    if claimed.map(|(id, _)| id) != Some(attempt) {
         return Err(format!("attempt {attempt} did not claim sandbox {sandbox_id}").into());
     }
     Ok(())
@@ -744,7 +744,7 @@ async fn claim_published_route_attempt(
     )
     .await?;
     tx.commit().await?;
-    if claimed != Some(attempt) {
+    if claimed.map(|(id, _)| id) != Some(attempt) {
         return Err(format!("attempt {attempt} did not claim sandbox {sandbox_id}").into());
     }
     Ok(())
@@ -4525,7 +4525,7 @@ async fn activation_completion_receipt_converges_and_releases_only_its_attempt()
     )
     .await?;
     tx.commit().await?;
-    if claimed != Some(attempt_b) {
+    if claimed.map(|(id, _)| id) != Some(attempt_b) {
         return Err(format!("attempt {attempt_b} did not claim sandbox {sandbox_id}").into());
     }
     let mut tx = Db::from(db.pool.clone()).begin().await?;

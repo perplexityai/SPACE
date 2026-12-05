@@ -319,9 +319,11 @@ enum PodAfterFailure {
     Absent,
 }
 
+macro_rules! step { [$($t:tt)*] => {{ $($t)* }}; }
 #[derive(Debug, Clone, Copy)]
 enum CleanupDelete {
     Accepted,
+    SupersededUid,
     Rejected,
 }
 
@@ -439,6 +441,12 @@ impl ApiserverState {
     CleanupDelete::Accepted,
     ExpectedEnd::TornDown(ExpectedError::LockContention)
 )]
+#[case::contention_with_superseded_uid_cleanup_stays_retryable(
+    ReadinessFailure::LockContention,
+    PodAfterFailure::ScheduledReachable,
+    CleanupDelete::SupersededUid,
+    ExpectedEnd::TornDown(ExpectedError::LockContention)
+)]
 #[case::contention_with_rejected_cleanup_is_demoted(
     ReadinessFailure::LockContention,
     PodAfterFailure::ScheduledReachable,
@@ -550,6 +558,9 @@ async fn create_readiness_failure_keeps_or_releases_only_what_its_arm_owns(
                     state.release_table_lock().await;
                     match cleanup_delete {
                         CleanupDelete::Accepted => kube_status(StatusCode::OK, "Success"),
+                        CleanupDelete::SupersededUid => {
+                            step![pplx_space_sandbox_store::k8s_executions::materialize::record_pod_metadata(&lock_pool, sandbox_id, 1, Some("successor-uid"), Some("10.0.0.55")).await.unwrap(); kube_status(StatusCode::CONFLICT, "Conflict")]
+                        }
                         CleanupDelete::Rejected => {
                             kube_status(StatusCode::INTERNAL_SERVER_ERROR, "InternalError")
                         }
@@ -678,7 +689,7 @@ async fn create_readiness_failure_keeps_or_releases_only_what_its_arm_owns(
                 panic!("expected one pod delete, got {deletes:?}");
             };
             assert_eq!(delete.path, pod_path(&pod_name));
-            assert_eq!(active, 0, "the execution must be retired");
+            step![assert_eq!(delete.body.as_ref().and_then(|b| b["preconditions"]["uid"].as_str()), Some(&*format!("{pod_name}-uid"))); if matches!(cleanup_delete, CleanupDelete::SupersededUid) { assert_eq!((active, execution_row(&db.pool, sandbox_id, 1).await?.2.as_deref()), (1, Some("successor-uid"))); } else { assert_eq!(active, 0, "the execution must be retired"); }];
             assert_eq!(
                 substrate.cancel_tracker.current_count(),
                 0,
@@ -704,6 +715,11 @@ async fn create_readiness_failure_keeps_or_releases_only_what_its_arm_owns(
         }
     }
     Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn create_execution_ignores_mismatched_uid_on_post_create_placement_lookup() -> TestResult {
+    step![if !pplx_space_node_api_sim::enter_sim_worker_process_with_owned_token_files() { return Ok(()); } let (db, sid, worker) = (pplx_space_db_test_fixtures::pg_test_db().await?, SandboxId::new(), start_scripted_worker(ScriptedWorkerConfig::new([])).await?); insert_unplaced_k8s_sandbox(&db.pool, sid, "creating").await?; let (seen, gets, sup_gets) = (Arc::new(Mutex::new(None::<String>)), Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0))); let (seen2, gets2, sup2) = (Arc::clone(&seen), Arc::clone(&gets), Arc::clone(&sup_gets)); let (client, _) = scripted_kube_client(move |req| { let p = seen2.lock().unwrap().clone(); match req.method { Method::POST if req.path == PODS_PATH => { let n = requested_pod_name(req); *seen2.lock().unwrap() = Some(n.clone()); pod_reply(&running_pod(&n, sid, None)) } Method::GET if p.as_deref().map(pod_path).as_ref() == Some(&req.path) => { let pn = p.unwrap(); let pod = if gets2.fetch_add(1, Ordering::SeqCst) == 0 { running_pod(&pn, sid, Some(WORKER_NODE)) } else { sup2.fetch_add(1, Ordering::SeqCst); let mut sp = running_pod(&pn, sid, Some("worker-other")); sp.metadata.uid = Some("superseded-uid".into()); sp }; pod_reply(&pod) } _ => kube_status(StatusCode::BAD_REQUEST, "BadRequest") } }); let mut other_node = worker_node(); other_node.metadata.name = Some("worker-other".into()); other_node.metadata.uid = Some("worker-other-uid".into()); let pn0 = super::super::store::K8sStore::execution_pod_name(sid, 1); let mut stale = running_pod(&pn0, sid, Some("worker-other")); stale.metadata.uid = Some("stale-cache-uid".into()); let (mut sub, (pod_store, _, _), inputs) = (substrate_with_inventory_caches_and_pool(Vec::new(), vec![worker_node(), other_node], db.pool.clone()), super::super::sandbox_pod_view::seeded_sandbox_pod_cache([stale]), CreateInputs::new()); sub.k8s.client = client; sub.k8s.sandbox_proxy_port = worker.port; sub.budgets = test_create_budgets(sub.budgets); sub.pod_store = pod_store; sub.pod_reflector_ready.mark_ready(); assert_eq!(sub.lookup_sandbox_pod(&pn0).and_then(|p| p.uid().map(str::to_owned)).as_deref(), Some("stale-cache-uid")); let (out, db_node) = (sub.create_execution(inputs.create_request(sid, &inputs.template_ref())).await?, pplx_space_sandbox_store::get(&db.pool, sid).await?.unwrap().active_node_id); assert_eq!((out.active_node_id, db_node, gets.load(Ordering::SeqCst), sup_gets.load(Ordering::SeqCst)), (None, Some(worker_node_id()), 2, 1)); Ok(())]
 }
 
 mod node_refusal;

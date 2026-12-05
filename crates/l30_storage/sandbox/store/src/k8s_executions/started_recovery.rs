@@ -34,7 +34,8 @@ pub async fn claim(
 ) -> Result<Option<i64>, DbError> {
     Ok(sqlx::query_scalar::<_, i64>(sql!(
         "UPDATE sandbox_k8s_executions
-             SET state = 'recovering', updated_at = NOW()
+             SET state = 'recovering',
+                 updated_at = GREATEST(NOW(), clock_timestamp(), updated_at + INTERVAL '1 microsecond')
              WHERE sandbox_id = $1 AND generation = $2 AND active
                AND (
                  ($3 AND state = 'creating')
@@ -123,10 +124,10 @@ pub async fn hand_off_to_successor(
                     route_activation_id = $3,
                     activation_attempt_expires_at = CASE
                         WHEN $3::UUID IS NULL THEN NULL
-                        ELSE NOW() + make_interval(secs => $5)
+                        ELSE GREATEST(NOW(), clock_timestamp()) + make_interval(secs => $5)
                     END,
                     activation_attempt_target_state = $4,
-                    updated_at = NOW()
+                    updated_at = GREATEST(NOW(), clock_timestamp(), updated_at + INTERVAL '1 microsecond')
               WHERE sandbox_id = $1
                 AND generation = $2
                 AND active
@@ -155,7 +156,8 @@ pub async fn complete(
 ) -> Result<u64, DbError> {
     Ok(sqlx::query(sql!(
         "UPDATE sandbox_k8s_executions
-             SET state = $3, updated_at = NOW()
+             SET state = $3,
+                 updated_at = GREATEST(NOW(), clock_timestamp(), updated_at + INTERVAL '1 microsecond')
              WHERE sandbox_id = $1 AND generation >= $2 AND active AND state = $4"
     ))
     .bind(sandbox_id)
@@ -187,7 +189,7 @@ pub async fn fail(
                  activation_attempt_id = NULL,
                  activation_attempt_expires_at = NULL,
                  activation_attempt_target_state = NULL,
-                 updated_at = NOW()
+                 updated_at = GREATEST(NOW(), clock_timestamp(), updated_at + INTERVAL '1 microsecond')
              WHERE sandbox_id = $1
                AND active
                AND state = $4

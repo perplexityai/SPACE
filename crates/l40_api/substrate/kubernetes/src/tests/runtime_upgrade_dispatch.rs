@@ -146,7 +146,7 @@ async fn suspended_subject(
         Suspended::ByUser => "suspended",
         Suspended::ByEvacuation => "paused",
     };
-    insert_unplaced_k8s_sandbox(pool, sandbox_id, initial_lifecycle).await?;
+    insert_unplaced_k8s_sandbox(pool, sandbox_id, "creating").await?;
     // The worker the execution names, registered as node sync registers it.
     let mut node_tx = pool.begin().await?;
     let registered = pplx_space_node_registration_store::register_k8s_node(
@@ -169,6 +169,7 @@ async fn suspended_subject(
     }
     node_tx.commit().await?;
     pplx_space_sandbox_store::create::record_created_placement(pool, sandbox_id, node_id).await?;
+    super::stamp_test_sandbox_lifecycle(pool, sandbox_id, initial_lifecycle).await?;
     let mut tx = pool.begin().await?;
     pplx_space_sandbox_store::k8s_executions::pool_claim::insert_first_generation(
         &mut *tx,
@@ -1678,7 +1679,7 @@ async fn a_redrive_failing_after_its_upgrade_successor_was_sent_keeps_it(
         &sandbox,
         &claim,
         SandboxLifecycle::Restoring,
-        Some("node-a"),
+        (Some("node-a"), claim.row.pod_uid.as_deref()),
         None,
         None,
         None,

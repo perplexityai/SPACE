@@ -50,7 +50,7 @@ use delete::{K8S_THROTTLE_RETRY_ATTEMPTS, lingering_sandbox_pod_names};
 use ensure_pod::restore_placement_sample;
 #[cfg(test)]
 use ensure_pod::runtime_upgrade_stale_reason;
-pub(super) use read::{PodGetFailure, ReadinessFallback};
+pub(super) use read::{PodGetFailure, ReadinessFallback, ResolutionGetKind};
 #[cfg(test)]
 use read::{
     succeeded_pod_publication_grace_remaining, terminal_cleanup_phase_after_uncached_check,
@@ -533,8 +533,9 @@ pub(super) struct EvacuationContext<'a> {
 /// Identity of a pod that proves the active execution routable: the values to
 /// hydrate onto the execution row.
 struct RoutablePodIdentity {
-    pod_uid: Option<String>,
+    pod_uid: String,
     pod_ip: String,
+    node_name: String,
 }
 
 struct StartedRecoveryPodReplacement<'a> {

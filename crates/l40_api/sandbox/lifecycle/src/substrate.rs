@@ -118,6 +118,9 @@ enum Inner {
     Kubernetes(Box<kubernetes::KubernetesSubstrate>),
 }
 
+type RbF = pplx_space_sandbox_store::create::CreateRollbackFence;
+type SubRes<T> = Result<T, SubstrateError>;
+
 impl Substrate {
     /// The environment placement gate's mode
     /// (`SPACE_ENVIRONMENT_PLACEMENT_GATE`), for placement outside the
@@ -362,6 +365,19 @@ impl Substrate {
             }
             #[cfg(feature = "kubernetes")]
             Inner::Kubernetes(_) => Ok(()),
+        }
+    }
+
+    pub async fn delete_created_exec(
+        &self,
+        id: SandboxId,
+        f: RbF,
+        claimed: &std::sync::atomic::AtomicBool,
+    ) -> SubRes<bool> {
+        match &self.inner {
+            Inner::Direct(s) => s.delete_execution_fenced(id, f, claimed).await,
+            #[cfg(feature = "kubernetes")]
+            Inner::Kubernetes(s) => s.delete_execution_fenced(id, f).await,
         }
     }
 

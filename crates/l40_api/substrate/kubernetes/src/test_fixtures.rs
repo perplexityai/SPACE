@@ -2002,6 +2002,7 @@ pub mod adapter_characterization_tests {
         pub pod_ip: Option<&'a str>,
         pub k8s_node_name: Option<&'a str>,
         pub state: &'a str,
+        pub place_sandbox: bool,
     }
 
     impl<'a> ExecutionSeed<'a> {
@@ -2013,6 +2014,7 @@ pub mod adapter_characterization_tests {
                 pod_ip: Some(UNDIALED_POD_IP),
                 k8s_node_name: Some(WORKER_NODE),
                 state: "running",
+                place_sandbox: false,
             }
         }
     }
@@ -2053,7 +2055,7 @@ pub mod adapter_characterization_tests {
                 "creating",
             )
             .await?
-                != 1
+            .is_none()
         {
             return Err("no creating claim to mark recovering".into());
         }
@@ -2069,10 +2071,41 @@ pub mod adapter_characterization_tests {
         {
             return Err("no execution to record the pod on".into());
         }
-        if let Some(node_name) = seed.k8s_node_name
-            && !materialize::record_node_name(&db, sandbox_id, node_name).await?
-        {
-            return Err("no active execution to record the node on".into());
+        if let Some(node_name) = seed.k8s_node_name {
+            if !materialize::record_node_name(&db, sandbox_id, node_name).await? {
+                return Err("no active execution to record the node on".into());
+            }
+            if seed.place_sandbox
+                && seed.state != "suspended"
+                && pplx_space_sandbox_store::get(&db, sandbox_id)
+                    .await?
+                    .is_some_and(|s| s.active_node_id.is_none())
+            {
+                use pplx_space_node_registration_store::{K8sNodeRegistration, register_k8s_node};
+                let node_id = space_k8s_node_id(node_name, "worker");
+                let node_uid = format!("{node_name}-uid");
+                let mut tx = db.begin().await?;
+                register_k8s_node(
+                    &mut tx,
+                    K8sNodeRegistration {
+                        node_id,
+                        name: node_name,
+                        uid: &node_uid,
+                        role: pplx_space_node_model::NodeRole::Worker,
+                        address: seed.pod_ip,
+                        state: "registered",
+                        manage_state: false,
+                        instance_id: None,
+                    },
+                    |_| {},
+                )
+                .await?;
+                pplx_space_sandbox_store::wake::record_pod_node_placement(
+                    &mut tx, sandbox_id, node_id,
+                )
+                .await?;
+                tx.commit().await?;
+            }
         }
         if seed.state == "suspended" {
             let pod_uid = seed.pod_uid.ok_or("a committed suspend tracks a pod")?;

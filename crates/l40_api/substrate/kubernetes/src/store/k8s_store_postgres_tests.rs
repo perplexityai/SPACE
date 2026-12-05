@@ -4713,7 +4713,7 @@ async fn activation_attempt_assignment_is_monotonic_after_lease_expiry(
     )
     .await?;
     claim_b.commit().await?;
-    if claimed != Some(attempt_b.as_uuid()) {
+    if claimed.map(|(u, _)| u) != Some(attempt_b.as_uuid()) {
         return Err("attempt B did not claim the fence".into());
     }
     aged::activation_attempt_lapsed_a_second_ago(&fixture.pool, sandbox_id).await?;
@@ -4825,7 +4825,7 @@ async fn activation_attempt_assignment_adopts_route_less_legacy_resident_after_a
     )
     .await?;
     adoption.commit().await?;
-    if adopted != Some(legacy_owner.as_uuid()) {
+    if adopted.map(|(u, _)| u) != Some(legacy_owner.as_uuid()) {
         return Err("the legacy owner did not adopt the resident".into());
     }
     aged::activation_attempt_lapsed_a_second_ago(&fixture.pool, sandbox_id).await?;

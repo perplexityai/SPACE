@@ -326,15 +326,16 @@ fn access_idle_deadline_request(
 }
 
 /// Retry admission for this elapsed-time window, even when failures are immediate.
+type OptRbFence = Option<super::queries::RbFence>;
 const ROLLBACK_NODE_DELETE_RETRY_WINDOW: Duration = Duration::from_secs(144);
 
 /// Space unconfirmed admission retries from 250 ms up to 5 s apart. The deadline
 /// bounds starting retries, not an in-flight destructive teardown: cancelling
 /// that call could leak a backing instance, especially on the Direct substrate.
-async fn rollback_node_delete<F, Fut>(mut delete: F) -> Result<(), SubstrateError>
+async fn rollback_node_delete<T, F, Fut>(mut delete: F) -> Result<T, SubstrateError>
 where
     F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = Result<(), SubstrateError>>,
+    Fut: std::future::Future<Output = Result<T, SubstrateError>>,
 {
     let deadline = tokio::time::Instant::now() + ROLLBACK_NODE_DELETE_RETRY_WINDOW;
     let mut backoff = Duration::from_millis(250);
@@ -894,17 +895,35 @@ impl super::lifecycle_controller::LifecycleController {
         }))
     }
 
+    #[cfg(all(test, feature = "kubernetes"))]
     pub(super) async fn rollback_created_sandbox(&self, db: &Db, sandbox_id: SandboxId) {
+        let _ = self.rollback_fenced(db, sandbox_id, None).await;
+    }
+
+    pub(super) async fn rollback_fenced(
+        &self,
+        db: &Db,
+        sandbox_id: SandboxId,
+        fence: OptRbFence,
+    ) -> bool {
+        use sandbox_store::create as c;
         // Keep teardown request-owned until admission succeeds or its retry
         // window ends. Each in-flight call keeps its substrate-specific bounds;
         // durable ownership after exhausted rollback is a separate obligation.
-        let teardown = self.live_teardown(sandbox_id).await;
-        let result = rollback_node_delete(|| self.substrate.delete_execution(sandbox_id)).await;
-        // Only a confirmed teardown, or an absent sandbox, uncounts it.
-        // Otherwise its pending live-cap member stays to lapse.
-        if matches!(result, Ok(()) | Err(SubstrateError::NotFound { .. })) {
-            self.forget_live_sandbox(teardown).await;
+        let (teardown, sub) = (self.live_teardown(sandbox_id).await, &self.substrate);
+        let claimed = std::sync::atomic::AtomicBool::new(false);
+        let result = rollback_node_delete(|| async {
+            match fence {
+                None => sub.delete_execution(sandbox_id).await.map(|()| true),
+                Some(f) => sub.delete_created_exec(sandbox_id, f, &claimed).await,
+            }
+        })
+        .await;
+        let claimed = claimed.into_inner();
+        if matches!(result, Ok(false)) {
+            return false;
         }
+        let substrate_removed = matches!(result, Ok(true) | Err(SubstrateError::NotFound { .. }));
         if let Err(err) = result {
             tracing::warn!(
                 sandbox_id = %sandbox_id,
@@ -912,38 +931,59 @@ impl super::lifecycle_controller::LifecycleController {
                 "failed to delete substrate backing instance during create rollback"
             );
         }
+        // Only a confirmed teardown, or an absent sandbox, uncounts it.
+        if substrate_removed {
+            self.forget_live_sandbox(teardown).await;
+        } else if !claimed {
+            // Leave an active execution row for reconciliation to retire.
+            return false;
+        }
         let cleanup_refs = sandbox_reconcile_cleanup_refs(sandbox_id);
-        match db.begin().await {
-            Ok(mut tx) => {
-                let result = async {
-                    delete_reconcile_state_for_elements(&mut tx, &cleanup_refs).await?;
-                    sandbox_store::create::delete_failed_create(&mut tx, sandbox_id).await?;
-                    tx.commit().await
+        let result: Result<bool, sandbox_store::SandboxStoreError> = async {
+            let mut tx = db.begin().await?;
+            let ok = match fence {
+                None => (c::delete_failed_create(&mut tx, sandbox_id).await?, true).1,
+                Some(f) => {
+                    c::delete_failed_create_if_owned_or_claimed(&mut tx, sandbox_id, f, claimed)
+                        .await?
                 }
-                .await;
-                if let Err(err) = result {
-                    tracing::warn!(
-                        sandbox_id = %sandbox_id,
-                        error = %err,
-                        "failed to clean sandbox reconcile state during create rollback"
-                    );
-                }
-            }
+            };
+            let row_gone = if ok {
+                delete_reconcile_state_for_elements(&mut tx, &cleanup_refs).await?;
+                true
+            } else {
+                pplx_space_sandbox_store::get(&mut tx, sandbox_id)
+                    .await?
+                    .is_none()
+            };
+            tx.commit().await?;
+            Ok(row_gone)
+        }
+        .await;
+        match result {
+            Ok(row_gone) => substrate_removed && row_gone,
             Err(err) => {
                 tracing::warn!(
                     sandbox_id = %sandbox_id,
                     error = %err,
-                    "failed to begin sandbox create rollback cleanup transaction"
+                    "failed to clean sandbox reconcile state during create rollback"
                 );
-                if let Err(delete_err) =
-                    sandbox_store::create::delete_failed_create(db, sandbox_id).await
+                if claimed
+                    && let Err(restore_err) =
+                        sandbox_store::delete::restore_lifecycle_from_deleting(
+                            db,
+                            sandbox_id,
+                            pplx_space_sandbox_model::SandboxLifecycle::Failed,
+                        )
+                        .await
                 {
                     tracing::warn!(
                         sandbox_id = %sandbox_id,
-                        error = %delete_err,
-                        "best-effort sandbox row cleanup failed after rollback transaction begin failure"
+                        error = %restore_err,
+                        "failed to restore sandbox lifecycle to Failed after create rollback cleanup failed"
                     );
                 }
+                false
             }
         }
     }

@@ -122,6 +122,51 @@ async fn hydrate_restored_execution_copies_only_the_apiservers_verified_pod(
         (state.as_str(), pod_uid.as_deref(), pod_ip.as_deref()),
         expected_row
     );
+    let row = pplx_space_sandbox_store::get(&db.pool, sandbox_id)
+        .await?
+        .unwrap();
+    assert!(row.active_node_id.is_none());
+    if matches!(apiserver, HydrationPod::Matching) && initial_state == "creating" {
+        let (rep, rpod) = (SandboxId::new(), "space-sbx-rep-g2");
+        insert_unplaced_k8s_sandbox(&db.pool, rep, "restoring").await?;
+        let seed = ExecutionSeed {
+            generation: 2,
+            pod_uid: Some("prior-uid"),
+            pod_ip: None,
+            k8s_node_name: Some("prior-worker"),
+            state: "created",
+            ..ExecutionSeed::running(rpod, "unused")
+        };
+        insert_execution(&db.pool, rep, seed).await?;
+        let p = sandbox_pod(rpod, "hydrate-uid", rep, 2, "Running", Some("192.0.2.9"));
+        let (rc, _) = scripted_kube_client(move |_| pod_reply(&p));
+        let sub = substrate_with_store_and_client(db.pool.clone(), rc);
+        let out = sub
+            .hydrate_restored_execution(rep, Duration::from_secs(5))
+            .await?;
+        assert_eq!(out, ExecutionHydrationOutcome::Hydrated);
+        let er = debug_reads::executions(&db.pool, rep)
+            .await?
+            .into_iter()
+            .find(|e| e.generation == 2)
+            .unwrap();
+        let u = er.pod_uid.as_ref().map(PodUid::as_str);
+        let got = (
+            er.state.as_str(),
+            u,
+            er.pod_ip.as_deref(),
+            er.k8s_node_name.as_deref(),
+        );
+        assert_eq!(
+            got,
+            (
+                "running",
+                Some("hydrate-uid"),
+                Some("192.0.2.9"),
+                Some(WORKER_NODE)
+            )
+        );
+    }
     Ok(())
 }
 
@@ -537,11 +582,14 @@ async fn suspend_execution_commits_the_durable_artifact_before_retiring_the_pod(
     let sandbox_id = SandboxId::new();
     let pod_name = "space-sbx-node-suspend-g1";
     let node_artifact = LocalArtifactId::new();
-    insert_unplaced_k8s_sandbox(&db.pool, sandbox_id, "started").await?;
+    insert_unplaced_k8s_sandbox(&db.pool, sandbox_id, "creating").await?;
     insert_execution(
         &db.pool,
         sandbox_id,
-        ExecutionSeed::running(pod_name, "node-suspend-uid"),
+        ExecutionSeed {
+            place_sandbox: true,
+            ..ExecutionSeed::running(pod_name, "node-suspend-uid")
+        },
     )
     .await?;
     let node_id = match answer {
@@ -550,6 +598,7 @@ async fn suspend_execution_commits_the_durable_artifact_before_retiring_the_pod(
         }
         NodeSuspendAnswer::Durable | NodeSuspendAnswer::DeletedWithoutEvidence => None,
     };
+    super::super::tests::stamp_test_sandbox_lifecycle(&db.pool, sandbox_id, "started").await?;
     let suspend_reply = match answer {
         NodeSuspendAnswer::Durable => sbx::PrepareTeardownSuspendResponse {
             outcome: sbx::TeardownSuspendOutcome::Durable as i32,
@@ -668,7 +717,10 @@ async fn suspend_execution_keeps_the_pod_when_the_node_refuses() -> TestResult {
     insert_execution(
         &db.pool,
         sandbox_id,
-        ExecutionSeed::running(pod_name, "node-refuses-uid"),
+        ExecutionSeed {
+            place_sandbox: true,
+            ..ExecutionSeed::running(pod_name, "node-refuses-uid")
+        },
     )
     .await?;
     let worker = start_scripted_worker(ScriptedWorkerConfig::new([(
@@ -734,7 +786,10 @@ async fn suspend_execution_polls_the_node_within_its_durability_budget(
     insert_execution(
         &db.pool,
         sandbox_id,
-        ExecutionSeed::running(pod_name, "suspend-budget-uid"),
+        ExecutionSeed {
+            place_sandbox: true,
+            ..ExecutionSeed::running(pod_name, "suspend-budget-uid")
+        },
     )
     .await?;
     let pending = ScriptedReply::message(&sbx::PrepareTeardownSuspendResponse {
