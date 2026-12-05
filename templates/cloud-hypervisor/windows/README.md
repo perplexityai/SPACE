@@ -13,10 +13,8 @@ the durable cleanup job before forcing cleanup. Stop completion records the
 observed outcome in the existing sandbox event stream.
 
 This is a development environment, not a fleet default or a qualified Windows
-release. Export and cluster distribution remain refused. Automatic warm-pool
-refill prefers eligible Firecracker builds, then eligible CH builds. CH pool
-builds need a current bound environment and a native agent qualified for memory
-lifecycle. Agentless images remain cold-only.
+release. Export and cluster distribution remain refused. Agentless images
+remain cold-only.
 Agentless images refuse guest APIs; images provisioned with native spaced can
 use the standalone operator process/file path described below. Managed tenant
 API and ECW admission remain disabled. Unexpected VMM-exit recovery remains a separate
@@ -292,9 +290,8 @@ support is added; register the rebuilt image against that exact definition.
 Before replacing services, stop and retire Windows sandboxes and template
 builds recorded against the previous definition while the old services still
 support graceful ACPI shutdown. Do not relabel an older image's execution
-metadata. Disable pool refill during rolling upgrades; deploy node-manager,
-sandbox-manager and spaced-host before template-manager and re-enable pools
-only with current images and services. Before rollback, retire new Windows
+metadata. Deploy node-manager, sandbox-manager and spaced-host before
+template-manager. Before rollback, retire new Windows
 bindings that the older catalog cannot execute. Follow the CH Linux allowlist
 rollback instructions in [execution environments](../../../docs/execution-environments.md).
 
@@ -302,7 +299,7 @@ Run the current `install-spaced.ps1` when updating the image. Copying only the
 executable does not apply the service dependency and failure-recovery settings.
 
 `node.windows_base_memory` builds a base snapshot and restores independent
-siblings, then fills and claims snapshot-seeded and cold-seeded pools. It checks
+siblings. It checks
 live process continuity, separate guest-generated nonces, disk independence,
 and native process/file operations. Windows base preparation uses agent
 readiness and volume flushing; the Linux systemd app observer does not apply.

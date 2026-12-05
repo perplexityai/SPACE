@@ -71,7 +71,6 @@ fn list_row_shows_the_default_auto_lifecycle_policy_before_base_snap() {
                 "-",
                 auto,
                 "off 2c/1024MiB",
-                "-",
             ],
             "{name}"
         );

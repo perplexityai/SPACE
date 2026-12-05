@@ -9,9 +9,9 @@ use pplx_space_net_common::proto::{
 use pplx_space_node_api_client::proto::GetControllerStateRequest;
 use pplx_space_policy_authority::PolicyAuthority;
 use pplx_space_template_mgr_client::proto::{
-    CreatePoolRequest, DeletePoolRequest, DeleteTemplateBuildRequest, DeleteTemplateRequest,
-    GetTemplateRequest, ListTemplatesRequest, PoolStatusRequest, RegisterTemplateRequest,
-    TemplateRef, UpdateTemplateSettingsRequest, UpdateTemplateSnapshotPolicyRequest,
+    DeleteTemplateBuildRequest, DeleteTemplateRequest, GetTemplateRequest, ListTemplatesRequest,
+    RegisterTemplateRequest, TemplateRef, UpdateTemplateSettingsRequest,
+    UpdateTemplateSnapshotPolicyRequest,
 };
 
 const FACET_NETWORK_POLICY: &str = "network-policies";
@@ -47,27 +47,7 @@ enum Commands {
         #[arg(long)]
         memory_mib: Option<u32>,
     },
-    /// Create a pool for a template.
-    CreatePool {
-        #[arg(long)]
-        template: String,
-        #[arg(long)]
-        count: Option<u32>,
-        /// Boot mode for pool sandboxes: "snapshot" (from base snapshot) or "cold" (full boot)
-        #[arg(long)]
-        boot_mode: String,
-    },
-    /// Delete a pool.
-    DeletePool {
-        #[arg(long)]
-        template: String,
-    },
-    /// Show pool status.
-    PoolStatus {
-        #[arg(long, default_value = "")]
-        template: String,
-    },
-    /// Delete a template (stops pool, removes snapshot, deletes all files).
+    /// Delete a template (removes snapshot, deletes all files).
     DeleteTemplate {
         #[arg(long)]
         template: String,
@@ -103,7 +83,7 @@ enum Commands {
         #[arg(long)]
         memory_mib: Option<u32>,
     },
-    /// Delete a specific build (refuses if referenced by sandboxes/pools).
+    /// Delete a specific build (refuses if referenced by sandboxes).
     DeleteBuild {
         #[arg(long)]
         name: String,
@@ -203,57 +183,6 @@ async fn main() -> anyhow::Result<()> {
                 println!("base snapshot deleted");
             } else if r.reconciled {
                 println!("reconciled");
-            }
-        }
-        Commands::CreatePool {
-            template,
-            count,
-            boot_mode,
-        } => {
-            if boot_mode != "snapshot" && boot_mode != "cold" {
-                eprintln!("ERROR: --boot-mode must be 'snapshot' or 'cold'");
-                std::process::exit(1);
-            }
-            client
-                .create_pool(CreatePoolRequest {
-                    template: template.clone(),
-                    target_count: count,
-                    boot_mode: boot_mode.clone(),
-                    vcpu: None,
-                    memory_mib: None,
-                })
-                .await?;
-            let target_count = count.unwrap_or(3);
-            println!("pool created for {template} (target: {target_count})");
-        }
-        Commands::DeletePool { template } => {
-            let resp = client
-                .delete_pool(DeletePoolRequest {
-                    template: template.clone(),
-                })
-                .await?;
-            let r = resp.into_inner();
-            println!(
-                "pool deleted for {template}, cleaned {} sandboxes",
-                r.deleted_sandbox_ids.len()
-            );
-        }
-        Commands::PoolStatus { template } => {
-            let resp = client
-                .pool_status(PoolStatusRequest {
-                    template: if template.is_empty() {
-                        None
-                    } else {
-                        Some(template)
-                    },
-                    ..PoolStatusRequest::default()
-                })
-                .await?;
-            for p in resp.into_inner().pools {
-                println!(
-                    "{}: {}/{} ready, {} pending",
-                    p.template, p.current_count, p.target_count, p.pending_count
-                );
             }
         }
         Commands::DeleteTemplate { template } => {
@@ -449,7 +378,6 @@ async fn main() -> anyhow::Result<()> {
                 "ON DISK",
                 "AUTO",
                 "BASE SNAP",
-                "POOL",
             ]);
             for t in templates {
                 table.add_row(list_row(t));
@@ -533,11 +461,6 @@ fn list_row(t: pplx_space_template_mgr_client::proto::TemplateFullInfo) -> Vec<S
         t.cache_size_bytes.map_or_else(|| "-".into(), format_bytes),
         auto_col,
         base_snapshot_col,
-        if let Some(pool_target) = t.pool_target {
-            format!("{}/{}", t.pool_current, pool_target)
-        } else {
-            "-".into()
-        },
     ]
 }
 

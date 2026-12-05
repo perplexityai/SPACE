@@ -574,7 +574,6 @@ async fn startup_recovery_verifies_a_held_build_once_its_holder_lets_go() {
     let service =
         TemplateManagerService::new_with_template_root(crate::db::test_conn(), root.path())
             .unwrap();
-    *service.pool_handle.lock().unwrap() = Some(tokio::spawn(async {}));
     let held = service
         .volume_puller
         .try_claim_digest("seed", &hash)
@@ -864,7 +863,6 @@ async fn startup_recovery_leaves_a_live_import_s_staging_dirs() {
     let service =
         TemplateManagerService::new_with_template_root(crate::db::test_conn(), root.path())
             .unwrap();
-    *service.pool_handle.lock().unwrap() = Some(tokio::spawn(async {}));
 
     service.run_startup_recovery().await;
 
@@ -1159,7 +1157,6 @@ async fn delete_template_build_clears_a_rowless_only_digest() {
                 name: "seed",
                 content_hash: &hash,
             },
-            crate::service::DependentSandboxScope::All,
         ),
         [(
             "seed".to_string(),
@@ -2268,7 +2265,6 @@ async fn snapshots_startup_recovery_cant_register_are_retried_by_the_gc_tick() {
     let service =
         TemplateManagerService::new_with_template_root(crate::db::test_conn(), root.path())
             .unwrap();
-    *service.pool_handle.lock().unwrap() = Some(tokio::spawn(async {}));
 
     service.run_startup_recovery().await;
     assert!(row_exists(&service, "seed", &hash));
@@ -2515,7 +2511,6 @@ async fn recovery_waits_for_a_hung_sandbox_manager_once_per_pass() {
         TemplateManagerService::new_with_template_root(crate::db::test_conn(), root.path())
             .unwrap()
             .with_dependent_sandboxes(Arc::new(|| Box::pin(std::future::pending())));
-    *service.pool_handle.lock().unwrap() = Some(tokio::spawn(async {}));
 
     let started = tokio::time::Instant::now();
     service.run_startup_recovery().await;
@@ -2551,7 +2546,6 @@ async fn recovery_asks_for_dependent_sandboxes_once_per_pass() {
                 let depended = depended.clone();
                 Box::pin(async move { Ok(depended) })
             }));
-    *service.pool_handle.lock().unwrap() = Some(tokio::spawn(async {}));
     let calls = || calls.load(std::sync::atomic::Ordering::SeqCst);
 
     service.run_startup_recovery().await;
@@ -2592,7 +2586,6 @@ async fn a_held_invalid_build_is_checked_against_a_fresh_dependent_answer(
         &scan_marker,
         &canonical_manifest(&scan_marker),
     );
-    *service.pool_handle.lock().unwrap() = Some(tokio::spawn(async {}));
     let held = service
         .volume_puller
         .try_claim_digest("seed", &held_hash)
@@ -2714,7 +2707,6 @@ async fn startup_adopts_legacy_layout_builds_of_another_environment_in_place() {
             Arc::new(std::sync::Mutex::new(dependents)),
             true,
         ));
-    *service.pool_handle.lock().unwrap() = Some(tokio::spawn(async {}));
 
     service.run_startup_recovery().await;
 
@@ -2781,7 +2773,6 @@ async fn recovery_keeps_a_legacy_layout_build_a_suspended_sandbox_depends_on() {
             )])),
             true,
         ));
-    *service.pool_handle.lock().unwrap() = Some(tokio::spawn(async {}));
 
     service.run_startup_recovery().await;
 

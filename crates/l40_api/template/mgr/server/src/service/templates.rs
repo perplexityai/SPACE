@@ -49,20 +49,6 @@ impl TemplateManagerService {
 
         ensure_no_dependent_sandboxes_for_template_builds(
             TemplateBuildDeleteOperation::Template,
-            DependentSandboxScope::ExcludePoolMembers,
-            TemplateBuildDeleteTarget::Template { name: template },
-        )
-        .await?;
-
-        // 1. Delete pool and pool sandboxes
-        let delete_pool_req = internal_request(DeletePoolRequest {
-            template: template.clone(),
-        });
-        let _ = self.delete_pool(delete_pool_req).await;
-
-        ensure_no_dependent_sandboxes_for_template_builds(
-            TemplateBuildDeleteOperation::Template,
-            DependentSandboxScope::All,
             TemplateBuildDeleteTarget::Template { name: template },
         )
         .await?;
@@ -105,16 +91,6 @@ impl TemplateManagerService {
             .cast_unsigned()
             .saturating_sub(idle_secs);
 
-        // Pool members keep the builds referenced, and each refill touches
-        // its build, so the pool goes first, every time: `DeletePool` also
-        // stops members a failed earlier teardown left behind. The eviction
-        // below then refuses until the pool's last touch is older than the
-        // idle period.
-        self.delete_pool(internal_request(DeletePoolRequest {
-            template: template.clone(),
-        }))
-        .await?;
-
         let dependency_error = |error: String| {
             Status::unavailable(format!(
                 "cannot check what protects template {template} before deleting it: {error}"
@@ -155,7 +131,7 @@ impl TemplateManagerService {
             .map_err(|e| blocking_join_status("evict idle template", &template, e))?
             .map_err(|e| Status::internal(format!("evict idle template {template}: {e}")))?;
 
-        // `DeletePool` publishes its own change; this publishes evicted builds.
+        // Publishes the evicted builds.
         let (changed, result) = match outcome {
             crate::eviction::IdleTemplateEviction::Evicted => (true, Ok(())),
             crate::eviction::IdleTemplateEviction::NotFound => (
@@ -349,35 +325,29 @@ impl TemplateManagerService {
         self.authorize_peer(&request, "ListTemplates", ALLOW_TEMPLATE_OBSERVER)?;
         // Fetch all builds from DB
         let db = self.db.clone();
-        let (builds, all_snapshots, pools, template_settings) =
-            tokio::task::spawn_blocking(move || {
-                let conn = db
-                    .lock()
-                    .map_err(|_| Status::internal("db mutex poisoned while listing templates"))?;
-                let builds = crate::db::list_builds(&conn).unwrap_or_default();
-                let pools = crate::db::get_all_pools(&conn).unwrap_or_default();
-                let settings = crate::db::list_template_settings(&conn).unwrap_or_default();
-                // Collect all snapshots for each build
-                let mut all_snaps = Vec::new();
-                for build in &builds {
-                    if let Ok(snaps) = crate::db::list_snapshots(
-                        &conn,
-                        &build.name,
-                        &build.content_hash,
-                        build.cache_partition,
-                    ) {
-                        all_snaps.extend(snaps);
-                    }
+        let (builds, all_snapshots, template_settings) = tokio::task::spawn_blocking(move || {
+            let conn = db
+                .lock()
+                .map_err(|_| Status::internal("db mutex poisoned while listing templates"))?;
+            let builds = crate::db::list_builds(&conn).unwrap_or_default();
+            let settings = crate::db::list_template_settings(&conn).unwrap_or_default();
+            // Collect all snapshots for each build
+            let mut all_snaps = Vec::new();
+            for build in &builds {
+                if let Ok(snaps) = crate::db::list_snapshots(
+                    &conn,
+                    &build.name,
+                    &build.content_hash,
+                    build.cache_partition,
+                ) {
+                    all_snaps.extend(snaps);
                 }
-                Ok::<_, Status>((builds, all_snaps, pools, settings))
-            })
-            .await
-            .map_err(|e| Status::internal(format!("spawn_blocking: {e}")))??;
+            }
+            Ok::<_, Status>((builds, all_snaps, settings))
+        })
+        .await
+        .map_err(|e| Status::internal(format!("spawn_blocking: {e}")))??;
 
-        // Fetch live sandbox list to compute pool_current
-        let sbx_sandboxes = self
-            .pool_count_sandboxes(request.get_ref().omit_sandbox_counts)
-            .await;
         let requested_snapshot_memory: std::collections::BTreeSet<u32> = builds
             .iter()
             .map(|build| {
@@ -406,12 +376,6 @@ impl TemplateManagerService {
                 .copied()
                 .unwrap_or(requested_memory_mib)
         };
-
-        for sandbox in &sbx_sandboxes {
-            sandbox
-                .observed_status()
-                .map_err(|error| Status::internal(error.to_string()))?;
-        }
 
         let infos = builds
             .into_iter()
@@ -449,23 +413,6 @@ impl TemplateManagerService {
                     .map(effective_snapshot_memory)
                     .unwrap_or(1024);
 
-                let pool = pools.iter().find(|p| p.template == build.name);
-                let pool_current = u32::try_from(
-                    sbx_sandboxes
-                        .iter()
-                        .filter(|s| {
-                            s.pool_template.as_deref() == Some(build.name.as_str())
-                                && s.observed_status().is_ok_and(|state| state.is_unowned(pplx_space_sbx_mgr_client::proto::SandboxLifecycleState::Paused))
-                        })
-                        .count(),
-                )
-                .map_err(|_| {
-                    Status::internal(format!(
-                        "template '{}' has too many pooled sandboxes to report",
-                        build.name
-                    ))
-                })?;
-
                 // Summarize the snapshot that matches the desired config when
                 // available. Older nodes can have stale snapshots for a prior
                 // config; keep them in `snapshots`, but don't let them drive
@@ -494,11 +441,9 @@ impl TemplateManagerService {
                 let execution = template_execution_proto(&build);
                 let cache_partition = Some(build.cache_partition.key());
 
-                Ok::<_, Status>(crate::proto::TemplateFullInfo {
+                crate::proto::TemplateFullInfo {
                     name: template_name.clone(),
                     has_base_snapshot,
-                    pool_target: pool.map(|p| p.target_count),
-                    pool_current,
                     artifact_size_bytes: Some(build.artifact_size_bytes),
                     base_snapshot_size_bytes: base_snapshot_size,
                     built_at: Some(build.build_date),
@@ -530,9 +475,9 @@ impl TemplateManagerService {
                     memory_mib: runtime_defaults.memory_mib,
                     disk_size_mb: runtime_defaults.disk_size_mb,
                     cache_size_bytes,
-                })
+                }
             })
-            .collect::<Result<Vec<_>, Status>>()?;
+            .collect();
 
         Ok(Response::new(ListTemplatesResponse { templates: infos }))
     }

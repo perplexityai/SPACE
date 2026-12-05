@@ -723,33 +723,14 @@ impl TemplateManagerService {
         // the digest runs alongside it.
         let _claim = self.claim_digest_for_delete(&name, &content_hash)?;
 
-        // Check that no pools or local sandboxes reference this build before
-        // deleting its master rootfs.
         let db = self.db.clone();
         let root = self.artifact_store.root.clone();
         let n = name.clone();
         let h = content_hash.clone();
-        let builds = tokio::task::spawn_blocking(move || {
-            let builds = cached_builds_to_delete(&db, &root, &n, &h)?;
-            let conn = db
-                .lock()
-                .map_err(|_| Status::internal("template DB mutex poisoned"))?;
-
-            // Check pools by template name
-            let pools = crate::db::get_all_pools(&conn)
-                .map_err(|e| Status::internal(format!("db: {e}")))?;
-
-            if pools.iter().any(|p| p.template == n) {
-                return Err(Status::failed_precondition(format!(
-                    "cannot delete build {n}@{h}: template is referenced by a pool"
-                )));
-            }
-
-            Ok::<_, Status>(builds)
-        })
-        .await
-        .map_err(|e| Status::internal(format!("spawn_blocking: {e}")))?
-        .map_err(|e: Status| e)?;
+        let builds =
+            tokio::task::spawn_blocking(move || cached_builds_to_delete(&db, &root, &n, &h))
+                .await
+                .map_err(|e| Status::internal(format!("spawn_blocking: {e}")))??;
 
         // A digest whose only trace is a dir has no row to match sandboxes
         // against; they're matched by the digest instead. Sandboxes report
@@ -765,7 +746,6 @@ impl TemplateManagerService {
         };
         ensure_no_dependent_sandboxes_for_template_builds(
             TemplateBuildDeleteOperation::Build,
-            DependentSandboxScope::All,
             target,
         )
         .await?;

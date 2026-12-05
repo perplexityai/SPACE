@@ -25,5 +25,5 @@ from space_smoke.base_memory import exercise_base_memory
     ),
 )
 def runtime_base_memory(test: DirectNodeRecoveryFixture) -> None:
-    """Base snapshots and pool members restore independent Linux guest processes."""
+    """Base snapshots restore independent Linux guest processes."""
     exercise_base_memory(test, firmware=False)

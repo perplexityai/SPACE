@@ -11,7 +11,6 @@ pub mod metrics;
 mod node_environments;
 mod node_state_sync;
 pub mod pinned_digests;
-pub mod pool_manager;
 pub mod prefetch;
 mod rootfs_backing;
 pub use rootfs_backing::RootfsBackingConfigError;

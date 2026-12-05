@@ -305,78 +305,6 @@ impl TemplateManagerService {
         }
         crate::node_state_sync::mark_template_dirty(&self.db, template_name);
 
-        // 7. Invalidate existing pool sandboxes for this template, when they
-        // boot this partition's build.
-        {
-            let sbx_connect = pplx_space_sbx_mgr_client::connect()
-                .await
-                .map_err(|e| e.to_string());
-            if let Ok(mut pool_sbx_client) = sbx_connect
-                && let Ok(sandboxes) =
-                    pplx_space_sbx_mgr_client::list_all_sandboxes(&mut pool_sbx_client).await
-            {
-                let members: Vec<String> = sandboxes
-                    .into_iter()
-                    .filter(|sbx| sbx.pool_template.as_deref() == Some(template_name))
-                    .map(|sbx| sbx.sandbox_id)
-                    .collect();
-                // The build each member booted, from its own execution. A
-                // legacy rebuild invalidates them all, so it needs none.
-                let booted: std::collections::HashMap<String, crate::db::TemplateCachePartition> =
-                    if partition == crate::db::TemplateCachePartition::Legacy || members.is_empty()
-                    {
-                        std::collections::HashMap::new()
-                    } else {
-                        pool_sbx_client
-                            .state(pplx_space_sbx_mgr_client::proto::StateRequest {
-                                sandbox_ids: members.clone(),
-                            })
-                            .await
-                            .map(|response| {
-                                response
-                                    .into_inner()
-                                    .sandboxes
-                                    .into_iter()
-                                    .filter_map(|info| {
-                                        let booted =
-                                            pool_sandbox_partition(info.execution.as_ref())?;
-                                        Some((info.sandbox_id, booted))
-                                    })
-                                    .collect()
-                            })
-                            .unwrap_or_default()
-                    };
-                for sandbox_id in members {
-                    if !snapshot_invalidates_pool_sandbox(
-                        partition,
-                        booted.get(&sandbox_id).copied(),
-                    ) {
-                        continue;
-                    }
-                    let _ = pool_sbx_client
-                        .stop(pplx_space_sbx_mgr_client::proto::StopRequest {
-                            sandbox_id: sandbox_id.clone(),
-                            template_filter: None,
-                            blocking: true,
-                            immediate_kill: false,
-                        })
-                        .await;
-                    let _ = pool_sbx_client
-                        .delete(pplx_space_sbx_mgr_client::proto::DeleteRequest {
-                            sandbox_id,
-                            template_filter: None,
-                            blocking: true,
-                            discard_retained_filesystem_reason: None,
-                        })
-                        .await;
-                }
-            }
-            tracing::debug!(
-                template = %template_name,
-                "invalidated pool sandboxes after base snapshot rebuild"
-            );
-        }
-
         Ok(BuiltBaseSnapshot {
             memory_mib: snapshot_memory_mib,
         })
@@ -573,7 +501,7 @@ impl TemplateManagerService {
         // snapshot's cold-boot sandbox needs to be CoW-cloned and resized to
         // this size before it boots — otherwise the snapshot bakes in
         // whatever shape the digest_dir rootfs has on disk (compact post-
-        // register, expanded post-pull), and pool sandboxes restored from a
+        // register, expanded post-pull), and sandboxes restored from a
         // compact-shaped snapshot are too small for runtime workloads.
         let snapshot_rootfs_size_mb =
             crate::rootfs_cache::rootfs_size_mb_from_metadata(std::path::Path::new(&bdir))
@@ -608,9 +536,9 @@ impl TemplateManagerService {
             .map_err(|e| Status::internal(format!("cannot connect to sbx-manager: {e}")))?;
 
         // Build the base snapshot from a cold boot of the template rootfs.
-        // Pool sandboxes can still start from this snapshot; the snapshot
-        // builder itself must not snapshot a guest restored from an older
-        // snapshot, or stale guest/sidecar state can get baked back in.
+        // Sandboxes can still start from this snapshot; the snapshot builder
+        // itself must not snapshot a guest restored from an older snapshot,
+        // or stale guest/sidecar state can get baked back in.
         let create_resp = sbx_client
             .create(base_snapshot_create_request(
                 template_name,
@@ -1283,29 +1211,6 @@ impl TemplateManagerService {
         })
         .await;
     }
-}
-
-/// Whether a rebuilt base snapshot in `partition` invalidates a pool sandbox
-/// of the template that booted a build in `sandbox_partition`. A legacy
-/// snapshot invalidates every one, as before partitions; another partition's
-/// only one that booted that partition's build, so a twin's capture leaves
-/// its sibling's donors alone. A sandbox whose partition can't be read is
-/// invalidated: a needless refill costs a boot, a stale donor a wrong clone.
-pub(super) fn snapshot_invalidates_pool_sandbox(
-    partition: crate::db::TemplateCachePartition,
-    sandbox_partition: Option<crate::db::TemplateCachePartition>,
-) -> bool {
-    partition == crate::db::TemplateCachePartition::Legacy
-        || sandbox_partition.is_none_or(|booted| booted == partition)
-}
-
-/// The cache partition of the build a pool sandbox booted, from the execution
-/// sandbox-manager reports for it; `None` when that's absent or unreadable.
-pub(super) fn pool_sandbox_partition(
-    execution: Option<&pplx_space_execution_common::proto::ExecutionMetadata>,
-) -> Option<crate::db::TemplateCachePartition> {
-    let execution = pplx_space_execution_spec::ExecutionMetadata::try_from(execution?).ok()?;
-    Some(pplx_space_execution_catalog::catalog::template_cache_partition(execution.environment()))
 }
 
 /// One partition's base-snapshot reconcile, folded into the template's.
