@@ -172,11 +172,9 @@ entries are removed; the cache retains at most 1,024 failures. A new digest can
 start immediately. A manager restart or cache eviction permits an extra retry.
 The periodic reconciler retries after the interval. There are no new SQL columns
 and no stored copy of the runtime spec. Existing successful snapshots are reused
-without checking apps again. Failed preparation does not prune old snapshots or
-pool members.
+without checking apps again. Failed preparation does not prune old snapshots.
 
-Direct pools prefer a base snapshot and cold-boot if none is available. Kubernetes
-pool creation already allows cold boot through the shim's ordinary create path.
+Kubernetes pool creation already allows cold boot through the shim's ordinary create path.
 Cold fallback preserves sandbox capacity, **not application readiness**. Snapshot
 preparation is per node and happens after rootfs publication; it is not build-time
 validation or release promotion gating. Operators who require prewarmed apps must
@@ -262,22 +260,20 @@ Roll out without rewriting existing sandbox images:
    before native edits. A builder on an old manager fails the missing-mask check
    explicitly, rather than publishing a native build without suppression.
 3. Rebuild seed, code-runtime and application templates using exact parent digests
-   as planned. Validate templates, prepare snapshots/pools and promote selectors
+   as planned. Validate templates, prepare snapshots and promote selectors
    for new creates. Seed rebuilds also pick up the shared-journal size settings.
 4. Keep existing sandboxes and their artifacts. Pause/resume and suspend/restore
    retain the old guest. Stop/start uses the existing rootfs, or resolves its saved
    template hash if preparation is needed; never retarget it to the latest alias.
    Retain artifacts while sandboxes or snapshots reference them. If both artifact
-   and saved hash are missing, start fails explicitly. Pool adoption matches the
-   resolved content hash, so old pool members cannot satisfy creates pinned to a
-   new build.
+   and saved hash are missing, start fails explicitly.
 
 The node's default cold-start and snapshot-restore readiness budgets remain
 30 seconds for the agent, with the existing shorter warm-resume budget. Explicit
 caller deadlines still win. Application startup adds no lifecycle readiness wait;
 only base-snapshot preparation observes the bounded per-app readiness policy.
 
-Before deployment, validate cold boot, base snapshots, pool adoption, stop/start,
+Before deployment, validate cold boot, base snapshots, stop/start,
 pause/resume, suspend/restore and agent/node restarts on Firecracker. The disposable
 systemd test covers guest process supervision, not VM or network behavior.
 
@@ -317,4 +313,4 @@ read PID1 argv, whereas VMs read the kernel command line.
 
 Remove the container and task-owned image afterward. This explicitly invoked
 harness is not part of the workspace test suite. It exercises real PID1 semantics,
-not Firecracker boot, networking, pool adoption or snapshot transfer.
+not Firecracker boot, networking or snapshot transfer.

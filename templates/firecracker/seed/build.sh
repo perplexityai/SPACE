@@ -157,10 +157,6 @@ deploy_template() {
   scp $SSH_OPTS "${OUTDIR}/rootfs.ext4" "${HOST}:${staging}/rootfs.ext4"
   scp $SSH_OPTS "${OUTDIR}/metadata.json" "${HOST}:${staging}/metadata.json"
 
-  # Stop pool and delete pool sandboxes before replacing the template
-  echo "Stopping pool for ${ID} (if any)..."
-  ssh $SSH_OPTS "$HOST" "sudo /space/bin/space-tmplmgr delete-pool --template ${ID} 2>/dev/null || true"
-
   # Place flat files in the template name dir (alongside any existing digest dirs).
   # RegisterTemplate will move them into a new sha256:{hash}/ digest dir.
   ssh $SSH_OPTS "$HOST" "sudo mkdir -p ${template_dir} && sudo mv ${staging}/rootfs.ext4 ${template_dir}/rootfs.ext4 && sudo mv ${staging}/metadata.json ${template_dir}/metadata.json && sudo rm -rf ${staging} && sudo chown -R root:space-cache-rw ${template_dir} && sudo chmod -R g+w ${template_dir}"
@@ -191,8 +187,7 @@ deploy_template() {
   " || true
 
   echo ""
-  echo "NOTE: Run 'space-tmplmgr base-snapshot --template ${ID} --state true' to request a snapshot,"
-  echo "      then 'space-tmplmgr create-pool --template ${ID} --boot-mode snapshot' for the pool."
+  echo "NOTE: Run 'space-tmplmgr base-snapshot --template ${ID} --state true' to request a snapshot."
 }
 
 # ── Deploy only ───────────────────────────────────────────────────────────────

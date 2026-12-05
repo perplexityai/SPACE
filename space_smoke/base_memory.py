@@ -1,4 +1,4 @@
-"""Base-memory and pool conformance on a caller-selected standalone worker."""
+"""Base-memory conformance on a caller-selected standalone worker."""
 
 from __future__ import annotations
 
@@ -28,12 +28,9 @@ def exercise_base_memory(test: DirectNodeRecoveryFixture, *, firmware: bool) -> 
     memory = "8192" if firmware else "1024"
     children: list[DirectNodeRecoveryFixture] = []
     registered = False
-    pool_created = False
-    # DeletePool stops two donors sequentially; firmware shutdown allows 120s each.
-    pool_delete_timeout = 300 if firmware else 180
 
     def cleanup() -> None:
-        nonlocal pool_created, registered
+        nonlocal registered
         failures: list[Exception] = []
         deadline = time.monotonic() + 590
 
@@ -43,14 +40,6 @@ def exercise_base_memory(test: DirectNodeRecoveryFixture, *, firmware: bool) -> 
                 raise ScenarioTimedOut("base-memory cleanup budget exhausted")
             return min(limit, seconds)
 
-        if pool_created:
-            try:
-                test.command(["space-tmplmgr", "delete-pool", "--template", name], timeout=remaining(pool_delete_timeout))
-                pool_created = False
-            except ScenarioTimedOut:
-                raise
-            except Exception as error:
-                failures.append(error)
         for child in children:
             if child.selector is not None or child.create_directory is not None:
                 try:
@@ -126,12 +115,9 @@ def exercise_base_memory(test: DirectNodeRecoveryFixture, *, firmware: bool) -> 
         output = test.command(["bash", "-c", f"{shlex.join(arguments)} > {shlex.quote(response)} && cat {shlex.quote(response)}"], timeout=180)
         child.selector = field(output, "Sandbox")
         test.context.verify(f"Boot mode: {mode}" in output, "create fell back from requested memory boot")
-        if mode == "pool":
-            child.memory_lifecycle("wake")
-        else:
-            arguments = ["space-sbxmgr", "start", child.selector, "--from-warm", "--blocking",
-                         "--memory", memory, "--ready-timeout-secs", "120"]
-            child.command(arguments, timeout=240)
+        arguments = ["space-sbxmgr", "start", child.selector, "--from-warm", "--blocking",
+                     "--memory", memory, "--ready-timeout-secs", "120"]
+        child.command(arguments, timeout=240)
         child.observe()
         return child
 
@@ -151,37 +137,5 @@ def exercise_base_memory(test: DirectNodeRecoveryFixture, *, firmware: bool) -> 
             child.selector = None
             child.create_directory = None
 
-    for boot_mode in ("snapshot", "cold"):
-        with test.context.phase(f"refill and claim a {boot_mode} pool"):
-            pool_created = True
-            test.command(["space-tmplmgr", "create-pool", "--template", name,
-                          "--count", "2", "--boot-mode", boot_mode])
-            members = []
-            for _ in range(2):
-                # Let refill finish before the next claim; a busy donor may
-                # legitimately make an explicit pool request fall back to base.
-                deadline = time.monotonic() + 240
-                while True:
-                    status = test.command(["space-tmplmgr", "pool-status", "--template", name])
-                    if status == f"{name}: 2/2 ready, 0 pending":
-                        break
-                    test.context.verify(time.monotonic() < deadline, f"pool did not refill: {status}")
-                    test.context.wait(2)
-                members.append(create("pool"))
-            markers = [member.memory_marker(start=True) for member in members]
-            test.context.verify(markers[0].nonce != markers[1].nonce,
-                                "claimed pool siblings reused an OS-generated nonce")
-            for member, marker in zip(members, markers, strict=True):
-                member.memory_lifecycle("pause")
-                member.memory_lifecycle("resume")
-                member.verify_memory(marker)
-                if firmware:
-                    member.verify_windows_agent_operations()
-            test.command(["space-tmplmgr", "delete-pool", "--template", name], timeout=pool_delete_timeout)
-            pool_created = False
-            for member in members:
-                member.cleanup()
-                member.selector = None
-                member.create_directory = None
-    with test.context.phase("delete owned pool, sandboxes and template"):
+    with test.context.phase("delete owned sandboxes and template"):
         cleanup()

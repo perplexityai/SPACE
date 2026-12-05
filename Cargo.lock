@@ -10390,7 +10390,6 @@ dependencies = [
  "pplx-space-service-host",
  "pplx-space-service-lifecycle",
  "pplx-space-service-mutex",
- "pplx-space-snapshot-model",
  "pplx-space-sparse-file",
  "pplx-space-state-reconciliation",
  "pplx-space-subject-model",

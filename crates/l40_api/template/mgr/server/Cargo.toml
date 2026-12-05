@@ -26,7 +26,6 @@ pplx-space-atomic-file = { workspace = true }
 pplx-space-common-grpc = { workspace = true }
 pplx-space-env-vars = { workspace = true }
 pplx-space-execution-catalog = { workspace = true }
-pplx-space-snapshot-model = { workspace = true }
 pplx-space-subject-model = { workspace = true, features = ["serde"] }
 pplx-space-template-model = { workspace = true }
 rustix = { workspace = true, features = ["fs"] }
@@ -49,7 +48,6 @@ uuid = { workspace = true, features = ["v7"] }
 
 # internal
 pplx-space-auto-lifecycle = { workspace = true, features = ["serde"] }
-pplx-space-sandbox-model = { workspace = true }
 pplx-space-btrfs = { workspace = true }
 pplx-space-host-layout = { workspace = true }
 pplx-space-template-cache-permissions = { workspace = true }
@@ -100,6 +98,7 @@ pplx-space-common-grpc = { workspace = true }
 nix = { workspace = true, features = ["user"] }
 pplx-space-observability = { workspace = true, features = ["test-capture"] }
 pplx-space-rpc-auth = { workspace = true, features = ["test-support"] }
+pplx-space-sandbox-model = { workspace = true }
 pplx-space-test-env = { workspace = true }
 pplx-space-test-hooks = { workspace = true, features = ["test-hooks"] }
 rstest = { workspace = true }

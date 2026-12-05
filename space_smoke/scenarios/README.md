@@ -155,16 +155,15 @@ The fork scenarios' shard-duration hints are Kind CI medians, like the rest
 ## Standalone base memory
 
 `node.runtime_base_memory` and `node.windows_base_memory` use the standalone
-node inputs above to qualify template memory and pools. The Windows scenario
+node inputs above to qualify template memory. The Windows scenario
 requires the `firmware-lifecycle` opt-in and the native operations probe used
 by `node.windows_memory_lifecycle`. Both require an idle worker. They copy the
 pinned input into a uniquely named local test template, build a base snapshot,
 restore siblings, and verify that one sibling's suspend/restore preserves its
-process while the other continues independently. They then fill and claim both
-snapshot-seeded and cold-seeded pools, and delete their own templates and
-sandboxes. These scenarios reserve ten minutes of their 25-minute runner budget
-for cleanup, including sequential firmware shutdowns. Cleanup disables pool
-refill first, shares one deadline, propagates runner timeouts and verifies that
+process while the other continues independently. They then delete their own
+templates and sandboxes. These scenarios reserve ten minutes of their 25-minute runner budget
+for cleanup, including sequential firmware shutdowns. Cleanup shares one
+deadline, propagates runner timeouts and verifies that
 owned sandboxes are absent after template deletion. A failed or interrupted run
 can still require manual cleanup of the reported run-owned resources before
 the next idle-node check succeeds. These scenarios do not change the source
@@ -578,13 +577,13 @@ uv run --frozen --python 3.11 -m space_smoke.inventory --check
 | [node.guest_auto_update_disabled](node_guest_auto_update_disabled.py) | manual | `direct-node-recovery`; deployed; direct | The node kill switch prevents automatic admission while manual maintenance works.<br>Manual: requires a dedicated node started with SPACE_GUEST_AUTO_UPDATE=0 and a qualified newer target |
 | [node.guest_update](node_guest_update.py) | manual | `direct-node-recovery`; deployed; direct | Idle commit, durable receipt, idempotent no-op, force and memory restore.<br>Manual: requires a dedicated idle node, qualified selector template and authorized newer guest bundle |
 | [node.guest_update_failure](node_guest_update_failure.py) | manual | `direct-node-recovery`; deployed; direct | A failed trial cannot starve policy changes or poison later checkpoints.<br>Manual: requires a dedicated idle node and an authorized candidate that hangs before READY until systemd terminates it |
-| [node.runtime_base_memory](node_runtime_base_memory.py) | manual | `direct-node-recovery`; deployed; direct | Base snapshots and pool members restore independent Linux guest processes.<br>Manual: requires an explicitly selected standalone node and snapshot-capable environment |
+| [node.runtime_base_memory](node_runtime_base_memory.py) | manual | `direct-node-recovery`; deployed; direct | Base snapshots restore independent Linux guest processes.<br>Manual: requires an explicitly selected standalone node and snapshot-capable environment |
 | [node.runtime_crash_preserves_disk](node_runtime_crash_preserves_disk.py) | manual | `direct-node-recovery`; deployed; direct | A killed runtime becomes stopped through normal reconciliation, retains its disk, and can start a new execution. Deletion reclaims its node lease.<br>Manual: requires an explicitly dedicated idle worker and permission to kill its owned runtime and restart managers |
 | [node.runtime_memory_lifecycle](node_runtime_memory_lifecycle.py) | manual | `direct-node-recovery`; deployed; direct | Pause and restore preserve RAM and disk; restored executions survive manager restart.<br>Manual: requires an explicitly selected standalone node and snapshot-capable environment |
 | [node.runtime_survives_manager_restarts](node_runtime_survives_manager_restarts.py) | manual | `direct-node-recovery`; deployed; direct | Manager restarts preserve a running VM's execution, slot and guest boot; restarting managers while stopped preserves its disk for a fresh start. Cleanup deletes only the run-owned sandbox through the ordinary API.<br>Manual: requires an explicitly dedicated idle worker and permission to restart its managers |
 | [node.windows_agent_operations](node_windows_agent_operations.py) | manual | `direct-node-recovery`; deployed; direct | Managed spaced-host preserves process/file semantics across cold starts.<br>Manual: requires a Windows template provisioned for native spaced process/file operations |
 | [node.windows_agent_readiness](node_windows_agent_readiness.py) | manual | `direct-node-recovery`; deployed; direct | Blocking start must complete through spaced, including after a cold restart.<br>Manual: requires a native spaced Windows template with OpenSSH on an authorized standalone worker |
-| [node.windows_base_memory](node_windows_base_memory.py) | manual | `direct-node-recovery`; deployed; direct | Base snapshots and pool members restore independent Windows guest processes.<br>Manual: requires a Windows template with native spaced memory lifecycle on a standalone KVM worker |
+| [node.windows_base_memory](node_windows_base_memory.py) | manual | `direct-node-recovery`; deployed; direct | Base snapshots restore independent Windows guest processes.<br>Manual: requires a Windows template with native spaced memory lifecycle on a standalone KVM worker |
 | [node.windows_guest_recovery](node_windows_guest_recovery.py) | manual | `direct-node-recovery`; deployed; direct | Recover a fully hung synthetic trial and retry a settled stopped service.<br>Manual: requires a disposable Windows updater template and pinned Administrator SSH access |
 | [node.windows_guest_update](node_windows_guest_update.py) | manual | `direct-node-recovery`; deployed; direct | Update, idempotence, idle deferral, forced termination and persistence.<br>Manual: requires a Windows updater template and an authorized newer Windows bundle |
 | [node.windows_memory_lifecycle](node_windows_memory_lifecycle.py) | manual | `direct-node-recovery`; deployed; direct | Manual and automatic dormancy preserve a live Windows process and its memory.<br>Manual: requires a Windows template with native spaced memory lifecycle on a standalone KVM worker |

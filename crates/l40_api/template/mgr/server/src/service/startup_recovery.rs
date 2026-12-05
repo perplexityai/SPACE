@@ -1886,20 +1886,6 @@ impl TemplateManagerService {
 
         self.prune_stale_template_artifact_db_rows().await;
 
-        {
-            match self.pool_handle.lock() {
-                Ok(mut handle) if handle.is_none() => {
-                    let db = self.db.clone();
-                    *handle = Some(tokio::spawn(crate::pool_manager::pool_loop(db)));
-                    tracing::debug!("pool manager loop started");
-                }
-                Ok(_) => {}
-                Err(_) => tracing::warn!(
-                    "pool manager handle mutex poisoned; startup recovery cannot spawn pool loop"
-                ),
-            }
-        }
-
         // A pull refuses a dir without a row while holding its digest, so a
         // dir held during the scan may be one only this pass can verify:
         // wait for each holder, then check the dir if it's still there.

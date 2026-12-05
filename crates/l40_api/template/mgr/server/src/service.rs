@@ -21,17 +21,15 @@ use pplx_space_net_common::{
     proto::{NetworkPolicyApplyDecision, NetworkPolicyV1 as NetworkPolicyProto},
 };
 use pplx_space_sbx_mgr_client::proto as sbx_proto;
-use pplx_space_snapshot_model::{
-    DEFAULT_BASE_SNAPSHOT_MEMORY_MIB, DEFAULT_BASE_SNAPSHOT_VCPU, MIN_BASE_SNAPSHOT_MEMORY_MIB,
-    MIN_BASE_SNAPSHOT_VCPU,
-};
 use pplx_space_template_cache_permissions::{
     normalize_template_cache_tree as normalize_template_cache_tree_io,
     set_template_cache_permissions as set_template_cache_permissions_io,
 };
 use pplx_space_template_model::TemplateCachePartition;
+#[cfg(test)]
+use pplx_space_uds_peer_auth::PeerIdentity;
 use pplx_space_uds_peer_auth::{
-    AuthorizedUdsPeer, LocalRole, PeerIdentity, UdsPeerAccount, UdsPeerAuthorizer, UdsPeerPrincipal,
+    AuthorizedUdsPeer, LocalRole, UdsPeerAccount, UdsPeerAuthorizer, UdsPeerPrincipal,
 };
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
@@ -40,10 +38,9 @@ use tonic::{Request, Response, Status};
 use crate::file_reader::TemplateReadMode;
 use crate::proto::template_manager_server::TemplateManager;
 use crate::proto::{
-    CreatePoolRequest, CreatePoolResponse, DeletePoolRequest, DeletePoolResponse,
     DeleteTemplateRequest, DeleteTemplateResponse, ExportTemplateRequest, ListTemplatesRequest,
-    ListTemplatesResponse, PoolStatusRequest, PoolStatusResponse, RegisterTemplateRequest,
-    RegisterTemplateResponse, UpdateTemplateSettingsRequest, UpdateTemplateSettingsResponse,
+    ListTemplatesResponse, RegisterTemplateRequest, RegisterTemplateResponse,
+    UpdateTemplateSettingsRequest, UpdateTemplateSettingsResponse,
     UpdateTemplateSnapshotPolicyRequest, UpdateTemplateSnapshotPolicyResponse,
 };
 use uuid::Uuid;
@@ -362,12 +359,6 @@ const ALLOW_TEMPLATE_DESIRED_STATE_OPERATOR: &[UdsPeerPrincipal] = &[
     UdsPeerPrincipal::Service(SPACE_NODEAPI_ACCOUNT),
     UdsPeerPrincipal::Service(SPACE_NODECTL_ACCOUNT),
 ];
-const ALLOW_TEMPLATE_POOL_OPERATOR: &[UdsPeerPrincipal] = &[
-    UdsPeerPrincipal::Root,
-    UdsPeerPrincipal::Role(LocalRole::Operator),
-    UdsPeerPrincipal::Service(SPACE_NODEAPI_ACCOUNT),
-    UdsPeerPrincipal::Service(SPACE_NODECTL_ACCOUNT),
-];
 const ALLOW_TEMPLATE_SNAPSHOT_POLICY_OPERATOR: &[UdsPeerPrincipal] = &[
     UdsPeerPrincipal::Root,
     UdsPeerPrincipal::Role(LocalRole::Operator),
@@ -396,7 +387,6 @@ pub struct TemplateManagerService {
     artifact_store: TemplateArtifactStore,
     production_hash_algorithm: HashAlg,
     feature_flags: FeatureFlagClient,
-    pool_handle: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
     snapshot_reconcile_locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
     snapshot_retry_backoff: Arc<Mutex<snapshots::RetryBackoff>>,
     normalized_template_dirs: Arc<Mutex<HashSet<String>>>,
@@ -423,9 +413,6 @@ pub struct TemplateManagerService {
     /// deliberately runs without a sandbox-manager socket can decline the wait
     /// instead of buying the full default budget on every enrichment call.
     sbx_connect_retry_policy: pplx_space_sbx_mgr_client::GrpcRetryPolicy,
-    /// Lists the node's sandboxes for pool counts. A field so a test can
-    /// answer and count the listing without a sandbox-manager socket.
-    pool_sandbox_lister: PoolSandboxLister,
     /// The sandbox memory policy `ListTemplates` reports snapshot memory
     /// under, kept off the listing's path. A field so a test can answer it
     /// without a sandbox-manager socket.
@@ -1209,6 +1196,7 @@ fn template_peer_authorizer() -> UdsPeerAuthorizer {
     )
 }
 
+#[cfg(test)]
 fn internal_request<T>(message: T) -> Request<T> {
     let mut request = Request::new(message);
     request
@@ -1220,7 +1208,6 @@ fn internal_request<T>(message: T) -> Request<T> {
 fn dependent_sandbox_ids_for_template_delete_target(
     sandboxes: &[sbx_proto::SandboxListElement],
     target: TemplateBuildDeleteTarget<'_>,
-    scope: DependentSandboxScope,
 ) -> Vec<(String, String, Vec<String>)> {
     match target {
         TemplateBuildDeleteTarget::Builds(builds) => builds
@@ -1252,14 +1239,7 @@ fn dependent_sandbox_ids_for_template_delete_target(
         TemplateBuildDeleteTarget::Template { name } => {
             let sandbox_ids = sandboxes
                 .iter()
-                .filter(|sandbox| {
-                    if scope == DependentSandboxScope::ExcludePoolMembers
-                        && sandbox.pool_template.as_deref() == Some(name)
-                    {
-                        return false;
-                    }
-                    sandbox.template.as_deref() == Some(name)
-                })
+                .filter(|sandbox| sandbox.template.as_deref() == Some(name))
                 .map(|sandbox| sandbox.sandbox_id.clone())
                 .collect::<Vec<_>>();
             if sandbox_ids.is_empty() {
@@ -1291,12 +1271,6 @@ enum TemplateBuildDeleteTarget<'a> {
     Template {
         name: &'a str,
     },
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum DependentSandboxScope {
-    All,
-    ExcludePoolMembers,
 }
 
 #[derive(Clone, Copy)]
@@ -1674,7 +1648,6 @@ fn digest_dir_allocated_bytes(path: &Path) -> Option<u64> {
 
 async fn ensure_no_dependent_sandboxes_for_template_builds(
     operation: TemplateBuildDeleteOperation,
-    scope: DependentSandboxScope,
     target: TemplateBuildDeleteTarget<'_>,
 ) -> Result<(), Status> {
     if let TemplateBuildDeleteTarget::Builds([]) = target {
@@ -1717,7 +1690,7 @@ async fn ensure_no_dependent_sandboxes_for_template_builds(
         .into_inner();
 
     let dependencies =
-        dependent_sandbox_ids_for_template_delete_target(&response.sandboxes, target, scope);
+        dependent_sandbox_ids_for_template_delete_target(&response.sandboxes, target);
     if dependencies.is_empty() {
         Ok(())
     } else {
@@ -1783,7 +1756,6 @@ impl TemplateManagerService {
             artifact_store: TemplateArtifactStore::default(),
             production_hash_algorithm: crate::content_hash::DEFAULT_PRODUCTION_ALGORITHM,
             feature_flags: FeatureFlagClient::disabled(),
-            pool_handle: Arc::new(Mutex::new(None)),
             snapshot_reconcile_locks: Arc::new(Mutex::new(HashMap::new())),
             snapshot_retry_backoff: Arc::new(Mutex::new(snapshots::RetryBackoff::default())),
             normalized_template_dirs: Arc::new(Mutex::new(HashSet::new())),
@@ -1794,7 +1766,6 @@ impl TemplateManagerService {
             peer_authorizer: template_peer_authorizer(),
             background_worker,
             sbx_connect_retry_policy: pplx_space_sbx_mgr_client::DEFAULT_CONNECT_RETRY_POLICY,
-            pool_sandbox_lister: PoolSandboxLister::sandbox_manager(),
             sandbox_memory_policy: memory_policy_cache::SandboxMemoryPolicyCache::sandbox_manager(),
             eviction_gate: crate::eviction::EvictionGate::default(),
             rowless_cursor: Arc::new(Mutex::new(None)),
@@ -1856,12 +1827,6 @@ impl TemplateManagerService {
         policy: memory_policy_cache::SandboxMemoryPolicyCache,
     ) -> Self {
         self.sandbox_memory_policy = policy;
-        self
-    }
-
-    #[cfg(test)]
-    fn with_pool_sandbox_lister(mut self, lister: PoolSandboxLister) -> Self {
-        self.pool_sandbox_lister = lister;
         self
     }
 
@@ -2770,7 +2735,6 @@ mod adapter;
 mod import_helpers;
 mod lookup;
 mod memory_policy_cache;
-mod pools;
 mod snapshots;
 mod startup_recovery;
 mod support;

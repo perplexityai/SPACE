@@ -82,219 +82,6 @@ fn insert_ready_build_dated(
     .unwrap();
 }
 
-fn pool_sandbox(
-    sandbox_id: &str,
-    pool_template: &str,
-    lifecycle: sbx_proto::SandboxLifecycleState,
-) -> sbx_proto::SandboxListElement {
-    sbx_proto::SandboxListElement {
-        sandbox_id: sandbox_id.to_string(),
-        template: Some(pool_template.to_string()),
-        pool_template: Some(pool_template.to_string()),
-        lifecycle: Some(lifecycle as i32),
-        ..Default::default()
-    }
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn omitted_sandbox_counts_skip_the_sandbox_listing_and_keep_the_rest_of_the_reply() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    let conn = crate::db::test_conn();
-    insert_ready_build(&conn, "pooled", "sha256:pooled");
-    insert_ready_build(&conn, "unpooled", "sha256:unpooled");
-    crate::db::insert_pool(&conn, "pooled", 3, "snapshot", 2, 1024).unwrap();
-    let listing = vec![
-        pool_sandbox("warm-a", "pooled", sbx_proto::SandboxLifecycleState::Paused),
-        pool_sandbox("warm-b", "pooled", sbx_proto::SandboxLifecycleState::Paused),
-        pool_sandbox(
-            "filling",
-            "pooled",
-            sbx_proto::SandboxLifecycleState::Creating,
-        ),
-    ];
-    let listings = Arc::new(AtomicUsize::new(0));
-    let lister = PoolSandboxLister::new({
-        let listings = Arc::clone(&listings);
-        move |_, _| {
-            listings.fetch_add(1, Ordering::SeqCst);
-            let listing = listing.clone();
-            Box::pin(async move { listing })
-        }
-    });
-    let service = TemplateManagerService::new(conn)
-        .unwrap()
-        .without_sbx_connect_retries()
-        .with_pool_sandbox_lister(lister);
-
-    let counted_templates = service
-        .list_templates(internal_request(ListTemplatesRequest::default()))
-        .await
-        .unwrap()
-        .into_inner();
-    let counted_pools = service
-        .pool_status(internal_request(PoolStatusRequest::default()))
-        .await
-        .unwrap()
-        .into_inner();
-    assert_eq!(listings.load(Ordering::SeqCst), 2);
-    let pooled = counted_templates
-        .templates
-        .iter()
-        .find(|template| template.name == "pooled")
-        .expect("pooled template listed");
-    assert_eq!(pooled.pool_current, 2);
-    assert_eq!(counted_pools.pools.len(), 1);
-    assert_eq!(counted_pools.pools[0].current_count, 2);
-    assert_eq!(counted_pools.pools[0].pending_count, 1);
-    assert_eq!(counted_pools.pools[0].sandbox_ids.len(), 3);
-
-    let omitted_templates = service
-        .list_templates(internal_request(ListTemplatesRequest {
-            omit_sandbox_counts: true,
-        }))
-        .await
-        .unwrap()
-        .into_inner();
-    let omitted_pools = service
-        .pool_status(internal_request(PoolStatusRequest {
-            template: None,
-            omit_sandbox_counts: true,
-        }))
-        .await
-        .unwrap()
-        .into_inner();
-    assert_eq!(
-        listings.load(Ordering::SeqCst),
-        2,
-        "omitting the counts must not list the node's sandboxes"
-    );
-
-    let mut expected_templates = counted_templates;
-    for template in &mut expected_templates.templates {
-        template.pool_current = 0;
-    }
-    assert_eq!(omitted_templates, expected_templates);
-    let mut expected_pools = counted_pools;
-    for pool in &mut expected_pools.pools {
-        pool.current_count = 0;
-        pool.pending_count = 0;
-        pool.sandbox_ids.clear();
-    }
-    assert_eq!(omitted_pools, expected_pools);
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn pool_counts_read_only_pool_members_and_match_a_sandbox_manager_that_ignores_the_filter() {
-    use pplx_space_sbx_mgr_client::ListSelection;
-    use sbx_proto::SandboxLifecycleState::{Creating, Failed, Paused, Started, Starting};
-
-    let unpooled =
-        |sandbox_id: &str, template: &str, lifecycle: sbx_proto::SandboxLifecycleState| {
-            sbx_proto::SandboxListElement {
-                sandbox_id: sandbox_id.to_string(),
-                template: Some(template.to_string()),
-                lifecycle: Some(lifecycle as i32),
-                ..Default::default()
-            }
-        };
-    let node_sandboxes = vec![
-        pool_sandbox("warm-a", "pooled", Paused),
-        unpooled("user-paused", "pooled", Paused),
-        pool_sandbox("filling", "pooled", Creating),
-        pool_sandbox("warm-b", "pooled", Paused),
-        unpooled("user-started", "other", Started),
-        pool_sandbox("starting", "pooled", Starting),
-        pool_sandbox("failed", "pooled", Failed),
-        pool_sandbox("other-warm", "other", Paused),
-    ];
-
-    let mut replies = Vec::new();
-    for honors_filter in [true, false] {
-        let conn = crate::db::test_conn();
-        insert_ready_build(&conn, "pooled", "sha256:pooled");
-        insert_ready_build(&conn, "other", "sha256:other");
-        insert_ready_build(&conn, "unpooled", "sha256:unpooled");
-        crate::db::insert_pool(&conn, "pooled", 3, "snapshot", 2, 1024).unwrap();
-        crate::db::insert_pool(&conn, "other", 1, "snapshot", 2, 1024).unwrap();
-        let selections = Arc::new(Mutex::new(Vec::new()));
-        let lister = PoolSandboxLister::new({
-            let selections = Arc::clone(&selections);
-            let node_sandboxes = node_sandboxes.clone();
-            move |_, selection| {
-                selections.lock().unwrap().push(selection);
-                let listed = node_sandboxes
-                    .iter()
-                    .filter(|sandbox| {
-                        !(honors_filter && selection == ListSelection::PoolMembers)
-                            || sandbox.pool_template.is_some()
-                    })
-                    .cloned()
-                    .collect();
-                Box::pin(async move { listed })
-            }
-        });
-        let service = TemplateManagerService::new(conn)
-            .unwrap()
-            .without_sbx_connect_retries()
-            .with_pool_sandbox_lister(lister);
-        let templates = service
-            .list_templates(internal_request(ListTemplatesRequest::default()))
-            .await
-            .unwrap()
-            .into_inner();
-        let pools = service
-            .pool_status(internal_request(PoolStatusRequest::default()))
-            .await
-            .unwrap()
-            .into_inner();
-        assert_eq!(
-            *selections.lock().unwrap(),
-            vec![ListSelection::PoolMembers; 2],
-            "both counting reads must ask sandbox-manager for pool members only"
-        );
-        replies.push((templates, pools));
-    }
-
-    let (filtered, unfiltered) = (&replies[0], &replies[1]);
-    assert_eq!(filtered, unfiltered);
-    let (templates, pools) = filtered;
-    let pool_current = |name: &str| {
-        templates
-            .templates
-            .iter()
-            .find(|template| template.name == name)
-            .map(|template| template.pool_current)
-    };
-    assert_eq!(pool_current("pooled"), Some(2));
-    assert_eq!(pool_current("other"), Some(1));
-    assert_eq!(pool_current("unpooled"), Some(0));
-    let pool = |name: &str| {
-        pools
-            .pools
-            .iter()
-            .find(|pool| pool.template == name)
-            .map(|pool| {
-                (
-                    pool.current_count,
-                    pool.pending_count,
-                    pool.sandbox_ids.clone(),
-                )
-            })
-    };
-    assert_eq!(
-        pool("pooled"),
-        Some((
-            2,
-            2,
-            ["warm-a", "filling", "warm-b", "starting", "failed"]
-                .map(String::from)
-                .to_vec()
-        ))
-    );
-    assert_eq!(pool("other"), Some((1, 0, vec!["other-warm".to_string()])));
-}
-
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn list_templates_does_not_wait_on_a_stalled_sandbox_memory_policy() {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -361,50 +148,6 @@ async fn list_templates_does_not_wait_on_a_stalled_sandbox_memory_policy() {
         assert_eq!(list().await, (Some(2048), std::time::Duration::ZERO));
     }
     assert_eq!(resolves.load(Ordering::SeqCst), 2);
-}
-
-#[test]
-fn pool_shape_prefers_request_then_template_settings() {
-    let conn = crate::db::test_conn();
-    crate::db::update_template_snapshot_policy(&conn, "seed", true, 1, 512).unwrap();
-    let settings = crate::db::get_template_settings(&conn, "seed")
-        .unwrap()
-        .expect("settings row");
-    let existing_pool = crate::db::PoolRow {
-        template: "seed".to_string(),
-        target_count: 3,
-        boot_mode: "snapshot".to_string(),
-        vcpu: 4,
-        memory_mib: 2048,
-    };
-    let runtime_defaults = TemplateRuntimeDefaults {
-        vcpu: Some(8),
-        memory_mib: Some(4096),
-        disk_size_mb: None,
-    };
-
-    assert_eq!(
-        pools::resolve_pool_shape(
-            Some((2, 1024)),
-            Some(&settings),
-            Some(&existing_pool),
-            runtime_defaults
-        ),
-        (2, 1024)
-    );
-    assert_eq!(
-        pools::resolve_pool_shape(
-            None,
-            Some(&settings),
-            Some(&existing_pool),
-            runtime_defaults
-        ),
-        (1, 512)
-    );
-    assert_eq!(
-        pools::resolve_pool_shape(None, None, Some(&existing_pool), runtime_defaults),
-        (4, 2048)
-    );
 }
 
 #[test]
@@ -735,7 +478,6 @@ fn dependent_sandbox_ids_for_template_build_matches_exact_build() {
         dependent_sandbox_ids_for_template_delete_target(
             &sandboxes,
             TemplateBuildDeleteTarget::Builds(&[build_row("code-runtime", "sha256:new")]),
-            DependentSandboxScope::All,
         ),
         vec![(
             "code-runtime".to_string(),
@@ -775,7 +517,6 @@ fn dependent_sandbox_ids_for_template_builds_reports_each_matching_build() {
                 build_row("code-runtime", "sha256:new"),
                 build_row("code-runtime", "sha256:old")
             ]),
-            DependentSandboxScope::All,
         ),
         vec![
             (
@@ -794,21 +535,12 @@ fn dependent_sandbox_ids_for_template_builds_reports_each_matching_build() {
 
 #[test]
 fn dependent_sandbox_ids_for_template_delete_matches_template_without_build_rows() {
-    let sandboxes = vec![
-        sbx_proto::SandboxListElement {
-            sandbox_id: "missing-build-row".to_string(),
-            template: Some("code-runtime".to_string()),
-            image_hash: Some("sha256:missing".to_string()),
-            ..Default::default()
-        },
-        sbx_proto::SandboxListElement {
-            sandbox_id: "pool-member".to_string(),
-            template: Some("code-runtime".to_string()),
-            image_hash: Some("sha256:pool".to_string()),
-            pool_template: Some("code-runtime".to_string()),
-            ..Default::default()
-        },
-    ];
+    let sandboxes = vec![sbx_proto::SandboxListElement {
+        sandbox_id: "missing-build-row".to_string(),
+        template: Some("code-runtime".to_string()),
+        image_hash: Some("sha256:missing".to_string()),
+        ..Default::default()
+    }];
 
     assert_eq!(
         dependent_sandbox_ids_for_template_delete_target(
@@ -816,7 +548,6 @@ fn dependent_sandbox_ids_for_template_delete_matches_template_without_build_rows
             TemplateBuildDeleteTarget::Template {
                 name: "code-runtime"
             },
-            DependentSandboxScope::ExcludePoolMembers,
         ),
         vec![(
             "code-runtime".to_string(),
@@ -1398,7 +1129,7 @@ fn delete_template_retry_completes_db_cleanup_after_disk_removal() {
     let template = "delete-template-retry-test";
 
     let conn = crate::db::test_conn();
-    crate::db::insert_pool(&conn, template, 1, "cold", 2, 1024).unwrap();
+    pplx_space_template_mgr_store::pools::insert_pool(&conn, template, 1, "cold", 2, 1024).unwrap();
     crate::db::upsert_template_settings(&conn, template, &AutoLifecyclePolicy::disabled()).unwrap();
     let service = TemplateManagerService::new_with_template_root(conn, temp.path()).unwrap();
 
@@ -1415,7 +1146,11 @@ fn delete_template_retry_completes_db_cleanup_after_disk_removal() {
         .expect("retry after disk removal should complete stale DB cleanup");
 
     let conn = service.db.lock().unwrap();
-    assert!(crate::db::get_pool(&conn, template).unwrap().is_none());
+    assert!(
+        pplx_space_template_mgr_store::pools::get_pool(&conn, template)
+            .unwrap()
+            .is_none()
+    );
     assert!(
         crate::db::get_template_settings(&conn, template)
             .unwrap()
@@ -2959,7 +2694,7 @@ async fn register_template_uses_producer_algorithm(
 }
 
 #[tokio::test]
-async fn firmware_template_refuses_pool_and_snapshot_intent_before_persisting() {
+async fn firmware_template_refuses_snapshot_intent_before_persisting() {
     let root = tempfile::tempdir().unwrap();
     let conn = crate::db::test_conn();
     let execution = serde_json::from_value(serde_json::json!({
@@ -3002,13 +2737,6 @@ async fn firmware_template_refuses_pool_and_snapshot_intent_before_persisting() 
     let original = crate::db::get_template_settings(&service.db.lock().unwrap(), "firmware-test")
         .unwrap()
         .unwrap();
-    let pool = service
-        .create_pool(internal_request(CreatePoolRequest {
-            template: "firmware-test".into(),
-            ..Default::default()
-        }))
-        .await
-        .unwrap_err();
     let snapshot = service
         .update_template_snapshot_policy(internal_request(UpdateTemplateSnapshotPolicyRequest {
             template: "firmware-test".into(),
@@ -3017,10 +2745,8 @@ async fn firmware_template_refuses_pool_and_snapshot_intent_before_persisting() 
         }))
         .await
         .unwrap_err();
-    assert_eq!(pool.code(), tonic::Code::FailedPrecondition);
     assert_eq!(snapshot.code(), tonic::Code::FailedPrecondition);
     let db = service.db.lock().unwrap();
-    assert!(crate::db::get_pool(&db, "firmware-test").unwrap().is_none());
     let retained = crate::db::get_template_settings(&db, "firmware-test")
         .unwrap()
         .unwrap();

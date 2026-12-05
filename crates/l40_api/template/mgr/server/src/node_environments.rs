@@ -24,8 +24,8 @@ pub(crate) const ENVIRONMENT_PREFETCH_ENV: &str = "SPACE_TEMPLATE_ENVIRONMENT_PR
 /// Whether the node's environments drive prefetch: the environment pass,
 /// which warms each release's twin per environment the node can run. Off,
 /// the default, prefetch doesn't read the node's environments and behaves as
-/// before environments. Lookups, Direct pools, node labels and the
-/// placement-gate paths don't depend on it.
+/// before environments. Lookups, node labels and the placement-gate paths
+/// don't depend on it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum EnvironmentAwareness {
     #[default]

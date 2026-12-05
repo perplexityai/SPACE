@@ -5,16 +5,9 @@ import "net/policy/v1/policy.proto";
 import "sandbox/manager/v1/manager.proto";
 import "execution/v1/execution.proto";
 
+// Retired with node-local template pools; services cannot reserve names, so
+// do not reuse these: CreatePool, DeletePool, PoolStatus.
 service TemplateManager {
-  // Create a pool for a template.
-  rpc CreatePool(CreatePoolRequest) returns (CreatePoolResponse);
-
-  // Delete a pool.
-  rpc DeletePool(DeletePoolRequest) returns (DeletePoolResponse);
-
-  // Get pool status.
-  rpc PoolStatus(PoolStatusRequest) returns (PoolStatusResponse);
-
   // Delete a template (all builds, snapshots, and tags).
   // Refuses with a retryable ABORTED while a pull, import, registration,
   // compression, delete or startup check holds any of its builds; pulls,
@@ -25,16 +18,14 @@ service TemplateManager {
   rpc DeleteTemplate(DeleteTemplateRequest) returns (DeleteTemplateResponse);
 
   // Delete a template's cached builds the way the cache GC evicts one, only
-  // while none was created or used in the last idle_secs. Deletes the
-  // template's local pool and its members first, even when it then keeps the
-  // template, since pool refills keep its builds in use. Fails with FAILED_PRECONDITION while
-  // a build is that recent, pinned, used by a local sandbox or targeted by a
-  // warm pool, ABORTED while the cache GC or another eviction is running or a
-  // pull, import, registration or delete holds one of its builds, and
-  // NOT_FOUND when no build is cached.
+  // while none was created or used in the last idle_secs. Fails with
+  // FAILED_PRECONDITION while a build is that recent, pinned, used by a local
+  // sandbox or targeted by a warm pool, ABORTED while the cache GC or another
+  // eviction is running or a pull, import, registration or delete holds one
+  // of its builds, and NOT_FOUND when no build is cached.
   rpc DeleteIdleTemplate(DeleteIdleTemplateRequest) returns (DeleteIdleTemplateResponse);
 
-  // List all templates with snapshot/pool status.
+  // List all templates with their base-snapshot status.
   rpc ListTemplates(ListTemplatesRequest) returns (ListTemplatesResponse);
 
   // ── Template transfer / versioning ─────────────────────────────────────────
@@ -51,7 +42,7 @@ service TemplateManager {
   // Get template build metadata, resolve tag/hash, match snapshot.
   rpc GetTemplate(GetTemplateRequest) returns (GetTemplateResponse);
 
-  // Delete a specific build (refuses if referenced by sandboxes/pools).
+  // Delete a specific build (refuses if referenced by sandboxes).
   // Refuses with a retryable ABORTED while a pull, import, registration,
   // compression, delete or startup check holds the digest; pulls, imports
   // and registrations of it wait for a running delete instead.
@@ -78,42 +69,10 @@ message GetCapabilitiesResponse {
   bool reads_twin_metadata = 1;
 }
 
-message CreatePoolRequest {
-  string template = 1;
-  optional uint32 target_count = 2;
-  string boot_mode = 3;  // "snapshot" or "cold"
-  optional uint32 vcpu = 4;
-  optional uint32 memory_mib = 5;
-}
-
-message CreatePoolResponse {}
-
-message DeletePoolRequest {
-  string template = 1;
-}
-
-message DeletePoolResponse {
-  repeated string deleted_sandbox_ids = 1;
-}
-
-message PoolStatusRequest {
-  optional string template = 1;
-  // See ListTemplatesRequest.omit_sandbox_counts. When set, every PoolInfo
-  // reports current_count and pending_count as 0 and sandbox_ids as empty.
-  bool omit_sandbox_counts = 2;
-}
-
-message PoolStatusResponse {
-  repeated PoolInfo pools = 1;
-}
-
-message PoolInfo {
-  string template = 1;
-  uint32 target_count = 2;
-  uint32 current_count = 3;
-  uint32 pending_count = 4;
-  repeated string sandbox_ids = 5;
-}
+// Retired with node-local template pools; messages cannot be reserved, so do
+// not reuse these names: CreatePoolRequest, CreatePoolResponse,
+// DeletePoolRequest, DeletePoolResponse, PoolStatusRequest,
+// PoolStatusResponse, PoolInfo.
 
 message DeleteTemplateRequest {
   string template = 1;
@@ -130,11 +89,10 @@ message DeleteIdleTemplateRequest {
 message DeleteIdleTemplateResponse {}
 
 message ListTemplatesRequest {
-  // Skip listing the node's sandboxes, which only pool counts need: every
-  // TemplateFullInfo reports pool_current as 0. For callers that read only
-  // template identity or settings. Unset keeps the counts. A
-  // template-manager, or a node-api relay, that predates the field ignores or
-  // drops it, and the counts are then computed.
+  // Ignored: this template-manager lists no sandboxes for ListTemplates. A
+  // template-manager that still reports node-local pool counts skips the
+  // sandbox listing they need when this is set, so callers keep setting it
+  // while one may answer.
   bool omit_sandbox_counts = 1;
 }
 
@@ -145,8 +103,9 @@ message ListTemplatesResponse {
 message TemplateFullInfo {
   string name = 1;
   bool has_base_snapshot = 2;
-  optional uint32 pool_target = 3;
-  uint32 pool_current = 4;
+  // Node-local template pool status, retired with node-local template pools.
+  reserved 3, 4;
+  reserved "pool_target", "pool_current";
   // Logical expanded rootfs artifact size from build metadata or object transfer.
   optional uint64 artifact_size_bytes = 5;
   optional uint64 base_snapshot_size_bytes = 6;

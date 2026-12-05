@@ -653,19 +653,12 @@ pub(crate) use pplx_space_template_mgr_store::snapshots::{
     list_snapshots, upsert_snapshot,
 };
 
-// ── Pools ──────────────────────────────────────────────────────────────────
-
-pub(crate) use pplx_space_template_mgr_store::pools::{
-    PoolRow, delete_pool, get_all_pools, get_pool, insert_pool,
-};
-
 // ── Template settings ──────────────────────────────────────────────────────
 
 pub(crate) use pplx_space_template_mgr_store::template_settings::{
-    TemplateNetworkPolicyUpdate, TemplateNetworkPolicyUpsertError, TemplateSettingsRow,
-    get_template_settings, list_template_settings, list_template_snapshot_policies,
-    record_snapshot_reconcile_completed, record_snapshot_reconcile_started,
-    update_template_snapshot_policy,
+    TemplateNetworkPolicyUpdate, TemplateNetworkPolicyUpsertError, get_template_settings,
+    list_template_settings, list_template_snapshot_policies, record_snapshot_reconcile_completed,
+    record_snapshot_reconcile_started, update_template_snapshot_policy,
 };
 use pplx_space_template_mgr_store::template_settings::{
     try_update_template_network_policy_tx, upsert_template_settings_tx,

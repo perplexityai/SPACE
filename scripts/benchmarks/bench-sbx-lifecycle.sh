@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Benchmark sandbox lifecycle operations (17 tests).
+# Benchmark sandbox lifecycle operations (14 tests).
 #
 # All lifecycle commands use --blocking. For "to running+ready" operations this
 # relies on the spaced guest/host channel delivering ReadyNotification to
@@ -9,21 +9,18 @@
 # Tests:                          Pre-state
 #  1. create (cold)               —
 #  2. create (base-snapshot)      —
-#  3. create (pool)               pool exists
-#  4. start (cold)                created(cold)
-#  5. start (base-snapshot)       created(base-snap)
-#  6. stop                        running+ready
-#  7. stop (immediate-kill)       running+ready
-#  8. delete                      stopped
-#  9. pause                       running+ready
-# 10. resume (paused)             paused (manually)
-# 11. resume (pool)               paused (from pool adopt)
-# 12. suspend                     running+ready
-# 13. restore                     suspended
-# 14. checkpoint                  running+ready
-# 15. create+start (cold)         — (E2E)
-# 16. create+start (base-snap)    — (E2E)
-# 17. create+resume (pool)        — (E2E)
+#  3. start (cold)                created(cold)
+#  4. start (base-snapshot)       created(base-snap)
+#  5. stop                        running+ready
+#  6. stop (immediate-kill)       running+ready
+#  7. delete                      stopped
+#  8. pause                       running+ready
+#  9. resume (paused)             paused (manually)
+# 10. suspend                     running+ready
+# 11. restore                     suspended
+# 12. checkpoint                  running+ready
+# 13. create+start (cold)         — (E2E)
+# 14. create+start (base-snap)    — (E2E)
 #
 # Usage:
 #   ./scripts/benchmarks/bench-sbx-lifecycle.sh [<host>] [--template <tpl>] [--iterations <n>] [--environment <reference>] [--only <ops>]
@@ -31,10 +28,10 @@
 # Remote SSH user defaults to deploy; override with SSH_USER=dev if needed.
 #
 # --only: comma-separated list of operations to run. If omitted, all run.
-#   Operations: create_cold, create_base_snap, create_pool,
+#   Operations: create_cold, create_base_snap,
 #     start_cold, start_base_snap, stop, stop_immediate, delete, pause,
-#     resume_paused, resume_pool, suspend, restore,
-#     checkpoint, e2e_cold, e2e_base_snap, e2e_pool
+#     resume_paused, suspend, restore,
+#     checkpoint, e2e_cold, e2e_base_snap
 set -Eeuo pipefail
 
 SSH_USER="${SSH_USER:-deploy}"
@@ -44,7 +41,6 @@ ITERATIONS=5
 ENVIRONMENT_REFERENCE=""
 BIN="/space/bin"
 HAS_MEMFILE=0
-HAS_POOL=0
 ONLY=""
 TMPDIR_BENCH=$(mktemp -d /tmp/bench-sbx-XXXXXX)
 CLEANUP_IDS=()
@@ -98,7 +94,7 @@ fi
 CREATE_RUNTIME_FLAGS="${CREATE_RUNTIME_ARGS[*]}"
 
 # Check if a benchmark should run based on --only filter.
-# Usage: should_run "resume_pool" || return
+# Usage: should_run "resume_paused" || return
 should_run() {
   [[ -z "$ONLY" ]] && return 0
   echo ",$ONLY," | grep -q ",$1,"
@@ -284,23 +280,6 @@ wait_sandbox_state() {
   return 1
 }
 
-wait_pool_ready() {
-  local iter="$1"
-  for _ in $(seq 1 30); do
-    local tpl_list tpl_row pool_info ready
-    tpl_list=$(remote "$BIN/space-tmplmgr" list 2>&1) || true
-    tpl_row=$(echo "$tpl_list" | grep "$TEMPLATE" || true)
-    pool_info=$(echo "$tpl_row" | grep -oE '[0-9]+/[0-9]+' || true)
-    if [[ -n "$pool_info" ]]; then
-      ready=$(echo "$pool_info" | cut -d/ -f1)
-      [[ "$ready" -gt 0 ]] && return 0
-    fi
-    echo "  [$iter/$ITERATIONS] waiting for pool..."
-    sleep 2
-  done
-  return 1
-}
-
 # ── Statistics ──────────────────────────────────────────────────────────────
 
 compute_stats() {
@@ -407,33 +386,20 @@ check_prereqs() {
   fi
   echo "  template '$TEMPLATE': OK"
 
-  local tpl_row
-  tpl_row=$(echo "$tpl_list" | grep "$TEMPLATE" || true)
-
+  # The BASE SNAP column is found by its header, since an older space-tmplmgr
+  # prints a POOL column after it.
   local base_snap_cell
-  base_snap_cell=$(echo "$tpl_row" | awk -F'┆' '{ cell=$(NF-1); gsub(/^[[:space:]]+|[[:space:]]+$/, "", cell); print cell }')
+  base_snap_cell=$(printf '%s\n' "$tpl_list" | awk -F'┆' -v tpl="$TEMPLATE" '
+    /BASE SNAP/ { for (i = 1; i <= NF; i++) if ($i ~ /BASE SNAP/) col = i; next }
+    col && !found && index($0, tpl) { found = 1; cell = $col; gsub(/│/, "", cell); gsub(/^[[:space:]]+|[[:space:]]+$/, "", cell); print cell }')
   if [[ "$base_snap_cell" == on* || "$base_snap_cell" == yes* ]]; then
     HAS_MEMFILE=1; echo "  base snapshot: OK"
   else
     echo "  base snapshot: NOT FOUND (base-snapshot tests will be skipped)"
   fi
-
-  local pool_info
-  pool_info=$(echo "$tpl_row" | grep -oE '[0-9]+/[0-9]+' || true)
-  if [[ -n "$pool_info" ]]; then
-    local pool_current
-    pool_current=$(echo "$pool_info" | cut -d/ -f1)
-    if [[ "$pool_current" -gt 0 ]]; then
-      HAS_POOL=1; echo "  pool: OK ($pool_info)"
-    else
-      echo "  pool: 0 ready ($pool_info) (pool tests will be skipped)"
-    fi
-  else
-    echo "  pool: NOT FOUND (pool tests will be skipped)"
-  fi
 }
 
-# ── Benchmark Functions (17 operations) ─────────────────────────────────────
+# ── Benchmark Functions (14 operations) ─────────────────────────────────────
 
 # 1. create (cold)
 bench_create_cold() {
@@ -465,23 +431,7 @@ bench_create_base_snap() {
   done
 }
 
-# 3. create (pool)
-bench_create_pool() {
-  begin_phase "create (pool)"
-  for i in $(seq 1 "$ITERATIONS"); do
-    begin_iter "$i"
-    wait_pool_ready "$i" || { echo "  [$i/$ITERATIONS] SKIP: no pool"; continue; }
-    local out ms id
-    out=$(remote_timed "$BIN/space-sbxmgr create $CREATE_RUNTIME_FLAGS --template $TEMPLATE --boot-mode pool --blocking")
-    ms=$(first_line "$out")
-    id=$(require_sandbox_id "create (pool) output" "$out")
-    record "create_pool" "$ms"
-    echo "  [$i/$ITERATIONS] create (pool): ${ms}ms  ($id)"
-    [[ -n "$id" ]] && remote "$BIN/space-sbxmgr" delete "$id" --blocking >/dev/null 2>&1 || true
-  done
-}
-
-# 4. start (cold) — created(cold) → running+ready
+# 3. start (cold) — created(cold) → running+ready
 bench_start_cold() {
   begin_phase "start (cold)"
   for i in $(seq 1 "$ITERATIONS"); do
@@ -497,7 +447,7 @@ bench_start_cold() {
   done
 }
 
-# 5. start (base-snapshot) — created(base-snap) → running+ready
+# 4. start (base-snapshot) — created(base-snap) → running+ready
 bench_start_base_snap() {
   begin_phase "start (base-snapshot)"
   for i in $(seq 1 "$ITERATIONS"); do
@@ -519,7 +469,7 @@ bench_start_base_snap() {
   done
 }
 
-# 6. stop — running+ready → stopped, with default graceful kill policy
+# 5. stop — running+ready → stopped, with default graceful kill policy
 bench_stop() {
   begin_phase "stop"
   for i in $(seq 1 "$ITERATIONS"); do
@@ -536,7 +486,7 @@ bench_stop() {
   done
 }
 
-# 7. stop (immediate-kill) — running+ready → stopped, skipping SIGTERM grace
+# 6. stop (immediate-kill) — running+ready → stopped, skipping SIGTERM grace
 bench_stop_immediate() {
   begin_phase "stop (immediate-kill)"
   for i in $(seq 1 "$ITERATIONS"); do
@@ -553,7 +503,7 @@ bench_stop_immediate() {
   done
 }
 
-# 8. delete — created → gone
+# 7. delete — created → gone
 bench_delete() {
   begin_phase "delete"
   for i in $(seq 1 "$ITERATIONS"); do
@@ -568,7 +518,7 @@ bench_delete() {
   done
 }
 
-# 9. pause — running+ready → paused
+# 8. pause — running+ready → paused
 bench_pause() {
   begin_phase "pause"
   for i in $(seq 1 "$ITERATIONS"); do
@@ -585,7 +535,7 @@ bench_pause() {
   done
 }
 
-# 10. resume (paused) — manually paused → running+ready
+# 9. resume (paused) — manually paused → running+ready
 bench_resume_paused() {
   begin_phase "resume (paused)"
   for i in $(seq 1 "$ITERATIONS"); do
@@ -603,28 +553,7 @@ bench_resume_paused() {
   done
 }
 
-# 11. resume (pool) — pool-adopted paused → running+ready
-bench_resume_pool() {
-  begin_phase "resume (pool)"
-  for i in $(seq 1 "$ITERATIONS"); do
-    begin_iter "$i"
-    wait_pool_ready "$i" || { echo "  [$i/$ITERATIONS] SKIP: no pool"; continue; }
-    local out ms id
-    # Adopt without autostart → paused sandbox
-    out=$(remote "$BIN/space-sbxmgr" create "${CREATE_RUNTIME_ARGS[@]}" --template "$TEMPLATE" --boot-mode pool --blocking 2>&1)
-    id=$(printf '%s\n' "$out" | parse_sandbox_id)
-    [[ -z "$id" ]] && { echo "  [$i/$ITERATIONS] ERROR: adopt failed"; continue; }
-    track_sandbox "$id"
-    # Time the resume
-    out=$(remote_timed "$BIN/space-sbxmgr resume $id --blocking")
-    ms=$(first_line "$out")
-    record "resume_pool" "$ms"
-    echo "  [$i/$ITERATIONS] resume (pool): ${ms}ms  ($id)"
-    remote "$BIN/space-sbxmgr" delete "$id" --blocking >/dev/null 2>&1 || true
-  done
-}
-
-# 12. suspend — running+ready → suspended
+# 10. suspend — running+ready → suspended
 bench_suspend() {
   begin_phase "suspend"
   for i in $(seq 1 "$ITERATIONS"); do
@@ -641,7 +570,7 @@ bench_suspend() {
   done
 }
 
-# 13. restore — suspended → running+ready
+# 11. restore — suspended → running+ready
 bench_restore() {
   begin_phase "restore"
   for i in $(seq 1 "$ITERATIONS"); do
@@ -660,7 +589,7 @@ bench_restore() {
   done
 }
 
-# 14. checkpoint — running+ready → running+ready, with a full snapshot captured
+# 12. checkpoint — running+ready → running+ready, with a full snapshot captured
 bench_checkpoint() {
   begin_phase "checkpoint"
   for i in $(seq 1 "$ITERATIONS"); do
@@ -677,7 +606,7 @@ bench_checkpoint() {
   done
 }
 
-# 15. create+start (cold) — E2E
+# 13. create+start (cold) — E2E
 bench_e2e_cold() {
   begin_phase "create+start (cold)"
   for i in $(seq 1 "$ITERATIONS"); do
@@ -692,7 +621,7 @@ bench_e2e_cold() {
   done
 }
 
-# 16. create+start (base-snapshot) — E2E
+# 14. create+start (base-snapshot) — E2E
 bench_e2e_base_snap() {
   begin_phase "create+start (base-snapshot)"
   for i in $(seq 1 "$ITERATIONS"); do
@@ -707,22 +636,6 @@ bench_e2e_base_snap() {
   done
 }
 
-# 17. create+resume (pool) — E2E
-bench_e2e_pool() {
-  begin_phase "create+resume (pool)"
-  for i in $(seq 1 "$ITERATIONS"); do
-    begin_iter "$i"
-    wait_pool_ready "$i" || { echo "  [$i/$ITERATIONS] SKIP: no pool"; continue; }
-    local out ms id
-    out=$(remote_timed "$BIN/space-sbxmgr create $CREATE_RUNTIME_FLAGS --template $TEMPLATE --autostart --boot-mode pool --blocking")
-    ms=$(first_line "$out")
-    id=$(require_sandbox_id "create+resume (pool) output" "$out")
-    record "e2e_pool" "$ms"
-    echo "  [$i/$ITERATIONS] create+resume (pool): ${ms}ms  ($id)"
-    [[ -n "$id" ]] && remote "$BIN/space-sbxmgr" delete "$id" --blocking >/dev/null 2>&1 || true
-  done
-}
-
 # ── Results ─────────────────────────────────────────────────────────────────
 
 print_results() {
@@ -733,20 +646,20 @@ print_results() {
   printf " %-26s %8s %8s %8s %8s\n" "──────────────────────────" "──────" "──────" "──────" "──────"
 
   local ops=(
-    "create_cold" "create_base_snap" "create_pool"
+    "create_cold" "create_base_snap"
     "start_cold" "start_base_snap"
     "stop" "stop_immediate" "delete" "pause"
-    "resume_paused" "resume_pool"
+    "resume_paused"
     "suspend" "restore" "checkpoint"
-    "e2e_cold" "e2e_base_snap" "e2e_pool"
+    "e2e_cold" "e2e_base_snap"
   )
   local labels=(
-    "create (cold)" "create (base-snapshot)" "create (pool)"
+    "create (cold)" "create (base-snapshot)"
     "start (cold)" "start (base-snapshot)"
     "stop" "stop (immediate-kill)" "delete" "pause"
-    "resume (paused)" "resume (from-pool)"
+    "resume (paused)"
     "suspend" "restore" "checkpoint"
-    "create+start (cold)" "create+start (base-snap)" "create+resume (pool)"
+    "create+start (cold)" "create+start (base-snap)"
   )
 
   for idx in "${!ops[@]}"; do
@@ -779,7 +692,6 @@ main() {
   # Create variants
   if should_run create_cold; then bench_create_cold; fi
   if should_run create_base_snap && [[ "$HAS_MEMFILE" -gt 0 && -z "$ENVIRONMENT_REFERENCE" ]]; then bench_create_base_snap; fi
-  if should_run create_pool && [[ "$HAS_POOL" -gt 0 && -z "$ENVIRONMENT_REFERENCE" ]]; then bench_create_pool; fi
 
   # Start variants
   if should_run start_cold; then bench_start_cold; fi
@@ -793,7 +705,6 @@ main() {
 
   # Resume variants
   if should_run resume_paused; then bench_resume_paused; fi
-  if should_run resume_pool && [[ "$HAS_POOL" -gt 0 && -z "$ENVIRONMENT_REFERENCE" ]]; then bench_resume_pool; fi
 
   # Suspend / restore
   if should_run suspend; then bench_suspend; fi
@@ -803,7 +714,6 @@ main() {
   # End-to-end
   if should_run e2e_cold; then bench_e2e_cold; fi
   if should_run e2e_base_snap && [[ "$HAS_MEMFILE" -gt 0 && -z "$ENVIRONMENT_REFERENCE" ]]; then bench_e2e_base_snap; fi
-  if should_run e2e_pool && [[ "$HAS_POOL" -gt 0 && -z "$ENVIRONMENT_REFERENCE" ]]; then bench_e2e_pool; fi
 
   CURRENT_PHASE="results"
   print_results

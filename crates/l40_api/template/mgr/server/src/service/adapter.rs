@@ -2,27 +2,6 @@ use super::*;
 
 #[tonic::async_trait]
 impl TemplateManager for TemplateManagerService {
-    async fn create_pool(
-        &self,
-        request: Request<CreatePoolRequest>,
-    ) -> Result<Response<CreatePoolResponse>, Status> {
-        TemplateManagerService::create_pool(self, request).await
-    }
-
-    async fn delete_pool(
-        &self,
-        request: Request<DeletePoolRequest>,
-    ) -> Result<Response<DeletePoolResponse>, Status> {
-        TemplateManagerService::delete_pool(self, request).await
-    }
-
-    async fn pool_status(
-        &self,
-        request: Request<PoolStatusRequest>,
-    ) -> Result<Response<PoolStatusResponse>, Status> {
-        TemplateManagerService::pool_status(self, request).await
-    }
-
     async fn delete_template(
         &self,
         request: Request<DeleteTemplateRequest>,

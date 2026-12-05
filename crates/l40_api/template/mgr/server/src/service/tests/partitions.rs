@@ -451,56 +451,6 @@ fn base_snapshot_capture_boots_a_twin_under_its_environment() {
     assert_eq!(twin.rootfs_size_mb, Some(4));
 }
 
-/// A new base snapshot in partition X invalidates only the pool sandboxes
-/// that booted X's build, read from each sandbox's own execution; a legacy
-/// snapshot invalidates the template's pool sandboxes as it always has, and
-/// one whose partition can't be read is invalidated too.
-#[test]
-fn a_snapshot_in_one_partition_invalidates_only_that_partition_s_pools() {
-    let other =
-        TemplateCachePartition::Environment(EnvironmentReference::new(Digest::sha256([3; 32])));
-    for booted in [
-        None,
-        Some(TemplateCachePartition::Legacy),
-        Some(twin()),
-        Some(other),
-    ] {
-        assert!(
-            snapshots::snapshot_invalidates_pool_sandbox(TemplateCachePartition::Legacy, booted),
-            "{booted:?}"
-        );
-    }
-    assert!(snapshots::snapshot_invalidates_pool_sandbox(
-        twin(),
-        Some(twin())
-    ));
-    assert!(snapshots::snapshot_invalidates_pool_sandbox(twin(), None));
-    for booted in [Some(TemplateCachePartition::Legacy), Some(other)] {
-        assert!(
-            !snapshots::snapshot_invalidates_pool_sandbox(twin(), booted),
-            "{booted:?}"
-        );
-    }
-
-    let execution = |environment: Option<EnvironmentReference>| {
-        let execution = ExecutionMetadata::initial_firecracker(Arch::X86_64, vec![]);
-        let execution = match environment {
-            Some(environment) => execution.with_environment(environment),
-            None => execution,
-        };
-        pplx_space_execution_common::proto::ExecutionMetadata::from(&execution)
-    };
-    assert_eq!(
-        snapshots::pool_sandbox_partition(Some(&execution(Some(twin_environment())))),
-        Some(twin())
-    );
-    assert_eq!(
-        snapshots::pool_sandbox_partition(Some(&execution(Some(initial())))),
-        Some(TemplateCachePartition::Legacy)
-    );
-    assert_eq!(snapshots::pool_sandbox_partition(None), None);
-}
-
 #[test]
 fn partition_reconciles_report_the_legacy_hash_and_label_twin_errors() {
     use snapshots::PartitionReconcile;

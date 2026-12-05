@@ -3345,8 +3345,9 @@ eviction pass up to 40 minutes late. A create from such a build fails until a
 check restores its row or removes it, or until `DeleteTemplateBuild`, which also
 accepts a digest whose only trace is such a directory or a leftover
 base-snapshot directory, removes it. As with a build that has a row,
-`DeleteTemplateBuild` refuses while a pool references the template. The check
-runs on the GC interval even with template-cache eviction disabled.
+`DeleteTemplateBuild` refuses while a local sandbox still references the
+digest. The check runs on the GC interval even with template-cache eviction
+disabled.
 
 
 ### Template caches per environment
@@ -3491,24 +3492,7 @@ an adopted one bound to another environment; another environment's partition
 skips a row whose binding names a different partition. A build outside the legacy partition is
 captured through sandbox-manager's environment create path, so it cold-boots
 under its own environment, and a node that doesn't admit that environment
-refuses the capture. A rebuilt legacy snapshot invalidates the template's pool
-sandboxes, as before partitions. Another partition's snapshot invalidates only
-the pool sandboxes that booted that partition's build, as each one's execution
-reports it, and any whose partition can't be read.
-
-Pool selection, described below for Cloud Hypervisor, looks at every partition.
-Of the eligible builds it takes a Firecracker build first, then one in the
-legacy partition, then the newest, so a template with an E0 Firecracker build
-keeps booting it. Pool creates and clones reach sandbox-manager without an
-environment, and its lookup of a digest returns the row with the lowest
-partition key, legacy first. So of each digest's rows only that one can be a
-pool's build, which keeps every lookup on the build the pool chose. A legacy
-row can be one whatever its binding, since startup recovery adopts
-legacy-layout builds in place; a row in another environment's partition whose
-binding names a different partition never is. A refill records the use
-on the chosen build in its own partition. With nothing cached, a refill names
-no build, so sandbox-manager resolves and pulls the template's latest release
-for the first member.
+refuses the capture.
 
 Deploy sandbox-manager, build-manager and node-ctl no later than
 template-manager. A sandbox-manager that predates partitions reads and writes
@@ -3918,10 +3902,6 @@ disable their automatic dormancy policies. Reverting binaries alone does not
 translate a recorded execution contract. On CH Linux rollback, restore the
 `ch-54.0-linux-7.2.8-state-v1` name in the allowlist and configured default
 alongside the binaries: the old canonical name selects the cold-only binding.
-Disable pool refill intent before a rolling upgrade. Upgrade node-manager,
-sandbox-manager, and spaced-host before template-manager, then re-enable pools
-once all participants and Windows images are current. Upgrading template-manager
-first can send CH/Linux clones through the older stale-memory clone path.
 
 The environment stores a bounded, versioned machine-state document and a
 RAM artifact alongside the rootfs through the existing snapshot pipeline. Restore
@@ -3954,29 +3934,8 @@ suspend/restore, wake and automatic dormancy paths. Agentless Windows remains
 cold-only. Windows image distribution and managed-tenant admission remain
 separate limitations; see [Windows image preparation](../templates/cloud-hypervisor/windows/README.md).
 
-Pool admission, shape defaults, snapshot checks and refill select the same
-build from the template's ready builds across every template-cache partition.
-Pool creates and clones reach sandbox-manager without an environment, and its
-lookup of a content hash returns the row with the lowest partition key, so
-only that row of each content hash is a candidate: a legacy-partition row
-before any environment-partition twin. A legacy row is a candidate whatever
-its binding, including a legacy-layout build that startup recovery adopted
-from another environment; an environment-partition row is one only when it's
-bound to that partition's environment. A content hash whose selected row
-isn't pool-capable offers no build, even if a twin in another partition is.
-A pool-capable build's runtime supports prewarmed pools and its guest profile
-supports memory lifecycle; a bound build needs a catalog environment that
-supports memory state. CH requires a current, bound, memory-capable environment and a
-qualified guest agent; an unbound or agentless CH build is not a donor candidate.
-Among the candidates, selection prefers a Firecracker build over any CH build,
-then a legacy-partition build over an environment-partition one, even a newer
-build of another content hash, then the latest recorded build date, then the
-greatest content hash.
-An existing pool can therefore continue using an older eligible build after an
-agentless build is published. Name-only sandbox creation still resolves the
-latest template build; pin the eligible content hash to claim that build's pool.
 Template-wide base-snapshot policy follows the latest build its reconciler
-prepares, independently of pool selection. Clones retain their donor's guest-image and execution contracts.
+prepares. Clones retain their donor's guest-image and execution contracts.
 Before copying a paused donor, sandbox-manager captures its current memory so
 the clone's disk and RAM describe the same point in time. This also supplies
 the checkpoint for cold-booted pool donors; capture failure leaves no child.
