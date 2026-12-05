@@ -758,14 +758,13 @@ or builder, set `SPACE_NODE_API_AUTH_TRUSTED_POLICY_SERVICE_ACCOUNTS` to the
 service accounts that own policy intent. It must be nonempty on both roles or
 node-api refuses to start. These accounts must also be admitted by the normal
 and internal surface allowlists for the RPCs they call. Policy trust is
-independent of the `SpacedWaitReady` trust set. Policy-bearing pool adoption
-uses the internal surface, so its caller needs an internal-audience token.
+independent of the `SpacedWaitReady` trust set.
 
 Shared static-token fallback cannot mutate policy when Kubernetes
 authentication is enabled; static-only deployments retain that authority.
-Policy-bearing cold creation and internal pool adoption require a trusted
-caller. Cold creation and pool adoption also require policy authority for a
-nonzero sandbox-policy generation, even without an override. Requests with no
+Policy-bearing cold creation requires a trusted caller. Cold creation also
+requires policy authority for a nonzero sandbox-policy generation, even
+without an override. Requests with no
 overrides and generation zero remain available to otherwise admitted callers
 and inherit the template's policy. Durable-artifact snapshot copies, classed or
 not, also require a trusted caller. Guest-bridge accounts already have separate

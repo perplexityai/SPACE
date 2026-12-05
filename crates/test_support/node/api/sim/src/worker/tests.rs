@@ -257,49 +257,6 @@ async fn suspend_on_node_a_then_wake_on_node_b_restores() {
 }
 
 #[tokio::test]
-async fn internal_adopt_pool_sandbox_claims_paused_member() {
-    let (_dir, svc, internal, state) = fresh_pair("node-a");
-    let mut create = test_create_request("pool-1");
-    create.owner = "pool".into();
-    create.pool_template = Some("seed".into());
-    svc.create_sandbox(Request::new(create)).await.unwrap();
-    state
-        .transition("pool-1", &[status::CREATING], status::PAUSED)
-        .await
-        .unwrap();
-
-    let mut env = std::collections::BTreeMap::new();
-    env.insert("SANDBOX_TYPE".to_string(), "example-workload".to_string());
-
-    let adopted = internal
-        .adopt_pool_sandbox(Request::new(sbx::AdoptPoolSandboxRequest {
-            template: "seed".into(),
-            owner: "user:00000000-0000-0000-0000-000000000020".into(),
-            env: env.clone().into_iter().collect(),
-            auto_lifecycle: None,
-            network_policy: None,
-            network_policy_generation: 0,
-            network_policy_authority: PolicyAuthority::Cluster.as_proto_i32(),
-            auto_lifecycle_authority: PolicyAuthority::Cluster.as_proto_i32(),
-            content_hash: Some("hash-seed".into()),
-            template_network_policy: None,
-            template_network_policy_generation: 0,
-            template_network_policy_authority: PolicyAuthority::Cluster.as_proto_i32(),
-            route_identity: None,
-        }))
-        .await
-        .unwrap()
-        .into_inner();
-
-    assert_eq!(adopted.sandbox_id, "pool-1");
-    let record = state.get("pool-1").await.unwrap();
-    assert_eq!(record.pool_template, None);
-    assert_eq!(record.user, "user:00000000-0000-0000-0000-000000000020");
-    assert_eq!(record.status, status::PAUSED);
-    assert_eq!(record.process_env, env);
-}
-
-#[tokio::test]
 async fn update_sandbox_replaces_process_env() {
     let (_dir, svc, _internal, state) = fresh_pair("node-a");
     let mut create = test_create_request("pool-1");

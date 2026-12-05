@@ -7,10 +7,7 @@ use std::sync::{
 };
 
 use crate::{
-    proto::{
-        worker_api_client::WorkerApiClient, worker_api_internal_client::WorkerApiInternalClient,
-        worker_api_internal_server::WorkerApiInternalServer, worker_api_server::WorkerApiServer,
-    },
+    proto::{worker_api_client::WorkerApiClient, worker_api_server::WorkerApiServer},
     worker::WorkerApiService,
 };
 use axum::{Router, body::Body, routing::any};
@@ -131,7 +128,6 @@ pub(super) fn bearer<T>(body: T, token: &str) -> Request<T> {
 #[derive(Clone, Copy, Debug)]
 enum Rpc {
     Create,
-    Adopt,
     Network,
     Lifecycle,
     DurableCopy,
@@ -148,19 +144,10 @@ async fn policy_rpc_authentication_reaches_handlers() {
         (true, "space-api", STATIC_TOKEN, false),
         (false, "space-api", STATIC_TOKEN, true),
     ] {
-        for rpc in [
-            Rpc::Create,
-            Rpc::Adopt,
-            Rpc::Network,
-            Rpc::Lifecycle,
-            Rpc::DurableCopy,
-        ] {
+        for rpc in [Rpc::Create, Rpc::Network, Rpc::Lifecycle, Rpc::DurableCopy] {
             let reviews = Arc::new(AtomicUsize::new(0));
             let auth = auth_layer(NodeRole::Worker, k8s, username, reviews.clone());
             let routes = tonic::service::Routes::new(WorkerApiServer::new(WorkerApiService::new(
-                clients.clone(),
-            )))
-            .add_service(WorkerApiInternalServer::new(WorkerApiService::new(
                 clients.clone(),
             )));
             let service = auth.layer(routes);
@@ -185,20 +172,6 @@ async fn policy_rpc_authentication_reaches_handlers() {
                     Rpc::Create => WorkerApiClient::new(service.clone())
                         .create_sandbox(bearer(
                             sbx::CreateRequest {
-                                network_policy,
-                                auto_lifecycle,
-                                network_policy_generation: generation,
-                                network_policy_authority: authority,
-                                auto_lifecycle_authority: authority,
-                                ..Default::default()
-                            },
-                            token,
-                        ))
-                        .await
-                        .map(|_| ()),
-                    Rpc::Adopt => WorkerApiInternalClient::new(service.clone())
-                        .adopt_pool_sandbox(bearer(
-                            sbx::AdoptPoolSandboxRequest {
                                 network_policy,
                                 auto_lifecycle,
                                 network_policy_generation: generation,
@@ -264,7 +237,7 @@ async fn policy_rpc_authentication_reaches_handlers() {
                 }
                 let requires_authority = match rpc {
                     Rpc::Network | Rpc::Lifecycle | Rpc::DurableCopy => true,
-                    Rpc::Create | Rpc::Adopt => network || lifecycle || generation != 0,
+                    Rpc::Create => network || lifecycle || generation != 0,
                 };
                 let allowed = trusted || !requires_authority;
                 assert_eq!(

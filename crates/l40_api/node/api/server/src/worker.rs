@@ -37,7 +37,7 @@ pub struct WorkerApiService {
 
 /// Reject policy-bearing requests from callers node-api did not classify as the
 /// trusted control plane: `SetSandboxNetworkPolicy` and
-/// `SetSandboxAutoLifecyclePolicy`, a `CreateSandbox` or `AdoptPoolSandbox` with a
+/// `SetSandboxAutoLifecyclePolicy`, a `CreateSandbox` with a
 /// policy override or a nonzero generation, an activation auto-lifecycle policy on
 /// `StartSandbox`, `ResumeSandbox` or the internal Wake, and the internal Wake's
 /// runtime upgrade. Policy requests carry an attacker-controllable `authority` and
@@ -1542,26 +1542,6 @@ impl WorkerApi for WorkerApiService {
 
 #[tonic::async_trait]
 impl WorkerApiInternal for WorkerApiService {
-    async fn adopt_pool_sandbox(
-        &self,
-        r: Request<pplx_space_sbx_mgr_client::proto::AdoptPoolSandboxRequest>,
-    ) -> Result<Response<pplx_space_sbx_mgr_client::proto::AdoptPoolSandboxResponse>, Status> {
-        // As with cold create, policy overrides and nonzero generations require
-        // the control-plane capability, including generation-only requests.
-        {
-            let req = r.get_ref();
-            if req.network_policy.is_some()
-                || req.auto_lifecycle.is_some()
-                || req.network_policy_generation != 0
-            {
-                require_policy_mutation_authority(&r)?;
-            }
-        }
-        let response = fwd_sbx_handoff!(self, "AdoptPoolSandbox", adopt_pool_sandbox, r)?;
-        record_sandbox_id(&tracing::Span::current(), &response.get_ref().sandbox_id);
-        Ok(response)
-    }
-
     async fn wake_sandbox(
         &self,
         r: Request<pplx_space_sbx_mgr_client::proto::WakeRequest>,

@@ -102,7 +102,7 @@ pub struct SimWorkerHarnessBuilder {
 }
 
 impl SimWorkerHarnessBuilder {
-    /// Also mount `WorkerApiInternal` (pool adoption, wake) alongside the
+    /// Also mount `WorkerApiInternal` (wake) alongside the
     /// always-mounted `WorkerApi` surface.
     pub fn with_internal_api(mut self) -> Self {
         self.with_internal_api = true;
