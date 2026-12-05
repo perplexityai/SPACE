@@ -2178,7 +2178,7 @@ message DrainPending {                  // can't move yet
   string sandbox_id = 1;
   DrainWait wait = 2;
   bool running = 3;                     // a started VM at the pass's planning read (paused: false)
-  string reason = 4;                    // human text: displayed, never parsed or asserted on
+  string reason = 4;                    // display text, at most 256 bytes; never parsed or asserted on
   google.protobuf.Timestamp since = 5;  // when the row entered its state; display only
   bool pool_member = 6;                 // a warm-pool member, not a user's sandbox
   DrainPendingReason reason_code = 7;
@@ -2192,7 +2192,9 @@ enum DrainWait {
                                //   user's snapshot in flight, a warm-pool eviction, a
                                //   transition that isn't moving)
 }
-message DrainBlocked { string reason = 1; }   // node-wide only; repeated
+message DrainBlocked {    // node-wide only; repeated
+  string reason = 1;      // display text, at most 256 bytes; never parsed or asserted on
+}
 message PreviewDrainNodeRequest { bool include_orphan_inventory = 1; }
 // An evacuating drain's read-only view of an unsealed node. Cheap requests omit
 // full_evidence. Flagged requests return a presence-bearing receipt only after
@@ -2246,7 +2248,7 @@ message DrainPreviewRow {
 message DrainFinding {
   DrainFindingCode code = 1;
   optional string sandbox_id = 2;
-  string detail = 3;
+  string detail = 3;  // display text, at most 256 bytes; never parsed or asserted on
 }
 enum DrainFindingCode {
   DRAIN_FINDING_CODE_UNSPECIFIED = 0;

@@ -1562,7 +1562,11 @@ async fn only_a_report_the_node_sent_is_a_preview() -> TestResult {
             "orphan_inventory_incomplete",
             NO_COVERAGE,
         ),
-        ("over-limit", "evidence_limit", "evidence limit"),
+        (
+            "over-limit",
+            "evidence_limit",
+            "2049 other rows, 1 over the evidence limit of 2048",
+        ),
         ("invalid-row", "invalid_evidence", "invalid evidence"),
     ] {
         let node = insert_node_with(pool, "worker", "k8s", name, false).await?;
@@ -2036,6 +2040,336 @@ async fn invalid_or_conflicting_evacuation_evidence_never_releases_a_placement()
         );
     }
     assert_eq!(named(proven), Vec::<String>::new(), "{body}");
+    Ok(())
+}
+
+/// Runs `insert` with its arguments in a transaction that skips the
+/// foreign-key checks (`session_replication_role = replica`, which the test
+/// database's superuser may set). The dense fixtures copy rows that are valid
+/// by construction, and checking each of thousands of them took about half of
+/// each insert; the reads under test still run with every check in place.
+/// Only foreign-key triggers fire on these inserts today; a new insert
+/// trigger on these tables would be skipped here too.
+#[cfg(feature = "kubernetes")]
+async fn insert_unchecked<'q>(
+    pool: &sqlx::PgPool,
+    insert: sqlx::query::Query<'q, sqlx::Postgres, sqlx::postgres::PgArguments>,
+) -> TestResult {
+    let mut tx = pool.begin().await?;
+    sqlx::query(sql!("SET LOCAL session_replication_role = replica"))
+        .execute(&mut *tx)
+        .await?;
+    insert.execute(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// A sandbox row referencing `node` for each of `pins`: the first a
+/// [`releasable_pin`], the rest copies of its sandbox row with their own ID
+/// and capture, in one statement, but without their own snapshot. Returns
+/// the rest, or `None` for no `pins`. The copy names its columns, read from
+/// the catalog, rather than going through `jsonb`, which took most of the
+/// time at these sizes.
+#[cfg(feature = "kubernetes")]
+async fn node_references<'a>(
+    pool: &sqlx::PgPool,
+    node: NodeId,
+    pins: &'a [(pplx_space_sandbox_model::SandboxId, uuid::Uuid)],
+) -> TestResult<Option<&'a [(pplx_space_sandbox_model::SandboxId, uuid::Uuid)]>> {
+    let Some((&(first, artifact), rest)) = pins.split_first() else {
+        return Ok(None);
+    };
+    releasable_pin(pool, node, first, artifact).await?;
+    let (columns, copied): (String, String) = sqlx::query_as(sql!(
+        "SELECT string_agg(quote_ident(attname), ', ' ORDER BY attnum),
+                string_agg('s.' || quote_ident(attname), ', ' ORDER BY attnum)
+           FROM pg_attribute
+          WHERE attrelid = 'sandboxes'::regclass AND attnum > 0 AND NOT attisdropped
+            AND attgenerated = '' AND attname NOT IN ('id', 'current_local_artifact_id')"
+    ))
+    .fetch_one(pool)
+    .await?;
+    let insert = format!(
+        "INSERT INTO sandboxes (id, current_local_artifact_id, {columns})
+         SELECT copy.id, copy.artifact, {copied}
+           FROM sandboxes s, UNNEST($2::uuid[], $3::uuid[]) AS copy(id, artifact)
+          WHERE s.id = $1"
+    );
+    let ids: Vec<uuid::Uuid> = rest.iter().map(|(id, _)| id.as_uuid()).collect();
+    let artifacts: Vec<uuid::Uuid> = rest.iter().map(|&(_, artifact)| artifact).collect();
+    insert_unchecked(
+        pool,
+        sqlx::query(sqlx::AssertSqlSafe(sql!(insert.as_str())))
+            .bind(first)
+            .bind(&ids)
+            .bind(&artifacts),
+    )
+    .await?;
+    Ok(Some(rest))
+}
+
+/// [`releasable_pin`] for each of `pins`: the first through it, the rest
+/// copied from its sandbox row by [`node_references`], each with its own
+/// ready, stored full capture inserted as [`releasable_pin`] inserts one,
+/// in one statement, so thousands take a moment.
+#[cfg(feature = "kubernetes")]
+async fn releasable_pins(
+    pool: &sqlx::PgPool,
+    node: NodeId,
+    pins: &[(pplx_space_sandbox_model::SandboxId, uuid::Uuid)],
+) -> TestResult {
+    let Some(rest) = node_references(pool, node, pins).await? else {
+        return Ok(());
+    };
+    let ids: Vec<uuid::Uuid> = rest.iter().map(|(id, _)| id.as_uuid()).collect();
+    let artifacts: Vec<uuid::Uuid> = rest.iter().map(|&(_, artifact)| artifact).collect();
+    let captures = sqlx::query(sql!(
+        "WITH captures AS (
+             INSERT INTO snapshots
+                 (id, sandbox_id, type, state, timestamp, local_artifact_id, artifact_kind,
+                  artifact_origin, org_id)
+             SELECT space_uuid_v7(), s.id, 'full', 'ready', NOW() - INTERVAL '1 minute',
+                    copy.artifact, 'full', 'suspend', s.org_id
+               FROM UNNEST($1::uuid[], $2::uuid[]) AS copy(id, artifact)
+               JOIN sandboxes s ON s.id = copy.id
+             RETURNING id, sandbox_id, org_id)
+         INSERT INTO snapshot_storage_locations (snapshot_id, storage_connection_string, org_id)
+         SELECT id, 's3://test-bucket/readiness/' || sandbox_id || '?region=us-east-1', org_id
+           FROM captures"
+    ))
+    .bind(&ids)
+    .bind(&artifacts);
+    insert_unchecked(pool, captures).await?;
+    Ok(())
+}
+
+/// The harness's state on a pool whose sessions run with JIT off, as the
+/// services' own pools do (`service_session_options` in
+/// `pplx-space-postgres-pool`). At these densities the evacuation reads'
+/// plans are estimated past `jit_optimize_above_cost`, and compiling them
+/// took over a second a read; the services never compile them.
+#[cfg(feature = "kubernetes")]
+async fn without_jit(
+    harness: &crate::routes::admin::test_fixtures::AdminRouterHarness,
+) -> TestResult<crate::routes::AppState> {
+    let mut state = harness.state.clone();
+    state.pool = bounded_pool(
+        harness,
+        &[("jit", "off")],
+        4,
+        std::time::Duration::from_secs(10),
+    )
+    .await?
+    .into();
+    Ok(state)
+}
+
+/// A full receipt listing each of `pins` evacuated on its capture, with its
+/// suspended row, and `pending` started rows the drain still has to move.
+#[cfg(feature = "kubernetes")]
+fn evacuated_receipt(
+    pins: &[(pplx_space_sandbox_model::SandboxId, uuid::Uuid)],
+    pending: usize,
+) -> PreviewDrainNodeResponse {
+    use pplx_space_sbx_mgr_client::proto::{
+        DrainPendingReason, DrainPreviewRow, SandboxLifecycleState,
+    };
+    let mut response = full_empty();
+    let evidence = response.full_evidence.as_mut().unwrap();
+    let report = response.report.as_mut().unwrap();
+    for &(id, artifact) in pins {
+        evidence.rows.push(DrainPreviewRow {
+            sandbox_id: id.to_string(),
+            lifecycle: SandboxLifecycleState::Suspended.into(),
+            ..Default::default()
+        });
+        report.evacuated.push(DrainEvacuated {
+            sandbox_id: id.to_string(),
+            artifact_id: artifact.to_string(),
+            artifact_kind: ArtifactKind::Full as i32,
+        });
+    }
+    for _ in 0..pending {
+        let id = pplx_space_sandbox_model::SandboxId::new().to_string();
+        evidence.rows.push(DrainPreviewRow {
+            sandbox_id: id.clone(),
+            lifecycle: SandboxLifecycleState::Started.into(),
+            ..Default::default()
+        });
+        report.pending.push(DrainPending {
+            sandbox_id: id,
+            wait: DrainWait::Moving as i32,
+            running: true,
+            reason_code: DrainPendingReason::DrainWork.into(),
+            ..DrainPending::default()
+        });
+    }
+    response
+}
+
+#[cfg(feature = "kubernetes")]
+fn pins(count: usize) -> Vec<(pplx_space_sandbox_model::SandboxId, uuid::Uuid)> {
+    (0..count)
+        .map(|_| {
+            (
+                pplx_space_sandbox_model::SandboxId::new(),
+                uuid::Uuid::now_v7(),
+            )
+        })
+        .collect()
+}
+
+/// A node that has run for a while holds mostly sandboxes it already
+/// evacuated, suspended with a durable capture, and a few still to move.
+/// Those don't count toward the evidence limit, on the node's side or in the
+/// control plane, so the preview gives a verdict: here 2,049 local rows,
+/// one over the evidence limit, of which 1,949 are evacuated and each proven
+/// on its own capture, and 100 still to move, which the control plane
+/// doesn't place on the node, so each holds it.
+#[cfg(feature = "kubernetes")]
+#[tokio::test(flavor = "current_thread")]
+async fn a_node_holding_mostly_evacuated_sandboxes_gets_a_verdict() -> TestResult {
+    let evacuated = pins(drain_readiness::EVIDENCE_LIMIT + 1 - 100);
+    let Some((status, body)) = preview_evacuated(&evacuated, 100).await? else {
+        return Ok(());
+    };
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["verdict"], "not_clean", "{body}");
+    let codes = reasons(&body);
+    assert_eq!(codes.len(), 100, "{body}");
+    assert!(
+        codes
+            .iter()
+            .all(|&reason| reason == ("placement_mismatch", "postgres")),
+        "{codes:?}"
+    );
+    Ok(())
+}
+
+/// More evacuated sandboxes than the evidence limit, with as many
+/// control-plane references, and nothing left to move: the verdict is clean.
+#[cfg(feature = "kubernetes")]
+#[tokio::test(flavor = "current_thread")]
+async fn more_evacuated_sandboxes_than_the_evidence_limit_can_be_clean() -> TestResult {
+    let Some((status, body)) =
+        preview_evacuated(&pins(drain_readiness::EVIDENCE_LIMIT + 1), 0).await?
+    else {
+        return Ok(());
+    };
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["verdict"], "clean", "{body}");
+    assert_eq!(body["reasons"], serde_json::json!([]));
+    Ok(())
+}
+
+/// The control-plane allowance is the evidence limit plus one for each
+/// sandbox listed evacuated on a full capture, whether or not that sandbox
+/// references the node: one listed sandbox the control plane doesn't hold
+/// lets 2,049 references through, and one more trips the limit, naming 2,049.
+#[cfg(feature = "kubernetes")]
+#[tokio::test(flavor = "current_thread")]
+async fn each_listed_evacuation_allows_one_more_reference() -> TestResult {
+    let listed = pins(1);
+    let Some(harness) = admin_router_harness_with(|state| {
+        state.v2_drain_probe = std::sync::Arc::new(ScriptedPreviews(BTreeMap::from([(
+            "listed".to_owned(),
+            Ok(evacuated_receipt(&listed, 0)),
+        )])));
+    })
+    .await?
+    else {
+        return Ok(());
+    };
+    let pool = &harness.db.pool;
+    let node = insert_node(pool, "worker", "k8s", "listed").await?;
+    heartbeat(pool, node).await?;
+    node_references(pool, node, &pins(drain_readiness::EVIDENCE_LIMIT + 1)).await?;
+    let state = &without_jit(&harness).await?;
+    let preview = || async move {
+        answer_of(preview_within(state, node, std::time::Duration::from_secs(30)).await).await
+    };
+
+    let (status, body) = preview().await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        reasons(&body)
+            .iter()
+            .all(|&(code, _)| code != "evidence_limit"),
+        "{body}"
+    );
+
+    node_references(pool, node, &pins(1)).await?;
+    let (status, body) = preview().await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["verdict"], "unknown", "{body}");
+    assert_eq!(reasons(&body), [("evidence_limit", "postgres")], "{body}");
+    assert_eq!(
+        body["reasons"][0]["detail"],
+        "more than 2049 control-plane references to the node: the evidence limit of 2048 and \
+         one for each of the 1 listed evacuations"
+    );
+    Ok(())
+}
+
+/// The preview of a node whose receipt is [`evacuated_receipt`] of `pins`
+/// and `pending`, with each of `pins` releasable in the control plane, or
+/// `None` without a test database.
+#[cfg(feature = "kubernetes")]
+async fn preview_evacuated(
+    pins: &[(pplx_space_sandbox_model::SandboxId, uuid::Uuid)],
+    pending: usize,
+) -> TestResult<Option<(StatusCode, serde_json::Value)>> {
+    let Some(harness) = admin_router_harness_with(|state| {
+        state.v2_drain_probe = std::sync::Arc::new(ScriptedPreviews(BTreeMap::from([(
+            "evacuated".to_owned(),
+            Ok(evacuated_receipt(pins, pending)),
+        )])));
+    })
+    .await?
+    else {
+        return Ok(None);
+    };
+    let pool = &harness.db.pool;
+    let node = insert_node(pool, "worker", "k8s", "evacuated").await?;
+    heartbeat(pool, node).await?;
+    releasable_pins(pool, node, pins).await?;
+    let state = without_jit(&harness).await?;
+    Ok(Some(
+        answer_of(preview_within(&state, node, std::time::Duration::from_secs(30)).await).await,
+    ))
+}
+
+/// The control plane's references to the node that no listed evacuation
+/// accounts for still trip the evidence limit, naming the bound.
+#[cfg(feature = "kubernetes")]
+#[tokio::test(flavor = "current_thread")]
+async fn too_many_references_no_evacuation_accounts_for_trip_the_limit() -> TestResult {
+    let unlisted = pins(drain_readiness::EVIDENCE_LIMIT + 1);
+    let Some(harness) = admin_router_harness_with(|state| {
+        state.v2_drain_probe = std::sync::Arc::new(ScriptedPreviews(BTreeMap::from([(
+            "referenced".to_owned(),
+            Ok(full_empty()),
+        )])));
+    })
+    .await?
+    else {
+        return Ok(());
+    };
+    let pool = &harness.db.pool;
+    let node = insert_node(pool, "worker", "k8s", "referenced").await?;
+    heartbeat(pool, node).await?;
+    node_references(pool, node, &unlisted).await?;
+    let state = without_jit(&harness).await?;
+    let (status, body) =
+        answer_of(preview_within(&state, node, std::time::Duration::from_secs(30)).await).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["verdict"], "unknown", "{body}");
+    assert_eq!(reasons(&body), [("evidence_limit", "postgres")], "{body}");
+    assert_eq!(
+        body["reasons"][0]["detail"],
+        "more than 2048 control-plane references to the node: the evidence limit of 2048 and \
+         one for each of the 0 listed evacuations"
+    );
     Ok(())
 }
 
