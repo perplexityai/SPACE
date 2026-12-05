@@ -562,6 +562,21 @@ async fn queue_unguarded_lifecycle_operation(
     Ok(())
 }
 
+fn access_idle_policy(stages: &str) -> pplx_space_auto_lifecycle::AutoLifecyclePolicy {
+    use pplx_space_auto_lifecycle::{
+        AutoLifecycleConditionSet, AutoLifecycleConditionSetId::AccessIdle, AutoLifecyclePolicy,
+        AutoLifecycleStageChain,
+    };
+    AutoLifecyclePolicy {
+        condition_sets: [(AccessIdle, AutoLifecycleConditionSet::access_idle())].into(),
+        stages: stages
+            .parse::<AutoLifecycleStageChain>()
+            .expect("stage chain")
+            .into_condition_stages(AccessIdle),
+        ..AutoLifecyclePolicy::default()
+    }
+}
+
 async fn observe_guarded_delete(
     pool: &PgPool,
     managed_by: &str,
@@ -569,6 +584,12 @@ async fn observe_guarded_delete(
 ) -> TestResult<(SandboxId, ClaimedPublicOperation)> {
     let id = SandboxId::new();
     insert_pooled_sandbox(pool, id, managed_by, None, None, Some(ActionStamp::Suspend)).await?;
+    sandbox_store::set_auto_lifecycle_policy(
+        pool,
+        id,
+        &access_idle_policy("suspend@1m,delete@30m"),
+    )
+    .await?;
     let idle_since: time::OffsetDateTime = sqlx::query_scalar(sql!(
         "UPDATE sandboxes SET lifecycle_changed_at = '2025-01-01T00:00:00Z'
          WHERE id = $1 RETURNING lifecycle_changed_at"
@@ -620,6 +641,8 @@ async fn guarded_delete_refuses_an_ineligible_suspension() -> TestResult {
         ("k8s", "active execution"),
         ("k8s", "queued wake"),
         ("k8s", "queued delete"),
+        ("k8s", "delete stage removed"),
+        ("k8s", "delete stage pushed out"),
         ("space", "direct"),
     ] {
         let (id, operation) =
@@ -656,6 +679,16 @@ async fn guarded_delete_refuses_an_ineligible_suspension() -> TestResult {
                     .is_some()
                 );
                 tx.commit().await?;
+                "suspended"
+            }
+            "delete stage removed" | "delete stage pushed out" => {
+                let stages = if change == "delete stage removed" {
+                    "suspend@1m"
+                } else {
+                    "suspend@1m,delete@100000d"
+                };
+                sandbox_store::set_auto_lifecycle_policy(pool, id, &access_idle_policy(stages))
+                    .await?;
                 "suspended"
             }
             "queued delete" => {

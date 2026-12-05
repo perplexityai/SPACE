@@ -277,6 +277,12 @@ async fn begin_delete_against_active_fork(
             }
             (SubstrateKind::Kubernetes, Live(SandboxLifecycle::Suspended))
                 if row.lifecycle_changed_at == idle_since
+                    && row
+                        .auto_lifecycle
+                        .delete_stage_delay_secs()
+                        .is_some_and(|delay| {
+                            u64::try_from(row.lifecycle_age_secs).is_ok_and(|age| age >= delay)
+                        })
                     && !has_active_execution(&mut guard, sandbox_id)
                         .await
                         .map_err(read_error)?
