@@ -245,12 +245,12 @@ Deploy an API version supporting this key to every replica before callers send
 it. An older version stores the key as ordinary metadata and creates the
 sandbox with no delete window, so a sandbox whose metadata still shows
 `space.delete_after` was created that way. ECW has no call that adds the window
-afterwards; such a sandbox keeps the suspend-only policy until it is deleted or
-recreated. After a rollback, new creates behave as on the older version, and a
-sandbox already created with a window keeps it in its stored policy. A version
-that also predates keeping the window across timeout changes replaces that
-policy, and so drops the window, at the sandbox's next timeout, connect or
-refresh call.
+afterwards; such a sandbox keeps the policy the older version gave it, which
+suspends on timeout with `autoPause` and deletes on timeout without it. After a
+rollback, new creates behave as on the older version, and a sandbox already
+created with a window keeps it in its stored policy. A version that also
+predates keeping the window across timeout changes replaces that policy, and so
+drops the window, at the sandbox's next timeout, connect or refresh call.
 
 ## Compatibility contract
 
