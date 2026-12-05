@@ -231,6 +231,10 @@ for that long, it is due for deletion. The window must be longer than `timeout`
 and requires `autoPause`; otherwise create returns HTTP 400. ECW consumes the
 key, so it does not appear in the sandbox's stored metadata.
 
+The window is an idle deadline of its own and does not wait for the suspend to
+have completed. A sandbox whose suspend has not happened by then, for example
+because it kept failing, can be deleted without having been suspended.
+
 Later timeout, connect and refresh calls, and resumes that keep `autoPause`,
 change only the suspend timeout and keep the delete window. A timeout at or
 past the window moves deletion to one second after the suspend, so deletion
