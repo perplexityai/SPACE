@@ -1157,6 +1157,63 @@ async fn ready_backup_projects_suspended_only_out_of_running_and_restoring_lifec
     let snapshot_id = insert_ready_suspend_snapshot(pool, sandbox_id, other_node_id).await?;
     assert!(!project_ready_backup(pool, snapshot_id).await?);
     assert_eq!(row(pool, sandbox_id).await?, before);
+
+    let (unranked_sbx, _) = insert_running(pool, node_id, "started").await?;
+    let unranked_snap = insert_ready_suspend_snapshot(pool, unranked_sbx, node_id).await?;
+    assert!(project_ready_backup(pool, unranked_snap).await?);
+    let unranked_stored = pplx_space_sandbox_store::get(pool, unranked_sbx)
+        .await?
+        .ok_or("missing unranked projected sandbox")?;
+    assert_eq!(unranked_stored.current_local_artifact_id, None);
+
+    let (ranked_sbx, _) = insert_running(pool, node_id, "started").await?;
+    let legacy_snap = insert_ready_suspend_snapshot(pool, ranked_sbx, node_id).await?;
+    sqlx::query(sql!(
+        "UPDATE snapshots
+            SET local_artifact_id = NULL,
+                artifact_kind = NULL,
+                artifact_origin = NULL,
+                generation = NULL
+          WHERE id = $1"
+    ))
+    .bind(legacy_snap)
+    .execute(pool)
+    .await?;
+    let ranked_snap = insert_ready_suspend_snapshot(pool, ranked_sbx, node_id).await?;
+    sqlx::query(sql!("UPDATE snapshots SET generation = 7 WHERE id = $1"))
+        .bind(ranked_snap)
+        .execute(pool)
+        .await?;
+    let unpinned_snap = insert_ready_suspend_snapshot(pool, ranked_sbx, node_id).await?;
+    assert!(!project_ready_backup(pool, unpinned_snap).await?);
+    sqlx::query(sql!(
+        "WITH dl AS (DELETE FROM snapshot_storage_locations WHERE snapshot_id = $1)
+         DELETE FROM snapshots WHERE id = $1"
+    ))
+    .bind(unpinned_snap)
+    .execute(pool)
+    .await?;
+    let expected_artifact = pplx_space_snapshot_store::get(pool, ranked_snap)
+        .await?
+        .and_then(|s| s.artifact()?.local_artifact_id())
+        .ok_or("missing ranked local_artifact_id")?;
+    assert!(project_ready_backup(pool, ranked_snap).await?);
+    let ranked_stored = pplx_space_sandbox_store::get(pool, ranked_sbx)
+        .await?
+        .ok_or("missing ranked projected sandbox")?;
+    assert_eq!(ranked_stored.lifecycle, "suspended");
+    assert_eq!(
+        ranked_stored.current_local_artifact_id,
+        Some(expected_artifact)
+    );
+    assert_eq!(
+        ranked_stored.current_local_artifact_kind.as_deref(),
+        Some("full")
+    );
+    assert_eq!(
+        ranked_stored.current_local_artifact_origin.as_deref(),
+        Some("suspend")
+    );
     Ok(())
 }
 
