@@ -176,6 +176,7 @@ def test_firewall_rules_delivery_is_refused(release: str, value: object) -> None
         pytest.param(path, value, id=".".join(path))
         for path, value in [
             (("space-internal-api-local", "firewallRules", "enrollmentEnabled"), True),
+            (("space-api-local", "firewallRules", "enrollmentEnabled"), True),
             (
                 ("space-internal-api-local", "clusterApiAuth", "firewallRulesFetchServiceAccounts"),
                 ["space-node-ctl"],

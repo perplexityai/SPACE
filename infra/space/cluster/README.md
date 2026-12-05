@@ -136,9 +136,9 @@ eviction quiescence to 10 s, and turns on the on-node snapshot reaper, always
 engaged. This chart reads none of these files, so those settings keep their
 binary defaults here: eviction off, 600 s, and the reaper off. Firewall
 rules delivery is Kind-only for now: `templates/validate.yaml` refuses
-`space-internal-api-local.firewallRules.enrollmentEnabled` unless it is empty
-or `"false"`, and a non-empty
-`clusterApiAuth.firewallRulesFetchServiceAccounts` or
+`firewallRules.enrollmentEnabled` on `space-api-local` or
+`space-internal-api-local` unless it is empty or `"false"`, and a non-empty
+`space-internal-api-local.clusterApiAuth.firewallRulesFetchServiceAccounts` or
 `clusterApiAuth.firewallRulesReportServiceAccounts`. Kind's data
 plane serves Native files, so `space-api-local`'s file and `space-sandbox-network-policy`'s
 `values-kind.yaml` admit it to the activation listener and to sandbox pods'

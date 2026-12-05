@@ -169,6 +169,9 @@ rejects the Kind value itself.
 {{- if ne (toString (($internalApi.firewallRules | default dict).enrollmentEnabled | default "false")) "false" -}}
 {{- $fail = append $fail "space-internal-api-local.firewallRules.enrollmentEnabled must be empty or \"false\": firewall rules delivery is not enabled outside Kind yet" -}}
 {{- end -}}
+{{- if ne (toString (($api.firewallRules | default dict).enrollmentEnabled | default "false")) "false" -}}
+{{- $fail = append $fail "space-api-local.firewallRules.enrollmentEnabled must be empty or \"false\": firewall rules delivery is not enabled outside Kind yet" -}}
+{{- end -}}
 {{- range $k := list "firewallRulesFetchServiceAccounts" "firewallRulesReportServiceAccounts" -}}
 {{- if index ($internalApi.clusterApiAuth | default dict) $k -}}
 {{- $fail = append $fail (printf "space-internal-api-local.clusterApiAuth.%s must be empty: firewall rules delivery is not enabled outside Kind yet" $k) -}}
