@@ -36,7 +36,6 @@ mod cached_credentials;
 pub use cached_credentials::CachedDefaultChainCredentials;
 mod content_md5;
 mod copy;
-pub use copy::CopyStorageClass;
 mod download;
 #[cfg(test)]
 mod get_bytes_bounded_tests;
@@ -152,13 +151,6 @@ pub enum ObjectStoreError {
     Multipart(String),
     #[error("S3 server-side copy failed: {0}")]
     Copy(String),
-    #[error("this object store cannot apply or verify the requested copy storage class")]
-    CopyStorageClassUnsupported,
-    #[error("copied object has backend storage class {actual}, not the requested {expected} class")]
-    CopyStorageClassMismatch {
-        expected: CopyStorageClass,
-        actual: String,
-    },
     #[error("S3 get_object failed: {0}")]
     Get(String),
     /// Object does not exist at `key`. Surfaces from `get_bytes`,
@@ -354,21 +346,6 @@ pub trait ObjectStore: Send + Sync {
             "this object store cannot copy {}/{} server-side",
             source.bucket, source.key,
         )))
-    }
-
-    /// Copies server-side and reads the destination metadata, succeeding
-    /// only if it matches the requested storage class. A destination that
-    /// reports no class is in the backend's default class, which is `Hot`;
-    /// only `Cold` is confirmed by an explicit answer.
-    async fn copy_object_with_storage_class(
-        &self,
-        _creds: &ObjectCredentials,
-        _source: ObjectTarget<'_>,
-        _dest: ObjectTarget<'_>,
-        _source_meta: &ObjectMeta,
-        _storage_class: CopyStorageClass,
-    ) -> Result<ObjectMeta, ObjectStoreError> {
-        Err(ObjectStoreError::CopyStorageClassUnsupported)
     }
 
     /// Reads the entire object body into memory. Prefer
@@ -1058,36 +1035,8 @@ impl ObjectStore for S3ObjectStore {
         dest: ObjectTarget<'_>,
         source_meta: &ObjectMeta,
     ) -> Result<(), ObjectStoreError> {
-        self.copy_object_server_side(creds, source, dest, source_meta, None)
+        self.copy_object_server_side(creds, source, dest, source_meta)
             .await
-    }
-
-    async fn copy_object_with_storage_class(
-        &self,
-        creds: &ObjectCredentials,
-        source: ObjectTarget<'_>,
-        dest: ObjectTarget<'_>,
-        source_meta: &ObjectMeta,
-        storage_class: CopyStorageClass,
-    ) -> Result<ObjectMeta, ObjectStoreError> {
-        self.copy_object_server_side(creds, source, dest, source_meta, Some(storage_class))
-            .await?;
-        let head = self
-            .head_object(creds, dest)
-            .await?
-            .ok_or_else(|| ObjectStoreError::Copy("copied object is not visible".into()))?;
-        // S3 omits the header for STANDARD. A present, unfamiliar class
-        // must not be mistaken for the default.
-        let actual = head
-            .storage_class()
-            .map_or("STANDARD", |class| class.as_str());
-        if actual != storage_class.s3_storage_class() {
-            return Err(ObjectStoreError::CopyStorageClassMismatch {
-                expected: storage_class,
-                actual: actual.into(),
-            });
-        }
-        Ok(ObjectMeta::from(head))
     }
 
     async fn put_bytes(
