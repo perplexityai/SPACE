@@ -1442,18 +1442,24 @@ fn public_sandbox_from_row(sandbox: PublicSandboxRow) -> Result<PublicSandbox, P
             tracing::error!(%error, "invalid stored sandbox idle deadline");
             PublicApiError::internal()
         })?;
-    let (idle_timeout, idle_action) = match sandbox.auto_lifecycle.stages.as_slice() {
-        [stage] => match crate::e2b::lifecycle_config_from_policy(&sandbox.auto_lifecycle) {
-            Some(config) => (
+    // A trailing access-idle delete stage is not projected; report the first.
+    let (idle_timeout, idle_action) = match (
+        sandbox.auto_lifecycle.stages.first(),
+        crate::e2b::lifecycle_config_from_policy(&sandbox.auto_lifecycle),
+    ) {
+        (Some(stage), Some(config))
+            if sandbox.auto_lifecycle.stages.len()
+                == 1 + usize::from(config.delete_after_secs.is_some()) =>
+        {
+            (
                 Some(format!("{}s", stage.at)),
                 Some(if config.auto_pause {
                     SandboxIdleAction::Suspend
                 } else {
                     SandboxIdleAction::Delete
                 }),
-            ),
-            None => (None, None),
-        },
+            )
+        }
         _ => (None, None),
     };
     Ok(PublicSandbox {
