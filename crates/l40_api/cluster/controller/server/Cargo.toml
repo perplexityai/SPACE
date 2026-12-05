@@ -89,6 +89,7 @@ pplx-space-federated-identity = { workspace = true }
 pplx-space-firewall-rules-model = { workspace = true }
 pplx-space-firewall-rules-store = { workspace = true }
 pplx-space-grpc-server = { workspace = true }
+pplx-space-idempotency-key = { workspace = true }
 pplx-space-k8s-ids = { workspace = true }
 pplx-space-k8s-node-id = { workspace = true }
 pplx-space-kube-client = { workspace = true, optional = true }

@@ -23,6 +23,7 @@ mod environment_placement_census;
 mod failed_restorable_repair;
 mod firewall_rules_rollout;
 mod gone_node_write_off;
+mod idle_delete;
 mod kube_node_sync;
 mod leader_election;
 #[cfg(test)]

@@ -257,6 +257,7 @@ pub mod ecw_credential_epochs;
 pub mod evacuation_candidates;
 pub mod evacuation_restores;
 pub mod fork_source_lifecycle;
+pub mod idle_delete;
 pub mod ingest;
 pub mod intent;
 pub mod k8s_executions;
