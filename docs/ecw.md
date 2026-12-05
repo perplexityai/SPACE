@@ -241,6 +241,17 @@ past the window moves deletion to one second after the suspend, so deletion
 never comes earlier than the window. A resume with `autoPause=false` deletes on
 timeout instead and drops the window.
 
+Deploy an API version supporting this key to every replica before callers send
+it. An older version stores the key as ordinary metadata and creates the
+sandbox with no delete window, so a sandbox whose metadata still shows
+`space.delete_after` was created that way. ECW has no call that adds the window
+afterwards; such a sandbox keeps the suspend-only policy until it is deleted or
+recreated. After a rollback, new creates behave as on the older version, and a
+sandbox already created with a window keeps it in its stored policy. A version
+that also predates keeping the window across timeout changes replaces that
+policy, and so drops the window, at the sandbox's next timeout, connect or
+refresh call.
+
 ## Compatibility contract
 
 ECW supports the E2B-shaped sandbox create, list, inspect, delete, connect,
