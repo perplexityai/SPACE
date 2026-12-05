@@ -541,31 +541,6 @@ impl SimState {
             .ok_or_else(|| SimStateError::NotFound(sandbox_id.to_string()))
     }
 
-    pub async fn adopt_pool_sandbox(
-        &self,
-        template: &str,
-        content_hash: Option<&str>,
-        user: &str,
-        process_env: BTreeMap<String, String>,
-    ) -> Option<SandboxRecord> {
-        let mut map = self.inner.lock().await;
-        let selected_id = map
-            .values()
-            .filter(|record| {
-                record.pool_template.as_deref() == Some(template)
-                    && record.status == status::PAUSED
-                    && content_hash.is_none_or(|hash| record.content_hash.as_deref() == Some(hash))
-            })
-            .map(|record| record.sandbox_id.clone())
-            .min();
-
-        let record = map.get_mut(&selected_id?)?;
-        record.pool_template = None;
-        record.user = user.to_string();
-        record.process_env = process_env;
-        Some(record.clone())
-    }
-
     pub async fn update_metadata(
         &self,
         sandbox_id: &str,

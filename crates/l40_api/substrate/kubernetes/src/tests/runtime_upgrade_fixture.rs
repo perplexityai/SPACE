@@ -306,16 +306,6 @@ impl WorkerApiInternal for ScriptedNode {
         }))
     }
 
-    async fn adopt_pool_sandbox(
-        &self,
-        _request: tonic::Request<pplx_space_sbx_mgr_client::proto::AdoptPoolSandboxRequest>,
-    ) -> Result<
-        tonic::Response<pplx_space_sbx_mgr_client::proto::AdoptPoolSandboxResponse>,
-        tonic::Status,
-    > {
-        Err(tonic::Status::unimplemented("not used by this test"))
-    }
-
     async fn wake_sandbox(
         &self,
         request: tonic::Request<WakeRequest>,

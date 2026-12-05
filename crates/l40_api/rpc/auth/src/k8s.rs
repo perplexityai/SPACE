@@ -604,8 +604,11 @@ impl K8sTokenAuthConfig {
         // RPCs; every other surface reports `None`, which the authority check
         // treats as "deny".
         let trusted_policy_usernames = match (role, surface) {
-            // Internal pool adoption also accepts caller-supplied policy. Its
-            // caller must pass the internal allowlist as well as policy trust.
+            // The internal surface also serves policy-gated RPCs: a Wake
+            // carrying a runtime upgrade or an activation auto-lifecycle
+            // policy, the runtime upgrade's read and abandonment, and the node
+            // drain and its preview. Their caller must pass the internal
+            // allowlist as well as policy trust.
             (NodeRole::Worker | NodeRole::Builder, AuthSurface::Normal)
             | (NodeRole::Worker, AuthSurface::WorkerInternal) => {
                 Some(&self.node_api_trusted_policy_usernames)

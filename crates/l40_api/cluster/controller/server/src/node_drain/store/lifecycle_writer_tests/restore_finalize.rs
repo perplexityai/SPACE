@@ -22,9 +22,7 @@ use pplx_space_node_api_client::proto::worker_api_internal_server::{
 };
 use pplx_space_node_api_client::proto::worker_api_server::WorkerApiServer;
 use pplx_space_node_api_sim::{SimState, SimWorkerApiService};
-use pplx_space_sbx_mgr_client::proto::{
-    AdoptPoolSandboxRequest, AdoptPoolSandboxResponse, WakeRequest, WakeResponse, WakeTransition,
-};
+use pplx_space_sbx_mgr_client::proto::{WakeRequest, WakeResponse, WakeTransition};
 use tokio_util::sync::CancellationToken;
 use tonic::transport::Server;
 use tonic::transport::server::TcpIncoming;
@@ -105,15 +103,6 @@ impl WorkerApiInternal for SucceedingWake {
     > {
         Err(tonic::Status::unimplemented(
             "a restore runs no runtime upgrade",
-        ))
-    }
-
-    async fn adopt_pool_sandbox(
-        &self,
-        _request: tonic::Request<AdoptPoolSandboxRequest>,
-    ) -> Result<tonic::Response<AdoptPoolSandboxResponse>, tonic::Status> {
-        Err(tonic::Status::unimplemented(
-            "a restore adopts no pool sandbox",
         ))
     }
 
@@ -200,15 +189,6 @@ impl WorkerApiInternal for StoppedWake {
     > {
         Err(tonic::Status::unimplemented(
             "a restore runs no runtime upgrade",
-        ))
-    }
-
-    async fn adopt_pool_sandbox(
-        &self,
-        _request: tonic::Request<AdoptPoolSandboxRequest>,
-    ) -> Result<tonic::Response<AdoptPoolSandboxResponse>, tonic::Status> {
-        Err(tonic::Status::unimplemented(
-            "a re-placement adopts no pool sandbox",
         ))
     }
 

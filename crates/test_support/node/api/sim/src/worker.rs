@@ -1952,42 +1952,6 @@ impl WorkerApiInternal for SimWorkerApiInternalService {
         Err(Status::unimplemented("the simulator has no node drain"))
     }
 
-    async fn adopt_pool_sandbox(
-        &self,
-        request: Request<sbx::AdoptPoolSandboxRequest>,
-    ) -> Result<Response<sbx::AdoptPoolSandboxResponse>, Status> {
-        let req = request.into_inner();
-        let Some(record) = self
-            .state
-            .adopt_pool_sandbox(
-                &req.template,
-                req.content_hash.as_deref(),
-                &req.owner,
-                req.env.clone().into_iter().collect(),
-            )
-            .await
-        else {
-            return Err(Status::resource_exhausted(format!(
-                "no paused pool sandbox available for template {}",
-                req.template
-            )));
-        };
-        let identity = sim_direct_route_identity(self.state.node_id(), req.route_identity);
-        self.state
-            .set_route_identity_provenance(
-                &record.sandbox_id,
-                identity.route_generation,
-                identity.execution_generation,
-                identity.activation_attempt_id.clone(),
-            )
-            .await
-            .map_err(map_state_error)?;
-        Ok(Response::new(sbx::AdoptPoolSandboxResponse {
-            sandbox_id: record.sandbox_id,
-            route_identity: Some(identity),
-        }))
-    }
-
     async fn wake_sandbox(
         &self,
         request: Request<sbx::WakeRequest>,
