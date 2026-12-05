@@ -887,6 +887,35 @@ impl KubernetesSubstrate {
         }
     }
 
+    /// Join the re-drive that took this request's restore over before its
+    /// Wake was sent. The winner's completion is this request's success; a
+    /// winner that is still restoring at `join_deadline` gets the follower's
+    /// retryable `RestoreInFlight`, with a retry hint from the winner's
+    /// lease. A winner whose lease lapses unfinished is not re-driven from
+    /// here: this request already lost one race for the restore, and its
+    /// retry claims it afresh.
+    async fn join_restore_takeover(
+        &self,
+        sandbox_id: SandboxId,
+        join_deadline: Instant,
+    ) -> Result<ExecutionActivation, SubstrateError> {
+        tracing::info!(
+            %sandbox_id,
+            "restore was taken over before its Wake was sent; joining the re-drive"
+        );
+        let mut backoff = RecoveryJoinBackoff::new(self.recovery_join_backoff);
+        match self
+            .wait_for_user_restore(sandbox_id, join_deadline, None, &mut backoff)
+            .await?
+        {
+            UserRestoreJoin::Completed(binding) => Ok(ExecutionActivation::joined(*binding)),
+            UserRestoreJoin::Claimable => Err(SubstrateError::restore_in_flight(format!(
+                "sandbox {sandbox_id}'s restore was taken over and its re-drive lapsed \
+                 unfinished; retry the same sandbox"
+            ))),
+        }
+    }
+
     /// A request a user is waiting on never dials a sandbox's pod while the
     /// sandbox is `restoring`: the restore can still fail and be rolled back,
     /// and the rollback retires its execution and deletes the pod, discarding
@@ -2089,6 +2118,11 @@ impl KubernetesSubstrate {
         // target: the attempt is given up only after the restore's revert,
         // which retires the execution only while it still carries the attempt.
         let give_up_after_revert = AtomicBool::new(false);
+        // Set when the pre-Wake dispatch check found the restore taken over:
+        // this attempt sent no Wake and the re-drive that won it owns the
+        // restore. The caller then joins that re-drive below rather than
+        // failing.
+        let restore_taken_over = AtomicBool::new(false);
         let wait = async {
             let restore_plan = if target_state == SandboxLifecycle::Stopped {
                 Some(self.stopped_evacuation_restore_plan(&sandbox).await?)
@@ -2489,6 +2523,9 @@ impl KubernetesSubstrate {
                 Ok(outcome) => outcome,
                 Err(failure) => {
                     let dispatched = failure.was_dispatched();
+                    if failure.restore_was_taken_over() {
+                        restore_taken_over.store(true, Ordering::Release);
+                    }
                     let error = failure.into_error();
                     if dispatched {
                         SandboxEvent::new(
@@ -2765,6 +2802,13 @@ impl KubernetesSubstrate {
             );
         }
 
+        // A taken-over restore sent no Wake, and the cleanup above leaves the
+        // winner's row alone (`RestoreInFlight` neither reverts nor releases).
+        // Its caller waits for the winner as any follower would, inside the
+        // same readiness budget, rather than answering retryably at once.
+        if result.is_err() && restore_taken_over.load(Ordering::Acquire) {
+            return self.join_restore_takeover(sandbox_id, join_deadline).await;
+        }
         if let Ok((_, Some((activation_attempt_id, generation)))) = &result {
             if target_state == SandboxLifecycle::Stopped {
                 // A stopped materialization is finished once the node has
