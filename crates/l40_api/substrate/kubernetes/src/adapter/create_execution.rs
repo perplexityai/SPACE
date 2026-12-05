@@ -352,7 +352,7 @@ impl KubernetesSubstrate {
         // From here until the response, the apiserver may accept a pod this
         // call never learns, so the guard keeps the claim that names it.
         cancel_guard.begin_pod_create();
-        let pod = match create_sandbox_pod(&self.k8s, pod_request)
+        let (pod, parsed_pod_uid) = match create_sandbox_pod(&self.k8s, pod_request)
             .instrument(tracing::info_span!(
                 "substrate.k8s.create_pod",
                 sandbox_id = %sandbox_id,
@@ -365,8 +365,8 @@ impl KubernetesSubstrate {
             Ok(pod) => {
                 // Pod exists — arm the guard so cancellation triggers cleanup.
                 let pod_uid = pod.uid().and_then(|uid| PodUid::parse(uid).ok());
-                cancel_guard.arm(self.k8s.clone(), self.store.clone(), pod_uid);
-                pod
+                cancel_guard.arm(self.k8s.clone(), self.store.clone(), pod_uid.clone());
+                (pod, pod_uid)
             }
             Err(err) => {
                 crate::metrics::sandbox::api::create_step_error(
@@ -418,36 +418,26 @@ impl KubernetesSubstrate {
             },
         );
 
-        let mut active_node_id = self
-            .remember_pod_node_placement(
-                sandbox_uuid,
-                &pod,
-                PlacementRetryDisposition::RetryDuplicatesExecution,
-            )
-            .await?;
         let pod_uid = pod.uid().map(str::to_owned);
         let pod_ip = assigned_pod_ip(&pod)?;
         let phase = normalize_pod_phase(pod.phase().map(str::to_owned), "pending");
 
         let pod_ip_string = pod_ip.map(|ip| ip.to_string());
+        let (wp, mut active_node_id) = (assigned_pod_node_name(&pod).is_some(), None);
+        let d = (wp, PlacementRetryDisposition::RetryDuplicatesExecution);
+        let f = (sandbox_uuid, (execution.generation, execution.pod_fence()));
         match self
-            .store
-            .persist_pod_metadata(
-                sandbox_uuid,
-                execution.generation,
-                pod_uid.as_deref(),
-                pod_ip_string.as_deref(),
-                pod.client_id().as_ref(),
-            )
+            .rem_pod_meta((f, (&pod, pod_ip_string.as_deref()), d))
             .await
         {
-            Ok(Some(_)) => {}
+            Ok(Some((_, nid))) => active_node_id = nid,
             Ok(None) => tracing::warn!(
                 sandbox_id = %sandbox_id,
                 generation = execution.generation,
                 "pod metadata write no-oped after pod create: the execution was \
                  retired or replaced mid-flight"
             ),
+            Err(err) if wp => return Err(err.demoted_after_side_effect()),
             Err(err) => tracing::warn!(
                 sandbox_id = %sandbox_id,
                 generation = execution.generation,
@@ -616,32 +606,20 @@ impl KubernetesSubstrate {
                 // arm. So this is "cleanup was handed off", which is the most
                 // this call can establish; the orphan reconciler owns the rest.
                 // The distinction matters because it is the demotion's input.
-                let pod_cleanup_accepted = match delete_sandbox_pod(&self.k8s, &pod_name).await {
-                    Ok(()) => true,
-                    // `delete_sandbox_pod` propagates the raw apiserver error,
-                    // so an already-absent pod arrives here as 404. That is the
-                    // most confirmed removal there is — treating it as
-                    // unconfirmed would demote the common benign race.
-                    Err(delete_err) if is_not_found_error(&delete_err) => true,
-                    Err(delete_err) => {
-                        tracing::error!(
-                            sandbox_id = %sandbox_id,
-                            pod_name = %pod_name,
-                            error = %delete_err,
-                            "failed to delete sandbox pod during creation cleanup — pod may be orphaned"
-                        );
-                        false
-                    }
+                macro_rules! f { [$m:ident $($t:tt)*] => {{ tracing::$m!(%sandbox_id, %pod_name, $($t)*); false }}; }
+                let pod_cleanup_accepted = match parsed_pod_uid.as_ref() {
+                    Some(uid) => match delete_sandbox_pod_if_uid(&self.k8s, &pod_name, uid).await {
+                        Ok(()) => true,
+                        Err(e) if classify_fenced_pod_delete_error(&e).is_some() => true,
+                        Err(e) => f![error ?e, "cleanup delete failed"],
+                    },
+                    None => f![warn "cleanup pod no UID"],
                 };
-                if let Err(forget_err) = self
-                    .store
-                    .forget_pod_tracking_if_generation_and_attempt(
-                        sandbox_uuid,
-                        execution.generation,
-                        activation_attempt_id,
-                    )
-                    .await
-                {
+                let u = parsed_pod_uid.as_ref().map(PodUid::as_str);
+                let k = (sandbox_uuid, execution.generation);
+                let own = (None, Some(activation_attempt_id));
+                let arg = (k, (u, execution.updated_at), own);
+                if let Err(forget_err) = self.store.revoked_step(arg).await {
                     tracing::warn!(
                         sandbox_id = %sandbox_id,
                         generation = execution.generation,
@@ -681,19 +659,24 @@ impl KubernetesSubstrate {
         // a stale cache hit would leave `active_node_id` as `None` and the
         // caller's `UPDATE sandboxes SET active_node_id = $3` would clear
         // the placement that the watch already persisted to the DB.
+        let ok_uid = |pod: &SandboxPodView| pod.uid() == pod_uid.as_deref();
         let post_create_pod = match self.lookup_sandbox_pod(&pod_name) {
-            Some(pod) if assigned_pod_node_name(&pod).is_some() => Some(pod),
+            Some(pod) if assigned_pod_node_name(&pod).is_some() && ok_uid(&pod) => Some(pod),
             _ => fetch_sandbox_pod_uncached(&self.k8s, &pod_name)
                 .await
                 .map_err(|err| SubstrateError::Failed {
                     message: format!("failed to query created sandbox pod placement: {err}"),
-                })?,
+                })?
+                .filter(|pod| ok_uid(pod)),
         };
+        let g = execution.generation;
+        let ex = pod_uid.as_deref().map(|u| (g, (Some(u), None), Some(u)));
         if let Some(pod) = post_create_pod
             && let Some(node_id) = self
-                .remember_pod_node_placement(
+                .rem_exec_place(
                     sandbox_uuid,
                     &pod,
+                    ex,
                     PlacementRetryDisposition::RetryDuplicatesExecution,
                 )
                 .await?

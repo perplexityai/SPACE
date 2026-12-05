@@ -367,6 +367,30 @@ async fn a_rolled_back_create_stops_counting_against_the_live_cap() -> TestResul
     cap.precheck(&alpha, SandboxId::new())
         .await
         .expect("the rolled-back create no longer counts");
+
+    use pplx_space_sandbox_store::get as get_sbx;
+    let db_h = Db::from(pool.clone());
+    let cases = [
+        ("creating", None, true),
+        ("stopped", None, false),
+        ("creating", Some("sbx-teardown-err"), false),
+    ];
+    for (lc, exec_pod, exp_removed) in cases {
+        let sbx_id = SandboxId::new();
+        pplx_space_sandbox_test_fixtures::insert_unplaced_k8s_sandbox(&pool, sbx_id, lc).await?;
+        if let Some(pod_name) = exec_pod {
+            use pplx_space_sandbox_store::k8s_executions::claim::insert_creating_claim;
+            insert_creating_claim(&pool, sbx_id, 1, pod_name, "space").await?;
+        }
+        let row = get_sbx(&db_h, sbx_id).await?.expect("seeded row");
+        let exec_g = (None, None, exec_pod.map(|_| 1));
+        let fence = (row.created_at, exec_g, None, false);
+        let removed = controller
+            .rollback_created_sandbox_fenced(&db_h, sbx_id, fence)
+            .await;
+        assert_eq!(removed, exp_removed);
+        assert_eq!(get_sbx(&db_h, sbx_id).await?.is_none(), exp_removed);
+    }
     Ok(())
 }
 

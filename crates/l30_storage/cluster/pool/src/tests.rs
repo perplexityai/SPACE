@@ -1,3 +1,5 @@
+macro_rules! step { [$($t:tt)*] => {{ $($t)* }}; }
+mod lagging_release;
 mod plan;
 
 use pplx_space_accounts::{OrgId, UserId};
@@ -2703,13 +2705,11 @@ async fn store_stale_claimed_slot_exists_tracks_staleness_and_bind_stamp() -> Te
     .await?;
     claim_tx.commit().await?;
 
+    macro_rules! step_let { [$($t:tt)*] => { $($t)* }; }
+    step_let![let lock_reapable = async || -> TestResult<bool> { let mut tx = fixture.pool.begin().await?; let ok = WarmPoolStore::lock_stale_unbound_claimed_slot_for_delete(&mut *tx, slot.id, timeout).await?; tx.commit().await?; Ok(ok) };];
+
     // act + assert: a fresh claim is not reapable
-    assert!(
-        !fixture
-            .store
-            .stale_unbound_claimed_slot_exists(slot.id, timeout)
-            .await?
-    );
+    assert!(!lock_reapable().await?);
 
     // act + assert: an aged, unbound claim is reapable
     sqlx::query(
@@ -2720,12 +2720,7 @@ async fn store_stale_claimed_slot_exists_tracks_staleness_and_bind_stamp() -> Te
     .bind(slot.id)
     .execute(&fixture.pool)
     .await?;
-    assert!(
-        fixture
-            .store
-            .stale_unbound_claimed_slot_exists(slot.id, timeout)
-            .await?
-    );
+    assert!(lock_reapable().await?);
 
     // act + assert: a `sandboxes` row owning the reserved id protects the
     // aged claim. A claimed row with a live sandbox is a pre-stamp legacy
@@ -2761,9 +2756,10 @@ async fn store_stale_claimed_slot_exists_tracks_staleness_and_bind_stamp() -> Te
     assert!(
         !fixture
             .store
-            .stale_unbound_claimed_slot_exists(slot.id, timeout)
+            .fence_stale_unbound_claimed_slot_for_delete(slot.id, timeout)
             .await?
     );
+    assert!(!lock_reapable().await?);
     let batch = fixture
         .store
         .stale_unbound_claimed_slots(timeout, 10)
@@ -2780,9 +2776,10 @@ async fn store_stale_claimed_slot_exists_tracks_staleness_and_bind_stamp() -> Te
     assert!(
         !fixture
             .store
-            .stale_unbound_claimed_slot_exists(slot.id, timeout)
+            .fence_stale_unbound_claimed_slot_for_delete(slot.id, timeout)
             .await?
     );
+    assert!(!lock_reapable().await?);
 
     Ok(())
 }
@@ -3632,15 +3629,16 @@ async fn store_stale_sweep_ignores_bound_slots() -> TestResult {
         .store
         .stale_unbound_claimed_slots(Duration::from_secs(60), 10)
         .await?;
-    let exists = fixture
+    let fenced = fixture
         .store
-        .stale_unbound_claimed_slot_exists(slot_id, Duration::from_secs(60))
+        .fence_stale_unbound_claimed_slot_for_delete(slot_id, Duration::from_secs(60))
         .await?;
+    let locked = step![let mut tx = fixture.pool.begin().await?; let ok = WarmPoolStore::lock_stale_unbound_claimed_slot_for_delete(&mut *tx, slot_id, Duration::from_secs(60)).await?; tx.commit().await.map(|()| ok)]?;
 
     // assert: a bound receipt is never a stale-claim candidate, no matter
     // how old — the sweep cutover to a state-only predicate relies on this.
     assert!(stale.iter().all(|slot| slot.id != slot_id));
-    assert!(!exists);
+    assert!(!fenced && !locked);
 
     Ok(())
 }

@@ -4,6 +4,13 @@
 use super::*;
 use pplx_space_node_model::NodeDrain;
 
+type SubRes<T> = Result<T, SubstrateError>;
+type RedriveOwner = (Option<Uuid>, Option<SandboxActivationAttemptId>);
+type AdoptHead = (SandboxId, i64, SandboxLifecycle);
+type AdoptIn<'a> = (AdoptHead, RedriveOwner, Option<&'a str>);
+type AdoptOut = Option<(time::OffsetDateTime, Option<Option<String>>)>;
+type AbandonAt = ((SandboxId, i64), RedriveOwner, Option<time::OffsetDateTime>);
+
 impl K8sStore {
     pub(crate) fn execution_pod_name(sandbox_id: SandboxId, generation: i64) -> String {
         format!(
@@ -125,13 +132,12 @@ impl K8sStore {
         generation: i64,
         pod_uid: Option<&str>,
         pod_ip: Option<&str>,
-    ) -> Result<(), SubstrateError> {
+    ) -> Result<bool, SubstrateError> {
         pplx_space_sandbox_store::k8s_executions::materialize::record_pod_metadata(
             conn, sandbox_id, generation, pod_uid, pod_ip,
         )
         .await
-        .db_context("failed to persist pod metadata")?;
-        Ok(())
+        .db_context("failed to persist pod metadata")
     }
 
     /// Lock the active execution row of `generation` and return its current
@@ -706,7 +712,7 @@ impl K8sStore {
         if let Some((activation_attempt_id, target_state)) = activation_attempt {
             let route_publication =
                 classify_activation_route_publication(&claim.row, claim.created)?;
-            let activation_attempt_id = Self::assign_activation_attempt_in(
+            let (activation_attempt_id, updated_at) = Self::assign_activation_attempt_in(
                 tx,
                 sandbox_id,
                 claim.row.generation,
@@ -716,6 +722,7 @@ impl K8sStore {
             )
             .await?;
             claim.row.activation_attempt_id = Some(activation_attempt_id);
+            claim.row.updated_at = updated_at;
             if route_publication == ActivationRoutePublication::InitializeFirst {
                 claim.row.route_activation_id = Some(activation_attempt_id);
             }
@@ -725,12 +732,24 @@ impl K8sStore {
         Ok(claim)
     }
 
+    #[cfg(test)]
     pub(crate) async fn replace_active_execution_claim_if_generation(
+        &self,
+        id: SandboxId,
+        g: i64,
+        st: &str,
+        att: Option<(SandboxActivationAttemptId, SandboxTransitionTargetState)>,
+    ) -> SubRes<Option<SandboxExecutionClaim>> {
+        self.replace_claim_fenced(id, g, st, att, None).await
+    }
+
+    pub(crate) async fn replace_claim_fenced(
         &self,
         sandbox_id: SandboxId,
         generation: i64,
         state: &str,
         activation_attempt: Option<(SandboxActivationAttemptId, SandboxTransitionTargetState)>,
+        rev: Option<((Option<&str>, time::OffsetDateTime), RedriveOwner)>,
     ) -> Result<Option<SandboxExecutionClaim>, SubstrateError> {
         let sandbox_uuid = sandbox_id;
         let mut tx = self
@@ -747,6 +766,21 @@ impl K8sStore {
                 message: format!("sandbox not found: {sandbox_id}"),
             });
         }
+        let clr_rev = |rv: Option<((Option<&str>, _), _)>| {
+            if let Some(((Some(u), _), _)) = rv {
+                self.clear_revoked_pod(sandbox_id, generation, u);
+            }
+        };
+        let mut eff_att = None;
+        if let Some(rv) = rev {
+            let chk = self.check_rev_in(&mut tx, ((sandbox_uuid, generation), None), rv);
+            let Ok(a) = chk.await? else {
+                tx.commit().await.db_context("commit")?;
+                clr_rev(rev);
+                return Ok(None);
+            };
+            eff_att = a;
+        }
 
         let recovery_in_flight = pplx_space_sandbox_store::k8s_executions::active_in_state(
             &mut tx,
@@ -758,13 +792,21 @@ impl K8sStore {
         .db_context("failed to inspect replaced Kubernetes execution state")?
         .unwrap_or(false);
 
-        let replaced = self
-            .finish_active_execution_generation_in(&mut tx, sandbox_uuid, generation, state)
-            .await?;
+        let replaced = match eff_att {
+            Some(a) => {
+                let f = Self::finish_active_execution_generation_attempt_in;
+                f(self, &mut tx, sandbox_uuid, generation, a, state).await?
+            }
+            None => {
+                self.finish_active_execution_generation_in(&mut tx, sandbox_uuid, generation, state)
+                    .await?
+            }
+        };
         if !replaced {
             tx.commit()
                 .await
                 .db_context("failed to commit Kubernetes execution transaction")?;
+            clr_rev(rev);
             return Ok(None);
         }
 
@@ -772,7 +814,7 @@ impl K8sStore {
             .ensure_active_execution_claim_in(&mut tx, sandbox_id, activation_attempt)
             .await?;
         if recovery_in_flight {
-            let marked =
+            let updated_at =
                 pplx_space_sandbox_store::k8s_executions::transition::compare_and_set_active_state(
                     &mut tx,
                     sandbox_uuid,
@@ -781,17 +823,17 @@ impl K8sStore {
                     ActiveExecutionState::Creating.as_str(),
                 )
                 .await
-                .db_context("failed to preserve recovery on replacement execution")?;
-            if marked != 1 {
-                return Err(SubstrateError::Failed {
+                .db_context("failed to preserve recovery on replacement execution")?
+                .ok_or_else(|| SubstrateError::Failed {
                     message: "failed to preserve recovery on replacement execution".to_string(),
-                });
-            }
+                })?;
             claim.row.state = ActiveExecutionState::Recovering;
+            claim.row.updated_at = updated_at;
         }
         tx.commit()
             .await
             .db_context("failed to commit Kubernetes execution transaction")?;
+        clr_rev(rev);
 
         record_route_identity_decision(&claim, true);
 
@@ -923,6 +965,29 @@ impl K8sStore {
             .db_context("failed to commit Kubernetes create claim transaction")?;
         Ok(abandoned)
     }
+    pub(in super::super) async fn abandon_claim_at(&self, a: AbandonAt) -> SubRes<bool> {
+        use pplx_space_sandbox_store::k8s_executions::retire::abandon_unmaterialized_create_claim as ab;
+        let (((id, g), (tok, att), exp_ts), f) =
+            (a, Self::abandon_unmaterialized_create_claim_by_generation);
+        let Some(ts) = exp_ts else {
+            return f(self, id, g, tok, att).await;
+        };
+        let mut tx = self.pool.begin().await.db_context("begin")?;
+        let (own, mut p) = (
+            Self::locked_lease_owner_matches(&mut tx, id, tok).await?,
+            None,
+        );
+        if own {
+            p = self.lock_tracked_pod_in(&mut tx, id, g).await?;
+        }
+        let out = p.is_some_and(|p| p.updated_at == ts)
+            && ab(&mut tx, id, g, att).await.db_context("abandon")?;
+        if out {
+            self.invalidate_open_port_exposure_observations_in(&mut tx, id)
+                .await?;
+        }
+        (tx.commit().await.db_context("commit")?, Ok(out)).1
+    }
 
     /// Lock the sandbox row `FOR UPDATE` and report whether `restore_lease_token`
     /// still owns the restore lease. `None` is the unfenced in-request contract
@@ -933,7 +998,7 @@ impl K8sStore {
     /// lock order: a lapsed leader either wins the lock and cleans its own
     /// generation, or blocks until the follower commits and then reads the
     /// follower's token and no-ops.
-    async fn locked_lease_owner_matches(
+    pub(super) async fn locked_lease_owner_matches(
         tx: &mut Tx<'_>,
         sandbox_id: SandboxId,
         restore_lease_token: Option<Uuid>,
@@ -965,23 +1030,31 @@ impl K8sStore {
     /// [`Self::abandon_unmaterialized_create_claim_by_generation`]) and scoped
     /// to a not-yet-routable row (`pod_ip IS NULL`), so a successor another
     /// attempt already materialized to a running pod is never clobbered.
-    pub(crate) async fn reset_active_execution_to_creating_if_generation(
+    pub(crate) async fn reset_active_execution_to_creating_at(
         &self,
         sandbox_id: SandboxId,
         generation: i64,
         restore_lease_token: Option<Uuid>,
         activation_attempt_id: Option<pplx_space_sandbox_model::SandboxActivationAttemptId>,
-    ) -> Result<bool, SubstrateError> {
+        pred_uid: Option<&str>,
+    ) -> Result<Option<time::OffsetDateTime>, SubstrateError> {
         let mut tx = self
             .pool
             .begin()
             .await
             .db_context("failed to start create claim reset transaction")?;
-        if !Self::locked_lease_owner_matches(&mut tx, sandbox_id, restore_lease_token).await? {
+        let (id, g, norm) = (sandbox_id, generation, super::normalize_pod_uid);
+        let lkp = Self::lock_tracked_pod_in;
+        let own = Self::locked_lease_owner_matches(&mut tx, id, restore_lease_token).await?;
+        let p = match norm(pred_uid).filter(|_| own) {
+            Some(e) => lkp(self, &mut tx, id, g).await?.zip(Some(e)),
+            None => None,
+        };
+        if !own || p.is_some_and(|(p, e)| norm(p.pod_uid.as_deref()).is_some_and(|c| c != e)) {
             tx.commit()
                 .await
                 .db_context("failed to commit create claim reset transaction")?;
-            return Ok(false);
+            return Ok(None);
         }
         // Clearing the pod UID stamps `pod_materialized_at` first if the row
         // held one, so the record that a pod ran outlives the UID.
@@ -993,10 +1066,54 @@ impl K8sStore {
         )
         .await
         .db_context("failed to reset create claim to creating")?;
+        let mut ts = None;
+        if reset {
+            ts = lkp(self, &mut tx, id, g).await?.map(|p| p.updated_at);
+        }
         tx.commit()
             .await
             .db_context("failed to commit create claim reset transaction")?;
-        Ok(reset)
+        Ok(ts)
+    }
+    #[cfg(test)]
+    pub(in super::super) async fn reset_active_execution_to_creating_if_generation(
+        &self,
+        id: SandboxId,
+        g: i64,
+        tok: Option<Uuid>,
+        att: Option<SandboxActivationAttemptId>,
+    ) -> SubRes<bool> {
+        let r = self.reset_active_execution_to_creating_at(id, g, tok, att, None);
+        Ok(r.await?.is_some())
+    }
+    pub(in super::super) async fn redrive_adopt(&self, a: AdoptIn<'_>) -> SubRes<AdoptOut> {
+        use SandboxLifecycle as L;
+        use {super::runtime_attribution::TrackedPod, ActiveExecutionState as S};
+        let (((id, g, lc), (tok, att), pod_uid), norm) = (a, super::normalize_pod_uid);
+        let mut tx = self.pool.begin().await.db_context("begin")?;
+        let cur_lc = Self::lock_sandbox_execution_lifecycle_in(&mut tx, id).await?;
+        let own = cur_lc == Some(lc) && Self::locked_lease_owner_matches(&mut tx, id, tok).await?;
+        let ok_lc = own || (cur_lc == Some(L::Started) && matches!(lc, L::Starting | L::Restoring));
+        let mut pair = None;
+        if ok_lc && let Some(tp) = self.lock_tracked_pod_in(&mut tx, id, g).await? {
+            let er = self.active_execution_row(&mut tx, id).await?;
+            pair = er.map(|r| (r, tp));
+        }
+        tx.commit().await.db_context("commit")?;
+        let uid = norm(pod_uid);
+        let ok_s = |s: &S| !matches!(s, S::Suspended | S::RecoveryFailed);
+        let eq_u = |t: &TrackedPod| uid.is_some() && norm(t.pod_uid.as_deref()) == uid;
+        let mip = |s: S, ip| (!matches!(s, S::Creating | S::Created)).then_some(ip);
+        let a_ok = |r: &SandboxExecutionRow| att.is_none_or(|a| r.activation_attempt_id == Some(a));
+        let no_u = |t: &TrackedPod| norm(t.pod_uid.as_deref()).is_none();
+        let unm = |r: &_, t: &_| own && a_ok(r) && no_u(t) && r.state == S::Creating;
+        let nr = !self.is_revoked_pod(id, g, uid);
+        let pair = pair.filter(|(r, _)| nr && r.generation == g && ok_s(&r.state));
+        Ok(match pair {
+            Some((r, tp)) if eq_u(&tp) => Some((tp.updated_at, mip(r.state, tp.pod_ip))),
+            Some((r, tp)) if unm(&r, &tp) => Some((tp.updated_at, None)),
+            _ => None,
+        })
     }
 
     pub(crate) async fn active_execution_is_generation(

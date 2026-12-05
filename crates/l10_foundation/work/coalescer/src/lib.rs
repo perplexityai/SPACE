@@ -65,7 +65,7 @@
 use std::future::Future;
 use std::hash::Hash;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use dashmap::DashMap;
 use dashmap::mapref::entry::Entry;
@@ -84,6 +84,7 @@ struct LiveRun<V, E> {
     run_id: u64,
     span: tracing::Span,
     receiver: watch::Receiver<OutcomeSlot<V, E>>,
+    joiners: AtomicUsize,
 }
 
 /// The caller's relationship to the run whose outcome it awaited.
@@ -194,6 +195,7 @@ where
             Entry::Occupied(live) => {
                 // A joiner keeps its own request parent; the link identifies
                 // the detached work even when another request started it.
+                live.get().joiners.fetch_add(1, Ordering::AcqRel);
                 wait_span.follows_from(live.get().span.id());
                 (Role::Joiner, live.get().receiver.clone())
             }
@@ -210,6 +212,7 @@ where
                     run_id,
                     span: span.clone(),
                     receiver: receiver.clone(),
+                    joiners: AtomicUsize::new(0),
                 });
                 owned_run = Some((work, run_id, sender, span));
                 (Role::Owner, receiver)
@@ -267,9 +270,15 @@ where
         }
     }
 
-    /// Number of live (unpublished) runs. Intended for metrics and tests.
+    /// Number of live (unpublished) runs and per-key joined callers (for metrics and tests).
     pub fn live_runs(&self) -> usize {
         self.runs.len()
+    }
+
+    pub fn live_joiners(&self, key: &K) -> usize {
+        self.runs
+            .get(key)
+            .map_or(0, |r| r.joiners.load(Ordering::Acquire))
     }
 }
 

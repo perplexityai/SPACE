@@ -430,7 +430,10 @@ fn pull_on_create_allowed(content_hash: Option<&str>, boot_mode: CreateBootMode)
 fn is_idempotent_pool_rollback_delete(error: &tonic::Status) -> bool {
     error.code() == Code::NotFound
         || (error.code() == Code::FailedPrecondition
-            && error.message().to_ascii_lowercase().contains("deleting"))
+            && error
+                .message()
+                .to_ascii_lowercase()
+                .contains(SandboxLifecycle::Deleting.as_str()))
 }
 
 fn should_try_next_worker_candidate(error: &tonic::Status) -> bool {
@@ -1575,11 +1578,102 @@ impl DirectSubstrate {
         Ok(())
     }
 
+    pub async fn delete_execution_fenced(
+        &self,
+        sandbox_id: SandboxId,
+        fence: pplx_space_sandbox_store::create::CreateRollbackFence,
+        claimed: &std::sync::atomic::AtomicBool,
+    ) -> Result<bool, SubstrateError> {
+        if !self
+            .claim_create_rollback_delete(sandbox_id, fence, claimed)
+            .await?
+        {
+            return Ok(false);
+        }
+        SubstrateAdapter::delete_execution(self, sandbox_id)
+            .await
+            .map(|()| true)
+    }
+
+    async fn claim_create_rollback_delete(
+        &self,
+        id: SandboxId,
+        fence: pplx_space_sandbox_store::create::CreateRollbackFence,
+        claimed: &std::sync::atomic::AtomicBool,
+    ) -> Result<bool, SubstrateError> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let (_, (_, _, g_exp), att, _) = fence;
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .db_context("failed to begin direct create rollback claim")?;
+        if !pplx_space_sandbox_store::create::claim_failed_create_for_delete(
+            &mut tx,
+            id,
+            fence,
+            claimed.load(Relaxed),
+        )
+        .await
+        .db_context("failed to lock sandbox for direct create rollback")?
+        {
+            return Ok(false);
+        }
+        let p_gen = route_provenance::last_execution_generation(&mut tx, id)
+            .await
+            .db_context("failed to read direct route provenance for create rollback")?;
+        let r_row = route_identities::get(&mut tx, id)
+            .await
+            .db_context("failed to read direct route identity for create rollback")?;
+        let gen_ok = g_exp.is_none_or(|g| {
+            p_gen.is_none_or(|pg| pg == g)
+                && r_row.as_ref().is_none_or(|r| r.execution_generation == g)
+        });
+        let att_ok = att.is_none_or(|a| {
+            r_row
+                .as_ref()
+                .is_none_or(|r| r.activation_attempt_id == a.as_uuid())
+        });
+        if !(gen_ok && att_ok) {
+            tx.rollback()
+                .await
+                .db_context("failed to roll back superseded direct create rollback claim")?;
+            return Ok(false);
+        }
+        tx.commit()
+            .await
+            .db_context("failed to commit direct create rollback claim")?;
+        claimed.store(true, Relaxed);
+        Ok(true)
+    }
+
     async fn advance_direct_activation_route_generation(
         &self,
         sandbox_id: SandboxId,
     ) -> Result<Option<(i64, i64)>, SubstrateError> {
-        let reserved = route_provenance::advance_generations(&self.pool, sandbox_id)
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(direct_route_generation_reservation_error)?;
+        let lifecycle =
+            pplx_space_sandbox_store::row_locks::lock_lifecycle_no_key_update(&mut tx, sandbox_id)
+                .await
+                .map_err(direct_route_generation_reservation_error)?;
+        if lifecycle.as_deref() == Some("deleting")
+            && route_identities::get(&mut tx, sandbox_id)
+                .await
+                .map_err(direct_route_generation_reservation_error)?
+                .is_some()
+        {
+            return Err(SubstrateError::Conflict {
+                message: format!("sandbox {sandbox_id} is deleting"),
+            });
+        }
+        let reserved = route_provenance::advance_generations(&mut tx, sandbox_id)
+            .await
+            .map_err(direct_route_generation_reservation_error)?;
+        tx.commit()
             .await
             .map_err(direct_route_generation_reservation_error)?;
         Ok(reserved.map(|reserved| {
@@ -4144,6 +4238,7 @@ impl SubstrateAdapter for DirectSubstrate {
                 return Err(error.demoted_after_side_effect());
             }
         };
+        let reserved_execution_generation = start_route_identity.execution_generation;
         let start_result = client
             .start_sandbox(pplx_space_sbx_mgr_client::proto::StartRequest {
                 activation_auto_lifecycle: None,
@@ -4195,7 +4290,11 @@ impl SubstrateAdapter for DirectSubstrate {
                 DirectRouteIdentityOperation::Start,
             )
             .await?;
-        let execution_generation = receipt_execution_generation(route_identity.as_ref());
+        let execution_generation = route_identity
+            .as_ref()
+            .map(|identity| identity.execution_generation().get().cast_unsigned())
+            .or_else(|| reserved_execution_generation?.try_into().ok())
+            .unwrap_or(LEGACY_DIRECT_EXECUTION_GENERATION);
 
         Ok(CreateExecutionOutcome {
             lease_completion: None,

@@ -9,7 +9,20 @@ use pplx_space_sql_locator::sql;
 use sqlx::types::JsonValue;
 use uuid::Uuid;
 
-use crate::{SandboxMetadata, SandboxStoreError};
+use crate::{SandboxMetadata, SandboxRecord, SandboxStoreError};
+
+type RbIds = (Option<NodeId>, Option<Uuid>, Option<i64>);
+type RbAtt = Option<pplx_space_sandbox_model::SandboxActivationAttemptId>;
+pub type CreateRollbackFence = (time::OffsetDateTime, RbIds, RbAtt, bool);
+type RbFence = CreateRollbackFence;
+type InsAt = Result<time::OffsetDateTime, SandboxStoreError>;
+
+pub fn create_rollback_row_matches(r: &SandboxRecord, f: CreateRollbackFence) -> bool {
+    let ((at, (node, tok, _), _, only_f), lc) = (f, r.lifecycle.as_str());
+    let lc_ok = (!only_f && matches!(lc, "creating" | "restoring" | "started")) || lc == "failed";
+    let n_ok = node.is_none_or(|n| r.active_node_id.is_none_or(|a| a == n));
+    r.created_at == at && lc_ok && r.restore_lease_token == tok && n_ok
+}
 
 /// Values shared by cold creation and warm-pool adoption.
 #[derive(Debug)]
@@ -45,7 +58,20 @@ pub async fn insert_unplaced(
     restore_lease_token: Option<Uuid>,
     restore_lease_seconds: i64,
 ) -> Result<(), SandboxStoreError> {
-    sqlx::query(sql!(
+    let v = volume_encryption;
+    let (t, s) = (restore_lease_token, restore_lease_seconds);
+    insert_unplaced_at(executor, input, v, t, s).await.map(drop)
+}
+
+/// [`insert_unplaced`], returning the inserted row's `created_at`.
+pub async fn insert_unplaced_at(
+    executor: impl Executor<'_>,
+    input: &SandboxCreate<'_>,
+    volume_encryption: bool,
+    restore_lease_token: Option<Uuid>,
+    restore_lease_seconds: i64,
+) -> InsAt {
+    Ok(sqlx::query_scalar(sql!(
         "INSERT INTO sandboxes (
             id, name, user_id, org_id, managed_by, lifecycle, placement,
             template_id, content_hash, vcpu, memory_mib, disk_mib,
@@ -66,7 +92,8 @@ pub async fn insert_unplaced(
                  ELSE NOW() + make_interval(secs => $19::double precision)
             END,
             $18::uuid IS NOT NULL, $20, $21
-        )"
+        )
+        RETURNING created_at"
     ))
     .bind(input.id)
     .bind(input.name)
@@ -89,9 +116,8 @@ pub async fn insert_unplaced(
     .bind(restore_lease_seconds)
     .bind(input.egress_profiles)
     .bind(input.activating_client_id)
-    .execute(executor.into_sqlx())
-    .await?;
-    Ok(())
+    .fetch_one(executor.into_sqlx())
+    .await?)
 }
 
 /// Insert a sandbox adopted from a warm pool with its existing placement.
@@ -154,7 +180,8 @@ where
 ///
 /// The `WHERE` is the guard, and it accepts three rows:
 ///
-/// * a plain create (`restore_operation_id` is `None`) still `creating`;
+/// * a plain create (`restore_operation_id` is `None`) still `creating` with
+///   no conflicting `active_node_id`;
 /// * a restoring create still `restoring` under that operation's
 ///   `restore_lease_token`, finishing as `started` or `failed`;
 /// * a row already `started` at this placement and node, which a matching
@@ -226,7 +253,7 @@ pub async fn finalize_created(
              END
          WHERE id = $4
            AND (
-               ($6::uuid IS NULL AND lifecycle = 'creating')
+               ($6::uuid IS NULL AND lifecycle = 'creating' AND (active_node_id IS NULL OR active_node_id = $3))
                OR (
                    $6::uuid IS NOT NULL
                    AND lifecycle = 'restoring'
@@ -278,6 +305,19 @@ pub async fn record_created_placement(
     Ok(())
 }
 
+/// Record post-create `active_node_id` and `placement_changed_at` while `creating` and unplaced.
+pub async fn record_created_placement_if_unplaced_creating(
+    ex: impl Executor<'_>,
+    id: SandboxId,
+    node: NodeId,
+) -> Result<(), DbError> {
+    let u = sql!(
+        "UPDATE sandboxes SET active_node_id = $1, placement_changed_at = NOW() WHERE id = $2 AND lifecycle = 'creating' AND active_node_id IS NULL"
+    );
+    let q = sqlx::query(u).bind(node).bind(id);
+    Ok(q.execute(ex.into_sqlx()).await.map(drop)?)
+}
+
 /// Delete the row of a create that failed or was rolled back. An
 /// **operation step**: the create's compensation.
 ///
@@ -296,4 +336,65 @@ pub async fn delete_failed_create(
         .execute(executor.into_sqlx())
         .await?;
     Ok(())
+}
+
+type DbB = Result<bool, DbError>;
+/// Delete a failed `create`'s `sandboxes` row if still owned and holding no active execution (`FOR UPDATE`).
+pub async fn delete_failed_create_if_unclaimed<C>(c: &mut C, id: SandboxId, t: Option<Uuid>) -> DbB
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
+    let q = sql!("SELECT 1 FROM sandboxes WHERE id = $1 FOR UPDATE");
+    let lk = sqlx::query_scalar::<_, i32>(q).bind(id.as_uuid());
+    if lk.fetch_optional(c.into_sqlx()).await?.is_none() {
+        return Ok(true);
+    }
+    let del = sql!(
+        "DELETE FROM sandboxes s WHERE s.id = $1 AND (($2::uuid IS NULL AND s.lifecycle = 'creating') OR ($2::uuid IS NOT NULL AND s.lifecycle = 'restoring' AND s.restore_lease_token = $2)) AND NOT EXISTS (SELECT 1 FROM sandbox_k8s_executions e WHERE e.sandbox_id = s.id AND e.active)"
+    );
+    let q = sqlx::query(del).bind(id.as_uuid()).bind(t);
+    Ok(q.execute(c.into_sqlx()).await?.rows_affected() > 0)
+}
+/// Lock a failed create's `sandboxes` row and mark it `deleting` when it still matches `f`.
+pub async fn claim_failed_create_for_delete<C>(c: &mut C, i: SandboxId, f: RbFence, a: bool) -> DbB
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
+    let (at, (node, tok, _), _, only_f) = f;
+    let claim = sql!(
+        "UPDATE sandboxes s SET lifecycle = 'deleting' WHERE s.id = $1 AND s.created_at = $2 AND ($3::uuid IS NULL OR s.active_node_id IS NULL OR s.active_node_id = $3) AND (($4::uuid IS NULL AND s.restore_lease_token IS NULL) OR s.restore_lease_token = $4) AND (($6::bool AND s.lifecycle = 'deleting') OR ($5::bool AND s.lifecycle = 'failed') OR (NOT $5::bool AND s.lifecycle IN ('creating', 'restoring', 'failed', 'started'))) RETURNING TRUE"
+    );
+    let q = sqlx::query_scalar::<_, bool>(claim).bind(i.as_uuid());
+    let q = q.bind(at).bind(node).bind(tok).bind(only_f).bind(a);
+    Ok(q.fetch_optional(c.into_sqlx()).await?.unwrap_or(false))
+}
+/// Delete a failed create's `sandboxes` row under `FOR UPDATE` when it matches `f`.
+pub async fn delete_failed_create_if_owned<C>(c: &mut C, i: SandboxId, f: RbFence) -> DbB
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
+    delete_failed_create_if_owned_or_claimed(c, i, f, false).await
+}
+/// Like [`delete_failed_create_if_owned`], also matching `deleting` when claimed by [`claim_failed_create_for_delete`].
+pub async fn delete_failed_create_if_owned_or_claimed<C>(
+    c: &mut C,
+    i: SandboxId,
+    f: RbFence,
+    d: bool,
+) -> DbB
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
+    let lk = sql!("SELECT 1 FROM sandboxes WHERE id = $1 FOR UPDATE");
+    let lkq = sqlx::query_scalar::<_, i32>(lk).bind(i.as_uuid());
+    if lkq.fetch_optional(c.into_sqlx()).await?.is_none() {
+        return Ok(false);
+    }
+    let (at, (node, tok, _), _, only_f) = f;
+    let del = sql!(
+        "DELETE FROM sandboxes s WHERE s.id = $1 AND s.created_at = $2 AND ($3::uuid IS NULL OR s.active_node_id IS NULL OR s.active_node_id = $3) AND (($4::uuid IS NULL AND s.restore_lease_token IS NULL) OR s.restore_lease_token = $4) AND (($6::bool AND s.lifecycle = 'deleting') OR ($5::bool AND s.lifecycle = 'failed') OR (NOT $5::bool AND s.lifecycle IN ('creating', 'restoring', 'failed', 'started'))) AND NOT EXISTS (SELECT 1 FROM sandbox_k8s_executions e WHERE e.sandbox_id = s.id AND e.active)"
+    );
+    let q = sqlx::query(del).bind(i.as_uuid()).bind(at);
+    let q = q.bind(node).bind(tok).bind(only_f).bind(d);
+    Ok(q.execute(c.into_sqlx()).await?.rows_affected() > 0)
 }

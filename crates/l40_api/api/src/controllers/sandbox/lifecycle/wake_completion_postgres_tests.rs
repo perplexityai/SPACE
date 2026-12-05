@@ -372,7 +372,10 @@ async fn wake_completion_redrive_on_kubernetes_hydrates_before_completing() -> T
         let pod_name = format!("space-sbx-{sandbox_id}-g1");
         insert_sandbox(pool, sandbox_id, "restoring").await?;
         insert_running_k8s_execution(pool, sandbox_id, 1, &pod_name, "", None, true).await?;
-        if compare_and_set_active_state(pool, sandbox_id, 1, "creating", "running").await? != 1 {
+        if compare_and_set_active_state(pool, sandbox_id, 1, "creating", "running")
+            .await?
+            .is_none()
+        {
             return Err("the seeded execution is not running".into());
         }
         let live_pod = sandbox_pod(

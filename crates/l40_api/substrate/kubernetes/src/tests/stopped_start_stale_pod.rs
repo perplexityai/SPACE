@@ -22,7 +22,7 @@ async fn a_start_that_meets_a_stale_pod_keeps_the_stopped_sandbox_on_its_node() 
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
     let pool = db.pool.clone();
     let sandbox_id = SandboxId::new();
-    insert_unplaced_k8s_sandbox(&pool, sandbox_id, "started").await?;
+    insert_unplaced_k8s_sandbox(&pool, sandbox_id, "creating").await?;
     let node_id = register_k8s_node_fixture(
         &pool,
         WORKER_NODE,
@@ -51,6 +51,7 @@ async fn a_start_that_meets_a_stale_pod_keeps_the_stopped_sandbox_on_its_node() 
     {
         return Err("no execution to record the pod on".into());
     }
+    super::stamp_test_sandbox_lifecycle(&pool, sandbox_id, "started").await?;
     if !pplx_space_sandbox_store::action_stamp::stamp_action_lifecycle(
         &pool,
         sandbox_id,

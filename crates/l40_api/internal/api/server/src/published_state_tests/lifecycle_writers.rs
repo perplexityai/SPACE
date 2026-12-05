@@ -1124,7 +1124,7 @@ async fn ready_backup_projects_suspended_only_out_of_running_and_restoring_lifec
         if matches!(suspend, Suspend::Committed | Suspend::ExecutionOnly) {
             let written =
                 compare_and_set_active_state(pool, sandbox_id, 7, "suspended", "running").await?;
-            if written != 1 {
+            if written.is_none() {
                 return Err(format!("{stored}: no running execution to suspend").into());
             }
         }

@@ -37,7 +37,8 @@ pub async fn refresh_selected_route_pod_ip(
              SET pod_ip = $1::INET,
                  state = CASE WHEN state = 'created' THEN 'running' ELSE state END,
                  updated_at = CASE
-                     WHEN pod_ip IS DISTINCT FROM $1::INET OR state = 'created' THEN NOW()
+                     WHEN pod_ip IS DISTINCT FROM $1::INET OR state = 'created' THEN
+                         GREATEST(NOW(), clock_timestamp(), updated_at + INTERVAL '1 microsecond')
                      ELSE updated_at
                  END
              WHERE sandbox_id = $2
@@ -79,7 +80,7 @@ pub async fn record_confirmed_pod_ip(
         "UPDATE sandbox_k8s_executions
              SET pod_ip = $1::INET,
                  state = 'running',
-                 updated_at = CASE WHEN state = 'created' THEN NOW() ELSE updated_at END
+                 updated_at = CASE WHEN state = 'created' THEN GREATEST(NOW(), clock_timestamp(), updated_at + INTERVAL '1 microsecond') ELSE updated_at END
              WHERE sandbox_id = $2
                AND generation = $3
                AND active
@@ -103,37 +104,40 @@ pub async fn record_confirmed_pod_ip(
 /// pod's materialization: forget its pod UID and IP, and move it to
 /// `creating` unless it is `recovering`, which keeps its state. Clearing the
 /// UID stamps `pod_materialized_at` first if the row held one, so the record
-/// that a pod ran outlives the UID.
+/// that a pod ran outlives the UID, and `updated_at` advances monotonically.
+/// `Some(retain_activation_attempt_id)` requires matching `activation_attempt_id`;
+/// `None` clears expired attempts while preserving unexpired ones.
 ///
 /// Runs in the caller's transaction, under the `sandboxes` row lock it took
 /// for the lifecycle it expects. It refuses a pool because the write is
 /// correct only inside that transaction, and the caller must pass its open
 /// transaction. `false` when that generation is no longer the active
-/// execution, and nothing changes.
+/// execution (or not owned by `retain_activation_attempt_id`), and nothing changes.
 pub async fn claim_pod_materialization<C>(
     conn: &mut C,
     sandbox_id: SandboxId,
     generation: i64,
+    retain_activation_attempt_id: Option<SandboxActivationAttemptId>,
 ) -> Result<bool, DbError>
 where
     for<'a> &'a mut C: Executor<'a>,
 {
+    let lq = sql!(
+        "SELECT 1 FROM sandbox_k8s_executions WHERE sandbox_id = $1 AND generation = $2 AND active FOR UPDATE"
+    );
+    let (id, g) = (sandbox_id, generation);
+    let lk = sqlx::query_scalar::<_, i32>(lq).bind(id).bind(g);
+    if lk.fetch_optional((&mut *conn).into_sqlx()).await?.is_none() {
+        return Ok(false);
+    }
+    // Sample `clock_timestamp()` after `FOR UPDATE` so lock wait can't preserve an expired lease.
     Ok(sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions
-             SET state = CASE WHEN state = 'recovering' THEN state ELSE 'creating' END,
-                 pod_uid = NULL,
-                 pod_ip = NULL,
-                 pod_materialized_at = COALESCE(
-                     pod_materialized_at,
-                     CASE WHEN NULLIF(BTRIM(pod_uid), '') IS NOT NULL THEN NOW() END
-                 ),
-                 updated_at = NOW()
-             WHERE sandbox_id = $1 AND generation = $2 AND active
-             RETURNING 1"
+        "UPDATE sandbox_k8s_executions SET state = CASE WHEN state = 'recovering' THEN state ELSE 'creating' END, pod_uid = NULL, pod_ip = NULL, pod_materialized_at = COALESCE(pod_materialized_at, CASE WHEN NULLIF(BTRIM(pod_uid, E' \\t\\n\\r\\x0b\\x0c'), '') IS NOT NULL THEN clock.sample_now END), activation_attempt_id = CASE WHEN ($3 IS NOT NULL AND activation_attempt_id = $3) OR ($3 IS NULL AND activation_attempt_id IS NOT NULL AND (COALESCE(activation_attempt_expires_at > clock.sample_now, TRUE) OR route_activation_id IS NULL OR activation_attempt_id > route_activation_id)) THEN activation_attempt_id END, activation_attempt_expires_at = CASE WHEN ($3 IS NOT NULL AND activation_attempt_id = $3) OR ($3 IS NULL AND activation_attempt_id IS NOT NULL AND (COALESCE(activation_attempt_expires_at > clock.sample_now, TRUE) OR route_activation_id IS NULL OR activation_attempt_id > route_activation_id)) THEN activation_attempt_expires_at WHEN state IN ('creating', 'created') AND activation_attempt_expires_at IS NOT NULL THEN LEAST(activation_attempt_expires_at, clock.sample_now) END, activation_attempt_target_state = CASE WHEN ($3 IS NOT NULL AND activation_attempt_id = $3) OR ($3 IS NULL AND activation_attempt_id IS NOT NULL AND (COALESCE(activation_attempt_expires_at > clock.sample_now, TRUE) OR route_activation_id IS NULL OR activation_attempt_id > route_activation_id)) THEN activation_attempt_target_state END, updated_at = GREATEST(NOW(), clock.sample_now, updated_at + INTERVAL '1 microsecond') FROM (SELECT clock_timestamp() AS sample_now) AS clock WHERE sandbox_id = $1 AND generation = $2 AND active AND ($3::UUID IS NULL OR activation_attempt_id = $3) RETURNING 1"
     ))
     .bind(sandbox_id)
     .bind(generation)
-    .fetch_optional(conn.into_sqlx())
+    .bind(retain_activation_attempt_id)
+    .fetch_optional((&mut *conn).into_sqlx())
     .await?
     .is_some())
 }

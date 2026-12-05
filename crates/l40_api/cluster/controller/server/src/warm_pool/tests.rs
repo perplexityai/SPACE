@@ -1369,7 +1369,7 @@ async fn reconcile_config_refills_after_observation_failure() -> TestResult {
     assert_eq!(counts.ready, 0);
     assert!(
         store
-            .stale_unbound_claimed_slot_exists(ready_slot.id, Duration::ZERO)
+            .fence_stale_unbound_claimed_slot_for_delete(ready_slot.id, Duration::ZERO)
             .await?
     );
     assert_eq!(counts.warming, 1);
@@ -1429,8 +1429,10 @@ async fn reconcile_config_refills_after_observation_failure() -> TestResult {
     assert!(!warming_obs_summary.completed_required_operations());
     assert!(
         store
-            .stale_unbound_claimed_slot_exists(warming_slots[0].id, Duration::ZERO)
+            .stale_unbound_claimed_slots(Duration::ZERO, 10)
             .await?
+            .iter()
+            .any(|s| s.id == warming_slots[0].id)
     );
     assert_eq!(warming_obs_summary.created_slots, 2);
     assert_eq!(store.slot_counts(config_id).await?.warming, 3);

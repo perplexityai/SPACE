@@ -149,25 +149,27 @@ impl KubernetesSubstrate {
         }
         let settled = self.pod_reflector_watch_healthy();
         let node = assigned_pod_node_name(pod);
-        let mut metadata_unpersisted = false;
+        let mut unpersisted_ts = None;
+        let g = target.generation;
         if (settled || state.placed_node.is_none()) && state.placed_node.as_deref() != node {
-            let mut can_persist_placement = false;
+            let mut place_fence = None;
             match timeout_at(deadline, self.store.active_execution_status(sandbox_id)).await {
                 Ok(Ok(Some(row)))
                     if row.generation == target.generation
-                        && target.pod_uid.is_none_or(|uid| {
-                            row.pod_uid.as_ref().map(PodUid::as_str) == Some(uid)
-                        }) =>
+                        && pod.uid().is_some()
+                        && row.pod_uid.as_ref().map(PodUid::as_str) == pod.uid()
+                        && target.pod_uid.is_none_or(|u| Some(u) == pod.uid()) =>
                 {
-                    can_persist_placement = true;
+                    place_fence = Some((row.pod_uid.map(|u| u.to_string()), row.updated_at));
                 }
                 Ok(Ok(Some(row)))
                     if row.generation == target.generation
                         && row.pod_uid.is_none()
                         && row.state == ActiveExecutionState::Creating =>
                 {
-                    metadata_unpersisted = true;
+                    unpersisted_ts = Some(row.updated_at);
                 }
+                Ok(Ok(Some(r))) if r.generation == g && target.pod_uid.is_none() => return Ok(()),
                 Ok(Ok(_)) => {
                     state.execution_retired = true;
                     state.verified_terminal_or_absent = true;
@@ -177,13 +179,14 @@ impl KubernetesSubstrate {
                 Ok(Err(err)) if !is_transient_reresolve_error(&err) => return Err(err),
                 Ok(Err(_)) | Err(_) => return Ok(()),
             }
-            if can_persist_placement {
+            if let Some((f_uid, f_ts)) = place_fence {
                 let disp = PlacementRetryDisposition::RetryDuplicatesExecution;
-                let fut = self.remember_pod_node_placement(sandbox_id, pod, disp);
+                let ex = Some((target.generation, (f_uid.as_deref(), Some(f_ts)), pod.uid()));
+                let fut = self.rem_exec_place(sandbox_id, pod, ex, disp);
                 match timeout_at(deadline, fut).await {
-                    Ok(Ok(_)) => state.placed_node = node.map(str::to_owned),
+                    Ok(Ok(Some(_))) => state.placed_node = node.map(str::to_owned),
                     Ok(Err(err)) if !is_transient_reresolve_error(&err) => return Err(err),
-                    Ok(Err(_)) => {}
+                    Ok(Ok(None)) | Ok(Err(_)) => {}
                     Err(_) => return Ok(()),
                 }
             }
@@ -193,19 +196,37 @@ impl KubernetesSubstrate {
         };
         let next = (pub_ip, PodIpSource::Published);
         if !self.pod_reflector_watch_healthy()
-            || (state.candidate == Some(next) && !metadata_unpersisted)
+            || (state.candidate == Some(next) && unpersisted_ts.is_none())
         {
             return Ok(());
         }
         let (ip_str, cid) = (pub_ip.to_string(), pod.client_id());
-        let fut = self.store.persist_pod_metadata(
-            sandbox_id,
-            target.generation,
-            pod.uid(),
-            Some(ip_str.as_str()),
-            cid.as_ref(),
-        );
-        match timeout_at(deadline, fut).await {
+        let (st, rc) = (&self.store, PlacementRetryDisposition::RetryConverges);
+        let m = (pod.uid(), Some(ip_str.as_str()), None, cid.as_ref());
+        let pm = |f| st.persist_pod_meta((sandbox_id, (g, f), m, (None, rc)));
+        let f0 = unpersisted_ts.map_or((pod.uid(), None), |ts| (None, Some(ts)));
+        let mut out = timeout_at(deadline, pm(f0)).await;
+        if matches!(out, Ok(Ok(None))) {
+            match timeout_at(deadline, st.active_execution_status(sandbox_id)).await {
+                Ok(Ok(Some(r))) if r.generation == g => {
+                    let same_u =
+                        pod.uid().is_some() && r.pod_uid.as_ref().map(PodUid::as_str) == pod.uid();
+                    let cr = r.pod_uid.is_none() && r.state == ActiveExecutionState::Creating;
+                    if same_u && unpersisted_ts.is_some() {
+                        out = timeout_at(deadline, pm((pod.uid(), None))).await;
+                    } else if cr && unpersisted_ts != Some(r.updated_at) {
+                        out = timeout_at(deadline, pm((None, Some(r.updated_at)))).await;
+                    }
+                    if matches!(out, Ok(Ok(None))) && target.pod_uid.is_none() {
+                        return Ok(());
+                    }
+                }
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) if !is_transient_reresolve_error(&e) => return Err(e),
+                Ok(Err(_)) | Err(_) => return Ok(()),
+            }
+        }
+        match out {
             Ok(Ok(Some(_))) => state.candidate = Some(next),
             Ok(Ok(None)) => {
                 state.execution_retired = true;
@@ -370,7 +391,7 @@ impl KubernetesSubstrate {
                 .fallback_resolve_pod_ip_for_readiness(
                     sandbox_id,
                     target,
-                    (deadline, true, unverified_term.is_some()),
+                    (deadline, true, unverified_term.is_some(), None),
                     &permit,
                     &observed,
                     (&mut state.fallback_since, &mut unseen_dispatched),

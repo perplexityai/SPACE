@@ -193,9 +193,21 @@ impl SandboxController {
     }
 
     /// Forwards to `LifecycleController::rollback_created_sandbox`.
+    #[cfg(all(test, feature = "kubernetes"))]
     pub(super) async fn rollback_created_sandbox(&self, db: &Db, sandbox_id: SandboxId) {
         self.lifecycle
             .rollback_created_sandbox(db, sandbox_id)
             .await
     }
+
+    /// Forwards to `LifecycleController::rollback_fenced`.
+    pub(super) async fn rollback_created_sandbox_fenced(
+        &self,
+        db: &Db,
+        id: SandboxId,
+        f: RbFence,
+    ) -> bool {
+        self.lifecycle.rollback_fenced(db, id, Some(f)).await
+    }
 }
+use super::queries::RbFence;

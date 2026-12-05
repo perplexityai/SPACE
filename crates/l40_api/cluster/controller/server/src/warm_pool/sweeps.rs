@@ -13,8 +13,8 @@ use uuid::Uuid;
 use super::node_health::{NodeEvictionScope, UnhealthyNodeReason};
 use super::{
     FINALIZE_AFTER_K8S_MUTATION_TIMEOUT, ReconcileSummary, Reconciler, WarmPoolError,
-    cached_warm_pods_by_name, is_not_found_error, slot_matches_config, target_open_slots,
-    timed_io_uncancelled,
+    cached_warm_pods_by_name, is_conflict_error, is_not_found_error, slot_matches_config,
+    target_open_slots, timed_io_uncancelled,
 };
 
 const STALE_CLAIMED_SLOT_SWEEP_LIMIT: i64 = 100;
@@ -533,23 +533,33 @@ impl Reconciler {
             || async {
                 self.timed_postgres(
                     "delete-claimed-slot-recheck",
-                    self.store
-                        .stale_unbound_claimed_slot_exists(slot.id, self.claimed_slot_timeout),
+                    self.store.fence_stale_unbound_claimed_slot_for_delete(
+                        slot.id,
+                        self.claimed_slot_timeout,
+                    ),
                 )
                 .await
             },
             || async {
                 let pods: Api<Pod> = Api::namespaced(self.kube.clone(), &slot.pod_namespace);
-                match self
-                    .timed_k8s(
-                        "delete-claimed-slot-pod",
-                        pods.delete(&slot.pod_name, &DeleteParams::default()),
-                    )
-                    .await
-                {
+                let uid = slot.pod_uid.as_deref().map(str::trim);
+                let (uid, mut dp) = (uid.filter(|u| !u.is_empty()), DeleteParams::default());
+                dp.preconditions = uid.map(|u| kube::api::Preconditions {
+                    uid: Some(u.to_owned()),
+                    resource_version: None,
+                });
+                let del = pods.delete(&slot.pod_name, &dp);
+                match self.timed_k8s("delete-claimed-slot-pod", del).await {
                     Ok(_) => Ok(()),
-                    Err(err) if is_not_found_error(&err) => Ok(()),
-                    Err(err) => Err(err.into()),
+                    Err(e) if is_not_found_error(&e) => Ok(()),
+                    Err(e) if uid.is_some() && is_conflict_error(&e) => {
+                        let op = "get-claimed-slot-pod-after-conflict";
+                        let p = self.timed_k8s(op, pods.get_opt(&slot.pod_name)).await?;
+                        let u2 = p.and_then(|p| p.metadata.uid);
+                        let u2 = u2.as_deref().map(str::trim).filter(|u| !u.is_empty());
+                        (u2 != uid).then_some(()).ok_or_else(|| e.into())
+                    }
+                    Err(e) => Err(e.into()),
                 }
             },
             || async {

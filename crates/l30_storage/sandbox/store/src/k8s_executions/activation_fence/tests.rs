@@ -12,6 +12,16 @@ use uuid::Uuid;
 
 use super::*;
 
+macro_rules! step { [$($t:tt)*] => {{ $($t)* }}; }
+macro_rules! exec_ts {
+    ($p:expr, $s:expr) => {
+        sqlx::query_scalar::<_, time::OffsetDateTime>(sql!(
+            "SELECT updated_at FROM sandbox_k8s_executions WHERE sandbox_id = $1 AND active"
+        ))
+        .bind($s)
+        .fetch_one($p)
+    };
+}
 const LEASE_TTL_SECS: i64 = 300;
 
 async fn insert_sandbox(pool: &PgPool, lifecycle: &str) -> TestResult<SandboxId> {
@@ -284,7 +294,7 @@ async fn releasing_or_giving_up_an_attempt_loses_to_another_owner() -> TestResul
         &Fence::held(Some(owner.as_uuid()), None),
     )
     .await?;
-    assert_eq!(release_finished_attempt(pool, sandbox, 1, owner).await?, 1);
+    step![let (t0, n) = (exec_ts!(pool, sandbox).await?, release_finished_attempt(pool, sandbox, 1, owner).await?); assert!(n == 1 && exec_ts!(pool, sandbox).await? == t0 + time::Duration::MICROSECOND);];
     assert_eq!(read_fence(pool, sandbox, 1).await?, Fence::held(None, None));
 
     let sandbox = insert_sandbox(pool, "starting").await?;
@@ -365,12 +375,18 @@ async fn abandoning_for_a_suspend_loses_outside_suspend_or_to_another_owner() ->
             &Fence::held(Some(owner.as_uuid()), None),
         )
         .await?;
+        let t0 = exec_ts!(pool, sandbox).await?;
         assert_eq!(
             abandon_attempt_superseded_by_suspend(pool, sandbox, 1, owner).await?,
             1
         );
+        assert_eq!(
+            exec_ts!(pool, sandbox).await?,
+            t0 + time::Duration::MICROSECOND
+        );
         assert_eq!(read_fence(pool, sandbox, 1).await?, Fence::held(None, None));
     }
+    step![let (sbx, tok, mut cf) = (insert_sandbox(pool, "restoring").await?, Uuid::now_v7(), Fence::held(Some(owner.as_uuid()), None)); (cf.state, cf.pod_uid) = ("creating".into(), None); insert_execution(pool, sbx, 1, true, &cf).await?; sqlx::query(sql!("UPDATE sandboxes SET restore_lease_token = $2, restore_lease_expires_at = NOW() + INTERVAL '1m' WHERE id = $1")).bind(sbx).bind(tok).execute(pool).await?; sqlx::query(sql!("UPDATE sandbox_k8s_executions SET restore_dispatch_fence_token = $2, restore_dispatch_fence_expires_at = NOW() - INTERVAL '1s' WHERE sandbox_id = $1")).bind(sbx).bind(tok).execute(pool).await?; let (t0, mut tx) = (exec_ts!(pool, sbx).await?, pool.begin().await?); let taken = crate::restore_dispatch_fence::take_over_unsent_user_restore(&mut *tx, sbx, 60, Uuid::now_v7()).await?; tx.commit().await?; assert!(taken.is_some() && exec_ts!(pool, sbx).await? > t0);];
     Ok(())
 }
 
@@ -403,7 +419,7 @@ async fn claims_lose_to_an_execution_their_route_publication_does_not_fit() -> T
         kind: Claim,
         sandbox: SandboxId,
         attempt: SandboxActivationAttemptId,
-    ) -> Result<Option<Uuid>, sqlx::Error> {
+    ) -> Result<Option<(Uuid, time::OffsetDateTime)>, sqlx::Error> {
         let mut conn = pool.acquire().await?;
         let conn = &mut *conn;
         match kind {
@@ -524,11 +540,7 @@ async fn claims_lose_to_an_execution_their_route_publication_does_not_fit() -> T
     ] {
         let sandbox = insert_sandbox(pool, "starting").await?;
         insert_execution(pool, sandbox, 1, true, &fence).await?;
-        assert_eq!(
-            claim(pool, kind, sandbox, claimant).await?,
-            Some(claimant.as_uuid()),
-            "{kind:?} {fence:?}"
-        );
+        step![let (t0, (got_u, t1)) = (exec_ts!(pool, sandbox).await?, claim(pool, kind, sandbox, claimant).await?.unwrap()); assert!(got_u == claimant.as_uuid() && t1 > t0);];
         assert_eq!(read_fence(pool, sandbox, 1).await?, claimed, "{kind:?}");
     }
     Ok(())
@@ -644,7 +656,7 @@ async fn locking_the_attempt_owner_holds_the_active_generation_until_the_transac
     .await?;
     let mut tx = pool.begin().await?;
     let locked = lock_attempt_owner(&mut *tx, expired, 1).await?;
-    tx.rollback().await?;
     assert_eq!(locked.map(|owner| owner.lease_remaining_secs), Some(0.0));
+    step![sqlx::query(sql!("UPDATE sandbox_k8s_executions SET activation_attempt_expires_at = NOW() + INTERVAL '15 milliseconds' WHERE sandbox_id = $1 AND generation = 1")).bind(expired).execute(&mut *tx).await?; let (wait_q, dl) = (sql!("SELECT NOW() < activation_attempt_expires_at, clock_timestamp() >= activation_attempt_expires_at FROM sandbox_k8s_executions WHERE sandbox_id = $1 AND generation = 1"), std::time::Instant::now() + std::time::Duration::from_secs(2)); let live = loop { let (l, past): (bool, bool) = sqlx::query_as(wait_q).bind(expired).fetch_one(&mut *tx).await?; assert!(past || std::time::Instant::now() < dl); if past { break l; } tokio::time::sleep(std::time::Duration::from_millis(2)).await; }; let locked = lock_attempt_owner(&mut *tx, expired, 1).await?; tx.rollback().await?; assert!(live && locked.map(|o| o.lease_remaining_secs) == Some(0.0));];
     Ok(())
 }

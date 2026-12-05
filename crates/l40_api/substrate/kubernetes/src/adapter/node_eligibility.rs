@@ -229,9 +229,10 @@ impl KubernetesSubstrate {
         if !reachable {
             return None;
         }
-        self.remember_pod_node_placement(
+        self.rem_exec_place(
             sandbox_uuid,
             &pod,
+            Some((row.generation, row.pod_fence(), pod.uid())),
             PlacementRetryDisposition::RetryDuplicatesExecution,
         )
         .await

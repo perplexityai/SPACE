@@ -51,7 +51,9 @@ mod environment_placement;
 mod execution_rows;
 mod node_inventory;
 mod pod_placement;
+pub(super) use pod_placement::{ExecExp, ExpectedPodFence, PlaceOut};
 mod pod_tracking;
+pub(super) use pod_tracking::is_non_terminal_lc;
 mod pool_template_lock;
 mod restore_lease;
 mod restore_source;
@@ -65,6 +67,9 @@ mod suspend;
 
 pub(super) use restore_source::RestoreSnapshotChoice;
 
+type RevTs = time::OffsetDateTime;
+type RevMap = HashMap<(SandboxId, i64, String), (RevTs, RevTs, std::time::Instant)>;
+
 #[derive(Clone)]
 pub(super) struct K8sStore {
     pool: Db,
@@ -73,6 +78,9 @@ pub(super) struct K8sStore {
     attribution: pplx_space_substrate::ActivationClientAttribution,
     /// Off, user restores write no dispatch fence and claims take none over.
     restore_dispatch_fence: super::RestoreDispatchFence,
+    pub(super) revoked_pods: std::sync::Arc<std::sync::Mutex<RevMap>>,
+    #[cfg(test)]
+    pub(super) revoked_cleanup_notify: std::sync::Arc<tokio::sync::Notify>,
 }
 
 /// Where a sandbox's pod landed. Groups the identity columns
@@ -358,15 +366,28 @@ pub(super) struct ActiveExecutionStatusRow {
     pub(super) pod_ip: Option<String>,
     pub(super) k8s_node_name: Option<String>,
     pub(super) current_node_id: Option<NodeId>,
+    pub(super) pod_node_placed: bool,
     pub(super) state: ActiveExecutionState,
     pub(super) lifecycle: String,
     pub(super) create_age_expired: bool,
+    pub(super) updated_at: time::OffsetDateTime,
     pub(super) activation_attempt_id: Option<SandboxActivationAttemptId>,
     pub(super) route_activation_id: Option<SandboxActivationAttemptId>,
     /// The sandbox's record of whose activation created its runtime.
     pub(super) activating_client_id: Option<pplx_space_accounts::ClientId>,
 }
 
+impl ActiveExecutionStatusRow {
+    pub(super) fn pod_fence(&self) -> ExpectedPodFence<'_> {
+        let u = self.pod_uid.as_ref().map(PodUid::as_str);
+        (u, Some(self.updated_at))
+    }
+    pub(super) fn placed_worker_node(&self) -> Option<String> {
+        let n = self.k8s_node_name.as_deref()?;
+        let nid = Some(super::space_k8s_node_id(n, NodeRole::Worker.as_str()));
+        (self.pod_node_placed && self.current_node_id == nid).then(|| n.into())
+    }
+}
 impl TryFrom<pplx_space_sandbox_store::k8s_executions::ActiveExecutionStatus>
     for ActiveExecutionStatusRow
 {
@@ -390,9 +411,11 @@ impl TryFrom<pplx_space_sandbox_store::k8s_executions::ActiveExecutionStatus>
             pod_ip: status.pod_ip,
             k8s_node_name: status.k8s_node_name,
             current_node_id: status.current_node_id,
+            pod_node_placed: status.pod_node_placed,
             state,
             lifecycle: status.lifecycle,
             create_age_expired: status.create_age_expired,
+            updated_at: status.updated_at,
             activation_attempt_id: status.activation_attempt_id,
             route_activation_id: status.route_activation_id,
             activating_client_id: status.activating_client_id,
@@ -445,9 +468,11 @@ impl ReconciledActivationFence {
 pub(super) struct SandboxExecutionRow {
     pub(super) generation: i64,
     pub(super) pod_name: String,
+    pub(super) pod_uid: Option<String>,
     pub(super) pod_materialized: bool,
     pub(super) state: ActiveExecutionState,
     pub(super) create_age_expired: bool,
+    pub(super) updated_at: time::OffsetDateTime,
     pub(super) activation_attempt_id: Option<pplx_space_sandbox_model::SandboxActivationAttemptId>,
     pub(super) route_activation_id: Option<SandboxActivationAttemptId>,
 }
@@ -466,9 +491,11 @@ impl TryFrom<pplx_space_sandbox_store::k8s_executions::ActiveExecutionRecord>
         let pplx_space_sandbox_store::k8s_executions::ActiveExecutionRecord {
             generation,
             pod_name,
+            pod_uid,
             pod_materialized,
             state,
             create_age_expired,
+            updated_at,
             activation_attempt_id,
             route_activation_id,
         } = record;
@@ -480,9 +507,11 @@ impl TryFrom<pplx_space_sandbox_store::k8s_executions::ActiveExecutionRecord>
         Ok(Self {
             generation,
             pod_name,
+            pod_uid,
             pod_materialized,
             state,
             create_age_expired,
+            updated_at,
             activation_attempt_id,
             route_activation_id,
         })
@@ -493,6 +522,9 @@ impl SandboxExecutionRow {
     pub(super) fn bootstrap_route_activation_id(&self) -> Option<SandboxActivationAttemptId> {
         // Published route wins; the operation is a fallback only for legacy rows.
         self.route_activation_id.or(self.activation_attempt_id)
+    }
+    pub(super) fn pod_fence(&self) -> (Option<&str>, Option<time::OffsetDateTime>) {
+        (self.pod_uid.as_deref(), Some(self.updated_at))
     }
 }
 
@@ -897,6 +929,9 @@ impl K8sStore {
             namespace,
             attribution,
             restore_dispatch_fence: super::RestoreDispatchFence::Disabled,
+            revoked_pods: Default::default(),
+            #[cfg(test)]
+            revoked_cleanup_notify: Default::default(),
         }
     }
 

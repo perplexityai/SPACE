@@ -95,10 +95,12 @@ async fn stored_pod_uid_reads_the_uid_as_written() -> TestResult {
         "a claim stores no UID"
     );
 
-    assert!(
-        materialize::record_pod_metadata(pool, sandbox_id, generation, Some(" uid-a "), None)
-            .await?
+    let (id, g) = (sandbox_id, generation);
+    let q = pplx_space_sql_locator::sql!(
+        "UPDATE sandbox_k8s_executions SET pod_uid=$1 WHERE sandbox_id=$2 AND generation=$3"
     );
+    let set = |u| sqlx::query(q).bind(u).bind(id).bind(g).execute(pool);
+    set(" uid-a ").await?;
     assert_eq!(
         stored_pod_uid(pool, sandbox_id, generation).await?,
         Some(Some(" uid-a ".to_owned()))
@@ -112,18 +114,19 @@ async fn stored_pod_uid_reads_the_uid_as_written() -> TestResult {
         [Some("uid-a")],
         "the debug read trims what this read keeps"
     );
-    assert!(materialize::record_pod_metadata(pool, sandbox_id, generation, Some(""), None).await?);
+    set("").await?;
     assert_eq!(
         stored_pod_uid(pool, sandbox_id, generation).await?,
         Some(Some(String::new())),
         "a blank UID reads as written, not as NULL"
     );
 
-    assert!(materialize::record_pod_metadata(pool, sandbox_id, generation, None, None).await?);
+    assert!(materialize::record_pod_metadata(pool, sandbox_id, generation, Some(""), None).await?);
     assert_eq!(
         stored_pod_uid(pool, sandbox_id, generation).await?,
         Some(None)
     );
+    assert!(!materialize::record_pod_metadata(pool, sandbox_id, generation, None, None).await?);
     assert_eq!(
         stored_pod_uid(pool, sandbox_id, generation + 1).await?,
         None

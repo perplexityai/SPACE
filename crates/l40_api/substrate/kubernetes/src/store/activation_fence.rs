@@ -70,7 +70,7 @@ impl K8sStore {
                 message: "execution changed before activation attempt assignment".to_string(),
             })?;
         let route_publication = classify_activation_route_publication(&row, false)?;
-        let activation_attempt_id = Self::assign_activation_attempt_in(
+        let (activation_attempt_id, _) = Self::assign_activation_attempt_in(
             &mut tx,
             sandbox_id,
             generation,
@@ -375,7 +375,7 @@ impl K8sStore {
         requested_attempt_id: pplx_space_sandbox_model::SandboxActivationAttemptId,
         target_state: SandboxTransitionTargetState,
         route_publication: ActivationRoutePublication,
-    ) -> Result<pplx_space_sandbox_model::SandboxActivationAttemptId, SubstrateError> {
+    ) -> Result<(SandboxActivationAttemptId, time::OffsetDateTime), SubstrateError> {
         let current_attempt = activation_fence::lock_attempt_owner(conn, sandbox_id, generation)
             .await
             .db_context("failed to inspect activation attempt owner")?;
@@ -435,7 +435,7 @@ impl K8sStore {
             }
             None => requested_attempt_id,
         };
-        let assigned = match route_publication {
+        let (assigned, updated_at) = match route_publication {
             ActivationRoutePublication::PreserveExisting => {
                 activation_fence::claim_attempt_with_published_route(
                     &mut *conn,
@@ -487,7 +487,7 @@ impl K8sStore {
             }
             .to_string(),
         })?;
-        Ok(pplx_space_sandbox_model::SandboxActivationAttemptId::from_uuid(assigned))
+        Ok((SandboxActivationAttemptId::from_uuid(assigned), updated_at))
     }
 
     /// CAS-clear the `command_ready_pending` marker once an access has confirmed

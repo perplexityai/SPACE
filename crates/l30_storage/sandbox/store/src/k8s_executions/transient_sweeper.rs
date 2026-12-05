@@ -22,7 +22,7 @@ pub async fn note_failed_cleanup_attempt(
 ) -> Result<u64, DbError> {
     Ok(sqlx::query(sql!(
         "UPDATE sandbox_k8s_executions e
-         SET updated_at = NOW()
+         SET updated_at = GREATEST(NOW(), clock_timestamp(), e.updated_at + INTERVAL '1 microsecond')
          FROM sandboxes s
          WHERE e.sandbox_id = s.id
            AND s.id = $1

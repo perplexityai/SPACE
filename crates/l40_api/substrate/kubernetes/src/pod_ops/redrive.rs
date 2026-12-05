@@ -78,6 +78,10 @@ pub(super) enum PreconditionReread {
         uid: String,
         resource_version: String,
     },
+    /// A different required-pinned pod (e.g. a concurrent shortlist successor
+    /// that has not yet bound) replaced the preconditioned predecessor. Defer
+    /// rather than deleting or overwriting the successor's UID.
+    ForeignPinned,
     /// Still required-pinned but the apiserver exposed no UID/RV to precondition
     /// on (not expected from a live GET). Defer rather than POST past a pod that
     /// may still exist.
@@ -96,6 +100,7 @@ pub(super) fn redrive_retains(pod: &SandboxPodView) -> bool {
 pub(super) fn classify_precondition_reread(
     now_live: Option<&SandboxPodView>,
     caller_source_node: Option<&str>,
+    preconditioned_uid: &str,
 ) -> PreconditionReread {
     let Some(pod) = now_live else {
         return PreconditionReread::Absent;
@@ -109,16 +114,19 @@ pub(super) fn classify_precondition_reread(
         },
         // Not bound, pin gone: a concurrent re-drive's cross-node successor runs.
         _ if !pod.has_required_source_pin() => PreconditionReread::Retain { cross_node: true },
-        // Not bound, still pinned: status-only RV bump. Retry with fresh identity.
+        // Not bound, still pinned: retry ONLY when it is the exact same pod UID.
         _ => match pod
             .uid()
             .map(str::to_owned)
             .zip(pod.resource_version().map(str::to_owned))
         {
-            Some((uid, resource_version)) => PreconditionReread::RetryDelete {
-                uid,
-                resource_version,
-            },
+            Some((uid, resource_version)) if uid == preconditioned_uid => {
+                PreconditionReread::RetryDelete {
+                    uid,
+                    resource_version,
+                }
+            }
+            Some(_) => PreconditionReread::ForeignPinned,
             None => PreconditionReread::Indeterminate,
         },
     }
@@ -148,14 +156,17 @@ pub(super) fn classify_precondition_reread(
 /// A successor that renders a runtime upgrade disarms the guard before its
 /// create is sent: that pod's shim may boot the upgrade, so it and its claim
 /// stay for the operation's retry.
-struct RedriveClaimGuard {
+pub(super) struct RedriveClaimGuard {
     handles: Option<(K8sStore, KubernetesState, TaskTracker)>,
     span: tracing::Span,
     sandbox_id: SandboxId,
     pod_name: String,
     generation: i64,
+    claim_updated_at: time::OffsetDateTime,
     restore_lease_token: Option<Uuid>,
     activation_attempt_id: Option<pplx_space_sandbox_model::SandboxActivationAttemptId>,
+    #[cfg(test)]
+    pub(super) cleanup_done: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
 impl RedriveClaimGuard {
@@ -164,14 +175,14 @@ impl RedriveClaimGuard {
     /// regardless of the (possibly stale `Created`) in-memory `claim.row.state`
     /// on the retry-recovery path. Arming off that stale state would leave a
     /// cancellation after the successor POST unable to clean the orphan up.
-    fn armed(
+    pub(super) fn armed(
         store: &K8sStore,
         k8s: &KubernetesState,
         task_tracker: &TaskTracker,
         sandbox_id: SandboxId,
         claim: &SandboxExecutionClaim,
-        restore_lease_token: Option<Uuid>,
-        activation_attempt_id: Option<pplx_space_sandbox_model::SandboxActivationAttemptId>,
+        claim_updated_at: time::OffsetDateTime,
+        (restore_lease_token, activation_attempt_id): super::delete::RevOwn,
     ) -> Self {
         Self {
             handles: Some((store.clone(), k8s.clone(), task_tracker.clone())),
@@ -179,8 +190,11 @@ impl RedriveClaimGuard {
             sandbox_id,
             pod_name: claim.row.pod_name.clone(),
             generation: claim.row.generation,
+            claim_updated_at,
             restore_lease_token,
             activation_attempt_id,
+            #[cfg(test)]
+            cleanup_done: None,
         }
     }
 
@@ -196,9 +210,12 @@ impl Drop for RedriveClaimGuard {
         };
         let sandbox_id = self.sandbox_id;
         let generation = self.generation;
+        let claim_updated_at = self.claim_updated_at;
         let restore_lease_token = self.restore_lease_token;
         let activation_attempt_id = self.activation_attempt_id;
         let pod_name = std::mem::take(&mut self.pod_name);
+        #[cfg(test)]
+        let cleanup_done = self.cleanup_done.take();
         tracing::warn!(
             sandbox_id = %sandbox_id,
             generation,
@@ -207,15 +224,11 @@ impl Drop for RedriveClaimGuard {
         let span = tracing::info_span!(parent: &self.span, "substrate.wake.redrive_cleanup", sandbox_id = %sandbox_id, generation);
         task_tracker.spawn(
             async move {
-                let retired = match store
-                    .abandon_unmaterialized_create_claim_by_generation(
-                        sandbox_id,
-                        generation,
-                        restore_lease_token,
-                        activation_attempt_id,
-                    )
-                    .await
-                {
+                #[cfg(test)]
+                let _cleanup_done = cleanup_done;
+                let own = (restore_lease_token, activation_attempt_id);
+                let ab = ((sandbox_id, generation), own, Some(claim_updated_at));
+                let retired = match store.abandon_claim_at(ab).await {
                     Ok(retired) => retired,
                     Err(err) => {
                         tracing::warn!(
@@ -256,6 +269,17 @@ impl Drop for RedriveClaimGuard {
     }
 }
 
+type RedriveOwn = (Option<Uuid>, Option<SandboxActivationAttemptId>);
+type RedriveCtx = (SandboxId, i64, time::OffsetDateTime, SandboxLifecycle);
+type RedriveArg = (RedriveCtx, RedriveOwn);
+pub(super) type RedrivePod<'a> = (bool, RedriveArg, (&'a str, &'a SandboxPodView));
+type Redrive409<'a, 'b> = (RedriveArg, (&'a str, Option<&'a str>, &'b mut bool));
+type FailKey = ((SandboxId, i64, time::OffsetDateTime), RedriveOwn);
+type CleanFail<'a> = (FailKey, (&'a str, SandboxPodView, SubstrateError));
+type SubRes<T> = Result<T, SubstrateError>;
+fn live_pod(p: &SandboxPodView) -> bool {
+    !p.is_deleting() && !p.is_terminal()
+}
 impl KubernetesSubstrate {
     /// Watch a freshly-created source-pinned restore pod for the scheduler's
     /// first placement decision, bounded by `budget`. Returns as soon as the
@@ -316,7 +340,7 @@ impl KubernetesSubstrate {
         sandbox: &Sandbox,
         claim: &SandboxExecutionClaim,
         claim_lifecycle: SandboxLifecycle,
-        caller_source_node: Option<&str>,
+        (caller_source_node, predecessor_uid): (Option<&str>, Option<&str>),
         suspend_restore_storage_uri: Option<&str>,
         restore_lease_token: Option<Uuid>,
         client_id: Option<&ClientId>,
@@ -331,7 +355,7 @@ impl KubernetesSubstrate {
                 sandbox,
                 claim,
                 claim_lifecycle,
-                caller_source_node,
+                (caller_source_node, predecessor_uid),
                 suspend_restore_storage_uri,
                 restore_lease_token,
                 client_id,
@@ -340,6 +364,85 @@ impl KubernetesSubstrate {
             .await;
         metric.outcome = Some(redrive_metric_outcome(&result));
         result
+    }
+
+    pub(super) async fn persist_redrive_pod(&self, a: RedrivePod<'_>) -> SubRes<Option<()>> {
+        let (skip0, ((id, g, mut ts, lc), own), (pod_name, pod)) = a;
+        let pm = K8sStore::persist_materialized_pod_metadata_owned;
+        let (st, pu, mut cur) = (&self.store, pod.uid(), pod.clone());
+        let mut ip = assigned_pod_ip(&cur)?.map(|x| x.to_string());
+        for step in usize::from(skip0)..3 {
+            if step > 0 {
+                let ok = |s: Option<&str>| ip.as_deref().is_none_or(|w| s == Some(w));
+                let t = match st.redrive_adopt(((id, g, lc), own, pu)).await? {
+                    Some((_, Some(st_ip))) if ok(st_ip.as_deref()) => return Ok(Some(())),
+                    Some((t, _)) => t,
+                    None => return Ok(None),
+                };
+                let f = fetch_sandbox_pod_uncached(&self.k8s, pod_name).await;
+                let live = f.map_err(|e| kube_error_for_substrate("verify pod", e))?;
+                let Some(p) = live.filter(|p| live_pod(p) && pu.is_some() && p.uid() == pu) else {
+                    return Ok(None);
+                };
+                ip = assigned_pod_ip(&p)?.map(|x| x.to_string());
+                (ts, cur) = (t, (*p).clone());
+            }
+            let c = cur.client_id();
+            let pod_meta = (cur.uid(), ip.as_deref(), c.as_ref());
+            let r = pm(st, id, (g, ts), lc, own, pod_meta);
+            if r.await?.is_some() {
+                return Ok(Some(()));
+            }
+        }
+        Ok(None)
+    }
+    async fn resolve_redrive_409(&self, a: Redrive409<'_, '_>) -> SubRes<RedriveOutcome> {
+        use SchedulingOutcome::Scheduled;
+        let (arg, (pod_name, src, may_abandon)) = a;
+        let inf = SubstrateError::restore_in_flight;
+        let Ok(now) = fetch_sandbox_pod_uncached(&self.k8s, pod_name).await else {
+            *may_abandon = false;
+            return Err(inf(format!("re-drive 409; {pod_name} unconfirmed")));
+        };
+        let Some(ex) = now.as_deref().filter(|p| live_pod(p) && redrive_retains(p)) else {
+            *may_abandon = !now.as_deref().is_some_and(live_pod);
+            let m = format!("deferring restore: pod {pod_name} ({}); retry", (arg.0).0);
+            return Err(SubstrateError::Unavailable { message: m });
+        };
+        let cross_node = match scheduling_outcome_of(ex) {
+            Some(Scheduled { node_name: n }) => Some(n.as_str()) != src,
+            _ => !ex.has_required_source_pin(),
+        };
+        use RedriveOutcome::{OwnershipLost as Lost, PodRetained};
+        let m = |e| inf(format!("{e}; pod {pod_name} may be live"));
+        match self.persist_redrive_pod((false, arg, (pod_name, ex))).await {
+            Ok(Some(())) => Ok(PodRetained { cross_node }),
+            r => (*may_abandon = false, r.map(|_| Lost).map_err(m)).1,
+        }
+    }
+    async fn cleanup_failed_redrive(&self, a: CleanFail<'_>) -> SubRes<RedriveOutcome> {
+        use super::delete::RevokedFinalizer::AbandonClaim;
+        use {K8sBlockingDeleteOutcome as D, RedriveOutcome::*};
+        let (k @ ((id, g, _), own), (pod_name, pod, e)) = a;
+        let (inf, pfx) = (SubstrateError::restore_in_flight, format!("{e}; "));
+        let rsn = "materialization_persistence_failure";
+        let op = ((pod_name, rsn, pfx.as_str()), &pod);
+        match self.fence_del_created((k, op), AbandonClaim).await? {
+            None => match self.live_pod_tracked(id, pod.uid()).await {
+                Ok(true) => Ok(Redriven(Arc::new(pod))),
+                Ok(false) => Ok(OwnershipLost),
+                Err(s) => Err(inf(format!("{pfx}{s}"))),
+            },
+            Some((uid, ft, Ok(D::Deleted | D::NotFound), mut guard)) => {
+                let ab = self.store.abandon_claim_at(((id, g), own, Some(ft)));
+                ab.await.map_err(|ae| inf(format!("{pfx}{ae}")))?;
+                guard.disarm();
+                self.store.clear_revoked_pod(id, g, uid.as_str());
+                Err(e)
+            }
+            Some((_, _, Ok(D::PreconditionFailed), _)) => Err(e),
+            Some(_) => Err(inf(format!("{pfx}{pod_name}"))),
+        }
     }
 
     /// Tear down a source-pinned restore pod that came back `Unschedulable` and
@@ -379,7 +482,7 @@ impl KubernetesSubstrate {
         sandbox: &Sandbox,
         claim: &SandboxExecutionClaim,
         claim_lifecycle: SandboxLifecycle,
-        caller_source_node: Option<&str>,
+        (caller_source_node, predecessor_uid): (Option<&str>, Option<&str>),
         suspend_restore_storage_uri: Option<&str>,
         restore_lease_token: Option<Uuid>,
         // The label of the successor pod: the client of the activation that
@@ -398,6 +501,7 @@ impl KubernetesSubstrate {
         // a bound pod (stale caller verdict) or a pod without the required pin
         // (a concurrent re-drive already replaced it with a same-name
         // successor) is left alone.
+        let expected_pred_uid = predecessor_uid.or(claim.row.pod_uid.as_deref());
         let live_identity = match live.as_ref() {
             Some(pod) if redrive_retains(pod) => {
                 tracing::info!(
@@ -419,10 +523,31 @@ impl KubernetesSubstrate {
                 };
                 return Ok(RedriveOutcome::PodRetained { cross_node });
             }
-            Some(pod) => pod
-                .uid()
-                .map(str::to_owned)
-                .zip(pod.resource_version().map(str::to_owned)),
+            Some(pod) => {
+                let Some((uid, rv)) = pod
+                    .uid()
+                    .map(str::to_owned)
+                    .zip(pod.resource_version().map(str::to_owned))
+                else {
+                    return Err(SubstrateError::Unavailable {
+                        message: format!(
+                            "deferring restore: unschedulable source-pinned pod {pod_name} for \
+                             sandbox {} exposed no identity to precondition on; retry",
+                            sandbox.id
+                        ),
+                    });
+                };
+                if expected_pred_uid.is_some_and(|exp| exp != uid) {
+                    return Err(SubstrateError::Unavailable {
+                        message: format!(
+                            "deferring restore: source-pinned pod {pod_name} for sandbox {} \
+                             changed identity before cross-node re-drive; retry",
+                            sandbox.id
+                        ),
+                    });
+                }
+                Some((uid, rv))
+            }
             None => None,
         };
         // The wedged pod's annotation is the authoritative source-node
@@ -446,6 +571,7 @@ impl KubernetesSubstrate {
         // pod there is nothing of ours to tear down and **no delete runs at
         // all**; if a successor appears before our POST, the 409 step-aside
         // below retains it.
+        let deleted_uid = live_identity.as_ref().map(|(u, _)| u.clone());
         if let Some(mut delete_identity) = live_identity {
             let mut precondition_retries = 0usize;
             loop {
@@ -473,8 +599,11 @@ impl KubernetesSubstrate {
                                     err,
                                 )
                             })?;
-                        match classify_precondition_reread(now_live.as_deref(), caller_source_node)
-                        {
+                        match classify_precondition_reread(
+                            now_live.as_deref(),
+                            caller_source_node,
+                            &uid,
+                        ) {
                             // Absent: a conflict does not prove a successor
                             // exists. Fall through to the successor POST (its
                             // own 409 handling steps aside for a real creator)
@@ -533,6 +662,16 @@ impl KubernetesSubstrate {
                                 delete_identity = (uid, resource_version);
                                 continue;
                             }
+                            PreconditionReread::ForeignPinned => {
+                                return Err(SubstrateError::Unavailable {
+                                    message: format!(
+                                        "deferring restore: source-pinned pod {pod_name} for \
+                                         sandbox {} was replaced during preconditioned delete; \
+                                         retry",
+                                        sandbox.id
+                                    ),
+                                });
+                            }
                             PreconditionReread::Indeterminate => {
                                 return Err(SubstrateError::Unavailable {
                                     message: format!(
@@ -578,18 +717,19 @@ impl KubernetesSubstrate {
         //     reopen the orphan gap, so fail retryably before creating one.
         //   * `Ok(false)`: a concurrent winner already materialized the row, or
         //     this attempt lost the restore-lease fence — step aside.
-        match self
+        let claim_updated_at = match self
             .store
-            .reset_active_execution_to_creating_if_generation(
+            .reset_active_execution_to_creating_at(
                 sandbox.id,
                 claim.row.generation,
                 restore_lease_token,
                 activation_attempt_id,
+                deleted_uid.as_deref().or(expected_pred_uid),
             )
             .await
         {
-            Ok(true) => {}
-            Ok(false) => {
+            Ok(Some(ts)) => ts,
+            Ok(None) => {
                 tracing::info!(
                     sandbox_id = %sandbox.id,
                     pod_name = %pod_name,
@@ -600,7 +740,7 @@ impl KubernetesSubstrate {
                 return Ok(RedriveOutcome::OwnershipLost);
             }
             Err(err) => return Err(err),
-        }
+        };
 
         // Everything past the confirmed delete + reset runs under one failure
         // handler: the pinned pod is gone and the row is `creating`, so an error
@@ -620,8 +760,8 @@ impl KubernetesSubstrate {
             &self.task_tracker,
             sandbox.id,
             claim,
-            restore_lease_token,
-            activation_attempt_id,
+            claim_updated_at,
+            (restore_lease_token, activation_attempt_id),
         );
         // Set once a create rendering a runtime upgrade is sent: its pod may
         // exist and its shim may be booting the upgrade or rolling it back,
@@ -631,11 +771,12 @@ impl KubernetesSubstrate {
         // it when none is there, and reads the upgrade's outcome, as after the
         // fresh create's persistence failure. One exception: a persist that
         // finds this materialization's ownership revoked (`Ok(None)` below)
-        // still deletes the pod and forgets its tracking. That's safe because
+        // still revokes and deletes the pod. That's safe because
         // another activation owns the execution, so nothing of this attempt
         // waits on the pod, and the node's settle rolls back a boot the
         // delete interrupts.
         let mut upgrade_pod_sent = false;
+        let mut may_abandon_claim = true;
         let redrive_result: Result<RedriveOutcome, SubstrateError> = async {
             // Build the successor context directly: keep the portable S3
             // snapshot and the source-node annotation (provenance for later
@@ -686,6 +827,9 @@ impl KubernetesSubstrate {
                 upgrade_pod_sent = true;
                 claim_guard.disarm();
             }
+            let g = claim.row.generation;
+            let c0 = (sandbox.id, g, claim_updated_at, claim_lifecycle);
+            let rarg = (c0, (restore_lease_token, activation_attempt_id));
             let cross_node_pod = match create_sandbox_pod(
                 &self.k8s,
                 self.sandbox_pod_request(
@@ -711,19 +855,17 @@ impl KubernetesSubstrate {
                 // making the winner's persist no-op and the winner delete its
                 // own freshly-created pod.
                 Err(kube::Error::Api(response)) if response.code == 409 => {
-                    tracing::info!(
-                        sandbox_id = %sandbox.id,
-                        pod_name = %pod_name,
-                        generation = claim.row.generation,
-                        "concurrent re-drive already created the successor; leaving it in place"
-                    );
-                    return Ok(RedriveOutcome::PodRetained { cross_node: true });
+                    upgrade_pod_sent = false;
+                    claim_guard.disarm();
+                    let pn = pod_name.as_str();
+                    let c = (pn, caller_source_node, &mut may_abandon_claim);
+                    return self.resolve_redrive_409((rarg, c)).await;
                 }
                 Err(err) if upgrade_pod_sent && !create_rejected_by_api_server(&err) => {
                     return Err(SubstrateError::restore_in_flight(format!(
                         "failed to re-create restore pod cross-node: {err}; Kubernetes may have \
-                         committed pod {pod_name}, which carries the runtime upgrade, so it and \
-                         its execution are kept for a retry"
+                     committed pod {pod_name}, which carries the runtime upgrade, so it and \
+                     its execution are kept for a retry"
                     )));
                 }
                 Err(err) => {
@@ -737,58 +879,37 @@ impl KubernetesSubstrate {
                 }
             };
 
-            match self
-                .store
-                .persist_materialized_pod_metadata(
-                    sandbox.id,
-                    claim.row.generation,
-                    claim_lifecycle,
-                    cross_node_pod.uid(),
-                    None,
-                    cross_node_pod.client_id().as_ref(),
-                )
-                .await
-            {
-                Ok(Some(_)) => Ok(RedriveOutcome::Redriven(Arc::new(cross_node_pod))),
+            use RedriveOutcome::{OwnershipLost, Redriven};
+            let own = (restore_lease_token, activation_attempt_id);
+            let pr = self.persist_redrive_pod((false, rarg, (pod_name, &cross_node_pod)));
+            match pr.await {
+                Ok(Some(())) => Ok(Redriven(Arc::new(cross_node_pod))),
                 Ok(None) => {
                     // Materialization ownership was revoked between the two
                     // creates; drop the cross-node pod we just made and let the
                     // winner drive. Also for a pod carrying a runtime upgrade:
                     // the winner owns the execution, and the node's settle
                     // rolls back a boot this delete interrupts.
-                    self.delete_pod_and_forget_tracking(
-                        sandbox.id,
-                        pod_name,
-                        claim.row.generation,
-                        PodTrackingCleanupCause::ExplicitTeardown,
-                    )
-                    .await?;
-                    Ok(RedriveOutcome::OwnershipLost)
+                    may_abandon_claim = false;
+                    claim_guard.disarm();
+                    let k = ((sandbox.id, pod_name.as_str(), g), None);
+                    let a = (k, &cross_node_pod, claim_updated_at, own);
+                    self.del_revoked_pod(a).await.map(|()| OwnershipLost)
                 }
-                Err(error) if upgrade_pod_sent => Err(SubstrateError::restore_in_flight(format!(
-                    "{error}; cross-node restore pod {pod_name} carries the runtime upgrade \
-                         and may be running it, so it and its execution are kept for a retry"
-                ))),
-                Err(error) => {
-                    // Mirror the fresh-create path: never leave an untracked
-                    // pod behind a failed persist.
-                    if let Err(delete_error) = delete_sandbox_pod_with_throttle_retry(
-                        &self.k8s,
-                        pod_name,
-                        "delete_pod_after_redrive_persistence_failure",
-                    )
-                    .await
-                        && !is_not_found_error(&delete_error)
-                    {
-                        tracing::warn!(
-                            sandbox_id = %sandbox.id,
-                            pod_name = %pod_name,
-                            generation = claim.row.generation,
-                            error = %delete_error,
-                            "failed to delete cross-node restore pod after persistence failure"
-                        );
-                    }
-                    Err(error)
+                Err(error) if upgrade_pod_sent => {
+                    may_abandon_claim = false;
+                    claim_guard.disarm();
+                    Err(SubstrateError::restore_in_flight(format!(
+                        "{error}; cross-node restore pod {pod_name} carries the runtime upgrade \
+                     and may be running it, so it and its execution are kept for a retry"
+                    )))
+                }
+                Err(e) => {
+                    may_abandon_claim = false;
+                    claim_guard.disarm();
+                    let k = ((sandbox.id, g, claim_updated_at), own);
+                    self.cleanup_failed_redrive((k, (pod_name, cross_node_pod, e)))
+                        .await
                 }
             }
         }
@@ -819,11 +940,10 @@ impl KubernetesSubstrate {
                 // retirement CASes on `creating + pod_uid IS NULL + pod_ip IS
                 // NULL`, so a row a concurrent attempt already materialized is
                 // never touched.
-                if let Err(abandon_error) = self
-                    .store
-                    .abandon_unmaterialized_create_claim(sandbox.id, claim)
-                    .await
-                {
+                let k = (sandbox.id, claim.row.generation);
+                let (st, a) = (&self.store, claim.row.activation_attempt_id);
+                let r = st.abandon_claim_at((k, (restore_lease_token, a), Some(claim_updated_at)));
+                if may_abandon_claim && let Err(abandon_error) = r.await {
                     tracing::warn!(
                         sandbox_id = %sandbox.id,
                         generation = claim.row.generation,
