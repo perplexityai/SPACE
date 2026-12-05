@@ -18,10 +18,11 @@ use pplx_space_feature_flags::{
 
 const REFERENCE: &str = include_str!("../reference/flagd-space-flags.json");
 
-/// The one flag SPACE reads whose key is not a public constant of this crate:
-/// the snapshot-retention sweeper keeps it private in the cluster-controller
-/// server, which this crate cannot depend on without a cycle.
+/// Flags SPACE reads whose keys are not public constants of this crate: the
+/// cluster-controller server keeps them private, and this crate cannot depend
+/// on it without a cycle.
 const RETENTION_CONFIG_FLAG: &str = "space-snapshot-retention-config";
+const IDLE_DELETE_ENABLED_FLAG: &str = "space-idle-delete-enabled";
 
 /// Deserializing rather than poking at `serde_json::Value` is itself part of
 /// the guard: a definition missing `state`, `defaultVariant`, or `variants`
@@ -53,8 +54,8 @@ fn reference() -> Reference {
 /// against the reference file, so a flag in one and not the other fails in
 /// either direction. A flag in **neither** — declared in the crate root and
 /// added to no table — passes, because Rust gives a test no way to enumerate
-/// the crate's `Flag` constants and nothing here scans for them. Adding an
-/// eleventh production flag is therefore a manual step in two places, and
+/// the crate's `Flag` constants and nothing here scans for them. Adding another
+/// production flag is therefore a manual step in two places, and
 /// forgetting both leaves it silently unconfigurable for anyone deploying the
 /// reference.
 #[derive(Clone, Copy, Debug)]
@@ -64,7 +65,7 @@ enum Shape {
 }
 
 /// Every flag SPACE reads, with the shape its reader expects.
-const FLAGS_READ_BY_SPACE: [(&str, Shape); 10] = [
+const FLAGS_READ_BY_SPACE: [(&str, Shape); 11] = [
     (SPACE_CLUSTER_RATE_LIMITER_FLAG.key(), Shape::Bool),
     (SPACE_API_CLIENT_CONCURRENCY_LIMITER_FLAG.key(), Shape::Bool),
     (SPACE_API_TIMEOUT_LOCK_BYPASS_FLAG.key(), Shape::Bool),
@@ -84,6 +85,7 @@ const FLAGS_READ_BY_SPACE: [(&str, Shape); 10] = [
         Shape::Object,
     ),
     (RETENTION_CONFIG_FLAG, Shape::Object),
+    (IDLE_DELETE_ENABLED_FLAG, Shape::Bool),
 ];
 
 fn flag_keys_read_by_space() -> BTreeSet<&'static str> {

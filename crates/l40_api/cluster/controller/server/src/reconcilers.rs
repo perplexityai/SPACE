@@ -111,6 +111,7 @@ use crate::data_plane_session_retention;
 use crate::drained_node_terminator;
 use crate::environment_edge_recompute;
 use crate::failed_restorable_repair;
+use crate::idle_delete;
 use crate::kube_node_sync;
 use crate::lost_started_sandboxes;
 use crate::node_drain;
@@ -418,12 +419,8 @@ pub async fn run_reconcilers(
     let public_operation_dispatcher_config =
         public_operation_dispatcher::ReconcilerConfig::from_env();
     let retention_config = snapshot_retention_sweeper::ReconcilerConfig::from_env();
-    // One SDK cache/poller for both consumers; disabled loops need neither.
-    let feature_flags = if public_operation_dispatcher_config.enabled || retention_config.enabled {
-        pplx_space_feature_flags::FeatureFlagClient::from_env()
-    } else {
-        pplx_space_feature_flags::FeatureFlagClient::disabled()
-    };
+    // One SDK cache/poller shared by every flag consumer in this binary.
+    let feature_flags = pplx_space_feature_flags::FeatureFlagClient::from_env();
     let native_public_operation_executor =
         build_if_enabled(public_operation_dispatcher_config.enabled, || {
             public_operation_dispatcher::NativePublicOperationExecutor::new(
@@ -635,6 +632,13 @@ pub async fn run_reconcilers(
              (SPACE_SNAPSHOT_RETENTION_SWEEPER_ENABLED unset); skipping AWS SDK init"
         );
     }
+
+    handles.push(tokio::spawn(idle_delete::run_with_pool(
+        idle_delete::ReconcilerConfig::from_env(),
+        pool.clone(),
+        feature_flags.clone(),
+        shutdown_token.child_token(),
+    )));
 
     // Transient-lifecycle sweeper: cluster-wide backstop that bounds the
     // time any sandbox row can sit in a transient lifecycle (creating /
