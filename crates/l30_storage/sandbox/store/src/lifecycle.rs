@@ -58,5 +58,13 @@ impl FromStr for StoredSandboxLifecycle {
     }
 }
 
+impl TryFrom<String> for StoredSandboxLifecycle {
+    type Error = SandboxLifecycleParseError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        value.parse()
+    }
+}
+
 #[cfg(test)]
 mod tests;

@@ -581,6 +581,29 @@ impl AutoLifecyclePolicy {
             || self.contains_action(AutoLifecycleIdleAction::Suspend)
     }
 
+    /// Delay in seconds of the earliest access-idle `Delete` stage that follows
+    /// an access-idle `Suspend` stage: how long a suspended sandbox stays
+    /// suspended before this policy deletes it.
+    ///
+    /// A policy that deletes without suspending first times out a running
+    /// sandbox; it says nothing about one that was suspended explicitly, so it
+    /// has no such delay.
+    pub fn delete_stage_delay_secs(&self) -> Option<u64> {
+        let stage_at = |action, after: u64| {
+            self.stages
+                .iter()
+                .filter(|stage| {
+                    stage.condition_set == AutoLifecycleConditionSetId::AccessIdle
+                        && stage.action == action
+                        && stage.at > after
+                })
+                .map(|stage| stage.at)
+                .min()
+        };
+        let suspend_at = stage_at(AutoLifecycleIdleAction::Suspend, 0)?;
+        stage_at(AutoLifecycleIdleAction::Delete, suspend_at)
+    }
+
     pub fn normalized(mut self) -> Self {
         self.normalize_in_place();
         self

@@ -35,10 +35,10 @@ use tracing::Instrument;
 use crate::client_concurrency::persisted_client_id_tag;
 use crate::controllers::sandbox::FederatedSandboxCreateContext;
 use crate::controllers::sandbox::SandboxController;
-use crate::controllers::sandbox::lifecycle::SandboxAction;
 use crate::controllers::sandbox::lifecycle::user_admission::{
     UserLifecycleRequest, admit_user_lifecycle,
 };
+use crate::controllers::sandbox::lifecycle::{IdleDeleteGuard, SandboxAction};
 use crate::models::{
     CreateSandboxRequest as ControllerCreateSandboxRequest,
     SandboxNetworkPolicyPatch as ControllerSandboxNetworkPolicyPatch,
@@ -186,6 +186,22 @@ pub struct SandboxLifecycleOperationPayload {
     /// must run this release before any producer sets it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wake_activity: Option<ImplicitWakeActivity>,
+    /// Optional suspension precondition for a guarded delete.
+    ///
+    /// Same mixed-version rule as `wake_activity`: an absent key serializes
+    /// byte-identically to the payload older producers emit, and an older
+    /// executor's `deny_unknown_fields` rejects a present key, so it fails the
+    /// operation rather than delete without the precondition.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delete_if_idle: Option<DeleteIfIdle>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeleteIfIdle {
+    /// The lifecycle stamp of the suspension the caller observed.
+    #[serde(with = "time::serde::rfc3339")]
+    pub idle_since: time::OffsetDateTime,
 }
 
 /// A session's activity, as the wake policy names it, recorded on the
@@ -745,7 +761,16 @@ impl SandboxLifecycleOperationExecutor {
             }
             if let Err(error) = self
                 .controller
-                .delete_control_plane(&self.pool, sandbox_uuid.into(), sandbox.as_ref())
+                .delete_control_plane_with_guard(
+                    &self.pool,
+                    sandbox_uuid.into(),
+                    sandbox.as_ref(),
+                    payload.delete_if_idle.map(|condition| IdleDeleteGuard {
+                        idle_since: condition.idle_since,
+                        org_id: operation.org_id,
+                        operation_id: operation.id,
+                    }),
+                )
                 .await
             {
                 let Some(upload) = error.snapshot_upload_in_flight_details() else {

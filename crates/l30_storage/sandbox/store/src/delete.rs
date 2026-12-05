@@ -8,6 +8,8 @@
 //! `pplx-space-cluster-trigger-queue`'s; teardown's verbs delete all of them in
 //! the same transaction.
 
+use pplx_space_auto_lifecycle::AutoLifecyclePolicy;
+use pplx_space_node_model::SubstrateKind;
 use pplx_space_sandbox_model::{SandboxId, SandboxLifecycle};
 
 use pplx_space_postgres_pool::{DbError, Executor};
@@ -15,6 +17,9 @@ use pplx_space_sandbox_teardown::{
     delete_reconcile_state_for_elements, observed_states, sandbox_reconcile_cleanup_refs,
 };
 use pplx_space_sql_locator::sql;
+use time::OffsetDateTime;
+
+use crate::StoredSandboxLifecycle;
 
 /// Record a caller's delete intent: set `sandboxes.lifecycle` to `deleting`.
 /// An **intent** write. A missing row writes nothing and is not an error.
@@ -52,6 +57,56 @@ where
     .execute(tx.into_sqlx())
     .await?;
     Ok(())
+}
+
+#[derive(sqlx::FromRow)]
+pub struct DeletePreconditionRow {
+    #[sqlx(try_from = "String")]
+    pub lifecycle: StoredSandboxLifecycle,
+    pub lifecycle_changed_at: OffsetDateTime,
+    pub managed_by: SubstrateKind,
+    /// Seconds since `lifecycle_changed_at` by the database clock.
+    pub lifecycle_age_secs: i64,
+    #[sqlx(json, rename = "auto_lifecycle_json")]
+    pub auto_lifecycle: AutoLifecyclePolicy,
+}
+
+/// Read the locked lifecycle, its stamp and age, and the stored policy for a
+/// guarded delete. The caller passes its open transaction; the row lock lasts
+/// until it ends.
+pub async fn lock_delete_precondition<C>(
+    tx: &mut C,
+    sandbox_id: SandboxId,
+) -> Result<Option<DeletePreconditionRow>, DbError>
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
+    Ok(sqlx::query_as(sql!(
+        "SELECT lifecycle, lifecycle_changed_at, managed_by,
+                GREATEST(0, FLOOR(EXTRACT(EPOCH FROM NOW() - lifecycle_changed_at)))::BIGINT
+                    AS lifecycle_age_secs,
+                auto_lifecycle_json
+           FROM sandboxes WHERE id = $1 FOR UPDATE"
+    ))
+    .bind(sandbox_id)
+    .fetch_optional(tx.into_sqlx())
+    .await?)
+}
+
+/// Check after locking the sandbox, in a fresh statement: execution claims
+/// take the same parent lock but may insert a child without updating the parent.
+pub async fn has_active_execution(
+    executor: impl Executor<'_>,
+    sandbox_id: SandboxId,
+) -> Result<bool, DbError> {
+    Ok(sqlx::query_scalar(sql!(
+        "SELECT EXISTS (
+             SELECT 1 FROM sandbox_k8s_executions WHERE sandbox_id = $1 AND active
+         )"
+    ))
+    .bind(sandbox_id)
+    .fetch_one(executor.into_sqlx())
+    .await?)
 }
 
 /// Compensate a failed delete: put `lifecycle` back on a row still in

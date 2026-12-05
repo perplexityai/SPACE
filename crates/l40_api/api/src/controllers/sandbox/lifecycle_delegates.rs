@@ -4,7 +4,7 @@
 //! controller.
 
 use super::SandboxController;
-use super::lifecycle::SandboxAction;
+use super::lifecycle::{IdleDeleteGuard, SandboxAction};
 #[cfg(doc)]
 use super::lifecycle_controller::LifecycleController;
 use super::updates::{AccessIdleTimeoutOutcome, AutoLifecycleTouchOutcome};
@@ -45,6 +45,19 @@ impl SandboxController {
         sandbox: Option<&Sandbox>,
     ) -> Result<(), ControllerError> {
         self.lifecycle.delete_control_plane(db, id, sandbox).await
+    }
+
+    /// Forwards to `LifecycleController::delete_control_plane_with_guard`.
+    pub(crate) async fn delete_control_plane_with_guard(
+        &self,
+        db: &Db,
+        id: SandboxId,
+        sandbox: Option<&Sandbox>,
+        idle_guard: Option<IdleDeleteGuard>,
+    ) -> Result<(), ControllerError> {
+        self.lifecycle
+            .delete_control_plane_with_guard(db, id, sandbox, idle_guard)
+            .await
     }
 
     /// Forwards to `LifecycleController::action`.

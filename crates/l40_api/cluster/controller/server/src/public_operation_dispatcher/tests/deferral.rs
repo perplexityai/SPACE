@@ -497,6 +497,7 @@ async fn native_delete_behind_an_upload(
                     action: pplx_space_public_api::SandboxLifecycleAction::Delete,
                     rollback: None,
                     wake_activity: None,
+                    delete_if_idle: None,
                 }
                 .into_json(),
             idempotency: None,
