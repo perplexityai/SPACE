@@ -7,8 +7,8 @@ import space_smoke as smoke
 PATH = "/home/user/data/forced-drain-stopped.txt"
 MARKER = "space-smoke-forced-drain-stopped-ok"
 
-# The rules are crate tests: the post-start pin clear
-# (`controllers/sandbox/lifecycle/start_pin_postgres_tests.rs`) and the drain's
+# The rules are crate tests: the post-start pin clear (the lifecycle crate's
+# `controller/lifecycle/start_pin_postgres_tests.rs`) and the drain's
 # fresh path after it (`node_drain/store/stopped_re_drain_tests.rs`). This is
 # the seam on real workers. A forced `:drain` re-places a `stopped` sandbox
 # onto the other worker. A user start then runs it there, pre-bound to that

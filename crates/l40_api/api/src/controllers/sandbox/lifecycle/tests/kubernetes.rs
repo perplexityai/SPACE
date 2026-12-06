@@ -195,7 +195,7 @@ async fn resume_uses_resolved_runtime_without_async_observation() -> TestResult 
             .await?;
         let request = controller
             .lifecycle
-            .resume_request_with_current_policy(
+            .resume_request_with_current_policy_for_tests(
                 &Db::from(db.pool.clone()),
                 id,
                 &mut client,
@@ -255,7 +255,12 @@ async fn actions_and_implicit_wakes_are_not_slot_checked() -> TestResult {
         ] {
             controller
                 .lifecycle
-                .admit_action_cluster_activation(action, lifecycle, SandboxId::new(), &attribution)
+                .admit_action_cluster_activation_for_tests(
+                    action,
+                    lifecycle,
+                    SandboxId::new(),
+                    &attribution,
+                )
                 .await
                 .unwrap_or_else(|error| panic!("{action:?} from {lifecycle:?}: {error:?}"));
         }
@@ -265,7 +270,7 @@ async fn actions_and_implicit_wakes_are_not_slot_checked() -> TestResult {
             crate::controllers::substrate::kubernetes::test_fixtures::test_sandbox_with_lifecycle(
                 lifecycle,
             );
-        super::charge_implicit_activation(Some(&admission), &sandbox)
+        super::charge_implicit_activation_for_tests(Some(&admission), &sandbox)
             .await
             .unwrap_or_else(|error| panic!("implicit wake from {lifecycle}: {error:?}"));
     }
@@ -297,7 +302,12 @@ async fn actions_and_implicit_wakes_are_not_slot_checked() -> TestResult {
         ] {
             backlog_controller
                 .lifecycle
-                .admit_action_cluster_activation(action, lifecycle, SandboxId::new(), &attribution)
+                .admit_action_cluster_activation_for_tests(
+                    action,
+                    lifecycle,
+                    SandboxId::new(),
+                    &attribution,
+                )
                 .await
                 .unwrap_or_else(|error| panic!("backlog {action:?} from {lifecycle:?}: {error:?}"));
         }
@@ -307,7 +317,7 @@ async fn actions_and_implicit_wakes_are_not_slot_checked() -> TestResult {
             crate::controllers::substrate::kubernetes::test_fixtures::test_sandbox_with_lifecycle(
                 lifecycle,
             );
-        super::charge_implicit_activation(Some(&backlog_admission), &sandbox)
+        super::charge_implicit_activation_for_tests(Some(&backlog_admission), &sandbox)
             .await
             .unwrap_or_else(|error| panic!("backlog implicit wake from {lifecycle}: {error:?}"));
     }

@@ -8,28 +8,28 @@ use pplx_space_sandbox_model::SandboxId;
 use pplx_space_state_reconciliation::ReconcileReason;
 use pplx_space_substrate::fetch_sandbox;
 
-use crate::controllers::sandbox::lifecycle_controller::LifecycleController;
-use crate::controllers::{ControllerError, db_contention_error};
-use crate::models::{Sandbox, SandboxPortExposure};
+use crate::controller::LifecycleController;
 use crate::reconcile_queue::{ReconcileRef, enqueue_sandbox_reconcile_and_trigger};
+use pplx_space_substrate::controller_error::{ControllerError, db_contention_error};
 
 impl LifecycleController {
-    pub(in crate::controllers::sandbox) async fn reconcile_sandbox_port_exposure(
+    /// Enqueue the reconciliation of `sandbox_id`'s port exposures again, so
+    /// its node re-applies an open port it has not applied yet.
+    pub async fn reconcile_sandbox_port_exposure(
         &self,
         db: &Db,
-        _sandbox: &Sandbox,
-        exposure: SandboxPortExposure,
-    ) -> Result<SandboxPortExposure, ControllerError> {
+        sandbox_id: SandboxId,
+    ) -> Result<(), ControllerError> {
         enqueue_sandbox_reconcile_and_trigger(
             db,
-            exposure.sandbox_id,
-            &[ReconcileRef::sandbox_desired_state(exposure.sandbox_id)],
+            sandbox_id,
+            &[ReconcileRef::sandbox_desired_state(sandbox_id)],
             ReconcileReason::SandboxPortExposureUpdated,
         )
         .await
         .map_err(|error| {
             tracing::warn!(
-                sandbox_id = %exposure.sandbox_id,
+                sandbox_id = %sandbox_id,
                 %error,
                 "failed to enqueue sandbox port exposure reconciliation"
             );
@@ -38,7 +38,7 @@ impl LifecycleController {
                 &error,
             )
         })?;
-        Ok(exposure)
+        Ok(())
     }
 
     pub(super) async fn reconcile_open_sandbox_port_exposures_best_effort(
@@ -46,7 +46,8 @@ impl LifecycleController {
         db: &Db,
         sandbox_id: SandboxId,
     ) {
-        let Ok(Some(sandbox)) = fetch_sandbox(db, sandbox_id).await else {
+        // A sandbox with no row, or one whose read failed, re-arms nothing.
+        let Ok(Some(_)) = fetch_sandbox(db, sandbox_id).await else {
             return;
         };
         let Ok(exposures) =
@@ -61,7 +62,7 @@ impl LifecycleController {
 
         for exposure in exposures {
             if let Err(error) = self
-                .reconcile_sandbox_port_exposure(db, &sandbox, exposure.into())
+                .reconcile_sandbox_port_exposure(db, exposure.sandbox_id)
                 .await
             {
                 tracing::warn!(

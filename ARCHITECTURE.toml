@@ -623,6 +623,7 @@ pplx-space-sandbox-teardown = [
   "pplx-space-cluster-controller-server",
   "pplx-space-internal-api-server",
   "pplx-space-runtime-upgrade-campaign-store",
+  "pplx-space-sandbox-lifecycle",
   "pplx-space-sandbox-store",
   "pplx-space-substrate-kubernetes",
 ]

@@ -5,15 +5,15 @@ use axum::http::StatusCode;
 use pplx_space_node_model::SubstrateKind;
 use pplx_space_postgres_pool::Db;
 
-use crate::controllers::ControllerError;
-use crate::controllers::sandbox::DEFAULT_BLOCKING_WAIT_TIMEOUT;
-use crate::controllers::sandbox::lifecycle_controller::LifecycleController;
-use crate::controllers::substrate::{RuntimeClient, SubstrateAdapter};
-use crate::metrics::sandbox::api::SandboxApiMetricIdentity;
-use crate::models::Sandbox;
+use crate::DEFAULT_BLOCKING_WAIT_TIMEOUT;
+use crate::controller::LifecycleController;
+use crate::substrate::{RuntimeClient, SubstrateAdapter};
+use pplx_space_sandbox_store::direct::sandbox_listing::Sandbox;
+use pplx_space_substrate::controller_error::ControllerError;
+use pplx_space_substrate::metrics::sandbox::api::SandboxApiMetricIdentity;
 
 impl LifecycleController {
-    pub(crate) async fn control_runtime_client(
+    pub async fn control_runtime_client(
         &self,
         db: &Db,
         sandbox: &Sandbox,
@@ -40,12 +40,10 @@ impl LifecycleController {
         // recreation is a real activation the fallback charge below never sees
         // (recovery makes the call succeed, so we never reach the `Err` arm).
         // A live pod that is merely reconnected to charges nothing.
-        let charge = crate::controllers::substrate::RecoveryCharge::enforce(
+        let charge = crate::substrate::RecoveryCharge::enforce(
             self.cluster_admission.as_ref(),
-            crate::controllers::substrate::CapPolicy::Check,
-            crate::controllers::substrate::ActivationAttribution::inherit(
-                sandbox.activating_client_id.as_ref(),
-            ),
+            crate::substrate::CapPolicy::Check,
+            crate::substrate::ActivationAttribution::inherit(sandbox.activating_client_id.as_ref()),
         );
         // The fallback below charges the wake itself.
         let paid = charge.after_charge();
@@ -74,7 +72,7 @@ impl LifecycleController {
                 // `runtime_client` path errored). `wake_execution` spends a real
                 // node slot for a suspended (Restore) or created (Cold) sandbox.
                 // Fails open on limiter errors.
-                let live = crate::client_live_cap::LiveHandoff::new(
+                let live = pplx_space_sandbox_admission::client_live_cap::LiveHandoff::new(
                     super::charge_control_wake_activation(self.cluster_admission.as_ref(), sandbox)
                         .await?,
                 );

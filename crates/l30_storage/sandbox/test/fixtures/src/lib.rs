@@ -27,11 +27,14 @@
 //! this crate, the only raw writes it offers to an existing row are the
 //! scenarios in its reason modules, each named for why.
 //!
-//! At the top level, two helpers compose the verbs instead, for the
+//! At the top level, three helpers compose the verbs instead: for the
 //! Kubernetes rows that `pplx-space-api`'s tests and the Kubernetes
-//! adapter's tests share: [`insert_unplaced_k8s_sandbox`] and
-//! [`insert_running_k8s_execution`]. They reach a state the verbs can
-//! produce, in the order production writes it, rather than a raw write.
+//! adapter's tests share, [`insert_unplaced_k8s_sandbox`] and
+//! [`insert_running_k8s_execution`]; and for the warm-pool adoption that the
+//! lifecycle controller's tests in `pplx-space-sandbox-lifecycle` and
+//! `pplx-space-api` share, [`insert_pooled_sandbox`]. They reach a state the
+//! verbs can produce, in the order production writes it, rather than a raw
+//! write.
 //!
 //! The top-level verb compositions return `TestDbResult`, naming the step
 //! that refused; the seeds in the reason modules, single statements, return
@@ -118,10 +121,12 @@ mod executions;
 mod kubernetes;
 pub mod matrix;
 pub mod other_release;
+mod pooled;
 mod sandboxes;
 
 pub use executions::{ExecutionSeed, seed_execution};
 pub use kubernetes::{insert_running_k8s_execution, insert_unplaced_k8s_sandbox};
+pub use pooled::insert_pooled_sandbox;
 pub use sandboxes::{Lifecycle, Placement, SandboxSeed, seed_sandbox};
 
 /// A timestamp relative to the database clock: `NOW()`, the start time of

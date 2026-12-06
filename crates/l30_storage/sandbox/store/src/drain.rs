@@ -270,7 +270,7 @@ pub async fn claim_evacuation_suspend(
 /// stating because only one of them recovers:
 ///
 /// * **Node still `draining` under `forced`.** `start` is refused with a 409 by
-///   `controllers::sandbox::lifecycle::ensure_resolved_node_not_draining`,
+///   `pplx_space_sandbox_lifecycle::drain_gate::ensure_resolved_node_not_draining`,
 ///   before the substrate is reached at all, and the portability escape hatch
 ///   cannot help because it is scoped to `suspended`/`restoring`. No lifecycle
 ///   change happens, so the marker persists. The row is parked *and*

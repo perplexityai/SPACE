@@ -1,16 +1,25 @@
 use std::time::Instant;
 
-use pplx_space_metrics_emit::{
-    counter, distribution, elapsed_ms, metric_vocabulary, tag, timing_ms,
-};
+use pplx_space_metrics_emit::{counter, elapsed_ms, tag, timing_ms};
 use pplx_space_substrate::metrics::sandbox::api::api_identity_tags;
 
+pub use pplx_space_sandbox_lifecycle::metrics::dormant_activation::{
+    DORMANT_ACTIVATION_THRESHOLD_SECS, DormantActivation, DormantActivationAgeBucket,
+    DormantActivationAgeSource, dormant_activation,
+};
 pub use pplx_space_sandbox_lifecycle::metrics::reconnect::{
     ReconnectAttempt, ReconnectEntrypoint, ReconnectOutcome, ReconnectReason,
     ReconnectTerminalPhase, reconnect_attempt,
 };
 pub use pplx_space_sandbox_lifecycle::metrics::requested_size::{
     RequestedCompute, RequestedKind, RequestedSize, requested_size,
+};
+pub use pplx_space_sandbox_lifecycle::metrics::timeout_update::{
+    TimeoutUpdateLockDecision, timeout_update_lock_decision,
+};
+pub use pplx_space_sandbox_lifecycle::metrics::wake_completion::{
+    WakeCompletionAction, WakeCompletionRedriveOutcome, wake_completion_cancelled,
+    wake_completion_redrive,
 };
 pub use pplx_space_substrate::metrics::sandbox::api::{
     ApiStep, ApiStepError, ClientClass, ClientIdTag, CreateStep, ParseClientClassError,
@@ -77,102 +86,6 @@ pub struct TemplateSelectorRequest<'a> {
     pub requested_tag: &'a str,
 }
 
-pub const DORMANT_ACTIVATION_THRESHOLD_SECS: u64 = 7 * 24 * 60 * 60;
-
-#[derive(Debug, Clone, Copy, Eq, PartialEq)]
-pub enum DormantActivationAgeSource {
-    LastUsedAt,
-    UpdatedAt,
-}
-
-impl DormantActivationAgeSource {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::LastUsedAt => "last_used_at",
-            Self::UpdatedAt => "updated_at",
-        }
-    }
-}
-
-impl std::fmt::Display for DormantActivationAgeSource {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-#[derive(Debug, Clone, Copy, Eq, PartialEq)]
-pub enum DormantActivationAgeBucket {
-    SevenToTenDays,
-    TenToFourteenDays,
-    FourteenToTwentyDays,
-    TwentyToThirtyDays,
-    ThirtyToSixtyDays,
-    SixtyToNinetyDays,
-    NinetyDaysPlus,
-}
-
-impl DormantActivationAgeBucket {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::SevenToTenDays => "7d_10d",
-            Self::TenToFourteenDays => "10d_14d",
-            Self::FourteenToTwentyDays => "14d_20d",
-            Self::TwentyToThirtyDays => "20d_30d",
-            Self::ThirtyToSixtyDays => "30d_60d",
-            Self::SixtyToNinetyDays => "60d_90d",
-            Self::NinetyDaysPlus => "90d_plus",
-        }
-    }
-}
-
-impl std::fmt::Display for DormantActivationAgeBucket {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-pub struct DormantActivation<'a> {
-    pub identity: SandboxApiMetricIdentity,
-    pub action: &'a str,
-    pub from_lifecycle: &'a str,
-    pub idle_age_secs: u64,
-    pub age_source: DormantActivationAgeSource,
-}
-
-metric_vocabulary!(
-    /// How one timeout update (ECW or native `/v1`) chose between the
-    /// lock-free read and the sandbox row lock. Exactly one value is
-    /// recorded per call, before any lock wait, so calls that later expire
-    /// waiting for the lock still count. The `skipped_*` share of the total
-    /// is how often `space-api-timeout-lock-bypass` avoids the lock; the
-    /// `locked_*` values say why the rest still take it.
-    TimeoutUpdateLockDecision {
-        /// Unchanged policy on a created, paused or suspended sandbox.
-        SkippedAbsent => "skipped_absent",
-        /// Unchanged policy on a started sandbox with a known execution
-        /// generation.
-        SkippedPresent => "skipped_present",
-        /// The flag is off for this sandbox; nothing was read unlocked.
-        LockedFlagOff => "locked_flag_off",
-        /// The call changes the stored policy.
-        LockedPolicyChanged => "locked_policy_changed",
-        /// The caller's expected policy differs from the stored one.
-        LockedExpectedMismatch => "locked_expected_mismatch",
-        /// Unchanged policy, but only a locked read can settle whether a
-        /// runtime must receive it.
-        LockedPresenceUnknown => "locked_presence_unknown",
-    }
-);
-
-/// Record how a timeout update chose its read. No per-sandbox tags.
-pub fn timeout_update_lock_decision(decision: TimeoutUpdateLockDecision) {
-    counter(
-        "sandbox.api.timeout_update.lock_decision",
-        1,
-        &[tag("decision", decision)],
-    );
-}
-
 pub fn template_selector_requested(sample: TemplateSelectorRequest<'_>) {
     let mut tags = api_identity_tags(sample.identity);
     tags.push(tag("template", sample.template));
@@ -180,27 +93,6 @@ pub fn template_selector_requested(sample: TemplateSelectorRequest<'_>) {
     tags.push(tag("tag_shape", sample.tag_shape));
     tags.push(tag("requested_tag", sample.requested_tag));
     counter("sandbox.api.template_selector.requested", 1, &tags);
-}
-
-/// Record one successful sandbox activation's idle age. Every sample feeds
-/// the ungated `sandbox.api.activation_idle_age_secs` distribution — the
-/// sub-threshold mass is what sizes archival-TTL candidates, so the exact age
-/// must not be gated or bucketed away. Samples older than
-/// [`DORMANT_ACTIVATION_THRESHOLD_SECS`] additionally increment the bucketed
-/// `sandbox.api.dormant_activation` counter.
-pub fn dormant_activation(sample: DormantActivation<'_>) {
-    distribution(
-        "sandbox.api.activation_idle_age_secs",
-        sample.idle_age_secs as f64,
-        &activation_idle_age_tags(&sample),
-    );
-    if let Some(bucket) = dormant_activation_age_bucket(sample.idle_age_secs) {
-        counter(
-            "sandbox.api.dormant_activation",
-            1,
-            &dormant_activation_tags(&sample, bucket),
-        );
-    }
 }
 
 /// Records the outcome of one sandbox API route response.
@@ -269,94 +161,6 @@ pub fn create_shape_source(shape_source: &str, runtime: &str, template: &str) {
     counter("sandbox.api.create.shape_source", 1, &tags);
 }
 
-/// Which lifecycle action's completion the wake shield was guarding — the
-/// `action` tag on [`wake_completion_cancelled`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WakeCompletionAction {
-    Wake,
-    Restore,
-}
-
-impl WakeCompletionAction {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Wake => "wake",
-            Self::Restore => "restore",
-        }
-    }
-}
-
-impl std::fmt::Display for WakeCompletionAction {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-/// Terminal outcome of one shielded wake-completion redrive — the `outcome`
-/// tag on [`wake_completion_redrive`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WakeCompletionRedriveOutcome {
-    /// The redrive hydrated the execution and ran the fenced
-    /// `restoring -> started` CAS: the row converged as if the cancelled
-    /// request had survived.
-    Completed,
-    /// Another actor — a client retry, the node published-state
-    /// convergence, the sweeper — moved the row first; nothing written.
-    AlreadyResolved,
-    /// The execution never became routable (or an unexpired restore lease
-    /// kept another attempt's ownership) within the budget; the row stays
-    /// `restoring` and the sweeper remains the backstop.
-    Abandoned,
-    /// The concurrent-redrive cap was full when the cancellation fired; no
-    /// redrive was spawned and the sweeper backstops the row. A sustained
-    /// rate means a cancel storm is in progress.
-    Shed,
-}
-
-impl WakeCompletionRedriveOutcome {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Completed => "completed",
-            Self::AlreadyResolved => "already_resolved",
-            Self::Abandoned => "abandoned",
-            Self::Shed => "shed",
-        }
-    }
-}
-
-impl std::fmt::Display for WakeCompletionRedriveOutcome {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-/// A wake/restore request was cancelled mid-flight (client disconnect
-/// dropped the handler future) after the restore had been dispatched to the
-/// node, and the shielded completion redrive was spawned (or shed) in its
-/// place. Before the shield existed these deaths were invisible (an APM
-/// span with no HTTP status) and each one left the row stuck at `restoring`
-/// until the transient-lifecycle sweeper's age threshold passed.
-pub fn wake_completion_cancelled(action: WakeCompletionAction) {
-    counter(
-        "sandbox.api.wake_completion.cancelled",
-        1,
-        &[pplx_space_metrics_emit::tag("action", action.as_str())],
-    );
-}
-
-/// Terminal outcome of one shielded wake-completion redrive; see
-/// [`WakeCompletionRedriveOutcome`] for the closed outcome set. A sustained
-/// `abandoned` rate means node-side restores are failing after their
-/// callers hang up; a sustained `shed` rate means a cancel storm exhausted
-/// the concurrent-redrive cap.
-pub fn wake_completion_redrive(outcome: WakeCompletionRedriveOutcome) {
-    counter(
-        "sandbox.api.wake_completion.redrive",
-        1,
-        &[pplx_space_metrics_emit::tag("outcome", outcome.as_str())],
-    );
-}
-
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub enum ServiceRoutePodVerifyOutcome {
     Ready,
@@ -398,40 +202,6 @@ pub fn service_route_pod_verify(outcome: ServiceRoutePodVerifyOutcome, started_a
         elapsed_ms(started_at),
         &tags,
     );
-}
-
-fn dormant_activation_age_bucket(idle_age_secs: u64) -> Option<DormantActivationAgeBucket> {
-    if idle_age_secs <= DORMANT_ACTIVATION_THRESHOLD_SECS {
-        return None;
-    }
-
-    let days = idle_age_secs / (24 * 60 * 60);
-    match days {
-        7..=9 => Some(DormantActivationAgeBucket::SevenToTenDays),
-        10..=13 => Some(DormantActivationAgeBucket::TenToFourteenDays),
-        14..=19 => Some(DormantActivationAgeBucket::FourteenToTwentyDays),
-        20..=29 => Some(DormantActivationAgeBucket::TwentyToThirtyDays),
-        30..=59 => Some(DormantActivationAgeBucket::ThirtyToSixtyDays),
-        60..=89 => Some(DormantActivationAgeBucket::SixtyToNinetyDays),
-        _ => Some(DormantActivationAgeBucket::NinetyDaysPlus),
-    }
-}
-
-fn activation_idle_age_tags(sample: &DormantActivation<'_>) -> Vec<String> {
-    let mut tags = api_identity_tags(sample.identity);
-    tags.push(tag("action", sample.action));
-    tags.push(tag("from_lifecycle", sample.from_lifecycle));
-    tags.push(tag("age_source", sample.age_source));
-    tags
-}
-
-fn dormant_activation_tags(
-    sample: &DormantActivation<'_>,
-    bucket: DormantActivationAgeBucket,
-) -> Vec<String> {
-    let mut tags = activation_idle_age_tags(sample);
-    tags.push(tag("idle_age_bucket", bucket));
-    tags
 }
 
 pub use pplx_space_sandbox_admission::metrics::{client_limit, client_live_cap};
