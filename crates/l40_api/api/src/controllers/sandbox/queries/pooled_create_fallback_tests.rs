@@ -176,7 +176,21 @@ fn on_demand_create_and_post_rollback_errors_demote_when_sandbox_survives() {
         S::CONFLICT
     );
 
-    let att = SandboxActivationAttemptId::new();
+    let (att, att2) = (
+        SandboxActivationAttemptId::new(),
+        SandboxActivationAttemptId::new(),
+    );
+    let lc = ActivationLeaseCompletion {
+        generation: 2,
+        attempt_id: att2,
+    };
+    for (lc_in, rb_in, bg_in, exp) in [
+        (None, Some((3, att)), Some(9), (Some(3), Some(att))),
+        (Some(lc), Some((3, att)), Some(9), (Some(2), Some(att2))),
+        (None, None, Some(5), (Some(5), None)),
+    ] {
+        assert_eq!(resolve_create_execution_fence(lc_in, rb_in, bg_in), exp);
+    }
     let m = String::new;
     let rej = |kind, live_cap| E::AdmissionRejected {
         message: m(),

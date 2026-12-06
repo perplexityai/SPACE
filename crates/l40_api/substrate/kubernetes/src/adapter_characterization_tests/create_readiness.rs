@@ -651,7 +651,8 @@ async fn create_readiness_failure_keeps_or_releases_only_what_its_arm_owns(
             assert_eq!(outcome.initial_placement, "on_node");
             assert_eq!(outcome.active_node_id, Some(worker_node_id()));
             assert!(!outcome.command_ready, "readiness was never observed");
-            assert!(outcome.binding.is_none());
+            assert!(outcome.binding.is_none() && outcome.lease_completion.is_none());
+            assert!(outcome.rollback_attempt.is_some_and(|(g, _)| g == 1));
             assert!(
                 deletes.is_empty(),
                 "the preserved pod must not be deleted: {deletes:?}"
@@ -865,6 +866,7 @@ async fn joined_create_waits_on_the_owners_pod(#[case] owner_pod: OwnerPod) -> T
             assert_eq!(outcome.active_node_id, Some(worker_node_id()));
             assert!(!outcome.command_ready, "the guest never answered");
             assert!(outcome.binding.is_none());
+            assert_eq!(outcome.rollback_attempt, Some((1, owner_attempt)));
             assert_eq!(active_execution_count(&db.pool, sandbox_id).await?, 1);
             // A guest probe that outlived the create's 200 ms wait would hold
             // it for a whole probe timeout.

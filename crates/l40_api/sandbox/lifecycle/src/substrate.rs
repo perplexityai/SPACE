@@ -523,7 +523,10 @@ impl Substrate {
                 release_create_rollback_claim(db, sandbox_id, fence, claimed).await;
                 Ok(ConfirmedRollbackPrep::Superseded)
             }
-            Err(_) if claimed.is_teardown_confirmed() => Ok(ConfirmedRollbackPrep::Prepared),
+            Err(error) if claimed.is_teardown_confirmed() => {
+                tracing::warn!(%sandbox_id, %error, "failed to clear direct route identity after confirmed create rollback");
+                Ok(ConfirmedRollbackPrep::Prepared)
+            }
             Err(error) => {
                 release_create_rollback_claim(db, sandbox_id, fence, claimed).await;
                 Err(error)

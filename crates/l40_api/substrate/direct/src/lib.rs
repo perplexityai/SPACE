@@ -638,10 +638,10 @@ fn direct_lease_completion(
     confirmed: Option<&SandboxRouteIdentity>,
     reserved: Option<&pplx_space_sbx_mgr_client::proto::SpaceApiRouteIdentity>,
 ) -> Option<pplx_space_substrate::ActivationLeaseCompletion> {
-    if let Some(identity) = confirmed {
+    if let Some(id) = confirmed {
         return Some(pplx_space_substrate::ActivationLeaseCompletion {
-            generation: identity.execution_generation().get(),
-            attempt_id: identity.activation_attempt_id(),
+            generation: id.execution_generation().get(),
+            attempt_id: id.activation_attempt_id(),
         });
     }
     let reserved = reserved?;
@@ -4250,6 +4250,7 @@ impl SubstrateAdapter for DirectSubstrate {
             let execution_generation = receipt_execution_generation(route_identity.as_ref());
             return Ok(CreateExecutionOutcome {
                 lease_completion: direct_lease_completion(route_identity.as_ref(), None),
+                rollback_attempt: None,
                 sandbox_id,
                 binding: Some(ExecutionBinding {
                     execution_object_id: sandbox_id.to_string(),
@@ -4334,6 +4335,7 @@ impl SubstrateAdapter for DirectSubstrate {
 
             return Ok(CreateExecutionOutcome {
                 lease_completion: direct_lease_completion(route_identity.as_ref(), None),
+                rollback_attempt: None,
                 sandbox_id,
                 binding: Some(ExecutionBinding {
                     execution_object_id: sandbox_id.to_string(),
@@ -4462,6 +4464,7 @@ impl SubstrateAdapter for DirectSubstrate {
                 route_identity.as_ref(),
                 Some(&start_route_identity),
             ),
+            rollback_attempt: None,
             sandbox_id,
             binding: Some(ExecutionBinding {
                 execution_object_id: sandbox_id.to_string(),

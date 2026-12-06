@@ -430,6 +430,16 @@ async fn rollback_created_sandbox_fenced_restores_failed_on_error_or_cancellatio
         }
     }
 
+    let assert_lc = |id: SandboxId, expected: &'static str| {
+        let db_handle = db_handle.clone();
+        async move {
+            assert_eq!(
+                get_sbx(&db_handle, id).await?.expect("row").lifecycle,
+                expected
+            );
+            TestResult::Ok(())
+        }
+    };
     let wait_for_lc = |id: SandboxId, expected: Option<&'static str>| {
         let db_handle = db_handle.clone();
         async move {
@@ -468,13 +478,7 @@ async fn rollback_created_sandbox_fenced_restores_failed_on_error_or_cancellatio
             () = delete_entered.notified() => {}
             _ = &mut rollback => panic!("hanging rollback returned early"),
         }
-        assert_eq!(
-            get_sbx(&db_handle, sbx_cancel)
-                .await?
-                .expect("claimed")
-                .lifecycle,
-            "deleting"
-        );
+        assert_lc(sbx_cancel, "deleting").await?;
     }
     wait_for_lc(sbx_cancel, Some("failed")).await?;
 
@@ -565,21 +569,22 @@ async fn rollback_created_sandbox_fenced_restores_failed_on_error_or_cancellatio
     .bind(sbx_def.as_uuid())
     .execute(&pool)
     .await?;
+    let fail_op = |id: uuid::Uuid| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query(sql!(
+                "UPDATE public_operations SET state = 'failed' WHERE operation_id = $1"
+            ))
+            .bind(id)
+            .execute(&pool)
+            .await?;
+            TestResult::Ok(())
+        }
+    };
     use crate::controllers::substrate::release_create_rollback_claim as rel_claim;
     assert!(!rel_claim(&db_handle, sbx_def, def_fence, &slot).await && !slot.is_empty());
-    assert_eq!(
-        get_sbx(&db_handle, sbx_def)
-            .await?
-            .expect("deferred")
-            .lifecycle,
-        "deleting"
-    );
-    sqlx::query(sql!(
-        "UPDATE public_operations SET state = 'failed' WHERE operation_id = $1"
-    ))
-    .bind(op_id)
-    .execute(&pool)
-    .await?;
+    assert_lc(sbx_def, "deleting").await?;
+    fail_op(op_id).await?;
     assert!(rel_claim(&db_handle, sbx_def, def_fence, &slot).await && slot.is_empty());
     wait_for_lc(sbx_def, Some("failed")).await?;
 
@@ -719,25 +724,17 @@ async fn rollback_created_sandbox_fenced_restores_failed_on_error_or_cancellatio
     for _ in 0..8 {
         tokio::task::yield_now().await;
     }
-    assert_eq!(
-        get_sbx(&db_handle, sbx_ret)
-            .await?
-            .expect("kept deleting while pod DELETE is in flight")
-            .lifecycle,
-        "deleting"
-    );
+    assert_lc(sbx_ret, "deleting").await?;
     del_release.notify_one();
+    let trig_op = uuid::Uuid::parse_str("01950000-0000-7000-8000-000000000099")?;
     let op_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-    loop {
-        let seen: bool = sqlx::query_scalar(sql!(
-            "SELECT EXISTS (SELECT 1 FROM public_operations
-              WHERE operation_id = '01950000-0000-7000-8000-000000000099'::uuid AND state = 'running')"
-        ))
-        .fetch_one(&pool)
-        .await?;
-        if seen {
-            break;
-        }
+    while !sqlx::query_scalar::<_, bool>(sql!(
+        "SELECT EXISTS (SELECT 1 FROM public_operations WHERE operation_id = $1 AND state = 'running')"
+    ))
+    .bind(trig_op)
+    .fetch_one(&pool)
+    .await?
+    {
         assert!(
             tokio::time::Instant::now() < op_deadline,
             "injected delete_sandbox not inserted"
@@ -755,19 +752,8 @@ async fn rollback_created_sandbox_fenced_restores_failed_on_error_or_cancellatio
         wait_blocked_pid(hold_pid).await?;
         hold_tx.rollback().await?;
     }
-    assert_eq!(
-        get_sbx(&db_handle, sbx_ret)
-            .await?
-            .expect("deferred while preflight delete_sandbox runs")
-            .lifecycle,
-        "deleting"
-    );
-    sqlx::query(sql!(
-        "UPDATE public_operations SET state = 'failed'
-          WHERE operation_id = '01950000-0000-7000-8000-000000000099'::uuid"
-    ))
-    .execute(&pool)
-    .await?;
+    assert_lc(sbx_ret, "deleting").await?;
+    fail_op(trig_op).await?;
     wait_for_lc(sbx_ret, None).await?;
     Ok(())
 }

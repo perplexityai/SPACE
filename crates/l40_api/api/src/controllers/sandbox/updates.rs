@@ -1000,34 +1000,30 @@ impl super::lifecycle_controller::LifecycleController {
             Ok(ConfirmedCleanup::Done(row_gone))
         }
 
+        type LiveCapPair = (
+            Arc<crate::cluster_admission::ClusterSandboxAdmission>,
+            crate::client_live_cap::LiveTeardown,
+        );
+
         async fn settle_confirmed_rollback(
             substrate: crate::controllers::substrate::Substrate,
             db: Db,
             sandbox_id: SandboxId,
             fence: Option<CreateRollbackFence>,
             claimed: Arc<CreateRollbackClaimSlot>,
-            mut live_cap: Option<(
-                Arc<crate::cluster_admission::ClusterSandboxAdmission>,
-                crate::client_live_cap::LiveTeardown,
-            )>,
+            mut live_cap: Option<LiveCapPair>,
             mut done_tx: Option<tokio::sync::oneshot::Sender<Result<bool, CleanupErr>>>,
         ) {
             let mut delay = std::time::Duration::from_millis(50);
             let mut last_err = None;
             for _ in 0..8 {
-                if let Some((admission, teardown)) =
-                    live_cap.take_if(|_| claimed.is_teardown_confirmed())
-                {
-                    Box::pin(admission.live_cap().forget(teardown)).await;
+                let res =
+                    cleanup_confirmed_rollback(&substrate, &db, sandbox_id, fence, &claimed).await;
+                if let Some((adm, td)) = live_cap.take_if(|_| claimed.is_teardown_confirmed()) {
+                    Box::pin(adm.live_cap().forget(td)).await;
                 }
-                match cleanup_confirmed_rollback(&substrate, &db, sandbox_id, fence, &claimed).await
-                {
+                match res {
                     Ok(ConfirmedCleanup::Done(row_gone)) => {
-                        if let Some((admission, teardown)) =
-                            live_cap.take_if(|_| claimed.is_teardown_confirmed())
-                        {
-                            Box::pin(admission.live_cap().forget(teardown)).await;
-                        }
                         claimed.clear();
                         if let Some(tx) = done_tx.take() {
                             let _ = tx.send(Ok(row_gone));
@@ -1046,13 +1042,7 @@ impl super::lifecycle_controller::LifecycleController {
                 tokio::time::sleep(delay).await;
                 delay = (delay * 2).min(std::time::Duration::from_secs(2));
             }
-            let released = match fence {
-                Some(f) => release_create_rollback_claim(&db, sandbox_id, f, &claimed).await,
-                None => true,
-            };
-            if !released {
-                tracing::warn!(%sandbox_id, "exhausted confirmed create-rollback cleanup retries");
-            }
+            tracing::warn!(%sandbox_id, ?last_err, "exhausted confirmed create-rollback cleanup retries");
             if let Some(tx) = done_tx.take() {
                 let _ = tx.send(last_err.map_or(Ok(false), Err));
             }
@@ -1064,8 +1054,7 @@ impl super::lifecycle_controller::LifecycleController {
             id: SandboxId,
             fence: Option<CreateRollbackFence>,
             claimed: Arc<CreateRollbackClaimSlot>,
-            admission: Option<Arc<crate::cluster_admission::ClusterSandboxAdmission>>,
-            teardown: Option<crate::client_live_cap::LiveTeardown>,
+            live_cap: Option<LiveCapPair>,
             in_flight: Option<tokio::task::JoinHandle<Result<bool, SubstrateError>>>,
             settled: bool,
         }
@@ -1092,7 +1081,7 @@ impl super::lifecycle_controller::LifecycleController {
                         self.fence,
                         Arc::clone(&self.claimed),
                     );
-                    let live_cap = self.admission.take().zip(self.teardown.take());
+                    let live_cap = self.live_cap.take();
                     handle.spawn(async move {
                         let res = match in_flight.take() {
                             Some(h) => h.await.ok(),
@@ -1173,8 +1162,7 @@ impl super::lifecycle_controller::LifecycleController {
             id: sandbox_id,
             fence,
             claimed: Arc::clone(&claimed),
-            admission: self.cluster_admission.clone(),
-            teardown,
+            live_cap: self.cluster_admission.clone().zip(teardown),
             in_flight: Some(in_flight),
             settled: false,
         };
@@ -1209,7 +1197,7 @@ impl super::lifecycle_controller::LifecycleController {
             return false;
         }
         let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-        let live_cap = guard.admission.take().zip(guard.teardown.take());
+        let live_cap = guard.live_cap.take();
         tokio::spawn(settle_confirmed_rollback(
             substrate.clone(),
             db.clone(),

@@ -80,6 +80,23 @@ const POOLED_PREPARE_RECLAIMABLE_ERROR_FRAGMENTS: &[&str] = &[
     "transport is closing",
 ];
 
+use crate::controllers::substrate::ActivationLeaseCompletion;
+use pplx_space_sandbox_model::SandboxActivationAttemptId;
+
+fn resolve_create_execution_fence(
+    lease_completion: Option<ActivationLeaseCompletion>,
+    rollback_attempt: Option<(i64, SandboxActivationAttemptId)>,
+    binding_generation: Option<u64>,
+) -> (Option<i64>, Option<SandboxActivationAttemptId>) {
+    let attempt = lease_completion
+        .map(|c| (c.generation, c.attempt_id))
+        .or(rollback_attempt);
+    let generation = attempt
+        .map(|(g, _)| g)
+        .or_else(|| binding_generation?.try_into().ok());
+    (generation, attempt.map(|(_, id)| id))
+}
+
 async fn finalize_created_sandbox(
     db: &Db,
     sandbox_id: SandboxId,
@@ -1805,16 +1822,11 @@ impl SandboxController {
         let mut lifecycle = outcome.initial_lifecycle;
         let mut placement = outcome.initial_placement;
         let mut lease_completion = outcome.lease_completion;
-        let mut execution_generation =
-            lease_completion.map(|lease| lease.generation).or_else(|| {
-                outcome
-                    .binding
-                    .as_ref()?
-                    .execution_generation
-                    .try_into()
-                    .ok()
-            });
-        let mut activation_attempt_id = lease_completion.map(|lease| lease.attempt_id);
+        let (mut execution_generation, mut activation_attempt_id) = resolve_create_execution_fence(
+            lease_completion,
+            outcome.rollback_attempt,
+            outcome.binding.as_ref().map(|b| b.execution_generation),
+        );
         let restore_lease_token = restore_operation_id.map(|operation_id| operation_id.as_uuid());
         let mk_rollback_fence = |execution_generation, activation_attempt_id, only_failed| {
             sandbox_store::create::CreateRollbackFence {

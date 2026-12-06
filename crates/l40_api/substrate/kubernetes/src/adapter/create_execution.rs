@@ -191,6 +191,7 @@ impl KubernetesSubstrate {
                     })?;
                 return Ok(CreateExecutionOutcome {
                     lease_completion: None,
+                    rollback_attempt: Some((execution.generation, owner_attempt_id)),
                     sandbox_id,
                     command_ready: binding.is_some(),
                     binding,
@@ -564,6 +565,7 @@ impl KubernetesSubstrate {
                         .await;
                     return Ok(CreateExecutionOutcome {
                         lease_completion: None,
+                        rollback_attempt: Some((execution.generation, activation_attempt_id)),
                         sandbox_id,
                         binding: None,
                         initial_lifecycle: "started",
@@ -714,6 +716,7 @@ impl KubernetesSubstrate {
                 generation: execution.generation,
                 attempt_id: activation_attempt_id,
             }),
+            rollback_attempt: None,
             sandbox_id,
             binding: Some(binding),
             initial_lifecycle,
