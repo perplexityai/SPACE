@@ -929,9 +929,12 @@ impl super::lifecycle_controller::LifecycleController {
                     let (db, id, claimed) = (self.db.clone(), self.id, Arc::clone(&self.claimed));
                     handle.spawn(async move {
                         let mut delay = std::time::Duration::from_millis(50);
-                        while !release_create_rollback_claim(&db, id, fence, &claimed).await {
+                        for _ in 0..8 {
+                            if release_create_rollback_claim(&db, id, fence, &claimed).await {
+                                return;
+                            }
                             tokio::time::sleep(delay).await;
-                            delay = (delay * 2).min(std::time::Duration::from_secs(5));
+                            delay = (delay * 2).min(std::time::Duration::from_secs(2));
                         }
                     });
                 }
@@ -1033,31 +1036,25 @@ impl super::lifecycle_controller::LifecycleController {
             if let (Some(admission), Some(teardown)) = (admission.as_ref(), teardown) {
                 Box::pin(admission.live_cap().forget(teardown)).await;
             }
-            match cleanup_confirmed_rollback(&db_bg, sandbox_id, fence, current_claim).await {
-                Ok(ConfirmedCleanup::Done(row_gone)) => {
-                    claimed_bg.clear();
-                    let _ = done_tx.send(Ok(row_gone));
-                    return;
-                }
-                Ok(ConfirmedCleanup::Deferred) => {
-                    let _ = done_tx.send(Ok(false));
-                }
-                Err(err) => {
-                    let _ = done_tx.send(Err(err));
-                }
-            }
             let mut delay = std::time::Duration::from_millis(50);
-            loop {
-                tokio::time::sleep(delay).await;
-                delay = (delay * 2).min(std::time::Duration::from_secs(5));
-                if matches!(
-                    cleanup_confirmed_rollback(&db_bg, sandbox_id, fence, current_claim).await,
-                    Ok(ConfirmedCleanup::Done(_))
-                ) {
-                    claimed_bg.clear();
-                    return;
+            let mut last_err = None;
+            for _ in 0..8 {
+                match cleanup_confirmed_rollback(&db_bg, sandbox_id, fence, current_claim).await {
+                    Ok(ConfirmedCleanup::Done(row_gone)) => {
+                        claimed_bg.clear();
+                        let _ = done_tx.send(Ok(row_gone));
+                        return;
+                    }
+                    Ok(ConfirmedCleanup::Deferred) => last_err = None,
+                    Err(err) => last_err = Some(err),
                 }
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(std::time::Duration::from_secs(2));
             }
+            if let Some(f) = fence {
+                let _ = release_create_rollback_claim(&db_bg, sandbox_id, f, &claimed_bg).await;
+            }
+            let _ = done_tx.send(last_err.map_or(Ok(false), Err));
         });
         guard.settled = true;
         match done_rx.await {
@@ -1066,7 +1063,7 @@ impl super::lifecycle_controller::LifecycleController {
                 tracing::warn!(
                     sandbox_id = %sandbox_id,
                     error = %err,
-                    "failed to clean sandbox reconcile state during create rollback; retrying in background"
+                    "failed to clean sandbox reconcile state during create rollback"
                 );
                 false
             }
