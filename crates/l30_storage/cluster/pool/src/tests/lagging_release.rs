@@ -68,7 +68,7 @@ async fn release_lagging_claimed_slot_rotates_ready_at_and_guards_claim_id() -> 
     let claim_1 = Uuid::now_v7();
     assert_eq!(claim_next(claim_1).await?, lagging.id);
 
-    // Losing guards: wrong claim_id, wrong reserved_sandbox_id, unclaimed row, or existing sandbox.
+    // Losing guards: wrong claim_id, wrong reserved_sandbox_id, unclaimed row, or materialized/legacy sandbox row.
     assert!(
         !store
             .release_lagging_claimed_slot(Uuid::now_v7(), lag_sbx)
@@ -116,7 +116,7 @@ async fn release_lagging_claimed_slot_rotates_ready_at_and_guards_claim_id() -> 
         ("bound".into(), Some(claim_2))
     );
 
-    // Reaper fence clears claim_id (blocking release/bind) while staying retryable across sweeps.
+    // Reaper fence skips contended rows (`SKIP LOCKED`), then clears claim_id (blocking release/bind) while staying retryable.
     let claim_3 = Uuid::now_v7();
     assert_eq!(claim_next(claim_3).await?, lagging.id);
     sqlx::query(sql!(
@@ -125,6 +125,25 @@ async fn release_lagging_claimed_slot_rotates_ready_at_and_guards_claim_id() -> 
     .bind(lagging.id)
     .execute(pool)
     .await?;
+    let mut contended_tx = pool.begin().await?;
+    sqlx::query(sql!(
+        "SELECT id FROM kubernetes_pool_slots WHERE id = $1 FOR UPDATE"
+    ))
+    .bind(lagging.id)
+    .fetch_one(&mut *contended_tx)
+    .await?;
+    assert!(
+        !tokio::time::timeout(
+            Duration::from_secs(2),
+            store.fence_stale_unbound_claimed_slot_for_delete(lagging.id, Duration::from_secs(300)),
+        )
+        .await??
+    );
+    contended_tx.rollback().await?;
+    assert_eq!(
+        slot_state(lagging.id).await?,
+        ("claimed".into(), Some(claim_3))
+    );
     assert!(
         store
             .fence_stale_unbound_claimed_slot_for_delete(lagging.id, Duration::from_secs(300))

@@ -2668,7 +2668,7 @@ async fn store_stale_unbound_claimed_slots_can_be_locked_and_deleted() -> TestRe
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn store_stale_claimed_slot_exists_tracks_staleness_and_bind_stamp() -> TestResult {
+async fn store_stale_claimed_slot_fencing_and_lock_track_staleness_and_bind_stamp() -> TestResult {
     // arrange
     let fixture = postgres_fixture().await?;
     let template = TemplateName::parse("seed")?;

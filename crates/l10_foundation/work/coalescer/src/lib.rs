@@ -62,6 +62,7 @@
 //! # });
 //! ```
 
+use std::borrow::Borrow;
 use std::future::Future;
 use std::hash::Hash;
 use std::sync::Arc;
@@ -303,24 +304,28 @@ where
     ///     c1.join_or_start("k", far, move || async move { g1.notified().await; Ok(1) }).await
     /// });
     /// while c.live_runs() == 0 { tokio::task::yield_now().await; }
-    /// assert_eq!(c.live_joiners(&"k"), 0);
+    /// assert_eq!(c.live_joiners("k"), 0);
     /// let c2 = Arc::clone(&c);
     /// let aborted = tokio::spawn(async move {
     ///     c2.join_or_start("k", far, || async { Ok(2) }).await
     /// });
-    /// while c.live_joiners(&"k") == 0 { tokio::task::yield_now().await; }
+    /// while c.live_joiners("k") == 0 { tokio::task::yield_now().await; }
     /// assert_eq!(c.live_joiners(&"k"), 1);
     /// aborted.abort();
     /// let _ = aborted.await;
-    /// assert_eq!(c.live_joiners(&"k"), 0);
+    /// assert_eq!(c.live_joiners("k"), 0);
     /// let timed_out = c.join_or_start("k", Instant::now(), || async { Ok(3) }).await;
     /// assert!(matches!(timed_out, Err(JoinError::DeadlineElapsed)));
-    /// assert_eq!(c.live_joiners(&"k"), 0);
+    /// assert_eq!(c.live_joiners("k"), 0);
     /// gate.notify_waiters();
     /// assert!(matches!(owner.await.unwrap(), Ok(WorkOutcome::Owned(1))));
     /// # });
     /// ```
-    pub fn live_joiners(&self, key: &K) -> usize {
+    pub fn live_joiners<Q>(&self, key: &Q) -> usize
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
         self.runs
             .get(key)
             .map_or(0, |r| r.joiners.load(Ordering::Acquire))

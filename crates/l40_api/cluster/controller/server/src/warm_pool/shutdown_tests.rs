@@ -665,13 +665,20 @@ async fn delete_slot_pod_fences_ready_slot_when_sigterm_finalize_grace_expires()
                     kubernetes_failure_response(StatusCode::CONFLICT, "Conflict")
                 }
                 (Method::GET, path) if path == expected_path => {
-                    let mut pod = Pod::default();
-                    pod.metadata.uid = match get_step.fetch_add(1, Ordering::SeqCst) {
-                        0 => Some(expected_uid),
-                        1 => None,
-                        _ => Some("uid-replacement".to_owned()),
-                    };
-                    kubernetes_json_response(StatusCode::OK, &pod)
+                    match get_step.fetch_add(1, Ordering::SeqCst) {
+                        0 => {
+                            let mut pod = Pod::default();
+                            pod.metadata.uid = Some(expected_uid);
+                            kubernetes_json_response(StatusCode::OK, &pod)
+                        }
+                        1 => kubernetes_json_response(StatusCode::OK, &Pod::default()),
+                        2 => {
+                            let mut pod = Pod::default();
+                            pod.metadata.uid = Some("uid-replacement".to_owned());
+                            kubernetes_json_response(StatusCode::OK, &pod)
+                        }
+                        _ => kubernetes_failure_response(StatusCode::NOT_FOUND, "NotFound"),
+                    }
                 }
                 (method, path) => Err(format!("unexpected K8s call: {method} {path}").into()),
             }
@@ -693,8 +700,28 @@ async fn delete_slot_pod_fences_ready_slot_when_sigterm_finalize_grace_expires()
         let gone = store.live_slot_ids(&[conflict_slot.id]).await?.is_empty();
         assert_eq!(gone, expected_deleted == 1);
     }
-    assert_eq!(get_step.load(Ordering::SeqCst), 3);
-    assert_eq!(uid_preconditioned_deletes.load(Ordering::SeqCst), 3);
+    // Structured 404 NotFound on the post-409 GET (`pods.get_opt -> None`) also finalizes.
+    let not_found_slot = seed_config_and_open_slot(
+        &db.pool,
+        &store,
+        0x74,
+        conflict_pod,
+        Some("worker-degraded"),
+    )
+    .await?;
+    sqlx::query(sql!(
+        "UPDATE kubernetes_pool_slots
+         SET state = 'claimed', claimed_at = NOW() - INTERVAL '10 minutes'
+         WHERE id = $1"
+    ))
+    .bind(not_found_slot.id)
+    .execute(&db.pool)
+    .await?;
+    let swept = conflict_reconciler.delete_stale_claimed_slots().await?;
+    assert_eq!(swept.deleted_stale_claimed_slots, 1);
+    assert!(store.live_slot_ids(&[not_found_slot.id]).await?.is_empty());
+    assert_eq!(get_step.load(Ordering::SeqCst), 4);
+    assert_eq!(uid_preconditioned_deletes.load(Ordering::SeqCst), 4);
     Ok(())
 }
 
