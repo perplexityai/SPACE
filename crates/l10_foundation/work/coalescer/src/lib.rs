@@ -65,7 +65,7 @@
 use std::future::Future;
 use std::hash::Hash;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use dashmap::DashMap;
 use dashmap::mapref::entry::Entry;
@@ -84,6 +84,17 @@ struct LiveRun<V, E> {
     run_id: u64,
     span: tracing::Span,
     receiver: watch::Receiver<OutcomeSlot<V, E>>,
+    joiners: Arc<AtomicUsize>,
+}
+
+struct ActiveJoinerGuard {
+    joiners: Arc<AtomicUsize>,
+}
+
+impl Drop for ActiveJoinerGuard {
+    fn drop(&mut self) {
+        self.joiners.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 /// The caller's relationship to the run whose outcome it awaited.
@@ -190,10 +201,14 @@ where
         let wait_span =
             tracing::info_span!("work_coalescer.wait", coalesce.role = tracing::field::Empty);
         let mut owned_run = None;
+        let mut _joiner_guard = None;
         let (role, mut receiver) = match self.runs.entry(key.clone()) {
             Entry::Occupied(live) => {
                 // A joiner keeps its own request parent; the link identifies
                 // the detached work even when another request started it.
+                let joiners = Arc::clone(&live.get().joiners);
+                joiners.fetch_add(1, Ordering::AcqRel);
+                _joiner_guard = Some(ActiveJoinerGuard { joiners });
                 wait_span.follows_from(live.get().span.id());
                 (Role::Joiner, live.get().receiver.clone())
             }
@@ -210,6 +225,7 @@ where
                     run_id,
                     span: span.clone(),
                     receiver: receiver.clone(),
+                    joiners: Arc::new(AtomicUsize::new(0)),
                 });
                 owned_run = Some((work, run_id, sender, span));
                 (Role::Owner, receiver)
@@ -270,6 +286,48 @@ where
     /// Number of live (unpublished) runs. Intended for metrics and tests.
     pub fn live_runs(&self) -> usize {
         self.runs.len()
+    }
+
+    /// Number of callers currently parked as joiners on the live run for `key`,
+    /// or `0` if no unpublished run is active. Intended for metrics and tests.
+    ///
+    /// ```
+    /// # use std::{sync::Arc, time::Duration};
+    /// # use pplx_space_work_coalescer::{JoinError, WorkCoalescer, WorkOutcome};
+    /// # use tokio::{sync::Notify, time::Instant};
+    /// # tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap().block_on(async {
+    /// let c: Arc<WorkCoalescer<&'static str, u32, &'static str>> = Arc::new(WorkCoalescer::new());
+    /// let (gate, far) = (Arc::new(Notify::new()), Instant::now() + Duration::from_secs(60));
+    /// let (c1, g1) = (Arc::clone(&c), Arc::clone(&gate));
+    /// let owner = tokio::spawn(async move {
+    ///     c1.join_or_start("k", far, move || async move { g1.notified().await; Ok(1) }).await
+    /// });
+    /// while c.live_runs() == 0 { tokio::task::yield_now().await; }
+    /// assert_eq!(c.live_joiners(&"k"), 0);
+    /// let c2 = Arc::clone(&c);
+    /// let joiner = tokio::spawn(async move {
+    ///     c2.join_or_start("k", Instant::now() + Duration::from_millis(20), || async { Ok(2) }).await
+    /// });
+    /// while c.live_joiners(&"k") == 0 { tokio::task::yield_now().await; }
+    /// assert_eq!(c.live_joiners(&"k"), 1);
+    /// assert!(matches!(joiner.await.unwrap(), Err(JoinError::DeadlineElapsed)));
+    /// assert_eq!(c.live_joiners(&"k"), 0);
+    /// let c3 = Arc::clone(&c);
+    /// let aborted = tokio::spawn(async move {
+    ///     c3.join_or_start("k", far, || async { Ok(3) }).await
+    /// });
+    /// while c.live_joiners(&"k") == 0 { tokio::task::yield_now().await; }
+    /// aborted.abort();
+    /// let _ = aborted.await;
+    /// assert_eq!(c.live_joiners(&"k"), 0);
+    /// gate.notify_waiters();
+    /// assert!(matches!(owner.await.unwrap(), Ok(WorkOutcome::Owned(1))));
+    /// # });
+    /// ```
+    pub fn live_joiners(&self, key: &K) -> usize {
+        self.runs
+            .get(key)
+            .map_or(0, |r| r.joiners.load(Ordering::Acquire))
     }
 }
 

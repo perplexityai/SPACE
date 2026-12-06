@@ -45,48 +45,38 @@ const MAX_ROOTFS_MIB: i64 =
 const AUTOSCALE_SANDBOXES_PER_READY_SLOT: i64 = 10;
 const AUTOSCALE_MIN_DEMAND_SANDBOXES: i64 = AUTOSCALE_SANDBOXES_PER_READY_SLOT;
 
-/// Shared predicate for "this specific slot is a stale `claimed` row whose
-/// handoff died": still `claimed`, older than the caller's timeout, and not
-/// owned by a `sandboxes` row. The bind transaction inserts the sandbox row
-/// and stamps the slot `bound` atomically, so a dead handoff leaves neither;
-/// a `claimed` row that *does* have a sandbox row is a receipt from a bind
-/// that predates the stamp (or from a rolled-back pre-stamp binary) and must
-/// never be reaped — its pod is alive under that sandbox. The sandbox guard
-/// is what makes this predicate safe on every environment regardless of
-/// deploy ordering or rollbacks; once no pre-stamp receipts can exist it
-/// never matches and is defense-in-depth. Kept as one macro so the
-/// lock-free recheck and the `FOR UPDATE` locking variant cannot drift
-/// apart while both stay compile-time literals for sqlx. Binds: `$1` = slot
-/// id, `$2` = staleness threshold in seconds.
-macro_rules! stale_unbound_claimed_slot_by_id_sql {
-    ($suffix:literal) => {
-        // Locator comment matching the `sql!` macro; expands at the const
-        // definitions below, where the SQL text lives.
-        concat!(
-            "/*",
-            module_path!(),
-            ":",
-            line!(),
-            "*/ ",
-            "SELECT s.id
-             FROM kubernetes_pool_slots s
-             WHERE s.id = $1
-               AND s.state = 'claimed'
-               AND s.claimed_at IS NOT NULL
-               AND s.claimed_at <= NOW() - ($2 * INTERVAL '1 second')
-               AND NOT EXISTS (
-                   SELECT 1
-                   FROM sandboxes sb
-                   WHERE sb.id = s.reserved_sandbox_id
-               )",
-            $suffix
-        )
-    };
+/// Clamp a caller `Duration` into `i32::MAX` seconds (~68 years) before binding
+/// `($n * INTERVAL '1 second')` so extreme thresholds such as `Duration::MAX`
+/// never overflow PostgreSQL's signed-microsecond `interval` (`22008`).
+fn clamp_interval_secs(duration: Duration) -> i64 {
+    i64::from(i32::try_from(duration.as_secs()).unwrap_or(i32::MAX))
 }
 
-const STALE_UNBOUND_CLAIMED_SLOT_BY_ID_SQL: &str = stale_unbound_claimed_slot_by_id_sql!("");
-const STALE_UNBOUND_CLAIMED_SLOT_BY_ID_FOR_UPDATE_SQL: &str =
-    stale_unbound_claimed_slot_by_id_sql!(" FOR UPDATE SKIP LOCKED");
+/// Predicate for "this specific slot is a stale `claimed` row whose handoff
+/// died": still `claimed`, older than the caller's timeout, and not owned by a
+/// `sandboxes` row. The bind transaction inserts the sandbox row and stamps the
+/// slot `bound` atomically, so a dead handoff leaves neither; a `claimed` row
+/// that *does* have a sandbox row is a receipt from a bind that predates the
+/// stamp (or from a rolled-back pre-stamp binary) and must never be reaped —
+/// its pod is alive under that sandbox. The sandbox guard keeps this predicate
+/// safe across deploy orderings and rollbacks; once no pre-stamp receipts can
+/// exist it never matches and acts as defense-in-depth. Matches the `WHERE`
+/// clause of [`WarmPoolStore::fence_stale_unbound_claimed_slot_for_delete`].
+/// Binds: `$1` = slot id, `$2` = staleness threshold in seconds.
+const STALE_UNBOUND_CLAIMED_SLOT_BY_ID_FOR_UPDATE_SQL: &str = sql!(
+    "SELECT s.id
+     FROM kubernetes_pool_slots s
+     WHERE s.id = $1
+       AND s.state = 'claimed'
+       AND s.claimed_at IS NOT NULL
+       AND s.claimed_at <= NOW() - ($2 * INTERVAL '1 second')
+       AND NOT EXISTS (
+           SELECT 1
+           FROM sandboxes sb
+           WHERE sb.id = s.reserved_sandbox_id
+       )
+     FOR UPDATE SKIP LOCKED"
+);
 
 /// Result of one bounded backstop sweep window over `kubernetes_pool_slots`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -308,7 +298,7 @@ impl WarmPoolStore {
     /// metric group from looking active after a manual disable, including when
     /// an already-empty config no longer qualifies for normal reconciliation.
     pub async fn recently_disabled_configs(&self, grace: Duration) -> Result<PoolConfigRead> {
-        let grace_secs = i64::try_from(grace.as_secs()).unwrap_or(i64::MAX);
+        let grace_secs = clamp_interval_secs(grace);
         let rows = sqlx::query_as::<_, PoolConfigRow>(sql!(
             "SELECT c.id, c.template_release_id, r.template_name, r.hash AS content_hash,
                     c.vcpu, c.memory_mib, c.disk_mib, c.disk_io_max_operations_per_sec,
@@ -2027,6 +2017,53 @@ impl WarmPoolStore {
         Ok(result.rows_affected() > 0)
     }
 
+    /// Return a claimed warm-pool slot to `ready` while rotating `ready_at`
+    /// past settled `ready` slots so the next FIFO claim (`ORDER BY ready_at
+    /// ASC`) prefers an already-settled pod over re-claiming a lagging one.
+    /// Guarded by `claim_id`, `reserved_sandbox_id`, `state = 'claimed'`, and
+    /// the absence of a `sandboxes` row so a slot already bound, owned by an
+    /// admitted create, invalidated, or fenced for stale-claim deletion is
+    /// untouched.
+    pub async fn release_lagging_claimed_slot(
+        &self,
+        claim_id: Uuid,
+        reserved_sandbox_id: SandboxId,
+    ) -> Result<bool> {
+        let released_state = PoolSlotState::Claimed.release()?;
+        let result = sqlx::query(sql!(
+            "UPDATE kubernetes_pool_slots s
+             SET state = $1,
+                 claim_id = NULL,
+                 claimed_at = NULL,
+                 ready_at = GREATEST(
+                     NOW(),
+                     clock_timestamp(),
+                     COALESCE(s.ready_at + INTERVAL '1 microsecond', NOW())
+                 ),
+                 updated_at = GREATEST(
+                     NOW(),
+                     clock_timestamp(),
+                     s.updated_at + INTERVAL '1 microsecond'
+                 )
+             WHERE s.claim_id = $2
+               AND s.reserved_sandbox_id = $3
+               AND s.state = $4
+               AND NOT EXISTS (
+                   SELECT 1
+                   FROM sandboxes sb
+                   WHERE sb.id = s.reserved_sandbox_id
+               )"
+        ))
+        .bind(released_state.as_str())
+        .bind(claim_id)
+        .bind(reserved_sandbox_id)
+        .bind(PoolSlotState::Claimed.as_str())
+        .execute((&self.pool).into_sqlx())
+        .await?;
+
+        Ok(result.rows_affected() > 0)
+    }
+
     /// Strip the claim id from a claimed slot without changing its state, so
     /// the slot can never satisfy another claim and the stale-claimed sweep
     /// collects its pod after the claim timeout. Used when the claimed pod
@@ -2088,7 +2125,7 @@ impl WarmPoolStore {
         older_than: Duration,
         limit: i64,
     ) -> Result<Vec<PoolSlot>> {
-        let older_than_secs = i64::try_from(older_than.as_secs()).unwrap_or(i64::MAX);
+        let older_than_secs = clamp_interval_secs(older_than);
         let rows = sqlx::query_as::<_, PoolSlotRow>(sql!(
             "SELECT s.id, s.config_id, s.template_release_id, s.reserved_sandbox_id,
                     s.template_name, s.content_hash, s.vcpu, s.memory_mib, s.disk_mib,
@@ -2165,26 +2202,44 @@ impl WarmPoolStore {
         Ok(result.rows_affected() == 1)
     }
 
-    /// Lock-free variant of [`Self::lock_stale_unbound_claimed_slot_for_delete`]:
-    /// re-checks that the slot is still a stale, unbound `claimed` row without
-    /// opening a transaction or taking a row lock. The stale-claimed reaper
-    /// runs this immediately before the irreversible Kubernetes pod delete so
-    /// that no transaction (row lock + pooled connection) is held across the
-    /// external call; the locked variant then re-verifies inside the short
-    /// bookkeeping transaction that removes the row.
-    pub async fn stale_unbound_claimed_slot_exists(
+    /// Reserve a stale, unbound `claimed` slot for pod teardown by stripping
+    /// `claim_id` while keeping `state = 'claimed'` and `claimed_at` intact.
+    ///
+    /// Committing this single-statement `UPDATE` before the external Kubernetes
+    /// pod `DELETE` avoids holding a row lock across network I/O while closing
+    /// the ownership race with [`Self::release_claimed_slot`],
+    /// [`Self::release_lagging_claimed_slot`], [`Self::bind_claimed_slot`], and
+    /// [`Self::mark_claimed_slot_cleanup_pending`] (all of which CAS on `WHERE
+    /// claim_id = $n`). The `NOT EXISTS` sandbox guard protects pre-stamp
+    /// legacy receipts across rollbacks. If pod `DELETE` fails transiently
+    /// afterward, the row remains `state = 'claimed'` past `older_than` so the
+    /// next sweep re-fences and retries it.
+    pub async fn fence_stale_unbound_claimed_slot_for_delete(
         &self,
         slot_id: Uuid,
         older_than: Duration,
     ) -> Result<bool> {
-        let older_than_secs = i64::try_from(older_than.as_secs()).unwrap_or(i64::MAX);
-        let row = sqlx::query_scalar::<_, Uuid>(STALE_UNBOUND_CLAIMED_SLOT_BY_ID_SQL)
-            .bind(slot_id)
-            .bind(older_than_secs)
-            .fetch_optional((&self.pool).into_sqlx())
-            .await?;
+        let older_than_secs = clamp_interval_secs(older_than);
+        let result = sqlx::query(sql!(
+            "UPDATE kubernetes_pool_slots s
+             SET claim_id = NULL,
+                 updated_at = NOW()
+             WHERE s.id = $1
+               AND s.state = 'claimed'
+               AND s.claimed_at IS NOT NULL
+               AND s.claimed_at <= NOW() - ($2 * INTERVAL '1 second')
+               AND NOT EXISTS (
+                   SELECT 1
+                   FROM sandboxes sb
+                   WHERE sb.id = s.reserved_sandbox_id
+               )"
+        ))
+        .bind(slot_id)
+        .bind(older_than_secs)
+        .execute((&self.pool).into_sqlx())
+        .await?;
 
-        Ok(row.is_some())
+        Ok(result.rows_affected() > 0)
     }
 
     /// Return the subset of `slot_ids` that still have a `kubernetes_pool_slots`
@@ -2397,7 +2452,7 @@ impl WarmPoolStore {
         let Some(range) = self.backstop_window_range(cursor, through, window).await? else {
             return Ok(BackstopSweepOutcome::wrapped());
         };
-        let older_than_secs = i64::try_from(older_than.as_secs()).unwrap_or(i64::MAX);
+        let older_than_secs = clamp_interval_secs(older_than);
         let result = sqlx::query(sql!(
             "DELETE FROM kubernetes_pool_slots
              WHERE id IN (
@@ -2451,7 +2506,7 @@ impl WarmPoolStore {
         let Some(range) = self.backstop_window_range(cursor, through, window).await? else {
             return Ok(BackstopSweepOutcome::wrapped());
         };
-        let older_than_secs = i64::try_from(older_than.as_secs()).unwrap_or(i64::MAX);
+        let older_than_secs = clamp_interval_secs(older_than);
         let result = sqlx::query(sql!(
             "DELETE FROM kubernetes_pool_slots
              WHERE id IN (
@@ -2551,7 +2606,7 @@ impl WarmPoolStore {
     where
         for<'a> &'a mut C: Executor<'a>,
     {
-        let older_than_secs = i64::try_from(older_than.as_secs()).unwrap_or(i64::MAX);
+        let older_than_secs = clamp_interval_secs(older_than);
         let row = sqlx::query_scalar::<_, Uuid>(STALE_UNBOUND_CLAIMED_SLOT_BY_ID_FOR_UPDATE_SQL)
             .bind(slot_id)
             .bind(older_than_secs)

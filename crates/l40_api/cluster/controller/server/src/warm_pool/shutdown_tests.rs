@@ -620,6 +620,81 @@ async fn delete_slot_pod_fences_ready_slot_when_sigterm_finalize_grace_expires()
     assert_eq!(swept.deleted_stale_claimed_slots, 1);
     assert!(store.live_slot_ids(&[ready_slot.id]).await?.is_empty());
     assert_eq!(successor_deleted.load(Ordering::SeqCst), 2);
+
+    // A `409 Conflict` on a UID-preconditioned stale-claim pod DELETE must
+    // retain the fenced row while the pod still reports the same (or missing)
+    // UID, and finalize once the pod reports a replacement UID.
+    let conflict_pod = "space-sbx-ready-conflict-delete-g1";
+    let conflict_slot = seed_config_and_open_slot(
+        &db.pool,
+        &store,
+        0x73,
+        conflict_pod,
+        Some("worker-degraded"),
+    )
+    .await?;
+    sqlx::query(sql!(
+        "UPDATE kubernetes_pool_slots
+         SET state = 'claimed', claimed_at = NOW() - INTERVAL '10 minutes'
+         WHERE id = $1"
+    ))
+    .bind(conflict_slot.id)
+    .execute(&db.pool)
+    .await?;
+    let expected_path = format!("/api/v1/namespaces/space/pods/{conflict_pod}");
+    let expected_uid = conflict_slot.pod_uid.expect("ready slot records pod_uid");
+    let get_step = Arc::new(AtomicUsize::new(0));
+    let uid_preconditioned_deletes = Arc::new(AtomicUsize::new(0));
+    let (get_step_svc, deletes_svc) = (
+        Arc::clone(&get_step),
+        Arc::clone(&uid_preconditioned_deletes),
+    );
+    let conflict_kube = mock_kube_client(move |req: Request<KubeBody>| {
+        let (expected_path, expected_uid) = (expected_path.clone(), expected_uid.clone());
+        let (get_step, deletes) = (Arc::clone(&get_step_svc), Arc::clone(&deletes_svc));
+        async move {
+            match (req.method().clone(), req.uri().path()) {
+                (Method::DELETE, path) if path == expected_path => {
+                    let body = http_body_util::BodyExt::collect(req.into_body())
+                        .await?
+                        .to_bytes();
+                    let json: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+                    if json["preconditions"]["uid"].as_str() == Some(expected_uid.as_str()) {
+                        deletes.fetch_add(1, Ordering::SeqCst);
+                    }
+                    kubernetes_failure_response(StatusCode::CONFLICT, "Conflict")
+                }
+                (Method::GET, path) if path == expected_path => {
+                    let mut pod = Pod::default();
+                    pod.metadata.uid = match get_step.fetch_add(1, Ordering::SeqCst) {
+                        0 => Some(expected_uid),
+                        1 => None,
+                        _ => Some("uid-replacement".to_owned()),
+                    };
+                    kubernetes_json_response(StatusCode::OK, &pod)
+                }
+                (method, path) => Err(format!("unexpected K8s call: {method} {path}").into()),
+            }
+        }
+    });
+    let conflict_reconciler = shutdown_test_reconciler(
+        conflict_kube,
+        &db.pool,
+        store.clone(),
+        Duration::ZERO,
+        DEFAULT_RECONCILE_K8S_IO_TIMEOUT,
+        None,
+        CancellationToken::new(),
+    );
+    // Same UID, then a UID-less pod, retain the row; a replacement UID finalizes it.
+    for expected_deleted in [0, 0, 1] {
+        let swept = conflict_reconciler.delete_stale_claimed_slots().await?;
+        assert_eq!(swept.deleted_stale_claimed_slots, expected_deleted);
+        let gone = store.live_slot_ids(&[conflict_slot.id]).await?.is_empty();
+        assert_eq!(gone, expected_deleted == 1);
+    }
+    assert_eq!(get_step.load(Ordering::SeqCst), 3);
+    assert_eq!(uid_preconditioned_deletes.load(Ordering::SeqCst), 3);
     Ok(())
 }
 
@@ -721,7 +796,7 @@ async fn delete_slot_pod_fences_open_slot_on_timeout_or_unstructured_proxy_error
         );
         assert_eq!(
             store
-                .stale_unbound_claimed_slot_exists(slot.id, Duration::ZERO)
+                .fence_stale_unbound_claimed_slot_for_delete(slot.id, Duration::ZERO)
                 .await?,
             expect_fenced,
             "fenced slot must remain tracked as a stale unbound claim for sweep retry"

@@ -1469,6 +1469,13 @@ fn is_not_found_error(err: &TimedIoError<KubeError>) -> bool {
     matches!(err, TimedIoError::Operation(error) if is_not_found(error))
 }
 
+fn is_conflict_error(err: &TimedIoError<KubeError>) -> bool {
+    matches!(
+        err,
+        TimedIoError::Operation(KubeError::Api(response)) if response.code == 409
+    )
+}
+
 fn should_delete_unready_warming_pod(
     pod: &SandboxPodView,
     slot: &PoolSlot,
