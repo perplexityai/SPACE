@@ -491,17 +491,9 @@ async fn rollback_created_sandbox_fenced_restores_failed_on_error_or_cancellatio
     .execute(&pool)
     .await?;
     let mut lock_tx = pool.begin().await?;
-    let holder_pid: i32 = sqlx::query_scalar(sql!(
-        "SELECT pg_backend_pid() FROM sandbox_observed_states WHERE sandbox_id = $1 FOR UPDATE"
-    ))
-    .bind(sbx_post.as_uuid())
-    .fetch_one(&mut *lock_tx)
-    .await?;
-    {
-        let post_rollback =
-            controller.rollback_created_sandbox_fenced(&db_handle, sbx_post, post_fence);
-        tokio::pin!(post_rollback);
-        let wait_blocked = async {
+    let wait_blocked_pid = |holder_pid: i32| {
+        let pool = pool.clone();
+        async move {
             let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
             while !sqlx::query_scalar::<_, bool>(sql!(
                 "SELECT EXISTS (
@@ -519,9 +511,20 @@ async fn rollback_created_sandbox_fenced_restores_failed_on_error_or_cancellatio
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;
             }
             TestResult::Ok(())
-        };
+        }
+    };
+    let holder_pid: i32 = sqlx::query_scalar(sql!(
+        "SELECT pg_backend_pid() FROM sandbox_observed_states WHERE sandbox_id = $1 FOR UPDATE"
+    ))
+    .bind(sbx_post.as_uuid())
+    .fetch_one(&mut *lock_tx)
+    .await?;
+    {
+        let post_rollback =
+            controller.rollback_created_sandbox_fenced(&db_handle, sbx_post, post_fence);
+        tokio::pin!(post_rollback);
         tokio::select! {
-            res = wait_blocked => res?,
+            res = wait_blocked_pid(holder_pid) => res?,
             _ = &mut post_rollback => panic!("blocked post-teardown cleanup returned early"),
         }
     }
@@ -580,18 +583,26 @@ async fn rollback_created_sandbox_fenced_restores_failed_on_error_or_cancellatio
     assert!(rel_claim(&db_handle, sbx_def, def_fence, &slot).await && slot.is_empty());
     wait_for_lc(sbx_def, Some("failed")).await?;
 
-    // Once a pod DELETE is in flight, caller cancellation awaits the in-flight
-    // DELETE rather than restoring `failed`, retries past a transient tracking
-    // error, defers `cleanup_confirmed_rollback` even after node delete is
-    // admitted while a preflight `delete_sandbox` operation is `running`, and
-    // settles to `None` once that operation stops running.
+    // Live and cancelled callers both survive a transient post-pod-delete
+    // tracking error, report `true` if an explicit delete removes the row
+    // before confirmed preparation reclaims it, defer while a preflight
+    // `delete_sandbox` operation is `running`, and settle once it exits.
+    let (sbx_live, _, live_fence) = seed_k8s("creating", Some("sbx-live-pod")).await?;
+    let (sbx_gone, _, gone_fence) = seed_k8s("creating", Some("sbx-gone-pod")).await?;
     let (sbx_ret, _, ret_fence) = seed_k8s("creating", Some("sbx-ret-pod")).await?;
-    sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions SET pod_uid = 'uid-ret' WHERE sandbox_id = $1"
-    ))
-    .bind(sbx_ret.as_uuid())
-    .execute(&pool)
-    .await?;
+    for (id, uid) in [
+        (sbx_live, "uid-live"),
+        (sbx_gone, "uid-gone"),
+        (sbx_ret, "uid-ret"),
+    ] {
+        sqlx::query(sql!(
+            "UPDATE sandbox_k8s_executions SET pod_uid = $2 WHERE sandbox_id = $1"
+        ))
+        .bind(id.as_uuid())
+        .bind(uid)
+        .execute(&pool)
+        .await?;
+    }
     sqlx::query(sql!("CREATE SEQUENCE _retire_seq"))
         .execute(&pool)
         .await?;
@@ -600,9 +611,9 @@ async fn rollback_created_sandbox_fenced_restores_failed_on_error_or_cancellatio
          BEGIN
              IF OLD.active AND NOT NEW.active THEN
                  CASE nextval('_retire_seq')
-                     WHEN 1 THEN
+                     WHEN 1, 3 THEN
                          RAISE EXCEPTION 'injected post-pod-delete tracking failure';
-                     WHEN 2 THEN
+                     WHEN 4 THEN
                          INSERT INTO public_operations (operation_id, org_id, kind, target_type, target_id, state)
                          SELECT '01950000-0000-7000-8000-000000000099'::uuid, org_id, 'delete_sandbox', 'sandbox', OLD.sandbox_id::text, 'running'
                          FROM sandboxes WHERE id = OLD.sandbox_id;
@@ -621,34 +632,48 @@ async fn rollback_created_sandbox_fenced_restores_failed_on_error_or_cancellatio
     ))
     .execute(&pool)
     .await?;
-    use std::sync::{Arc, atomic::AtomicBool};
+    use std::sync::{Arc, Mutex};
     let (del_entered, del_release) = (
         Arc::new(tokio::sync::Notify::new()),
         Arc::new(tokio::sync::Notify::new()),
     );
     let (del_entered_k, del_release_k) = (Arc::clone(&del_entered), Arc::clone(&del_release));
-    let pod_deleted = Arc::new(AtomicBool::new(false));
+    let deleted_pods = Arc::new(Mutex::new(std::collections::HashSet::<String>::new()));
     let (ret_client, _) = scripted_kube_client_async(move |req| {
-        let (entered, release, pod_deleted) = (
+        let (entered, release, deleted_pods) = (
             Arc::clone(&del_entered_k),
             Arc::clone(&del_release_k),
-            Arc::clone(&pod_deleted),
+            Arc::clone(&deleted_pods),
         );
         async move {
             use hyper::http::{Method, StatusCode};
-            use std::sync::atomic::Ordering::SeqCst;
-            match req.method {
-                Method::GET if !pod_deleted.load(SeqCst) => KubeReply::Json(
-                    StatusCode::OK,
-                    serde_json::json!({
-                        "apiVersion": "v1",
-                        "kind": "Pod",
-                        "metadata": { "name": "sbx-ret-pod", "namespace": "space", "uid": "uid-ret" }
-                    }),
-                ),
-                Method::DELETE if !pod_deleted.swap(true, SeqCst) => {
-                    entered.notify_one();
-                    release.notified().await;
+            let pod = [
+                ("sbx-live-pod", "uid-live"),
+                ("sbx-gone-pod", "uid-gone"),
+                ("sbx-ret-pod", "uid-ret"),
+            ]
+            .into_iter()
+            .find(|(name, _)| req.path.ends_with(name));
+            match (req.method, pod) {
+                (Method::GET, Some((name, uid)))
+                    if !deleted_pods.lock().unwrap().contains(name) =>
+                {
+                    KubeReply::Json(
+                        StatusCode::OK,
+                        serde_json::json!({
+                            "apiVersion": "v1",
+                            "kind": "Pod",
+                            "metadata": { "name": name, "namespace": "space", "uid": uid }
+                        }),
+                    )
+                }
+                (Method::DELETE, Some((name, _)))
+                    if deleted_pods.lock().unwrap().insert(name.into()) =>
+                {
+                    if name != "sbx-live-pod" {
+                        entered.notify_one();
+                        release.notified().await;
+                    }
                     kube_status(StatusCode::OK, "Success")
                 }
                 _ => kube_status(StatusCode::NOT_FOUND, "NotFound"),
@@ -659,6 +684,29 @@ async fn rollback_created_sandbox_fenced_restores_failed_on_error_or_cancellatio
         pool.clone(),
         ret_client,
     )));
+    assert!(
+        ret_controller
+            .rollback_created_sandbox_fenced(&db_handle, sbx_live, live_fence)
+            .await
+    );
+    assert!(get_sbx(&db_handle, sbx_live).await?.is_none());
+
+    {
+        let gone_rb =
+            ret_controller.rollback_created_sandbox_fenced(&db_handle, sbx_gone, gone_fence);
+        tokio::pin!(gone_rb);
+        tokio::select! {
+            () = del_entered.notified() => {}
+            _ = &mut gone_rb => panic!("sbx_gone DELETE returned early"),
+        }
+        sqlx::query(sql!("DELETE FROM sandboxes WHERE id = $1"))
+            .bind(sbx_gone.as_uuid())
+            .execute(&pool)
+            .await?;
+        del_release.notify_one();
+        assert!(gone_rb.await);
+    }
+
     {
         let rollback =
             ret_controller.rollback_created_sandbox_fenced(&db_handle, sbx_ret, ret_fence);
@@ -668,7 +716,9 @@ async fn rollback_created_sandbox_fenced_restores_failed_on_error_or_cancellatio
             _ = &mut rollback => panic!("in-flight DELETE returned early"),
         }
     }
-    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
     assert_eq!(
         get_sbx(&db_handle, sbx_ret)
             .await?
@@ -692,9 +742,19 @@ async fn rollback_created_sandbox_fenced_restores_failed_on_error_or_cancellatio
             tokio::time::Instant::now() < op_deadline,
             "injected delete_sandbox not inserted"
         );
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     }
-    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    for _ in 0..2 {
+        let mut hold_tx = pool.begin().await?;
+        let hold_pid: i32 = sqlx::query_scalar(sql!(
+            "SELECT pg_backend_pid() FROM sandboxes WHERE id = $1 FOR SHARE"
+        ))
+        .bind(sbx_ret.as_uuid())
+        .fetch_one(&mut *hold_tx)
+        .await?;
+        wait_blocked_pid(hold_pid).await?;
+        hold_tx.rollback().await?;
+    }
     assert_eq!(
         get_sbx(&db_handle, sbx_ret)
             .await?

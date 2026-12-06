@@ -49,6 +49,9 @@ pub struct CreateRollbackDeleteClaim {
 pub enum RestoreRollbackClaimOutcome {
     /// The claim owned `deleting` and restored the row to `failed`.
     Restored,
+    /// `allow_restore` was `false`, and the claim still owns `deleting` with no
+    /// running `delete_sandbox` blocker.
+    StillClaimed,
     /// The row is gone, moved off `deleting`, or belongs to a newer claim.
     Superseded,
     /// A running `delete_sandbox` operation may still be executing on an older
@@ -170,7 +173,11 @@ impl CreateRollbackClaimSlot {
     }
 
     pub fn clear(&self) {
-        *self.0.lock().unwrap_or_else(|p| p.into_inner()) = ClaimSlotState::default();
+        let mut state = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        *state = ClaimSlotState {
+            cancelled: state.cancelled,
+            ..Default::default()
+        };
     }
 }
 
@@ -655,8 +662,9 @@ where
 /// (waiting out any unacknowledged in-flight claim commit or abort). When
 /// `allow_restore` is `true`, restores `lifecycle` from `deleting` to `failed`
 /// only when `claim` committed, `fence` still matches, and no newer explicit
-/// delete or successor execution took ownership; when `false`, only reports
-/// [`RestoreRollbackClaimOutcome::DeferredByRunningDelete`] vs
+/// delete or successor execution took ownership; when `false`, reports
+/// [`RestoreRollbackClaimOutcome::StillClaimed`],
+/// [`RestoreRollbackClaimOutcome::DeferredByRunningDelete`], or
 /// [`RestoreRollbackClaimOutcome::Superseded`].
 ///
 /// The caller must pass its open transaction.
@@ -677,7 +685,7 @@ where
     {
         return Ok(RestoreRollbackClaimOutcome::Superseded);
     }
-    let (restored, deferred) = sqlx::query_as::<_, (bool, bool)>(sql!(
+    let (restored, can_restore, deferred) = sqlx::query_as::<_, (bool, bool, bool)>(sql!(
         "WITH target AS (
              SELECT s.id,
                     (s.xmin::text = $5 OR NOT EXISTS (
@@ -687,7 +695,8 @@ where
                            AND op.kind = 'delete_sandbox' AND op.state = 'running'
                     )) AS can_restore
                FROM sandboxes s
-              WHERE s.id = $1 AND s.created_at = $2 AND s.lifecycle = 'deleting'
+              WHERE s.id = $1 AND s.created_at = $2
+                AND s.restore_lease_token IS NULL AND s.lifecycle = 'deleting'
                 AND ($6::uuid IS NULL OR s.active_node_id IS NULL OR s.active_node_id = $6)
                 AND (COALESCE(pg_xact_status($3::xid8) = 'committed', TRUE)
                      OR $3::xid8 = pg_current_xact_id_if_assigned())
@@ -708,6 +717,7 @@ where
              RETURNING s.id
          )
          SELECT EXISTS (SELECT 1 FROM updated),
+                EXISTS (SELECT 1 FROM target WHERE can_restore),
                 EXISTS (SELECT 1 FROM target WHERE NOT can_restore)"
     ))
     .bind(sandbox_id.as_uuid())
@@ -721,10 +731,11 @@ where
     .bind(allow_restore)
     .fetch_one(tx.into_sqlx())
     .await?;
-    Ok(match (restored, deferred) {
-        (true, _) => RestoreRollbackClaimOutcome::Restored,
-        (false, true) => RestoreRollbackClaimOutcome::DeferredByRunningDelete,
-        (false, false) => RestoreRollbackClaimOutcome::Superseded,
+    Ok(match (restored, can_restore, deferred) {
+        (true, _, _) => RestoreRollbackClaimOutcome::Restored,
+        (false, true, _) => RestoreRollbackClaimOutcome::StillClaimed,
+        (false, false, true) => RestoreRollbackClaimOutcome::DeferredByRunningDelete,
+        (false, false, false) => RestoreRollbackClaimOutcome::Superseded,
     })
 }
 

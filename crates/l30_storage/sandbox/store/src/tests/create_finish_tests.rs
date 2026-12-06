@@ -515,7 +515,14 @@ async fn create_rollback_claim_and_owned_delete_guard_witnesses_and_aborted_xact
             TestResult::Ok(())
         };
 
-    use create::RestoreRollbackClaimOutcome::{DeferredByRunningDelete, Restored, Superseded};
+    use create::RestoreRollbackClaimOutcome::{
+        DeferredByRunningDelete, Restored, StillClaimed, Superseded,
+    };
+    let slot = create::CreateRollbackClaimSlot::new();
+    slot.confirm(aborted_claim);
+    assert!(slot.cancel_if_undispatched());
+    slot.clear();
+    assert!(slot.is_empty() && slot.is_cancelled());
     assert_claim_rejected(race_id, race_fence, aborted_claim, Superseded).await?;
 
     let (committed_uuid, committed_id) = seed_sbx(pool, "creating").await?;
@@ -642,6 +649,20 @@ async fn create_rollback_claim_and_owned_delete_guard_witnesses_and_aborted_xact
     .await?;
 
     set_op_state("failed").await?;
+    let mut inspect_tx = pool.begin().await?;
+    assert_eq!(
+        create::restore_failed_create_from_deleting(
+            &mut *inspect_tx,
+            committed_id,
+            committed_fence,
+            legacy_claim,
+            false,
+            false,
+        )
+        .await?,
+        StillClaimed
+    );
+    inspect_tx.commit().await?;
     assert_eq!(
         restore_in_tx(committed_id, committed_fence, legacy_claim).await?,
         Restored

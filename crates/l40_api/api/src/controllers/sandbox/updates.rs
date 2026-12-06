@@ -911,6 +911,7 @@ impl super::lifecycle_controller::LifecycleController {
 
         enum ConfirmedCleanup {
             Done(bool),
+            Retry,
             Deferred,
         }
 
@@ -923,24 +924,27 @@ impl super::lifecycle_controller::LifecycleController {
             fence: Option<CreateRollbackFence>,
             claimed: &CreateRollbackClaimSlot,
         ) -> Result<ConfirmedCleanup, CleanupErr> {
-            let prepared = match fence {
+            use crate::controllers::substrate::ConfirmedRollbackPrep;
+            let prep = match fence {
                 Some(f) => {
                     substrate
                         .prepare_confirmed_create_rollback(db, sandbox_id, f, claimed)
                         .await?
                 }
-                None => true,
+                None => ConfirmedRollbackPrep::Prepared,
             };
             let claim = claimed.confirmed().or_else(|| claimed.candidates().next());
             let cleanup_refs = sandbox_reconcile_cleanup_refs(sandbox_id);
             let mut tx = db.begin().await?;
-            let deleted = match (fence, prepared) {
-                (_, false) => false,
-                (None, true) => {
+            let deleted = match (fence, prep) {
+                (_, ConfirmedRollbackPrep::ClaimNotMatched | ConfirmedRollbackPrep::Superseded) => {
+                    false
+                }
+                (None, ConfirmedRollbackPrep::Prepared) => {
                     c::delete_failed_create(&mut tx, sandbox_id).await?;
                     true
                 }
-                (Some(f), true) => {
+                (Some(f), ConfirmedRollbackPrep::Prepared) => {
                     if pplx_space_sandbox_store::row_locks::lock_lifecycle(&mut tx, sandbox_id)
                         .await?
                         .is_none()
@@ -965,24 +969,29 @@ impl super::lifecycle_controller::LifecycleController {
                 tx.commit().await?;
                 return Ok(ConfirmedCleanup::Done(true));
             }
-            let allow_restore = !claimed.is_node_delete_admitted();
-            if let (Some(f), Some(claim)) = (fence, claim)
-                && c::restore_failed_create_from_deleting(
+            if prep != ConfirmedRollbackPrep::Superseded
+                && let (Some(f), Some(claim)) = (fence, claim)
+            {
+                let allow_restore = !claimed.is_node_delete_admitted();
+                match c::restore_failed_create_from_deleting(
                     &mut tx,
                     sandbox_id,
                     f,
                     claim,
-                    allow_restore,
+                    prep == ConfirmedRollbackPrep::Prepared || allow_restore,
                     allow_restore,
                 )
                 .await?
-                    == c::RestoreRollbackClaimOutcome::DeferredByRunningDelete
-            {
-                return Ok(ConfirmedCleanup::Deferred);
-            }
-            if !prepared {
-                tx.commit().await?;
-                return Ok(ConfirmedCleanup::Done(false));
+                {
+                    c::RestoreRollbackClaimOutcome::DeferredByRunningDelete => {
+                        return Ok(ConfirmedCleanup::Deferred);
+                    }
+                    c::RestoreRollbackClaimOutcome::StillClaimed => {
+                        return Ok(ConfirmedCleanup::Retry);
+                    }
+                    c::RestoreRollbackClaimOutcome::Restored
+                    | c::RestoreRollbackClaimOutcome::Superseded => {}
+                }
             }
             let row_gone = pplx_space_sandbox_store::get(&mut tx, sandbox_id)
                 .await?
@@ -1025,6 +1034,7 @@ impl super::lifecycle_controller::LifecycleController {
                         }
                         return;
                     }
+                    Ok(ConfirmedCleanup::Retry) => last_err = None,
                     Ok(ConfirmedCleanup::Deferred) => {
                         last_err = None;
                         if let Some(tx) = done_tx.take() {
