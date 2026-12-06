@@ -214,7 +214,7 @@ locals {
         }
         subnet_ids           = local.private_subnet_ids
         taints               = var.builders_taints
-        user_data_template   = "bootstrap.sh.tftpl"
+        user_data_template   = local.builders_ami_id == null ? null : "bootstrap.sh.tftpl"
         user_data_extra_vars = {}
       }
       general = {
@@ -245,7 +245,7 @@ locals {
         }
         subnet_ids           = local.private_subnet_ids
         taints               = var.general_taints
-        user_data_template   = "bootstrap.sh.tftpl"
+        user_data_template   = "managed-ami-user-data.tftpl"
         user_data_extra_vars = {}
       }
     },
@@ -286,7 +286,7 @@ locals {
           key    = "space.pplx.net/dedicated"
           value  = "cred-authority"
         }]
-        user_data_template   = "bootstrap.sh.tftpl"
+        user_data_template   = null
         user_data_extra_vars = {}
       }
     } : {},
@@ -355,6 +355,6 @@ locals {
         },
         local.core_pool_definitions[name].user_data_extra_vars,
       )
-    ) if pool.ami_id != null
+    ) if local.core_pool_definitions[name].user_data_template != null
   }
 }
