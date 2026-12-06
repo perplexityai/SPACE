@@ -199,6 +199,57 @@ pub(super) enum PodFenceCheck {
 }
 
 impl KubernetesSubstrate {
+    /// Verify and lock the active Kubernetes execution inside `tx`, returning
+    /// the [`RetireFence`] when `fence` still owns it.
+    pub async fn lock_owned_create_rollback_teardown_in(
+        &self,
+        tx: &mut pplx_space_postgres_pool::Tx<'_>,
+        sandbox_id: SandboxId,
+        fence: pplx_space_sandbox_store::create::CreateRollbackFence,
+    ) -> Result<Option<RetireFence>, SubstrateError> {
+        let Some(active_opt) = self
+            .store
+            .lock_owned_create_rollback_execution_in(tx, sandbox_id, fence)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let retire_fence = match active_opt {
+            None => RetireFence::NoExecution,
+            Some(active) => {
+                let Ok(pod_name) = PodName::parse(&active.pod_name) else {
+                    return Ok(None);
+                };
+                let mut pod_fence =
+                    PodIdentityFence::new(pod_name).with_generation(active.generation);
+                pod_fence.pod_uid = active.pod_uid.clone();
+                pod_fence.activation_attempt_id = active.activation_attempt_id;
+                pod_fence.recorded = RecordedExecution::Read {
+                    pod_uid: active.pod_uid,
+                    route_activation_id: active.route_activation_id,
+                };
+                RetireFence::Pod(pod_fence)
+            }
+        };
+        Ok(Some(retire_fence))
+    }
+
+    /// Execute one delete-mode teardown pass against `retire_fence`.
+    pub async fn teardown_create_rollback_execution(
+        &self,
+        sandbox_id: SandboxId,
+        retire_fence: &RetireFence,
+        claim_slot: Option<&pplx_space_sandbox_store::create::CreateRollbackClaimSlot>,
+    ) -> Result<RetireExecutionOutcome, SubstrateError> {
+        self.teardown_execution_via_with_claim(
+            sandbox_id,
+            ExecutionTeardown::Delete,
+            retire_fence,
+            RetireStopRoute::Execution,
+            claim_slot,
+        )
+        .await
+    }
     /// Delete-mode teardown for a sandbox the caller observed with no active
     /// execution, refusing if one exists by the time it runs.
     ///
@@ -584,6 +635,18 @@ impl KubernetesSubstrate {
         fence: &RetireFence,
         stop_route: RetireStopRoute,
     ) -> Result<RetireExecutionOutcome, SubstrateError> {
+        self.teardown_execution_via_with_claim(sandbox_id, mode, fence, stop_route, None)
+            .await
+    }
+
+    async fn teardown_execution_via_with_claim(
+        &self,
+        sandbox_id: SandboxId,
+        mode: ExecutionTeardown,
+        fence: &RetireFence,
+        stop_route: RetireStopRoute,
+        claim_slot: Option<&pplx_space_sandbox_store::create::CreateRollbackClaimSlot>,
+    ) -> Result<RetireExecutionOutcome, SubstrateError> {
         let sandbox_uuid = sandbox_id;
         let pod_fence = match fence {
             RetireFence::Unobserved => None,
@@ -593,7 +656,9 @@ impl KubernetesSubstrate {
                 // Not the in-VM stop, and not the tracked-pod sweep — both act
                 // on objects this caller never saw, and the pod list would
                 // include a successor's.
-                return self.retire_with_no_active_execution(sandbox_id, mode).await;
+                return self
+                    .retire_with_no_active_execution(sandbox_id, mode, claim_slot)
+                    .await;
             }
             RetireFence::Pod(pod_fence) => Some(pod_fence),
         };
@@ -603,7 +668,9 @@ impl KubernetesSubstrate {
                 .await?
             {
                 PodFenceCheck::AlreadyRetired => {
-                    return self.retire_with_no_active_execution(sandbox_id, mode).await;
+                    return self
+                        .retire_with_no_active_execution(sandbox_id, mode, claim_slot)
+                        .await;
                 }
                 PodFenceCheck::Mismatch(mismatch) => {
                     return Ok(self.refuse_fenced_teardown(
@@ -742,6 +809,7 @@ impl KubernetesSubstrate {
                     }
                 }
                 if mode.sends_sandbox_delete() {
+                    Self::admit_rollback_dispatch(claim_slot)?;
                     let node_delete_wait = self.budgets.teardown_node_delete_wait;
                     let node_delete = tokio::time::timeout(
                         node_delete_wait,
@@ -763,6 +831,9 @@ impl KubernetesSubstrate {
                     if let Some(error) = error {
                         match classify_sandbox_delete_rpc_error(&error) {
                             SandboxDeleteRpcErrorDisposition::DeferTeardown => {
+                                if let Some(slot) = claim_slot {
+                                    slot.clear_unconfirmed_dispatch();
+                                }
                                 return Err(SubstrateError::SuspendInFlight {
                                     message: format!(
                                         "sandbox {sandbox_id} node-local delete deferred while suspend publication is pending: {error}"
@@ -770,6 +841,9 @@ impl KubernetesSubstrate {
                                 });
                             }
                             SandboxDeleteRpcErrorDisposition::RetainedFilesystemOnlyCopy => {
+                                if let Some(slot) = claim_slot {
+                                    slot.clear_unconfirmed_dispatch();
+                                }
                                 return Err(SubstrateError::RetainedFilesystemOnlyCopy {
                                     message: format!(
                                         "sandbox {sandbox_id} node-local delete refused because the retained filesystem may be the only copy: {error}"
@@ -781,6 +855,9 @@ impl KubernetesSubstrate {
                                 // Conversely, a transport or storage error is
                                 // not evidence that admission ever happened.
                                 if !node_delete_admitted(&mut client, sandbox_id).await {
+                                    if let Some(slot) = claim_slot {
+                                        slot.clear_unconfirmed_dispatch();
+                                    }
                                     return Err(SubstrateError::NodeDeleteNotAdmitted {
                                         message: format!(
                                             "sandbox {sandbox_id} node-local delete admission is unconfirmed; keeping execution tracked for retry: {error}"
@@ -794,6 +871,10 @@ impl KubernetesSubstrate {
                                 );
                             }
                         }
+                    }
+                    progress = TeardownProgress::RuntimeStopped;
+                    if let Some(slot) = claim_slot {
+                        slot.mark_node_delete_admitted();
                     }
                 }
             } else if let Err(cause) = worker {
@@ -860,6 +941,7 @@ impl KubernetesSubstrate {
                 ));
             }
             if let Some(pod_uid) = fenced.verified_pod_uid.as_ref() {
+                Self::admit_rollback_dispatch(claim_slot)?;
                 match delete_sandbox_pod_fenced(
                     &self.k8s,
                     &fence.pod_name,
@@ -874,12 +956,17 @@ impl KubernetesSubstrate {
                     // a refusal from here on must not report otherwise. Never
                     // downgrades a stop that already ran.
                     FencedPodDeleteOutcome::Deleted => {
-                        if progress == TeardownProgress::NothingMutated {
+                        if mode.sends_sandbox_delete()
+                            || progress == TeardownProgress::NothingMutated
+                        {
                             progress = TeardownProgress::PodDeleted;
                         }
                     }
                     FencedPodDeleteOutcome::NotFound => {}
                     FencedPodDeleteOutcome::PreconditionFailed => {
+                        if let Some(slot) = claim_slot {
+                            slot.clear_unconfirmed_dispatch();
+                        }
                         return Ok(self.refuse_fenced_teardown(
                             sandbox_id,
                             fence,
@@ -889,6 +976,9 @@ impl KubernetesSubstrate {
                         ));
                     }
                 }
+            }
+            if let Some(slot) = claim_slot {
+                slot.mark_teardown_confirmed();
             }
             // Strictly-older generations are provably not the successor, and
             // nothing else reliably collects them once this sandbox leaves the
@@ -1000,6 +1090,17 @@ impl KubernetesSubstrate {
         }
     }
 
+    fn admit_rollback_dispatch(
+        claim_slot: Option<&pplx_space_sandbox_store::create::CreateRollbackClaimSlot>,
+    ) -> Result<(), SubstrateError> {
+        if claim_slot.is_some_and(|slot| !slot.try_mark_destructive_dispatched()) {
+            return Err(SubstrateError::Failed {
+                message: "create rollback cancelled".to_string(),
+            });
+        }
+        Ok(())
+    }
+
     /// Finish a teardown that found no active execution.
     ///
     /// Both ways of arriving here — a caller that observed no execution, and a
@@ -1018,6 +1119,7 @@ impl KubernetesSubstrate {
         &self,
         sandbox_id: SandboxId,
         mode: ExecutionTeardown,
+        claim_slot: Option<&pplx_space_sandbox_store::create::CreateRollbackClaimSlot>,
     ) -> Result<RetireExecutionOutcome, SubstrateError> {
         // Pods first, tracking second. The rows naming these pods are what a
         // later attempt would read to find them again, so clearing tracking
@@ -1028,7 +1130,11 @@ impl KubernetesSubstrate {
         // execution appears while this runs.
         let inactive = self.store.inactive_execution_pod_names(sandbox_id).await?;
         if !inactive.is_empty() {
+            Self::admit_rollback_dispatch(claim_slot)?;
             self.delete_tracked_pods(inactive).await?;
+        }
+        if let Some(slot) = claim_slot {
+            slot.mark_teardown_confirmed();
         }
         // Then the placement state the sandbox is left holding. The clear
         // re-proves the absence inside its own lock, so an execution created

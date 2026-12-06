@@ -27,7 +27,7 @@ impl K8sStore {
             .begin()
             .await
             .db_context("failed to start activation execution transaction")?;
-        if !Self::lock_sandbox_for_execution_mutation_in(&mut tx, sandbox_uuid).await? {
+        if !Self::lock_sandbox_not_deleting_in(&mut tx, sandbox_uuid).await? {
             return Err(SubstrateError::NotFound {
                 message: format!("sandbox not found: {sandbox_id}"),
             });
@@ -58,7 +58,7 @@ impl K8sStore {
             .begin()
             .await
             .db_context("failed to start activation-attempt transaction")?;
-        if !Self::lock_sandbox_for_execution_mutation_in(&mut tx, sandbox_id).await? {
+        if !Self::lock_sandbox_not_deleting_in(&mut tx, sandbox_id).await? {
             return Err(SubstrateError::NotFound {
                 message: format!("sandbox not found: {sandbox_id}"),
             });

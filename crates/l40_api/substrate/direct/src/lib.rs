@@ -26,9 +26,15 @@
 //!   looked up, including by `probe_runtime_client`. A cross-node restore
 //!   deletes the source copy only when it reads a record there whose
 //!   lifecycle is outside the live set (`lifecycle_holds_live_runtime`); it
-//!   keeps a live, undecodable or unreadable record. Delete reaches the active node, else that target node; with neither
-//!   it returns `Unavailable` and the caller removes the row without
-//!   node-local teardown.
+//!   keeps a live, undecodable or unreadable record. Delete reaches the active
+//!   node, else that target node, clearing the stored route identity on success
+//!   or `NotFound` (which surfaces as [`SubstrateError::NotFound`]); with
+//!   neither it returns `Unavailable` and the caller removes the row without
+//!   node-local teardown. Fenced create-rollback teardown
+//!   ([`DirectSubstrate::delete_created_execution`]) claims `deleting` under
+//!   the create's row, provenance, and route-identity witnesses, and
+//!   route-generation reservation refuses `deleting` once provenance or a route
+//!   identity exists.
 //! - The post-action stamps (`action_stamp` in `pplx-space-sandbox-store`)
 //!   refuse `deleting`, `stopping`, `suspending`, `failed`, `quarantined` and
 //!   the tombstones for every action. A resume, pause or suspend stamp, and
@@ -374,6 +380,10 @@ fn direct_delete_error(sandbox_id: SandboxId, error: tonic::Status) -> Substrate
                 "sandbox {sandbox_id} direct node-local delete deferred while suspend publication is pending: {error}"
             ),
         }
+    } else if error.code() == tonic::Code::NotFound {
+        SubstrateError::NotFound {
+            message: format!("node-api delete error: {error}"),
+        }
     } else {
         SubstrateError::Failed {
             message: format!("node-api delete error: {error}"),
@@ -430,7 +440,10 @@ fn pull_on_create_allowed(content_hash: Option<&str>, boot_mode: CreateBootMode)
 fn is_idempotent_pool_rollback_delete(error: &tonic::Status) -> bool {
     error.code() == Code::NotFound
         || (error.code() == Code::FailedPrecondition
-            && error.message().to_ascii_lowercase().contains("deleting"))
+            && error
+                .message()
+                .to_ascii_lowercase()
+                .contains(SandboxLifecycle::Deleting.as_str()))
 }
 
 fn should_try_next_worker_candidate(error: &tonic::Status) -> bool {
@@ -619,6 +632,24 @@ fn receipt_execution_generation(identity: Option<&SandboxRouteIdentity>) -> u64 
     identity
         .and_then(|identity| u64::try_from(identity.execution_generation().get()).ok())
         .unwrap_or(LEGACY_DIRECT_EXECUTION_GENERATION)
+}
+
+fn direct_lease_completion(
+    confirmed: Option<&SandboxRouteIdentity>,
+    reserved: Option<&pplx_space_sbx_mgr_client::proto::SpaceApiRouteIdentity>,
+) -> Option<pplx_space_substrate::ActivationLeaseCompletion> {
+    if let Some(identity) = confirmed {
+        return Some(pplx_space_substrate::ActivationLeaseCompletion {
+            generation: identity.execution_generation().get(),
+            attempt_id: identity.activation_attempt_id(),
+        });
+    }
+    let reserved = reserved?;
+    let attempt_uuid = Uuid::parse_str(reserved.activation_attempt_id.as_deref()?).ok()?;
+    Some(pplx_space_substrate::ActivationLeaseCompletion {
+        generation: reserved.execution_generation?,
+        attempt_id: SandboxActivationAttemptId::from_uuid(attempt_uuid),
+    })
 }
 
 fn direct_restore_start_request(
@@ -1525,9 +1556,9 @@ impl DirectSubstrate {
         sandbox_id: SandboxId,
         target_node_id: NodeId,
     ) -> Result<pplx_space_sbx_mgr_client::proto::SpaceApiRouteIdentity, SubstrateError> {
-        self.recover_direct_route_provenance(sandbox_id).await?;
+        let had_provenance = self.recover_direct_route_provenance(sandbox_id).await?;
         let reserved = self
-            .advance_direct_activation_route_generation(sandbox_id)
+            .advance_direct_activation_route_generation(sandbox_id, had_provenance)
             .await?;
         let (route_generation, execution_generation) =
             reserved.ok_or_else(|| SubstrateError::Failed {
@@ -1575,13 +1606,65 @@ impl DirectSubstrate {
         Ok(())
     }
 
+    /// Whether `sandbox_id`'s Direct route provenance and active route identity
+    /// in `tx` still belong to `fence` (`None` when a successor generation or
+    /// attempt has taken over).
+    pub async fn verify_create_rollback_execution_in(
+        &self,
+        tx: &mut Tx<'_>,
+        sandbox_id: SandboxId,
+        fence: pplx_space_sandbox_store::create::CreateRollbackFence,
+    ) -> Result<Option<()>, SubstrateError> {
+        let provenance_generation =
+            route_provenance::last_execution_generation(&mut *tx, sandbox_id)
+                .await
+                .db_context("failed to inspect direct route provenance for create rollback")?;
+        let route_row = route_identities::get(&mut *tx, sandbox_id)
+            .await
+            .db_context("failed to inspect direct route identity for create rollback")?;
+        let generation_matches = fence.execution_generation.is_none_or(|expected| {
+            provenance_generation.is_none_or(|actual| actual == expected)
+                && route_row
+                    .as_ref()
+                    .is_none_or(|row| row.execution_generation <= expected)
+        });
+        let attempt_matches = fence.activation_attempt_id.is_none_or(|expected| {
+            route_row.as_ref().is_none_or(|row| {
+                fence
+                    .execution_generation
+                    .is_some_and(|g| row.execution_generation < g)
+                    || row.activation_attempt_id == expected.as_uuid()
+            })
+        });
+        Ok((generation_matches && attempt_matches).then_some(()))
+    }
+
     async fn advance_direct_activation_route_generation(
         &self,
         sandbox_id: SandboxId,
+        had_provenance: bool,
     ) -> Result<Option<(i64, i64)>, SubstrateError> {
-        let reserved = route_provenance::advance_generations(&self.pool, sandbox_id)
+        use pplx_space_sandbox_store::row_locks::lock_lifecycle_no_key_update;
+        let err = direct_route_generation_reservation_error;
+        let mut tx = self.pool.begin().await.map_err(err)?;
+        let lifecycle = lock_lifecycle_no_key_update(&mut tx, sandbox_id)
             .await
-            .map_err(direct_route_generation_reservation_error)?;
+            .map_err(err)?;
+        if lifecycle.as_deref() == Some(SandboxLifecycle::Deleting.as_str())
+            && (had_provenance
+                || route_identities::get(&mut tx, sandbox_id)
+                    .await
+                    .map_err(err)?
+                    .is_some())
+        {
+            return Err(SubstrateError::Conflict {
+                message: format!("sandbox {sandbox_id} is deleting"),
+            });
+        }
+        let reserved = route_provenance::advance_generations(&mut tx, sandbox_id)
+            .await
+            .map_err(err)?;
+        tx.commit().await.map_err(err)?;
         Ok(reserved.map(|reserved| {
             (
                 reserved.last_route_generation,
@@ -1593,21 +1676,37 @@ impl DirectSubstrate {
     async fn recover_direct_route_provenance(
         &self,
         sandbox_id: SandboxId,
-    ) -> Result<(), SubstrateError> {
+    ) -> Result<bool, SubstrateError> {
         let mut transaction = self
             .pool
             .begin()
             .await
             .db_context("failed to begin direct route provenance recovery")?;
+        let lifecycle = pplx_space_sandbox_store::row_locks::lock_lifecycle_no_key_update(
+            &mut transaction,
+            sandbox_id,
+        )
+        .await
+        .map_err(direct_route_generation_reservation_error)?;
         let active_receipt_retained = self
             .retain_active_direct_route_provenance(&mut transaction, sandbox_id)
             .await?;
+        let had_provenance = active_receipt_retained
+            || route_provenance::last_execution_generation(&mut transaction, sandbox_id)
+                .await
+                .db_context("failed to inspect direct route provenance")?
+                .is_some();
+        if had_provenance && lifecycle.as_deref() == Some(SandboxLifecycle::Deleting.as_str()) {
+            return Err(SubstrateError::Conflict {
+                message: format!("sandbox {sandbox_id} is deleting"),
+            });
+        }
         transaction
             .commit()
             .await
             .db_context("failed to commit active direct route provenance")?;
         if active_receipt_retained {
-            return Ok(());
+            return Ok(true);
         }
 
         if let Some(source_node) = self.direct_provenance_source_node(sandbox_id).await?
@@ -1625,7 +1724,7 @@ impl DirectSubstrate {
             .db_context_with(|| {
                 format!("failed to recover direct route provenance for sandbox {sandbox_id}")
             })?;
-            return Ok(());
+            return Ok(had_provenance);
         }
 
         // Historical Direct activations before this allocator all used
@@ -1635,7 +1734,7 @@ impl DirectSubstrate {
         route_provenance::initialize(&self.pool, sandbox_id)
             .await
             .map_err(direct_route_generation_reservation_error)?;
-        Ok(())
+        Ok(had_provenance)
     }
 
     async fn load_direct_route_provenance_from_node(
@@ -1788,17 +1887,13 @@ impl DirectSubstrate {
                 %delete_error,
                 "best-effort sandbox delete RPC failed after create receipt persistence failure"
             );
-            // The node `Create`/`Start` already succeeded and the compensating
-            // delete did not, so the sandbox is live on the worker. A retryable
-            // answer would have the caller re-create under a fresh
-            // `SandboxId`, leaving this one running and unreachable — so the
-            // contention disposition is dropped here rather than at each
-            // statement inside `persist_route_identity_receipt`.
-            //
-            // Only on this arm: when the delete succeeds — or reports the
-            // sandbox already gone or already being deleted — nothing is left
-            // behind and retrying is exactly right, which is why the
-            // disposition survives the cleanup path below.
+            let _ =
+                pplx_space_sandbox_store::create::record_created_placement_if_unplaced_creating(
+                    &self.pool,
+                    sandbox_id,
+                    expected_node_id,
+                )
+                .await;
             return Err(error.demoted_after_side_effect());
         }
         Err(error)
@@ -1820,11 +1915,41 @@ impl DirectSubstrate {
         &self,
         sandbox_id: SandboxId,
     ) -> Result<(), SubstrateError> {
+        self.clear_direct_route_identity_up_to(sandbox_id, None)
+            .await
+            .map(|_| ())
+    }
+
+    async fn clear_direct_route_identity_up_to(
+        &self,
+        sandbox_id: SandboxId,
+        max_generation: Option<i64>,
+    ) -> Result<bool, SubstrateError> {
         let mut transaction = self
             .pool
             .begin()
             .await
             .db_context("failed to begin direct route identity clear")?;
+        if let Some(max_gen) = max_generation {
+            if pplx_space_sandbox_store::row_locks::lock_lifecycle(&mut transaction, sandbox_id)
+                .await
+                .db_context("failed to lock sandbox lifecycle before direct route identity clear")?
+                .is_none()
+            {
+                return Ok(true);
+            }
+            if route_provenance::last_execution_generation(&mut transaction, sandbox_id)
+                .await
+                .db_context("failed to inspect direct route provenance before clear")?
+                .is_some_and(|generation| generation > max_gen)
+                || route_identities::get(&mut transaction, sandbox_id)
+                    .await
+                    .db_context("failed to inspect direct route identity before clear")?
+                    .is_some_and(|row| row.execution_generation > max_gen)
+            {
+                return Ok(false);
+            }
+        }
         self.retain_active_direct_route_provenance(&mut transaction, sandbox_id)
             .await?;
         route_identities::delete(&mut transaction, sandbox_id)
@@ -1834,7 +1959,7 @@ impl DirectSubstrate {
             .commit()
             .await
             .db_context("failed to commit direct route identity clear")?;
-        Ok(())
+        Ok(true)
     }
 
     async fn clear_direct_route_identity_then_fail<T>(
@@ -2280,6 +2405,112 @@ impl DirectSubstrate {
             .ok_or_else(|| SubstrateError::Unavailable {
                 message: format!("sandbox {sandbox_id} has no worker node holding its local state"),
             })
+    }
+
+    /// Tear down a failed create's Direct execution, falling back to
+    /// `fallback_node_id` when the row aged to `failed` before placement was
+    /// recorded on `sandboxes`. Returns `Ok(false)` without contacting a worker
+    /// when `local_state_node` moved away from `fallback_node_id`.
+    pub async fn delete_created_execution(
+        &self,
+        sandbox_id: SandboxId,
+        fallback_node_id: Option<NodeId>,
+        expected_generation: Option<i64>,
+        claim_slot: Option<&pplx_space_sandbox_store::create::CreateRollbackClaimSlot>,
+    ) -> Result<bool, SubstrateError> {
+        let local = sandbox_direct::node_endpoints::local_state_node(&self.pool, sandbox_id)
+            .await
+            .db_context_with(|| {
+                format!("failed to load local-state node for sandbox {sandbox_id}")
+            })?;
+        let node = match (local, fallback_node_id) {
+            (Some(node), Some(expected)) if node.id != expected => return Ok(false),
+            (Some(node), _) => DirectNode::from(node),
+            (None, Some(node_id)) => self.direct_node_by_id(node_id).await?,
+            (None, None) => {
+                return Err(SubstrateError::Unavailable {
+                    message: format!(
+                        "sandbox {sandbox_id} has no worker node holding its local state"
+                    ),
+                });
+            }
+        };
+        self.delete_execution_on_node(sandbox_id, &node, expected_generation, claim_slot)
+            .await
+    }
+
+    async fn delete_execution_on_node(
+        &self,
+        sandbox_id: SandboxId,
+        node: &DirectNode,
+        max_generation: Option<i64>,
+        claim_slot: Option<&pplx_space_sandbox_store::create::CreateRollbackClaimSlot>,
+    ) -> Result<bool, SubstrateError> {
+        let (_, mut client) = self.worker_client_for_node(node).await?;
+        if let Some(slot) = claim_slot
+            && !slot.try_mark_destructive_dispatched()
+        {
+            return Err(SubstrateError::Failed {
+                message: "create rollback cancelled".to_string(),
+            });
+        }
+        // Delete must reach sbx-mgr's suspend-publication fence directly.
+        if let Err(err) = client
+            .delete_sandbox(pplx_space_sbx_mgr_client::proto::DeleteRequest {
+                sandbox_id: sandbox_id.to_string(),
+                template_filter: None,
+                blocking: true,
+                discard_retained_filesystem_reason: None,
+            })
+            .await
+        {
+            if err.code() == tonic::Code::NotFound {
+                if let Some(slot) = claim_slot {
+                    slot.mark_teardown_confirmed();
+                }
+                if !self
+                    .clear_direct_route_identity_up_to(sandbox_id, max_generation)
+                    .await?
+                {
+                    return Ok(false);
+                }
+            } else if let Some(slot) = claim_slot {
+                use pplx_space_sbx_mgr_client::proto::{SandboxLifecycleState, StateRequest};
+                let admitted =
+                    !pplx_space_sbx_mgr_client::is_retained_filesystem_only_copy_status(&err)
+                        && !pplx_space_sbx_mgr_client::is_suspend_publication_pending_status(&err)
+                        && tokio::time::timeout(
+                            Duration::from_secs(3),
+                            client.sandbox_state(StateRequest {
+                                sandbox_ids: vec![sandbox_id.to_string()],
+                            }),
+                        )
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                        .is_some_and(|r| {
+                            r.into_inner().sandboxes.iter().any(|s| {
+                                s.sandbox_id == sandbox_id.to_string()
+                                    && s.lifecycle() == SandboxLifecycleState::Deleting
+                            })
+                        });
+                if admitted {
+                    slot.mark_node_delete_admitted();
+                    return Err(SubstrateError::NodeDeleteNotAdmitted {
+                        message: format!(
+                            "sandbox {sandbox_id} direct node-local delete admitted; awaiting completion: {err}"
+                        ),
+                    });
+                }
+                slot.clear_unconfirmed_dispatch();
+            }
+            return Err(direct_delete_error(sandbox_id, err));
+        }
+        if let Some(slot) = claim_slot {
+            slot.mark_teardown_confirmed();
+        }
+        self.clear_direct_route_identity_up_to(sandbox_id, max_generation)
+            .await
     }
 
     async fn direct_provenance_source_node(
@@ -3928,6 +4159,11 @@ impl SubstrateAdapter for DirectSubstrate {
             request.resources,
         );
         let sandbox_id = request.sandbox_id;
+        if one_shot_create {
+            route_provenance::initialize(&self.pool, sandbox_id)
+                .await
+                .map_err(direct_route_generation_reservation_error)?;
+        }
         let cached_candidates = self
             .create_candidates_from_cache(
                 request.template_ref.template.as_str(),
@@ -4013,7 +4249,7 @@ impl SubstrateAdapter for DirectSubstrate {
                 .await?;
             let execution_generation = receipt_execution_generation(route_identity.as_ref());
             return Ok(CreateExecutionOutcome {
-                lease_completion: None,
+                lease_completion: direct_lease_completion(route_identity.as_ref(), None),
                 sandbox_id,
                 binding: Some(ExecutionBinding {
                     execution_object_id: sandbox_id.to_string(),
@@ -4028,6 +4264,30 @@ impl SubstrateAdapter for DirectSubstrate {
         }
 
         if boot_mode_used == BootMode::Pool {
+            if let Err(error) = route_provenance::initialize(&self.pool, sandbox_id)
+                .await
+                .map_err(direct_route_generation_reservation_error)
+            {
+                let delete_outcome = client
+                    .delete_sandbox(pplx_space_sbx_mgr_client::proto::DeleteRequest {
+                        sandbox_id: sandbox_id.to_string(),
+                        template_filter: None,
+                        blocking: false,
+                        discard_retained_filesystem_reason: None,
+                    })
+                    .await;
+                if let Err(delete_err) = delete_outcome
+                    && !is_idempotent_pool_rollback_delete(&delete_err)
+                {
+                    let _ =
+                        pplx_space_sandbox_store::create::record_created_placement_if_unplaced_creating(
+                            &self.pool, sandbox_id, node.id,
+                        )
+                        .await;
+                    return Err(error.demoted_after_side_effect());
+                }
+                return Err(error);
+            }
             let resume_result = client
                 .resume_sandbox(pplx_space_sbx_mgr_client::proto::ResumeRequest {
                     activation_auto_lifecycle: None,
@@ -4073,7 +4333,7 @@ impl SubstrateAdapter for DirectSubstrate {
             let execution_generation = receipt_execution_generation(route_identity.as_ref());
 
             return Ok(CreateExecutionOutcome {
-                lease_completion: None,
+                lease_completion: direct_lease_completion(route_identity.as_ref(), None),
                 sandbox_id,
                 binding: Some(ExecutionBinding {
                     execution_object_id: sandbox_id.to_string(),
@@ -4161,7 +4421,7 @@ impl SubstrateAdapter for DirectSubstrate {
                 target_state: 0,
                 suspend_restore_storage_uri: None,
                 suspend_restore_source_node: None,
-                route_identity: Some(start_route_identity),
+                route_identity: Some(start_route_identity.clone()),
             })
             .await;
         let start_response = match start_result {
@@ -4198,7 +4458,10 @@ impl SubstrateAdapter for DirectSubstrate {
         let execution_generation = receipt_execution_generation(route_identity.as_ref());
 
         Ok(CreateExecutionOutcome {
-            lease_completion: None,
+            lease_completion: direct_lease_completion(
+                route_identity.as_ref(),
+                Some(&start_route_identity),
+            ),
             sandbox_id,
             binding: Some(ExecutionBinding {
                 execution_object_id: sandbox_id.to_string(),
@@ -4214,23 +4477,9 @@ impl SubstrateAdapter for DirectSubstrate {
 
     async fn delete_execution(&self, sandbox_id: SandboxId) -> Result<(), SubstrateError> {
         let node = self.sandbox_local_state_node(sandbox_id).await?;
-        let (_, mut client) = self.worker_client_for_node(&node).await?;
-
-        // Delete must reach sbx-mgr's suspend-publication fence directly. A
-        // pre-delete Stop would change an in-flight `Suspending` row to
-        // `Stopping`, allowing the delete to erase the publisher.
-        client
-            .delete_sandbox(pplx_space_sbx_mgr_client::proto::DeleteRequest {
-                sandbox_id: sandbox_id.to_string(),
-                template_filter: None,
-                blocking: true,
-                discard_retained_filesystem_reason: None,
-            })
+        self.delete_execution_on_node(sandbox_id, &node, None, None)
             .await
-            .map_err(|err| direct_delete_error(sandbox_id, err))?;
-        self.clear_direct_route_identity(sandbox_id).await?;
-
-        Ok(())
+            .map(|_| ())
     }
 
     /// The direct substrate has no pod object, so a

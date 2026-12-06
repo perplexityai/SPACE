@@ -411,6 +411,21 @@ impl K8sStore {
             .db_context("failed to lock sandbox row for Kubernetes execution")
     }
 
+    pub(super) async fn lock_sandbox_not_deleting_in(
+        conn: &mut Tx<'_>,
+        sandbox_id: SandboxId,
+    ) -> Result<bool, SubstrateError> {
+        let lifecycle = pplx_space_sandbox_store::row_locks::lock_lifecycle(conn, sandbox_id)
+            .await
+            .db_context("failed to lock sandbox row for Kubernetes execution")?;
+        if lifecycle.as_deref() == Some(SandboxLifecycle::Deleting.as_str()) {
+            return Err(SubstrateError::Conflict {
+                message: format!("sandbox is deleting: {sandbox_id}"),
+            });
+        }
+        Ok(lifecycle.is_some())
+    }
+
     pub(super) async fn lock_sandbox_execution_lifecycle_in(
         conn: &mut Tx<'_>,
         sandbox_id: SandboxId,
@@ -739,8 +754,7 @@ impl K8sStore {
             .await
             .db_context("failed to start Kubernetes execution transaction")?;
 
-        let sandbox_exists =
-            Self::lock_sandbox_for_execution_mutation_in(&mut tx, sandbox_uuid).await?;
+        let sandbox_exists = Self::lock_sandbox_not_deleting_in(&mut tx, sandbox_uuid).await?;
 
         if !sandbox_exists {
             return Err(SubstrateError::NotFound {
@@ -1011,13 +1025,13 @@ impl K8sStore {
         .db_context("failed to check active Kubernetes execution generation")
     }
 
-    pub(crate) async fn active_execution_status(
-        &self,
+    async fn active_status_in(
+        exec: impl pplx_space_postgres_pool::Executor<'_>,
         sandbox_id: SandboxId,
     ) -> Result<Option<ActiveExecutionStatusRow>, SubstrateError> {
         let what = "failed to query pod metadata";
         pplx_space_sandbox_store::k8s_executions::active_execution_status(
-            &self.pool,
+            exec,
             sandbox_id,
             super::super::RESTORE_EXECUTION_OWNERSHIP_TTL_SECS,
         )
@@ -1026,6 +1040,61 @@ impl K8sStore {
         .map(ActiveExecutionStatusRow::try_from)
         .transpose()
         .map_err(|error| error.failed(what))
+    }
+
+    pub(crate) async fn active_execution_status(
+        &self,
+        sandbox_id: SandboxId,
+    ) -> Result<Option<ActiveExecutionStatusRow>, SubstrateError> {
+        Self::active_status_in(&self.pool, sandbox_id).await
+    }
+
+    /// Lock and return the active Kubernetes execution row in `tx` when it
+    /// still belongs to `fence` (`Ok(None)` when a successor execution or
+    /// malformed pod name disowns the rollback, `Ok(Some(None))` when no
+    /// execution is active).
+    pub(crate) async fn lock_owned_create_rollback_execution_in(
+        &self,
+        tx: &mut Tx<'_>,
+        sandbox_id: SandboxId,
+        fence: pplx_space_sandbox_store::create::CreateRollbackFence,
+    ) -> Result<Option<Option<ActiveExecutionStatusRow>>, SubstrateError> {
+        if let Some(expected) = fence.execution_generation
+            && pplx_space_sandbox_store::create::has_k8s_execution_after(
+                &mut *tx, sandbox_id, expected,
+            )
+            .await
+            .db_context("failed to inspect kubernetes execution history for create rollback")?
+        {
+            return Ok(None);
+        }
+        let mut active = Self::active_status_in(&mut *tx, sandbox_id).await?;
+        if let Some(row) = &active {
+            let locked = self
+                .lock_tracked_pod_in(&mut *tx, sandbox_id, row.generation)
+                .await?;
+            active = if locked.is_some() {
+                Self::active_status_in(&mut *tx, sandbox_id).await?
+            } else {
+                None
+            };
+        }
+        let execution_owned = active.as_ref().is_none_or(|row| {
+            let attempt_matches = fence.activation_attempt_id.is_none_or(|expected| {
+                (row.activation_attempt_id == Some(expected)
+                    || (row.activation_attempt_id.is_none()
+                        && row.route_activation_id == Some(expected)))
+                    && row
+                        .route_activation_id
+                        .is_none_or(|route_att| route_att == expected)
+            });
+            crate::PodName::parse(&row.pod_name).is_ok()
+                && fence
+                    .execution_generation
+                    .is_none_or(|expected| row.generation == expected)
+                && attempt_matches
+        });
+        Ok(execution_owned.then_some(active))
     }
 }
 

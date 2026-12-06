@@ -4812,5 +4812,204 @@ async fn wake_keeps_generation_observed_during_resident_transition(
     Ok(())
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn delete_execution_fenced_refuses_replacement_and_blocks_concurrent_activation() -> TestResult
+{
+    use pplx_space_sandbox_store::create::{self as sbx_create, CreateRollbackFence};
+    use pplx_space_sandbox_store::get as get_sbx;
+    use pplx_space_substrate::{ActorRef, SandboxResources, TemplateRef};
+
+    if !pplx_space_node_api_sim::enter_sim_worker_process() {
+        return Ok(());
+    }
+    let Some(fixture) = postgres_fixture().await? else {
+        return Ok(());
+    };
+    let (pool, substrate, node_id) = (&fixture.pool, &fixture.substrate, NodeId::new());
+    let (server, state) = start_sim_worker(node_id).await?;
+    insert_ready_worker(pool, node_id, server.endpoint(), "9.0.0").await?;
+    insert_template_inventory(pool, node_id, "seed", "hash-seed", "9.0.0").await?;
+
+    let actor = ActorRef::new(UserId::new(), OrgId::new(), Email::parse("rb@example.com")?);
+    let template = TemplateName::parse("seed")?;
+    let template_ref = TemplateRef {
+        template: &template,
+        content_hash: Some("hash-seed"),
+        boot_mode: CreateBootMode::Cold,
+        runtime: "fc",
+    };
+    let resources = SandboxResources {
+        vcpu: None,
+        memory_mib: None,
+        disk_mib: None,
+    };
+    let env = std::collections::BTreeMap::new();
+    let auto_lifecycle = AutoLifecyclePolicy::disabled();
+    let network_policy = NetworkPolicyV1::deny_all();
+    let metric_identity =
+        pplx_space_substrate::metrics::sandbox::api::SandboxApiMetricIdentity::native("create");
+
+    let (sbx_a, sbx_b) = (SandboxId::new(), SandboxId::new());
+    let mut fences = Vec::with_capacity(2);
+    for (sandbox_id, wait_until_ready) in [(sbx_a, false), (sbx_b, true)] {
+        insert_creating_sandbox(pool, sandbox_id, SubstrateKind::Space, None).await?;
+        let outcome = substrate
+            .create_execution(CreateExecutionRequest {
+                metric_identity,
+                sandbox_id,
+                actor: &actor,
+                template_ref: &template_ref,
+                resources: &resources,
+                env: &env,
+                auto_lifecycle: &auto_lifecycle,
+                network_policy_override: None,
+                network_policy_generation: 1,
+                template_network_policy: &network_policy,
+                template_network_policy_generation: 1,
+                disk_io_limits: Default::default(),
+                restore_from: None,
+                wait_until_ready,
+                command_ready_wait: None,
+                volume_encryption: false,
+                node_pool: None,
+                client_id: None,
+            })
+            .await?;
+        let placed = outcome.active_node_id.expect("placed node");
+        assert_eq!(
+            outcome.binding.expect("binding").execution_generation,
+            if wait_until_ready { 1 } else { 2 }
+        );
+        let lease = outcome.lease_completion.expect("lease");
+        if wait_until_ready {
+            sqlx::query("UPDATE sandboxes SET lifecycle = 'failed' WHERE id = $1")
+                .bind(sandbox_id.as_uuid())
+                .execute(pool)
+                .await?;
+        }
+        sbx_create::record_created_placement_if_unplaced_creating(pool, sandbox_id, placed).await?;
+        let finalized = sbx_create::finalize_created(
+            pool,
+            sandbox_id,
+            "started",
+            "on_node",
+            Some(placed),
+            true,
+            None,
+        )
+        .await?;
+        assert_eq!(finalized, !wait_until_ready);
+        let row = get_sbx(pool, sandbox_id).await?.expect("sandbox row");
+        if wait_until_ready {
+            assert_eq!(row.active_node_id, None);
+        }
+        fences.push(CreateRollbackFence {
+            created_at: row.created_at,
+            active_node_id: Some(placed),
+            restore_lease_token: None,
+            execution_generation: Some(lease.generation),
+            activation_attempt_id: Some(lease.attempt_id),
+            only_failed: wait_until_ready,
+        });
+    }
+
+    let (fence_a, fence_b) = (fences[0], fences[1]);
+    assert!(fence_a.execution_generation == Some(2) && fence_a.activation_attempt_id.is_some());
+    let db = Db::from(pool.clone());
+
+    substrate
+        .reserve_direct_activation_route_identity(sbx_a, node_id)
+        .await?;
+    let mut tx_a = db.begin().await?;
+    assert!(
+        substrate
+            .verify_create_rollback_execution_in(&mut tx_a, sbx_a, fence_a)
+            .await?
+            .is_none()
+    );
+    tx_a.rollback().await?;
+    assert_eq!(state.get(&sbx_a.to_string()).await?.status, "running");
+    assert!(
+        !substrate
+            .delete_created_execution(sbx_a, None, Some(1), None)
+            .await?
+    );
+    state.get(&sbx_a.to_string()).await.unwrap_err();
+    assert_eq!(
+        route_identities::get(pool, sbx_a)
+            .await?
+            .expect("newer route identity survives < generation clear")
+            .execution_generation,
+        2
+    );
+    assert!(
+        !substrate
+            .delete_created_execution(sbx_a, None, Some(2), None)
+            .await?
+    );
+    assert!(
+        route_identities::get(pool, sbx_a).await?.is_some(),
+        "reserved provenance generation 3 blocks clearing generation 2"
+    );
+    assert!(
+        substrate
+            .delete_created_execution(sbx_a, None, Some(3), None)
+            .await?
+    );
+    assert!(route_identities::get(pool, sbx_a).await?.is_none());
+
+    route_identities::delete(pool, sbx_b).await?;
+    assert!(route_identities::get(pool, sbx_b).await?.is_none());
+    let mut tx_b = db.begin().await?;
+    let claimed_b = sbx_create::claim_failed_create_for_delete(&mut tx_b, sbx_b, fence_b, None)
+        .await?
+        .expect("claimed sbx_b");
+    assert!(
+        substrate
+            .verify_create_rollback_execution_in(&mut tx_b, sbx_b, fence_b)
+            .await?
+            .is_some()
+    );
+    tx_b.commit().await?;
+
+    assert!(matches!(
+        substrate
+            .reserve_direct_activation_route_identity(sbx_b, node_id)
+            .await,
+        Err(SubstrateError::Conflict { .. })
+    ));
+    assert!(matches!(
+        SubstrateAdapter::delete_execution(substrate, sbx_b).await,
+        Err(SubstrateError::Unavailable { .. })
+    ));
+    assert!(
+        substrate
+            .delete_created_execution(
+                sbx_b,
+                fence_b.active_node_id,
+                fence_b.execution_generation,
+                None,
+            )
+            .await?
+    );
+    state.get(&sbx_b.to_string()).await.unwrap_err();
+    assert!(route_identities::get(pool, sbx_b).await?.is_none());
+
+    let mut tx = pool.begin().await?;
+    assert!(
+        sbx_create::delete_failed_create_if_owned_or_claimed(
+            &mut *tx,
+            sbx_b,
+            fence_b,
+            Some(claimed_b)
+        )
+        .await?
+    );
+    tx.commit().await?;
+    assert!(get_sbx(pool, sbx_b).await?.is_none());
+    drop(server);
+    Ok(())
+}
+
 mod environment_gate;
 mod runtime_evidence;

@@ -49,6 +49,122 @@ use pplx_space_sandbox_store::direct::sandbox_listing::Sandbox;
 use pplx_space_substrate::models::{ClusterPoolConfigRequest, ClusterPoolConfigResponse};
 
 use pplx_space_postgres_pool::{Db, Executor};
+use pplx_space_sandbox_store::create::{
+    self as sbx_create, CreateRollbackClaimSlot, CreateRollbackDeleteClaim, CreateRollbackFence,
+};
+
+/// Compensate a create-rollback delete claim in `claimed` by restoring a
+/// committed `deleting` transition back to `failed`. Returns `true` once the
+/// claim is restored or proven superseded (clearing `claimed`), or `false`
+/// when a database error or an active `delete_sandbox` operation requires a
+/// later retry.
+pub async fn release_create_rollback_claim(
+    db: &Db,
+    sandbox_id: SandboxId,
+    fence: CreateRollbackFence,
+    claimed: &CreateRollbackClaimSlot,
+) -> bool {
+    use sbx_create::RestoreRollbackClaimOutcome;
+    if claimed.is_node_delete_admitted() {
+        return true;
+    }
+    let candidates: Vec<_> = claimed.candidates().collect();
+    if candidates.is_empty() {
+        return true;
+    }
+    let result: Result<bool, pplx_space_postgres_pool::DbError> = async {
+        let mut tx = db.begin().await?;
+        let mut deferred = false;
+        for claim in candidates {
+            match sbx_create::restore_failed_create_from_deleting(
+                &mut tx, sandbox_id, fence, claim, false, true,
+            )
+            .await?
+            {
+                RestoreRollbackClaimOutcome::Restored => {
+                    deferred = false;
+                    break;
+                }
+                RestoreRollbackClaimOutcome::DeferredByRunningDelete => deferred = true,
+                RestoreRollbackClaimOutcome::Superseded => {}
+            }
+        }
+        tx.commit().await?;
+        Ok(!deferred)
+    }
+    .await;
+    match result {
+        Ok(true) => {
+            claimed.clear();
+            true
+        }
+        Ok(false) => false,
+        Err(error) => {
+            tracing::warn!(%sandbox_id, %error, "failed to restore sandbox lifecycle after create rollback release");
+            false
+        }
+    }
+}
+
+struct PendingRollbackClaim<'a> {
+    ctx: (
+        &'a Db,
+        SandboxId,
+        CreateRollbackFence,
+        &'a CreateRollbackClaimSlot,
+    ),
+    tx: pplx_space_postgres_pool::Tx<'a>,
+    had_prior: bool,
+    new_claim: CreateRollbackDeleteClaim,
+}
+
+impl<'a> PendingRollbackClaim<'a> {
+    async fn begin(
+        db: &'a Db,
+        id: SandboxId,
+        fence: CreateRollbackFence,
+        claimed: &'a CreateRollbackClaimSlot,
+    ) -> Result<Option<Self>, SubstrateError> {
+        let prior = claimed.confirmed();
+        let mut tx = db
+            .begin()
+            .await
+            .db_context("failed to begin create rollback claim")?;
+        let Some(new_claim) = sbx_create::claim_failed_create_for_delete(&mut tx, id, fence, prior)
+            .await
+            .db_context("failed to claim sandbox row for create rollback")?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            ctx: (db, id, fence, claimed),
+            tx,
+            had_prior: prior.is_some(),
+            new_claim,
+        }))
+    }
+
+    async fn finish<T>(self, verified: Option<T>) -> Result<Option<T>, SubstrateError> {
+        let (db, id, fence, claimed) = self.ctx;
+        let Some(verified) = verified else {
+            self.tx
+                .rollback()
+                .await
+                .db_context("failed to roll back create rollback claim")?;
+            if self.had_prior {
+                release_create_rollback_claim(db, id, fence, claimed).await;
+            }
+            return Ok(None);
+        };
+        claimed.set_tentative(self.new_claim);
+        self.tx
+            .commit()
+            .await
+            .db_context("failed to commit create rollback claim")?;
+        claimed.confirm(self.new_claim);
+        Ok(Some(verified))
+    }
+}
 
 /// Outcome of a non-recovering guest command-readiness probe.
 ///
@@ -362,6 +478,168 @@ impl Substrate {
             }
             #[cfg(feature = "kubernetes")]
             Inner::Kubernetes(_) => Ok(()),
+        }
+    }
+
+    pub async fn delete_created_exec(
+        &self,
+        db: &Db,
+        sandbox_id: SandboxId,
+        fence: CreateRollbackFence,
+        claimed: &CreateRollbackClaimSlot,
+    ) -> Result<bool, SubstrateError> {
+        match &self.inner {
+            Inner::Direct(substrate) => {
+                let Some(mut pending) =
+                    PendingRollbackClaim::begin(db, sandbox_id, fence, claimed).await?
+                else {
+                    return Ok(false);
+                };
+                let verified = substrate
+                    .verify_create_rollback_execution_in(&mut pending.tx, sandbox_id, fence)
+                    .await?;
+                if pending.finish(verified).await?.is_none() {
+                    return Ok(false);
+                }
+                match substrate
+                    .delete_created_execution(
+                        sandbox_id,
+                        fence.active_node_id,
+                        fence.execution_generation,
+                        Some(claimed),
+                    )
+                    .await
+                {
+                    Ok(true) | Err(SubstrateError::NotFound { .. }) => {
+                        claimed.mark_teardown_confirmed();
+                        Ok(true)
+                    }
+                    Ok(false) => {
+                        release_create_rollback_claim(db, sandbox_id, fence, claimed).await;
+                        Ok(false)
+                    }
+                    Err(_) if claimed.is_teardown_confirmed() => Ok(true),
+                    Err(error) => {
+                        release_create_rollback_claim(db, sandbox_id, fence, claimed).await;
+                        Err(error)
+                    }
+                }
+            }
+            #[cfg(feature = "kubernetes")]
+            Inner::Kubernetes(substrate) => {
+                for pass in [0u8, 1] {
+                    let Some(mut pending) =
+                        PendingRollbackClaim::begin(db, sandbox_id, fence, claimed).await?
+                    else {
+                        return Ok(false);
+                    };
+                    let verified = substrate
+                        .lock_owned_create_rollback_teardown_in(&mut pending.tx, sandbox_id, fence)
+                        .await?;
+                    let Some(retire_fence) = pending.finish(verified).await? else {
+                        return Ok(false);
+                    };
+                    let outcome = match substrate
+                        .teardown_create_rollback_execution(
+                            sandbox_id,
+                            &retire_fence,
+                            Some(claimed),
+                        )
+                        .await
+                    {
+                        Ok(outcome) => outcome,
+                        Err(error) => {
+                            if matches!(error, SubstrateError::NotFound { .. }) {
+                                claimed.mark_teardown_confirmed();
+                            } else if claimed.is_teardown_confirmed() {
+                                return Ok(true);
+                            } else {
+                                release_create_rollback_claim(db, sandbox_id, fence, claimed).await;
+                            }
+                            return Err(error);
+                        }
+                    };
+                    match outcome {
+                        RetireExecutionOutcome::Retired => {
+                            claimed.mark_teardown_confirmed();
+                            return Ok(true);
+                        }
+                        RetireExecutionOutcome::PodIdentityChanged {
+                            mismatch: PodFenceMismatch::PodIdentityUnverified,
+                            progress: TeardownProgress::NothingMutated,
+                        } if matches!(retire_fence, RetireFence::Pod(_)) && pass == 0 => {}
+                        RetireExecutionOutcome::PodIdentityChanged { .. } => {
+                            release_create_rollback_claim(db, sandbox_id, fence, claimed).await;
+                            return Ok(false);
+                        }
+                    }
+                }
+                release_create_rollback_claim(db, sandbox_id, fence, claimed).await;
+                Ok(false)
+            }
+        }
+    }
+
+    /// Finish retiring substrate execution state after pod/worker deletion has
+    /// already been confirmed, before deleting the `sandboxes` row.
+    pub async fn prepare_confirmed_create_rollback(
+        &self,
+        db: &Db,
+        sandbox_id: SandboxId,
+        fence: CreateRollbackFence,
+        claimed: &CreateRollbackClaimSlot,
+    ) -> Result<bool, SubstrateError> {
+        match &self.inner {
+            Inner::Direct(_) if claimed.is_teardown_confirmed() => Ok(true),
+            Inner::Direct(_) => {
+                self.delete_created_exec(db, sandbox_id, fence, claimed)
+                    .await
+            }
+            #[cfg(feature = "kubernetes")]
+            Inner::Kubernetes(substrate) => {
+                let Some(mut pending) =
+                    PendingRollbackClaim::begin(db, sandbox_id, fence, claimed).await?
+                else {
+                    return Ok(false);
+                };
+                let verified = substrate
+                    .lock_owned_create_rollback_teardown_in(&mut pending.tx, sandbox_id, fence)
+                    .await?;
+                let Some(retire_fence) = pending.finish(verified).await? else {
+                    return Ok(false);
+                };
+                if matches!(retire_fence, RetireFence::NoExecution) {
+                    return Ok(true);
+                }
+                Ok(matches!(
+                    substrate
+                        .teardown_create_rollback_execution(
+                            sandbox_id,
+                            &retire_fence,
+                            Some(claimed)
+                        )
+                        .await?,
+                    RetireExecutionOutcome::Retired
+                ))
+            }
+        }
+    }
+
+    /// Re-verify substrate-owned execution provenance inside the final
+    /// settlement transaction before deleting `sandboxes`.
+    pub async fn verify_create_rollback_settlement_in(
+        &self,
+        tx: &mut pplx_space_postgres_pool::Tx<'_>,
+        sandbox_id: SandboxId,
+        fence: CreateRollbackFence,
+    ) -> Result<bool, SubstrateError> {
+        match &self.inner {
+            Inner::Direct(substrate) => Ok(substrate
+                .verify_create_rollback_execution_in(tx, sandbox_id, fence)
+                .await?
+                .is_some()),
+            #[cfg(feature = "kubernetes")]
+            Inner::Kubernetes(_) => Ok(true),
         }
     }
 
