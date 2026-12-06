@@ -132,6 +132,15 @@ async fn pod_metadata_is_recorded_only_on_the_active_generation() -> TestResult 
         assert_eq!(rows(pool, sandbox).await?, before);
     }
 
+    assert!(record_pod_metadata(pool, sandbox, 2, Some(" uid-a "), None).await?);
+    let trimmed = vec![
+        before[0].clone(),
+        row(2, "created", true, (Some("uid-a"), None), None, true),
+    ];
+    assert_eq!(rows(pool, sandbox).await?, trimmed);
+    assert!(!record_pod_metadata(pool, sandbox, 2, Some(" uid-a "), None).await?);
+    assert_eq!(rows(pool, sandbox).await?, trimmed);
+
     assert!(record_pod_metadata(pool, sandbox, 2, Some("uid-2"), None).await?);
     let created = vec![
         before[0].clone(),
