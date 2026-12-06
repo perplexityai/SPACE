@@ -1267,6 +1267,37 @@ kind_stack_prepare_cluster() { # [--defer-chart-images]
     bootstrap_kind_stack__prepare_cluster "$@"
 }
 
+# Every Kind node's systemd, containerd, kubelet, kube-proxy and Alloy, plus
+# host Tilt, allocate inotify instances and watches from root's host pool.
+# Ubuntu 26.04 runners default fs.inotify.max_user_instances to 128, which a
+# single six-node cluster exhausts during bring-up. Raise only upward, matching
+# kind_bench_raise_limits, and stay a no-op on non-Linux or sudo-less hosts.
+bootstrap_kind_stack__raise_host_inotify_limits() {
+    command -v sysctl >/dev/null 2>&1 || return 0
+    local entry key want have
+    local -a prefix=()
+    if (( EUID != 0 )); then
+        command -v sudo >/dev/null 2>&1 || return 0
+        sudo -n true >/dev/null 2>&1 || return 0
+        prefix=(sudo -n)
+    fi
+    for entry in \
+        "fs.inotify.max_user_instances=8192" \
+        "fs.inotify.max_user_watches=1048576"
+    do
+        key="${entry%%=*}"
+        want="${entry#*=}"
+        if ! have="$(sysctl -n "$key" 2>/dev/null)" || [[ ! "$have" =~ ^[0-9]+$ ]]; then
+            continue
+        fi
+        if (( have < want )); then
+            if ! "${prefix[@]}" sysctl -qw "$key=$want" 2>/dev/null; then
+                echo "[bootstrap] WARNING: could not raise $key to $want (have $have)" >&2
+            fi
+        fi
+    done
+}
+
 bootstrap_kind_stack__prepare_cluster() { # [--defer-chart-images]
     # `kind create` reads static YAML, so the host paths it bind-mounts are
     # resolved and stamped in here — including staging the vendor tree, because
@@ -1308,6 +1339,7 @@ bootstrap_kind_stack__prepare_cluster() { # [--defer-chart-images]
         # preflight has to check the mounts of the file `kind create` is about
         # to read, or it verifies one config and builds another.
         kind_prepare_host_mounts "$kind_stack_config"
+        bootstrap_kind_stack__raise_host_inotify_limits
         # The SPACE Kind node image the config names for sandbox workers and
         # builders: local, else GHCR, else a local build. Tested like the
         # create below, so the rendered config never leaks.
@@ -1352,6 +1384,7 @@ bootstrap_kind_stack__prepare_cluster() { # [--defer-chart-images]
         # Mount drift was already checked by kind_stack_assert_cluster_mounts,
         # which runs in every mode rather than only this one.
         kind_stack_assert_existing_cluster
+        bootstrap_kind_stack__raise_host_inotify_limits
     fi
 }
 
