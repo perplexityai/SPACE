@@ -1,9 +1,12 @@
-//! Characterization of the statements that end a create:
-//! [`create::delete_failed_create`] removes the row and its cascading
-//! dependents whatever the lifecycle, [`create::record_created_placement`]
-//! writes the node and `placement_changed_at` whatever the lifecycle, and
-//! [`create::finalize_created`] records `command_ready_pending` as the inverse
-//! of the reported command readiness on a `creating` row.
+//! Characterization of the statements that end or roll back a create:
+//! [`create::delete_failed_create`] and its fenced counterparts
+//! ([`create::delete_failed_create_if_unclaimed`],
+//! [`create::claim_failed_create_for_delete`],
+//! [`create::restore_failed_create_from_deleting`], and
+//! [`create::delete_failed_create_if_owned_or_claimed`]),
+//! [`create::record_created_placement`] and
+//! [`create::record_created_placement_if_unplaced_creating`], and
+//! [`create::finalize_created`].
 
 use super::*;
 use crate::create;
@@ -149,5 +152,503 @@ async fn finalize_created_records_command_readiness_on_a_creating_row() -> TestR
             "command_ready = {command_ready}: pending is its inverse"
         );
     }
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn fenced_create_placement_finalize_and_unclaimed_delete_guard_concurrent_claims()
+-> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+
+    let delete_unclaimed = |id: SandboxId, token: Option<Uuid>| async move {
+        let mut tx = pool.begin().await?;
+        let deleted = create::delete_failed_create_if_unclaimed(&mut *tx, id, token).await?;
+        tx.commit().await?;
+        TestResult::Ok(deleted)
+    };
+
+    // Active Kubernetes execution blocks unclaimed delete until retired.
+    let claimed_k8s = insert_sandbox(pool, None, "creating").await?;
+    let claimed_k8s_id = SandboxId::from_uuid(claimed_k8s);
+    crate::k8s_executions::claim::insert_creating_claim(
+        pool,
+        claimed_k8s_id,
+        1,
+        "space-sbx-claimed-g1",
+        "space",
+    )
+    .await?;
+    assert!(!delete_unclaimed(claimed_k8s_id, None).await?);
+    assert!(row_exists(pool, claimed_k8s).await?);
+    sqlx::query(sql!(
+        "UPDATE sandbox_k8s_executions SET active = FALSE WHERE sandbox_id = $1"
+    ))
+    .bind(claimed_k8s)
+    .execute(pool)
+    .await?;
+    assert!(delete_unclaimed(claimed_k8s_id, None).await?);
+    assert!(!row_exists(pool, claimed_k8s).await?);
+
+    // Placed `creating` row (`active_node_id IS NOT NULL`) blocks unclaimed delete.
+    let placed_creating = insert_sandbox(pool, None, "creating").await?;
+    let placed_creating_id = SandboxId::from_uuid(placed_creating);
+    create::record_created_placement(pool, placed_creating_id, NodeId::new()).await?;
+    assert!(!delete_unclaimed(placed_creating_id, None).await?);
+    assert!(row_exists(pool, placed_creating).await?);
+
+    // Restoring row requires matching `restore_lease_token`.
+    let restoring = insert_sandbox(pool, None, "restoring").await?;
+    let restoring_id = SandboxId::from_uuid(restoring);
+    let lease_token = Uuid::now_v7();
+    sqlx::query(sql!(
+        "UPDATE sandboxes
+            SET restore_lease_token = $1,
+                restore_lease_expires_at = NOW() + INTERVAL '5 minutes'
+          WHERE id = $2"
+    ))
+    .bind(lease_token)
+    .bind(restoring)
+    .execute(pool)
+    .await?;
+    assert!(!delete_unclaimed(restoring_id, None).await?);
+    assert!(!delete_unclaimed(restoring_id, Some(Uuid::now_v7())).await?);
+    assert!(delete_unclaimed(restoring_id, Some(lease_token)).await?);
+    assert!(!row_exists(pool, restoring).await?);
+    assert!(delete_unclaimed(SandboxId::new(), None).await?);
+
+    // Converged lifecycles refuse unclaimed delete even after execution retirement.
+    for (lifecycle, pod_name) in [("started", "sbx-started"), ("suspended", "sbx-suspended")] {
+        let converged = insert_sandbox(pool, None, lifecycle).await?;
+        sqlx::query(sql!(
+            "INSERT INTO sandbox_k8s_executions
+                (sandbox_id, generation, pod_name, pod_namespace, state, active)
+             VALUES ($1, 1, $2, 'space', 'terminated', FALSE)"
+        ))
+        .bind(converged)
+        .bind(pod_name)
+        .execute(pool)
+        .await?;
+        assert!(!delete_unclaimed(SandboxId::from_uuid(converged), None).await?);
+        assert!(row_exists(pool, converged).await?);
+    }
+
+    // Placement and finalizer CAS against concurrent node/lifecycle transitions.
+    let creating = insert_sandbox(pool, None, "creating").await?;
+    let creating_id = SandboxId::from_uuid(creating);
+    let (node_a, node_b) = (NodeId::new(), NodeId::new());
+    create::record_created_placement_if_unplaced_creating(pool, creating_id, node_a).await?;
+    let (recorded_node, changed_set, lc, pl, _) = read_placement(pool, creating).await?;
+    assert_eq!(
+        (recorded_node, changed_set, lc.as_str(), pl.as_str()),
+        (Some(node_a), true, "creating", "unplaced")
+    );
+
+    let finalize_on_node = |id: SandboxId, node: NodeId, token: Option<Uuid>| {
+        create::finalize_created(pool, id, "started", "on_node", Some(node), true, token)
+    };
+    sqlx::query(sql!(
+        "UPDATE sandboxes SET active_node_id = $1, placement = 'on_node', \
+         placement_changed_at = NOW(), command_ready_pending = TRUE WHERE id = $2"
+    ))
+    .bind(node_b)
+    .bind(creating)
+    .execute(pool)
+    .await?;
+    create::record_created_placement_if_unplaced_creating(pool, creating_id, node_a).await?;
+    assert_eq!(read_placement(pool, creating).await?.0, Some(node_b));
+    assert!(!finalize_on_node(creating_id, node_a, None).await?);
+    assert!(
+        !create::finalize_created(pool, creating_id, "started", "unplaced", None, true, None)
+            .await?
+    );
+    assert!(finalize_on_node(creating_id, node_b, None).await?);
+    assert_eq!(
+        read_placement(pool, creating).await?,
+        (
+            Some(node_b),
+            true,
+            "started".into(),
+            "on_node".into(),
+            false
+        )
+    );
+    assert!(!finalize_on_node(creating_id, node_a, None).await?);
+    assert!(finalize_on_node(creating_id, node_b, None).await?);
+
+    let restoring_fin = insert_sandbox(pool, None, "restoring").await?;
+    let restoring_fin_id = SandboxId::from_uuid(restoring_fin);
+    let fin_token = Uuid::now_v7();
+    sqlx::query(sql!(
+        "UPDATE sandboxes SET restore_lease_token = $1, active_node_id = $2, \
+         restore_lease_expires_at = NOW() + INTERVAL '5 minutes', placement = 'on_node' \
+         WHERE id = $3"
+    ))
+    .bind(fin_token)
+    .bind(node_b)
+    .bind(restoring_fin)
+    .execute(pool)
+    .await?;
+    assert!(!finalize_on_node(restoring_fin_id, node_a, Some(Uuid::now_v7())).await?);
+    assert!(finalize_on_node(restoring_fin_id, node_a, Some(fin_token)).await?);
+    assert_eq!(read_placement(pool, restoring_fin).await?.0, Some(node_a));
+    assert!(!finalize_on_node(restoring_fin_id, node_b, Some(Uuid::now_v7())).await?);
+
+    for lifecycle in ["failed", "quarantined"] {
+        let id = insert_sandbox(pool, None, lifecycle).await?;
+        let sbx = SandboxId::from_uuid(id);
+        create::record_created_placement_if_unplaced_creating(pool, sbx, node_a).await?;
+        let (node, changed, lc, ..) = read_placement(pool, id).await?;
+        assert_eq!((node, changed, lc.as_str()), (None, false, lifecycle));
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn create_rollback_claim_and_owned_delete_guard_witnesses_and_aborted_xacts() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    let (node_a, node_b) = (NodeId::new(), NodeId::new());
+
+    let owned = insert_sandbox(pool, None, "creating").await?;
+    let owned_id = SandboxId::from_uuid(owned);
+    create::record_created_placement(pool, owned_id, node_a).await?;
+    let owned_rec = crate::get(pool, owned_id)
+        .await?
+        .expect("creating row exists");
+    let base_fence = |created_at| create::CreateRollbackFence {
+        created_at,
+        active_node_id: None,
+        restore_lease_token: None,
+        execution_generation: None,
+        activation_attempt_id: None,
+        only_failed: false,
+    };
+    let matching_fence = create::CreateRollbackFence {
+        active_node_id: Some(node_a),
+        ..base_fence(owned_rec.created_at)
+    };
+
+    let delete_owned = |id: SandboxId, fence: create::CreateRollbackFence| async move {
+        let mut tx = pool.begin().await?;
+        let deleted =
+            create::delete_failed_create_if_owned_or_claimed(&mut *tx, id, fence, None).await?;
+        tx.commit().await?;
+        TestResult::Ok(deleted)
+    };
+
+    for mismatched in [
+        create::CreateRollbackFence {
+            created_at: owned_rec.created_at + time::Duration::MICROSECOND,
+            ..matching_fence
+        },
+        create::CreateRollbackFence {
+            active_node_id: Some(node_b),
+            ..matching_fence
+        },
+        create::CreateRollbackFence {
+            only_failed: true,
+            ..matching_fence
+        },
+    ] {
+        assert!(!create::create_rollback_row_matches(&owned_rec, mismatched));
+        assert!(!delete_owned(owned_id, mismatched).await?);
+    }
+
+    assert!(create::create_rollback_row_matches(
+        &owned_rec,
+        matching_fence
+    ));
+    crate::k8s_executions::claim::insert_creating_claim(pool, owned_id, 1, "sbx-act", "space")
+        .await?;
+    assert!(!delete_owned(owned_id, matching_fence).await?);
+    sqlx::query(sql!(
+        "UPDATE sandbox_k8s_executions
+            SET active = FALSE, state = 'forgotten'
+          WHERE sandbox_id = $1"
+    ))
+    .bind(owned)
+    .execute(pool)
+    .await?;
+    assert!(delete_owned(owned_id, matching_fence).await?);
+    assert!(!row_exists(pool, owned).await?);
+
+    // Restore-lease witness: `only_failed = true` accepts a `failed` row whose
+    // sweep cleared `restore_lease_token`, while `only_failed = false` requires
+    // the exact lease token.
+    let (token, bad_token) = (Uuid::now_v7(), Uuid::now_v7());
+    for only_failed in [true, false] {
+        let restore_uuid = insert_sandbox(pool, None, "restoring").await?;
+        let restore_id = SandboxId::from_uuid(restore_uuid);
+        sqlx::query(sql!(
+            "UPDATE sandboxes
+                SET restore_lease_token = $2,
+                    restore_lease_expires_at = NOW() + INTERVAL '5 minutes'
+              WHERE id = $1"
+        ))
+        .bind(restore_uuid)
+        .bind(token)
+        .execute(pool)
+        .await?;
+        let restore_rec = crate::get(pool, restore_id).await?.expect("restoring row");
+        let restore_fence = create::CreateRollbackFence {
+            restore_lease_token: Some(token),
+            only_failed,
+            ..base_fence(restore_rec.created_at)
+        };
+        for bad_lease in [None, Some(bad_token)] {
+            let bad = create::CreateRollbackFence {
+                restore_lease_token: bad_lease,
+                only_failed: false,
+                ..restore_fence
+            };
+            assert!(!create::create_rollback_row_matches(&restore_rec, bad));
+        }
+
+        if only_failed {
+            sqlx::query(sql!(
+                "UPDATE sandboxes SET lifecycle = 'failed', restore_lease_token = NULL WHERE id = $1"
+            ))
+            .bind(restore_uuid)
+            .execute(pool)
+            .await?;
+            let failed_rec = crate::get(pool, restore_id).await?.expect("failed row");
+            assert!(create::create_rollback_row_matches(
+                &failed_rec,
+                restore_fence
+            ));
+            assert!(delete_owned(restore_id, restore_fence).await?);
+            assert!(!row_exists(pool, restore_uuid).await?);
+        } else {
+            assert!(create::create_rollback_row_matches(
+                &restore_rec,
+                restore_fence
+            ));
+            let mut tx = pool.begin().await?;
+            let claim =
+                create::claim_failed_create_for_delete(&mut *tx, restore_id, restore_fence, None)
+                    .await?
+                    .expect("claimed restoring row");
+            assert!(
+                create::delete_failed_create_if_owned_or_claimed(
+                    &mut *tx,
+                    restore_id,
+                    restore_fence,
+                    Some(claim),
+                )
+                .await?
+            );
+            tx.commit().await?;
+            assert!(!row_exists(pool, restore_uuid).await?);
+        }
+    }
+
+    // `pg_xact_status(xid8)` commit attribution: an aborted claim transaction
+    // must never match or revert a concurrent `deleting` transition, even at
+    // identical `lifecycle_changed_at`, whereas a committed claim preserves its
+    // XID across an aborted retry and restores `failed`.
+    let race_uuid = insert_sandbox(pool, None, "creating").await?;
+    let race_id = SandboxId::from_uuid(race_uuid);
+    let race_rec = crate::get(pool, race_id).await?.expect("race row");
+    let race_fence = base_fence(race_rec.created_at);
+
+    let mut aborted_tx = pool.begin().await?;
+    let aborted_claim =
+        create::claim_failed_create_for_delete(&mut *aborted_tx, race_id, race_fence, None)
+            .await?
+            .expect("tentative claim inside transaction");
+    aborted_tx.rollback().await?;
+
+    sqlx::query(sql!(
+        "UPDATE sandboxes
+            SET lifecycle = 'deleting', lifecycle_changed_at = $2
+          WHERE id = $1"
+    ))
+    .bind(race_uuid)
+    .bind(aborted_claim.lifecycle_changed_at)
+    .execute(pool)
+    .await?;
+
+    let assert_claim_rejected =
+        |id: SandboxId,
+         fence: create::CreateRollbackFence,
+         stale_claim: create::CreateRollbackDeleteClaim| async move {
+            let mut tx = pool.begin().await?;
+            assert!(
+                create::claim_failed_create_for_delete(&mut *tx, id, fence, Some(stale_claim))
+                    .await?
+                    .is_none()
+            );
+            assert!(
+                !create::delete_failed_create_if_owned_or_claimed(
+                    &mut *tx,
+                    id,
+                    fence,
+                    Some(stale_claim),
+                )
+                .await?
+            );
+            assert!(
+                !create::restore_failed_create_from_deleting(
+                    &mut *tx,
+                    id,
+                    fence.created_at,
+                    stale_claim
+                )
+                .await?
+            );
+            tx.commit().await?;
+            assert_eq!(
+                crate::get(pool, id).await?.expect("deleting row").lifecycle,
+                "deleting"
+            );
+            TestResult::Ok(())
+        };
+
+    assert_claim_rejected(race_id, race_fence, aborted_claim).await?;
+
+    let committed_uuid = insert_sandbox(pool, None, "creating").await?;
+    let committed_id = SandboxId::from_uuid(committed_uuid);
+    create::record_created_placement(pool, committed_id, node_a).await?;
+    let committed_rec = crate::get(pool, committed_id).await?.expect("row");
+    let committed_fence = create::CreateRollbackFence {
+        active_node_id: Some(node_a),
+        ..base_fence(committed_rec.created_at)
+    };
+    let reclaim_committed = || async {
+        let mut tx = pool.begin().await?;
+        let c =
+            create::claim_failed_create_for_delete(&mut *tx, committed_id, committed_fence, None)
+                .await?
+                .expect("claim");
+        tx.commit().await?;
+        TestResult::Ok(c)
+    };
+    let committed_claim = reclaim_committed().await?;
+
+    // Ordinary node publications (activity clocks and idle deadlines) and a
+    // queued `delete_sandbox` operation advance `xmin` without revoking
+    // rollback ownership.
+    let delete_op_id = Uuid::now_v7();
+    sqlx::query(sql!(
+        "INSERT INTO public_operations (operation_id, org_id, kind, target_type, target_id, state)
+         VALUES ($1, $2, 'delete_sandbox', 'sandbox', $3, 'queued')"
+    ))
+    .bind(delete_op_id)
+    .bind(committed_rec.org_id)
+    .bind(format!("sbx_{committed_id}"))
+    .execute(pool)
+    .await?;
+    crate::ingest::advance_published_activity(
+        pool,
+        node_a,
+        serde_json::json!([{"sandbox_id": committed_uuid, "last_used_at": "2030-01-01T00:10:00Z", "last_access_at": "2030-01-01T00:10:00Z", "last_command_at": null}]),
+    )
+    .await?;
+    crate::ingest::record_published_idle_deadlines(
+        pool,
+        node_a,
+        serde_json::json!([{"sandbox_id": committed_uuid, "next_auto_event_at": "2030-01-01T00:20:00Z"}]),
+    )
+    .await?;
+
+    let mut retry_tx = pool.begin().await?;
+    let retry_claim = create::claim_failed_create_for_delete(
+        &mut *retry_tx,
+        committed_id,
+        committed_fence,
+        Some(committed_claim),
+    )
+    .await?
+    .expect("re-claim survives published activity and idle deadline updates");
+    assert_eq!(
+        retry_claim.lifecycle_changed_at,
+        committed_claim.lifecycle_changed_at
+    );
+    retry_tx.rollback().await?;
+
+    let mut restore_tx = pool.begin().await?;
+    assert!(
+        !create::restore_failed_create_from_deleting(
+            &mut *restore_tx,
+            committed_id,
+            committed_fence.created_at,
+            retry_claim,
+        )
+        .await?
+    );
+    assert!(
+        create::restore_failed_create_from_deleting(
+            &mut *restore_tx,
+            committed_id,
+            committed_fence.created_at,
+            committed_claim,
+        )
+        .await?
+    );
+    restore_tx.commit().await?;
+    assert_eq!(
+        crate::get(pool, committed_id)
+            .await?
+            .expect("row")
+            .lifecycle,
+        "failed"
+    );
+
+    // Rolling-upgrade compatibility: an older replica's running `delete_sandbox`
+    // operation executing legacy `SET lifecycle = 'deleting'` (without advancing
+    // `lifecycle_changed_at`) advances `xmin` and fences rollback compensation.
+    let legacy_claim = reclaim_committed().await?;
+    sqlx::query(sql!(
+        "UPDATE public_operations SET state = 'running' WHERE operation_id = $1"
+    ))
+    .bind(delete_op_id)
+    .execute(pool)
+    .await?;
+    sqlx::query(sql!(
+        "UPDATE sandboxes SET lifecycle = 'deleting' WHERE id = $1"
+    ))
+    .bind(committed_id)
+    .execute(pool)
+    .await?;
+    assert_eq!(
+        crate::get(pool, committed_id)
+            .await?
+            .expect("row")
+            .lifecycle_changed_at,
+        legacy_claim.lifecycle_changed_at
+    );
+    assert_claim_rejected(committed_id, committed_fence, legacy_claim).await?;
+
+    // Once the older replica's operation exits without deleting, compensation
+    // recovers `failed`; current-version `delete::mark_deleting` bumps
+    // `lifecycle_changed_at` and fences compensation directly.
+    sqlx::query(sql!(
+        "UPDATE public_operations SET state = 'failed' WHERE operation_id = $1"
+    ))
+    .bind(delete_op_id)
+    .execute(pool)
+    .await?;
+    let mut recover_tx = pool.begin().await?;
+    assert!(
+        create::restore_failed_create_from_deleting(
+            &mut *recover_tx,
+            committed_id,
+            committed_fence.created_at,
+            legacy_claim,
+        )
+        .await?
+    );
+    recover_tx.commit().await?;
+
+    let taken_over = reclaim_committed().await?;
+    let mut explicit_delete_tx = pool.begin().await?;
+    crate::delete::mark_deleting(&mut *explicit_delete_tx, committed_id).await?;
+    explicit_delete_tx.commit().await?;
+    assert_claim_rejected(committed_id, committed_fence, taken_over).await?;
     Ok(())
 }

@@ -199,6 +199,50 @@ pub(super) enum PodFenceCheck {
 }
 
 impl KubernetesSubstrate {
+    /// Verify and lock the active Kubernetes execution inside `tx`, returning
+    /// the [`RetireFence`] when `fence` still owns it.
+    pub async fn lock_owned_create_rollback_teardown_in(
+        &self,
+        tx: &mut pplx_space_postgres_pool::Tx<'_>,
+        sandbox_id: SandboxId,
+        fence: pplx_space_sandbox_store::create::CreateRollbackFence,
+    ) -> Result<Option<RetireFence>, SubstrateError> {
+        let Some(active_opt) = self
+            .store
+            .lock_owned_create_rollback_execution_in(tx, sandbox_id, fence)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let retire_fence = match active_opt {
+            None => RetireFence::NoExecution,
+            Some(active) => {
+                let Ok(pod_name) = PodName::parse(&active.pod_name) else {
+                    return Ok(None);
+                };
+                let mut pod_fence =
+                    PodIdentityFence::new(pod_name).with_generation(active.generation);
+                pod_fence.pod_uid = active.pod_uid.clone();
+                pod_fence.activation_attempt_id = active.activation_attempt_id;
+                pod_fence.recorded = RecordedExecution::Read {
+                    pod_uid: active.pod_uid,
+                    route_activation_id: active.route_activation_id,
+                };
+                RetireFence::Pod(pod_fence)
+            }
+        };
+        Ok(Some(retire_fence))
+    }
+
+    /// Execute one delete-mode teardown pass against `retire_fence`.
+    pub async fn teardown_create_rollback_execution(
+        &self,
+        sandbox_id: SandboxId,
+        retire_fence: &RetireFence,
+    ) -> Result<RetireExecutionOutcome, SubstrateError> {
+        self.teardown_execution(sandbox_id, ExecutionTeardown::Delete, retire_fence)
+            .await
+    }
     /// Delete-mode teardown for a sandbox the caller observed with no active
     /// execution, refusing if one exists by the time it runs.
     ///

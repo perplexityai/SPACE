@@ -370,6 +370,123 @@ async fn a_rolled_back_create_stops_counting_against_the_live_cap() -> TestResul
     Ok(())
 }
 
+/// Direct twin for substrate-level fenced teardown lives in
+/// `crates/l40_api/substrate/direct/src/tests.rs`
+/// (`delete_execution_fenced_refuses_replacement_and_blocks_concurrent_activation`).
+/// Here `rollback_created_sandbox_fenced` exercises controller-owned lifecycle
+/// restoration after a substrate teardown failure or async future cancellation.
+#[tokio::test(flavor = "current_thread")]
+async fn rollback_created_sandbox_fenced_restores_failed_on_error_or_cancellation() -> TestResult {
+    use crate::controllers::substrate::kubernetes::test_fixtures::{
+        KubeReply, scripted_kube_client, substrate_with_store, substrate_with_store_and_client,
+    };
+    use pplx_space_sandbox_store::create::CreateRollbackFence;
+    use pplx_space_sandbox_store::get as get_sbx;
+    use pplx_space_sandbox_store::k8s_executions::claim::insert_creating_claim;
+
+    let db = pplx_space_db_test_fixtures::pg_test_db().await?;
+    let pool = db.pool.clone();
+    let db_handle = Db::from(pool.clone());
+    let mk_controller = |mk_sub: &dyn Fn() -> crate::controllers::substrate::Substrate| {
+        SandboxController::with_cluster_admission(
+            mk_sub(),
+            crate::cluster_admission::ClusterSandboxAdmission::with_config(
+                mk_sub(),
+                crate::test_support::enabled_config(),
+                pplx_space_feature_flags::FeatureFlagClient::disabled(),
+            ),
+        )
+    };
+    let mk_fence = |created_at, execution_generation| CreateRollbackFence {
+        created_at,
+        active_node_id: None,
+        restore_lease_token: None,
+        execution_generation,
+        activation_attempt_id: None,
+        only_failed: false,
+    };
+    let controller = mk_controller(&|| kubernetes(substrate_with_store(pool.clone())));
+
+    for (lifecycle, exec_pod, expected_removed) in [
+        ("creating", None, true),
+        ("stopped", None, false),
+        ("creating", Some("sbx-teardown-err"), false),
+    ] {
+        let sbx_id = SandboxId::new();
+        pplx_space_sandbox_test_fixtures::insert_unplaced_k8s_sandbox(&pool, sbx_id, lifecycle)
+            .await?;
+        if let Some(pod_name) = exec_pod {
+            insert_creating_claim(&pool, sbx_id, 1, pod_name, "space").await?;
+        }
+        let row = get_sbx(&db_handle, sbx_id).await?.expect("seeded row");
+        let fence = mk_fence(row.created_at, exec_pod.map(|_| 1));
+        let removed = controller
+            .rollback_created_sandbox_fenced(&db_handle, sbx_id, fence)
+            .await;
+        assert_eq!(removed, expected_removed);
+        let after = get_sbx(&db_handle, sbx_id).await?;
+        assert_eq!(after.is_none(), expected_removed);
+        if exec_pod.is_some() {
+            assert_eq!(after.expect("kept failed row").lifecycle, "failed");
+        }
+    }
+
+    let delete_entered = std::sync::Arc::new(tokio::sync::Notify::new());
+    let notify_entered = std::sync::Arc::clone(&delete_entered);
+    let (hang_client, _) = scripted_kube_client(move |_| {
+        notify_entered.notify_one();
+        KubeReply::Hang
+    });
+    let hang_controller = mk_controller(&|| {
+        kubernetes(substrate_with_store_and_client(
+            pool.clone(),
+            hang_client.clone(),
+        ))
+    });
+    let sbx_cancel = SandboxId::new();
+    pplx_space_sandbox_test_fixtures::insert_unplaced_k8s_sandbox(&pool, sbx_cancel, "creating")
+        .await?;
+    insert_creating_claim(&pool, sbx_cancel, 1, "sbx-cancel-pod", "space").await?;
+    let cancel_row = get_sbx(&db_handle, sbx_cancel).await?.expect("seeded");
+    let cancel_fence = mk_fence(cancel_row.created_at, Some(1));
+    {
+        let entered = delete_entered.notified();
+        tokio::pin!(entered);
+        let rollback =
+            hang_controller.rollback_created_sandbox_fenced(&db_handle, sbx_cancel, cancel_fence);
+        tokio::pin!(rollback);
+        tokio::select! {
+            () = &mut entered => {}
+            _ = &mut rollback => panic!("hanging rollback returned early"),
+        }
+        assert_eq!(
+            get_sbx(&db_handle, sbx_cancel)
+                .await?
+                .expect("claimed")
+                .lifecycle,
+            "deleting"
+        );
+    }
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        tokio::task::yield_now().await;
+        if get_sbx(&db_handle, sbx_cancel)
+            .await?
+            .expect("restored")
+            .lifecycle
+            == "failed"
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "drop guard did not restore lifecycle"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    Ok(())
+}
+
 /// No direct twin: the v2 admin route drains only Kubernetes nodes. A stop
 /// or kill of a sandbox whose node has a v2 drain recorded is refused at the
 /// action's entry, with the drain's retryable 503 and `Retry-After`,

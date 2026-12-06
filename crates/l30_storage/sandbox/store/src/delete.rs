@@ -35,8 +35,11 @@ use pplx_space_sql_locator::sql;
 /// admission, the API's wake-completion compare-and-set
 /// (`complete_wake_lifecycle`), its post-action stamps
 /// ([`crate::action_stamp`]) and its pooled post-wake update refuse the row.
-/// Other writers can still move it off `deleting` (see
-/// [`restore_lifecycle_from_deleting`]).
+/// Re-asserting `deleting` on a row already in `deleting` advances
+/// `lifecycle_changed_at` past any prior create-rollback delete claim
+/// ([`crate::create::CreateRollbackDeleteClaim`]) so rollback compensation
+/// cannot revert an explicit delete's intent. Other writers can still move it
+/// off `deleting` (see [`restore_lifecycle_from_deleting`]).
 ///
 /// The caller must pass its open transaction.
 pub async fn mark_deleting<C>(tx: &mut C, sandbox_id: SandboxId) -> Result<(), DbError>
@@ -45,7 +48,12 @@ where
 {
     sqlx::query(sql!(
         "UPDATE sandboxes
-         SET lifecycle = 'deleting'
+         SET lifecycle = 'deleting',
+             lifecycle_changed_at = CASE
+                 WHEN lifecycle = 'deleting'
+                 THEN GREATEST(NOW(), lifecycle_changed_at + INTERVAL '1 microsecond')
+                 ELSE NOW()
+             END
          WHERE id = $1"
     ))
     .bind(sandbox_id)

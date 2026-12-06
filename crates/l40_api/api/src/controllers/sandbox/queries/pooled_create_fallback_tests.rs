@@ -132,3 +132,140 @@ fn a_pooled_create_answers_retryable_only_when_its_claim_was_released() {
         "demotion must only strip a retryable disposition, not rewrite a status"
     );
 }
+
+#[test]
+fn on_demand_create_and_post_rollback_errors_demote_when_sandbox_survives() {
+    use crate::controllers::substrate::{ActivationRejectionKind as K, SubstrateError as E};
+    use StatusCode as S;
+    use pplx_space_sandbox_model::SandboxActivationAttemptId;
+
+    let hint = Duration::from_secs(2);
+    let has_no_hints = |e: &ControllerError| {
+        e.retry_after().is_none()
+            && e.retry_after_header().is_none()
+            && e.retry_after_cause().is_none()
+    };
+    for (err, expected) in [
+        (
+            ControllerError::service_unavailable("u").with_retry_after(hint),
+            S::SERVICE_UNAVAILABLE,
+        ),
+        (
+            ControllerError::rate_limited("s").with_retry_after_header(hint),
+            S::TOO_MANY_REQUESTS,
+        ),
+        (ControllerError::lock_contention(), S::SERVICE_UNAVAILABLE),
+    ] {
+        let (removed, retained) = (
+            post_rollback_controller_error(err.clone(), true),
+            post_rollback_controller_error(err, false),
+        );
+        assert_eq!(
+            (removed.status(), retained.status()),
+            (expected, S::INTERNAL_SERVER_ERROR)
+        );
+        assert!(
+            !retained.is_lock_contention() && has_no_hints(&removed) && has_no_hints(&retained)
+        );
+    }
+    assert_eq!(
+        post_rollback_controller_error(ControllerError::conflict("c"), false).status(),
+        S::CONFLICT
+    );
+
+    let att = SandboxActivationAttemptId::new();
+    let m = String::new;
+    let rej = |kind, live_cap| E::AdmissionRejected {
+        message: m(),
+        retry_after: Some(hint),
+        kind,
+        live_cap,
+    };
+    let mk_transient = || {
+        let u503 = [
+            E::Unavailable { message: m() },
+            E::KubeApiUnavailable { message: m() },
+            E::SandboxNoPod { message: m() },
+            E::Unschedulable { message: m() },
+            E::RestoreUploadSettling { message: m() },
+            E::RestoreSourcePending { message: m() },
+            E::SuspendInFlight { message: m() },
+            E::NodeDeleteNotAdmitted { message: m() },
+            E::Cancelled { message: m() },
+            E::LockContention { message: m() },
+            E::Timeout {
+                message: m(),
+                phase: None,
+            },
+            E::NodeSealed {
+                message: m(),
+                orphaned: false,
+            },
+            E::NodeSealed {
+                message: m(),
+                orphaned: true,
+            },
+            E::RestoreInFlight {
+                message: m(),
+                lease_remaining: Some(hint),
+            },
+            E::ActivationInFlight {
+                message: m(),
+                lease_remaining: hint,
+                same_target: false,
+                owner_attempt_id: att,
+            },
+            rej(K::NoFreeSlot, false),
+            rej(K::UnscheduledPodBacklog, false),
+        ];
+        let s429 = [
+            rej(K::RateLimited, false),
+            rej(K::EmptyCluster, false),
+            rej(K::LiveCap, true),
+        ];
+        u503.into_iter()
+            .map(|e| (e, S::SERVICE_UNAVAILABLE))
+            .chain(s429.into_iter().map(|e| (e, S::TOO_MANY_REQUESTS)))
+            .collect::<Vec<_>>()
+    };
+
+    for ((e1, expected), (e2, _)) in mk_transient().into_iter().zip(mk_transient()) {
+        let (removed, retained) = (
+            on_demand_create_terminal_error(e1, true),
+            on_demand_create_terminal_error(e2, false),
+        );
+        assert_eq!(
+            (removed.status(), retained.status()),
+            (expected, S::INTERNAL_SERVER_ERROR)
+        );
+        assert!(has_no_hints(&removed) && has_no_hints(&retained));
+        assert!(
+            !(retained.is_lock_contention()
+                || retained.is_cluster_admission_rejection()
+                || retained.is_live_cap_refusal())
+        );
+    }
+
+    for (det, expected) in [
+        (E::NotFound { message: m() }, S::NOT_FOUND),
+        (E::InvalidRequest { message: m() }, S::BAD_REQUEST),
+        (
+            E::FailedPrecondition { message: m() },
+            S::PRECONDITION_FAILED,
+        ),
+        (
+            E::RestoreContextUnavailable { message: m() },
+            S::PRECONDITION_FAILED,
+        ),
+        (E::Failed { message: m() }, S::INTERNAL_SERVER_ERROR),
+        (E::Conflict { message: m() }, S::CONFLICT),
+        (E::RetainedFilesystemOnlyCopy { message: m() }, S::CONFLICT),
+        (E::NodeTombstoned { message: m() }, S::CONFLICT),
+        (E::EvacuationClaimLost { message: m() }, S::CONFLICT),
+        (E::Unsupported { message: m() }, S::NOT_IMPLEMENTED),
+    ] {
+        let out = on_demand_create_terminal_error(det, false);
+        assert_eq!(out.status(), expected);
+        assert!(has_no_hints(&out));
+    }
+}
