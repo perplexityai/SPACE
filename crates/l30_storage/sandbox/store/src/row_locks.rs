@@ -130,8 +130,10 @@ where
 }
 
 /// Lock the sandbox's row `FOR NO KEY UPDATE` and return its stored lifecycle,
-/// unparsed; `None` when the row is absent. Unlike [`lock_lifecycle`], it lets
-/// a child-row insert's foreign-key check (`FOR KEY SHARE`) through.
+/// unparsed; `None` when the row is absent. The lock lasts until the caller's
+/// transaction ends. The caller must pass its open transaction. Unlike
+/// [`lock_lifecycle`], it lets a child-row insert's foreign-key check
+/// (`FOR KEY SHARE`) through.
 pub async fn lock_lifecycle_no_key_update<C>(
     conn: &mut C,
     sandbox_id: SandboxId,

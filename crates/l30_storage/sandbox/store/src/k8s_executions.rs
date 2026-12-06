@@ -84,7 +84,7 @@ pub async fn active_execution(
                 updated_at,
                 activation_attempt_id, route_activation_id
          FROM sandbox_k8s_executions
-         CROSS JOIN LATERAL (SELECT NULLIF(BTRIM(pod_uid, E' \\t\\n\\r\\x0b\\x0c'), '') AS uid) u
+         CROSS JOIN LATERAL (SELECT NULLIF(BTRIM(pod_uid, E' \\t\\n\\r\\x0b\\x0c\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000'), '') AS uid) u
          WHERE sandbox_id = $1 AND active"
     ))
     .bind(sandbox_id)
@@ -258,7 +258,7 @@ pub async fn list_failed_active_executions(
 ) -> Result<Vec<FailedActiveExecutionRecord>, DbError> {
     Ok(sqlx::query_as::<_, FailedActiveExecutionRecord>(sql!(
         "SELECT s.id, e.k8s_node_name, e.pod_name, e.activation_attempt_id, e.generation,
-                NULLIF(BTRIM(e.pod_uid), '') AS pod_uid, e.route_activation_id,
+                NULLIF(BTRIM(e.pod_uid, E' \\t\\n\\r\\x0b\\x0c\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000'), '') AS pod_uid, e.route_activation_id,
                 COALESCE(
                     e.state IN ('creating', 'created')
                         AND (e.activation_attempt_id IS NOT NULL
@@ -693,9 +693,9 @@ pub async fn active_execution_status(
     create_ttl_secs: i64,
 ) -> Result<Option<ActiveExecutionStatus>, DbError> {
     Ok(sqlx::query_as::<_, ActiveExecutionStatus>(sql!(
-        "SELECT e.generation, e.pod_name, NULLIF(BTRIM(e.pod_uid, E' \\t\\n\\r\\x0b\\x0c'), '') AS pod_uid,
+        "SELECT e.generation, e.pod_name, NULLIF(BTRIM(e.pod_uid, E' \\t\\n\\r\\x0b\\x0c\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000'), '') AS pod_uid,
                     host(e.pod_ip) AS pod_ip, s.active_node_id AS current_node_id,
-                    (s.active_node_id IS NOT NULL AND (s.target_node_id IS NULL OR s.target_node_id = s.active_node_id)) AS pod_node_placed,
+                    (s.placement = 'on_node' AND s.active_node_id IS NOT NULL AND (s.target_node_id IS NULL OR s.target_node_id = s.active_node_id)) AS pod_node_placed,
                     e.k8s_node_name, e.state, s.lifecycle,
                     e.updated_at <= NOW() - make_interval(secs => $2) AS create_age_expired,
                     e.activation_attempt_id,

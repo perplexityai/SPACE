@@ -66,14 +66,14 @@ where
                 SET pod_uid = $4,
                     pod_materialized_at = COALESCE(
                         pod_materialized_at,
-                        CASE WHEN NULLIF(BTRIM($4::TEXT), '') IS NOT NULL THEN NOW() END
+                        CASE WHEN NULLIF(BTRIM($4::TEXT, E' \\t\\n\\r\\x0b\\x0c\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000'), '') IS NOT NULL THEN NOW() END
                     ),
                     updated_at = GREATEST(NOW(), clock_timestamp(), updated_at + INTERVAL '1 microsecond')
               WHERE sandbox_id = $1
                 AND generation IS NOT DISTINCT FROM $2
                 AND active
                 AND activation_attempt_id IS NOT DISTINCT FROM $3
-                AND NULLIF(BTRIM(pod_uid), '') IS NULL
+                AND NULLIF(BTRIM(pod_uid, E' \\t\\n\\r\\x0b\\x0c\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000'), '') IS NULL
                 AND route_activation_id IS NOT DISTINCT FROM $5
                 AND ($6::TIMESTAMPTZ IS NULL OR updated_at = $6)"
     ))
@@ -120,14 +120,14 @@ where
                  k8s_node_name = NULL,
                  pod_materialized_at = COALESCE(
                      pod_materialized_at,
-                     CASE WHEN NULLIF(BTRIM(pod_uid), '') IS NOT NULL THEN NOW() END
+                     CASE WHEN NULLIF(BTRIM(pod_uid, E' \\t\\n\\r\\x0b\\x0c\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000'), '') IS NOT NULL THEN NOW() END
                  ),
-                 updated_at = CASE WHEN NULLIF(BTRIM(pod_uid), '') IS NOT NULL OR pod_ip IS NOT NULL OR k8s_node_name IS NOT NULL THEN GREATEST(NOW(), clock_timestamp(), updated_at + INTERVAL '1 microsecond') ELSE updated_at END
+                 updated_at = CASE WHEN NULLIF(BTRIM(pod_uid, E' \\t\\n\\r\\x0b\\x0c\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000'), '') IS NOT NULL OR pod_ip IS NOT NULL OR k8s_node_name IS NOT NULL THEN GREATEST(NOW(), clock_timestamp(), updated_at + INTERVAL '1 microsecond') ELSE updated_at END
              WHERE sandbox_id = $1
                AND generation = $2
                AND active
                AND state = $3
-               AND NULLIF(BTRIM(pod_uid), '') IS NOT DISTINCT FROM $4
+               AND NULLIF(BTRIM(pod_uid, E' \\t\\n\\r\\x0b\\x0c\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000'), '') IS NOT DISTINCT FROM $4
                AND pod_ip IS NOT DISTINCT FROM $5::INET
                AND k8s_node_name IS NOT DISTINCT FROM $6
              RETURNING updated_at"

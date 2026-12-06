@@ -157,13 +157,14 @@ async fn active_execution_status_and_fences_respect_null_lease_placement_and_liv
     assert_eq!(status_flags().await?, (false, false));
 
     // Target-pinned without active placement stays `pod_node_placed = false`;
-    // matching active placement reports `true`, and mismatched active vs target
-    // reports `false`.
+    // matching `on_node` active placement reports `true`, and mismatched active
+    // vs target or `unplaced` status reports `false`.
     for (placement, active, target, expected_placed) in [
         ("unplaced", None, Some(node_a), false),
-        ("placed", Some(node_a), None, true),
-        ("placed", Some(node_a), Some(node_a), true),
-        ("placed", Some(node_a), Some(node_b), false),
+        ("unplaced", Some(node_a), None, false),
+        ("on_node", Some(node_a), None, true),
+        ("on_node", Some(node_a), Some(node_a), true),
+        ("on_node", Some(node_a), Some(node_b), false),
     ] {
         sqlx::query(sql!(
             "UPDATE sandboxes
@@ -177,6 +178,32 @@ async fn active_execution_status_and_fences_respect_null_lease_placement_and_liv
         .execute(pool)
         .await?;
         assert_eq!(status_flags().await?.0, expected_placed);
+    }
+
+    // Non-space ASCII and Unicode whitespace in `pod_uid` decode as `None` in
+    // `active_execution` / `active_execution_status` and stay compatible with
+    // `claim_attempt_initializing_route` (leaving `\u{00a0}` stored for the
+    // claim below).
+    for blank_uid in ["\t\n", "\u{00a0}"] {
+        sqlx::query(sql!(
+            "UPDATE sandbox_k8s_executions SET pod_uid = $3 WHERE sandbox_id = $1 AND generation = $2"
+        ))
+        .bind(sandbox_id)
+        .bind(generation)
+        .bind(blank_uid)
+        .execute(pool)
+        .await?;
+        let active = crate::k8s_executions::active_execution(pool, sandbox_id, 300)
+            .await?
+            .ok_or("active execution must exist")?;
+        assert!(!active.pod_materialized && active.pod_uid.is_none());
+        assert_eq!(
+            crate::k8s_executions::active_execution_status(pool, sandbox_id, 300)
+                .await?
+                .ok_or("active execution must exist")?
+                .pod_uid,
+            None
+        );
     }
 
     // `activation_attempt_live` requires a non-NULL, unexpired DB-clock lease,
@@ -207,46 +234,95 @@ async fn active_execution_status_and_fences_respect_null_lease_placement_and_liv
         assert!(!status_flags().await?.1);
     }
 
-    // An IP-only `running` row is not retired as unmaterialized by
-    // `finish_missing_pod_generation_pod_uid`, and `record_pod_metadata_on_node`
-    // with `expected_updated_at = None` refuses to clear or clobber a recorded
-    // `pod_ip` for the same UID.
+    // A legacy IP-only `running` row refuses `finish_missing_pod_generation_pod_uid`
+    // without a matching `(expected_pod_ip, expected_updated_at)` fence, and
+    // retires once both match.
     assert!(
         materialize::record_pod_metadata(pool, sandbox_id, generation, None, Some("10.0.0.9"))
             .await?
     );
+    let ip_only_ts = crate::k8s_executions::active_execution_status(pool, sandbox_id, 300)
+        .await?
+        .ok_or("IP-only execution must exist")?
+        .updated_at;
+    for (exp_ip, exp_ts) in [
+        (None, None),
+        (None, Some(ip_only_ts)),
+        (Some("10.0.0.9"), None),
+        (Some("10.0.0.8"), Some(ip_only_ts)),
+        (
+            Some("10.0.0.9"),
+            Some(ip_only_ts - time::Duration::MICROSECOND),
+        ),
+    ] {
+        assert!(
+            !crate::k8s_executions::retire::finish_missing_pod_generation_pod_uid(
+                pool,
+                sandbox_id,
+                generation,
+                None,
+                exp_ip,
+                exp_ts,
+                std::time::Duration::from_secs(300),
+                "forgotten",
+            )
+            .await?
+        );
+    }
     assert!(
-        !crate::k8s_executions::retire::finish_missing_pod_generation_pod_uid(
+        crate::k8s_executions::retire::finish_missing_pod_generation_pod_uid(
             pool,
             sandbox_id,
             generation,
             None,
-            None,
+            Some("10.0.0.9"),
+            Some(ip_only_ts),
             std::time::Duration::from_secs(300),
             "forgotten",
         )
         .await?
     );
+
+    // Mint a fresh generation to verify `record_pod_metadata_on_node` fences
+    // against stale/cleared `pod_ip` when `expected_updated_at = None` and
+    // against mismatched `expected_pod_uid`.
+    let mut tx = handle.begin().await?;
+    row_locks::lock_id(&mut tx, sandbox_id)
+        .await?
+        .ok_or("sandbox row must exist")?;
+    let g2 = claim::mint_generation(&mut tx, sandbox_id).await?;
+    claim::insert_creating_claim(&mut tx, sandbox_id, g2, "pod-status-2", "sandboxes")
+        .await?
+        .ok_or("second claim must insert")?;
+    tx.commit().await?;
     assert!(
-        materialize::record_pod_metadata(
-            pool,
-            sandbox_id,
-            generation,
+        materialize::record_pod_metadata(pool, sandbox_id, g2, Some("uid-live"), Some("10.0.0.9"),)
+            .await?
+    );
+    let live_ts = crate::k8s_executions::active_execution_status(pool, sandbox_id, 300)
+        .await?
+        .ok_or("second active execution must exist")?
+        .updated_at;
+    for (exp_uid, exp_ts, new_uid, new_ip) in [
+        (Some("uid-live"), None, Some("uid-live"), None),
+        (Some("uid-live"), None, Some("uid-live"), Some("10.0.0.8")),
+        (Some("uid-live"), None, Some("uid-replacement"), None),
+        (
+            Some("uid-wrong"),
+            Some(live_ts - time::Duration::MICROSECOND),
             Some("uid-live"),
             Some("10.0.0.9"),
-        )
-        .await?
-    );
-    for stale_ip in [None, Some("10.0.0.8")] {
+        ),
+    ] {
         assert!(
             !materialize::record_pod_metadata_on_node(
                 pool,
                 sandbox_id,
-                generation,
-                Some("uid-live"),
-                None,
-                Some("uid-live"),
-                stale_ip,
+                g2,
+                exp_uid,
+                exp_ts,
+                new_uid,
+                new_ip,
                 Some("node-stale"),
             )
             .await?

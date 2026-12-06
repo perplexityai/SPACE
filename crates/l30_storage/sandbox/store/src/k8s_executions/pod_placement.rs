@@ -46,7 +46,7 @@ pub async fn refresh_selected_route_pod_ip(
                AND active
                AND pod_name = $4
                AND COALESCE(route_activation_id, activation_attempt_id) = $5
-               AND NULLIF(BTRIM(pod_uid), '') = $6
+               AND NULLIF(BTRIM(pod_uid, E' \\t\\n\\r\\x0b\\x0c\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000'), '') = $6
              RETURNING 1"
     ))
     .bind(pod_ip)
@@ -84,7 +84,7 @@ pub async fn record_confirmed_pod_ip(
              WHERE sandbox_id = $2
                AND generation = $3
                AND active
-               AND NULLIF(BTRIM(pod_uid), '') = $4
+               AND NULLIF(BTRIM(pod_uid, E' \\t\\n\\r\\x0b\\x0c\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000'), '') = $4
                AND (
                    (state = 'created' AND pod_ip IS NULL)
                    OR (state = 'running' AND pod_ip = $1::INET)
@@ -132,7 +132,7 @@ where
     }
     // Sample `clock_timestamp()` after `FOR UPDATE` so lock wait can't preserve an expired lease.
     Ok(sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions SET state = CASE WHEN state = 'recovering' THEN state ELSE 'creating' END, pod_uid = NULL, pod_ip = NULL, pod_materialized_at = COALESCE(pod_materialized_at, CASE WHEN NULLIF(BTRIM(pod_uid, E' \\t\\n\\r\\x0b\\x0c'), '') IS NOT NULL THEN clock.sample_now END), activation_attempt_id = CASE WHEN ($3 IS NOT NULL AND activation_attempt_id = $3) OR ($3 IS NULL AND activation_attempt_id IS NOT NULL AND (COALESCE(activation_attempt_expires_at > clock.sample_now, TRUE) OR route_activation_id IS NULL OR activation_attempt_id > route_activation_id)) THEN activation_attempt_id END, activation_attempt_expires_at = CASE WHEN ($3 IS NOT NULL AND activation_attempt_id = $3) OR ($3 IS NULL AND activation_attempt_id IS NOT NULL AND (COALESCE(activation_attempt_expires_at > clock.sample_now, TRUE) OR route_activation_id IS NULL OR activation_attempt_id > route_activation_id)) THEN activation_attempt_expires_at WHEN state IN ('creating', 'created') AND activation_attempt_expires_at IS NOT NULL THEN LEAST(activation_attempt_expires_at, clock.sample_now) END, activation_attempt_target_state = CASE WHEN ($3 IS NOT NULL AND activation_attempt_id = $3) OR ($3 IS NULL AND activation_attempt_id IS NOT NULL AND (COALESCE(activation_attempt_expires_at > clock.sample_now, TRUE) OR route_activation_id IS NULL OR activation_attempt_id > route_activation_id)) THEN activation_attempt_target_state END, updated_at = GREATEST(NOW(), clock.sample_now, updated_at + INTERVAL '1 microsecond') FROM (SELECT clock_timestamp() AS sample_now) AS clock WHERE sandbox_id = $1 AND generation = $2 AND active AND ($3::UUID IS NULL OR activation_attempt_id = $3) RETURNING 1"
+        "UPDATE sandbox_k8s_executions SET state = CASE WHEN state = 'recovering' THEN state ELSE 'creating' END, pod_uid = NULL, pod_ip = NULL, pod_materialized_at = COALESCE(pod_materialized_at, CASE WHEN NULLIF(BTRIM(pod_uid, E' \\t\\n\\r\\x0b\\x0c\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000'), '') IS NOT NULL THEN clock.sample_now END), activation_attempt_id = CASE WHEN ($3 IS NOT NULL AND activation_attempt_id = $3) OR ($3 IS NULL AND activation_attempt_id IS NOT NULL AND (COALESCE(activation_attempt_expires_at > clock.sample_now, TRUE) OR route_activation_id IS NULL OR activation_attempt_id > route_activation_id)) THEN activation_attempt_id END, activation_attempt_expires_at = CASE WHEN ($3 IS NOT NULL AND activation_attempt_id = $3) OR ($3 IS NULL AND activation_attempt_id IS NOT NULL AND (COALESCE(activation_attempt_expires_at > clock.sample_now, TRUE) OR route_activation_id IS NULL OR activation_attempt_id > route_activation_id)) THEN activation_attempt_expires_at WHEN state IN ('creating', 'created') AND activation_attempt_expires_at IS NOT NULL THEN LEAST(activation_attempt_expires_at, clock.sample_now) END, activation_attempt_target_state = CASE WHEN ($3 IS NOT NULL AND activation_attempt_id = $3) OR ($3 IS NULL AND activation_attempt_id IS NOT NULL AND (COALESCE(activation_attempt_expires_at > clock.sample_now, TRUE) OR route_activation_id IS NULL OR activation_attempt_id > route_activation_id)) THEN activation_attempt_target_state END, updated_at = GREATEST(NOW(), clock.sample_now, updated_at + INTERVAL '1 microsecond') FROM (SELECT clock_timestamp() AS sample_now) AS clock WHERE sandbox_id = $1 AND generation = $2 AND active AND ($3::UUID IS NULL OR activation_attempt_id = $3) RETURNING 1"
     ))
     .bind(sandbox_id)
     .bind(generation)

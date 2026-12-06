@@ -330,7 +330,7 @@ where
                         AND generation = $2
                         AND active
                         AND state IN ('creating', 'recovering')
-                        AND NULLIF(BTRIM(pod_uid), '') IS NULL
+                        AND NULLIF(BTRIM(pod_uid, E' \\t\\n\\r\\x0b\\x0c\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000'), '') IS NULL
                         AND route_activation_id IS NULL
                       RETURNING activation_attempt_id, updated_at"
     ))
@@ -376,7 +376,7 @@ where
                         AND generation = $2
                         AND active
                         AND route_activation_id IS NULL
-                        AND NULLIF(BTRIM(pod_uid), '') IS NOT NULL
+                        AND NULLIF(BTRIM(pod_uid, E' \\t\\n\\r\\x0b\\x0c\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000'), '') IS NOT NULL
                       RETURNING activation_attempt_id, updated_at"
     ))
     .bind(sandbox_id)
