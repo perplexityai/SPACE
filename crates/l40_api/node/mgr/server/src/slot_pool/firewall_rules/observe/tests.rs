@@ -18,7 +18,7 @@ async fn observe(
     nft: &Arc<Nft<'static>>,
     budget: Duration,
 ) -> Result<FirewallObservation, Refusal> {
-    let not_applying = |_: u32, _: &SlotTarget| false;
+    let not_applying = |_: u32, _: &SlotTarget| None;
     let observed = pool.observe_firewall_rules_with(
         store,
         (NODE, 12),
@@ -77,10 +77,10 @@ async fn the_census_accounts_for_every_record() {
     let slots = |first: SlotOutcome| {
         vec![
             slot(0, true, Some(verified), first),
-            slot(1, true, None, missing),
-            slot(2, false, None, missing),
-            slot(3, true, None, ineligible),
-            slot(4, true, None, ineligible),
+            slot(1, true, None, missing.clone()),
+            slot(2, false, None, missing.clone()),
+            slot(3, true, None, ineligible.clone()),
+            slot(4, true, None, ineligible.clone()),
             slot(
                 5,
                 true,
@@ -120,10 +120,10 @@ async fn the_census_accounts_for_every_record() {
     let observed = observed.unwrap();
     let unconfirmed = SlotOutcome::Unknown(Unknown::Unconfirmed);
     let unreached = [
-        slot(0, true, None, unconfirmed),
-        slot(1, true, None, unconfirmed),
-        slot(2, false, None, unconfirmed),
-        slot(3, true, None, ineligible),
+        slot(0, true, None, unconfirmed.clone()),
+        slot(1, true, None, unconfirmed.clone()),
+        slot(2, false, None, unconfirmed.clone()),
+        slot(3, true, None, ineligible.clone()),
         slot(4, true, None, ineligible),
         slot(5, true, None, unconfirmed),
     ];
@@ -225,13 +225,13 @@ async fn changes_before_finalizing_leave_no_reading_standing() {
     let outcomes: Vec<_> = observed
         .slots
         .iter()
-        .map(|slot| (slot.outcome, slot.target.slot_generation))
+        .map(|slot| (slot.outcome.clone(), slot.target.slot_generation))
         .collect();
     let missing = SlotOutcome::Unknown(Unknown::NamespaceMissing);
     // Each slot gap's slot at its final lifecycle.
     let final_lifecycles = [
-        (unconfirmed, 1),
-        (unconfirmed, 2),
+        (unconfirmed.clone(), 1),
+        (unconfirmed.clone(), 2),
         (unconfirmed, 1),
         (missing, 1),
     ];

@@ -399,3 +399,69 @@ async fn an_uncertain_start_refuses_only_itself() {
     let seen = (Some(13), Some(installed(13)), true);
     assert_eq!(*launched.lock().unwrap(), [seen.clone(), seen]);
 }
+
+/// Starts `lease` and drops the start during its install, then lets the
+/// install end and waits for its work.
+async fn dropped_during_install(bound: &Bound, lease: &SlotInfo) {
+    let (entered, release) = gate(&bound.host.installed);
+    let link = bound.host.link(lease.slot);
+    let (service, leased) = (bound.service.clone(), lease.clone());
+    let starting = tokio::spawn(async move { start(&service, &leased, &link).await });
+    bounded(entered).await.unwrap();
+    starting.abort();
+    assert!(bounded(starting).await.unwrap_err().is_cancelled());
+    release.send(()).unwrap();
+    applied(&bound.service).await;
+}
+
+// Catches a start's refused install left unremembered, so a census reads its
+// slot as a mismatch, or a start dropped during its install whose result is
+// lost: its refusal unremembered, or an earlier one its verified install leaves.
+#[tokio::test]
+async fn a_start_remembers_a_refused_install() {
+    use crate::slot_pool::SlotOutcome;
+    use crate::slot_pool::firewall_rules::observe::Failure;
+    use crate::slot_pool::firewall_rules::tests::REFUSAL;
+    let bound = bind_all(None, Some(12)).await;
+    let lease = pooled(&bound.service).await;
+    // Blanks the leased slot, as a reset does, under `fault`.
+    let blank = |fault| {
+        bound
+            .host
+            .tables
+            .lock()
+            .unwrap()
+            .remove(&bound.namespaces[0]);
+        *bound.host.fault.lock().unwrap() = fault;
+    };
+    let (sync, pool) = (
+        bound.service.firewall_sync.clone().unwrap(),
+        &bound.service.pool,
+    );
+    let census = async |round| {
+        let round = bounded(sync.observe(pool, 12, round).unwrap()).await;
+        let slots = &round.answer.as_ref().unwrap().slots;
+        slots
+            .iter()
+            .map(|slot| slot.outcome.clone())
+            .collect::<Vec<_>>()
+    };
+    let refused = SlotOutcome::Failed(Failure::InstallRefused {
+        error: REFUSAL.into(),
+    });
+    let verified = SlotOutcome::Verified;
+    blank(Some(Fault::Refuses));
+    dropped_during_install(&bound, &lease).await;
+    assert_eq!(census(1).await, [refused.clone(), verified.clone()]);
+    // Verified, then blanked again without an install.
+    *bound.host.fault.lock().unwrap() = None;
+    dropped_during_install(&bound, &lease).await;
+    blank(None);
+    let unproved = SlotOutcome::Failed(Failure::RulesMismatch);
+    assert_eq!(census(2).await, [unproved, verified.clone()]);
+    blank(Some(Fault::Refuses));
+    start(&bound.service, &lease, &bound.host.link(0))
+        .await
+        .unwrap_err();
+    assert_eq!(census(3).await, [refused, verified]);
+}

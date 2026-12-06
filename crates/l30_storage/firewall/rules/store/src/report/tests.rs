@@ -26,7 +26,9 @@ fn incomplete(
 /// Every gap and slot outcome as the version 1 document stores it, in its
 /// canonical order, read back by the derived `Deserialize`. Catches a renamed
 /// field, tag or value, which a retained document would then compare as a
-/// conflict, and a gap order other than host-wide first, then by slot.
+/// conflict, a gap order other than host-wide first, then by slot, or an
+/// install error kept with a NUL, which jsonb refuses, or past its bound or
+/// cut inside a character.
 #[test]
 fn every_document_variant_is_written_as_frozen_and_reads_back() {
     let census = Census::Incomplete {
@@ -55,6 +57,9 @@ fn every_document_variant_is_written_as_frozen_and_reads_back() {
     ]
     .into_iter()
     .chain(reasons.map(SlotOutcome::Unknown))
+    .chain([SlotOutcome::Failed(Failure::InstallRefused {
+        error: format!("no\0s{}", "\u{20ac}".repeat(50)),
+    })])
     .zip(0..)
     .map(|(outcome, slot_id)| slot(slot_id, outcome))
     .collect::<Vec<_>>();
@@ -78,6 +83,12 @@ fn every_document_variant_is_written_as_frozen_and_reads_back() {
         unknown(5, "ineligible"),
         unknown(6, "namespace_unreadable"),
         unknown(7, "table_unreadable"),
+        {
+            "outcome": "failed",
+            "slot_id": 8,
+            "slot_generation": 9,
+            "reason": {"install_refused": {"error": format!("nos{}", "\u{20ac}".repeat(41))}},
+        },
     ]);
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(&report.document).unwrap(),
@@ -137,6 +148,9 @@ fn a_slot_gap_fits_only_its_unknown_reasons() {
         SlotOutcome::Verified,
         SlotOutcome::Applying,
         SlotOutcome::Failed(Failure::RulesMismatch),
+        SlotOutcome::Failed(Failure::InstallRefused {
+            error: "nft said no".into(),
+        }),
         SlotOutcome::Unknown(R::Ineligible),
         SlotOutcome::Unknown(R::NamespaceMissing),
         SlotOutcome::Unknown(R::NamespaceUnreadable),
@@ -149,7 +163,7 @@ fn a_slot_gap_fits_only_its_unknown_reasons() {
             CensusGap::Unread { slot_id: 0 },
         ] {
             let fits = matches!(
-                (gap, outcome),
+                (gap, &outcome),
                 (
                     CensusGap::Missing { .. },
                     SlotOutcome::Unknown(R::NamespaceMissing)
@@ -158,7 +172,7 @@ fn a_slot_gap_fits_only_its_unknown_reasons() {
                     SlotOutcome::Unknown(R::Unconfirmed | R::NamespaceUnreadable)
                 )
             );
-            let report = incomplete(vec![gap], 0, vec![slot(0, outcome)]);
+            let report = incomplete(vec![gap], 0, vec![slot(0, outcome.clone())]);
             assert_eq!(
                 report.err(),
                 (!fits).then_some(InvalidReport::GapContradictsSlot(0)),

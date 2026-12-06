@@ -20,7 +20,7 @@ use crate::proto::{
     FirewallRulesSlotReason,
 };
 use crate::slot_pool::firewall_rules::observe::{
-    CensusGap, Failure, Refusal, SWEEP_BUDGET, SlotEvidence, SlotOutcome, Unknown,
+    Apply, CensusGap, Failure, Refusal, SWEEP_BUDGET, SlotEvidence, SlotOutcome, Unknown,
 };
 use crate::slot_pool::{FirewallObservation, NetworkPool, NotRunnable, SlotTarget};
 
@@ -74,10 +74,15 @@ fn gap(gap: &CensusGap) -> FirewallRulesCensusGap {
 fn slot(slot: &SlotEvidence) -> FirewallRulesSlotEvidence {
     use FirewallRulesSlotOutcome as Outcome;
     use FirewallRulesSlotReason as Reason;
-    let (outcome, reason) = match slot.outcome {
+    let mut error = String::new();
+    let (outcome, reason) = match &slot.outcome {
         SlotOutcome::Verified => (Outcome::Verified, Reason::Unspecified),
         SlotOutcome::Applying => (Outcome::Applying, Reason::Unspecified),
         SlotOutcome::Failed(Failure::RulesMismatch) => (Outcome::Failed, Reason::RulesMismatch),
+        SlotOutcome::Failed(Failure::InstallRefused { error: refused }) => {
+            error.clone_from(refused);
+            (Outcome::Failed, Reason::InstallRefused)
+        }
         SlotOutcome::Unknown(unknown) => (
             Outcome::Unknown,
             match unknown {
@@ -94,6 +99,7 @@ fn slot(slot: &SlotEvidence) -> FirewallRulesSlotEvidence {
         slot_generation: Some(slot.target.slot_generation),
         outcome: outcome.into(),
         reason: reason.into(),
+        error,
     }
 }
 
@@ -247,17 +253,21 @@ impl FirewallSync {
         });
     }
 
-    /// The live binding has this generation armed and its pass still to run
-    /// on `target`.
-    pub(super) fn applying(&self, generation: u64, slot_id: u32, target: &SlotTarget) -> bool {
+    /// Pending when the live binding has this generation armed and its pass
+    /// still to run on `target`, else the slot's remembered failed install of
+    /// it. One borrow, so an install that just ended is seen as one or the other.
+    pub(super) fn applying(
+        &self,
+        generation: u64,
+        slot_id: u32,
+        target: &SlotTarget,
+    ) -> Option<Apply> {
         if self.ended.is_cancelled() {
-            return false;
+            return None;
         }
         let wanted = self.wanted.borrow();
-        let Some(wanted) = wanted.as_ref().filter(|w| w.generation == generation) else {
-            return false;
-        };
-        match &wanted.pass {
+        let wanted = wanted.as_ref().filter(|w| w.generation == generation)?;
+        let pending = match &wanted.pass {
             // Not listed yet: an `All` pass takes every eligible slot.
             None => match self.fixture.slots {
                 #[cfg(test)]
@@ -273,7 +283,11 @@ impl FirewallSync {
                         .is_none_or(|listed| listed.same_occupant(target))
             }),
             Some(Err(_)) => false,
+        };
+        if pending {
+            return Some(Apply::Pending);
         }
+        wanted.refused.get(&slot_id).cloned().map(Apply::Refused)
     }
 }
 

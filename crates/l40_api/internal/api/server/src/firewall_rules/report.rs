@@ -97,10 +97,19 @@ fn gap(gap: &FirewallRulesCensusGap) -> Result<CensusGap, Status> {
 fn slot(slot: &FirewallRulesSlotEvidence) -> Result<SlotEvidence, Status> {
     use FirewallRulesSlotOutcome as O;
     use FirewallRulesSlotReason as R;
-    let outcome = match (O::try_from(slot.outcome), R::try_from(slot.reason)) {
+    let (outcome, reason) = (O::try_from(slot.outcome), R::try_from(slot.reason));
+    if !slot.error.is_empty() && reason != Ok(R::InstallRefused) {
+        return Err(malformed(
+            "an install error is set on a slot that wasn't refused",
+        ));
+    }
+    let outcome = match (outcome, reason) {
         (Ok(O::Verified), Ok(R::Unspecified)) => SlotOutcome::Verified,
         (Ok(O::Applying), Ok(R::Unspecified)) => SlotOutcome::Applying,
         (Ok(O::Failed), Ok(R::RulesMismatch)) => SlotOutcome::Failed(Failure::RulesMismatch),
+        (Ok(O::Failed), Ok(R::InstallRefused)) => SlotOutcome::Failed(Failure::InstallRefused {
+            error: slot.error.clone(),
+        }),
         (Ok(O::Unknown), Ok(R::Ineligible)) => SlotOutcome::Unknown(UnknownReason::Ineligible),
         (Ok(O::Unknown), Ok(R::NamespaceMissing)) => {
             SlotOutcome::Unknown(UnknownReason::NamespaceMissing)

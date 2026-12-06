@@ -25,13 +25,16 @@ pub const REPORT_MAX_AGE: Duration = Duration::from_secs(300);
 /// Most slots one report may describe: one past node-mgr's largest pool,
 /// `MAX_IPV4_NETWORK_SLOTS`.
 const MAX_REPORT_SLOTS: usize = 16_384;
+/// Most bytes of an install error the document keeps, as node-manager's
+/// `MAX_INSTALL_ERROR_BYTES` cuts it.
+const MAX_INSTALL_ERROR_BYTES: usize = 128;
 /// Most managed namespaces no slot accounts for one report may count, 64
 /// times `MAX_REPORT_SLOTS`. A larger count is malformed, not stored.
 const MAX_EXTRA_NAMESPACES: u64 = 64 * MAX_REPORT_SLOTS as u64;
-/// The accepted document's only schema version. Any change to the document
-/// needs a new one: a retained document would otherwise compare as a conflict.
-/// No caller stores a report yet, so version 1 may still change until one
-/// does.
+/// The accepted document's only schema version. Any change to an existing
+/// document's form needs a new one: a retained document would otherwise compare
+/// as a conflict. A new value leaves every existing document as it was. No
+/// caller stores a report yet, so version 1 may still change until one does.
 const DOCUMENT_VERSION: u64 = 1;
 
 /// Why a report isn't well formed.
@@ -101,10 +104,10 @@ impl CensusGap {
     }
 
     /// Whether the outcome of the slot this gap names agrees with it.
-    fn fits(self, outcome: SlotOutcome) -> bool {
+    fn fits(self, outcome: &SlotOutcome) -> bool {
         use UnknownReason as R;
         match self {
-            Self::Missing { .. } => outcome == SlotOutcome::Unknown(R::NamespaceMissing),
+            Self::Missing { .. } => *outcome == SlotOutcome::Unknown(R::NamespaceMissing),
             Self::Unread { .. } => matches!(
                 outcome,
                 SlotOutcome::Unknown(R::Unconfirmed | R::NamespaceUnreadable)
@@ -115,7 +118,7 @@ impl CensusGap {
 }
 
 /// What the worker observed in one slot.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum SlotOutcome {
     Verified,
     /// Mismatched while apply work for the slot was pending.
@@ -125,10 +128,15 @@ pub enum SlotOutcome {
 }
 
 /// Its serde form is the document's.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Failure {
     RulesMismatch,
+    /// An install of the revision failed on the slot and none has verified
+    /// there since, with nft's error.
+    InstallRefused {
+        error: String,
+    },
 }
 
 /// Its serde form is the document's.
@@ -144,7 +152,7 @@ pub enum UnknownReason {
     Unconfirmed,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SlotEvidence {
     pub slot_id: u32,
     /// The slot's lifecycle generation when observed.
@@ -279,8 +287,14 @@ impl Report {
         }) {
             return Err(InvalidReport::DuplicateSlot(slot));
         }
-        for slot in &slots {
+        for slot in &mut slots {
             stored("slot_generation", slot.slot_generation)?;
+            // Cut, not refused, so a sender with a longer bound still reports; jsonb
+            // refuses a NUL.
+            if let SlotOutcome::Failed(Failure::InstallRefused { error }) = &mut slot.outcome {
+                error.retain(|c| c != '\0');
+                error.truncate(error.floor_char_boundary(MAX_INSTALL_ERROR_BYTES));
+            }
         }
         let (stored_round, stored_generation, stored_epoch) = (
             stored("round", round)?,
@@ -320,7 +334,7 @@ impl Report {
                         .and_then(|index| slots.get(index));
                     match slot {
                         None => return Err(InvalidReport::GapForUnlistedSlot(slot_id)),
-                        Some(slot) if !gap.fits(slot.outcome) => {
+                        Some(slot) if !gap.fits(&slot.outcome) => {
                             return Err(InvalidReport::GapContradictsSlot(slot_id));
                         }
                         Some(_) => {}
