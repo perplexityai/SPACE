@@ -1460,8 +1460,12 @@ async fn preview_preserves_fence_holders_scope_and_overflow() -> TestResult {
         for limit in [0, 1, expected.len() as u32] {
             let bounded =
                 preview_node_references(&mut *tx, node, name, &listed, TTL_SECS, limit).await?;
-            assert_eq!(bounded.rows, preview.rows[..limit as usize]);
             assert_eq!(bounded.overflow, (limit as usize) < expected.len());
+            if bounded.overflow {
+                assert_eq!(bounded.rows, []);
+            } else {
+                assert_eq!(bounded.rows, preview.rows);
+            }
         }
         let stopped_row = preview
             .rows
@@ -1503,5 +1507,65 @@ async fn preview_preserves_fence_holders_scope_and_overflow() -> TestResult {
     assert!(execution_active(pool, source).await?);
     assert!(execution_active(pool, other_execution).await?);
     assert_eq!(placement(pool, stopped).await?.2, Some(node));
+    Ok(())
+}
+
+/// Over its limit the preview answers overflow without reading the pin
+/// repair's proof, which no caller can use then: with the proof's storage
+/// locations locked past the read's `lock_timeout`, an over-limit preview
+/// still answers, while one at its limit must read the proof and is cut
+/// off. Once the lock goes, the preview at its limit answers as before.
+#[tokio::test(flavor = "current_thread")]
+async fn over_its_limit_the_preview_reads_no_proof() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    let node = insert_node(pool).await?;
+    let (first, _) = proven(pool, node).await?;
+    let (second, _) = proven(pool, node).await?;
+    let listed = HashMap::new();
+    let mut holder = pool.begin().await?;
+    sqlx::query(sql!(
+        "LOCK TABLE snapshot_storage_locations IN ACCESS EXCLUSIVE MODE"
+    ))
+    .execute(&mut *holder)
+    .await?;
+    let preview = |limit: u32| {
+        let listed = &listed;
+        async move {
+            let mut tx = pool.begin().await?;
+            tx.set_local_lock_timeout(Duration::from_millis(100))
+                .await?;
+            let preview =
+                preview_node_references(&mut *tx, node, Some(NODE_NAME), listed, TTL_SECS, limit)
+                    .await;
+            tx.rollback().await?;
+            TestResult::Ok(preview)
+        }
+    };
+
+    let over = preview(1).await??;
+    assert!(over.overflow);
+    assert_eq!(over.rows, []);
+    let error = preview(2)
+        .await?
+        .expect_err("the preview at its limit reads the proof");
+    assert_eq!(error.sqlstate(), Some("55P03"), "{error}");
+    holder.rollback().await?;
+
+    let at = preview(2).await??;
+    assert!(!at.overflow);
+    assert_eq!(
+        at.rows
+            .iter()
+            .map(|row| (row.sandbox_id, row.releases_placement))
+            .collect::<Vec<_>>(),
+        {
+            let mut expected = vec![(first, true), (second, true)];
+            expected.sort();
+            expected
+        }
+    );
     Ok(())
 }
