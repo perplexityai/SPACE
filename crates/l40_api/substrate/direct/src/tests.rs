@@ -4876,12 +4876,11 @@ async fn delete_execution_fenced_refuses_replacement_and_blocks_concurrent_activ
             })
             .await?;
         let placed = outcome.active_node_id.expect("placed node");
-        let generation = i64::try_from(
-            outcome
-                .binding
-                .expect("direct create binding")
-                .execution_generation,
-        )?;
+        assert_eq!(
+            outcome.binding.expect("binding").execution_generation,
+            if wait_until_ready { 1 } else { 2 }
+        );
+        let lease = outcome.lease_completion.expect("lease");
         if wait_until_ready {
             sqlx::query("UPDATE sandboxes SET lifecycle = 'failed' WHERE id = $1")
                 .bind(sandbox_id.as_uuid())
@@ -4908,14 +4907,14 @@ async fn delete_execution_fenced_refuses_replacement_and_blocks_concurrent_activ
             created_at: row.created_at,
             active_node_id: Some(placed),
             restore_lease_token: None,
-            execution_generation: Some(generation),
-            activation_attempt_id: None,
+            execution_generation: Some(lease.generation),
+            activation_attempt_id: Some(lease.attempt_id),
             only_failed: wait_until_ready,
         });
     }
 
     let (fence_a, fence_b) = (fences[0], fences[1]);
-    assert_eq!(fence_a.execution_generation, Some(2));
+    assert!(fence_a.execution_generation == Some(2) && fence_a.activation_attempt_id.is_some());
     let db = Db::from(pool.clone());
 
     substrate
@@ -4930,7 +4929,13 @@ async fn delete_execution_fenced_refuses_replacement_and_blocks_concurrent_activ
     );
     tx_a.rollback().await?;
     assert_eq!(state.get(&sbx_a.to_string()).await?.status, "running");
+    substrate
+        .delete_created_execution(sbx_a, None, None)
+        .await?;
+    state.get(&sbx_a.to_string()).await.unwrap_err();
 
+    route_identities::delete(pool, sbx_b).await?;
+    assert!(route_identities::get(pool, sbx_b).await?.is_none());
     let mut tx_b = db.begin().await?;
     let claimed_b = sbx_create::claim_failed_create_for_delete(&mut tx_b, sbx_b, fence_b, None)
         .await?
@@ -4943,16 +4948,18 @@ async fn delete_execution_fenced_refuses_replacement_and_blocks_concurrent_activ
     );
     tx_b.commit().await?;
 
-    let conflict = substrate
-        .reserve_direct_activation_route_identity(sbx_b, node_id)
-        .await;
-    assert!(matches!(conflict, Err(SubstrateError::Conflict { .. })));
+    assert!(matches!(
+        substrate
+            .reserve_direct_activation_route_identity(sbx_b, node_id)
+            .await,
+        Err(SubstrateError::Conflict { .. })
+    ));
     assert!(matches!(
         SubstrateAdapter::delete_execution(substrate, sbx_b).await,
         Err(SubstrateError::Unavailable { .. })
     ));
     substrate
-        .delete_created_execution(sbx_b, fence_b.active_node_id)
+        .delete_created_execution(sbx_b, fence_b.active_node_id, fence_b.execution_generation)
         .await?;
     state.get(&sbx_b.to_string()).await.unwrap_err();
     assert!(route_identities::get(pool, sbx_b).await?.is_none());
@@ -4963,13 +4970,12 @@ async fn delete_execution_fenced_refuses_replacement_and_blocks_concurrent_activ
             &mut *tx,
             sbx_b,
             fence_b,
-            Some(claimed_b),
+            Some(claimed_b)
         )
         .await?
     );
     tx.commit().await?;
     assert!(get_sbx(pool, sbx_b).await?.is_none());
-
     drop(server);
     Ok(())
 }

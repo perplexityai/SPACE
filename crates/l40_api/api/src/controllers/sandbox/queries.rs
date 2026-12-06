@@ -496,7 +496,12 @@ fn on_demand_create_terminal_error(
         | SubstrateError::ActivationInFlight { message, .. }
         | SubstrateError::AdmissionRejected { message, .. }
         | SubstrateError::Cancelled { message }
-        | SubstrateError::LockContention { message } => SubstrateError::Failed { message },
+        | SubstrateError::LockContention { message } => SubstrateError::Failed {
+            message: message
+                .strip_suffix("; retry")
+                .unwrap_or(&message)
+                .to_string(),
+        },
         deterministic @ (SubstrateError::Conflict { .. }
         | SubstrateError::FailedPrecondition { .. }
         | SubstrateError::Failed { .. }

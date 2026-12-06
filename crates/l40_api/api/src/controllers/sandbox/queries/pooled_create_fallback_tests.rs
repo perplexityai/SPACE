@@ -139,6 +139,12 @@ fn on_demand_create_and_post_rollback_errors_demote_when_sandbox_survives() {
     use StatusCode as S;
     use pplx_space_sandbox_model::SandboxActivationAttemptId;
 
+    let (s503, s429, s500, s412) = (
+        S::SERVICE_UNAVAILABLE,
+        S::TOO_MANY_REQUESTS,
+        S::INTERNAL_SERVER_ERROR,
+        S::PRECONDITION_FAILED,
+    );
     let hint = Duration::from_secs(2);
     let has_no_hints = |e: &ControllerError| {
         e.retry_after().is_none()
@@ -148,22 +154,19 @@ fn on_demand_create_and_post_rollback_errors_demote_when_sandbox_survives() {
     for (err, expected) in [
         (
             ControllerError::service_unavailable("u").with_retry_after(hint),
-            S::SERVICE_UNAVAILABLE,
+            s503,
         ),
         (
             ControllerError::rate_limited("s").with_retry_after_header(hint),
-            S::TOO_MANY_REQUESTS,
+            s429,
         ),
-        (ControllerError::lock_contention(), S::SERVICE_UNAVAILABLE),
+        (ControllerError::lock_contention(), s503),
     ] {
         let (removed, retained) = (
             post_rollback_controller_error(err.clone(), true),
             post_rollback_controller_error(err, false),
         );
-        assert_eq!(
-            (removed.status(), retained.status()),
-            (expected, S::INTERNAL_SERVER_ERROR)
-        );
+        assert_eq!((removed.status(), retained.status()), (expected, s500));
         assert!(
             !retained.is_lock_contention() && has_no_hints(&removed) && has_no_hints(&retained)
         );
@@ -183,7 +186,9 @@ fn on_demand_create_and_post_rollback_errors_demote_when_sandbox_survives() {
     };
     let mk_transient = || {
         let u503 = [
-            E::Unavailable { message: m() },
+            E::Unavailable {
+                message: "abandoned; retry".into(),
+            },
             E::KubeApiUnavailable { message: m() },
             E::SandboxNoPod { message: m() },
             E::Unschedulable { message: m() },
@@ -218,14 +223,14 @@ fn on_demand_create_and_post_rollback_errors_demote_when_sandbox_survives() {
             rej(K::NoFreeSlot, false),
             rej(K::UnscheduledPodBacklog, false),
         ];
-        let s429 = [
+        let r429 = [
             rej(K::RateLimited, false),
             rej(K::EmptyCluster, false),
             rej(K::LiveCap, true),
         ];
         u503.into_iter()
-            .map(|e| (e, S::SERVICE_UNAVAILABLE))
-            .chain(s429.into_iter().map(|e| (e, S::TOO_MANY_REQUESTS)))
+            .map(|e| (e, s503))
+            .chain(r429.into_iter().map(|e| (e, s429)))
             .collect::<Vec<_>>()
     };
 
@@ -234,11 +239,9 @@ fn on_demand_create_and_post_rollback_errors_demote_when_sandbox_survives() {
             on_demand_create_terminal_error(e1, true),
             on_demand_create_terminal_error(e2, false),
         );
-        assert_eq!(
-            (removed.status(), retained.status()),
-            (expected, S::INTERNAL_SERVER_ERROR)
-        );
+        assert_eq!((removed.status(), retained.status()), (expected, s500));
         assert!(has_no_hints(&removed) && has_no_hints(&retained));
+        assert!(!retained.to_string().ends_with("; retry"));
         assert!(
             !(retained.is_lock_contention()
                 || retained.is_cluster_admission_rejection()
@@ -249,15 +252,9 @@ fn on_demand_create_and_post_rollback_errors_demote_when_sandbox_survives() {
     for (det, expected) in [
         (E::NotFound { message: m() }, S::NOT_FOUND),
         (E::InvalidRequest { message: m() }, S::BAD_REQUEST),
-        (
-            E::FailedPrecondition { message: m() },
-            S::PRECONDITION_FAILED,
-        ),
-        (
-            E::RestoreContextUnavailable { message: m() },
-            S::PRECONDITION_FAILED,
-        ),
-        (E::Failed { message: m() }, S::INTERNAL_SERVER_ERROR),
+        (E::FailedPrecondition { message: m() }, s412),
+        (E::RestoreContextUnavailable { message: m() }, s412),
+        (E::Failed { message: m() }, s500),
         (E::Conflict { message: m() }, S::CONFLICT),
         (E::RetainedFilesystemOnlyCopy { message: m() }, S::CONFLICT),
         (E::NodeTombstoned { message: m() }, S::CONFLICT),

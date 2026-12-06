@@ -54,21 +54,26 @@ use pplx_space_sandbox_store::create::{
 };
 
 /// Compensate a create-rollback delete claim in `claimed` by restoring a
-/// committed `deleting` transition back to `failed` and clearing the slot.
+/// committed `deleting` transition back to `failed`. Returns `true` once the
+/// claim is restored or proven superseded (clearing `claimed`), or `false`
+/// when a database error or an active `delete_sandbox` operation requires a
+/// later retry.
 pub async fn release_create_rollback_claim(
     db: &Db,
     sandbox_id: SandboxId,
     fence: CreateRollbackFence,
     claimed: &CreateRollbackClaimSlot,
-) {
+) -> bool {
+    use sbx_create::RestoreRollbackClaimOutcome;
     let candidates: Vec<_> = claimed.candidates().collect();
     if candidates.is_empty() {
-        return;
+        return true;
     }
-    let result: Result<(), pplx_space_postgres_pool::DbError> = async {
+    let result: Result<bool, pplx_space_postgres_pool::DbError> = async {
         let mut tx = db.begin().await?;
+        let mut deferred = false;
         for claim in candidates {
-            if sbx_create::restore_failed_create_from_deleting(
+            match sbx_create::restore_failed_create_from_deleting(
                 &mut tx,
                 sandbox_id,
                 fence.created_at,
@@ -76,78 +81,87 @@ pub async fn release_create_rollback_claim(
             )
             .await?
             {
-                break;
+                RestoreRollbackClaimOutcome::Restored => {
+                    deferred = false;
+                    break;
+                }
+                RestoreRollbackClaimOutcome::DeferredByRunningDelete => deferred = true,
+                RestoreRollbackClaimOutcome::Superseded => {}
             }
         }
-        tx.commit().await
+        tx.commit().await?;
+        Ok(!deferred)
     }
     .await;
     match result {
-        Ok(()) => claimed.clear(),
+        Ok(true) => {
+            claimed.clear();
+            true
+        }
+        Ok(false) => false,
         Err(error) => {
             tracing::warn!(%sandbox_id, %error, "failed to restore sandbox lifecycle after create rollback release");
+            false
         }
     }
 }
 
-struct PendingCreateRollbackClaim<'a> {
-    db: &'a Db,
-    sandbox_id: SandboxId,
-    fence: CreateRollbackFence,
-    claimed: &'a CreateRollbackClaimSlot,
+struct PendingRollbackClaim<'a> {
+    ctx: (
+        &'a Db,
+        SandboxId,
+        CreateRollbackFence,
+        &'a CreateRollbackClaimSlot,
+    ),
     tx: pplx_space_postgres_pool::Tx<'a>,
-    prior_claim: Option<CreateRollbackDeleteClaim>,
+    had_prior: bool,
     new_claim: CreateRollbackDeleteClaim,
 }
 
-impl<'a> PendingCreateRollbackClaim<'a> {
+impl<'a> PendingRollbackClaim<'a> {
     async fn begin(
         db: &'a Db,
-        sandbox_id: SandboxId,
+        id: SandboxId,
         fence: CreateRollbackFence,
         claimed: &'a CreateRollbackClaimSlot,
     ) -> Result<Option<Self>, SubstrateError> {
-        let prior_claim = claimed.confirmed();
+        let prior = claimed.confirmed();
         let mut tx = db
             .begin()
             .await
             .db_context("failed to begin create rollback claim")?;
-        let Some(new_claim) =
-            sbx_create::claim_failed_create_for_delete(&mut tx, sandbox_id, fence, prior_claim)
-                .await
-                .db_context("failed to claim sandbox row for create rollback")?
+        let Some(new_claim) = sbx_create::claim_failed_create_for_delete(&mut tx, id, fence, prior)
+            .await
+            .db_context("failed to claim sandbox row for create rollback")?
         else {
             return Ok(None);
         };
         Ok(Some(Self {
-            db,
-            sandbox_id,
-            fence,
-            claimed,
+            ctx: (db, id, fence, claimed),
             tx,
-            prior_claim,
+            had_prior: prior.is_some(),
             new_claim,
         }))
     }
 
     async fn finish<T>(self, verified: Option<T>) -> Result<Option<T>, SubstrateError> {
+        let (db, id, fence, claimed) = self.ctx;
         let Some(verified) = verified else {
             self.tx
                 .rollback()
                 .await
-                .db_context("failed to roll back stepped-aside create rollback claim")?;
-            if self.prior_claim.is_some() {
-                release_create_rollback_claim(self.db, self.sandbox_id, self.fence, self.claimed)
-                    .await;
+                .db_context("failed to roll back create rollback claim")?;
+            if self.had_prior {
+                release_create_rollback_claim(db, id, fence, claimed).await;
             }
             return Ok(None);
         };
-        self.claimed.set_tentative(self.new_claim);
+        claimed.set_tentative(self.new_claim);
         self.tx
             .commit()
             .await
             .db_context("failed to commit create rollback claim")?;
-        self.claimed.confirm(self.new_claim);
+        claimed.confirm(self.new_claim);
         Ok(Some(verified))
     }
 }
@@ -477,7 +491,7 @@ impl Substrate {
         match &self.inner {
             Inner::Direct(substrate) => {
                 let Some(mut pending) =
-                    PendingCreateRollbackClaim::begin(db, sandbox_id, fence, claimed).await?
+                    PendingRollbackClaim::begin(db, sandbox_id, fence, claimed).await?
                 else {
                     return Ok(false);
                 };
@@ -488,7 +502,11 @@ impl Substrate {
                     return Ok(false);
                 }
                 match substrate
-                    .delete_created_execution(sandbox_id, fence.active_node_id)
+                    .delete_created_execution(
+                        sandbox_id,
+                        fence.active_node_id,
+                        fence.execution_generation,
+                    )
                     .await
                 {
                     Ok(()) | Err(SubstrateError::NotFound { .. }) => Ok(true),
@@ -502,7 +520,7 @@ impl Substrate {
             Inner::Kubernetes(substrate) => {
                 for pass in [0u8, 1] {
                     let Some(mut pending) =
-                        PendingCreateRollbackClaim::begin(db, sandbox_id, fence, claimed).await?
+                        PendingRollbackClaim::begin(db, sandbox_id, fence, claimed).await?
                     else {
                         return Ok(false);
                     };

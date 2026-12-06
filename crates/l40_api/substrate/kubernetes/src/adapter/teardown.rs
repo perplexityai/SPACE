@@ -839,6 +839,7 @@ impl KubernetesSubstrate {
                             }
                         }
                     }
+                    progress = TeardownProgress::RuntimeStopped;
                 }
             } else if let Err(cause) = worker {
                 if mode.sends_sandbox_delete() {
@@ -918,7 +919,9 @@ impl KubernetesSubstrate {
                     // a refusal from here on must not report otherwise. Never
                     // downgrades a stop that already ran.
                     FencedPodDeleteOutcome::Deleted => {
-                        if progress == TeardownProgress::NothingMutated {
+                        if mode.sends_sandbox_delete()
+                            || progress == TeardownProgress::NothingMutated
+                        {
                             progress = TeardownProgress::PodDeleted;
                         }
                     }

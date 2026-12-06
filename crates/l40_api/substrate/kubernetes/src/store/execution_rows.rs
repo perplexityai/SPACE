@@ -1059,6 +1059,15 @@ impl K8sStore {
         sandbox_id: SandboxId,
         fence: pplx_space_sandbox_store::create::CreateRollbackFence,
     ) -> Result<Option<Option<ActiveExecutionStatusRow>>, SubstrateError> {
+        if let Some(expected) = fence.execution_generation
+            && pplx_space_sandbox_store::create::has_k8s_execution_after(
+                &mut *tx, sandbox_id, expected,
+            )
+            .await
+            .db_context("failed to inspect kubernetes execution history for create rollback")?
+        {
+            return Ok(None);
+        }
         let mut active = Self::active_status_in(&mut *tx, sandbox_id).await?;
         if let Some(row) = &active {
             let locked = self

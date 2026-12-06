@@ -928,10 +928,57 @@ impl super::lifecycle_controller::LifecycleController {
                 if let Ok(handle) = tokio::runtime::Handle::try_current() {
                     let (db, id, claimed) = (self.db.clone(), self.id, Arc::clone(&self.claimed));
                     handle.spawn(async move {
-                        release_create_rollback_claim(&db, id, fence, &claimed).await;
+                        let mut delay = std::time::Duration::from_millis(50);
+                        while !release_create_rollback_claim(&db, id, fence, &claimed).await {
+                            tokio::time::sleep(delay).await;
+                            delay = (delay * 2).min(std::time::Duration::from_secs(5));
+                        }
                     });
                 }
             }
+        }
+
+        enum ConfirmedCleanup {
+            Done(bool),
+            Deferred,
+        }
+
+        async fn cleanup_confirmed_rollback(
+            db: &Db,
+            sandbox_id: SandboxId,
+            fence: Option<CreateRollbackFence>,
+            claim: Option<c::CreateRollbackDeleteClaim>,
+        ) -> Result<ConfirmedCleanup, sandbox_store::SandboxStoreError> {
+            let cleanup_refs = sandbox_reconcile_cleanup_refs(sandbox_id);
+            let mut tx = db.begin().await?;
+            let deleted = match fence {
+                None => {
+                    c::delete_failed_create(&mut tx, sandbox_id).await?;
+                    true
+                }
+                Some(f) => {
+                    c::delete_failed_create_if_owned_or_claimed(&mut tx, sandbox_id, f, claim)
+                        .await?
+                }
+            };
+            if deleted {
+                pplx_space_sandbox_teardown::observed_states::delete(&mut tx, sandbox_id).await?;
+                delete_reconcile_state_for_elements(&mut tx, &cleanup_refs).await?;
+                tx.commit().await?;
+                return Ok(ConfirmedCleanup::Done(true));
+            }
+            if let (Some(f), Some(claim)) = (fence, claim)
+                && c::restore_failed_create_from_deleting(&mut tx, sandbox_id, f.created_at, claim)
+                    .await?
+                    == c::RestoreRollbackClaimOutcome::DeferredByRunningDelete
+            {
+                return Ok(ConfirmedCleanup::Deferred);
+            }
+            let row_gone = pplx_space_sandbox_store::get(&mut tx, sandbox_id)
+                .await?
+                .is_none();
+            tx.commit().await?;
+            Ok(ConfirmedCleanup::Done(row_gone))
         }
 
         // Keep teardown request-owned until admission succeeds or its retry
@@ -971,82 +1018,59 @@ impl super::lifecycle_controller::LifecycleController {
         // Only a confirmed teardown, or an absent sandbox, uncounts it.
         // Otherwise its pending live-cap member stays to lapse.
         if !matches!(result, Ok(true) | Err(SubstrateError::NotFound { .. })) {
-            if let Some(f) = fence {
-                release_create_rollback_claim(db, sandbox_id, f, &claimed).await;
-            }
-            guard.settled = true;
+            guard.settled = match fence {
+                Some(f) => release_create_rollback_claim(db, sandbox_id, f, &claimed).await,
+                None => true,
+            };
             return false;
         }
-        self.forget_live_sandbox(teardown).await;
-        let cleanup_refs = sandbox_reconcile_cleanup_refs(sandbox_id);
         let current_claim = claimed.confirmed();
-        let cleanup_result: Result<bool, sandbox_store::SandboxStoreError> = async {
-            let mut tx = db.begin().await?;
-            let deleted = match fence {
-                None => {
-                    c::delete_failed_create(&mut tx, sandbox_id).await?;
-                    true
-                }
-                Some(f) => {
-                    c::delete_failed_create_if_owned_or_claimed(
-                        &mut tx,
-                        sandbox_id,
-                        f,
-                        current_claim,
-                    )
-                    .await?
-                }
-            };
-            let row_gone = if deleted {
-                delete_reconcile_state_for_elements(&mut tx, &cleanup_refs).await?;
-                true
-            } else {
-                if let (Some(f), Some(claim)) = (fence, current_claim) {
-                    c::restore_failed_create_from_deleting(
-                        &mut tx,
-                        sandbox_id,
-                        f.created_at,
-                        claim,
-                    )
-                    .await?;
-                }
-                pplx_space_sandbox_store::get(&mut tx, sandbox_id)
-                    .await?
-                    .is_none()
-            };
-            tx.commit().await?;
-            Ok(row_gone)
-        }
-        .await;
-        match cleanup_result {
-            Ok(row_gone) => {
-                claimed.clear();
-                guard.settled = true;
-                row_gone
+        let db_bg = db.clone();
+        let admission = self.cluster_admission.clone();
+        let claimed_bg = Arc::clone(&claimed);
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            if let (Some(admission), Some(teardown)) = (admission.as_ref(), teardown) {
+                Box::pin(admission.live_cap().forget(teardown)).await;
             }
-            Err(err) => {
+            match cleanup_confirmed_rollback(&db_bg, sandbox_id, fence, current_claim).await {
+                Ok(ConfirmedCleanup::Done(row_gone)) => {
+                    claimed_bg.clear();
+                    let _ = done_tx.send(Ok(row_gone));
+                    return;
+                }
+                Ok(ConfirmedCleanup::Deferred) => {
+                    let _ = done_tx.send(Ok(false));
+                }
+                Err(err) => {
+                    let _ = done_tx.send(Err(err));
+                }
+            }
+            let mut delay = std::time::Duration::from_millis(50);
+            loop {
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(std::time::Duration::from_secs(5));
+                if matches!(
+                    cleanup_confirmed_rollback(&db_bg, sandbox_id, fence, current_claim).await,
+                    Ok(ConfirmedCleanup::Done(_))
+                ) {
+                    claimed_bg.clear();
+                    return;
+                }
+            }
+        });
+        guard.settled = true;
+        match done_rx.await {
+            Ok(Ok(row_gone)) => row_gone,
+            Ok(Err(err)) => {
                 tracing::warn!(
                     sandbox_id = %sandbox_id,
                     error = %err,
-                    "failed to clean sandbox reconcile state during create rollback"
+                    "failed to clean sandbox reconcile state during create rollback; retrying in background"
                 );
-                match fence {
-                    None => {
-                        if let Err(delete_err) = c::delete_failed_create(db, sandbox_id).await {
-                            tracing::warn!(
-                                sandbox_id = %sandbox_id,
-                                error = %delete_err,
-                                "best-effort sandbox row cleanup failed after rollback transaction failure"
-                            );
-                        }
-                    }
-                    Some(f) => {
-                        release_create_rollback_claim(db, sandbox_id, f, &claimed).await;
-                    }
-                }
-                guard.settled = true;
                 false
             }
+            Err(_) => false,
         }
     }
 }
