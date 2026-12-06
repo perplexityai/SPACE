@@ -4930,7 +4930,7 @@ async fn delete_execution_fenced_refuses_replacement_and_blocks_concurrent_activ
     tx_a.rollback().await?;
     assert_eq!(state.get(&sbx_a.to_string()).await?.status, "running");
     assert!(
-        substrate
+        !substrate
             .delete_created_execution(sbx_a, None, Some(1), None)
             .await?
     );
@@ -4943,7 +4943,7 @@ async fn delete_execution_fenced_refuses_replacement_and_blocks_concurrent_activ
         2
     );
     assert!(
-        substrate
+        !substrate
             .delete_created_execution(sbx_a, None, Some(2), None)
             .await?
     );

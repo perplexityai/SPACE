@@ -1198,7 +1198,7 @@ async fn delete_execution_fenced_steps_aside_for_successor_attempt_and_releases_
     assert!(matches!(assign_err, Err(SubstrateError::Conflict { .. })));
     assert!(matches!(
         sub_na
-            .teardown_create_rollback_execution(sid_na, &retire_fence)
+            .teardown_create_rollback_execution(sid_na, &retire_fence, None)
             .await,
         Err(SubstrateError::NodeDeleteNotAdmitted { .. })
     ));
@@ -1254,7 +1254,7 @@ async fn delete_execution_fenced_steps_aside_for_successor_attempt_and_releases_
         tx.rollback().await?;
         assert!(matches!(
             sub_adm
-                .teardown_create_rollback_execution(sid_na, &rf)
+                .teardown_create_rollback_execution(sid_na, &rf, None)
                 .await?,
             RetireExecutionOutcome::PodIdentityChanged {
                 progress: pplx_space_substrate::TeardownProgress::RuntimeStopped,

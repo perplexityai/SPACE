@@ -563,6 +563,13 @@ async fn rollback_created_sandbox_fenced_restores_failed_on_error_or_cancellatio
     .await?;
     use crate::controllers::substrate::release_create_rollback_claim as rel_claim;
     assert!(!rel_claim(&db_handle, sbx_def, def_fence, &slot).await && !slot.is_empty());
+    assert_eq!(
+        get_sbx(&db_handle, sbx_def)
+            .await?
+            .expect("deferred")
+            .lifecycle,
+        "deleting"
+    );
     sqlx::query(sql!(
         "UPDATE public_operations SET state = 'failed' WHERE operation_id = $1"
     ))
@@ -571,6 +578,68 @@ async fn rollback_created_sandbox_fenced_restores_failed_on_error_or_cancellatio
     .await?;
     assert!(rel_claim(&db_handle, sbx_def, def_fence, &slot).await && slot.is_empty());
     wait_for_lc(sbx_def, Some("failed")).await?;
+
+    // Once pod deletion succeeds, a transient failure retiring execution
+    // tracking settles through confirmed-rollback recovery rather than
+    // restoring `failed` over a deleted pod.
+    let (sbx_ret, _, ret_fence) = seed_k8s("creating", Some("sbx-ret-pod")).await?;
+    sqlx::query(sql!(
+        "UPDATE sandbox_k8s_executions SET pod_uid = 'uid-ret' WHERE sandbox_id = $1"
+    ))
+    .bind(sbx_ret.as_uuid())
+    .execute(&pool)
+    .await?;
+    sqlx::query(sql!("CREATE SEQUENCE _retire_seq"))
+        .execute(&pool)
+        .await?;
+    sqlx::query(sql!(
+        "CREATE FUNCTION fail_k8s_exec_retire_once() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+             IF OLD.active AND NOT NEW.active AND nextval('_retire_seq') = 1 THEN
+                 RAISE EXCEPTION 'injected post-pod-delete tracking failure';
+             END IF;
+             RETURN NEW;
+         END; $$"
+    ))
+    .execute(&pool)
+    .await?;
+    sqlx::query(sql!(
+        "CREATE TRIGGER trg_fail_k8s_exec_retire_once
+         BEFORE UPDATE ON sandbox_k8s_executions
+         FOR EACH ROW EXECUTE FUNCTION fail_k8s_exec_retire_once()"
+    ))
+    .execute(&pool)
+    .await?;
+    let pod_deleted = std::sync::atomic::AtomicBool::new(false);
+    let (ret_client, _) = scripted_kube_client(move |req| {
+        use crate::controllers::substrate::kubernetes::test_fixtures::kube_status;
+        use hyper::http::{Method, StatusCode};
+        use std::sync::atomic::Ordering::SeqCst;
+        match req.method {
+            Method::GET if !pod_deleted.load(SeqCst) => KubeReply::Json(
+                StatusCode::OK,
+                serde_json::json!({
+                    "apiVersion": "v1",
+                    "kind": "Pod",
+                    "metadata": { "name": "sbx-ret-pod", "namespace": "space", "uid": "uid-ret" }
+                }),
+            ),
+            Method::DELETE => {
+                pod_deleted.store(true, SeqCst);
+                kube_status(StatusCode::OK, "Success")
+            }
+            _ => kube_status(StatusCode::NOT_FOUND, "NotFound"),
+        }
+    });
+    let ret_controller = SandboxController::new(kubernetes(substrate_with_store_and_client(
+        pool, ret_client,
+    )));
+    assert!(
+        ret_controller
+            .rollback_created_sandbox_fenced(&db_handle, sbx_ret, ret_fence)
+            .await
+    );
+    assert!(get_sbx(&db_handle, sbx_ret).await?.is_none());
     Ok(())
 }
 

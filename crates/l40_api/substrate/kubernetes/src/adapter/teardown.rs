@@ -239,9 +239,16 @@ impl KubernetesSubstrate {
         &self,
         sandbox_id: SandboxId,
         retire_fence: &RetireFence,
+        claim_slot: Option<&pplx_space_sandbox_store::create::CreateRollbackClaimSlot>,
     ) -> Result<RetireExecutionOutcome, SubstrateError> {
-        self.teardown_execution(sandbox_id, ExecutionTeardown::Delete, retire_fence)
-            .await
+        self.teardown_execution_via_with_claim(
+            sandbox_id,
+            ExecutionTeardown::Delete,
+            retire_fence,
+            RetireStopRoute::Execution,
+            claim_slot,
+        )
+        .await
     }
     /// Delete-mode teardown for a sandbox the caller observed with no active
     /// execution, refusing if one exists by the time it runs.
@@ -628,6 +635,18 @@ impl KubernetesSubstrate {
         fence: &RetireFence,
         stop_route: RetireStopRoute,
     ) -> Result<RetireExecutionOutcome, SubstrateError> {
+        self.teardown_execution_via_with_claim(sandbox_id, mode, fence, stop_route, None)
+            .await
+    }
+
+    async fn teardown_execution_via_with_claim(
+        &self,
+        sandbox_id: SandboxId,
+        mode: ExecutionTeardown,
+        fence: &RetireFence,
+        stop_route: RetireStopRoute,
+        claim_slot: Option<&pplx_space_sandbox_store::create::CreateRollbackClaimSlot>,
+    ) -> Result<RetireExecutionOutcome, SubstrateError> {
         let sandbox_uuid = sandbox_id;
         let pod_fence = match fence {
             RetireFence::Unobserved => None,
@@ -637,7 +656,9 @@ impl KubernetesSubstrate {
                 // Not the in-VM stop, and not the tracked-pod sweep — both act
                 // on objects this caller never saw, and the pod list would
                 // include a successor's.
-                return self.retire_with_no_active_execution(sandbox_id, mode).await;
+                return self
+                    .retire_with_no_active_execution(sandbox_id, mode, claim_slot)
+                    .await;
             }
             RetireFence::Pod(pod_fence) => Some(pod_fence),
         };
@@ -647,7 +668,9 @@ impl KubernetesSubstrate {
                 .await?
             {
                 PodFenceCheck::AlreadyRetired => {
-                    return self.retire_with_no_active_execution(sandbox_id, mode).await;
+                    return self
+                        .retire_with_no_active_execution(sandbox_id, mode, claim_slot)
+                        .await;
                 }
                 PodFenceCheck::Mismatch(mismatch) => {
                     return Ok(self.refuse_fenced_teardown(
@@ -840,6 +863,9 @@ impl KubernetesSubstrate {
                         }
                     }
                     progress = TeardownProgress::RuntimeStopped;
+                    if let Some(slot) = claim_slot {
+                        slot.mark_node_delete_admitted();
+                    }
                 }
             } else if let Err(cause) = worker {
                 if mode.sends_sandbox_delete() {
@@ -936,6 +962,9 @@ impl KubernetesSubstrate {
                         ));
                     }
                 }
+            }
+            if let Some(slot) = claim_slot {
+                slot.mark_teardown_confirmed();
             }
             // Strictly-older generations are provably not the successor, and
             // nothing else reliably collects them once this sandbox leaves the
@@ -1065,6 +1094,7 @@ impl KubernetesSubstrate {
         &self,
         sandbox_id: SandboxId,
         mode: ExecutionTeardown,
+        claim_slot: Option<&pplx_space_sandbox_store::create::CreateRollbackClaimSlot>,
     ) -> Result<RetireExecutionOutcome, SubstrateError> {
         // Pods first, tracking second. The rows naming these pods are what a
         // later attempt would read to find them again, so clearing tracking
@@ -1076,6 +1106,9 @@ impl KubernetesSubstrate {
         let inactive = self.store.inactive_execution_pod_names(sandbox_id).await?;
         if !inactive.is_empty() {
             self.delete_tracked_pods(inactive).await?;
+        }
+        if let Some(slot) = claim_slot {
+            slot.mark_teardown_confirmed();
         }
         // Then the placement state the sandbox is left holding. The clear
         // re-proves the absence inside its own lock, so an execution created

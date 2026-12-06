@@ -57,11 +57,19 @@ pub enum RestoreRollbackClaimOutcome {
     DeferredByRunningDelete,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ClaimProgress {
+    #[default]
+    Unmutated,
+    NodeDeleteAdmitted,
+    TeardownConfirmed,
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 struct ClaimSlotState {
     confirmed: Option<CreateRollbackDeleteClaim>,
     tentative: Option<CreateRollbackDeleteClaim>,
-    teardown_confirmed: bool,
+    progress: ClaimProgress,
 }
 
 /// Shared slot recording confirmed and in-flight [`CreateRollbackDeleteClaim`]
@@ -74,7 +82,7 @@ impl CreateRollbackClaimSlot {
         Self(std::sync::Mutex::new(ClaimSlotState {
             confirmed: None,
             tentative: None,
-            teardown_confirmed: false,
+            progress: ClaimProgress::Unmutated,
         }))
     }
 
@@ -87,18 +95,25 @@ impl CreateRollbackClaimSlot {
         self.0.lock().unwrap_or_else(|p| p.into_inner()).confirmed
     }
 
+    pub fn is_node_delete_admitted(&self) -> bool {
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).progress != ClaimProgress::Unmutated
+    }
+
+    pub fn mark_node_delete_admitted(&self) {
+        let mut state = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        if state.progress == ClaimProgress::Unmutated {
+            state.progress = ClaimProgress::NodeDeleteAdmitted;
+        }
+    }
+
     pub fn is_teardown_confirmed(&self) -> bool {
-        self.0
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .teardown_confirmed
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).progress
+            == ClaimProgress::TeardownConfirmed
     }
 
     pub fn mark_teardown_confirmed(&self) {
-        self.0
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .teardown_confirmed = true;
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).progress =
+            ClaimProgress::TeardownConfirmed;
     }
 
     pub fn candidates(&self) -> impl Iterator<Item = CreateRollbackDeleteClaim> {
