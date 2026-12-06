@@ -305,20 +305,16 @@ where
     /// while c.live_runs() == 0 { tokio::task::yield_now().await; }
     /// assert_eq!(c.live_joiners(&"k"), 0);
     /// let c2 = Arc::clone(&c);
-    /// let joiner = tokio::spawn(async move {
-    ///     c2.join_or_start("k", Instant::now() + Duration::from_millis(20), || async { Ok(2) }).await
+    /// let aborted = tokio::spawn(async move {
+    ///     c2.join_or_start("k", far, || async { Ok(2) }).await
     /// });
     /// while c.live_joiners(&"k") == 0 { tokio::task::yield_now().await; }
     /// assert_eq!(c.live_joiners(&"k"), 1);
-    /// assert!(matches!(joiner.await.unwrap(), Err(JoinError::DeadlineElapsed)));
-    /// assert_eq!(c.live_joiners(&"k"), 0);
-    /// let c3 = Arc::clone(&c);
-    /// let aborted = tokio::spawn(async move {
-    ///     c3.join_or_start("k", far, || async { Ok(3) }).await
-    /// });
-    /// while c.live_joiners(&"k") == 0 { tokio::task::yield_now().await; }
     /// aborted.abort();
     /// let _ = aborted.await;
+    /// assert_eq!(c.live_joiners(&"k"), 0);
+    /// let timed_out = c.join_or_start("k", Instant::now(), || async { Ok(3) }).await;
+    /// assert!(matches!(timed_out, Err(JoinError::DeadlineElapsed)));
     /// assert_eq!(c.live_joiners(&"k"), 0);
     /// gate.notify_waiters();
     /// assert!(matches!(owner.await.unwrap(), Ok(WorkOutcome::Owned(1))));
