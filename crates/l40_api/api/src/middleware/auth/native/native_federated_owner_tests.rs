@@ -17,11 +17,12 @@ use sqlx::PgPool;
 use tower::ServiceExt;
 use uuid::Uuid;
 
-use super::{AuthFederatedOwner, require_native_auth};
+use super::require_native_auth;
 use crate::federated_identity::{
     FEDERATED_ORG_ID_HEADER, FEDERATED_USER_ID_HEADER, FederatedIdentityConfig,
     FederatedIdentityPolicy,
 };
+use crate::middleware::auth::AuthFederatedOwner;
 use crate::routes::AppState;
 
 const SEED_ORG_ID: &str = "00000000-0000-0000-0000-000000000002";
