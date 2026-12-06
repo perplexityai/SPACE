@@ -184,8 +184,8 @@ runtimeDesiredState:
 
 # SPACE_FIREWALL_RULES_ENROLLMENT_ENABLED: "true" lets every live worker's
 # node-ctl fetch and report firewall rules. Empty, which renders no env var and
-# enrolls no worker. Every service that reads the switch must have the same
-# value. Quote it, as for visibilityCache above.
+# enrolls no worker. Must equal space-api-local's
+# firewallRules.enrollmentEnabled. Quote it, as for visibilityCache above.
 firewallRules:
   enrollmentEnabled: ""
 

@@ -334,6 +334,14 @@ inlineOperations:
 drainV2:
   enabled: "false"
 
+# SPACE_FIREWALL_RULES_ENROLLMENT_ENABLED: "true" lets `POST
+# /firewall-rollouts` and its rollback target every live worker. Empty, which
+# renders no env var, so every push and rollback is refused as not enabled.
+# Both Deployments read it. Must equal space-internal-api-local's
+# firewallRules.enrollmentEnabled. Quote it.
+firewallRules:
+  enrollmentEnabled: ""
+
 # Node-census residency discount. **Must equal
 # `reconcilers.nodeDrain.env.SPACE_NODE_DRAIN_NODE_CENSUS_RESIDENCY` in
 # `charts/space-cluster-controller-local/values.yaml`** — that chart turns the
