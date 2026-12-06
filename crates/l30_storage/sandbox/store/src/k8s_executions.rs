@@ -54,6 +54,8 @@ pub mod transition;
 pub struct ActiveExecutionRecord {
     pub generation: i64,
     pub pod_name: String,
+    /// Trimmed non-blank pod UID, or `None`.
+    pub pod_uid: Option<String>,
     /// The row records a non-blank pod UID.
     pub pod_materialized: bool,
     /// Raw `state`; the caller parses it.
@@ -61,6 +63,7 @@ pub struct ActiveExecutionRecord {
     /// `updated_at` is at least the caller's age limit old, by the database
     /// clock.
     pub create_age_expired: bool,
+    pub updated_at: time::OffsetDateTime,
     pub activation_attempt_id: Option<SandboxActivationAttemptId>,
     pub route_activation_id: Option<SandboxActivationAttemptId>,
 }
@@ -74,11 +77,14 @@ pub async fn active_execution(
 ) -> Result<Option<ActiveExecutionRecord>, DbError> {
     Ok(sqlx::query_as::<_, ActiveExecutionRecord>(sql!(
         "SELECT generation, pod_name,
-                NULLIF(BTRIM(pod_uid), '') IS NOT NULL AS pod_materialized,
+                u.uid AS pod_uid,
+                u.uid IS NOT NULL AS pod_materialized,
                 state,
                 updated_at <= NOW() - make_interval(secs => $2) AS create_age_expired,
+                updated_at,
                 activation_attempt_id, route_activation_id
          FROM sandbox_k8s_executions
+         CROSS JOIN LATERAL (SELECT NULLIF(BTRIM(pod_uid, E' \\t\\n\\r\\x0b\\x0c\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000'), '') AS uid) u
          WHERE sandbox_id = $1 AND active"
     ))
     .bind(sandbox_id)
@@ -252,7 +258,7 @@ pub async fn list_failed_active_executions(
 ) -> Result<Vec<FailedActiveExecutionRecord>, DbError> {
     Ok(sqlx::query_as::<_, FailedActiveExecutionRecord>(sql!(
         "SELECT s.id, e.k8s_node_name, e.pod_name, e.activation_attempt_id, e.generation,
-                NULLIF(BTRIM(e.pod_uid), '') AS pod_uid, e.route_activation_id,
+                NULLIF(BTRIM(e.pod_uid, E' \\t\\n\\r\\x0b\\x0c\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000'), '') AS pod_uid, e.route_activation_id,
                 COALESCE(
                     e.state IN ('creating', 'created')
                         AND (e.activation_attempt_id IS NOT NULL
@@ -664,14 +670,19 @@ pub struct ActiveExecutionStatus {
     pub k8s_node_name: Option<String>,
     /// The sandbox's `active_node_id`.
     pub current_node_id: Option<NodeId>,
+    /// Whether the sandbox is placed on an active node matching any target node.
+    pub pod_node_placed: bool,
     pub state: String,
     pub lifecycle: String,
     /// Whether the execution row was last updated at least `create_ttl_secs`
     /// ago by the database clock.
     pub create_age_expired: bool,
     pub activation_attempt_id: Option<SandboxActivationAttemptId>,
+    /// Whether `activation_attempt_id` is set with an unexpired DB-clock lease.
+    pub activation_attempt_live: bool,
     pub route_activation_id: Option<SandboxActivationAttemptId>,
     pub activating_client_id: Option<ClientId>,
+    pub updated_at: time::OffsetDateTime,
 }
 
 /// [`ActiveExecutionStatus`] of `sandbox_id`'s active execution; `None` when
@@ -682,12 +693,14 @@ pub async fn active_execution_status(
     create_ttl_secs: i64,
 ) -> Result<Option<ActiveExecutionStatus>, DbError> {
     Ok(sqlx::query_as::<_, ActiveExecutionStatus>(sql!(
-        "SELECT e.generation, e.pod_name, NULLIF(BTRIM(e.pod_uid), '') AS pod_uid,
+        "SELECT e.generation, e.pod_name, NULLIF(BTRIM(e.pod_uid, E' \\t\\n\\r\\x0b\\x0c\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000'), '') AS pod_uid,
                     host(e.pod_ip) AS pod_ip, s.active_node_id AS current_node_id,
+                    (s.placement = 'on_node' AND s.active_node_id IS NOT NULL AND (s.target_node_id IS NULL OR s.target_node_id = s.active_node_id)) AS pod_node_placed,
                     e.k8s_node_name, e.state, s.lifecycle,
                     e.updated_at <= NOW() - make_interval(secs => $2) AS create_age_expired,
                     e.activation_attempt_id,
-                    e.route_activation_id, s.activating_client_id
+                    COALESCE(e.activation_attempt_id IS NOT NULL AND e.activation_attempt_expires_at > GREATEST(NOW(), clock_timestamp()), FALSE) AS activation_attempt_live,
+                    e.route_activation_id, s.activating_client_id, e.updated_at
              FROM sandbox_k8s_executions e
              JOIN sandboxes s ON s.id = e.sandbox_id
              WHERE e.sandbox_id = $1 AND e.active"

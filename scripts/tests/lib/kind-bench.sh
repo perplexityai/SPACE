@@ -192,8 +192,9 @@ kind_bench_ensure_docker() {
   return "$status"
 }
 
-# Host-global limits that N Kind stacks share and one stack never reaches:
-# every node's systemd, kubelet and containerd, and every Tilt watching the
+# Host-global limits that N Kind stacks share (bootstrap-kind-stack.sh raises
+# the single-stack floor; N benches scale instances and watches per stack):
+# every node's systemd, kubelet, and containerd, and every Tilt watching the
 # checkout, take inotify instances and watches from the same per-user pools
 # (the nodes all run as root). Only ever raised.
 kind_bench_raise_limits() {

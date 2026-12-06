@@ -782,7 +782,7 @@ impl K8sStore {
                 )
                 .await
                 .db_context("failed to preserve recovery on replacement execution")?;
-            if marked != 1 {
+            if marked.is_none() {
                 return Err(SubstrateError::Failed {
                     message: "failed to preserve recovery on replacement execution".to_string(),
                 });

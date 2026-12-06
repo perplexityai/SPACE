@@ -421,6 +421,36 @@ jobs:
             exit 1
           fi
 
+      # Every Kind node container runs systemd, journald, kubelet, and
+      # containerd as uid 0 in the initial user namespace, sharing the host's
+      # root inotify and async-I/O pools with the host's own root services and
+      # Tilt's watchers. Ubuntu 26.04 runners leave
+      # fs.inotify.max_user_instances at the kernel default (128), which a
+      # 6-node cluster exhausts during `kind create cluster` and crashes worker
+      # kube-proxy pods. Raise each floor upward before any container starts.
+      - &raise-host-limits
+        name: Raise host inotify and async-I/O limits for Kind
+        run: |
+          set -euo pipefail
+          for spec in \
+            "fs.inotify.max_user_instances 8192" \
+            "fs.inotify.max_user_watches 1048576" \
+            "fs.aio-max-nr 1048576"
+          do
+            key="${spec%% *}"
+            want="${spec#* }"
+            have="$(sysctl -n "${key}")"
+            if (( have < want )); then
+              sudo sysctl -w "${key}=${want}"
+            fi
+            now="$(sysctl -n "${key}")"
+            if (( now < want )); then
+              echo "::error::${key} is ${now}, below required floor ${want}"
+              exit 1
+            fi
+            echo "${key}=${now} (was ${have})"
+          done
+
       - *ghcr-login
 
       - &install-smoke-prereqs
@@ -840,6 +870,7 @@ jobs:
       - *checkout-history
       - *enable-containerd-store
       - *enable-kvm
+      - *raise-host-limits
       - *ghcr-login
       - *install-smoke-prereqs
       - *load-byok-targets

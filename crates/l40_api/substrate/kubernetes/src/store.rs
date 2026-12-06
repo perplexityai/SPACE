@@ -466,11 +466,13 @@ impl TryFrom<pplx_space_sandbox_store::k8s_executions::ActiveExecutionRecord>
         let pplx_space_sandbox_store::k8s_executions::ActiveExecutionRecord {
             generation,
             pod_name,
+            pod_uid: _,
             pod_materialized,
             state,
             create_age_expired,
             activation_attempt_id,
             route_activation_id,
+            updated_at: _,
         } = record;
         let state =
             ActiveExecutionState::try_from(state).map_err(|error| RowDecodeError::Column {

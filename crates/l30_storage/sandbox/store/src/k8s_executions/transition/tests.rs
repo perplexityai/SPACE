@@ -194,14 +194,15 @@ async fn state_compare_and_set_writes_only_from_the_expected_state() -> TestResu
     for (generation, expected) in [(2, "creating"), (1, "creating"), (3, "created")] {
         assert_eq!(
             compare_and_set_active_state(pool, sandbox, generation, "recovering", expected).await?,
-            0
+            None
         );
         assert_eq!(rows(pool, sandbox).await?, before);
     }
 
-    assert_eq!(
-        compare_and_set_active_state(pool, sandbox, 2, "recovering", "created").await?,
-        1
+    assert!(
+        compare_and_set_active_state(pool, sandbox, 2, "recovering", "created")
+            .await?
+            .is_some()
     );
     assert_eq!(
         rows(pool, sandbox).await?,

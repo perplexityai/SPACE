@@ -113,7 +113,7 @@ async fn insert_execution_state(
     if state == "recovering"
         && transition::compare_and_set_active_state(pool, sandbox_id, 1, "recovering", "creating")
             .await?
-            != 1
+            .is_none()
     {
         return Err("no creating claim to mark recovering".into());
     }

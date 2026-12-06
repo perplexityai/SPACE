@@ -122,6 +122,7 @@ impl K8sStore {
         let Some(pplx_space_sandbox_store::k8s_executions::runtime_attribution::TrackedPodRow {
             pod_uid,
             pod_ip,
+            updated_at: _,
         }) = pplx_space_sandbox_store::k8s_executions::runtime_attribution::lock_tracked_pod(
             &mut *conn, sandbox_id, generation,
         )
