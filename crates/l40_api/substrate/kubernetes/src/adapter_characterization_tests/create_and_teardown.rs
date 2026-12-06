@@ -1208,8 +1208,9 @@ async fn delete_execution_fenced_steps_aside_for_successor_attempt_and_releases_
         sbx_create::restore_failed_create_from_deleting(
             &mut release_tx,
             sid_na,
-            fence_na.created_at,
-            claimed_na
+            fence_na,
+            claimed_na,
+            false,
         )
         .await?,
         sbx_create::RestoreRollbackClaimOutcome::Restored

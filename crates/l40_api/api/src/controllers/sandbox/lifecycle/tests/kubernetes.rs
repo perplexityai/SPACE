@@ -384,7 +384,7 @@ async fn rollback_created_sandbox_fenced_restores_failed_on_error_or_cancellatio
     use pplx_space_sandbox_store::get as get_sbx;
     use pplx_space_sandbox_store::k8s_executions::claim::insert_creating_claim;
 
-    let db = pplx_space_db_test_fixtures::pg_test_db().await?;
+    let db = pplx_space_db_test_fixtures::pg_test_db_with_max_connections(3).await?;
     let pool = db.pool.clone();
     let db_handle = Db::from(pool.clone());
     let mk_fence = |created_at, execution_generation| CreateRollbackFence {
@@ -462,9 +462,10 @@ async fn rollback_created_sandbox_fenced_restores_failed_on_error_or_cancellatio
     {
         let rollback =
             hang_controller.rollback_created_sandbox_fenced(&db_handle, sbx_cancel, cancel_fence);
+        tokio::pin!(rollback);
         tokio::select! {
             () = delete_entered.notified() => {}
-            _ = rollback => panic!("hanging rollback returned early"),
+            _ = &mut rollback => panic!("hanging rollback returned early"),
         }
         assert_eq!(
             get_sbx(&db_handle, sbx_cancel)
@@ -489,20 +490,49 @@ async fn rollback_created_sandbox_fenced_restores_failed_on_error_or_cancellatio
     .execute(&pool)
     .await?;
     let mut lock_tx = pool.begin().await?;
-    sqlx::query(sql!(
-        "SELECT 1 FROM sandbox_observed_states WHERE sandbox_id = $1 FOR UPDATE"
+    let holder_pid: i32 = sqlx::query_scalar(sql!(
+        "SELECT pg_backend_pid() FROM sandbox_observed_states WHERE sandbox_id = $1 FOR UPDATE"
     ))
     .bind(sbx_post.as_uuid())
     .fetch_one(&mut *lock_tx)
     .await?;
-    tokio::time::timeout(
-        std::time::Duration::from_millis(50),
-        controller.rollback_created_sandbox_fenced(&db_handle, sbx_post, post_fence),
-    )
-    .await
-    .unwrap_err();
+    {
+        let post_rollback =
+            controller.rollback_created_sandbox_fenced(&db_handle, sbx_post, post_fence);
+        tokio::pin!(post_rollback);
+        let wait_blocked = async {
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !sqlx::query_scalar::<_, bool>(sql!(
+                "SELECT EXISTS (
+                     SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))
+                 )"
+            ))
+            .bind(holder_pid)
+            .fetch_one(&pool)
+            .await?
+            {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "timed out waiting for cleanup lock wait"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            TestResult::Ok(())
+        };
+        tokio::select! {
+            res = wait_blocked => res?,
+            _ = &mut post_rollback => panic!("blocked post-teardown cleanup returned early"),
+        }
+    }
     lock_tx.rollback().await?;
     wait_for_lc(sbx_post, None).await?;
+    let obs_remaining: i64 = sqlx::query_scalar(sql!(
+        "SELECT COUNT(*) FROM sandbox_observed_states WHERE sandbox_id = $1"
+    ))
+    .bind(sbx_post.as_uuid())
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(obs_remaining, 0);
 
     // Deferred release: a running `delete_sandbox` operation after `xmin`
     // moved keeps the claim alive (`false`) until the operation exits without

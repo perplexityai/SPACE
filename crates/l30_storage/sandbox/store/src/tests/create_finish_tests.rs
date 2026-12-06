@@ -344,11 +344,11 @@ async fn create_rollback_claim_and_owned_delete_guard_witnesses_and_aborted_xact
         TestResult::Ok(deleted)
     };
     let restore_in_tx = |id: SandboxId,
-                         created_at: time::OffsetDateTime,
+                         fence: create::CreateRollbackFence,
                          claim: create::CreateRollbackDeleteClaim| async move {
         let mut tx = pool.begin().await?;
         let outcome =
-            create::restore_failed_create_from_deleting(&mut *tx, id, created_at, claim).await?;
+            create::restore_failed_create_from_deleting(&mut *tx, id, fence, claim, false).await?;
         tx.commit().await?;
         TestResult::Ok(outcome)
     };
@@ -498,8 +498,9 @@ async fn create_rollback_claim_and_owned_delete_guard_witnesses_and_aborted_xact
                 create::restore_failed_create_from_deleting(
                     &mut *tx,
                     id,
-                    fence.created_at,
-                    stale_claim
+                    fence,
+                    stale_claim,
+                    false
                 )
                 .await?,
                 expected
@@ -575,11 +576,23 @@ async fn create_rollback_claim_and_owned_delete_guard_witnesses_and_aborted_xact
     retry_tx.rollback().await?;
 
     assert_eq!(
-        restore_in_tx(committed_id, committed_fence.created_at, retry_claim).await?,
+        restore_in_tx(committed_id, committed_fence, retry_claim).await?,
         Superseded
     );
     assert_eq!(
-        restore_in_tx(committed_id, committed_fence.created_at, committed_claim).await?,
+        restore_in_tx(
+            committed_id,
+            create::CreateRollbackFence {
+                active_node_id: Some(node_b),
+                ..committed_fence
+            },
+            committed_claim,
+        )
+        .await?,
+        Superseded
+    );
+    assert_eq!(
+        restore_in_tx(committed_id, committed_fence, committed_claim).await?,
         Restored
     );
     assert_eq!(
@@ -628,7 +641,7 @@ async fn create_rollback_claim_and_owned_delete_guard_witnesses_and_aborted_xact
 
     set_op_state("failed").await?;
     assert_eq!(
-        restore_in_tx(committed_id, committed_fence.created_at, legacy_claim).await?,
+        restore_in_tx(committed_id, committed_fence, legacy_claim).await?,
         Restored
     );
 

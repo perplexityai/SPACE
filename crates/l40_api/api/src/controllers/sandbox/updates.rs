@@ -909,38 +909,6 @@ impl super::lifecycle_controller::LifecycleController {
         use sandbox_store::create::{self as c, CreateRollbackClaimSlot, CreateRollbackFence};
         use std::sync::Arc;
 
-        struct RollbackClaimGuard {
-            db: Db,
-            id: SandboxId,
-            fence: Option<CreateRollbackFence>,
-            claimed: Arc<CreateRollbackClaimSlot>,
-            settled: bool,
-        }
-
-        impl Drop for RollbackClaimGuard {
-            fn drop(&mut self) {
-                if self.settled || self.claimed.is_empty() {
-                    return;
-                }
-                let Some(fence) = self.fence else {
-                    return;
-                };
-                if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                    let (db, id, claimed) = (self.db.clone(), self.id, Arc::clone(&self.claimed));
-                    handle.spawn(async move {
-                        let mut delay = std::time::Duration::from_millis(50);
-                        for _ in 0..8 {
-                            if release_create_rollback_claim(&db, id, fence, &claimed).await {
-                                return;
-                            }
-                            tokio::time::sleep(delay).await;
-                            delay = (delay * 2).min(std::time::Duration::from_secs(2));
-                        }
-                    });
-                }
-            }
-        }
-
         enum ConfirmedCleanup {
             Done(bool),
             Deferred,
@@ -971,7 +939,7 @@ impl super::lifecycle_controller::LifecycleController {
                 return Ok(ConfirmedCleanup::Done(true));
             }
             if let (Some(f), Some(claim)) = (fence, claim)
-                && c::restore_failed_create_from_deleting(&mut tx, sandbox_id, f.created_at, claim)
+                && c::restore_failed_create_from_deleting(&mut tx, sandbox_id, f, claim, true)
                     .await?
                     == c::RestoreRollbackClaimOutcome::DeferredByRunningDelete
             {
@@ -982,6 +950,105 @@ impl super::lifecycle_controller::LifecycleController {
                 .is_none();
             tx.commit().await?;
             Ok(ConfirmedCleanup::Done(row_gone))
+        }
+
+        async fn settle_confirmed_rollback(
+            db: Db,
+            sandbox_id: SandboxId,
+            fence: Option<CreateRollbackFence>,
+            claimed: Arc<CreateRollbackClaimSlot>,
+            admission: Option<Arc<crate::cluster_admission::ClusterSandboxAdmission>>,
+            teardown: Option<crate::client_live_cap::LiveTeardown>,
+            mut done_tx: Option<
+                tokio::sync::oneshot::Sender<Result<bool, sandbox_store::SandboxStoreError>>,
+            >,
+        ) {
+            if let (Some(admission), Some(teardown)) = (admission.as_ref(), teardown) {
+                Box::pin(admission.live_cap().forget(teardown)).await;
+            }
+            let mut delay = std::time::Duration::from_millis(50);
+            let mut last_err = None;
+            for _ in 0..8 {
+                let claim = claimed.confirmed().or_else(|| claimed.candidates().next());
+                match cleanup_confirmed_rollback(&db, sandbox_id, fence, claim).await {
+                    Ok(ConfirmedCleanup::Done(row_gone)) => {
+                        claimed.clear();
+                        if let Some(tx) = done_tx.take() {
+                            let _ = tx.send(Ok(row_gone));
+                        }
+                        return;
+                    }
+                    Ok(ConfirmedCleanup::Deferred) => {
+                        last_err = None;
+                        if let Some(tx) = done_tx.take() {
+                            let _ = tx.send(Ok(false));
+                        }
+                    }
+                    Err(err) => last_err = Some(err),
+                }
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(std::time::Duration::from_secs(2));
+            }
+            let released = match fence {
+                Some(f) => release_create_rollback_claim(&db, sandbox_id, f, &claimed).await,
+                None => true,
+            };
+            if !released {
+                tracing::warn!(%sandbox_id, "exhausted confirmed create-rollback cleanup retries");
+            }
+            if let Some(tx) = done_tx.take() {
+                let _ = tx.send(last_err.map_or(Ok(false), Err));
+            }
+        }
+
+        struct RollbackClaimGuard {
+            db: Db,
+            id: SandboxId,
+            fence: Option<CreateRollbackFence>,
+            claimed: Arc<CreateRollbackClaimSlot>,
+            admission: Option<Arc<crate::cluster_admission::ClusterSandboxAdmission>>,
+            teardown: Option<crate::client_live_cap::LiveTeardown>,
+            settled: bool,
+        }
+
+        impl Drop for RollbackClaimGuard {
+            fn drop(&mut self) {
+                if self.settled
+                    || (self.claimed.is_empty() && !self.claimed.is_teardown_confirmed())
+                {
+                    return;
+                }
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    let (db, id, fence, claimed) = (
+                        self.db.clone(),
+                        self.id,
+                        self.fence,
+                        Arc::clone(&self.claimed),
+                    );
+                    if claimed.is_teardown_confirmed() {
+                        let admission = self.admission.take();
+                        let teardown = self.teardown.take();
+                        handle.spawn(settle_confirmed_rollback(
+                            db, id, fence, claimed, admission, teardown, None,
+                        ));
+                        return;
+                    }
+                    let Some(fence) = fence else {
+                        return;
+                    };
+                    handle.spawn(async move {
+                        let mut delay = std::time::Duration::from_millis(50);
+                        for _ in 0..8 {
+                            if release_create_rollback_claim(&db, id, fence, &claimed).await {
+                                return;
+                            }
+                            tokio::time::sleep(delay).await;
+                            delay = (delay * 2).min(std::time::Duration::from_secs(2));
+                        }
+                        tracing::warn!(sandbox_id = %id, "exhausted create-rollback claim release retries");
+                    });
+                }
+            }
         }
 
         // Keep teardown request-owned until admission succeeds or its retry
@@ -995,6 +1062,8 @@ impl super::lifecycle_controller::LifecycleController {
             id: sandbox_id,
             fence,
             claimed: Arc::clone(&claimed),
+            admission: self.cluster_admission.clone(),
+            teardown,
             settled: false,
         };
         let result = rollback_node_delete(|| {
@@ -1027,35 +1096,16 @@ impl super::lifecycle_controller::LifecycleController {
             };
             return false;
         }
-        let current_claim = claimed.confirmed();
-        let db_bg = db.clone();
-        let admission = self.cluster_admission.clone();
-        let claimed_bg = Arc::clone(&claimed);
         let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-        tokio::spawn(async move {
-            if let (Some(admission), Some(teardown)) = (admission.as_ref(), teardown) {
-                Box::pin(admission.live_cap().forget(teardown)).await;
-            }
-            let mut delay = std::time::Duration::from_millis(50);
-            let mut last_err = None;
-            for _ in 0..8 {
-                match cleanup_confirmed_rollback(&db_bg, sandbox_id, fence, current_claim).await {
-                    Ok(ConfirmedCleanup::Done(row_gone)) => {
-                        claimed_bg.clear();
-                        let _ = done_tx.send(Ok(row_gone));
-                        return;
-                    }
-                    Ok(ConfirmedCleanup::Deferred) => last_err = None,
-                    Err(err) => last_err = Some(err),
-                }
-                tokio::time::sleep(delay).await;
-                delay = (delay * 2).min(std::time::Duration::from_secs(2));
-            }
-            if let Some(f) = fence {
-                let _ = release_create_rollback_claim(&db_bg, sandbox_id, f, &claimed_bg).await;
-            }
-            let _ = done_tx.send(last_err.map_or(Ok(false), Err));
-        });
+        tokio::spawn(settle_confirmed_rollback(
+            db.clone(),
+            sandbox_id,
+            fence,
+            Arc::clone(&claimed),
+            guard.admission.take(),
+            guard.teardown.take(),
+            Some(done_tx),
+        ));
         guard.settled = true;
         match done_rx.await {
             Ok(Ok(row_gone)) => row_gone,

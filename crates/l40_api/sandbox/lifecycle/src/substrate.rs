@@ -74,10 +74,7 @@ pub async fn release_create_rollback_claim(
         let mut deferred = false;
         for claim in candidates {
             match sbx_create::restore_failed_create_from_deleting(
-                &mut tx,
-                sandbox_id,
-                fence.created_at,
-                claim,
+                &mut tx, sandbox_id, fence, claim, false,
             )
             .await?
             {
@@ -506,10 +503,19 @@ impl Substrate {
                         sandbox_id,
                         fence.active_node_id,
                         fence.execution_generation,
+                        Some(claimed),
                     )
                     .await
                 {
-                    Ok(()) | Err(SubstrateError::NotFound { .. }) => Ok(true),
+                    Ok(true) | Err(SubstrateError::NotFound { .. }) => {
+                        claimed.mark_teardown_confirmed();
+                        Ok(true)
+                    }
+                    Ok(false) => {
+                        release_create_rollback_claim(db, sandbox_id, fence, claimed).await;
+                        Ok(false)
+                    }
+                    Err(_) if claimed.is_teardown_confirmed() => Ok(true),
                     Err(error) => {
                         release_create_rollback_claim(db, sandbox_id, fence, claimed).await;
                         Err(error)
@@ -536,14 +542,19 @@ impl Substrate {
                     {
                         Ok(outcome) => outcome,
                         Err(error) => {
-                            if !matches!(error, SubstrateError::NotFound { .. }) {
+                            if matches!(error, SubstrateError::NotFound { .. }) {
+                                claimed.mark_teardown_confirmed();
+                            } else {
                                 release_create_rollback_claim(db, sandbox_id, fence, claimed).await;
                             }
                             return Err(error);
                         }
                     };
                     match outcome {
-                        RetireExecutionOutcome::Retired => return Ok(true),
+                        RetireExecutionOutcome::Retired => {
+                            claimed.mark_teardown_confirmed();
+                            return Ok(true);
+                        }
                         RetireExecutionOutcome::PodIdentityChanged {
                             mismatch: PodFenceMismatch::PodIdentityUnverified,
                             progress: TeardownProgress::NothingMutated,

@@ -2086,7 +2086,7 @@ impl SandboxController {
                 match check_create_rollback_ownership(db, outcome_sandbox_uuid, lost_cas_fence)
                     .await
                 {
-                    Ok(Some(true)) => {
+                    Ok(Some(true)) | Err(_) => {
                         self.rollback_created_and_release_lease(
                             db,
                             outcome_sandbox_uuid,
@@ -2102,15 +2102,12 @@ impl SandboxController {
                             .await;
                         false
                     }
-                    other => {
+                    Ok(Some(false)) => {
                         self.lifecycle
                             .substrate
                             .complete_activation_lease(outcome_sandbox_uuid, lease_completion)
                             .await;
-                        return Err(match other {
-                            Err(err) => err,
-                            _ => ControllerError::conflict("create lost ownership"),
-                        });
+                        return Err(ControllerError::conflict("create lost ownership"));
                     }
                 };
             return Err(on_demand_create_terminal_error(

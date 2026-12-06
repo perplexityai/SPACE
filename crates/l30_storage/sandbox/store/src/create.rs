@@ -61,6 +61,7 @@ pub enum RestoreRollbackClaimOutcome {
 struct ClaimSlotState {
     confirmed: Option<CreateRollbackDeleteClaim>,
     tentative: Option<CreateRollbackDeleteClaim>,
+    teardown_confirmed: bool,
 }
 
 /// Shared slot recording confirmed and in-flight [`CreateRollbackDeleteClaim`]
@@ -73,6 +74,7 @@ impl CreateRollbackClaimSlot {
         Self(std::sync::Mutex::new(ClaimSlotState {
             confirmed: None,
             tentative: None,
+            teardown_confirmed: false,
         }))
     }
 
@@ -83,6 +85,20 @@ impl CreateRollbackClaimSlot {
 
     pub fn confirmed(&self) -> Option<CreateRollbackDeleteClaim> {
         self.0.lock().unwrap_or_else(|p| p.into_inner()).confirmed
+    }
+
+    pub fn is_teardown_confirmed(&self) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .teardown_confirmed
+    }
+
+    pub fn mark_teardown_confirmed(&self) {
+        self.0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .teardown_confirmed = true;
     }
 
     pub fn candidates(&self) -> impl Iterator<Item = CreateRollbackDeleteClaim> {
@@ -500,36 +516,40 @@ where
     Ok(deleted.rows_affected() > 0)
 }
 
-const ROLLBACK_OWNERSHIP_WHERE: &str = "s.id = $1 AND s.created_at = $2
-    AND ($3::uuid IS NULL OR s.active_node_id IS NULL OR s.active_node_id = $3)
-    AND (
-        ($6::text IS NOT NULL AND s.restore_lease_token IS NULL AND s.lifecycle = 'deleting'
-         AND (COALESCE(pg_xact_status($6::xid8) = 'committed', TRUE)
-              OR $6::xid8 = pg_current_xact_id_if_assigned())
-         AND s.lifecycle_changed_at = $7
-         AND (s.xmin::text = $8 OR NOT EXISTS (
-             SELECT 1 FROM public_operations op
-              WHERE op.org_id = s.org_id AND op.target_type = 'sandbox'
-                AND op.target_id IN (s.id::text, 'sbx_' || s.id::text)
-                AND op.kind = 'delete_sandbox' AND op.state = 'running')))
-        OR ($6::text IS NULL AND (
-            (s.lifecycle = 'restoring' AND NOT $5::bool AND $4::uuid IS NOT NULL AND s.restore_lease_token = $4)
-            OR (s.restore_lease_token IS NULL AND (
-                s.lifecycle = 'failed'
-                OR (NOT $5::bool AND (s.lifecycle = 'started' OR ($4::uuid IS NULL AND s.lifecycle = 'creating')))))))
-    )
-    AND ($9::bigint IS NULL OR NOT EXISTS (
-        SELECT 1 FROM sandbox_k8s_executions e
-         WHERE e.sandbox_id = s.id AND e.generation > $9
-    ))";
+macro_rules! rollback_ownership_where {
+    () => {
+        "s.id = $1 AND s.created_at = $2
+         AND ($3::uuid IS NULL OR s.active_node_id IS NULL OR s.active_node_id = $3)
+         AND (
+             ($6::text IS NOT NULL AND s.restore_lease_token IS NULL AND s.lifecycle = 'deleting'
+              AND (COALESCE(pg_xact_status($6::xid8) = 'committed', TRUE)
+                   OR $6::xid8 = pg_current_xact_id_if_assigned())
+              AND s.lifecycle_changed_at = $7
+              AND (s.xmin::text = $8 OR NOT EXISTS (
+                  SELECT 1 FROM public_operations op
+                   WHERE op.org_id = s.org_id AND op.target_type = 'sandbox'
+                     AND op.target_id IN (s.id::text, 'sbx_' || s.id::text)
+                     AND op.kind = 'delete_sandbox' AND op.state = 'running')))
+             OR ($6::text IS NULL AND (
+                 (s.lifecycle = 'restoring' AND NOT $5::bool AND $4::uuid IS NOT NULL AND s.restore_lease_token = $4)
+                 OR (s.restore_lease_token IS NULL AND (
+                     s.lifecycle = 'failed'
+                     OR (NOT $5::bool AND (s.lifecycle = 'started' OR ($4::uuid IS NULL AND s.lifecycle = 'creating')))))))
+         )
+         AND ($9::bigint IS NULL OR NOT EXISTS (
+             SELECT 1 FROM sandbox_k8s_executions e
+              WHERE e.sandbox_id = s.id AND e.generation > $9
+         ))"
+    };
+}
 
-fn bind_rollback_ownership<'q>(
-    query: &'q str,
+fn bind_rollback_ownership(
+    query: &'static str,
     sandbox_id: SandboxId,
     fence: CreateRollbackFence,
     claim: Option<CreateRollbackDeleteClaim>,
-) -> sqlx::query::Query<'q, sqlx::Postgres, sqlx::postgres::PgArguments> {
-    sqlx::query(sqlx::AssertSqlSafe(query))
+) -> sqlx::query::Query<'static, sqlx::Postgres, sqlx::postgres::PgArguments> {
+    sqlx::query(query)
         .bind(sandbox_id.as_uuid())
         .bind(fence.created_at)
         .bind(fence.active_node_id)
@@ -544,6 +564,8 @@ fn bind_rollback_ownership<'q>(
 /// Lock a failed create's `sandboxes` row and mark it `deleting` when it still
 /// matches `fence` (or `prior_claim`'s committed `deleting` transition),
 /// returning the commit-attributed [`CreateRollbackDeleteClaim`] witness.
+///
+/// The caller must pass its open transaction.
 pub async fn claim_failed_create_for_delete<C>(
     tx: &mut C,
     sandbox_id: SandboxId,
@@ -554,13 +576,16 @@ where
     for<'a> &'a mut C: Executor<'a>,
 {
     use sqlx::Row;
-    let sql = format!(
-        "UPDATE sandboxes s
-         SET lifecycle = 'deleting', restore_lease_token = NULL, restore_lease_expires_at = NULL
-         WHERE {ROLLBACK_OWNERSHIP_WHERE}
-         RETURNING pg_current_xact_id()::text, s.xmin::text, s.lifecycle_changed_at"
+    let query = concat!(
+        sql!(
+            "UPDATE sandboxes s
+             SET lifecycle = 'deleting', restore_lease_token = NULL, restore_lease_expires_at = NULL
+             WHERE "
+        ),
+        rollback_ownership_where!(),
+        " RETURNING pg_current_xact_id()::text, s.xmin::text, s.lifecycle_changed_at"
     );
-    let row = bind_rollback_ownership(&sql!(sql), sandbox_id, fence, prior_claim)
+    let row = bind_rollback_ownership(query, sandbox_id, fence, prior_claim)
         .fetch_optional(tx.into_sqlx())
         .await?;
     row.map(|r| {
@@ -577,14 +602,16 @@ where
 /// Compensate a create-rollback delete claim: lock the `sandboxes` row
 /// `FOR UPDATE` (waiting out any unacknowledged in-flight claim commit or
 /// abort) and restore `lifecycle` from `deleting` to `failed` only when
-/// `claim` committed and no newer explicit delete took ownership.
+/// `claim` committed, `fence` still matches, and no newer explicit delete or
+/// successor execution took ownership.
 ///
 /// The caller must pass its open transaction.
 pub async fn restore_failed_create_from_deleting<C>(
     tx: &mut C,
     sandbox_id: SandboxId,
-    created_at: time::OffsetDateTime,
+    fence: CreateRollbackFence,
     claim: CreateRollbackDeleteClaim,
+    require_no_active_k8s_exec: bool,
 ) -> Result<RestoreRollbackClaimOutcome, DbError>
 where
     for<'a> &'a mut C: Executor<'a>,
@@ -606,9 +633,16 @@ where
                     )) AS can_restore
                FROM sandboxes s
               WHERE s.id = $1 AND s.created_at = $2 AND s.lifecycle = 'deleting'
+                AND ($6::uuid IS NULL OR s.active_node_id IS NULL OR s.active_node_id = $6)
                 AND (COALESCE(pg_xact_status($3::xid8) = 'committed', TRUE)
                      OR $3::xid8 = pg_current_xact_id_if_assigned())
                 AND s.lifecycle_changed_at = $4
+                AND ($7::bigint IS NULL OR NOT EXISTS (
+                    SELECT 1 FROM sandbox_k8s_executions e
+                     WHERE e.sandbox_id = s.id AND e.generation > $7))
+                AND (NOT $8::bool OR NOT EXISTS (
+                    SELECT 1 FROM sandbox_k8s_executions e
+                     WHERE e.sandbox_id = s.id AND e.active))
          ),
          updated AS (
              UPDATE sandboxes s
@@ -621,10 +655,13 @@ where
          SELECT EXISTS (SELECT 1 FROM updated), EXISTS (SELECT 1 FROM target)"
     ))
     .bind(sandbox_id.as_uuid())
-    .bind(created_at)
+    .bind(fence.created_at)
     .bind(claim.xact_id.to_string())
     .bind(claim.lifecycle_changed_at)
     .bind(claim.tuple_xmin.to_string())
+    .bind(fence.active_node_id)
+    .bind(fence.execution_generation)
+    .bind(require_no_active_k8s_exec)
     .fetch_one(tx.into_sqlx())
     .await?;
     Ok(match (restored, claimed_row) {
@@ -654,14 +691,14 @@ where
     {
         return Ok(false);
     }
-    let sql = format!(
-        "DELETE FROM sandboxes s
-         WHERE {ROLLBACK_OWNERSHIP_WHERE}
-           AND NOT EXISTS (
-               SELECT 1 FROM sandbox_k8s_executions e WHERE e.sandbox_id = s.id AND e.active
-           )"
+    let query = concat!(
+        sql!("DELETE FROM sandboxes s WHERE "),
+        rollback_ownership_where!(),
+        " AND NOT EXISTS (
+              SELECT 1 FROM sandbox_k8s_executions e WHERE e.sandbox_id = s.id AND e.active
+          )"
     );
-    let deleted = bind_rollback_ownership(&sql!(sql), sandbox_id, fence, claim)
+    let deleted = bind_rollback_ownership(query, sandbox_id, fence, claim)
         .execute(tx.into_sqlx())
         .await?;
     Ok(deleted.rows_affected() > 0)
@@ -669,6 +706,8 @@ where
 
 /// Whether `sandbox_k8s_executions` records any execution strictly newer than
 /// `generation` (including retired successor generations).
+///
+/// The caller must pass its open transaction.
 pub async fn has_k8s_execution_after<C>(
     tx: &mut C,
     sandbox_id: SandboxId,

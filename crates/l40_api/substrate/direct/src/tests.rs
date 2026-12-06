@@ -4929,10 +4929,34 @@ async fn delete_execution_fenced_refuses_replacement_and_blocks_concurrent_activ
     );
     tx_a.rollback().await?;
     assert_eq!(state.get(&sbx_a.to_string()).await?.status, "running");
-    substrate
-        .delete_created_execution(sbx_a, None, None)
-        .await?;
+    assert!(
+        substrate
+            .delete_created_execution(sbx_a, None, Some(1), None)
+            .await?
+    );
     state.get(&sbx_a.to_string()).await.unwrap_err();
+    assert_eq!(
+        route_identities::get(pool, sbx_a)
+            .await?
+            .expect("newer route identity survives < generation clear")
+            .execution_generation,
+        2
+    );
+    assert!(
+        substrate
+            .delete_created_execution(sbx_a, None, Some(2), None)
+            .await?
+    );
+    assert!(
+        route_identities::get(pool, sbx_a).await?.is_some(),
+        "reserved provenance generation 3 blocks clearing generation 2"
+    );
+    assert!(
+        substrate
+            .delete_created_execution(sbx_a, None, Some(3), None)
+            .await?
+    );
+    assert!(route_identities::get(pool, sbx_a).await?.is_none());
 
     route_identities::delete(pool, sbx_b).await?;
     assert!(route_identities::get(pool, sbx_b).await?.is_none());
@@ -4958,9 +4982,16 @@ async fn delete_execution_fenced_refuses_replacement_and_blocks_concurrent_activ
         SubstrateAdapter::delete_execution(substrate, sbx_b).await,
         Err(SubstrateError::Unavailable { .. })
     ));
-    substrate
-        .delete_created_execution(sbx_b, fence_b.active_node_id, fence_b.execution_generation)
-        .await?;
+    assert!(
+        substrate
+            .delete_created_execution(
+                sbx_b,
+                fence_b.active_node_id,
+                fence_b.execution_generation,
+                None,
+            )
+            .await?
+    );
     state.get(&sbx_b.to_string()).await.unwrap_err();
     assert!(route_identities::get(pool, sbx_b).await?.is_none());
 
