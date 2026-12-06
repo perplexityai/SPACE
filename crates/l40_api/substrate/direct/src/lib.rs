@@ -1682,6 +1682,12 @@ impl DirectSubstrate {
             .begin()
             .await
             .db_context("failed to begin direct route provenance recovery")?;
+        let lifecycle = pplx_space_sandbox_store::row_locks::lock_lifecycle_no_key_update(
+            &mut transaction,
+            sandbox_id,
+        )
+        .await
+        .map_err(direct_route_generation_reservation_error)?;
         let active_receipt_retained = self
             .retain_active_direct_route_provenance(&mut transaction, sandbox_id)
             .await?;
@@ -1690,16 +1696,7 @@ impl DirectSubstrate {
                 .await
                 .db_context("failed to inspect direct route provenance")?
                 .is_some();
-        if had_provenance
-            && pplx_space_sandbox_store::row_locks::lock_lifecycle_no_key_update(
-                &mut transaction,
-                sandbox_id,
-            )
-            .await
-            .map_err(direct_route_generation_reservation_error)?
-            .as_deref()
-                == Some(SandboxLifecycle::Deleting.as_str())
-        {
+        if had_provenance && lifecycle.as_deref() == Some(SandboxLifecycle::Deleting.as_str()) {
             return Err(SubstrateError::Conflict {
                 message: format!("sandbox {sandbox_id} is deleting"),
             });
