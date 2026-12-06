@@ -61,6 +61,7 @@ pub enum RestoreRollbackClaimOutcome {
 enum ClaimProgress {
     #[default]
     Unmutated,
+    DestructiveDispatched,
     NodeDeleteAdmitted,
     TeardownConfirmed,
 }
@@ -70,6 +71,7 @@ struct ClaimSlotState {
     confirmed: Option<CreateRollbackDeleteClaim>,
     tentative: Option<CreateRollbackDeleteClaim>,
     progress: ClaimProgress,
+    cancelled: bool,
 }
 
 /// Shared slot recording confirmed and in-flight [`CreateRollbackDeleteClaim`]
@@ -83,6 +85,7 @@ impl CreateRollbackClaimSlot {
             confirmed: None,
             tentative: None,
             progress: ClaimProgress::Unmutated,
+            cancelled: false,
         }))
     }
 
@@ -95,13 +98,47 @@ impl CreateRollbackClaimSlot {
         self.0.lock().unwrap_or_else(|p| p.into_inner()).confirmed
     }
 
+    pub fn is_cancelled(&self) -> bool {
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).cancelled
+    }
+
+    pub fn cancel_if_undispatched(&self) -> bool {
+        let mut state = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        state.cancelled = true;
+        state.progress == ClaimProgress::Unmutated
+    }
+
+    pub fn try_mark_destructive_dispatched(&self) -> bool {
+        let mut state = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        if state.progress == ClaimProgress::Unmutated {
+            if state.cancelled {
+                return false;
+            }
+            state.progress = ClaimProgress::DestructiveDispatched;
+        }
+        true
+    }
+
+    pub fn clear_unconfirmed_dispatch(&self) {
+        let mut state = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        if state.progress == ClaimProgress::DestructiveDispatched {
+            state.progress = ClaimProgress::Unmutated;
+        }
+    }
+
     pub fn is_node_delete_admitted(&self) -> bool {
-        self.0.lock().unwrap_or_else(|p| p.into_inner()).progress != ClaimProgress::Unmutated
+        matches!(
+            self.0.lock().unwrap_or_else(|p| p.into_inner()).progress,
+            ClaimProgress::NodeDeleteAdmitted | ClaimProgress::TeardownConfirmed
+        )
     }
 
     pub fn mark_node_delete_admitted(&self) {
         let mut state = self.0.lock().unwrap_or_else(|p| p.into_inner());
-        if state.progress == ClaimProgress::Unmutated {
+        if matches!(
+            state.progress,
+            ClaimProgress::Unmutated | ClaimProgress::DestructiveDispatched
+        ) {
             state.progress = ClaimProgress::NodeDeleteAdmitted;
         }
     }
@@ -614,11 +651,13 @@ where
     .transpose()
 }
 
-/// Compensate a create-rollback delete claim: lock the `sandboxes` row
-/// `FOR UPDATE` (waiting out any unacknowledged in-flight claim commit or
-/// abort) and restore `lifecycle` from `deleting` to `failed` only when
-/// `claim` committed, `fence` still matches, and no newer explicit delete or
-/// successor execution took ownership.
+/// Compensate or inspect a create-rollback delete claim under `FOR UPDATE`
+/// (waiting out any unacknowledged in-flight claim commit or abort). When
+/// `allow_restore` is `true`, restores `lifecycle` from `deleting` to `failed`
+/// only when `claim` committed, `fence` still matches, and no newer explicit
+/// delete or successor execution took ownership; when `false`, only reports
+/// [`RestoreRollbackClaimOutcome::DeferredByRunningDelete`] vs
+/// [`RestoreRollbackClaimOutcome::Superseded`].
 ///
 /// The caller must pass its open transaction.
 pub async fn restore_failed_create_from_deleting<C>(
@@ -627,6 +666,7 @@ pub async fn restore_failed_create_from_deleting<C>(
     fence: CreateRollbackFence,
     claim: CreateRollbackDeleteClaim,
     require_no_active_k8s_exec: bool,
+    allow_restore: bool,
 ) -> Result<RestoreRollbackClaimOutcome, DbError>
 where
     for<'a> &'a mut C: Executor<'a>,
@@ -637,7 +677,7 @@ where
     {
         return Ok(RestoreRollbackClaimOutcome::Superseded);
     }
-    let (restored, claimed_row) = sqlx::query_as::<_, (bool, bool)>(sql!(
+    let (restored, deferred) = sqlx::query_as::<_, (bool, bool)>(sql!(
         "WITH target AS (
              SELECT s.id,
                     (s.xmin::text = $5 OR NOT EXISTS (
@@ -664,10 +704,11 @@ where
                 SET lifecycle = 'failed', lifecycle_changed_at = NOW(),
                     restore_lease_token = NULL, restore_lease_expires_at = NULL, updated_at = NOW()
                FROM target
-              WHERE s.id = target.id AND target.can_restore
+              WHERE s.id = target.id AND target.can_restore AND $9::bool
              RETURNING s.id
          )
-         SELECT EXISTS (SELECT 1 FROM updated), EXISTS (SELECT 1 FROM target)"
+         SELECT EXISTS (SELECT 1 FROM updated),
+                EXISTS (SELECT 1 FROM target WHERE NOT can_restore)"
     ))
     .bind(sandbox_id.as_uuid())
     .bind(fence.created_at)
@@ -677,9 +718,10 @@ where
     .bind(fence.active_node_id)
     .bind(fence.execution_generation)
     .bind(require_no_active_k8s_exec)
+    .bind(allow_restore)
     .fetch_one(tx.into_sqlx())
     .await?;
-    Ok(match (restored, claimed_row) {
+    Ok(match (restored, deferred) {
         (true, _) => RestoreRollbackClaimOutcome::Restored,
         (false, true) => RestoreRollbackClaimOutcome::DeferredByRunningDelete,
         (false, false) => RestoreRollbackClaimOutcome::Superseded,

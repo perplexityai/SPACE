@@ -1211,6 +1211,7 @@ async fn delete_execution_fenced_steps_aside_for_successor_attempt_and_releases_
             fence_na,
             claimed_na,
             false,
+            true,
         )
         .await?,
         sbx_create::RestoreRollbackClaimOutcome::Restored

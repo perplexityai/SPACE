@@ -77,7 +77,7 @@ pub async fn release_create_rollback_claim(
         let mut deferred = false;
         for claim in candidates {
             match sbx_create::restore_failed_create_from_deleting(
-                &mut tx, sandbox_id, fence, claim, false,
+                &mut tx, sandbox_id, fence, claim, false, true,
             )
             .await?
             {
@@ -590,9 +590,10 @@ impl Substrate {
         claimed: &CreateRollbackClaimSlot,
     ) -> Result<bool, SubstrateError> {
         match &self.inner {
+            Inner::Direct(_) if claimed.is_teardown_confirmed() => Ok(true),
             Inner::Direct(_) => {
-                let _ = (db, sandbox_id, fence, claimed);
-                Ok(true)
+                self.delete_created_exec(db, sandbox_id, fence, claimed)
+                    .await
             }
             #[cfg(feature = "kubernetes")]
             Inner::Kubernetes(substrate) => {

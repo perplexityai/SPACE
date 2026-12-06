@@ -348,7 +348,8 @@ async fn create_rollback_claim_and_owned_delete_guard_witnesses_and_aborted_xact
                          claim: create::CreateRollbackDeleteClaim| async move {
         let mut tx = pool.begin().await?;
         let outcome =
-            create::restore_failed_create_from_deleting(&mut *tx, id, fence, claim, false).await?;
+            create::restore_failed_create_from_deleting(&mut *tx, id, fence, claim, false, true)
+                .await?;
         tx.commit().await?;
         TestResult::Ok(outcome)
     };
@@ -500,7 +501,8 @@ async fn create_rollback_claim_and_owned_delete_guard_witnesses_and_aborted_xact
                     id,
                     fence,
                     stale_claim,
-                    false
+                    false,
+                    true,
                 )
                 .await?,
                 expected

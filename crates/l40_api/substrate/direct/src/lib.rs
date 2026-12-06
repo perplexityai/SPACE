@@ -2447,6 +2447,13 @@ impl DirectSubstrate {
         claim_slot: Option<&pplx_space_sandbox_store::create::CreateRollbackClaimSlot>,
     ) -> Result<bool, SubstrateError> {
         let (_, mut client) = self.worker_client_for_node(node).await?;
+        if let Some(slot) = claim_slot
+            && !slot.try_mark_destructive_dispatched()
+        {
+            return Err(SubstrateError::Failed {
+                message: "create rollback cancelled".to_string(),
+            });
+        }
         // Delete must reach sbx-mgr's suspend-publication fence directly.
         if let Err(err) = client
             .delete_sandbox(pplx_space_sbx_mgr_client::proto::DeleteRequest {
@@ -2467,6 +2474,35 @@ impl DirectSubstrate {
                 {
                     return Ok(false);
                 }
+            } else if let Some(slot) = claim_slot {
+                use pplx_space_sbx_mgr_client::proto::{SandboxLifecycleState, StateRequest};
+                let admitted =
+                    !pplx_space_sbx_mgr_client::is_retained_filesystem_only_copy_status(&err)
+                        && !pplx_space_sbx_mgr_client::is_suspend_publication_pending_status(&err)
+                        && tokio::time::timeout(
+                            Duration::from_secs(3),
+                            client.sandbox_state(StateRequest {
+                                sandbox_ids: vec![sandbox_id.to_string()],
+                            }),
+                        )
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                        .is_some_and(|r| {
+                            r.into_inner().sandboxes.iter().any(|s| {
+                                s.sandbox_id == sandbox_id.to_string()
+                                    && s.lifecycle() == SandboxLifecycleState::Deleting
+                            })
+                        });
+                if admitted {
+                    slot.mark_node_delete_admitted();
+                    return Err(SubstrateError::NodeDeleteNotAdmitted {
+                        message: format!(
+                            "sandbox {sandbox_id} direct node-local delete admitted; awaiting completion: {err}"
+                        ),
+                    });
+                }
+                slot.clear_unconfirmed_dispatch();
             }
             return Err(direct_delete_error(sandbox_id, err));
         }
