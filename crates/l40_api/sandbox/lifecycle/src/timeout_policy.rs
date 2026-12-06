@@ -12,6 +12,19 @@ pub struct E2bLifecycleConfig {
     pub timeout_secs: u32,
     pub auto_pause: bool,
     pub auto_resume: bool,
+    /// Access-idle delay of a Delete stage trailing the Suspend stage.
+    pub delete_after_secs: Option<u64>,
+}
+
+impl E2bLifecycleConfig {
+    pub fn policy(&self) -> AutoLifecyclePolicy {
+        access_idle_policy_with_delete(
+            u64::from(self.timeout_secs.max(1)),
+            self.auto_pause,
+            self.auto_resume,
+            self.delete_after_secs,
+        )
+    }
 }
 
 pub fn auto_lifecycle_policy(
@@ -52,6 +65,29 @@ pub fn access_idle_policy(
     }
 }
 
+/// Appends a trailing access-idle Delete stage to a suspend policy. Stage
+/// delays must strictly increase, so a timeout at or past the delete window
+/// moves deletion to one second after the suspend: deletion never comes
+/// earlier than the stored window and a timeout update never fails on it.
+pub fn access_idle_policy_with_delete(
+    timeout_secs: u64,
+    auto_pause: bool,
+    auto_resume: bool,
+    delete_after_secs: Option<u64>,
+) -> AutoLifecyclePolicy {
+    let mut policy = access_idle_policy(timeout_secs, auto_pause, auto_resume);
+    if auto_pause && let Some(delete_after_secs) = delete_after_secs {
+        policy.stages.push(AutoLifecycleStage {
+            condition_set: AutoLifecycleConditionSetId::AccessIdle,
+            at: delete_after_secs.max(timeout_secs.saturating_add(1)),
+            action: AutoLifecycleIdleAction::Delete,
+        });
+    }
+    policy
+}
+
+/// Reads a single access-idle Suspend or Delete stage, optionally followed by
+/// a later access-idle Delete stage after a Suspend.
 pub fn lifecycle_config_from_policy(policy: &AutoLifecyclePolicy) -> Option<E2bLifecycleConfig> {
     let condition = policy.condition_sets.get(&ACCESS_IDLE_CONDITION_SET)?;
     if condition.kind != AutoLifecycleConditionKind::Inactivity
@@ -64,6 +100,17 @@ pub fn lifecycle_config_from_policy(policy: &AutoLifecyclePolicy) -> Option<E2bL
         .iter()
         .filter(|stage| stage.condition_set == ACCESS_IDLE_CONDITION_SET);
     let stage = access_stages.next()?;
+    let delete_after_secs = match access_stages.next() {
+        None => None,
+        Some(next)
+            if stage.action == AutoLifecycleIdleAction::Suspend
+                && next.action == AutoLifecycleIdleAction::Delete
+                && next.at > stage.at =>
+        {
+            Some(next.at)
+        }
+        Some(_) => return None,
+    };
     if access_stages.next().is_some() {
         return None;
     }
@@ -76,6 +123,7 @@ pub fn lifecycle_config_from_policy(policy: &AutoLifecyclePolicy) -> Option<E2bL
         timeout_secs: stage.at.min(u64::from(u32::MAX)) as u32,
         auto_pause,
         auto_resume: auto_pause && policy.wake_on_access(),
+        delete_after_secs,
     })
 }
 
@@ -83,14 +131,18 @@ pub fn policy_for_timeout_update(
     current_policy: &AutoLifecyclePolicy,
     timeout_secs: u32,
 ) -> AutoLifecyclePolicy {
-    let current_config = lifecycle_config_from_policy(current_policy);
-    auto_lifecycle_policy(
+    let config = lifecycle_config_from_policy(current_policy).unwrap_or(E2bLifecycleConfig {
         timeout_secs,
-        current_config
-            .map(|config| config.auto_pause)
-            .unwrap_or(false),
-        current_config
-            .map(|config| config.auto_resume)
-            .unwrap_or(false),
-    )
+        auto_pause: false,
+        auto_resume: false,
+        delete_after_secs: None,
+    });
+    E2bLifecycleConfig {
+        timeout_secs,
+        ..config
+    }
+    .policy()
 }
+
+#[cfg(test)]
+mod tests;
