@@ -3611,21 +3611,21 @@ async fn postgres_federated_restore_inserts_restore_ownership() -> TestResult {
             &actor,
             &req,
             SandboxApiMetricIdentity::native("fork"),
-            RestoreForkDiskAsNewContext {
-                added_egress_profiles: &Default::default(),
-                volume_encryption: false,
-                sandbox_id: SandboxId::new(),
-                federated: FederatedSandboxCreateContext::new(Some(&owner), Some(&grant))
+            RestoreForkDiskAsNewContext::new(
+                SandboxId::new(),
+                FederatedSandboxCreateContext::new(Some(&owner), Some(&grant))
                     .with_egress_profiles(Some(&selection)),
-                operation_id,
-                restore_lease_seconds: 300,
-                snapshot: crate::controllers::substrate::SnapshotRef {
+                crate::controllers::substrate::SnapshotRef {
                     snapshot_id: "snapshot-1",
                     storage_uri: Some("s3://bucket/snapshot-1"),
                     source_sandbox_id,
                 },
-                activating_client: crate::controllers::substrate::ActivationClient::Inherit,
-            },
+                operation_id,
+                300,
+                false,
+                &Default::default(),
+                crate::controllers::substrate::ActivationClient::Inherit,
+            ),
         )
         .await
         .unwrap_err();
@@ -3704,21 +3704,21 @@ async fn postgres_federated_fork_restore_composes_only_added_profiles() -> TestR
             &actor,
             &req,
             SandboxApiMetricIdentity::native("fork"),
-            RestoreForkDiskAsNewContext {
-                added_egress_profiles: &added,
-                volume_encryption: false,
-                sandbox_id: SandboxId::new(),
-                federated: FederatedSandboxCreateContext::new(Some(&owner), Some(&grant))
+            RestoreForkDiskAsNewContext::new(
+                SandboxId::new(),
+                FederatedSandboxCreateContext::new(Some(&owner), Some(&grant))
                     .with_egress_profiles(Some(&selection)),
-                operation_id: pplx_space_public_api::OperationId::new(),
-                restore_lease_seconds: 300,
-                snapshot: crate::controllers::substrate::SnapshotRef {
+                crate::controllers::substrate::SnapshotRef {
                     snapshot_id: "snapshot-1",
                     storage_uri: Some("s3://bucket/snapshot-1"),
                     source_sandbox_id: SandboxId::new(),
                 },
-                activating_client: crate::controllers::substrate::ActivationClient::Inherit,
-            },
+                pplx_space_public_api::OperationId::new(),
+                300,
+                false,
+                &added,
+                crate::controllers::substrate::ActivationClient::Inherit,
+            ),
         )
         .await
         .unwrap_err();

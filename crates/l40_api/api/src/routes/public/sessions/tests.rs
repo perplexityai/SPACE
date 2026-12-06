@@ -1737,7 +1737,7 @@ mod not_running {
         let result: OperationExecutionResult =
             crate::public_sandbox_operations::SandboxLifecycleOperationExecutor::new(
                 fixture.db.pool.clone(),
-                fixture.state.sandbox_controller.clone(),
+                fixture.state.sandbox_controller.lifecycle().clone(),
             )
             .execute(operation)
             .await

@@ -281,7 +281,8 @@ async fn a_native_start_requeues_an_exhausted_route_publication_race_and_converg
     insert_kubernetes_resident(worker.state(), sandbox_id, "creating", route_activation_id).await?;
     refuse_first_route_publications(pool, ACKNOWLEDGED_ROUTE_PUBLISH_TRIES).await?;
     let (controller, _) = controller_over_pods(pool, &worker, vec![pod])?;
-    let executor = SandboxLifecycleOperationExecutor::new(pool.clone(), controller);
+    let executor =
+        SandboxLifecycleOperationExecutor::new(pool.clone(), controller.lifecycle().clone());
     let operation = |attempts| ClaimedPublicOperation {
         id: OperationId::new(),
         org_id: "00000000-0000-0000-0000-000000000001"

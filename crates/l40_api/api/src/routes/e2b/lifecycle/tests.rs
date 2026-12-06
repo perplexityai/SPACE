@@ -402,7 +402,9 @@ mod delete {
             db.pool.clone(),
             SandboxController::new(Substrate::from_direct(DirectSubstrate::new(
                 db.pool.clone(),
-            ))),
+            )))
+            .lifecycle()
+            .clone(),
         );
         let report = drive_claimed_operation(
             store.clone(),

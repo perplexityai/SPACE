@@ -492,7 +492,7 @@ async fn native_delete_behind_an_upload(
             target_type: Some(OperationTargetType::Sandbox),
             target_id: Some(&target_id),
             payload_json:
-                pplx_space_api::public_sandbox_operations::SandboxLifecycleOperationPayload {
+                pplx_space_public_operation_engine::public_sandbox_operations::SandboxLifecycleOperationPayload {
                     sandbox_id: public_sandbox_id,
                     action: pplx_space_public_api::SandboxLifecycleAction::Delete,
                     rollback: None,

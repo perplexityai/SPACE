@@ -111,13 +111,18 @@ crates/l40_api/cluster/controller/server/src/public_operation_dispatcher.rs
 crates/l40_api/cluster/controller/server/src/public_operation_dispatcher/**
 # The native /v1 surface: its contract crate, route handlers, session and
 # sandbox-operation services, and the data plane. native.m1_generated_sdk_conformance
-# exercises them end to end.
+# exercises them end to end. The operation executors reach the sandbox
+# controller through `SandboxProvisioning`, whose api implementation is listed
+# beside them, and the ECW fork executor reaches it the same way.
 crates/l20_domain/public/api/**
 crates/l40_api/api/src/routes/public*
 crates/l40_api/api/src/routes/public/**
 crates/l40_api/api/src/routes/public_docs/**
-crates/l40_api/api/src/public_sandbox_operations*
-crates/l40_api/api/src/public_sandbox_operations/**
+crates/l40_api/api/src/controllers/sandbox/provisioning.rs
+crates/l40_api/public/operation/engine/src/sandbox_provisioning.rs
+crates/l40_api/public/operation/engine/src/fork_operation_executor.rs
+crates/l40_api/public/operation/engine/src/public_sandbox_operations*
+crates/l40_api/public/operation/engine/src/public_sandbox_operations/**
 crates/l40_api/api/src/public_sandbox_projection.rs
 crates/l40_api/data/plane/**
 crates/l50_app/data/plane/svc/**

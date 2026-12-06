@@ -4957,6 +4957,7 @@ dependencies = [
 name = "pplx-space-api"
 version = "0.8.2"
 dependencies = [
+ "async-trait",
  "axum",
  "base64 0.23.1",
  "bcrypt",
@@ -8426,15 +8427,19 @@ dependencies = [
 name = "pplx-space-public-operation-engine"
 version = "0.8.2"
 dependencies = [
+ "async-trait",
+ "axum",
  "base64 0.23.1",
  "futures-util",
  "hex",
  "pplx-space-accounts",
  "pplx-space-accounts-store",
  "pplx-space-auto-lifecycle",
+ "pplx-space-common-grpc",
  "pplx-space-db-test-fixtures",
  "pplx-space-durations",
  "pplx-space-env-vars",
+ "pplx-space-events",
  "pplx-space-execution-spec",
  "pplx-space-feature-flags",
  "pplx-space-federated-identity-resolver",
@@ -8443,6 +8448,7 @@ dependencies = [
  "pplx-space-metrics-emit",
  "pplx-space-net-common",
  "pplx-space-net-egress-profiles",
+ "pplx-space-node-drain",
  "pplx-space-node-model",
  "pplx-space-observability",
  "pplx-space-postgres-pool",
@@ -8450,6 +8456,9 @@ dependencies = [
  "pplx-space-public-api-http",
  "pplx-space-public-operation-store",
  "pplx-space-public-operation-test-fixtures",
+ "pplx-space-rpc-contracts",
+ "pplx-space-sandbox-admission",
+ "pplx-space-sandbox-lifecycle",
  "pplx-space-sandbox-model",
  "pplx-space-sandbox-store",
  "pplx-space-sbx-mgr-client",
@@ -8471,6 +8480,7 @@ dependencies = [
  "time",
  "tokio",
  "tokio-util",
+ "tonic",
  "tracing",
  "uuid",
 ]

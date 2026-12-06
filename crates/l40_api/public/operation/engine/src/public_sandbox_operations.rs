@@ -1,7 +1,9 @@
 use pplx_space_accounts::{OrgId, UserId};
 
+use std::sync::Arc;
 use std::time::Duration;
 
+use crate::sandbox_provisioning::SandboxProvisioning;
 use axum::http::StatusCode;
 use pplx_space_accounts::NodeId;
 use pplx_space_accounts_store::User;
@@ -17,6 +19,7 @@ use pplx_space_public_api::{
     SandboxLifecycleState, SandboxNetworkPolicyPatch as PublicSandboxNetworkPolicyPatch,
     UpdateSandboxRequest as PublicUpdateSandboxRequest,
 };
+use pplx_space_sandbox_lifecycle::controller::LifecycleController;
 use pplx_space_sandbox_model::{SandboxId, SandboxLifecycle, SandboxLifecycleParseError};
 use pplx_space_sandbox_store::{
     SandboxMetadata, SandboxMetadataValue as ControllerSandboxMetadataValue,
@@ -28,24 +31,20 @@ use pplx_space_substrate::controller_error::{
 use pplx_space_substrate::metrics::sandbox::api::{
     SandboxApiMetricIdentity, scope_request_client_id,
 };
-use pplx_space_substrate::{ExecutionActivityKind, fetch_sandbox};
+use pplx_space_substrate::{ExecutionActivityKind, SubstrateAdapter, fetch_sandbox};
 use serde::{Deserialize, Serialize};
 use tracing::Instrument;
 
-use crate::client_concurrency::persisted_client_id_tag;
-use crate::controllers::sandbox::FederatedSandboxCreateContext;
-use crate::controllers::sandbox::SandboxController;
-use crate::controllers::sandbox::lifecycle::SandboxAction;
-use crate::controllers::sandbox::lifecycle::user_admission::{
-    UserLifecycleRequest, admit_user_lifecycle,
-};
-use crate::models::{
-    CreateSandboxRequest as ControllerCreateSandboxRequest,
-    SandboxNetworkPolicyPatch as ControllerSandboxNetworkPolicyPatch,
-    UpdateSandboxRequest as ControllerUpdateSandboxRequest,
-};
 use crate::public_operation_driver::PublicOperationExecutionResult;
 use crate::public_operations::{ApiProduct, ClaimedPublicOperation, PublicOperationRequeueReason};
+use crate::sandbox_provisioning::{
+    CreateSandboxRequest as ControllerCreateSandboxRequest, FederatedSandboxCreateContext,
+    SandboxNetworkPolicyPatch as ControllerSandboxNetworkPolicyPatch,
+    UpdateSandboxRequest as ControllerUpdateSandboxRequest, sandbox_matches_federated_owner,
+};
+use pplx_space_sandbox_admission::client_concurrency::persisted_client_id_tag;
+use pplx_space_sandbox_lifecycle::action::SandboxAction;
+use pplx_space_sandbox_lifecycle::user_admission::{UserLifecycleRequest, admit_user_lifecycle};
 
 const CREATE_RETRY_AFTER: Duration = Duration::from_secs(5);
 /// The floor of the spacing between checks by a native delete held off by a
@@ -76,7 +75,7 @@ pub struct CreateSandboxOperationPayload {
     /// Same mixed-version rule as `node_pool`: absent payloads serialize
     /// byte-identically and old payloads parse unchanged, while a present key
     /// is rejected by an older executor's `deny_unknown_fields`. Native create
-    /// admission sets it only while [`NATIVE_CREATE_CLIENT_ATTRIBUTION_ENV`] is
+    /// admission sets it only while `NATIVE_CREATE_CLIENT_ATTRIBUTION_ENV` is
     /// on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metric_client_id: Option<String>,
@@ -116,7 +115,7 @@ pub struct CreateSandboxOperationPayload {
     /// Same mixed-version rule as `node_pool`: absent payloads serialize
     /// byte-identically and old payloads parse unchanged, while a present key
     /// is rejected by an older executor's `deny_unknown_fields`. The admin
-    /// create sets it unless [`ADMIN_CREATE_REQUESTED_BY_ENV`] is off.
+    /// create sets it unless `ADMIN_CREATE_REQUESTED_BY_ENV` is off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requested_by_user_id: Option<UserId>,
 }
@@ -175,7 +174,7 @@ pub struct SandboxLifecycleOperationPayload {
     /// The activity the system's wake for a session was queued for, which
     /// the executor judges the sandbox's wake policy by when the wake runs.
     /// Only that wake carries it (see [`is_implicit_wake`]), and only while
-    /// [`IMPLICIT_WAKE_ACTIVITY_ENV`] is on.
+    /// `IMPLICIT_WAKE_ACTIVITY_ENV` is on.
     ///
     /// Same mixed-version rule as `CreateSandboxOperationPayload::node_pool`:
     /// an absent key serializes byte-identically to the payload older
@@ -225,8 +224,8 @@ impl From<ImplicitWakeActivity> for ExecutionActivityKind {
 pub(crate) const IMPLICIT_WAKE_ACTIVITY_ENV: &str = "SPACE_IMPLICIT_WAKE_ACTIVITY_ENABLED";
 
 /// Whether the API records the activity on the system's wakes it queues; see
-/// [`IMPLICIT_WAKE_ACTIVITY_ENV`].
-pub(crate) fn implicit_wake_activity_enabled() -> bool {
+/// `IMPLICIT_WAKE_ACTIVITY_ENV`.
+pub fn implicit_wake_activity_enabled() -> bool {
     pplx_space_env_vars::env_flag_var(IMPLICIT_WAKE_ACTIVITY_ENV, false)
 }
 
@@ -249,8 +248,8 @@ pub(crate) fn implicit_wake_activity_enabled() -> bool {
 pub(crate) const ADMIN_CREATE_REQUESTED_BY_ENV: &str = "SPACE_ADMIN_CREATE_REQUESTED_BY_ENABLED";
 
 /// Whether admin creates record their requester; see
-/// [`ADMIN_CREATE_REQUESTED_BY_ENV`].
-pub(crate) fn admin_create_requested_by_enabled() -> bool {
+/// `ADMIN_CREATE_REQUESTED_BY_ENV`.
+pub fn admin_create_requested_by_enabled() -> bool {
     pplx_space_env_vars::env_flag_var(ADMIN_CREATE_REQUESTED_BY_ENV, true)
 }
 
@@ -270,8 +269,8 @@ pub(crate) const NATIVE_CREATE_CLIENT_ATTRIBUTION_ENV: &str =
     "SPACE_NATIVE_CREATE_CLIENT_ATTRIBUTION_ENABLED";
 
 /// Whether native creates record their client; see
-/// [`NATIVE_CREATE_CLIENT_ATTRIBUTION_ENV`].
-pub(crate) fn native_create_client_attribution_enabled() -> bool {
+/// `NATIVE_CREATE_CLIENT_ATTRIBUTION_ENV`.
+pub fn native_create_client_attribution_enabled() -> bool {
     pplx_space_env_vars::env_flag_var(NATIVE_CREATE_CLIENT_ATTRIBUTION_ENV, false)
 }
 
@@ -297,14 +296,14 @@ impl UpdateSandboxOperationPayload {
 #[derive(Clone)]
 pub struct UpdateSandboxOperationExecutor {
     pool: Db,
-    controller: SandboxController,
+    provisioning: Arc<dyn SandboxProvisioning>,
 }
 
 impl UpdateSandboxOperationExecutor {
-    pub fn new(pool: impl Into<Db>, controller: SandboxController) -> Self {
+    pub fn new(pool: impl Into<Db>, provisioning: Arc<dyn SandboxProvisioning>) -> Self {
         Self {
             pool: pool.into(),
-            controller,
+            provisioning,
         }
     }
 
@@ -353,7 +352,7 @@ impl UpdateSandboxOperationExecutor {
             return Err(UpdateSandboxExecutionError::TargetOrgMismatch);
         }
 
-        self.controller
+        self.provisioning
             .update(
                 &self.pool,
                 &sandbox,
@@ -393,14 +392,14 @@ fn operation_sandbox_id(operation: &ClaimedPublicOperation) -> Option<String> {
 #[derive(Clone)]
 pub struct CreateSandboxOperationExecutor {
     pool: Db,
-    controller: SandboxController,
+    provisioning: Arc<dyn SandboxProvisioning>,
 }
 
 impl CreateSandboxOperationExecutor {
-    pub fn new(pool: impl Into<Db>, controller: SandboxController) -> Self {
+    pub fn new(pool: impl Into<Db>, provisioning: Arc<dyn SandboxProvisioning>) -> Self {
         Self {
             pool: pool.into(),
-            controller,
+            provisioning,
         }
     }
 
@@ -454,10 +453,7 @@ impl CreateSandboxOperationExecutor {
                 || (payload.federated_create.is_some()
                     && Some(existing.user_id) != operation.actor_user_id)
                 || payload.federated_create.as_ref().is_some_and(|context| {
-                    !crate::controllers::sandbox::sandbox_matches_federated_owner(
-                        &existing,
-                        &context.owner(),
-                    )
+                    !sandbox_matches_federated_owner(&existing, &context.owner())
                 })
             {
                 return Err(CreateSandboxExecutionError::TargetOrgMismatch);
@@ -468,7 +464,7 @@ impl CreateSandboxOperationExecutor {
                 let (owner, grant) = context
                     .restore()
                     .map_err(CreateSandboxExecutionError::InvalidFederatedContext)?;
-                self.controller
+                self.provisioning
                     .upsert_federated_service_grant(&self.pool, existing.id, &owner, &grant)
                     .await?;
             }
@@ -476,7 +472,9 @@ impl CreateSandboxOperationExecutor {
             // cleanup to tear down; that row is not a created sandbox.
             if payload.pool_claim.is_some()
                 && self
-                    .controller
+                    .provisioning
+                    .lifecycle()
+                    .substrate
                     .admitted_pool_cleanup_pending(existing.id)
                     .await?
             {
@@ -528,9 +526,9 @@ impl CreateSandboxOperationExecutor {
                 .and_then(|context| context.egress_profiles.as_ref())
                 .unwrap_or(&empty_profiles),
         ));
-        let response = match payload.pool_claim {
+        let response_lifecycle = match payload.pool_claim {
             None => {
-                self.controller
+                self.provisioning
                     .create_with_sandbox_id(
                         &self.pool,
                         &actor,
@@ -544,7 +542,7 @@ impl CreateSandboxOperationExecutor {
             Some(pool_claim) => {
                 // Adoption always waits for readiness; `wait_until_ready` on
                 // the request still governs only the cold path.
-                self.controller
+                self.provisioning
                     .create_with_admitted_pool_claim(
                         &self.pool,
                         &actor,
@@ -557,8 +555,7 @@ impl CreateSandboxOperationExecutor {
                     .await?
             }
         };
-        let lifecycle = response
-            .lifecycle
+        let lifecycle = response_lifecycle
             .as_deref()
             .map(str::parse)
             .transpose()?
@@ -575,14 +572,14 @@ impl CreateSandboxOperationExecutor {
 #[derive(Clone)]
 pub struct SandboxLifecycleOperationExecutor {
     pool: Db,
-    controller: SandboxController,
+    lifecycle: LifecycleController,
 }
 
 impl SandboxLifecycleOperationExecutor {
-    pub fn new(pool: impl Into<Db>, controller: SandboxController) -> Self {
+    pub fn new(pool: impl Into<Db>, lifecycle: LifecycleController) -> Self {
         Self {
             pool: pool.into(),
-            controller,
+            lifecycle,
         }
     }
 
@@ -744,7 +741,7 @@ impl SandboxLifecycleOperationExecutor {
                 ));
             }
             if let Err(error) = self
-                .controller
+                .lifecycle
                 .delete_control_plane(&self.pool, sandbox_uuid.into(), sandbox.as_ref())
                 .await
             {
@@ -805,7 +802,7 @@ impl SandboxLifecycleOperationExecutor {
                 return Err(SandboxLifecycleExecutionError::MissingRollbackSnapshotName);
             }
             let body = self
-                .controller
+                .lifecycle
                 .rollback(
                     &self.pool,
                     sandbox,
@@ -847,7 +844,7 @@ impl SandboxLifecycleOperationExecutor {
             )
         };
         let body = self
-            .controller
+            .lifecycle
             .action(
                 &self.pool,
                 sandbox_uuid.into(),
@@ -883,7 +880,7 @@ impl SandboxLifecycleOperationExecutor {
 pub(crate) const NATIVE_CREATE_COMMAND_READY_WAIT: std::time::Duration =
     std::time::Duration::from_secs(5);
 
-pub(crate) fn controller_create_request(
+pub fn controller_create_request(
     request: pplx_space_public_api::CreateSandboxRequest,
     node_pool: Option<NodePoolName>,
 ) -> ControllerCreateSandboxRequest {
@@ -975,8 +972,8 @@ async fn fetch_actor(
     actor.ok_or(CreateSandboxExecutionError::ActorNotFound)
 }
 
-/// A private copy of `crate::controllers::materialize_owner_error`, so this
-/// module can leave the crate; change both together until one is deleted.
+/// A private copy of `pplx_space_api::controllers::materialize_owner_error`,
+/// so this module could leave that crate; change both together until one is deleted.
 fn materialize_owner_error(error: MaterializeOwnerError) -> ControllerError {
     db_contention_error(error.context(), error.database_error())
 }
@@ -1575,7 +1572,55 @@ fn terminal_error_json(operation: &ClaimedPublicOperation, message: String) -> s
     })
 }
 
-pub(crate) mod inline;
+// The api's executor tests and route tests drive these executors through
+// `SandboxController` and its fixtures, so they reach these private items
+// through the wrappers below.
+
+/// `CREATE_RETRY_AFTER`, for tests in other crates.
+#[cfg(any(test, feature = "test-support"))]
+pub const CREATE_RETRY_AFTER_FOR_TESTS: Duration = CREATE_RETRY_AFTER;
+
+/// `SNAPSHOT_UPLOAD_RETRY_AFTER`, for tests in other crates.
+#[cfg(any(test, feature = "test-support"))]
+pub const SNAPSHOT_UPLOAD_RETRY_AFTER_FOR_TESTS: Duration = SNAPSHOT_UPLOAD_RETRY_AFTER;
+
+/// `SNAPSHOT_UPLOAD_WAIT_LIMIT`, for tests in other crates.
+#[cfg(any(test, feature = "test-support"))]
+pub const SNAPSHOT_UPLOAD_WAIT_LIMIT_FOR_TESTS: Duration = SNAPSHOT_UPLOAD_WAIT_LIMIT;
+
+/// `ADMIN_CREATE_REQUESTED_BY_ENV`, for tests in other crates.
+#[cfg(any(test, feature = "test-support"))]
+pub const ADMIN_CREATE_REQUESTED_BY_ENV_FOR_TESTS: &str = ADMIN_CREATE_REQUESTED_BY_ENV;
+
+/// `NATIVE_CREATE_CLIENT_ATTRIBUTION_ENV`, for tests in other crates.
+#[cfg(any(test, feature = "test-support"))]
+pub const NATIVE_CREATE_CLIENT_ATTRIBUTION_ENV_FOR_TESTS: &str =
+    NATIVE_CREATE_CLIENT_ATTRIBUTION_ENV;
+
+/// `NODE_DRAINING_V2_CAUSE`, for tests in other crates.
+#[cfg(any(test, feature = "test-support"))]
+pub const NODE_DRAINING_V2_CAUSE_FOR_TESTS: &str = NODE_DRAINING_V2_CAUSE;
+
+/// `create_success_result`, for tests in other crates.
+#[cfg(any(test, feature = "test-support"))]
+pub fn create_success_result_for_tests(
+    sandbox_id: PublicSandboxId,
+    lifecycle: SandboxLifecycle,
+    progress_message: &'static str,
+) -> PublicOperationExecutionResult {
+    create_success_result(sandbox_id, lifecycle, progress_message)
+}
+
+/// `controller_error_result`, for tests in other crates.
+#[cfg(any(test, feature = "test-support"))]
+pub fn controller_error_result_for_tests(
+    operation: &ClaimedPublicOperation,
+    error: ControllerError,
+) -> PublicOperationExecutionResult {
+    controller_error_result(operation, error)
+}
+
+pub mod inline;
 
 #[cfg(test)]
 mod golden_tests;

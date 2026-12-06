@@ -1240,7 +1240,10 @@ async fn native_start_overwrites_a_stopped_written_mid_flight_without_a_retry() 
         traceparent: None,
         age_at_first_claim_secs: None,
     };
-    let executor = SandboxLifecycleOperationExecutor::new(pool.clone(), direct_controller(pool));
+    let executor = SandboxLifecycleOperationExecutor::new(
+        pool.clone(),
+        direct_controller(pool).lifecycle().clone(),
+    );
 
     let result = executor.execute(&operation).await;
 
@@ -1601,7 +1604,10 @@ async fn a_system_wake_operation_runs_only_while_the_policy_allows_its_activity(
     let db = pg_test_db_with_max_connections(4).await?;
     let pool = &db.pool;
     let (worker, node_id) = start_sim_worker(pool).await?;
-    let executor = SandboxLifecycleOperationExecutor::new(pool.clone(), direct_controller(pool));
+    let executor = SandboxLifecycleOperationExecutor::new(
+        pool.clone(),
+        direct_controller(pool).lifecycle().clone(),
+    );
 
     let org_id = "00000000-0000-0000-0000-000000000001".parse()?;
     let sandbox_id = SandboxId::new();

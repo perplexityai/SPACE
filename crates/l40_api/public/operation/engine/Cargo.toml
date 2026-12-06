@@ -11,8 +11,9 @@ publish.workspace = true
 workspace = true
 
 [features]
-# The test-only fork payload constructors, for other crates' tests through a
-# dev-dependency.
+# The test-only fork payload constructors and `public_sandbox_operations`'
+# `_for_tests` wrappers of private constants and results, for other crates'
+# tests through a dev-dependency.
 test-support = []
 # The environment overrides of `pplx_space_test_hooks::test_hook`, for tests
 # through a dev-dependency. Enabled from a normal dependency, a
@@ -20,6 +21,8 @@ test-support = []
 test-hooks = ["pplx-space-test-hooks/test-hooks"]
 
 [dependencies]
+async-trait = { workspace = true }
+axum = { workspace = true }
 base64 = { workspace = true }
 hex = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
@@ -29,6 +32,7 @@ thiserror = { workspace = true }
 time = { workspace = true, features = ["serde-human-readable"] }
 tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 tokio-util = { workspace = true }
+tonic = { workspace = true }
 tracing = { workspace = true }
 uuid = { workspace = true, features = ["v5", "v7", "serde"] }
 
@@ -38,17 +42,21 @@ pplx-space-accounts-store = { workspace = true }
 pplx-space-auto-lifecycle = { workspace = true, features = ["serde"] }
 pplx-space-durations = { workspace = true, features = ["serde"] }
 pplx-space-env-vars = { workspace = true }
+pplx-space-events = { workspace = true }
 pplx-space-feature-flags = { workspace = true }
 pplx-space-federated-identity-resolver = { workspace = true }
 pplx-space-guest-process = { workspace = true, features = ["serde"] }
 pplx-space-metrics-emit = { workspace = true }
 pplx-space-net-common = { workspace = true, features = ["serde"] }
 pplx-space-net-egress-profiles = { workspace = true }
+pplx-space-node-model = { workspace = true, features = ["serde"] }
 pplx-space-observability = { workspace = true, default-features = false }
 pplx-space-postgres-pool = { workspace = true }
 pplx-space-public-api = { workspace = true, features = ["serde"] }
 pplx-space-public-api-http = { workspace = true }
 pplx-space-public-operation-store = { workspace = true }
+pplx-space-sandbox-admission = { workspace = true }
+pplx-space-sandbox-lifecycle = { workspace = true }
 pplx-space-sandbox-model = { workspace = true }
 pplx-space-sandbox-store = { workspace = true }
 pplx-space-sbx-mgr-client = { workspace = true }
@@ -56,17 +64,19 @@ pplx-space-service-lifecycle = { workspace = true }
 pplx-space-snapshot-model = { workspace = true, features = ["serde"] }
 pplx-space-snapshot-store = { workspace = true }
 pplx-space-substrate = { workspace = true }
-pplx-space-template-model = { workspace = true }
+pplx-space-template-model = { workspace = true, features = ["serde"] }
 pplx-space-test-hooks = { workspace = true }
 
 [dev-dependencies]
 futures-util = { workspace = true }
+pplx-space-common-grpc = { workspace = true }
 pplx-space-db-test-fixtures = { workspace = true }
 pplx-space-execution-spec = { workspace = true }
 pplx-space-k8s-ids = { workspace = true }
-pplx-space-node-model = { workspace = true }
+pplx-space-node-drain = { workspace = true }
 pplx-space-public-operation-store = { workspace = true, features = ["test-support"] }
 pplx-space-public-operation-test-fixtures = { workspace = true }
+pplx-space-rpc-contracts = { workspace = true }
 pplx-space-sql-locator = { workspace = true }
 pplx-space-test-env = { workspace = true }
 pplx-space-test-hooks = { workspace = true, features = ["test-hooks"] }

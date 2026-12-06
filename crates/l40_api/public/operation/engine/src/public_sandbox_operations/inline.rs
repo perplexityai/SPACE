@@ -99,7 +99,7 @@ impl InlineExecutor for NativeInlineExecutor {
 }
 
 /// The dispatcher's create and lifecycle executors, run by `runner`.
-pub(crate) fn with_native_executors(
+pub fn with_native_executors(
     runner: InlineOperations,
     create: CreateSandboxOperationExecutor,
     lifecycle: SandboxLifecycleOperationExecutor,
