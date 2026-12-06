@@ -4,7 +4,10 @@ use std::future::Future;
 use std::time::{Duration, Instant};
 
 use k8s_openapi::api::core::v1::Pod;
-use kube::{Api, api::DeleteParams};
+use kube::{
+    Api,
+    api::{DeleteParams, Preconditions},
+};
 use pplx_space_api::controllers::substrate::SubstrateAdapter;
 use pplx_space_cluster_pool::{PoolConfig, PoolError, PoolSlot, WarmPoolStore};
 use pplx_space_sandbox_store::delete::delete_with_dependents;
@@ -13,8 +16,8 @@ use uuid::Uuid;
 use super::node_health::{NodeEvictionScope, UnhealthyNodeReason};
 use super::{
     FINALIZE_AFTER_K8S_MUTATION_TIMEOUT, ReconcileSummary, Reconciler, WarmPoolError,
-    cached_warm_pods_by_name, is_not_found_error, slot_matches_config, target_open_slots,
-    timed_io_uncancelled,
+    cached_warm_pods_by_name, is_conflict_error, is_not_found_error, slot_matches_config,
+    target_open_slots, timed_io_uncancelled,
 };
 
 const STALE_CLAIMED_SLOT_SWEEP_LIMIT: i64 = 100;
@@ -495,7 +498,7 @@ impl Reconciler {
         .await
     }
 
-    /// Reap one stale unbound claimed slot: recheck the reap predicate,
+    /// Reap one stale unbound claimed slot: fence the slot row for deletion,
     /// delete the backing Kubernetes pod, then remove the slot row — in that
     /// order, with the pod delete outside any Postgres transaction. A slow
     /// Kubernetes API call must not pin a row lock and a pooled connection.
@@ -503,13 +506,16 @@ impl Reconciler {
     /// Crash-safety comes from retry plus idempotence rather than atomicity:
     /// if anything fails after the pod delete, the slot row survives, the
     /// next sweep re-finds it, and the repeated pod delete lands on NotFound
-    /// (tolerated). The row is only removed after the locked re-verification
-    /// inside `finalize_slot_delete` confirms the slot is still stale and
-    /// unbound. A bind that is still uncommitted during the lock-free recheck
-    /// can commit after this function deletes the pod; repair loops own that
-    /// residual failure mode.
+    /// (tolerated). Committing `fence_stale_unbound` before `delete_pod`
+    /// clears `claim_id` while keeping `state = 'claimed'`, so concurrent
+    /// `bind_claimed_slot`, `release_claimed_slot`, and
+    /// `release_lagging_claimed_slot` CAS writes can't adopt or return the
+    /// slot while its pod is being torn down. The row is only removed after
+    /// the locked re-verification inside `finalize_slot_delete` confirms the
+    /// slot is still stale and unbound; a pre-stamp legacy bind uncommitted
+    /// during the fence would fall back to repair loops.
     pub(super) async fn reap_stale_claimed_slot<RFut, PFut, FFut>(
-        recheck_stale_unbound: impl FnOnce() -> RFut,
+        fence_stale_unbound: impl FnOnce() -> RFut,
         delete_pod: impl FnOnce() -> PFut,
         finalize_slot_delete: impl FnOnce() -> FFut,
     ) -> Result<bool, WarmPoolError>
@@ -519,9 +525,9 @@ impl Reconciler {
         FFut: Future<Output = Result<bool, WarmPoolError>>,
     {
         // The batch scan that produced this candidate may be many seconds
-        // stale by the time the slot is processed; re-verify right before the
+        // stale by the time the slot is processed; fence right before the
         // irreversible pod delete.
-        if !recheck_stale_unbound().await? {
+        if !fence_stale_unbound().await? {
             return Ok(false);
         }
         delete_pod().await?;
@@ -533,22 +539,59 @@ impl Reconciler {
             || async {
                 self.timed_postgres(
                     "delete-claimed-slot-recheck",
-                    self.store
-                        .stale_unbound_claimed_slot_exists(slot.id, self.claimed_slot_timeout),
+                    self.store.fence_stale_unbound_claimed_slot_for_delete(
+                        slot.id,
+                        self.claimed_slot_timeout,
+                    ),
                 )
                 .await
             },
             || async {
                 let pods: Api<Pod> = Api::namespaced(self.kube.clone(), &slot.pod_namespace);
+                let expected_uid = slot
+                    .pod_uid
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|u| !u.is_empty());
+                let delete_params = DeleteParams {
+                    preconditions: expected_uid.map(|uid| Preconditions {
+                        uid: Some(uid.to_owned()),
+                        resource_version: None,
+                    }),
+                    ..DeleteParams::default()
+                };
                 match self
                     .timed_k8s(
                         "delete-claimed-slot-pod",
-                        pods.delete(&slot.pod_name, &DeleteParams::default()),
+                        pods.delete(&slot.pod_name, &delete_params),
                     )
                     .await
                 {
                     Ok(_) => Ok(()),
                     Err(err) if is_not_found_error(&err) => Ok(()),
+                    Err(err) if expected_uid.is_some() && is_conflict_error(&err) => {
+                        let live_pod = self
+                            .timed_k8s(
+                                "get-claimed-slot-pod-after-conflict",
+                                pods.get_opt(&slot.pod_name),
+                            )
+                            .await?;
+                        match live_pod {
+                            None => Ok(()),
+                            Some(pod) => {
+                                let live_uid = pod
+                                    .metadata
+                                    .uid
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|u| !u.is_empty());
+                                match live_uid {
+                                    Some(uid) if Some(uid) != expected_uid => Ok(()),
+                                    _ => Err(err.into()),
+                                }
+                            }
+                        }
+                    }
                     Err(err) => Err(err.into()),
                 }
             },
