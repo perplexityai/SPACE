@@ -249,6 +249,49 @@ async fn the_claim_does_not_take_over_a_live_claim() -> TestResult {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn only_an_unconditional_delete_can_pass_a_wake_in_backoff() -> TestResult {
+    let db = pg_test_db().await?;
+    let pool = &db.pool;
+    let target = sandbox_target();
+    let wake = insert_queued(pool, OperationKind::WakeSandbox, &target).await?;
+    let guarded = insert_queued(pool, OperationKind::DeleteSandbox, &target).await?;
+    let unconditional = insert_queued(pool, OperationKind::DeleteSandbox, &target).await?;
+    sqlx::query(sql!(
+        "UPDATE public_operations SET next_attempt_at = NOW() + INTERVAL '1 hour'
+          WHERE operation_id = $1"
+    ))
+    .bind(wake.as_uuid())
+    .execute(pool)
+    .await?;
+    sqlx::query(sql!(
+        "UPDATE public_operations SET payload_json = $2 WHERE operation_id = $1"
+    ))
+    .bind(guarded.as_uuid())
+    .bind(serde_json::json!({"delete_if_idle": {"idle_since": "2000-01-01T00:00:00Z"}}))
+    .execute(pool)
+    .await?;
+
+    let mut tx = pool.begin().await?;
+    assert!(claim_queue::try_lock_claims(&mut *tx, 1).await?);
+    let claim = claim_queue::claim_due(
+        &mut *tx,
+        claim_queue::DueClaim {
+            keyed: true,
+            claimable_kinds: &[OperationKind::WakeSandbox, OperationKind::DeleteSandbox],
+            ..resume_claim(3_600)
+        },
+    )
+    .await?;
+    let taken = claim
+        .operations
+        .into_iter()
+        .map(|row| row.map(|row| row.operation.operation_id))
+        .collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(taken, vec![unconditional.as_uuid()]);
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn a_finished_fork_keeps_its_payload() -> TestResult {
     let db = pg_test_db().await?;
     let pool = &db.pool;
