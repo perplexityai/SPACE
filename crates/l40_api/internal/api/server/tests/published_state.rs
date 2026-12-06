@@ -1848,6 +1848,8 @@ async fn sandbox_publish_claims_observed_row_from_previous_node() -> TestResult 
             network_rx_bytes: None,
             disk_usage_bytes: None,
             auto_lifecycle_authority: None,
+            execution_generation: None,
+            pod_uid: None,
         }],
     )
     .await?;
@@ -2314,6 +2316,18 @@ async fn publishing_suspended_node_state_with_mismatched_execution_identity_pres
     // A mismatched execution identity must not finalize: lifecycle stays
     // `suspending` and the execution stays owned (`active`).
     insta::assert_yaml_snapshot!(sandbox_execution_row(&db.pool, sandbox_id).await?);
+
+    let started_id = SandboxId::new();
+    insert_active_sandbox(&db.pool, started_id, node_id, "started").await?;
+    insert_k8s_execution(&db.pool, started_id, 2, "running", Some("100.64.0.32")).await?;
+    for (generation, expected) in [(1, "started"), (2, "stopped")] {
+        let mut report = published_sandbox_state(started_id, "stopped");
+        report.execution_generation = Some(generation);
+        let mut tx = Db::from(db.pool.clone()).begin().await?;
+        publish_sandbox_states(&mut tx, node_id, &[report]).await?;
+        tx.commit().await?;
+        assert_eq!(sandbox_lifecycle(&db.pool, started_id).await?, expected);
+    }
     Ok(())
 }
 
