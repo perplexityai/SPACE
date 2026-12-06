@@ -485,7 +485,6 @@ pub(crate) async fn mark_template_deleted(
         }
         return Err(error);
     }
-    pplx_space_template_store::pool_policies::delete(&mut tx, template).await?;
     pplx_space_template_store::default_auto_lifecycle_policies::delete(&mut tx, template).await?;
     pplx_space_template_store::base_snapshot_policies::delete(&mut tx, template).await?;
     pplx_space_template_store::templates::mark_deleted(&mut tx, template, operation_id).await?;

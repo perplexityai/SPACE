@@ -275,12 +275,6 @@ pub fn v1_router(state: AppState) -> Router<AppState> {
             "/templates/{template_name}/base-snapshot-policy:reconcile",
             axum::routing::post(templates::reconcile_base_snapshot_policy),
         )
-        .route(
-            "/templates/{template_name}/pool",
-            get(templates::template_pool_status)
-                .post(templates::upsert_template_pool)
-                .delete(templates::delete_template_pool),
-        )
         .route("/template-releases", get(templates::list_template_releases))
         .route(
             "/template-releases/{release_id}",

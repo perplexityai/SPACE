@@ -16,8 +16,7 @@ use super::direct_seed::{
     direct_node, endpoint, inventory, node, snapshot, snapshot_reachable, worker,
 };
 use crate::direct::placement_candidates::{
-    self, CreateCandidateBinds, EnvironmentCatalogBinds, GatedCandidateRow, PooledCandidateBinds,
-    PullOnCreateBinds,
+    self, CreateCandidateBinds, EnvironmentCatalogBinds, GatedCandidateRow, PullOnCreateBinds,
 };
 
 const TEMPLATE: &str = "placement-template";
@@ -73,8 +72,7 @@ async fn holders(pool: &sqlx::PgPool) -> TestDbResult<Holders> {
     snapshot(pool, other_hash, "ready", false).await?;
     inventory(pool, other_hash, TEMPLATE, "sha256:bbbb", true, 0).await?;
 
-    // Holders no create statement returns. Each has a warm member, so the
-    // pooled statement's own filters drop it, not `pool_current`.
+    // Holders no create statement returns.
     let deleted = direct_node(pool, "worker", "registered", "deleted", true).await?;
     snapshot(pool, deleted, "ready", false).await?;
     inventory(pool, deleted, TEMPLATE, HASH, true, 1).await?;
@@ -325,94 +323,6 @@ async fn pull_on_create_candidates_need_no_build_but_a_fresh_ready_snapshot() ->
     Ok(())
 }
 
-fn pooled_binds(environment: Option<&str>, refuse: bool) -> PooledCandidateBinds<'_> {
-    PooledCandidateBinds {
-        template: TEMPLATE,
-        content_hash: None,
-        runtime: "fc",
-        managed_by: SubstrateKind::Space,
-        refuse,
-        release_environment: environment,
-        release_kernel_digest: None,
-        catalog: EnvironmentCatalogBinds::default(),
-    }
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn pooled_candidates_need_a_warm_member_fullest_pool_first() -> TestDbResult<()> {
-    let db = pg_test_db().await?;
-    let pool = &db.pool;
-    holders(pool).await?;
-    let small = worker(pool, "small-pool").await?;
-    snapshot(pool, small, "ready", false).await?;
-    inventory(pool, small, TEMPLATE, HASH, true, 1).await?;
-    let large = worker(pool, "large-pool").await?;
-    snapshot(pool, large, "ready", false).await?;
-    inventory(pool, large, TEMPLATE, "sha256:dddd", true, 3).await?;
-    let stale = worker(pool, "stale-pool").await?;
-    snapshot(pool, stale, "ready", true).await?;
-    inventory(pool, stale, TEMPLATE, HASH, true, 5).await?;
-    let deleted = direct_node(pool, "worker", "registered", "deleted-pool", true).await?;
-    snapshot(pool, deleted, "ready", false).await?;
-    inventory(pool, deleted, TEMPLATE, HASH, true, 5).await?;
-
-    let rows =
-        placement_candidates::pooled_worker_candidates(pool, pooled_binds(None, true)).await?;
-    let order: Vec<NodeId> = rows.iter().map(|row| row.id).collect();
-    assert_eq!(order, vec![large, small]);
-    let first = &rows[0];
-    assert_eq!(first.node_api_endpoint, endpoint("large-pool"));
-    assert_eq!(first.content_hash, "sha256:dddd");
-    assert_eq!(first.vcpu, Some(2));
-    assert_eq!(first.memory_mib, Some(1024));
-    assert_eq!(first.environment_refusal, None);
-
-    let hash_only = placement_candidates::pooled_worker_candidates(
-        pool,
-        PooledCandidateBinds {
-            content_hash: Some(HASH),
-            ..pooled_binds(None, true)
-        },
-    )
-    .await?;
-    assert_eq!(
-        hash_only.iter().map(|row| row.id).collect::<Vec<_>>(),
-        vec![small]
-    );
-
-    assert!(
-        placement_candidates::pooled_worker_candidates(
-            pool,
-            pooled_binds(Some("managed-env"), true)
-        )
-        .await?
-        .is_empty()
-    );
-    let recorded = placement_candidates::pooled_worker_candidates(
-        pool,
-        pooled_binds(Some("managed-env"), false),
-    )
-    .await?;
-    assert_eq!(recorded.len(), 2);
-    assert!(
-        recorded
-            .iter()
-            .all(|row| row.environment_refusal.as_deref() == Some(NO_EVIDENCE))
-    );
-    assert!(
-        placement_candidates::pooled_worker_candidates(
-            pool,
-            PooledCandidateBinds {
-                managed_by: SubstrateKind::Kubernetes,
-                ..pooled_binds(None, true)
-            },
-        )
-        .await?
-        .is_empty()
-    );
-    Ok(())
-}
-
 #[tokio::test(flavor = "current_thread")]
 async fn start_eligible_count_tolerates_missing_and_stale_snapshots() -> TestDbResult<()> {
     let db = pg_test_db().await?;
@@ -505,16 +415,6 @@ async fn bound_unmatched_kernel_digest_still_requires_artifact_match_when_pin_is
     );
     assert!(
         placement_candidates::last_known_worker_create_candidates(pool, binds)
-            .await?
-            .is_empty()
-    );
-    let pooled = PooledCandidateBinds {
-        content_hash: Some(HASH),
-        catalog,
-        ..pooled_binds(Some(ENV_REF), true)
-    };
-    assert!(
-        placement_candidates::pooled_worker_candidates(pool, pooled)
             .await?
             .is_empty()
     );

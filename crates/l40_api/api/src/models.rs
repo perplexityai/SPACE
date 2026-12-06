@@ -297,8 +297,6 @@ pub struct TemplateResponse {
     pub runtime_version: Option<String>,
     pub arch: Option<String>,
     pub has_base_snapshot: Option<bool>,
-    pub pool_target: Option<u32>,
-    pub pool_current: Option<u32>,
     pub artifact_size_bytes: Option<u64>,
     pub cache_size_bytes: Option<u64>,
     pub base_snapshot_size_bytes: Option<u64>,
@@ -902,15 +900,6 @@ pub struct WarmPoolPolicyRequest {
     pub reset_disk_io_to_default: bool,
     #[serde(default = "default_cluster_pool_enabled")]
     pub enabled: bool,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CreatePoolApiRequest {
-    #[serde(default)]
-    pub target_count: Option<u32>,
-    #[serde(default)]
-    pub boot_mode: Option<String>,
 }
 
 fn disabled_auto_lifecycle() -> AutoLifecyclePolicy {

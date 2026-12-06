@@ -21,15 +21,15 @@
 //!   refuse is counted (`environment_placement.would_refuse`, by path and
 //!   reason) and logged.
 //! * on: bound work goes only to a node with evidence listing its
-//!   environment, E0 included (or, on Direct create and warm-pool placement for
-//!   a pinned custom guest kernel in an environment that allows one, listing
+//!   environment, E0 included (or, on Direct create placement for a pinned
+//!   custom guest kernel in an environment that allows one, listing
 //!   the environment as known and policy-allowed while another usable
 //!   environment certifies the same managed runtime release digest and
 //!   `node_artifact_components` records the custom kernel; Direct restore still
 //!   requires `usable_environment_refs`). For bound work that match replaces
 //!   the state-format major-version comparison, the legacy runtime and guest
-//!   projections and, for a create or a pool adoption, the bound environment's
-//!   stock kernel check; pinned custom guest kernels and every other recorded
+//!   projections and, for a create, the bound environment's stock kernel
+//!   check; pinned custom guest kernels and every other recorded
 //!   component are still checked.
 //!
 //! On Kubernetes, kube-scheduler picks the node, so the gate reaches placement
