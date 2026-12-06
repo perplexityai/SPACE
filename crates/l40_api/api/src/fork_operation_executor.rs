@@ -420,7 +420,7 @@ impl ForkSandboxOperationExecutor {
         }
         if payload.target_config().is_none() {
             Box::pin(self.freeze_source(claim_token, operation, &mut payload)).await?;
-            return serde_json::to_value(ForkSandboxPayload::from_payload(payload))
+            return serde_json::to_value(ForkSandboxPayload::v1(payload))
                 .map(ControlFlow::Continue)
                 .map_err(ForkExecutionError::retry_error);
         }
@@ -433,7 +433,7 @@ impl ForkSandboxOperationExecutor {
                     "fork artifact materialization is in progress".to_string(),
                 ));
             }
-            return serde_json::to_value(ForkSandboxPayload::from_payload(payload))
+            return serde_json::to_value(ForkSandboxPayload::v1(payload))
                 .map(ControlFlow::Continue)
                 .map_err(ForkExecutionError::retry_error);
         }
@@ -467,7 +467,6 @@ impl ForkSandboxOperationExecutor {
             .lifecycle
             .parse::<ForkSourceLifecycle>()
             .map_err(classify_fork_source_lifecycle_error)?;
-        require_suspended_for_classed_fork(payload, Some(lifecycle))?;
         let source_template_id = source
             .template_id
             .as_deref()
@@ -546,7 +545,6 @@ impl ForkSandboxOperationExecutor {
         payload: &mut ForkSandboxPayloadV1,
         remaining: Duration,
     ) -> Result<(), ForkExecutionError> {
-        require_suspended_for_classed_fork(payload, payload.source_lifecycle())?;
         if payload.source_lifecycle() == Some(ForkSourceLifecycle::Suspended) {
             return self
                 .copy_suspended_artifact(claim_token, operation, payload, remaining)
@@ -896,19 +894,6 @@ impl ForkSandboxOperationExecutor {
                 direct_endpoint,
                 substrate_node_id,
             };
-            // This detects a restore or a changed artifact before dispatch;
-            // it does not serialize the remote copy with lifecycle changes.
-            if payload.disk_storage_class().is_some()
-                && self
-                    .store
-                    .suspended_source_artifact(payload.source_sandbox_id())
-                    .await?
-                    != Some((source_snapshot_id, source_location_id))
-            {
-                return Err(ForkExecutionError::failed_precondition(
-                    "classed fork source changed before copy dispatch",
-                ));
-            }
             tokio::time::timeout(
                 remaining,
                 self.with_claim_heartbeat(
@@ -922,7 +907,6 @@ impl ForkSandboxOperationExecutor {
                             target_sandbox_id,
                             source_storage_uri,
                             destination_storage_uri: destination_storage_uri.clone(),
-                            disk_storage_class: payload.disk_storage_class().map(Into::into),
                         },
                     ),
                 ),
@@ -1440,18 +1424,6 @@ impl ForkSandboxOperationExecutor {
     }
 }
 
-fn require_suspended_for_classed_fork(
-    payload: &ForkSandboxPayloadV1,
-    lifecycle: Option<ForkSourceLifecycle>,
-) -> Result<(), ForkExecutionError> {
-    if payload.disk_storage_class().is_some() && lifecycle != Some(ForkSourceLifecycle::Suspended) {
-        return Err(ForkExecutionError::failed_precondition(
-            "classed forks require a suspended source",
-        ));
-    }
-    Ok(())
-}
-
 fn terminal_cleanup_target_ids(payload: &ForkSandboxPayloadV1) -> Vec<SandboxId> {
     vec![payload.target_sandbox_id()]
 }
@@ -1827,9 +1799,6 @@ fn successful_fork_result_after_retirement(
 fn copy_artifact_error(error: DurableSnapshotError) -> ForkExecutionError {
     match error {
         DurableSnapshotError::Backpressure => ForkExecutionError::Wait(error.to_string()),
-        DurableSnapshotError::StorageClassUnverified => {
-            ForkExecutionError::failed_precondition(error.to_string())
-        }
         error => ForkExecutionError::retry_error(error),
     }
 }

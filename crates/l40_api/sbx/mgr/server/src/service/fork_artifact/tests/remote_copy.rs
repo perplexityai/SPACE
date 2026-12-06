@@ -20,7 +20,6 @@ enum CopyReply {
 struct Transfers {
     metadata: crate::snapshot_upload::SnapshotMeta,
     reply: CopyReply,
-    expected_class: Option<CopyStorageClass>,
     calls: Mutex<Vec<String>>,
     disk_ready: std::sync::atomic::AtomicBool,
     published: Mutex<Option<crate::snapshot_upload::SnapshotMeta>>,
@@ -51,15 +50,12 @@ impl Transfers {
         })
     }
 
-    fn copy(
-        &self,
-        request: CopyObjectRequest,
-        method: &str,
-    ) -> Result<SubmitTransferResponse, Status> {
+    fn copy(&self, request: CopyObjectRequest) -> Result<SubmitTransferResponse, Status> {
         self.calls
             .lock()
             .map_err(|error| Status::internal(error.to_string()))?
-            .push(method.into());
+            .push("copy".into());
+        assert_eq!(request.destination_storage_class, None);
         assert_eq!(
             request.subject_id,
             format!("sandbox:{}", self.metadata.sandbox_id)
@@ -180,18 +176,13 @@ impl Drop for Peer {
     }
 }
 
-async fn peer(
-    metadata: crate::snapshot_upload::SnapshotMeta,
-    reply: CopyReply,
-    expected_class: Option<CopyStorageClass>,
-) -> Peer {
+async fn peer(metadata: crate::snapshot_upload::SnapshotMeta, reply: CopyReply) -> Peer {
     let sockets = tempfile::tempdir().unwrap();
     let socket = sockets.path().join("volume-manager.sock");
     let listener = tokio::net::UnixListener::bind(&socket).unwrap();
     let transfers = Arc::new(Transfers {
         metadata,
         reply,
-        expected_class,
         calls: Mutex::new(Vec::new()),
         disk_ready: false.into(),
         published: Mutex::new(None),
@@ -212,27 +203,7 @@ async fn peer(
                 }
                 "SubmitCopyObject" => {
                     tonic::server::Grpc::new(tonic_prost::ProstCodec::default())
-                        .unary(
-                            Unary(move |r: CopyObjectRequest| {
-                                assert_eq!(r.destination_storage_class, None);
-                                handler.copy(r, "copy")
-                            }),
-                            request,
-                        )
-                        .await
-                }
-                "SubmitClassedCopyObject" => {
-                    tonic::server::Grpc::new(tonic_prost::ProstCodec::default())
-                        .unary(
-                            Unary(move |r: CopyObjectRequest| {
-                                assert_eq!(
-                                    r.destination_storage_class,
-                                    handler.expected_class.map(|class| class as i32)
-                                );
-                                handler.copy(r, "copy:classed")
-                            }),
-                            request,
-                        )
+                        .unary(Unary(move |r| handler.copy(r)), request)
                         .await
                 }
                 "WaitTransferJob" => {
@@ -269,15 +240,6 @@ async fn run(
     source: SandboxId,
     destination: SandboxId,
 ) -> Result<crate::proto::CreateSnapshotResponse, Status> {
-    run_with_class(peer, source, destination, None).await
-}
-
-async fn run_with_class(
-    peer: &mut Peer,
-    source: SandboxId,
-    destination: SandboxId,
-    class: Option<ForkDiskStorageClass>,
-) -> Result<crate::proto::CreateSnapshotResponse, Status> {
     let source_config = crate::snapshot_upload::SnapshotUploadConfig::from_uri(
         "s3://example-artifacts/snapshot?region=us-east-1",
     )
@@ -303,12 +265,11 @@ async fn run_with_class(
             destination_storage_uri:
                 "s3://example-artifacts/snapshot/fork/operation?region=us-east-1".into(),
             destination_origin: ArtifactOrigin::Fork,
-            disk_storage_class: class,
         },
         staging.path(),
         move || {
             assert!(
-                class.is_none() && requires_disk,
+                requires_disk,
                 "server-side copy must not require bulk disk staging admission"
             );
             Ok(CacheDiskMeasurement {
@@ -334,7 +295,7 @@ async fn server_copy_publishes_only_disk_metadata_after_durable_copy() {
         metadata.rootfs_diff_format =
             (!encrypted).then(|| crate::snapshot_upload::ROOTFS_DIFF_FORMAT_BTRFS_SEND_V1.into());
         metadata.encrypted = encrypted;
-        let mut peer = peer(metadata, CopyReply::Complete, None).await;
+        let mut peer = peer(metadata, CopyReply::Complete).await;
         let response = run(&mut peer, source, destination).await.unwrap();
         assert_eq!(
             *peer.transfers.calls.lock().unwrap(),
@@ -368,68 +329,6 @@ async fn server_copy_publishes_only_disk_metadata_after_durable_copy() {
 }
 
 #[tokio::test]
-async fn classed_disk_copy_never_falls_back_and_publishes_only_after_success() {
-    let hot = (ForkDiskStorageClass::Hot, CopyStorageClass::Hot);
-    let cold = (ForkDiskStorageClass::Cold, CopyStorageClass::Cold);
-    let success = (Some(4), CopyReply::Complete, tonic::Code::Ok);
-    let cold_cases = [
-        (None, CopyReply::Complete, tonic::Code::FailedPrecondition),
-        (Some(4), CopyReply::Unsupported, tonic::Code::Unimplemented),
-        (Some(4), CopyReply::Failed, tonic::Code::Aborted),
-        (Some(4), CopyReply::Interrupted, tonic::Code::Unavailable),
-        (Some(4), CopyReply::Cancelled, tonic::Code::Cancelled),
-        (Some(4), CopyReply::Nonterminal, tonic::Code::Unavailable),
-        (Some(4), CopyReply::WrongJob, tonic::Code::Internal),
-        success,
-    ];
-    for ((class, expected_class), (size, reply, expected)) in cold_cases
-        .into_iter()
-        .map(|case| (cold, case))
-        .chain([(hot, success)])
-    {
-        let source = SandboxId::new();
-        let mut metadata = suspended_metadata(source);
-        metadata.rootfs_size_bytes = size;
-        metadata.rootfs_diff_format =
-            Some(crate::snapshot_upload::ROOTFS_DIFF_FORMAT_BTRFS_SEND_V1.into());
-        let mut peer = peer(metadata, reply, Some(expected_class)).await;
-        let result = run_with_class(&mut peer, source, SandboxId::new(), Some(class)).await;
-        let calls = peer.transfers.calls.lock().unwrap();
-        if expected == tonic::Code::Ok {
-            assert_eq!(
-                result
-                    .unwrap()
-                    .published_durable_artifact
-                    .unwrap()
-                    .verified_disk_storage_class,
-                Some(class as i32)
-            );
-            let published = peer.transfers.published.lock().unwrap();
-            assert_eq!(published.as_ref().unwrap().rootfs_size_bytes, Some(4));
-            assert_eq!(
-                *calls,
-                [
-                    "pull:metadata.json",
-                    "copy:classed",
-                    "wait",
-                    "push:metadata.json"
-                ]
-            );
-        } else {
-            assert_eq!(result.unwrap_err().code(), expected);
-            // No ordinary-copy retry and no disk transfer after a classed failure.
-            let expected_calls: &[&str] = match (size, reply) {
-                (None, _) => &["pull:metadata.json"],
-                (_, CopyReply::Unsupported) => &["pull:metadata.json", "copy:classed"],
-                _ => &["pull:metadata.json", "copy:classed", "wait"],
-            };
-            assert_eq!(*calls, expected_calls);
-            assert!(peer.transfers.published.lock().unwrap().is_none());
-        }
-    }
-}
-
-#[tokio::test]
 async fn legacy_and_unsupported_copies_keep_the_existing_disk_transfer() {
     for (size, reply) in [
         (None, CopyReply::Complete),
@@ -441,7 +340,7 @@ async fn legacy_and_unsupported_copies_keep_the_existing_disk_transfer() {
         metadata.rootfs_size_bytes = size;
         metadata.rootfs_diff_format =
             Some(crate::snapshot_upload::ROOTFS_DIFF_FORMAT_BTRFS_SEND_V1.into());
-        let mut peer = peer(metadata, reply, None).await;
+        let mut peer = peer(metadata, reply).await;
         run(&mut peer, source, SandboxId::new()).await.unwrap();
         let calls = peer.transfers.calls.lock().unwrap();
         assert_eq!(
@@ -472,7 +371,7 @@ async fn invalid_sources_and_interrupted_copy_waits_cannot_publish_metadata() {
     untyped.artifact_kind = None;
     for mut metadata in [wrong_owner, untyped] {
         metadata.rootfs_size_bytes = Some(4);
-        let mut peer = peer(metadata, CopyReply::Interrupted, None).await;
+        let mut peer = peer(metadata, CopyReply::Interrupted).await;
         assert_eq!(
             run(&mut peer, source, SandboxId::new())
                 .await
@@ -496,7 +395,7 @@ async fn invalid_sources_and_interrupted_copy_waits_cannot_publish_metadata() {
         metadata.rootfs_size_bytes = Some(4);
         metadata.rootfs_diff_format =
             Some(crate::snapshot_upload::ROOTFS_DIFF_FORMAT_BTRFS_SEND_V1.into());
-        let mut peer = peer(metadata, reply, None).await;
+        let mut peer = peer(metadata, reply).await;
         assert_eq!(
             run(&mut peer, source, SandboxId::new())
                 .await
