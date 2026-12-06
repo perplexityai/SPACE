@@ -219,7 +219,7 @@ pub async fn finish_missing_pod_generation_pod_uid(
 ) -> Result<bool, DbError> {
     let ttl = ttl.as_secs_f64().min(f64::from(i32::MAX));
     let u = sql!(
-        "UPDATE sandbox_k8s_executions SET active = FALSE, state = $1, pod_ip = NULL, terminated_at = COALESCE(terminated_at, NOW()), updated_at = GREATEST(NOW(), clock_timestamp(), updated_at + INTERVAL '1 microsecond') WHERE sandbox_id = $2 AND active AND generation = $3 AND state NOT IN ('suspended', 'recovery_failed', 'recovering') AND NULLIF(BTRIM(pod_uid, E' \t\n\r\x0b\x0c'), '') IS NOT DISTINCT FROM $4::TEXT AND ($5::TIMESTAMPTZ IS NULL OR updated_at = $5) AND ($4::TEXT IS NOT NULL OR state <> 'creating' OR updated_at <= GREATEST(NOW(), clock_timestamp()) - make_interval(secs => $6))"
+        "UPDATE sandbox_k8s_executions SET active = FALSE, state = $1, pod_ip = NULL, terminated_at = COALESCE(terminated_at, NOW()), updated_at = GREATEST(NOW(), clock_timestamp(), updated_at + INTERVAL '1 microsecond') WHERE sandbox_id = $2 AND active AND generation = $3 AND state NOT IN ('suspended', 'recovery_failed', 'recovering') AND NULLIF(BTRIM(pod_uid, E' \t\n\r\x0b\x0c'), '') IS NOT DISTINCT FROM $4::TEXT AND ($4::TEXT IS NOT NULL OR pod_ip IS NULL) AND ($5::TIMESTAMPTZ IS NULL OR updated_at = $5) AND ($4::TEXT IS NOT NULL OR state <> 'creating' OR updated_at <= GREATEST(NOW(), clock_timestamp()) - make_interval(secs => $6))"
     );
     let q = sqlx::query(u).bind(state).bind(id).bind(g);
     let q = q.bind(trim(exp_uid)).bind(exp_ts).bind(ttl);

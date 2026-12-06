@@ -670,6 +670,7 @@ pub struct ActiveExecutionStatus {
     pub k8s_node_name: Option<String>,
     /// The sandbox's `active_node_id`.
     pub current_node_id: Option<NodeId>,
+    /// Whether the sandbox is placed on an active node matching any target node.
     pub pod_node_placed: bool,
     pub state: String,
     pub lifecycle: String,
@@ -694,11 +695,11 @@ pub async fn active_execution_status(
     Ok(sqlx::query_as::<_, ActiveExecutionStatus>(sql!(
         "SELECT e.generation, e.pod_name, NULLIF(BTRIM(e.pod_uid, E' \\t\\n\\r\\x0b\\x0c'), '') AS pod_uid,
                     host(e.pod_ip) AS pod_ip, s.active_node_id AS current_node_id,
-                    COALESCE(s.target_node_id = s.active_node_id, TRUE) AS pod_node_placed,
+                    (s.active_node_id IS NOT NULL AND (s.target_node_id IS NULL OR s.target_node_id = s.active_node_id)) AS pod_node_placed,
                     e.k8s_node_name, e.state, s.lifecycle,
                     e.updated_at <= NOW() - make_interval(secs => $2) AS create_age_expired,
                     e.activation_attempt_id,
-                    (e.activation_attempt_id IS NOT NULL AND COALESCE(e.activation_attempt_expires_at > GREATEST(NOW(), clock_timestamp()), TRUE)) AS activation_attempt_live,
+                    COALESCE(e.activation_attempt_id IS NOT NULL AND e.activation_attempt_expires_at > GREATEST(NOW(), clock_timestamp()), FALSE) AS activation_attempt_live,
                     e.route_activation_id, s.activating_client_id, e.updated_at
              FROM sandbox_k8s_executions e
              JOIN sandboxes s ON s.id = e.sandbox_id

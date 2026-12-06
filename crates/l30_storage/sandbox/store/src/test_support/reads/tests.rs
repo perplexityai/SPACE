@@ -126,6 +126,12 @@ async fn stored_pod_uid_reads_the_uid_as_written() -> TestResult {
         stored_pod_uid(pool, sandbox_id, generation).await?,
         Some(None)
     );
+    set("").await?;
+    assert!(materialize::record_pod_metadata(pool, sandbox_id, generation, None, None).await?);
+    assert_eq!(
+        stored_pod_uid(pool, sandbox_id, generation).await?,
+        Some(None)
+    );
     assert!(!materialize::record_pod_metadata(pool, sandbox_id, generation, None, None).await?);
     assert_eq!(
         stored_pod_uid(pool, sandbox_id, generation + 1).await?,

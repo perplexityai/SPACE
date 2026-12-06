@@ -19,9 +19,9 @@ use time::OffsetDateTime as Ts;
 /// stamp; that write leaves `state` and `updated_at` as they were.
 ///
 /// `false` when nothing was written: no active execution at `generation`, a
-/// suspended one, or one already current. The two read alike, so a caller that must tell them
-/// apart holds the execution's row lock before this write, in the same
-/// transaction.
+/// `suspended` or `recovery_failed` one, or one already current. The two read
+/// alike, so a caller that must tell them apart holds the execution's row lock
+/// before this write, in the same transaction.
 pub async fn record_pod_metadata(
     executor: impl Executor<'_>,
     sandbox_id: SandboxId,
@@ -104,7 +104,7 @@ async fn record_meta_in(executor: impl Executor<'_>, a: MetaIn<'_>) -> Result<bo
                  END
              WHERE sandbox_id = $3 AND generation = $4 AND active
                AND state NOT IN ('suspended', 'recovery_failed')
-               AND (NOT $6::BOOLEAN OR CASE WHEN NULLIF(BTRIM(pod_uid, E' \t\n\r\x0b\x0c'), '') IS NOT NULL THEN ($8::TIMESTAMPTZ IS NULL OR updated_at = $8 OR ($1::TEXT IS NOT NULL AND NULLIF(BTRIM(pod_uid, E' \t\n\r\x0b\x0c'), '') = $1::TEXT AND pod_ip IS NOT DISTINCT FROM $2::INET)) AND (NULLIF(BTRIM(pod_uid, E' \t\n\r\x0b\x0c'), '') = $7::TEXT OR ($1::TEXT IS NOT NULL AND NULLIF(BTRIM(pod_uid, E' \t\n\r\x0b\x0c'), '') = $1::TEXT)) ELSE $7::TEXT IS NULL AND $8::TIMESTAMPTZ IS NOT NULL AND updated_at = $8 END)
+               AND (NOT $6::BOOLEAN OR CASE WHEN NULLIF(BTRIM(pod_uid, E' \t\n\r\x0b\x0c'), '') IS NOT NULL THEN (($8::TIMESTAMPTZ IS NULL AND $1::TEXT IS NOT NULL AND (NULLIF(BTRIM(pod_uid, E' \t\n\r\x0b\x0c'), '') <> $1::TEXT OR pod_ip IS NULL OR pod_ip IS NOT DISTINCT FROM $2::INET)) OR updated_at = $8 OR ($1::TEXT IS NOT NULL AND NULLIF(BTRIM(pod_uid, E' \t\n\r\x0b\x0c'), '') = $1::TEXT AND pod_ip IS NOT DISTINCT FROM $2::INET)) AND (NULLIF(BTRIM(pod_uid, E' \t\n\r\x0b\x0c'), '') = $7::TEXT OR ($1::TEXT IS NOT NULL AND NULLIF(BTRIM(pod_uid, E' \t\n\r\x0b\x0c'), '') = $1::TEXT)) ELSE $7::TEXT IS NULL AND $8::TIMESTAMPTZ IS NOT NULL AND updated_at = $8 END)
                AND (state <> 'recovering' OR ((NULLIF(BTRIM(pod_uid, E' \t\n\r\x0b\x0c'), '') IS NULL OR $1::TEXT IS NOT NULL) AND (pod_ip IS NULL OR $1::TEXT IS NOT NULL OR $2::INET IS NOT NULL)))
                AND (
                  pod_uid IS DISTINCT FROM $1::TEXT
