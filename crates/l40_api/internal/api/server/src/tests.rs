@@ -6339,7 +6339,7 @@ async fn finalize_suspend_artifact_projects_committed_suspend() -> TestResult {
         "running",
     )
     .await?
-        != 1
+    .is_none()
     {
         return Err("the running execution refused the suspended state".into());
     }
@@ -6406,7 +6406,7 @@ async fn finalize_suspend_artifact_without_committed_marker_preserves_suspend() 
         "running",
     )
     .await?
-        != 1
+    .is_none()
     {
         return Err("the running execution refused the suspended state".into());
     }

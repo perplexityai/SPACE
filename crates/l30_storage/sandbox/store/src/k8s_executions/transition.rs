@@ -35,28 +35,29 @@ where
 }
 
 /// Move `sandbox_id`'s active execution at `generation` to `state` while it
-/// is still in `expected_state`, touching `updated_at`. Returns the number of
-/// rows written: `0` when the execution isn't active at `generation` or has
-/// left `expected_state`, which it leaves as it is.
+/// is still in `expected_state`, touching `updated_at` monotonically. Returns
+/// the new `updated_at`, or `None` when the execution isn't active at
+/// `generation` or has left `expected_state`, which it leaves as it is.
 pub async fn compare_and_set_active_state(
     executor: impl Executor<'_>,
     sandbox_id: SandboxId,
     generation: i64,
     state: &str,
     expected_state: &str,
-) -> Result<u64, DbError> {
-    Ok(sqlx::query(sql!(
+) -> Result<Option<time::OffsetDateTime>, DbError> {
+    Ok(sqlx::query_scalar(sql!(
         "UPDATE sandbox_k8s_executions
-                 SET state = $3, updated_at = NOW()
-                 WHERE sandbox_id = $1 AND generation = $2 AND active AND state = $4"
+                 SET state = $3,
+                     updated_at = GREATEST(NOW(), clock_timestamp(), updated_at + INTERVAL '1 microsecond')
+                 WHERE sandbox_id = $1 AND generation = $2 AND active AND state = $4
+                 RETURNING updated_at"
     ))
     .bind(sandbox_id)
     .bind(generation)
     .bind(state)
     .bind(expected_state)
-    .execute(executor.into_sqlx())
-    .await?
-    .rows_affected())
+    .fetch_optional(executor.into_sqlx())
+    .await?)
 }
 
 #[cfg(test)]

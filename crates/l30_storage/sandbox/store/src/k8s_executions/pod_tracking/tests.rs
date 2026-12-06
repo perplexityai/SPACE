@@ -8,7 +8,9 @@ use pplx_space_sql_locator::sql;
 use pplx_space_test_env::TestResult;
 use sqlx::PgPool;
 
-use super::{backfill_missing_pod_uid, clear_absent_recovery_pod};
+use super::{
+    backfill_missing_pod_uid, backfill_missing_pod_uid_if_updated_at, clear_absent_recovery_pod,
+};
 
 async fn insert_sandbox(pool: &PgPool) -> TestResult<SandboxId> {
     let id = SandboxId::new();
@@ -171,6 +173,35 @@ async fn backfill_missing_pod_uid_fills_only_an_unset_uid_under_the_observed_ide
     let unclaimed = insert_sandbox(pool).await?;
     insert_execution(pool, unclaimed, "creating", None, None, None).await?;
     let mut tx = pool.begin().await?;
+    let u_ts = read_execution(pool, unclaimed).await?.4;
+    assert!(
+        !backfill_missing_pod_uid_if_updated_at(
+            &mut *tx,
+            unclaimed,
+            (
+                Some(1),
+                None,
+                "uid-x",
+                None,
+                Some(u_ts + time::Duration::MICROSECOND),
+            ),
+        )
+        .await?
+    );
+    assert!(
+        backfill_missing_pod_uid_if_updated_at(
+            &mut *tx,
+            unclaimed,
+            (Some(1), None, "uid-x", None, Some(u_ts)),
+        )
+        .await?
+    );
+    sqlx::query(sql!(
+        "UPDATE sandbox_k8s_executions SET pod_uid = NULL WHERE sandbox_id = $1"
+    ))
+    .bind(unclaimed)
+    .execute(&mut *tx)
+    .await?;
     assert!(backfill_missing_pod_uid(&mut *tx, unclaimed, Some(1), None, "uid-c", None).await?);
     tx.commit().await?;
     assert_eq!(
@@ -274,12 +305,34 @@ async fn clear_absent_recovery_pod_clears_only_the_pod_the_caller_found_absent()
         ),
     ] {
         assert!(
-            !clear_absent_recovery_pod(&mut *tx, sandbox, generation, state, uid, ip, node).await?
+            clear_absent_recovery_pod(&mut *tx, sandbox, generation, state, uid, ip, node)
+                .await?
+                .is_none()
         );
     }
     tx.commit().await?;
     assert_eq!(read_execution(pool, sandbox).await?, before);
 
+    let mut tx = pool.begin().await?;
+    let returned_ts = clear_absent_recovery_pod(
+        &mut *tx,
+        sandbox,
+        generation,
+        "recovery_failed",
+        Some("uid-a"),
+        Some("10.1.0.7"),
+        Some("node-a"),
+    )
+    .await?
+    .expect("matching recovery_failed row must return updated_at");
+    tx.commit().await?;
+    let (pod_uid, pod_ip, node, materialized, updated_at) = read_execution(pool, sandbox).await?;
+    assert_eq!((pod_uid, pod_ip, node), (None, None, None));
+    assert!(materialized, "the cleared UID leaves its stamp");
+    assert!(returned_ts == updated_at && updated_at > before.4);
+
+    // Once cleared, the same pod no longer matches.
+    let cleared = read_execution(pool, sandbox).await?;
     let mut tx = pool.begin().await?;
     assert!(
         clear_absent_recovery_pod(
@@ -292,28 +345,10 @@ async fn clear_absent_recovery_pod_clears_only_the_pod_the_caller_found_absent()
             Some("node-a"),
         )
         .await?
+        .is_none()
     );
-    tx.commit().await?;
-    let (pod_uid, pod_ip, node, materialized, updated_at) = read_execution(pool, sandbox).await?;
-    assert_eq!((pod_uid, pod_ip, node), (None, None, None));
-    assert!(materialized, "the cleared UID leaves its stamp");
-    assert!(updated_at > before.4);
-
-    // Once cleared, the same pod no longer matches.
-    let cleared = read_execution(pool, sandbox).await?;
-    let mut tx = pool.begin().await?;
-    assert!(
-        !clear_absent_recovery_pod(
-            &mut *tx,
-            sandbox,
-            generation,
-            "recovery_failed",
-            Some("uid-a"),
-            Some("10.1.0.7"),
-            Some("node-a"),
-        )
-        .await?
-    );
+    macro_rules! step { [$($t:tt)*] => { $($t)* }; }
+    step![assert_eq!(clear_absent_recovery_pod(&mut *tx, sandbox, generation, "recovery_failed", None, None, None).await?, Some(cleared.4));];
     tx.commit().await?;
     assert_eq!(read_execution(pool, sandbox).await?, cleared);
 
@@ -324,7 +359,7 @@ async fn clear_absent_recovery_pod_clears_only_the_pod_the_caller_found_absent()
     let retired_before = read_execution(pool, retired).await?;
     let mut tx = pool.begin().await?;
     assert!(
-        !clear_absent_recovery_pod(
+        clear_absent_recovery_pod(
             &mut *tx,
             retired,
             generation,
@@ -334,6 +369,7 @@ async fn clear_absent_recovery_pod_clears_only_the_pod_the_caller_found_absent()
             Some("node-a"),
         )
         .await?
+        .is_none()
     );
     tx.commit().await?;
     assert_eq!(read_execution(pool, retired).await?, retired_before);

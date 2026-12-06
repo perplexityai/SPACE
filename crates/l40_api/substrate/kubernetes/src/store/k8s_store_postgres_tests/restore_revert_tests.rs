@@ -180,7 +180,7 @@ async fn insert_execution(
         )
         .await?;
     fence.commit().await?;
-    if claimed != Some(activation_attempt_id.as_uuid()) {
+    if claimed.map(|x| x.0) != Some(activation_attempt_id.as_uuid()) {
         return Err("the activation attempt did not claim the execution's fence".into());
     }
     if !pplx_space_sandbox_store::k8s_executions::materialize::record_pod_metadata(
@@ -395,7 +395,7 @@ pub(super) async fn failed_restore_revert_retires_only_its_own_proven_execution(
                 )
                 .await?;
                 takeover.commit().await?;
-                if taken != Some(redrive_attempt.as_uuid()) {
+                if taken.map(|x| x.0) != Some(redrive_attempt.as_uuid()) {
                     return Err(format!("{}: the redrive took no execution over", case.name).into());
                 }
             }

@@ -5967,7 +5967,7 @@ mod kubernetes_tests {
                 "recovering",
             )
             .await?;
-        if published != 1 {
+        if published.is_none() {
             return Err("the owner must publish its recovering execution".into());
         }
 
@@ -15489,7 +15489,7 @@ mod kubernetes_tests {
                     // persisted its identity.
                     let mut tx = race_pool.begin().await?;
                     pplx_space_sandbox_store::k8s_executions::pod_placement::claim_pod_materialization(
-                        &mut *tx, sandbox_id, 1,
+                        &mut *tx, sandbox_id, 1, None,
                     )
                     .await?;
                     tx.commit().await?;

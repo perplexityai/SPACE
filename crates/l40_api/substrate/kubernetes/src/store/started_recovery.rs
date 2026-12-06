@@ -333,10 +333,12 @@ impl K8sStore {
                 message: "failed to preserve started recovery ownership".to_string(),
             });
         }
-        claim.row.state = ActiveExecutionState::Recovering;
-        claim.row.activation_attempt_id = activation_attempt_id
-            .map(pplx_space_sandbox_model::SandboxActivationAttemptId::from_uuid);
-        claim.row.route_activation_id = claim.row.activation_attempt_id;
+        claim.row = self
+            .active_execution_row(&mut tx, sandbox_uuid)
+            .await?
+            .ok_or_else(|| SubstrateError::Failed {
+                message: "failed to read started recovery successor execution".to_string(),
+            })?;
 
         tx.commit()
             .await

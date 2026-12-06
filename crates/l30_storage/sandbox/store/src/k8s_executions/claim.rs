@@ -89,8 +89,8 @@ pub async fn insert_creating_claim(
              )
              VALUES ($1, $2, $3, $4, 'creating', TRUE)
              ON CONFLICT DO NOTHING
-             RETURNING generation, pod_name, FALSE AS pod_materialized, state,
-                       FALSE AS create_age_expired, activation_attempt_id,
+             RETURNING generation, pod_name, NULL::TEXT AS pod_uid, FALSE AS pod_materialized,
+                       state, FALSE AS create_age_expired, updated_at, activation_attempt_id,
                        route_activation_id"
     ))
     .bind(sandbox_id)
@@ -105,8 +105,10 @@ pub async fn insert_creating_claim(
 /// `activation_attempt_id` (`None` matches an execution holding none), to an
 /// unmaterialized `creating` claim with no pod UID or IP. Only a `creating`
 /// or `created` execution with no pod IP qualifies. Clearing a pod UID stamps
-/// `pod_materialized_at` first if the row held one. `false` when no execution
-/// matches, which it leaves as it is.
+/// `pod_materialized_at` first if the row held one, and `updated_at` advances
+/// monotonically so pre-reset readers that observed `pod_uid IS NULL` at an
+/// earlier `updated_at` can't mistake the reset row for their observation.
+/// `false` when no execution matches, which it leaves as it is.
 pub async fn reset_to_creating(
     executor: impl Executor<'_>,
     sandbox_id: SandboxId,
@@ -122,7 +124,7 @@ pub async fn reset_to_creating(
                      CASE WHEN NULLIF(BTRIM(pod_uid), '') IS NOT NULL THEN NOW() END
                  ),
                  state = 'creating',
-                 updated_at = NOW()
+                 updated_at = GREATEST(NOW(), clock_timestamp(), updated_at + INTERVAL '1 microsecond')
              WHERE sandbox_id = $1
                AND active
                AND generation = $2

@@ -381,7 +381,7 @@ impl K8sStore {
         )
         .await
         .db_context("failed to clear missing recovery pod metadata")?;
-        if !cleared {
+        if cleared.is_none() {
             tx.commit()
                 .await
                 .db_context("failed to commit unmatched pod-absence transaction")?;

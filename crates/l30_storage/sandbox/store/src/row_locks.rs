@@ -129,6 +129,24 @@ where
     .await?)
 }
 
+/// Lock the sandbox's row `FOR NO KEY UPDATE` and return its stored lifecycle,
+/// unparsed; `None` when the row is absent. Unlike [`lock_lifecycle`], it lets
+/// a child-row insert's foreign-key check (`FOR KEY SHARE`) through.
+pub async fn lock_lifecycle_no_key_update<C>(
+    conn: &mut C,
+    sandbox_id: SandboxId,
+) -> Result<Option<String>, DbError>
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
+    Ok(sqlx::query_scalar(sql!(
+        "SELECT lifecycle FROM sandboxes WHERE id = $1 FOR NO KEY UPDATE"
+    ))
+    .bind(sandbox_id)
+    .fetch_optional(conn.into_sqlx())
+    .await?)
+}
+
 /// Lock the sandbox's row `FOR NO KEY UPDATE` and return its active node:
 /// `None` when the row is absent, `Some(None)` when it has no active node.
 /// The lock lasts until the caller's transaction ends. Unlike `FOR UPDATE`,

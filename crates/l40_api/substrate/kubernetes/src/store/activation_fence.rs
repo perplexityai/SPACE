@@ -435,7 +435,7 @@ impl K8sStore {
             }
             None => requested_attempt_id,
         };
-        let assigned = match route_publication {
+        let (assigned, _) = match route_publication {
             ActivationRoutePublication::PreserveExisting => {
                 activation_fence::claim_attempt_with_published_route(
                     &mut *conn,

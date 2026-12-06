@@ -2053,7 +2053,7 @@ pub mod adapter_characterization_tests {
                 "creating",
             )
             .await?
-                != 1
+            .is_none()
         {
             return Err("no creating claim to mark recovering".into());
         }

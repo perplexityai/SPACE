@@ -42,7 +42,7 @@ pub async fn publish_acknowledged_legacy_route(
     Ok(sqlx::query_scalar::<_, Uuid>(sql!(
         "UPDATE sandbox_k8s_executions
                 SET route_activation_id = $3,
-                    updated_at = NOW()
+                    updated_at = GREATEST(NOW(), clock_timestamp(), updated_at + INTERVAL '1 microsecond')
               WHERE sandbox_id = $1
                 AND generation = $2
                 AND active
@@ -108,7 +108,8 @@ pub async fn release_finished_attempt(
         "UPDATE sandbox_k8s_executions
                 SET activation_attempt_id = NULL,
                     activation_attempt_expires_at = NULL,
-                    activation_attempt_target_state = NULL
+                    activation_attempt_target_state = NULL,
+                    updated_at = updated_at + INTERVAL '1 microsecond'
               WHERE sandbox_id = $1 AND generation = $2 AND active
                 AND activation_attempt_id = $3"
     ))
@@ -135,8 +136,10 @@ pub async fn give_up_attempt(
     let changed = sqlx::query(sql!(
         "UPDATE sandbox_k8s_executions
                 SET activation_attempt_id = NULL,
-                    activation_attempt_expires_at = LEAST(activation_attempt_expires_at, NOW()),
-                    activation_attempt_target_state = NULL
+                    activation_attempt_expires_at =
+                        LEAST(activation_attempt_expires_at, GREATEST(NOW(), clock_timestamp())),
+                    activation_attempt_target_state = NULL,
+                    updated_at = updated_at + INTERVAL '1 microsecond'
               WHERE sandbox_id = $1 AND generation = $2 AND active
                 AND activation_attempt_id = $3"
     ))
@@ -163,7 +166,8 @@ pub async fn abandon_attempt_superseded_by_suspend(
         "UPDATE sandbox_k8s_executions execution
                 SET activation_attempt_id = NULL,
                     activation_attempt_expires_at = NULL,
-                    activation_attempt_target_state = NULL
+                    activation_attempt_target_state = NULL,
+                    updated_at = execution.updated_at + INTERVAL '1 microsecond'
                FROM sandboxes sandbox
               WHERE sandbox.id = execution.sandbox_id
                 AND execution.sandbox_id = $1
@@ -207,13 +211,12 @@ pub async fn lock_attempt_owner<C>(
 where
     for<'a> &'a mut C: Executor<'a>,
 {
-    let row = sqlx::query_as::<_, (Option<Uuid>, Option<String>, f64, Option<Uuid>)>(sql!(
+    use time::OffsetDateTime as Ts;
+    type Raw = (Option<Uuid>, Option<String>, Option<Ts>, Option<Uuid>);
+    let raw = sqlx::query_as::<_, Raw>(sql!(
         "SELECT activation_attempt_id,
                     activation_attempt_target_state,
-                    GREATEST(
-                        EXTRACT(EPOCH FROM (activation_attempt_expires_at - NOW())),
-                        0.0
-                    )::float8,
+                    activation_attempt_expires_at,
                     route_activation_id
                FROM sandbox_k8s_executions
               WHERE sandbox_id = $1 AND generation = $2 AND active
@@ -221,8 +224,19 @@ where
     ))
     .bind(sandbox_id)
     .bind(generation)
-    .fetch_optional(conn.into_sqlx())
+    .fetch_optional((&mut *conn).into_sqlx())
     .await?;
+    let row = match raw {
+        Some((id, t, Some(e), r)) => {
+            let q = sql!(
+                "SELECT GREATEST(EXTRACT(EPOCH FROM ($1 - GREATEST(NOW(), clock_timestamp()))), 0.0)::float8"
+            );
+            let c = (&mut *conn).into_sqlx();
+            Some((id, t, sqlx::query_scalar(q).bind(e).fetch_one(c).await?, r))
+        }
+        Some((id, t, None, r)) => Some((id, t, 0.0, r)),
+        None => None,
+    };
     Ok(row.map(
         |(
             activation_attempt_id,
@@ -255,22 +269,22 @@ pub async fn claim_attempt_with_published_route<C>(
     activation_attempt_id: SandboxActivationAttemptId,
     target_state: &str,
     lease_ttl_secs: i64,
-) -> Result<Option<Uuid>, DbError>
+) -> Result<Option<(Uuid, time::OffsetDateTime)>, DbError>
 where
     for<'a> &'a mut C: Executor<'a>,
 {
-    Ok(sqlx::query_scalar::<_, Uuid>(sql!(
+    Ok(sqlx::query_as::<_, (Uuid, time::OffsetDateTime)>(sql!(
         "UPDATE sandbox_k8s_executions
                         SET activation_attempt_id = $3,
                             activation_attempt_expires_at =
-                                NOW() + make_interval(secs => $5),
+                                GREATEST(NOW(), clock_timestamp()) + make_interval(secs => $5),
                             activation_attempt_target_state = $4,
-                            updated_at = NOW()
+                            updated_at = GREATEST(NOW(), clock_timestamp(), updated_at + INTERVAL '1 microsecond')
                       WHERE sandbox_id = $1
                         AND generation = $2
                         AND active
                         AND route_activation_id IS NOT NULL
-                      RETURNING activation_attempt_id"
+                      RETURNING activation_attempt_id, updated_at"
     ))
     .bind(sandbox_id)
     .bind(generation)
@@ -286,8 +300,8 @@ where
 /// `lease_ttl_secs` from now, and publish that attempt as its first route.
 /// Only an execution still `creating` or `recovering`, with no pod UID and no
 /// route, qualifies. Writes an **operation step** (the attempt's claim and
-/// the route's publication). Returns the claimed attempt, or `None` when the
-/// execution doesn't qualify.
+/// the route's publication). Returns the claimed attempt and resulting
+/// `updated_at`, or `None` when the execution doesn't qualify.
 ///
 /// It checks no current owner and replaces whichever attempt holds the
 /// fence, so the caller runs it only after [`lock_attempt_owner`], in the
@@ -300,25 +314,25 @@ pub async fn claim_attempt_initializing_route<C>(
     activation_attempt_id: SandboxActivationAttemptId,
     target_state: &str,
     lease_ttl_secs: i64,
-) -> Result<Option<Uuid>, DbError>
+) -> Result<Option<(Uuid, time::OffsetDateTime)>, DbError>
 where
     for<'a> &'a mut C: Executor<'a>,
 {
-    Ok(sqlx::query_scalar::<_, Uuid>(sql!(
+    Ok(sqlx::query_as::<_, (Uuid, time::OffsetDateTime)>(sql!(
         "UPDATE sandbox_k8s_executions
                         SET activation_attempt_id = $3,
                             route_activation_id = $3,
                             activation_attempt_expires_at =
-                                NOW() + make_interval(secs => $5),
+                                GREATEST(NOW(), clock_timestamp()) + make_interval(secs => $5),
                             activation_attempt_target_state = $4,
-                            updated_at = NOW()
+                            updated_at = GREATEST(NOW(), clock_timestamp(), updated_at + INTERVAL '1 microsecond')
                       WHERE sandbox_id = $1
                         AND generation = $2
                         AND active
                         AND state IN ('creating', 'recovering')
                         AND NULLIF(BTRIM(pod_uid), '') IS NULL
                         AND route_activation_id IS NULL
-                      RETURNING activation_attempt_id"
+                      RETURNING activation_attempt_id, updated_at"
     ))
     .bind(sandbox_id)
     .bind(generation)
@@ -333,8 +347,8 @@ where
 /// `generation` that has a pod UID but no route, for `activation_attempt_id`
 /// toward `target_state`, leased for `lease_ttl_secs` from now. The route
 /// stays unpublished until [`publish_acknowledged_legacy_route`]. Writes an
-/// **operation step** (the attempt's claim). Returns the claimed attempt, or
-/// `None` when the execution isn't such a resident.
+/// **operation step** (the attempt's claim). Returns the claimed attempt and
+/// resulting `updated_at`, or `None` when the execution isn't such a resident.
 ///
 /// It checks no current owner and replaces whichever attempt holds the
 /// fence, so the caller runs it only after [`lock_attempt_owner`], in the
@@ -347,23 +361,23 @@ pub async fn claim_attempt_adopting_legacy_route<C>(
     activation_attempt_id: SandboxActivationAttemptId,
     target_state: &str,
     lease_ttl_secs: i64,
-) -> Result<Option<Uuid>, DbError>
+) -> Result<Option<(Uuid, time::OffsetDateTime)>, DbError>
 where
     for<'a> &'a mut C: Executor<'a>,
 {
-    Ok(sqlx::query_scalar::<_, Uuid>(sql!(
+    Ok(sqlx::query_as::<_, (Uuid, time::OffsetDateTime)>(sql!(
         "UPDATE sandbox_k8s_executions
                         SET activation_attempt_id = $3,
                             activation_attempt_expires_at =
-                                NOW() + make_interval(secs => $5),
+                                GREATEST(NOW(), clock_timestamp()) + make_interval(secs => $5),
                             activation_attempt_target_state = $4,
-                            updated_at = NOW()
+                            updated_at = GREATEST(NOW(), clock_timestamp(), updated_at + INTERVAL '1 microsecond')
                       WHERE sandbox_id = $1
                         AND generation = $2
                         AND active
                         AND route_activation_id IS NULL
                         AND NULLIF(BTRIM(pod_uid), '') IS NOT NULL
-                      RETURNING activation_attempt_id"
+                      RETURNING activation_attempt_id, updated_at"
     ))
     .bind(sandbox_id)
     .bind(generation)

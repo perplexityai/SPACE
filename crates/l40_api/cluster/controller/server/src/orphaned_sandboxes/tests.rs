@@ -2235,10 +2235,9 @@ async fn fresh_materialization_lease_skips_classification_without_cleanup() -> T
     insert_current_suspend_artifact(&db.pool, sandbox_id, node_id, artifact_id).await?;
 
     let pod_name = format!("space-sbx-{}-g1", sandbox_id.as_uuid().simple());
-    let observed_uid = PodUid::parse(format!("{}-uid", sandbox_id.as_uuid().simple()))?;
     // A new pod's materialization claims the execution.
     let mut tx = db.pool.begin().await?;
-    if !claim_pod_materialization(&mut *tx, sandbox_id, 1).await? {
+    if !claim_pod_materialization(&mut *tx, sandbox_id, 1, None).await? {
         return Err("generation 1 is no longer the active execution".into());
     }
     tx.commit().await?;
@@ -2250,7 +2249,9 @@ async fn fresh_materialization_lease_skips_classification_without_cleanup() -> T
             sandbox_id,
             ClassifyGuard::PodName {
                 name: pod_name.clone(),
-                uid: Some(observed_uid),
+                // `claim_pod_materialization` clears `pod_uid` to `NULL`, so `None` matches
+                // the `pod_uid IS NOT DISTINCT FROM` guard and forces the lease-timestamp check.
+                uid: None,
                 gone: PodGone::Absent,
             },
         )

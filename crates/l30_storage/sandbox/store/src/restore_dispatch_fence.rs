@@ -243,7 +243,7 @@ where
         "UPDATE sandbox_k8s_executions
             SET restore_dispatch_fence_token = NULL,
                 restore_dispatch_fence_expires_at = NULL,
-                updated_at = NOW()
+                updated_at = GREATEST(NOW(), clock_timestamp(), updated_at + INTERVAL '1 microsecond')
           WHERE sandbox_id = $1
             AND active"
     ))
@@ -280,8 +280,9 @@ where
                 restore_dispatch_fence_expires_at = NULL,
                 activation_attempt_expires_at = CASE
                     WHEN e.activation_attempt_expires_at IS NULL THEN NULL
-                    ELSE LEAST(e.activation_attempt_expires_at, NOW())
-                END
+                    ELSE LEAST(e.activation_attempt_expires_at, GREATEST(NOW(), clock_timestamp()))
+                END,
+                updated_at = GREATEST(NOW(), clock_timestamp(), e.updated_at + INTERVAL '1 microsecond')
            FROM sandboxes s
           WHERE e.sandbox_id = $1
             AND e.active
@@ -335,7 +336,8 @@ where
 {
     let released = sqlx::query_scalar::<_, bool>(sql!(
         "UPDATE sandbox_k8s_executions
-            SET restore_dispatch_fence_expires_at = NOW()
+            SET restore_dispatch_fence_expires_at = NOW(),
+                updated_at = GREATEST(NOW(), clock_timestamp(), updated_at + INTERVAL '1 microsecond')
           WHERE sandbox_id = $1
             AND active
             AND restore_dispatch_fence_token = $2
@@ -387,8 +389,9 @@ where
                 restore_dispatch_fence_expires_at = NOW() + make_interval(secs => $3),
                 activation_attempt_expires_at = CASE
                     WHEN e.activation_attempt_expires_at IS NULL THEN NULL
-                    ELSE LEAST(e.activation_attempt_expires_at, NOW())
-                END
+                    ELSE LEAST(e.activation_attempt_expires_at, GREATEST(NOW(), clock_timestamp()))
+                END,
+                updated_at = GREATEST(NOW(), clock_timestamp(), e.updated_at + INTERVAL '1 microsecond')
            FROM sandboxes s
           WHERE e.sandbox_id = $1
             AND e.active
