@@ -200,25 +200,16 @@ async fn fenced_create_placement_finalize_and_unclaimed_delete_guard_concurrent_
     };
 
     // Active Kubernetes execution blocks unclaimed delete until retired.
-    let (claimed_k8s, claimed_k8s_id) = seed_sbx(pool, "creating").await?;
-    crate::k8s_executions::claim::insert_creating_claim(
-        pool,
-        claimed_k8s_id,
-        1,
-        "space-sbx-claimed-g1",
-        "space",
-    )
-    .await?;
-    assert!(!delete_unclaimed(claimed_k8s_id, None).await?);
-    assert!(row_exists(pool, claimed_k8s).await?);
+    let (claimed_k8s, k8s_id) = seed_sbx(pool, "creating").await?;
+    crate::k8s_executions::claim::insert_creating_claim(pool, k8s_id, 1, "sbx-g1", "space").await?;
+    assert!(!delete_unclaimed(k8s_id, None).await? && row_exists(pool, claimed_k8s).await?);
     sqlx::query(sql!(
         "UPDATE sandbox_k8s_executions SET active = FALSE WHERE sandbox_id = $1"
     ))
     .bind(claimed_k8s)
     .execute(pool)
     .await?;
-    assert!(delete_unclaimed(claimed_k8s_id, None).await?);
-    assert!(!row_exists(pool, claimed_k8s).await?);
+    assert!(delete_unclaimed(k8s_id, None).await? && !row_exists(pool, claimed_k8s).await?);
 
     // Placed `creating` row (`active_node_id IS NOT NULL`) blocks unclaimed delete.
     let (placed_creating, placed_creating_id) = seed_sbx(pool, "creating").await?;
@@ -320,10 +311,19 @@ async fn create_rollback_claim_and_owned_delete_guard_witnesses_and_aborted_xact
     let pool = &db.pool;
     let (node_a, node_b) = (NodeId::new(), NodeId::new());
 
+    use create::RestoreRollbackClaimOutcome::{
+        DeferredByRunningDelete, Restored, StillClaimed, Superseded,
+    };
+    use create::{
+        CreateRollbackDeleteClaim as Claim, CreateRollbackFence as Fence,
+        claim_failed_create_for_delete as claim_del, create_rollback_row_matches as row_matches,
+        delete_failed_create_if_owned_or_claimed as del_owned_or_claimed,
+        restore_failed_create_from_deleting as restore_del,
+    };
     let (owned, owned_id) = seed_sbx(pool, "creating").await?;
     create::record_created_placement(pool, owned_id, node_a).await?;
     let owned_rec = crate::get(pool, owned_id).await?.expect("creating row");
-    let base_fence = |created_at| create::CreateRollbackFence {
+    let base_fence = |created_at| Fence {
         created_at,
         active_node_id: None,
         restore_lease_token: None,
@@ -331,51 +331,39 @@ async fn create_rollback_claim_and_owned_delete_guard_witnesses_and_aborted_xact
         activation_attempt_id: None,
         only_failed: false,
     };
-    let matching_fence = create::CreateRollbackFence {
+    let matching_fence = Fence {
         active_node_id: Some(node_a),
         ..base_fence(owned_rec.created_at)
     };
-
-    let delete_owned = |id: SandboxId, fence: create::CreateRollbackFence| async move {
+    let delete_owned = |id: SandboxId, f: Fence| async move {
         let mut tx = pool.begin().await?;
-        let deleted =
-            create::delete_failed_create_if_owned_or_claimed(&mut *tx, id, fence, None).await?;
+        let deleted = del_owned_or_claimed(&mut *tx, id, f, None).await?;
         tx.commit().await?;
         TestResult::Ok(deleted)
     };
-    let restore_in_tx = |id: SandboxId,
-                         fence: create::CreateRollbackFence,
-                         claim: create::CreateRollbackDeleteClaim| async move {
+    let restore_in_tx = |id: SandboxId, f: Fence, c: Claim| async move {
         let mut tx = pool.begin().await?;
-        let outcome =
-            create::restore_failed_create_from_deleting(&mut *tx, id, fence, claim, false, true)
-                .await?;
+        let outcome = restore_del(&mut *tx, id, f, c, false, true).await?;
         tx.commit().await?;
         TestResult::Ok(outcome)
     };
-
     for mismatched in [
-        create::CreateRollbackFence {
+        Fence {
             created_at: owned_rec.created_at + time::Duration::MICROSECOND,
             ..matching_fence
         },
-        create::CreateRollbackFence {
+        Fence {
             active_node_id: Some(node_b),
             ..matching_fence
         },
-        create::CreateRollbackFence {
+        Fence {
             only_failed: true,
             ..matching_fence
         },
     ] {
-        assert!(!create::create_rollback_row_matches(&owned_rec, mismatched));
-        assert!(!delete_owned(owned_id, mismatched).await?);
+        assert!(!row_matches(&owned_rec, mismatched) && !delete_owned(owned_id, mismatched).await?);
     }
-
-    assert!(create::create_rollback_row_matches(
-        &owned_rec,
-        matching_fence
-    ));
+    assert!(row_matches(&owned_rec, matching_fence));
     crate::k8s_executions::claim::insert_creating_claim(pool, owned_id, 1, "sbx-act", "space")
         .await?;
     assert!(!delete_owned(owned_id, matching_fence).await?);
@@ -385,13 +373,12 @@ async fn create_rollback_claim_and_owned_delete_guard_witnesses_and_aborted_xact
     .bind(owned)
     .execute(pool)
     .await?;
-    let gen1_fence = create::CreateRollbackFence {
+    let gen1_fence = Fence {
         execution_generation: Some(1),
         ..matching_fence
     };
     assert!(!delete_owned(owned_id, gen1_fence).await?);
-    assert!(delete_owned(owned_id, matching_fence).await?);
-    assert!(!row_exists(pool, owned).await?);
+    assert!(delete_owned(owned_id, matching_fence).await? && !row_exists(pool, owned).await?);
 
     // Restore-lease witness: `only_failed = true` accepts a `failed` row whose
     // sweep cleared `restore_lease_token`, while `only_failed = false` requires
@@ -401,20 +388,19 @@ async fn create_rollback_claim_and_owned_delete_guard_witnesses_and_aborted_xact
         let (restore_uuid, restore_id) = seed_sbx(pool, "restoring").await?;
         set_restore_lease(pool, restore_uuid, token, None).await?;
         let restore_rec = crate::get(pool, restore_id).await?.expect("restoring row");
-        let restore_fence = create::CreateRollbackFence {
+        let restore_fence = Fence {
             restore_lease_token: Some(token),
             only_failed,
             ..base_fence(restore_rec.created_at)
         };
         for bad_lease in [None, Some(bad_token)] {
-            let bad = create::CreateRollbackFence {
+            let bad = Fence {
                 restore_lease_token: bad_lease,
                 only_failed: false,
                 ..restore_fence
             };
-            assert!(!create::create_rollback_row_matches(&restore_rec, bad));
+            assert!(!row_matches(&restore_rec, bad));
         }
-
         if only_failed {
             sqlx::query(sql!(
                 "UPDATE sandboxes SET lifecycle = 'failed', restore_lease_token = NULL WHERE id = $1"
@@ -423,30 +409,15 @@ async fn create_rollback_claim_and_owned_delete_guard_witnesses_and_aborted_xact
             .execute(pool)
             .await?;
             let failed_rec = crate::get(pool, restore_id).await?.expect("failed row");
-            assert!(create::create_rollback_row_matches(
-                &failed_rec,
-                restore_fence
-            ));
+            assert!(row_matches(&failed_rec, restore_fence));
             assert!(delete_owned(restore_id, restore_fence).await?);
         } else {
-            assert!(create::create_rollback_row_matches(
-                &restore_rec,
-                restore_fence
-            ));
+            assert!(row_matches(&restore_rec, restore_fence));
             let mut tx = pool.begin().await?;
-            let claim =
-                create::claim_failed_create_for_delete(&mut *tx, restore_id, restore_fence, None)
-                    .await?
-                    .expect("claimed restoring row");
-            assert!(
-                create::delete_failed_create_if_owned_or_claimed(
-                    &mut *tx,
-                    restore_id,
-                    restore_fence,
-                    Some(claim),
-                )
+            let c = claim_del(&mut *tx, restore_id, restore_fence, None)
                 .await?
-            );
+                .expect("claimed");
+            assert!(del_owned_or_claimed(&mut *tx, restore_id, restore_fence, Some(c)).await?);
             tx.commit().await?;
         }
         assert!(!row_exists(pool, restore_uuid).await?);
@@ -459,14 +430,11 @@ async fn create_rollback_claim_and_owned_delete_guard_witnesses_and_aborted_xact
     let (race_uuid, race_id) = seed_sbx(pool, "creating").await?;
     let race_rec = crate::get(pool, race_id).await?.expect("race row");
     let race_fence = base_fence(race_rec.created_at);
-
     let mut aborted_tx = pool.begin().await?;
-    let aborted_claim =
-        create::claim_failed_create_for_delete(&mut *aborted_tx, race_id, race_fence, None)
-            .await?
-            .expect("tentative claim inside transaction");
+    let aborted_claim = claim_del(&mut *aborted_tx, race_id, race_fence, None)
+        .await?
+        .expect("claim");
     aborted_tx.rollback().await?;
-
     sqlx::query(sql!(
         "UPDATE sandboxes SET lifecycle = 'deleting', lifecycle_changed_at = $2 WHERE id = $1"
     ))
@@ -475,48 +443,20 @@ async fn create_rollback_claim_and_owned_delete_guard_witnesses_and_aborted_xact
     .execute(pool)
     .await?;
 
-    let assert_claim_rejected =
-        |id: SandboxId,
-         fence: create::CreateRollbackFence,
-         stale_claim: create::CreateRollbackDeleteClaim,
-         expected: create::RestoreRollbackClaimOutcome| async move {
-            let mut tx = pool.begin().await?;
-            assert!(
-                create::claim_failed_create_for_delete(&mut *tx, id, fence, Some(stale_claim))
-                    .await?
-                    .is_none()
-            );
-            assert!(
-                !create::delete_failed_create_if_owned_or_claimed(
-                    &mut *tx,
-                    id,
-                    fence,
-                    Some(stale_claim),
-                )
-                .await?
-            );
-            assert_eq!(
-                create::restore_failed_create_from_deleting(
-                    &mut *tx,
-                    id,
-                    fence,
-                    stale_claim,
-                    false,
-                    true,
-                )
-                .await?,
-                expected
-            );
-            tx.commit().await?;
-            assert_eq!(
-                crate::get(pool, id).await?.expect("row").lifecycle,
-                "deleting"
-            );
-            TestResult::Ok(())
-        };
-
-    use create::RestoreRollbackClaimOutcome::{
-        DeferredByRunningDelete, Restored, StillClaimed, Superseded,
+    let assert_claim_rejected = |id: SandboxId, f: Fence, stale: Claim, expected| async move {
+        let mut tx = pool.begin().await?;
+        assert!(claim_del(&mut *tx, id, f, Some(stale)).await?.is_none());
+        assert!(!del_owned_or_claimed(&mut *tx, id, f, Some(stale)).await?);
+        assert_eq!(
+            restore_del(&mut *tx, id, f, stale, false, true).await?,
+            expected
+        );
+        tx.commit().await?;
+        assert_eq!(
+            crate::get(pool, id).await?.expect("row").lifecycle,
+            "deleting"
+        );
+        TestResult::Ok(())
     };
     let slot = create::CreateRollbackClaimSlot::new();
     slot.confirm(aborted_claim);
@@ -528,16 +468,15 @@ async fn create_rollback_claim_and_owned_delete_guard_witnesses_and_aborted_xact
     let (committed_uuid, committed_id) = seed_sbx(pool, "creating").await?;
     create::record_created_placement(pool, committed_id, node_a).await?;
     let committed_rec = crate::get(pool, committed_id).await?.expect("row");
-    let committed_fence = create::CreateRollbackFence {
+    let committed_fence = Fence {
         active_node_id: Some(node_a),
         ..base_fence(committed_rec.created_at)
     };
     let reclaim_committed = || async {
         let mut tx = pool.begin().await?;
-        let c =
-            create::claim_failed_create_for_delete(&mut *tx, committed_id, committed_fence, None)
-                .await?
-                .expect("claim");
+        let c = claim_del(&mut *tx, committed_id, committed_fence, None)
+            .await?
+            .expect("claim");
         tx.commit().await?;
         TestResult::Ok(c)
     };
@@ -570,7 +509,7 @@ async fn create_rollback_claim_and_owned_delete_guard_witnesses_and_aborted_xact
     .await?;
 
     let mut retry_tx = pool.begin().await?;
-    let retry_claim = create::claim_failed_create_for_delete(
+    let retry_claim = claim_del(
         &mut *retry_tx,
         committed_id,
         committed_fence,
@@ -588,16 +527,12 @@ async fn create_rollback_claim_and_owned_delete_guard_witnesses_and_aborted_xact
         restore_in_tx(committed_id, committed_fence, retry_claim).await?,
         Superseded
     );
+    let node_b_fence = Fence {
+        active_node_id: Some(node_b),
+        ..committed_fence
+    };
     assert_eq!(
-        restore_in_tx(
-            committed_id,
-            create::CreateRollbackFence {
-                active_node_id: Some(node_b),
-                ..committed_fence
-            },
-            committed_claim,
-        )
-        .await?,
+        restore_in_tx(committed_id, node_b_fence, committed_claim).await?,
         Superseded
     );
     assert_eq!(
@@ -651,13 +586,13 @@ async fn create_rollback_claim_and_owned_delete_guard_witnesses_and_aborted_xact
     set_op_state("failed").await?;
     let mut inspect_tx = pool.begin().await?;
     assert_eq!(
-        create::restore_failed_create_from_deleting(
+        restore_del(
             &mut *inspect_tx,
             committed_id,
             committed_fence,
             legacy_claim,
             false,
-            false,
+            false
         )
         .await?,
         StillClaimed

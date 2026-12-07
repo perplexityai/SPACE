@@ -4996,6 +4996,32 @@ async fn delete_execution_fenced_refuses_replacement_and_blocks_concurrent_activ
     );
     tx.commit().await?;
     assert!(get_sbx(pool, sbx_b).await?.is_none());
+
+    let sbx_c = SandboxId::new();
+    insert_creating_sandbox(pool, sbx_c, SubstrateKind::Space, None).await?;
+    sqlx::query(sql!(
+        "UPDATE sandboxes SET lifecycle = 'deleting' WHERE id = $1"
+    ))
+    .bind(sbx_c.as_uuid())
+    .execute(pool)
+    .await?;
+    assert!(matches!(
+        substrate
+            .reserve_direct_activation_route_identity(sbx_c, node_id)
+            .await,
+        Err(SubstrateError::Conflict { .. })
+    ));
+    assert!(matches!(
+        substrate
+            .advance_direct_activation_route_generation(sbx_c)
+            .await,
+        Err(SubstrateError::Conflict { .. })
+    ));
+    assert!(
+        pplx_space_direct_store::route_provenance::last_execution_generation(pool, sbx_c)
+            .await?
+            .is_none()
+    );
     drop(server);
     Ok(())
 }

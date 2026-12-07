@@ -33,8 +33,7 @@
 //!   node-local teardown. Fenced create-rollback teardown
 //!   ([`DirectSubstrate::delete_created_execution`]) claims `deleting` under
 //!   the create's row, provenance, and route-identity witnesses, and
-//!   route-generation reservation refuses `deleting` once provenance or a route
-//!   identity exists.
+//!   route-generation reservation refuses `deleting`.
 //! - The post-action stamps (`action_stamp` in `pplx-space-sandbox-store`)
 //!   refuse `deleting`, `stopping`, `suspending`, `failed`, `quarantined` and
 //!   the tombstones for every action. A resume, pause or suspend stamp, and
@@ -1556,9 +1555,9 @@ impl DirectSubstrate {
         sandbox_id: SandboxId,
         target_node_id: NodeId,
     ) -> Result<pplx_space_sbx_mgr_client::proto::SpaceApiRouteIdentity, SubstrateError> {
-        let had_provenance = self.recover_direct_route_provenance(sandbox_id).await?;
+        self.recover_direct_route_provenance(sandbox_id).await?;
         let reserved = self
-            .advance_direct_activation_route_generation(sandbox_id, had_provenance)
+            .advance_direct_activation_route_generation(sandbox_id)
             .await?;
         let (route_generation, execution_generation) =
             reserved.ok_or_else(|| SubstrateError::Failed {
@@ -1642,7 +1641,6 @@ impl DirectSubstrate {
     async fn advance_direct_activation_route_generation(
         &self,
         sandbox_id: SandboxId,
-        had_provenance: bool,
     ) -> Result<Option<(i64, i64)>, SubstrateError> {
         use pplx_space_sandbox_store::row_locks::lock_lifecycle_no_key_update;
         let err = direct_route_generation_reservation_error;
@@ -1650,13 +1648,7 @@ impl DirectSubstrate {
         let lifecycle = lock_lifecycle_no_key_update(&mut tx, sandbox_id)
             .await
             .map_err(err)?;
-        if lifecycle.as_deref() == Some(SandboxLifecycle::Deleting.as_str())
-            && (had_provenance
-                || route_identities::get(&mut tx, sandbox_id)
-                    .await
-                    .map_err(err)?
-                    .is_some())
-        {
+        if lifecycle.as_deref() == Some(SandboxLifecycle::Deleting.as_str()) {
             return Err(SubstrateError::Conflict {
                 message: format!("sandbox {sandbox_id} is deleting"),
             });
@@ -1676,7 +1668,7 @@ impl DirectSubstrate {
     async fn recover_direct_route_provenance(
         &self,
         sandbox_id: SandboxId,
-    ) -> Result<bool, SubstrateError> {
+    ) -> Result<(), SubstrateError> {
         let mut transaction = self
             .pool
             .begin()
@@ -1688,25 +1680,20 @@ impl DirectSubstrate {
         )
         .await
         .map_err(direct_route_generation_reservation_error)?;
-        let active_receipt_retained = self
-            .retain_active_direct_route_provenance(&mut transaction, sandbox_id)
-            .await?;
-        let had_provenance = active_receipt_retained
-            || route_provenance::last_execution_generation(&mut transaction, sandbox_id)
-                .await
-                .db_context("failed to inspect direct route provenance")?
-                .is_some();
-        if had_provenance && lifecycle.as_deref() == Some(SandboxLifecycle::Deleting.as_str()) {
+        if lifecycle.as_deref() == Some(SandboxLifecycle::Deleting.as_str()) {
             return Err(SubstrateError::Conflict {
                 message: format!("sandbox {sandbox_id} is deleting"),
             });
         }
+        let active_receipt_retained = self
+            .retain_active_direct_route_provenance(&mut transaction, sandbox_id)
+            .await?;
         transaction
             .commit()
             .await
             .db_context("failed to commit active direct route provenance")?;
         if active_receipt_retained {
-            return Ok(true);
+            return Ok(());
         }
 
         if let Some(source_node) = self.direct_provenance_source_node(sandbox_id).await?
@@ -1724,7 +1711,7 @@ impl DirectSubstrate {
             .db_context_with(|| {
                 format!("failed to recover direct route provenance for sandbox {sandbox_id}")
             })?;
-            return Ok(had_provenance);
+            return Ok(());
         }
 
         // Historical Direct activations before this allocator all used
@@ -1734,7 +1721,7 @@ impl DirectSubstrate {
         route_provenance::initialize(&self.pool, sandbox_id)
             .await
             .map_err(direct_route_generation_reservation_error)?;
-        Ok(had_provenance)
+        Ok(())
     }
 
     async fn load_direct_route_provenance_from_node(
