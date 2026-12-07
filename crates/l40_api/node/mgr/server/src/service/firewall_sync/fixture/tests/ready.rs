@@ -117,8 +117,9 @@ async fn a_slot_with_no_ruleset_to_install_is_left_alone() {
 }
 
 // Catches a refused install at create that keeps the slot out of the pool or
-// goes unremembered, so a census reads a mismatch, or a reset whose install
-// then verifies that leaves the refusal remembered.
+// goes unremembered, so a census reads a mismatch, a pass that only finds the
+// slot matching forgetting it, or a reset whose install then verifies that
+// leaves the refusal remembered.
 #[tokio::test]
 async fn a_refused_install_is_remembered_until_a_reset_verifies() {
     let bound = bind_missing(Some(12)).await;
@@ -127,20 +128,27 @@ async fn a_refused_install_is_remembered_until_a_reset_verifies() {
     let refused = SlotOutcome::Failed(Failure::InstallRefused {
         error: REFUSAL.into(),
     });
-    assert_eq!(census(&bound, 1, 12).await, [refused, ineligible()]);
+    assert_eq!(census(&bound, 1, 12).await, [refused.clone(), ineligible()]);
     *bound.host.fault.lock().unwrap() = None;
+    let set = |generation| {
+        let rules = installed(generation);
+        let mut tables = bound.host.tables.lock().unwrap();
+        tables.insert(bound.namespaces[0], rules);
+    };
+    // A redelivery's pass reads slot 0 matching and installs nothing.
+    set(12);
+    sync_all(&bound.service, 12).await;
+    passed(&bound.service, 12).await.unwrap();
+    let verified = [SlotOutcome::Verified, ineligible()];
+    assert_eq!(census(&bound, 2, 12).await, verified);
+    set(11);
+    assert_eq!(census(&bound, 3, 12).await, [refused, ineligible()]);
     released(&bound).await;
     reset(&bound.service.pool, 0).await;
     // Older rules after the verified reset: a mismatch, not a refusal.
-    let older = installed(11);
-    bound
-        .host
-        .tables
-        .lock()
-        .unwrap()
-        .insert(bound.namespaces[0], older);
+    set(11);
     let mismatched = SlotOutcome::Failed(Failure::RulesMismatch);
-    assert_eq!(census(&bound, 2, 12).await, [mismatched, ineligible()]);
+    assert_eq!(census(&bound, 4, 12).await, [mismatched, ineligible()]);
 }
 
 // Catches a create or revalidation whose install job panics after a newer

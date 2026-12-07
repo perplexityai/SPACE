@@ -173,8 +173,8 @@ struct Wanted {
     claimed: bool,
     /// Unset until listed; `Err` if the pool's inventory could not be read.
     pass: Option<Result<Vec<Item>, String>>,
-    /// Each slot's latest attempt at this generation by sequence, with nft's
-    /// error if that attempt's install failed.
+    /// Each slot's latest install at this generation by sequence, with nft's
+    /// error if it failed.
     refused: HashMap<u32, (u64, Option<String>)>,
 }
 
@@ -804,9 +804,9 @@ fn arm(wanted: &mut Option<Wanted>, node_id: NodeId, generation: u64) -> bool {
 }
 
 /// Forgets the attempt's slot's failed install once one verifies there, and
-/// remembers one that failed; whether either changed anything. An attempt
-/// that started before the remembered one, but reports after it, changes
-/// nothing.
+/// remembers one that failed; whether either changed anything. A read that
+/// found it matching, or an attempt that started before the remembered one
+/// but reports after it, changes nothing.
 fn remember(
     refused: &mut HashMap<u32, (u64, Option<String>)>,
     attempt: &SlotFirewallAttempt,
@@ -819,10 +819,10 @@ fn remember(
         return false;
     }
     let error = attempt.refused();
-    if error.is_none() && !attempt.verified() {
+    if error.is_none() && (!attempt.verified() || attempt.submitted.is_none()) {
         return false;
     }
-    // A verified attempt keeps its sequence, so an older refusal reported
+    // A verified install keeps its sequence, so an older refusal reported
     // later changes nothing.
     let before = refused.insert(slot_id, (attempt.sequence, error.clone()));
     before.and_then(|(_, before)| before) != error
