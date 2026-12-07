@@ -1370,7 +1370,9 @@ async fn create_sandbox_duration_includes_template_name() -> TestResult {
         .await?;
     assert!(matches!(
         created,
-        pplx_space_public_operation_engine::public_operations::CreatePublicOperationResult::Created(_)
+        pplx_space_public_operation_engine::public_operations::CreatePublicOperationResult::Created(
+            _
+        )
     ));
 
     let executor = FixedExecutor {
