@@ -300,3 +300,132 @@ async fn an_exhausted_drain_budget_asks_the_remaining_work_to_stop() {
     .await
     .expect("the drain ends once its budget asks the work to stop");
 }
+
+const PANIC_CHILD_MUTEX_ENV: &str = "SPACE_NODEMGR_TEST_PANIC_MUTEX";
+
+// The job is released only once the parent holds the lock, so any output from
+// it is a write after the lock was freed. Where run creates the guard needs
+// root and host paths, so no test covers it.
+#[test]
+fn main_loop_panic_exits_holding_the_service_mutex() {
+    if let Ok(path) = std::env::var(PANIC_CHILD_MUTEX_ENV) {
+        return panic_main_loop_during_blocking_job(path);
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("service.mutex");
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "run::tests::main_loop_panic_exits_holding_the_service_mutex",
+                "--nocapture",
+            ])
+            .env(PANIC_CHILD_MUTEX_ENV, &path)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let job_input = child.stdin.take().unwrap();
+        let mut lines = tokio::io::AsyncBufReadExt::lines(tokio::io::BufReader::new(
+            child.stdout.take().unwrap(),
+        ));
+        let bound = Duration::from_secs(30);
+        // Serial libtest prefixes the first output line with the test name.
+        tokio::time::timeout(bound, async {
+            while !lines
+                .next_line()
+                .await
+                .unwrap()
+                .expect("child ended early")
+                .contains("job started")
+            {}
+        })
+        .await
+        .expect("child job never started");
+        let _successor = ServiceMutex::acquire(
+            &path,
+            CancellationToken::new(),
+            Duration::from_millis(1),
+            Some(bound),
+        )
+        .await
+        .expect("the panicked child must release the lock by exiting");
+        drop(job_input);
+        let output = tokio::time::timeout(bound, async {
+            let mut output = Vec::new();
+            while let Some(line) = lines.next_line().await.unwrap() {
+                output.push(line);
+            }
+            output
+        })
+        .await
+        .expect("child still running after the lock was free");
+        assert!(
+            !output.iter().any(|line| line.contains("job finished")),
+            "job ran after the lock was free"
+        );
+        let status = tokio::time::timeout(bound, child.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            status.code(),
+            Some(101),
+            "a panicking main thread exits with 101"
+        );
+    });
+}
+
+// Mirrors main: run's future is block_on's, and the job ignores cancellation.
+fn panic_main_loop_during_blocking_job(path: String) {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let mutex = ServiceMutex::acquire(
+            path,
+            CancellationToken::new(),
+            Duration::from_millis(1),
+            None,
+        )
+        .await
+        .unwrap();
+        let _service_mutex = ExitOnPanic(std::sync::Arc::new(mutex));
+        let (started, job_started) = tokio::sync::oneshot::channel();
+        tokio::task::spawn_blocking(move || {
+            started.send(()).unwrap();
+            std::io::Read::read_to_end(&mut std::io::stdin(), &mut Vec::new()).unwrap();
+            println!("job finished");
+        });
+        job_started.await.unwrap();
+        println!("job started");
+        panic!("synthetic main-loop panic");
+    });
+}
+
+// Clean shutdown drops the guard without a panic: no exit, and the lock is free.
+#[test]
+fn guard_dropped_without_a_panic_releases_the_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("service.mutex");
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let acquire = || {
+        runtime.block_on(ServiceMutex::acquire(
+            &path,
+            CancellationToken::new(),
+            Duration::from_millis(1),
+            Some(Duration::from_secs(30)),
+        ))
+    };
+    drop(ExitOnPanic(std::sync::Arc::new(acquire().unwrap())));
+    acquire().expect("a normal drop releases the lock");
+}
