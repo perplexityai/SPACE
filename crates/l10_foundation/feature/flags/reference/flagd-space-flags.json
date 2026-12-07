@@ -140,6 +140,16 @@
         }
       },
       "targeting": {}
+    },
+    "space-idle-delete-enabled": {
+      "state": "ENABLED",
+      "defaultVariant": "off",
+      "_comment": "Evaluated once per cluster-controller tick with the cluster id as the subject. On, the controller deletes suspended sandboxes whose idle delete stage is due.",
+      "variants": {
+        "on": true,
+        "off": false
+      },
+      "targeting": {}
     }
   }
 }
