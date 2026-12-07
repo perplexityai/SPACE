@@ -278,11 +278,14 @@ pub(crate) async fn create(pool: &Arc<NetworkPool>) -> u32 {
 /// taken as built.
 pub(crate) async fn reset(pool: &Arc<NetworkPool>, slot_id: u32) {
     host_networking_built(pool);
+    // Refuses host teardown and in-place reset should that bypass ever fail.
     let (teardown, _) = super::super::reset::refusing_teardown!();
-    bounded(super::super::reset::reset_slot_with(
+    let (reset_in_place, _) = super::super::reset::refusing_reset!();
+    bounded(super::super::reset::reset_slot_with_in_place(
         pool.clone(),
         slot_id,
         teardown,
+        reset_in_place,
     ))
     .await;
 }

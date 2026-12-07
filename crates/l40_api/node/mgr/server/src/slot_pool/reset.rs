@@ -316,10 +316,35 @@ macro_rules! refusing_teardown {
 #[cfg(test)]
 pub(super) use refusing_teardown;
 
+/// Expands to an in-place reset that refuses and the count of its calls, as
+/// [`refusing_teardown`] does for teardown.
+#[cfg(test)]
+macro_rules! refusing_reset {
+    () => {{
+        static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        fn refuse_reset(_: &str, _: &crate::net::NetId, _: Option<&str>) -> Result<(), String> {
+            CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err("a slot this test does not own".into())
+        }
+        (refuse_reset, &CALLS)
+    }};
+}
+#[cfg(test)]
+pub(super) use refusing_reset;
+
 pub(super) async fn reset_slot_with(
     pool: std::sync::Arc<NetworkPool>,
     slot_id: u32,
     teardown: fn(&str, &NetId, Option<&str>) -> Result<(), net::NetworkTeardownError>,
+) -> ResetAttempt {
+    reset_slot_with_in_place(pool, slot_id, teardown, net::reset_network_slot).await
+}
+
+pub(super) async fn reset_slot_with_in_place(
+    pool: std::sync::Arc<NetworkPool>,
+    slot_id: u32,
+    teardown: fn(&str, &NetId, Option<&str>) -> Result<(), net::NetworkTeardownError>,
+    reset_in_place: fn(&str, &NetId, Option<&str>) -> Result<(), String>,
 ) -> ResetAttempt {
     if pool.shutdown_token.is_cancelled() {
         return ResetAttempt::Done;
@@ -453,7 +478,7 @@ pub(super) async fn reset_slot_with(
         }
 
         if previous_pod_netns == target_pod_netns {
-            if let Err(error) = net::reset_network_slot(&ns, &net, target_pod_netns.as_deref()) {
+            if let Err(error) = reset_in_place(&ns, &net, target_pod_netns.as_deref()) {
                 tracing::warn!(slot_id, error = %error, "in-place network slot reset failed; rebuilding slot");
                 setup_pool.handoff_network_namespace_with(slot_id, lease_info.generation, SlotState::Resetting, target_pod_netns.as_deref(), teardown)?;
                 net::setup_network(&ns, &net, target_pod_netns.as_deref())
