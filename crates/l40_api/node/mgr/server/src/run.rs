@@ -680,7 +680,7 @@ pub async fn run(
     .await
     .map_err(RunNodeMgrError::ServiceMutex)?
     {
-        AcquireOutcome::Acquired(mutex) => mutex,
+        AcquireOutcome::Acquired(mutex) => ExitOnPanic(std::sync::Arc::new(mutex)),
         AcquireOutcome::PassiveExit => {
             tracing::warn!("terminated while passive; exiting cleanly");
             health_server.join().await;
@@ -689,12 +689,10 @@ pub async fn run(
     };
 
     tracing::info!(
-        service_mutex = %service_mutex.path().display(),
+        service_mutex = %service_mutex.0.path().display(),
         "acquired service mutex; transitioning to active"
     );
     health_server.mark_starting();
-    // Blocking startup work retains a clone if its awaiting future is dropped.
-    let service_mutex = std::sync::Arc::new(service_mutex);
 
     // Reject incompatible ownership before any host limit can shrink beneath
     // live sandboxes. Pool construction repeats this check before row repair.
@@ -838,7 +836,8 @@ pub async fn run(
             service_settings,
             task_tracker.clone(),
             shutdown_token.clone(),
-            service_mutex.clone(),
+            // Blocking startup work retains a clone if its awaiting future is dropped.
+            service_mutex.0.clone(),
         )
         .await {
             // After the service mutex, which the assignment record requires.
@@ -1009,6 +1008,22 @@ pub async fn run(
     drain_before_handoff(task_tracker.wait(), DEFAULT_DRAIN_TIMEOUT, || {}).await;
     drop(service_mutex);
     active_result
+}
+
+/// Exit code of a panicking Rust main thread.
+const MAIN_LOOP_PANIC_EXIT_CODE: i32 = 101;
+
+/// Held service mutex whose drop by a panic ends the process with the lock held.
+struct ExitOnPanic(std::sync::Arc<ServiceMutex>);
+
+impl Drop for ExitOnPanic {
+    fn drop(&mut self) {
+        // Unwinding would otherwise free the lock while blocking jobs keep running.
+        if std::thread::panicking() {
+            self.0
+                .hard_exit(MAIN_LOOP_PANIC_EXIT_CODE, "node-manager main loop panicked");
+        }
+    }
 }
 
 /// A deadline signals escalation, never permission to release exclusion. Once
