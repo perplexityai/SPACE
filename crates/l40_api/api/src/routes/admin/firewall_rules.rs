@@ -174,7 +174,7 @@ pub(super) async fn start_rollout(
         revision,
         expected_adopted: request.expected_adopted_revision_id.map(RevisionId).into(),
     };
-    match store::start_rollout(&state.pool, &start).await {
+    match store::start_rollout(&state.pool, &start, state.firewall_enrollment).await {
         Ok(started) => (StatusCode::CREATED, Json(started_response(started))).into_response(),
         Err(error) => start_error(error),
     }
@@ -212,7 +212,7 @@ pub(super) async fn start_rollback(
         target: request.revision_id.map(RevisionId),
         expected_adopted: request.expected_adopted_revision_id.map(RevisionId).into(),
     };
-    let started = store::start_rollback(&state.pool, &rollback).await;
+    let started = store::start_rollback(&state.pool, &rollback, state.firewall_enrollment).await;
     let audit = |rollout_id: &str,
                  revision_id: Option<RevisionId>,
                  generation: Option<u64>,
@@ -277,6 +277,7 @@ fn start_error(error: StartError) -> Response {
         }
         error @ (StartError::SlotTaken
         | StartError::Unqualified(_)
+        | StartError::NoLiveWorkers
         | StartError::NotEnabled
         | StartError::NeverAdopted(_)
         | StartError::NoFormerDefault) => {

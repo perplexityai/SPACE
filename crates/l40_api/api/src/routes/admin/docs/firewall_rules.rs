@@ -92,7 +92,7 @@ pub(super) fn insert_firewall_rules_paths(paths: &mut Map<String, Value>) {
             },
             "post": {
                 "summary": "Start a firewall rules rollout",
-                "description": "Saves the candidate and starts rolling it out if the adopted revision is still expected_adopted_revision_id and no rollout is unfinished. Starting adopts nothing and enforces nothing. Production starts are refused until target enrollment and qualification are approved. A lost response is an unknown outcome: read GET /firewall-rules before pushing again.",
+                "description": "Saves the candidate and starts rolling it out if the adopted revision is still expected_adopted_revision_id and no rollout is unfinished. Starting adopts nothing and enforces nothing. Starts are refused unless SPACE_FIREWALL_RULES_ENROLLMENT_ENABLED is on, which targets every live Kubernetes worker, offline ones included. A lost response is an unknown outcome: read GET /firewall-rules before pushing again.",
                 "requestBody": {
                     "required": true,
                     "content": {
@@ -114,7 +114,7 @@ pub(super) fn insert_firewall_rules_paths(paths: &mut Map<String, Value>) {
                     "201": { "description": "Object with revision_id, rollout_id, generation and review. review is {\"kind\":\"first_push\"} when nothing was adopted, or {\"kind\":\"against\"} with base_revision_id, changes (each {change: added, replaced or removed, rule_id}) and reordered, which is true when shared rules changed order even with no changes" },
                     "400": { "description": "Invalid body, precondition, reason or revision" },
                     "403": { "description": "Managing organization administrator required" },
-                    "409": { "description": "The adopted revision isn't the expected one (adopted_revision_id, possibly null, is the current one; review again), a rollout is unfinished (rollout_id when known), another rollout took the slot first, production starts aren't enabled yet, or a target can't enforce the candidate" }
+                    "409": { "description": "The adopted revision isn't the expected one (adopted_revision_id, possibly null, is the current one; review again), a rollout is unfinished (rollout_id when known), another rollout took the slot first, starts aren't enabled, there is no live Kubernetes worker to target, or a target can't enforce the candidate" }
                 }
             }
         }),
@@ -124,7 +124,7 @@ pub(super) fn insert_firewall_rules_paths(paths: &mut Map<String, Value>) {
         json!({
             "post": {
                 "summary": "Roll back to a former firewall rules default",
-                "description": "Starts a rollout of a former default, a revision a completed rollout adopted, exactly as a push starts one: the same precondition, unfinished-rollout check, targets and qualification, then canary, promotion, rolling and proof from every target before completion adopts it. The rollout names the existing revision, so completion makes its original revision_id the default again. Without revision_id it targets the default from before the latest rollout: after an aborted push, the current default, which moves the push's nodes back; after a completed push or rollback, the default it replaced, so a second unnamed rollback undoes the first. Name revision_id in anything that may be retried; leave it out only interactively, reviewing the 201's revision_id. It never aborts an unfinished rollout. Production rollbacks are refused until target enrollment and qualification are approved, as pushes are. A lost response is an unknown outcome, and an aborted rollback isn't unfinished: read the newest of GET /firewall-rollouts, finished ones included; if one is yours by its reason, read its to_revision_id and phase. Retry only with revision_id named; an unnamed retry may pick another target.",
+                "description": "Starts a rollout of a former default, a revision a completed rollout adopted, exactly as a push starts one: the same precondition, unfinished-rollout check, targets and qualification, then canary, promotion, rolling and proof from every target before completion adopts it. The rollout names the existing revision, so completion makes its original revision_id the default again. Without revision_id it targets the default from before the latest rollout: after an aborted push, the current default, which moves the push's nodes back; after a completed push or rollback, the default it replaced, so a second unnamed rollback undoes the first. Name revision_id in anything that may be retried; leave it out only interactively, reviewing the 201's revision_id. It never aborts an unfinished rollout. Rollbacks are refused unless SPACE_FIREWALL_RULES_ENROLLMENT_ENABLED is on, as pushes are. A lost response is an unknown outcome, and an aborted rollback isn't unfinished: read the newest of GET /firewall-rollouts, finished ones included; if one is yours by its reason, read its to_revision_id and phase. Retry only with revision_id named; an unnamed retry may pick another target.",
                 "requestBody": {
                     "required": true,
                     "content": {

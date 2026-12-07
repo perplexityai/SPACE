@@ -4,8 +4,9 @@
 //! Registering a Kubernetes node ([`register_k8s_node`]), which also records
 //! the EC2 instance it runs on, and the
 //! registration check on `node_k8s`: whether a Kubernetes node name and UID
-//! map to a SPACE node ([`registered_node`]), or which live registrations in
-//! given roles carry that name ([`nodes_for_identity`]). [`lookup`] resolves
+//! map to a SPACE node ([`registered_node`]), which live registrations in
+//! given roles carry that name ([`nodes_for_identity`]), or which live
+//! workers have a registration at all ([`live_workers`]). [`lookup`] resolves
 //! nodes through their registration, [`drain_reads`] reads the drain columns
 //! without writing them, [`drain_write`] writes them checking only the node
 //! id, [`tombstone`] records terminated nodes and deletes a terminating one
@@ -123,6 +124,23 @@ pub async fn nodes_for_identity(
     .bind(uid.as_str())
     .bind(SubstrateKind::Kubernetes)
     .bind(roles.iter().map(|role| role.as_str()).collect::<Vec<_>>())
+    .fetch_all(executor.into_sqlx())
+    .await?)
+}
+
+/// Every live Kubernetes worker by [`nodes_for_identity`]'s rule, with or
+/// without a synced UID. Two registrations sharing a name are both listed,
+/// though neither node-ctl resolves while they do.
+pub async fn live_workers(executor: impl Executor<'_>) -> Result<Vec<NodeId>, DbError> {
+    Ok(sqlx::query_scalar(sql!(
+        "SELECT n.id
+         FROM nodes n JOIN node_k8s k ON k.node_id = n.id
+         WHERE n.managed_by = $1 AND n.role = $2
+           AND COALESCE(n.state, 'registered') != 'deleted'
+         ORDER BY n.id"
+    ))
+    .bind(SubstrateKind::Kubernetes)
+    .bind(NodeRole::Worker.as_str())
     .fetch_all(executor.into_sqlx())
     .await?)
 }

@@ -103,6 +103,9 @@ pub struct AppState {
         pplx_space_sandbox_store::memory_drop::coverage::MemoryDropEndpointPolicy,
     /// Whether worker cold-boot restore from a `disk`-pinned `suspended` sandbox is supported.
     pub disk_pinned_restore_supported: bool,
+    /// Which workers `POST /firewall-rollouts` and its rollback target
+    /// (`SPACE_FIREWALL_RULES_ENROLLMENT_ENABLED`, read once at startup).
+    pub firewall_enrollment: pplx_space_firewall_rules_model::Enrollment,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -323,6 +326,7 @@ impl AppState {
                 .as_deref(),
         )
         .map_err(AppStateError::DrainV2MaxEvacuatingNodes)?;
+        let firewall_enrollment = pplx_space_firewall_rules_model::Enrollment::from_env();
         Ok(Self {
             pool,
             credentials_pool,
@@ -355,6 +359,7 @@ impl AppState {
             memory_drop_endpoint_policy:
                 crate::controllers::sandbox::memory_drop::MemoryDrop::endpoint_policy_from_env(),
             disk_pinned_restore_supported: admin::DISK_PINNED_RESTORE_SUPPORTED,
+            firewall_enrollment,
         })
     }
 
