@@ -1,6 +1,4 @@
 use pplx_space_db_test_fixtures::try_redis_url;
-use pplx_space_sandbox_admission_store::request_rate_key;
-use pplx_space_substrate::retry_after::{RETRY_AFTER_FLOOR, RETRY_AFTER_JITTER};
 use pplx_space_test_env::TestResult;
 use testcontainers::ContainerAsync;
 use testcontainers_modules::redis::Redis;
@@ -42,13 +40,34 @@ async fn limiter(
     let Some((node, url)) = try_redis_url().await? else {
         return Ok(None);
     };
-    let bucket = RequestRateBucket::from_url(&url)?;
+    limiter_over(
+        RateLimitedService::Api,
+        node,
+        &url,
+        mode,
+        scope,
+        limits,
+        routes,
+    )
+    .await
+}
+
+async fn limiter_over(
+    service: RateLimitedService,
+    node: Option<ContainerAsync<Redis>>,
+    url: &str,
+    mode: RateLimitMode,
+    scope: &str,
+    limits: RateLimits,
+    routes: &[&str],
+) -> TestResult<Option<(Option<ContainerAsync<Redis>>, RequestRateLimiter)>> {
+    let bucket = RequestRateBucket::from_url(url)?;
     for route in routes {
-        bucket.clear(&request_rate_key(scope, route)).await?;
+        bucket.clear(&bucket_key(service, scope, route)).await?;
     }
     Ok(Some((
         node,
-        RequestRateLimiter::with_bucket_in_scope(mode, limits, bucket, scope),
+        RequestRateLimiter::with_bucket_in_scope(service, mode, limits, bucket, scope),
     )))
 }
 
@@ -137,25 +156,25 @@ fn invalid_limits_are_refused() {
 
 #[test]
 fn the_mode_defaults_to_observe() {
-    assert_eq!(RateLimitMode::parse(None), RateLimitMode::Observe);
-    assert_eq!(RateLimitMode::parse(Some("")), RateLimitMode::Observe);
-    assert_eq!(RateLimitMode::parse(Some("bogus")), RateLimitMode::Observe);
-    assert_eq!(
-        RateLimitMode::parse(Some("enforce")),
-        RateLimitMode::Enforce
-    );
-    assert_eq!(RateLimitMode::parse(Some(" off ")), RateLimitMode::Off);
+    let parse = |value| RateLimitMode::parse("SPACE_API_RATE_LIMIT_MODE", value);
+    assert_eq!(parse(None), RateLimitMode::Observe);
+    assert_eq!(parse(Some("")), RateLimitMode::Observe);
+    assert_eq!(parse(Some("bogus")), RateLimitMode::Observe);
+    assert_eq!(parse(Some("enforce")), RateLimitMode::Enforce);
+    assert_eq!(parse(Some(" off ")), RateLimitMode::Off);
 }
 
 #[tokio::test]
 async fn off_or_no_redis_admit_everything() {
     for config in [
         RequestRateLimitConfig {
+            service: RateLimitedService::Api,
             mode: RateLimitMode::Enforce,
             limits: limits(0.001, vec![slow_limit(CONNECT)]),
             redis_url: None,
         },
         RequestRateLimitConfig {
+            service: RateLimitedService::DataPlane,
             mode: RateLimitMode::Off,
             limits: limits(0.001, vec![slow_limit(CONNECT)]),
             redis_url: Some("redis://127.0.0.1:1".to_string()),
@@ -174,6 +193,7 @@ async fn an_unreachable_redis_fails_open() -> TestResult {
     // Nothing listens on port 1, so every take errors.
     let bucket = RequestRateBucket::from_url("redis://127.0.0.1:1")?;
     let limiter = RequestRateLimiter::with_bucket(
+        RateLimitedService::Api,
         RateLimitMode::Enforce,
         limits(0.001, vec![slow_limit(CONNECT)]),
         bucket,
@@ -289,4 +309,96 @@ async fn an_unlisted_endpoint_gets_the_default_in_its_own_bucket() -> TestResult
         assert_eq!(limiter.check(&route(CONNECT)).await, Ok(()));
     }
     Ok(())
+}
+
+#[tokio::test]
+async fn each_service_has_its_own_buckets_and_metric() -> TestResult {
+    let Some((node, url)) = try_redis_url().await? else {
+        return Ok(());
+    };
+    let files = "post_/files";
+    let scope = unique("services");
+    let one_token = || limits(1000.0, vec![slow_limit(files)]);
+    let Some((_node, api)) = limiter_over(
+        RateLimitedService::Api,
+        node,
+        &url,
+        RateLimitMode::Enforce,
+        &scope,
+        one_token(),
+        &[files],
+    )
+    .await?
+    else {
+        return Ok(());
+    };
+    let Some((_, data_plane)) = limiter_over(
+        RateLimitedService::DataPlane,
+        None,
+        &url,
+        RateLimitMode::Enforce,
+        &scope,
+        one_token(),
+        &[files],
+    )
+    .await?
+    else {
+        return Ok(());
+    };
+    let capture = pplx_space_metrics_emit::test_capture::capture_counters_guard();
+    // The same resource name in two services is two buckets.
+    assert_eq!(api.check(&route(files)).await, Ok(()));
+    assert!(api.check(&route(files)).await.is_err());
+    assert_eq!(data_plane.check(&route(files)).await, Ok(()));
+    assert!(data_plane.check(&route(files)).await.is_err());
+    let names = capture
+        .finish()
+        .into_iter()
+        .filter(|metric| metric.name.ends_with(".rate_limit.decision"))
+        .map(|metric| metric.name)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        names,
+        [
+            "sandbox.api.rate_limit.decision",
+            "sandbox.api.rate_limit.decision",
+            "data_plane.rate_limit.decision",
+            "data_plane.rate_limit.decision",
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn bucket_keys_are_namespaced_by_service() {
+    assert_eq!(
+        bucket_key(RateLimitedService::Api, "cluster", CONNECT),
+        "space:api:rate_limit:cluster:post_/v2/sandboxes/_sandboxid_/connect"
+    );
+    assert_eq!(
+        bucket_key(RateLimitedService::DataPlane, "cluster", "post_/files"),
+        "space:data_plane:rate_limit:cluster:post_/files"
+    );
+}
+
+#[test]
+fn retry_after_waits_for_the_missing_token_plus_jitter() {
+    for (remaining, rps, earliest) in [
+        // At or above one token a second the header floor binds.
+        (0.0, 400.0, RETRY_AFTER_FLOOR),
+        (0.9, 1.0, RETRY_AFTER_FLOOR),
+        // Below it the wait is real, rounded up.
+        (0.0, 0.1, Duration::from_secs(10)),
+        (0.75, 0.1, Duration::from_secs(3)),
+        // A rate too small for an honest hint lands on the cap.
+        (0.0, 1e-320, RETRY_AFTER_CAP),
+    ] {
+        for _ in 0..50 {
+            let hint = retry_after(remaining, rps);
+            assert!(
+                hint >= earliest && hint <= earliest + RETRY_AFTER_JITTER,
+                "{remaining} {rps}: {hint:?}"
+            );
+        }
+    }
 }

@@ -2,18 +2,16 @@ use pplx_space_redis_limiter::token_bucket::{ConsumeOutcome, RedisTokenBucket};
 
 use crate::{AdmissionStoreError, TokenOutcome};
 
-/// Prefix of every space-api request-rate bucket key, namespaced apart from
-/// the activation bucket so the two never charge each other.
-const REQUEST_RATE_KEY_PREFIX: &str = "space:api:rate_limit";
-
-/// The Redis key of the request-rate bucket for `limit` within `scope`, such
-/// as `cluster`. Every replica that names the same scope and limit shares the
-/// bucket.
-pub fn request_rate_key(scope: &str, limit: &str) -> String {
-    format!("{REQUEST_RATE_KEY_PREFIX}:{scope}:{limit}")
+/// The Redis key of `service`'s request-rate bucket for `limit` within
+/// `scope`, such as `space:api:rate_limit:cluster:post_/v1/sandboxes`. Every
+/// replica that names the same service, scope and limit shares the bucket;
+/// the `rate_limit` segment keeps them apart from the activation bucket, so
+/// the two never charge each other.
+pub fn request_rate_key(service: &str, scope: &str, limit: &str) -> String {
+    format!("space:{service}:rate_limit:{scope}:{limit}")
 }
 
-/// space-api's request-rate token buckets, shared by every replica that
+/// Request-rate token buckets, shared by every replica of a service that
 /// points at the same Redis. Unlike [`crate::ActivationBucket`] a bucket is
 /// charged once per request, whatever the request turns out to do.
 #[derive(Clone)]

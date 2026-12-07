@@ -1,8 +1,9 @@
 //! The sandbox admission limiters' state in Redis.
 //!
 //! [`ActivationBucket`] is the cluster-wide sandbox activation token bucket,
-//! under one fixed key. [`RequestRateBucket`] holds space-api's request-rate
-//! buckets, under a key per scope and limit that [`request_rate_key`] names.
+//! under one fixed key. [`RequestRateBucket`] holds space-api's and
+//! space-data-plane's request-rate buckets, under a key per service, scope
+//! and limit that [`request_rate_key`] names.
 //! [`ConcurrencySlots`] holds each client's in-flight
 //! slots, under a key per client bucket that [`slot_key`] names.
 //! [`LivePendingSet`] holds the sandboxes each client is starting, which the
