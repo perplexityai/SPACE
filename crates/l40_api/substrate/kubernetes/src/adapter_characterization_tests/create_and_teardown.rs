@@ -1092,23 +1092,22 @@ async fn delete_execution_fenced_steps_aside_for_successor_attempt_and_releases_
         activation_attempt_id,
         only_failed: false,
     };
-    let seed_creating_pod = |pod_name: &'static str, uid: &'static str, att| {
-        let pool = db.pool.clone();
-        async move {
-            let sid = SandboxId::new();
-            insert_unplaced_k8s_sandbox(&pool, sid, "creating").await?;
-            insert_execution(&pool, sid, ExecutionSeed::running(pod_name, uid)).await?;
-            let row = pplx_space_sandbox_store::get(&pool, sid)
-                .await?
-                .expect("seeded row");
-            pplx_space_db_test_fixtures::TestDbResult::Ok((sid, mk_fence(row.created_at, att)))
-        }
+    let pool_ref = &db.pool;
+    let db_ref = &db_handle;
+    let seed_creating_pod = |pod_name: &'static str, uid: &'static str, att| async move {
+        let sid = SandboxId::new();
+        insert_unplaced_k8s_sandbox(pool_ref, sid, "creating").await?;
+        insert_execution(pool_ref, sid, ExecutionSeed::running(pod_name, uid)).await?;
+        let row = pplx_space_sandbox_store::get(pool_ref, sid)
+            .await?
+            .expect("row");
+        pplx_space_db_test_fixtures::TestDbResult::Ok((sid, mk_fence(row.created_at, att)))
     };
     async fn assert_refused(
-        db: &pplx_space_postgres_pool::Db,
+        db: &Db,
         sub: &KubernetesSubstrate,
         id: SandboxId,
-        f: pplx_space_sandbox_store::create::CreateRollbackFence,
+        f: CreateRollbackFence,
     ) -> TestResult {
         let mut tx = db.begin().await?;
         assert!(
@@ -1144,21 +1143,15 @@ async fn delete_execution_fenced_steps_aside_for_successor_attempt_and_releases_
     );
     tx.commit().await?;
 
-    let (client, log) = scripted_kube_client(move |_| {
-        let mut pod = (*sandbox_pod_on_node(pod_name, WORKER_NODE, 1, "Running")).clone();
-        pod.metadata.uid = Some("fenced-create-uid".to_string());
-        pod_reply(&pod)
-    });
-    let substrate = substrate_with_store_and_client(db.pool.clone(), client);
-    assert_refused(&db_handle, &substrate, sid, fence).await?;
+    let substrate = substrate_with_store(db.pool.clone());
+    assert_refused(db_ref, &substrate, sid, fence).await?;
     sqlx::query(sql!(
         "UPDATE sandbox_k8s_executions SET activation_attempt_id = NULL, route_activation_id = NULL WHERE sandbox_id = $1"
     ))
     .bind(sid.as_uuid())
     .execute(&db.pool)
     .await?;
-    assert_refused(&db_handle, &substrate, sid, fence).await?;
-    assert!(requests_matching(&log, &Method::DELETE).is_empty());
+    assert_refused(db_ref, &substrate, sid, fence).await?;
     assert_eq!(active_execution_count(&db.pool, sid).await?, 1);
 
     let pod_na_name = "space-sbx-fenced-not-admitted-g1";
@@ -1230,16 +1223,21 @@ async fn delete_execution_fenced_steps_aside_for_successor_attempt_and_releases_
         .await?;
         let pod_ip_obj = mk_pod_na(Some("127.0.0.1"));
         let pod_ip_json = serde_json::to_value(&pod_ip_obj)?;
+        let del_ok = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let del_ok_k = std::sync::Arc::clone(&del_ok);
         let (conflict_client, _) = scripted_kube_client(move |req| match req.method {
             Method::GET => KubeReply::Json(StatusCode::OK, pod_ip_json.clone()),
+            Method::DELETE if del_ok_k.load(std::sync::atomic::Ordering::SeqCst) => {
+                kube_status(StatusCode::OK, "Success")
+            }
             Method::DELETE => kube_status(StatusCode::CONFLICT, "Conflict"),
             _ => kube_status(StatusCode::NOT_FOUND, "NotFound"),
         });
         let sub_adm = substrate_with_store_client_proxy_port_and_pod(
             db.pool.clone(),
-            conflict_client,
+            conflict_client.clone(),
             worker.port,
-            Some(pod_ip_obj),
+            Some(pod_ip_obj.clone()),
         );
         sqlx::query(sql!(
             "UPDATE sandbox_k8s_executions SET pod_ip = '127.0.0.1' WHERE sandbox_id = $1"
@@ -1253,15 +1251,33 @@ async fn delete_execution_fenced_steps_aside_for_successor_attempt_and_releases_
             .await?
             .expect("owned execution");
         tx.rollback().await?;
+        let slot = sbx_create::CreateRollbackClaimSlot::new();
         assert!(matches!(
             sub_adm
-                .teardown_create_rollback_execution(sid_na, &rf, None)
+                .teardown_create_rollback_execution(sid_na, &rf, Some(&slot))
                 .await?,
             RetireExecutionOutcome::PodIdentityChanged {
                 progress: pplx_space_substrate::TeardownProgress::RuntimeStopped,
                 ..
             }
         ));
+        assert!(slot.is_node_delete_admitted() && !slot.is_teardown_confirmed());
+        // Retry with an unreachable worker skips re-admitting `DeleteSandbox`
+        // once `slot` recorded admission for the fenced execution.
+        del_ok.store(true, std::sync::atomic::Ordering::SeqCst);
+        let sub_dead = substrate_with_store_client_proxy_port_and_pod(
+            db.pool.clone(),
+            conflict_client,
+            9,
+            Some(pod_ip_obj),
+        );
+        assert_eq!(
+            sub_dead
+                .teardown_create_rollback_execution(sid_na, &rf, Some(&slot))
+                .await?,
+            RetireExecutionOutcome::Retired
+        );
+        assert!(slot.is_teardown_confirmed());
     }
 
     for active in [true, false] {
@@ -1272,7 +1288,7 @@ async fn delete_execution_fenced_steps_aside_for_successor_attempt_and_releases_
         .bind(active)
         .execute(&db.pool)
         .await?;
-        assert_refused(&db_handle, &sub_na, sid_na, fence_na).await?;
+        assert_refused(db_ref, &sub_na, sid_na, fence_na).await?;
     }
     Ok(())
 }

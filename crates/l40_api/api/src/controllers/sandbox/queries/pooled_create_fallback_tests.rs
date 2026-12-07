@@ -139,19 +139,20 @@ fn on_demand_create_and_post_rollback_errors_demote_when_sandbox_survives() {
     use StatusCode as S;
     use pplx_space_sandbox_model::SandboxActivationAttemptId;
 
-    let (s503, s429, s500, s412) = (
+    let (s503, s429, s500, s412, s409) = (
         S::SERVICE_UNAVAILABLE,
         S::TOO_MANY_REQUESTS,
         S::INTERNAL_SERVER_ERROR,
         S::PRECONDITION_FAILED,
+        S::CONFLICT,
     );
     let hint = Duration::from_secs(2);
-    let has_no_hints = |e: &ControllerError| {
+    let no_hints = |e: &ControllerError| {
         e.retry_after().is_none()
             && e.retry_after_header().is_none()
             && e.retry_after_cause().is_none()
     };
-    for (err, expected) in [
+    for (err, exp) in [
         (
             ControllerError::service_unavailable("u").with_retry_after(hint),
             s503,
@@ -162,18 +163,16 @@ fn on_demand_create_and_post_rollback_errors_demote_when_sandbox_survives() {
         ),
         (ControllerError::lock_contention(), s503),
     ] {
-        let (removed, retained) = (
+        let (rem, ret) = (
             post_rollback_controller_error(err.clone(), true),
             post_rollback_controller_error(err, false),
         );
-        assert_eq!((removed.status(), retained.status()), (expected, s500));
-        assert!(
-            !retained.is_lock_contention() && has_no_hints(&removed) && has_no_hints(&retained)
-        );
+        assert_eq!((rem.status(), ret.status()), (exp, s500));
+        assert!(!ret.is_lock_contention() && no_hints(&rem) && no_hints(&ret));
     }
     assert_eq!(
         post_rollback_controller_error(ControllerError::conflict("c"), false).status(),
-        S::CONFLICT
+        s409
     );
 
     let (att, att2) = (
@@ -198,6 +197,10 @@ fn on_demand_create_and_post_rollback_errors_demote_when_sandbox_survives() {
         kind,
         live_cap,
     };
+    let sealed = |orphaned| E::NodeSealed {
+        message: m(),
+        orphaned,
+    };
     let mk_transient = || {
         let u503 = [
             E::Unavailable {
@@ -216,14 +219,8 @@ fn on_demand_create_and_post_rollback_errors_demote_when_sandbox_survives() {
                 message: m(),
                 phase: None,
             },
-            E::NodeSealed {
-                message: m(),
-                orphaned: false,
-            },
-            E::NodeSealed {
-                message: m(),
-                orphaned: true,
-            },
+            sealed(false),
+            sealed(true),
             E::RestoreInFlight {
                 message: m(),
                 lease_remaining: Some(hint),
@@ -248,35 +245,34 @@ fn on_demand_create_and_post_rollback_errors_demote_when_sandbox_survives() {
             .collect::<Vec<_>>()
     };
 
-    for ((e1, expected), (e2, _)) in mk_transient().into_iter().zip(mk_transient()) {
-        let (removed, retained) = (
+    for ((e1, exp), (e2, _)) in mk_transient().into_iter().zip(mk_transient()) {
+        let (rem, ret) = (
             on_demand_create_terminal_error(e1, true),
             on_demand_create_terminal_error(e2, false),
         );
-        assert_eq!((removed.status(), retained.status()), (expected, s500));
-        assert!(has_no_hints(&removed) && has_no_hints(&retained));
-        assert!(!retained.to_string().ends_with("; retry"));
+        assert_eq!((rem.status(), ret.status()), (exp, s500));
+        assert!(no_hints(&rem) && no_hints(&ret) && !ret.to_string().ends_with("; retry"));
         assert!(
-            !(retained.is_lock_contention()
-                || retained.is_cluster_admission_rejection()
-                || retained.is_live_cap_refusal())
+            !(ret.is_lock_contention()
+                || ret.is_cluster_admission_rejection()
+                || ret.is_live_cap_refusal())
         );
     }
 
-    for (det, expected) in [
+    for (det, exp) in [
         (E::NotFound { message: m() }, S::NOT_FOUND),
         (E::InvalidRequest { message: m() }, S::BAD_REQUEST),
         (E::FailedPrecondition { message: m() }, s412),
         (E::RestoreContextUnavailable { message: m() }, s412),
         (E::Failed { message: m() }, s500),
-        (E::Conflict { message: m() }, S::CONFLICT),
-        (E::RetainedFilesystemOnlyCopy { message: m() }, S::CONFLICT),
-        (E::NodeTombstoned { message: m() }, S::CONFLICT),
-        (E::EvacuationClaimLost { message: m() }, S::CONFLICT),
+        (E::Conflict { message: m() }, s409),
+        (E::RetainedFilesystemOnlyCopy { message: m() }, s409),
+        (E::NodeTombstoned { message: m() }, s409),
+        (E::EvacuationClaimLost { message: m() }, s409),
         (E::Unsupported { message: m() }, S::NOT_IMPLEMENTED),
     ] {
         let out = on_demand_create_terminal_error(det, false);
-        assert_eq!(out.status(), expected);
-        assert!(has_no_hints(&out));
+        assert_eq!(out.status(), exp);
+        assert!(no_hints(&out));
     }
 }

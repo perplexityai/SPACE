@@ -936,6 +936,8 @@ impl super::lifecycle_controller::LifecycleController {
             let claim = claimed.confirmed().or_else(|| claimed.candidates().next());
             let cleanup_refs = sandbox_reconcile_cleanup_refs(sandbox_id);
             let mut tx = db.begin().await?;
+            let mut route_superseded =
+                prep == ConfirmedRollbackPrep::Superseded && claimed.is_teardown_confirmed();
             let deleted = match (fence, prep) {
                 (_, ConfirmedRollbackPrep::ClaimNotMatched | ConfirmedRollbackPrep::Superseded) => {
                     false
@@ -952,15 +954,16 @@ impl super::lifecycle_controller::LifecycleController {
                         tx.commit().await?;
                         return Ok(ConfirmedCleanup::Done(true));
                     }
-                    if !substrate
+                    if substrate
                         .verify_create_rollback_settlement_in(&mut tx, sandbox_id, f)
                         .await?
                     {
-                        tx.commit().await?;
-                        return Ok(ConfirmedCleanup::Done(false));
+                        c::delete_failed_create_if_owned_or_claimed(&mut tx, sandbox_id, f, claim)
+                            .await?
+                    } else {
+                        route_superseded = true;
+                        false
                     }
-                    c::delete_failed_create_if_owned_or_claimed(&mut tx, sandbox_id, f, claim)
-                        .await?
                 }
             };
             if deleted {
@@ -969,10 +972,10 @@ impl super::lifecycle_controller::LifecycleController {
                 tx.commit().await?;
                 return Ok(ConfirmedCleanup::Done(true));
             }
-            if prep != ConfirmedRollbackPrep::Superseded
+            if (prep != ConfirmedRollbackPrep::Superseded || route_superseded)
                 && let (Some(f), Some(claim)) = (fence, claim)
             {
-                let allow_restore = !claimed.is_node_delete_admitted();
+                let allow_restore = !claimed.is_node_delete_admitted() || route_superseded;
                 match c::restore_failed_create_from_deleting(
                     &mut tx,
                     sandbox_id,
@@ -1194,8 +1197,12 @@ impl super::lifecycle_controller::LifecycleController {
                 Some(f) => release_create_rollback_claim(db, sandbox_id, f, &claimed).await,
                 None => true,
             };
-            return false;
+            return matches!(result, Ok(false))
+                && pplx_space_sandbox_store::get(db, sandbox_id)
+                    .await
+                    .is_ok_and(|r| r.is_none());
         }
+        let await_settlement = confirmed || claimed.is_teardown_confirmed();
         let (done_tx, done_rx) = tokio::sync::oneshot::channel();
         let live_cap = guard.live_cap.take();
         tokio::spawn(settle_confirmed_rollback(
@@ -1205,10 +1212,10 @@ impl super::lifecycle_controller::LifecycleController {
             fence,
             Arc::clone(&claimed),
             live_cap,
-            confirmed.then_some(done_tx),
+            await_settlement.then_some(done_tx),
         ));
         guard.settled = true;
-        if !confirmed {
+        if !await_settlement {
             return false;
         }
         match done_rx.await {

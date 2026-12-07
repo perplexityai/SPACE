@@ -717,7 +717,12 @@ impl KubernetesSubstrate {
         // arriving later can tell a compensating caller whether undoing its
         // own transition is still honest.
         let mut progress = TeardownProgress::NothingMutated;
-        if let Some(pod_ip) = pod_ip {
+        let already_admitted = pod_fence.is_some()
+            && mode == ExecutionTeardown::Delete
+            && claim_slot.is_some_and(|s| s.is_node_delete_admitted());
+        if already_admitted {
+            progress = TeardownProgress::RuntimeStopped;
+        } else if let Some(pod_ip) = pod_ip {
             // Retire preserves the stopped local disk by stopping the runtime
             // and enqueueing an explicit current-instance backup before pod
             // tracking is forgotten. Once tracking is inactive, the
@@ -976,9 +981,9 @@ impl KubernetesSubstrate {
                         ));
                     }
                 }
-            }
-            if let Some(slot) = claim_slot {
-                slot.mark_teardown_confirmed();
+                if let Some(slot) = claim_slot {
+                    slot.mark_node_delete_admitted();
+                }
             }
             // Strictly-older generations are provably not the successor, and
             // nothing else reliably collects them once this sandbox leaves the
@@ -993,6 +998,9 @@ impl KubernetesSubstrate {
                     .await?,
             )
             .await?;
+            if let Some(slot) = claim_slot {
+                slot.mark_teardown_confirmed();
+            }
 
             // Generation-guarded, so a successor installed while this teardown
             // ran keeps its execution row instead of being retired out from

@@ -785,6 +785,10 @@ async fn wake_completion_outcome_maps_to_the_wake_response(
                     StatusCode::CONFLICT
                 );
                 assert_eq!(
+                    worker.state().get(&sandbox_id.to_string()).await?.status,
+                    prior
+                );
+                assert_eq!(
                     row(pool, sandbox_id).await?,
                     Some(Row::new("deleting", "on_node"))
                 );
@@ -883,6 +887,10 @@ async fn completed_actions_keep_a_terminal_lifecycle_that_landed_mid_flight(
             assert_eq!(
                 result.expect_err("start refuses deleting").status(),
                 StatusCode::CONFLICT
+            );
+            assert_eq!(
+                worker.state().get(&sandbox_id.to_string()).await?.status,
+                resident
             );
         } else {
             assert_eq!(

@@ -465,148 +465,101 @@ async fn create_rollback_claim_and_owned_delete_guard_witnesses_and_aborted_xact
     assert!(slot.is_empty() && slot.is_cancelled());
     assert_claim_rejected(race_id, race_fence, aborted_claim, Superseded).await?;
 
-    let (committed_uuid, committed_id) = seed_sbx(pool, "creating").await?;
-    create::record_created_placement(pool, committed_id, node_a).await?;
-    let committed_rec = crate::get(pool, committed_id).await?.expect("row");
-    let committed_fence = Fence {
+    let (cid_uuid, cid) = seed_sbx(pool, "creating").await?;
+    create::record_created_placement(pool, cid, node_a).await?;
+    let crec = crate::get(pool, cid).await?.expect("row");
+    let cf = Fence {
         active_node_id: Some(node_a),
-        ..base_fence(committed_rec.created_at)
+        ..base_fence(crec.created_at)
     };
-    let reclaim_committed = || async {
+    let reclaim = || async {
         let mut tx = pool.begin().await?;
-        let c = claim_del(&mut *tx, committed_id, committed_fence, None)
-            .await?
-            .expect("claim");
+        let c = claim_del(&mut *tx, cid, cf, None).await?.expect("claim");
         tx.commit().await?;
         TestResult::Ok(c)
     };
-    let committed_claim = reclaim_committed().await?;
+    let cc = reclaim().await?;
 
     // Ordinary node publications (activity clocks and idle deadlines) and a
     // queued `delete_sandbox` operation advance `xmin` without revoking
     // rollback ownership.
-    let delete_op_id = Uuid::now_v7();
+    let op_id = Uuid::now_v7();
     sqlx::query(sql!(
         "INSERT INTO public_operations (operation_id, org_id, kind, target_type, target_id, state)
          VALUES ($1, $2, 'delete_sandbox', 'sandbox', $3, 'queued')"
     ))
-    .bind(delete_op_id)
-    .bind(committed_rec.org_id)
-    .bind(format!("sbx_{committed_id}"))
+    .bind(op_id)
+    .bind(crec.org_id)
+    .bind(format!("sbx_{cid}"))
     .execute(pool)
     .await?;
-    crate::ingest::advance_published_activity(
-        pool,
-        node_a,
-        serde_json::json!([{"sandbox_id": committed_uuid, "last_used_at": "2030-01-01T00:10:00Z", "last_access_at": "2030-01-01T00:10:00Z", "last_command_at": null}]),
-    )
-    .await?;
-    crate::ingest::record_published_idle_deadlines(
-        pool,
-        node_a,
-        serde_json::json!([{"sandbox_id": committed_uuid, "next_auto_event_at": "2030-01-01T00:20:00Z"}]),
-    )
-    .await?;
+    let act = serde_json::json!([{"sandbox_id": cid_uuid, "last_used_at": "2030-01-01T00:10:00Z", "last_access_at": "2030-01-01T00:10:00Z", "last_command_at": null}]);
+    let idle =
+        serde_json::json!([{"sandbox_id": cid_uuid, "next_auto_event_at": "2030-01-01T00:20:00Z"}]);
+    crate::ingest::advance_published_activity(pool, node_a, act).await?;
+    crate::ingest::record_published_idle_deadlines(pool, node_a, idle).await?;
 
     let mut retry_tx = pool.begin().await?;
-    let retry_claim = claim_del(
-        &mut *retry_tx,
-        committed_id,
-        committed_fence,
-        Some(committed_claim),
-    )
-    .await?
-    .expect("re-claim survives published activity and idle deadline updates");
-    assert_eq!(
-        retry_claim.lifecycle_changed_at,
-        committed_claim.lifecycle_changed_at
-    );
+    let rc = claim_del(&mut *retry_tx, cid, cf, Some(cc))
+        .await?
+        .expect("re-claim");
+    assert_eq!(rc.lifecycle_changed_at, cc.lifecycle_changed_at);
     retry_tx.rollback().await?;
 
-    assert_eq!(
-        restore_in_tx(committed_id, committed_fence, retry_claim).await?,
-        Superseded
-    );
-    let node_b_fence = Fence {
+    assert_eq!(restore_in_tx(cid, cf, rc).await?, Superseded);
+    let node_b_f = Fence {
         active_node_id: Some(node_b),
-        ..committed_fence
+        ..cf
     };
+    assert_eq!(restore_in_tx(cid, node_b_f, cc).await?, Superseded);
+    assert_eq!(restore_in_tx(cid, cf, cc).await?, Restored);
     assert_eq!(
-        restore_in_tx(committed_id, node_b_fence, committed_claim).await?,
-        Superseded
-    );
-    assert_eq!(
-        restore_in_tx(committed_id, committed_fence, committed_claim).await?,
-        Restored
-    );
-    assert_eq!(
-        crate::get(pool, committed_id)
-            .await?
-            .expect("row")
-            .lifecycle,
+        crate::get(pool, cid).await?.expect("row").lifecycle,
         "failed"
     );
 
     // Rolling-upgrade & preflight compatibility: while a `delete_sandbox`
     // operation is `running` after `xmin` moved without advancing
-    // `lifecycle_changed_at`, compensation reports `DeferredByRunningDelete` so
-    // callers retain the claim and retry once the operation exits.
-    let set_op_state = |state: &'static str| async move {
+    // `lifecycle_changed_at`, compensation reports `DeferredByRunningDelete`.
+    let set_op = |st: &'static str| async move {
         sqlx::query(sql!(
             "UPDATE public_operations SET state = $2 WHERE operation_id = $1"
         ))
-        .bind(delete_op_id)
-        .bind(state)
+        .bind(op_id)
+        .bind(st)
         .execute(pool)
         .await
     };
-    let legacy_claim = reclaim_committed().await?;
-    set_op_state("running").await?;
+    let lc = reclaim().await?;
+    set_op("running").await?;
     sqlx::query(sql!(
         "UPDATE sandboxes SET lifecycle = 'deleting' WHERE id = $1"
     ))
-    .bind(committed_id)
+    .bind(cid)
     .execute(pool)
     .await?;
     assert_eq!(
-        crate::get(pool, committed_id)
+        crate::get(pool, cid)
             .await?
             .expect("row")
             .lifecycle_changed_at,
-        legacy_claim.lifecycle_changed_at
+        lc.lifecycle_changed_at
     );
-    assert_claim_rejected(
-        committed_id,
-        committed_fence,
-        legacy_claim,
-        DeferredByRunningDelete,
-    )
-    .await?;
+    assert_claim_rejected(cid, cf, lc, DeferredByRunningDelete).await?;
 
-    set_op_state("failed").await?;
+    set_op("failed").await?;
     let mut inspect_tx = pool.begin().await?;
     assert_eq!(
-        restore_del(
-            &mut *inspect_tx,
-            committed_id,
-            committed_fence,
-            legacy_claim,
-            false,
-            false
-        )
-        .await?,
+        restore_del(&mut *inspect_tx, cid, cf, lc, false, false).await?,
         StillClaimed
     );
     inspect_tx.commit().await?;
-    assert_eq!(
-        restore_in_tx(committed_id, committed_fence, legacy_claim).await?,
-        Restored
-    );
+    assert_eq!(restore_in_tx(cid, cf, lc).await?, Restored);
 
-    let taken_over = reclaim_committed().await?;
-    let mut explicit_delete_tx = pool.begin().await?;
-    crate::delete::mark_deleting(&mut *explicit_delete_tx, committed_id).await?;
-    explicit_delete_tx.commit().await?;
-    assert_claim_rejected(committed_id, committed_fence, taken_over, Superseded).await?;
+    let taken = reclaim().await?;
+    let mut del_tx = pool.begin().await?;
+    crate::delete::mark_deleting(&mut *del_tx, cid).await?;
+    del_tx.commit().await?;
+    assert_claim_rejected(cid, cf, taken, Superseded).await?;
     Ok(())
 }

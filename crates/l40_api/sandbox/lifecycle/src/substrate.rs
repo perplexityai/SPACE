@@ -520,7 +520,9 @@ impl Substrate {
                 Ok(ConfirmedRollbackPrep::Prepared)
             }
             Ok(false) => {
-                release_create_rollback_claim(db, sandbox_id, fence, claimed).await;
+                if !claimed.is_teardown_confirmed() {
+                    release_create_rollback_claim(db, sandbox_id, fence, claimed).await;
+                }
                 Ok(ConfirmedRollbackPrep::Superseded)
             }
             Err(error) if claimed.is_teardown_confirmed() => {

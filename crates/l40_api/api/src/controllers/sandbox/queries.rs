@@ -2112,7 +2112,7 @@ impl SandboxController {
                             .substrate
                             .complete_activation_lease(outcome_sandbox_uuid, lease_completion)
                             .await;
-                        false
+                        true
                     }
                     Ok(Some(false)) => {
                         self.lifecycle

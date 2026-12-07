@@ -4875,12 +4875,15 @@ async fn delete_execution_fenced_refuses_replacement_and_blocks_concurrent_activ
                 client_id: None,
             })
             .await?;
-        let placed = outcome.active_node_id.expect("placed node");
+        let (placed, lease) = (
+            outcome.active_node_id.expect("node"),
+            outcome.lease_completion.expect("lease"),
+        );
+        let exp_gen = if wait_until_ready { 1 } else { 2 };
         assert_eq!(
             outcome.binding.expect("binding").execution_generation,
-            if wait_until_ready { 1 } else { 2 }
+            exp_gen
         );
-        let lease = outcome.lease_completion.expect("lease");
         if wait_until_ready {
             sqlx::query("UPDATE sandboxes SET lifecycle = 'failed' WHERE id = $1")
                 .bind(sandbox_id.as_uuid())
@@ -4888,7 +4891,7 @@ async fn delete_execution_fenced_refuses_replacement_and_blocks_concurrent_activ
                 .await?;
         }
         sbx_create::record_created_placement_if_unplaced_creating(pool, sandbox_id, placed).await?;
-        let finalized = sbx_create::finalize_created(
+        let fin = sbx_create::finalize_created(
             pool,
             sandbox_id,
             "started",
@@ -4898,11 +4901,9 @@ async fn delete_execution_fenced_refuses_replacement_and_blocks_concurrent_activ
             None,
         )
         .await?;
-        assert_eq!(finalized, !wait_until_ready);
-        let row = get_sbx(pool, sandbox_id).await?.expect("sandbox row");
-        if wait_until_ready {
-            assert_eq!(row.active_node_id, None);
-        }
+        assert_eq!(fin, !wait_until_ready);
+        let row = get_sbx(pool, sandbox_id).await?.expect("row");
+        assert_eq!(row.active_node_id.is_none(), wait_until_ready);
         fences.push(CreateRollbackFence {
             created_at: row.created_at,
             active_node_id: Some(placed),
@@ -4929,21 +4930,21 @@ async fn delete_execution_fenced_refuses_replacement_and_blocks_concurrent_activ
     );
     tx_a.rollback().await?;
     assert_eq!(state.get(&sbx_a.to_string()).await?.status, "running");
-    for (generation, cleared, expected_gen) in
-        [(1, false, Some(2)), (2, false, Some(2)), (3, true, None)]
-    {
+    for (g, cleared, exp_gen) in [(1, false, Some(2)), (2, false, Some(2)), (3, true, None)] {
+        let slot = sbx_create::CreateRollbackClaimSlot::new();
         assert_eq!(
             substrate
-                .delete_created_execution(sbx_a, None, Some(generation), None)
+                .delete_created_execution(sbx_a, None, Some(g), Some(&slot))
                 .await?,
             cleared
         );
+        assert!(slot.is_teardown_confirmed());
         state.get(&sbx_a.to_string()).await.unwrap_err();
         assert_eq!(
             route_identities::get(pool, sbx_a)
                 .await?
                 .map(|r| r.execution_generation),
-            expected_gen
+            exp_gen
         );
     }
 
@@ -4952,7 +4953,7 @@ async fn delete_execution_fenced_refuses_replacement_and_blocks_concurrent_activ
     let mut tx_b = db.begin().await?;
     let claimed_b = sbx_create::claim_failed_create_for_delete(&mut tx_b, sbx_b, fence_b, None)
         .await?
-        .expect("claimed sbx_b");
+        .expect("claimed");
     assert!(
         substrate
             .verify_create_rollback_execution_in(&mut tx_b, sbx_b, fence_b)
@@ -4977,7 +4978,7 @@ async fn delete_execution_fenced_refuses_replacement_and_blocks_concurrent_activ
                 sbx_b,
                 fence_b.active_node_id,
                 fence_b.execution_generation,
-                None,
+                None
             )
             .await?
     );

@@ -191,7 +191,10 @@ impl KubernetesSubstrate {
                     })?;
                 return Ok(CreateExecutionOutcome {
                     lease_completion: None,
-                    rollback_attempt: Some((execution.generation, owner_attempt_id)),
+                    // A joined create does not own `owner_attempt_id`; keep its
+                    // own losing `requested_attempt_id` so rollback cannot tear
+                    // down the owner's active execution.
+                    rollback_attempt: Some((execution.generation, requested_attempt_id)),
                     sandbox_id,
                     command_ready: binding.is_some(),
                     binding,

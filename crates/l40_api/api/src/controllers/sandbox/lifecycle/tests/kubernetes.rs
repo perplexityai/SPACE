@@ -379,7 +379,7 @@ async fn a_rolled_back_create_stops_counting_against_the_live_cap() -> TestResul
 async fn rollback_created_sandbox_fenced_restores_failed_on_error_or_cancellation() -> TestResult {
     use crate::controllers::substrate::kubernetes::test_fixtures::{
         KubeReply, kube_status, scripted_kube_client, scripted_kube_client_async,
-        substrate_with_store, substrate_with_store_and_client,
+        substrate_with_store_and_client,
     };
     use pplx_space_sandbox_store::create::{self as c, CreateRollbackFence};
     use pplx_space_sandbox_store::get as get_sbx;
@@ -388,6 +388,7 @@ async fn rollback_created_sandbox_fenced_restores_failed_on_error_or_cancellatio
     let db = pplx_space_db_test_fixtures::pg_test_db_with_max_connections(3).await?;
     let pool = db.pool.clone();
     let db_handle = Db::from(pool.clone());
+    let (pool_ref, db_ref) = (&pool, &db_handle);
     let mk_fence = |created_at, execution_generation| CreateRollbackFence {
         created_at,
         active_node_id: None,
@@ -396,68 +397,85 @@ async fn rollback_created_sandbox_fenced_restores_failed_on_error_or_cancellatio
         activation_attempt_id: None,
         only_failed: false,
     };
-    let seed_k8s = |lifecycle: &'static str, exec_pod: Option<&'static str>| {
-        let pool = pool.clone();
-        let db_handle = db_handle.clone();
-        async move {
-            let sbx_id = SandboxId::new();
-            pplx_space_sandbox_test_fixtures::insert_unplaced_k8s_sandbox(&pool, sbx_id, lifecycle)
-                .await?;
-            if let Some(pod_name) = exec_pod {
-                insert_creating_claim(&pool, sbx_id, 1, pod_name, "space").await?;
-            }
-            let row = get_sbx(&db_handle, sbx_id).await?.expect("seeded row");
-            let fence = mk_fence(row.created_at, exec_pod.map(|_| 1));
-            pplx_space_db_test_fixtures::TestDbResult::Ok((sbx_id, row, fence))
+    let seed_k8s = |lifecycle: &'static str, exec_pod: Option<&'static str>| async move {
+        let sbx_id = SandboxId::new();
+        pplx_space_sandbox_test_fixtures::insert_unplaced_k8s_sandbox(pool_ref, sbx_id, lifecycle)
+            .await?;
+        if let Some(pod_name) = exec_pod {
+            insert_creating_claim(pool_ref, sbx_id, 1, pod_name, "space").await?;
         }
+        let row = get_sbx(db_ref, sbx_id).await?.expect("seeded row");
+        pplx_space_db_test_fixtures::TestDbResult::Ok((
+            sbx_id,
+            row.clone(),
+            mk_fence(row.created_at, exec_pod.map(|_| 1)),
+        ))
     };
-    let controller = SandboxController::new(kubernetes(substrate_with_store(pool.clone())));
+    let (err_client, err_log) = scripted_kube_client(|_| {
+        kube_status(hyper::http::StatusCode::INTERNAL_SERVER_ERROR, "Err")
+    });
+    let controller = SandboxController::new(kubernetes(substrate_with_store_and_client(
+        pool.clone(),
+        err_client,
+    )));
 
-    for (lifecycle, exec_pod, expected_removed) in [
-        ("creating", None, true),
-        ("stopped", None, false),
-        ("creating", Some("sbx-teardown-err"), false),
+    for (lifecycle, exec_pod, bad_att, exp_rem, exp_lc) in [
+        ("creating", None, false, true, ""),
+        ("stopped", None, false, false, "stopped"),
+        ("creating", Some("sbx-teardown-err"), false, false, "failed"),
+        ("creating", Some("sbx-other-att"), true, false, "creating"),
     ] {
-        let (sbx_id, _, fence) = seed_k8s(lifecycle, exec_pod).await?;
-        let removed = controller
-            .rollback_created_sandbox_fenced(&db_handle, sbx_id, fence)
-            .await;
-        assert_eq!(removed, expected_removed);
+        let (sbx_id, _, mut fence) = seed_k8s(lifecycle, exec_pod).await?;
+        if bad_att {
+            fence.activation_attempt_id =
+                Some(pplx_space_sandbox_model::SandboxActivationAttemptId::new());
+        }
+        assert_eq!(
+            controller
+                .rollback_created_sandbox_fenced(&db_handle, sbx_id, fence)
+                .await,
+            exp_rem
+        );
+        if exp_rem {
+            assert!(
+                controller
+                    .rollback_created_sandbox_fenced(&db_handle, sbx_id, fence)
+                    .await
+            );
+        }
         let after = get_sbx(&db_handle, sbx_id).await?;
-        assert_eq!(after.is_none(), expected_removed);
-        if exec_pod.is_some() {
-            assert_eq!(after.expect("kept failed row").lifecycle, "failed");
+        assert_eq!(after.is_none(), exp_rem);
+        if !exp_rem {
+            assert_eq!(after.expect("kept row").lifecycle, exp_lc);
         }
     }
+    assert!(
+        err_log
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|r| !r.path.ends_with("sbx-other-att"))
+    );
 
-    let assert_lc = |id: SandboxId, expected: &'static str| {
-        let db_handle = db_handle.clone();
-        async move {
-            assert_eq!(
-                get_sbx(&db_handle, id).await?.expect("row").lifecycle,
-                expected
-            );
-            TestResult::Ok(())
-        }
+    let assert_lc = |id: SandboxId, expected: &'static str| async move {
+        assert_eq!(get_sbx(db_ref, id).await?.expect("row").lifecycle, expected);
+        TestResult::Ok(())
     };
-    let wait_for_lc = |id: SandboxId, expected: Option<&'static str>| {
-        let db_handle = db_handle.clone();
-        async move {
-            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
-            while get_sbx(&db_handle, id)
-                .await?
-                .as_ref()
-                .map(|r| r.lifecycle.as_str())
-                != expected
-            {
-                assert!(
-                    tokio::time::Instant::now() < deadline,
-                    "timed out waiting for {expected:?}"
-                );
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-            TestResult::Ok(())
+    let wait_for_lc = |id: SandboxId, expected: Option<&'static str>| async move {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        while get_sbx(db_ref, id)
+            .await?
+            .as_ref()
+            .map(|r| r.lifecycle.as_str())
+            != expected
+        {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for {expected:?}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
+        TestResult::Ok(())
     };
     let delete_entered = std::sync::Arc::new(tokio::sync::Notify::new());
     let notify_entered = std::sync::Arc::clone(&delete_entered);
@@ -495,27 +513,22 @@ async fn rollback_created_sandbox_fenced_restores_failed_on_error_or_cancellatio
     .execute(&pool)
     .await?;
     let mut lock_tx = pool.begin().await?;
-    let wait_blocked_pid = |holder_pid: i32| {
-        let pool = pool.clone();
-        async move {
-            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-            while !sqlx::query_scalar::<_, bool>(sql!(
-                "SELECT EXISTS (
-                     SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))
-                 )"
-            ))
-            .bind(holder_pid)
-            .fetch_one(&pool)
-            .await?
-            {
-                assert!(
-                    tokio::time::Instant::now() < deadline,
-                    "timed out waiting for cleanup lock wait"
-                );
-                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-            }
-            TestResult::Ok(())
+    let wait_blocked_pid = |holder_pid: i32| async move {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !sqlx::query_scalar::<_, bool>(sql!(
+            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)))"
+        ))
+        .bind(holder_pid)
+        .fetch_one(pool_ref)
+        .await?
+        {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for cleanup lock wait"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
+        TestResult::Ok(())
     };
     let holder_pid: i32 = sqlx::query_scalar(sql!(
         "SELECT pg_backend_pid() FROM sandbox_observed_states WHERE sandbox_id = $1 FOR UPDATE"
@@ -569,17 +582,14 @@ async fn rollback_created_sandbox_fenced_restores_failed_on_error_or_cancellatio
     .bind(sbx_def.as_uuid())
     .execute(&pool)
     .await?;
-    let fail_op = |id: uuid::Uuid| {
-        let pool = pool.clone();
-        async move {
-            sqlx::query(sql!(
-                "UPDATE public_operations SET state = 'failed' WHERE operation_id = $1"
-            ))
-            .bind(id)
-            .execute(&pool)
-            .await?;
-            TestResult::Ok(())
-        }
+    let fail_op = |id: uuid::Uuid| async move {
+        sqlx::query(sql!(
+            "UPDATE public_operations SET state = 'failed' WHERE operation_id = $1"
+        ))
+        .bind(id)
+        .execute(pool_ref)
+        .await?;
+        TestResult::Ok(())
     };
     use crate::controllers::substrate::release_create_rollback_claim as rel_claim;
     assert!(!rel_claim(&db_handle, sbx_def, def_fence, &slot).await && !slot.is_empty());
@@ -665,11 +675,7 @@ async fn rollback_created_sandbox_fenced_restores_failed_on_error_or_cancellatio
                 {
                     KubeReply::Json(
                         StatusCode::OK,
-                        serde_json::json!({
-                            "apiVersion": "v1",
-                            "kind": "Pod",
-                            "metadata": { "name": name, "namespace": "space", "uid": uid }
-                        }),
+                        serde_json::json!({"apiVersion": "v1", "kind": "Pod", "metadata": {"name": name, "namespace": "space", "uid": uid}}),
                     )
                 }
                 (Method::DELETE, Some((name, _)))

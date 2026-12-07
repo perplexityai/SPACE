@@ -866,7 +866,11 @@ async fn joined_create_waits_on_the_owners_pod(#[case] owner_pod: OwnerPod) -> T
             assert_eq!(outcome.active_node_id, Some(worker_node_id()));
             assert!(!outcome.command_ready, "the guest never answered");
             assert!(outcome.binding.is_none());
-            assert_eq!(outcome.rollback_attempt, Some((1, owner_attempt)));
+            assert!(
+                outcome
+                    .rollback_attempt
+                    .is_some_and(|(g, a)| g == 1 && a != owner_attempt)
+            );
             assert_eq!(active_execution_count(&db.pool, sandbox_id).await?, 1);
             // A guest probe that outlived the create's 200 ms wait would hold
             // it for a whole probe timeout.
