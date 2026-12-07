@@ -1,21 +1,24 @@
 //! Cluster-wide request-rate limits for space-api, applied by one middleware
 //! in front of every public route so handlers never see them.
 //!
-//! The middleware names each request's route (`ecw.connect`,
-//! `native.create`, ...) and asks [`RequestRateLimiter::check`]. Each
-//! configured limit is a token bucket in Redis over a set of routes; a request
-//! takes one token from every limit that lists its route. The buckets are
-//! shared by every replica, so a limit holds its value however many replicas
-//! the autoscaler runs.
+//! The middleware keys each request by its Datadog resource name: the
+//! method and axum route template the `http.server` span records, such as
+//! `POST /v2/sandboxes/{sandboxID}/connect`, which Datadog shows as
+//! `post_/v2/sandboxes/_sandboxid_/connect`. Limits list routes in either
+//! spelling: both are normalized with [`normalize_route`], Datadog's tag
+//! rules, before they are compared. A request takes one token from every
+//! limit that lists its route. Each limit is a token bucket in Redis shared
+//! by every replica, so it holds its value however many replicas the
+//! autoscaler runs.
 //!
 //! Limits are blunt: they don't look at what the request would do, so a
-//! limit on `ecw.connect` also sheds connects to running sandboxes once it is
+//! limit on connect also sheds connects to running sandboxes once it is
 //! spent. Size them above normal peak traffic.
 //!
 //! # Configuration
 //!
 //! - `SPACE_API_RATE_LIMITS`: a JSON object of named limits, for example
-//!   `{"restore":{"rps":400,"burst":800,"routes":["ecw.connect","ecw.resume"]}}`.
+//!   `{"wake":{"rps":400,"routes":["post_/v2/sandboxes/_sandboxid_/connect"]}}`.
 //!   `burst` defaults to twice `rps`. The route `*` matches every request.
 //!   `scope` defaults to, and today only accepts, `cluster`. Unset or empty
 //!   means no limits; an invalid value is logged and also means no limits.
@@ -30,7 +33,7 @@
 //! Redis error, it admits.
 //!
 //! Each decision emits `sandbox.api.rate_limit.decision`, tagged `limit`,
-//! `route`, `scope`, `mode` and `decision` (`admitted`, `rejected` or
+//! `resource_name`, `scope`, `mode` and `decision` (`admitted`, `rejected` or
 //! `store_unavailable`).
 //!
 //! # Scopes
@@ -54,6 +57,27 @@ const REDIS_URL_ENV: &str = "SPACE_REDIS_URL";
 
 /// The route name that matches every request.
 pub const ANY_ROUTE: &str = "*";
+
+/// Normalize a route the way Datadog normalizes tag values, so a resource
+/// name copied from Datadog (`post_/v2/sandboxes/_sandboxid_/connect`) and
+/// the span's own spelling (`POST /v2/sandboxes/{sandboxID}/connect`) compare
+/// equal: lowercase; anything but letters, digits, `_`, `-`, `:`, `.` and `/`
+/// becomes `_`; runs of `_` collapse; leading and trailing `_` are dropped.
+pub fn normalize_route(route: &str) -> String {
+    let mut normalized = String::with_capacity(route.len());
+    for character in route.chars().flat_map(char::to_lowercase) {
+        let character = if character.is_alphanumeric() || "-:./_".contains(character) {
+            character
+        } else {
+            '_'
+        };
+        if character == '_' && normalized.ends_with('_') {
+            continue;
+        }
+        normalized.push(character);
+    }
+    normalized.trim_matches('_').to_string()
+}
 
 /// What the limiter does with a request a spent bucket would refuse.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -115,7 +139,8 @@ impl RateLimitScope {
 }
 
 /// One named limit: a bucket refilling at `rps` up to `burst`, charged by
-/// every request to one of `routes`.
+/// every request to one of `routes`, each normalized by [`normalize_route`]
+/// or [`ANY_ROUTE`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct RateLimit {
     pub name: String,
@@ -205,7 +230,17 @@ pub fn parse_limits(raw: &str) -> Result<Vec<RateLimit>, String> {
                 name,
                 rps: spec.rps,
                 burst,
-                routes: spec.routes,
+                routes: spec
+                    .routes
+                    .iter()
+                    .map(|route| {
+                        if route == ANY_ROUTE {
+                            route.clone()
+                        } else {
+                            normalize_route(route)
+                        }
+                    })
+                    .collect(),
                 scope: spec.scope,
             })
         })
@@ -216,7 +251,8 @@ pub fn parse_limits(raw: &str) -> Result<Vec<RateLimit>, String> {
 /// here.
 #[derive(Debug, Clone, Copy)]
 pub struct RateLimitRequest<'a> {
-    /// The route's stable name, such as `ecw.connect`.
+    /// The request's Datadog resource name, already passed through
+    /// [`normalize_route`], such as `post_/v2/sandboxes/_sandboxid_/connect`.
     pub route: &'a str,
 }
 
@@ -374,7 +410,7 @@ mod metrics {
             1,
             &[
                 tag("limit", limit.name.as_str()),
-                tag("route", route),
+                tag("resource_name", route),
                 tag("scope", limit.scope.as_str()),
                 tag("mode", mode.as_str()),
                 tag("decision", decision),
