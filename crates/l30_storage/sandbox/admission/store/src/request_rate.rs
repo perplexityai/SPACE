@@ -30,6 +30,22 @@ impl RequestRateBucket {
         Ok(Self { bucket })
     }
 
+    /// Like [`Self::from_url`], for a cluster-mode-enabled Valkey/Redis
+    /// reached through its configuration endpoint. Each bucket key lives on
+    /// the shard owning its slot, so different keys spread across shards.
+    pub fn from_cluster_url(url: &str) -> Result<Self, AdmissionStoreError> {
+        let bucket =
+            RedisTokenBucket::from_cluster_url(url).map_err(AdmissionStoreError::from_inner)?;
+        Ok(Self { bucket })
+    }
+
+    /// The same bucket with each take bounded by `timeout`.
+    pub fn with_timeout(self, timeout: std::time::Duration) -> Self {
+        Self {
+            bucket: self.bucket.with_timeout(timeout),
+        }
+    }
+
     /// Atomically refill the bucket at `key` at `refill_rps` up to `burst`,
     /// then take one token if it holds one. `refill_rps` and `burst` must be
     /// positive.
