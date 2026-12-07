@@ -3,8 +3,9 @@
 //! transaction so they come from one snapshot. It writes nothing and decides
 //! no authorization.
 //!
-//! [`assign_default`] saves a node that has no assignment on the default, in
-//! its own transaction, for a Fetch that found none to read again.
+//! [`assign_default`] saves a node that has no assignment, or a stale one, on
+//! the default, in its own transaction, for a Fetch that found either to read
+//! again.
 
 use jiff::Timestamp;
 use pplx_space_accounts::NodeId;
@@ -33,6 +34,10 @@ pub struct Assignment {
     pub generation: u64,
     pub revision_id: RevisionId,
     pub revision: FirewallRuleRevision,
+    /// It names another revision than the adopted default and no unfinished
+    /// rollout targets the node, as for one whose registration was deleted
+    /// when a completion moved the rest: [`assign_default`] moves it.
+    pub stale: bool,
 }
 
 /// A round the node hasn't answered yet, as the control plane issued it.
@@ -56,11 +61,12 @@ where
     for<'a> &'a mut C: Executor<'a>,
 {
     // Anchored on the node, so a round without an assignment still returns.
-    let (generation, revision_id, round, issued_at, round_generation) = sqlx::query_as::<
+    let (generation, revision_id, stale, round, issued_at, round_generation) = sqlx::query_as::<
         _,
         (
             Option<i64>,
             Option<RevisionId>,
+            bool,
             Option<i64>,
             Option<OffsetDateTime>,
             Option<i64>,
@@ -68,12 +74,20 @@ where
     >(sql!(
         "SELECT a.assignment_generation,
                 a.revision_id,
+                COALESCE(a.revision_id <> c.enrollment_default_revision_id, FALSE)
+                    AND NOT EXISTS (
+                        SELECT 1
+                        FROM firewall_rules_rollouts r
+                        JOIN firewall_rules_rollout_items i ON i.rollout_id = r.id
+                        WHERE r.unfinished_slot IS NOT NULL
+                          AND i.node_id = n.node_id),
                 o.pending_round,
                 o.pending_round_issued_at,
                 o.pending_assignment_generation
          FROM (SELECT $1::uuid AS node_id) n
          LEFT JOIN firewall_rules_node_assignments a ON a.node_id = n.node_id
-         LEFT JOIN firewall_rules_node_observations o ON o.node_id = n.node_id"
+         LEFT JOIN firewall_rules_node_observations o ON o.node_id = n.node_id
+         LEFT JOIN firewall_rules_control c ON c.singleton"
     ))
     .bind(node)
     .fetch_one((&mut *conn).into_sqlx())
@@ -84,6 +98,7 @@ where
             generation: non_negative(generation).map_err(DbError::from)?,
             revision_id: id,
             revision: read_revision((&mut *conn).into_sqlx(), id).await?,
+            stale,
         }),
         _ => None,
     };
@@ -95,13 +110,18 @@ where
 }
 
 /// Save `node` on the default at generation 1, as issuance first writes it,
-/// if it has no assignment. `true` when a default is set, so `node` now has
-/// an assignment, this call's or another writer's; with none nothing is
-/// written. Commits before it returns.
+/// if it has no assignment, or move it there one generation up if its
+/// assignment is [stale](Assignment::stale). It never overwrites a target of
+/// the unfinished rollout. `true` when a default is set, so `node` now has an
+/// assignment, this call's or another writer's; with none nothing is written.
+/// Commits before it returns.
 ///
-/// Shares the control lock and reads the default after it, at `READ
-/// COMMITTED`, so a completion either moves the saved node or committed
-/// first and its default is the one saved.
+/// Shares the control lock and reads the default and the targets after it,
+/// at `READ COMMITTED`, so a completion either moves the saved node or
+/// committed first and its default is the one saved, and a start can't add a
+/// target meanwhile. Then it locks the node's assignment row; abort and
+/// issuance, which lock assignment rows without the control row, never take
+/// it.
 pub async fn assign_default(db: &Db, node: NodeId) -> Result<bool, StoredStateError> {
     let mut tx = begin(db).await?;
     let saved = save_default(&mut tx, node).await;
@@ -119,7 +139,16 @@ async fn save_default(tx: &mut Tx<'_>, node: NodeId) -> Result<bool, StoredState
     sqlx::query(sql!(
         "INSERT INTO firewall_rules_node_assignments (node_id, assignment_generation, revision_id)
          VALUES ($1, 1, $2)
-         ON CONFLICT (node_id) DO NOTHING"
+         ON CONFLICT (node_id) DO UPDATE
+         SET assignment_generation = firewall_rules_node_assignments.assignment_generation + 1,
+             revision_id = EXCLUDED.revision_id
+         WHERE firewall_rules_node_assignments.revision_id <> EXCLUDED.revision_id
+           AND NOT EXISTS (
+               SELECT 1
+               FROM firewall_rules_rollouts r
+               JOIN firewall_rules_rollout_items i ON i.rollout_id = r.id
+               WHERE r.unfinished_slot IS NOT NULL
+                 AND i.node_id = EXCLUDED.node_id)"
     ))
     .bind(node)
     .bind(default)

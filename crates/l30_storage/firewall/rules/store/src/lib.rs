@@ -32,13 +32,13 @@
 //!
 //! [`open_round`] asks an issued target's node to verify that assignment,
 //! with its wakeup. [`fetch_instructions`] reads one node's assignment and
-//! pending round, and [`assign_default`] first saves a node that has none on
-//! the default. [`accept_report`] records the node's answer to that round.
-//! [`check_target`] judges a leased due check: it asks, waits, or writes the
-//! item's outcome (done, a retry or failed). [`complete_rollout`] finishes a
-//! rolling rollout once every saved target is done, adopting its revision and
-//! moving every other live worker on the old default, or on none, to it;
-//! [`all_targets_done`] says, unlocked, whether it might.
+//! pending round, and [`assign_default`] first saves a node that has none, or
+//! a stale one, on the default. [`accept_report`] records the node's answer
+//! to that round. [`check_target`] judges a leased due check: it asks, waits,
+//! or writes the item's outcome (done, a retry or failed). [`complete_rollout`]
+//! finishes a rolling rollout once every saved target is done, adopting its
+//! revision and moving every other live worker on the old default, or on
+//! none, to it; [`all_targets_done`] says, unlocked, whether it might.
 //!
 //! [`pause_rollout`], [`resume_rollout`], [`promote_rollout`] and
 //! [`abort_rollout`] are an operator's phase changes. Promotion trusts the

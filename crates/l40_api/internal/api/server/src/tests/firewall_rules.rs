@@ -112,7 +112,19 @@ async fn register(
     name: &str,
     uid: &str,
 ) -> TestResult<NodeId> {
-    let node = NodeId::new();
+    register_as(pool, NodeId::new(), role, state, address, name, uid).await
+}
+
+/// [`register`] under `node`.
+async fn register_as(
+    pool: &sqlx::PgPool,
+    node: NodeId,
+    role: &str,
+    state: &str,
+    address: &str,
+    name: &str,
+    uid: &str,
+) -> TestResult<NodeId> {
     let mut tx = pool.begin().await?;
     let registered = pplx_space_node_registration_store::register_k8s_node(
         &mut *tx,
@@ -476,6 +488,77 @@ async fn a_first_fetch_saves_the_default_and_returns_it() -> TestResult {
             }),
             pending_round: None,
         })
+    );
+    Ok(())
+}
+
+/// Catches a Fetch that leaves a worker on a default replaced while its
+/// registration was deleted, which completion doesn't move, or answers from
+/// the read that found it stale: re-registered under the same node ID, it's
+/// moved to the adopted default one generation up.
+#[tokio::test(flavor = "current_thread")]
+async fn a_returning_worker_fetches_the_default_adopted_while_it_was_gone() -> TestResult {
+    let Some(fixture) = cluster_fixture().await? else {
+        return Ok(());
+    };
+    let mut service = fixture.service;
+    let pool = fixture.db.pool.clone();
+    let pool = &pool;
+    let a = register(pool, "worker", "ready", "192.0.2.10", "worker-a", "uid-a").await?;
+    service.firewall_enrollment = Enrollment::EveryWorker;
+    let adopt = async |revision: Uuid| -> TestResult {
+        sqlx::query(sql!(
+            "UPDATE firewall_rules_control SET enrollment_default_revision_id = $1"
+        ))
+        .bind(revision)
+        .execute(pool)
+        .await?;
+        Ok(())
+    };
+    let assigned = |generation, revision: Uuid, rules: &str| {
+        Ok(FetchFirewallRulesResponse {
+            node_id: a.to_string(),
+            assignment: Some(FirewallRulesAssignment {
+                generation,
+                revision_id: revision.to_string(),
+                revision: format!(r#"{{"schema_version":1,"rules":{rules}}}"#),
+            }),
+            pending_round: None,
+        })
+    };
+    let previous = insert_revision(pool, "[]").await?;
+    adopt(previous).await?;
+    let token = projected_token("node-ctl-a");
+    let reviews = vec![(token.clone(), node_ctl_on("worker-a", "uid-a"))];
+    let mut harness = serve(service, reviews, true).await?;
+    assert_eq!(
+        fetch(&mut harness.client, Some(&token)).await?,
+        assigned(1, previous, "[]")
+    );
+
+    // Gone while the next default is adopted, as a completion that moves
+    // only live workers leaves it.
+    sqlx::query(sql!("DELETE FROM nodes WHERE id = $1"))
+        .bind(a)
+        .execute(pool)
+        .await?;
+    assert_eq!(fetch(&mut harness.client, Some(&token)).await?, denied());
+    let adopted = insert_revision(pool, SSH).await?;
+    adopt(adopted).await?;
+
+    register_as(
+        pool,
+        a,
+        "worker",
+        "ready",
+        "192.0.2.10",
+        "worker-a",
+        "uid-a",
+    )
+    .await?;
+    assert_eq!(
+        fetch(&mut harness.client, Some(&token)).await?,
+        assigned(2, adopted, SSH)
     );
     Ok(())
 }

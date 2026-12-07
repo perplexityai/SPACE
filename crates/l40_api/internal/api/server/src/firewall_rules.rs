@@ -6,8 +6,8 @@
 //! granted by its own setting, and `SPACE_FIREWALL_RULES_ENROLLMENT_ENABLED`
 //! enrolls every worker; with none set every caller is refused. Direct
 //! workers can't call them: static-token callers are denied and the lookup
-//! requires `managed_by = k8s`. A Fetch that finds no assignment saves the
-//! adopted default, if there is one, and reads again.
+//! requires `managed_by = k8s`. A Fetch that finds no assignment, or a stale
+//! one, saves the adopted default, if there is one, and reads again.
 
 use std::time::SystemTime;
 
@@ -133,9 +133,13 @@ impl ClusterApiService {
         }
         let identity = reviewed_node(caller, call)?;
         let (mut node, mut instructions) = self.read_instructions(identity, call).await?;
-        // A first fetch saves the default, then reads again; the first read
-        // has committed, so a fetch holds one connection at a time.
-        if instructions.assignment.is_none()
+        // A first fetch saves the default, and one on a stale assignment, as
+        // after a re-registration, moves to it; then it reads again. The
+        // first read has committed, so a fetch holds one connection at a time.
+        if instructions
+            .assignment
+            .as_ref()
+            .is_none_or(|assignment| assignment.stale)
             && pplx_space_firewall_rules_store::assign_default(&self.db, node)
                 .await
                 .map_err(|error| Status::internal(format!("save the firewall default: {error}")))?

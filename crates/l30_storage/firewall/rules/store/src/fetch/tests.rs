@@ -109,6 +109,7 @@ async fn fetch_returns_exactly_the_nodes_own_parts() -> TestResult {
                 generation: generation.try_into()?,
                 revision_id: assign(pool, node, generation, rules).await?,
                 revision: decode_revision(&format!(r#"{{"schema_version":1,"rules":{rules}}}"#))?,
+                stale: false,
             }),
             None => None,
         };

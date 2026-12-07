@@ -6,7 +6,11 @@
 //! Done is final ([`check_target`](crate::check_target)), so completion trusts
 //! it and leaves the targets alone. Every other live worker on the previous
 //! default, or with none, it moves to the new one, one generation up, and
-//! wakes, as an abort does; none is asked to prove it.
+//! wakes, as an abort does; none is asked to prove it. It leaves the rows of
+//! nodes that aren't live workers, which pile up as nodes are replaced, so
+//! its cost follows the live fleet: one whose registration was deleted keeps
+//! the previous default until a Fetch after it returns finds it stale and
+//! [`assign_default`](crate::assign_default) moves it.
 //!
 //! Locks in start's order: the control row, then the rollout row, then it
 //! reads the items, running [`pplx_space_rollout_queue::complete_if_drained`]
@@ -132,7 +136,8 @@ async fn complete(
 /// Save each live worker that isn't one of `rollout_id`'s targets on
 /// `revision`, one generation up, if it's on `previous` or has no
 /// assignment, returning them. Under the control and rollout locks no other
-/// writer changes these rows.
+/// writer changes these rows. Only live workers: those are the ones to wake,
+/// and a returning one's Fetch moves the rest.
 async fn move_others(
     tx: &mut PgConnection,
     rollout_id: RolloutId,

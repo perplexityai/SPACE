@@ -312,7 +312,7 @@ pub(crate) async fn tick(pool: &PgPool, config: &Config) -> Result<Vec<Handled>,
 /// Complete `rollout` if every saved target is done. Every rolling tick
 /// tries, leased or not, so a rollout proven before a controller stopped
 /// completes on any leader's next tick. The unlocked read spares the control
-/// lock, which starts and first-fetch saves wait on, while completion can't
+/// lock, which starts and Fetch's saves wait on, while completion can't
 /// happen.
 async fn complete(conn: &mut PgConnection, rollout: RolloutId) {
     let completion = match all_targets_done(&mut *conn, rollout).await {
