@@ -67,7 +67,7 @@ setup = "bare-postgres"
 # starting their own per-test container (see try_redis_url in
 # pplx-space-db-test-fixtures, the one helper they all call).
 # Scoped to the packages whose tests read that env var.
-filter = "package(pplx-space-api) or package(pplx-space-redis-limiter) or package(pplx-space-sandbox-admission) or package(pplx-space-sandbox-admission-store)"
+filter = "package(pplx-space-api) or package(pplx-space-redis-limiter) or package(pplx-space-sandbox-admission) or package(pplx-space-sandbox-admission-store) or package(pplx-space-request-rate-limit) or package(pplx-space-data-plane-server)"
 setup = "redis"
 
 [[profile.default.overrides]]

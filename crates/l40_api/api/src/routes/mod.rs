@@ -48,7 +48,7 @@ pub struct AppState {
     pub client_concurrency: crate::client_concurrency::ClientConcurrencyLimiter,
     /// Cluster-wide request-rate limits, checked by middleware in front of
     /// every public route before auth. See [`rate_limit`].
-    pub request_rate_limiter: pplx_space_sandbox_admission::request_rate_limit::RequestRateLimiter,
+    pub request_rate_limiter: pplx_space_request_rate_limit::RequestRateLimiter,
     /// Per-org and per-user live-sandbox limits for native creates. See
     /// [`crate::native_sandbox_limits`].
     pub native_sandbox_limits: crate::native_sandbox_limits::NativeSandboxLimits,
@@ -334,8 +334,9 @@ impl AppState {
             template_controller,
             client_classification,
             client_concurrency,
-            request_rate_limiter:
-                pplx_space_sandbox_admission::request_rate_limit::RequestRateLimiter::from_env(),
+            request_rate_limiter: pplx_space_request_rate_limit::RequestRateLimiter::from_env(
+                pplx_space_request_rate_limit::RateLimitedService::Api,
+            ),
             native_sandbox_limits,
             readiness,
             drain_signal,

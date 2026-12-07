@@ -1190,6 +1190,7 @@ async fn test_data_plane_state_with_runtime_access(
         drain_started: CancellationToken::new(),
         stream_shutdown_token: CancellationToken::new(),
         upgrade_tasks: TaskTracker::new(),
+        request_rate_limiter: pplx_space_request_rate_limit::RequestRateLimiter::disabled(),
     }
 }
 

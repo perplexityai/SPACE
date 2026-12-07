@@ -1560,19 +1560,19 @@ async fn send_unauthenticated(app: &Router, method: Method, uri: String) -> Test
 /// the test, and every other endpoint a default too high to spend, in a
 /// bucket scope of its own so tests can share one Redis.
 async fn one_token_limiter(
-    mode: pplx_space_sandbox_admission::request_rate_limit::RateLimitMode,
+    mode: pplx_space_request_rate_limit::RateLimitMode,
     scope: &str,
     routes: &[&str],
 ) -> TestResult<
     Option<(
         Option<testcontainers::ContainerAsync<testcontainers_modules::redis::Redis>>,
-        pplx_space_sandbox_admission::request_rate_limit::RequestRateLimiter,
+        pplx_space_request_rate_limit::RequestRateLimiter,
     )>,
 > {
-    use pplx_space_sandbox_admission::request_rate_limit::{
-        RateLimit, RateLimits, RequestRateLimiter, normalize_route,
+    use pplx_space_request_rate_limit::{
+        RateLimit, RateLimitedService, RateLimits, RequestRateLimiter, bucket_key, normalize_route,
     };
-    use pplx_space_sandbox_admission_store::{RequestRateBucket, request_rate_key};
+    use pplx_space_sandbox_admission_store::RequestRateBucket;
 
     let Some((redis, url)) = pplx_space_db_test_fixtures::try_redis_url().await? else {
         return Ok(None);
@@ -1582,12 +1582,15 @@ async fn one_token_limiter(
     let mut limits = Vec::new();
     for route in routes {
         let route = normalize_route(route);
-        bucket.clear(&request_rate_key(&scope, &route)).await?;
+        bucket
+            .clear(&bucket_key(RateLimitedService::Api, &scope, &route))
+            .await?;
         limits.push(RateLimit { route, rps: 0.001 });
     }
     Ok(Some((
         redis,
         RequestRateLimiter::with_bucket_in_scope(
+            RateLimitedService::Api,
             mode,
             RateLimits {
                 default_rps: 1000.0,
@@ -1605,7 +1608,7 @@ async fn one_token_limiter(
 /// sees axum's matched route. Endpoints not listed still reach auth.
 #[tokio::test]
 async fn an_enforced_spent_rate_limit_refuses_its_routes_before_auth() -> TestResult {
-    use pplx_space_sandbox_admission::request_rate_limit::RateLimitMode;
+    use pplx_space_request_rate_limit::RateLimitMode;
 
     let Some((_redis, limiter)) = one_token_limiter(
         RateLimitMode::Enforce,
@@ -1667,7 +1670,7 @@ async fn an_enforced_spent_rate_limit_refuses_its_routes_before_auth() -> TestRe
 /// In observe mode a spent limit still admits: every request reaches auth.
 #[tokio::test]
 async fn an_observed_spent_rate_limit_admits() -> TestResult {
-    use pplx_space_sandbox_admission::request_rate_limit::RateLimitMode;
+    use pplx_space_request_rate_limit::RateLimitMode;
 
     let Some((_redis, limiter)) = one_token_limiter(
         RateLimitMode::Observe,

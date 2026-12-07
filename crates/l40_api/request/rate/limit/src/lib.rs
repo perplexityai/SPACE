@@ -1,5 +1,7 @@
-//! Cluster-wide request-rate limits for space-api, applied by one middleware
-//! in front of every public route so handlers never see them.
+//! Cluster-wide request-rate limits, applied by one middleware in front of
+//! every public route of a service so its handlers never see them. space-api
+//! and space-data-plane each run one, with their own limits, mode and
+//! buckets; [`RateLimitedService`] names which.
 //!
 //! A limit is one Datadog resource name and one number:
 //!
@@ -8,18 +10,19 @@
 //! ```
 //!
 //! Connect is then capped at 400 requests per second across the whole
-//! cluster, and every other endpoint at 1000 each. The resource name is the one APM shows for the endpoint, the
-//! method and axum route template the `http.server` span records; the span's
-//! own spelling (`POST /v2/sandboxes/{sandboxID}/connect`) works too, since
-//! both are normalized with [`normalize_route`], Datadog's tag rules. Every
-//! endpoint not listed gets the `default` limit, [`DEFAULT_RPS`] unless the
-//! config sets one, so every public endpoint is always capped and no limit
-//! can be zero.
+//! cluster, and every other endpoint at 1000 each. The resource name is the
+//! one APM shows for the endpoint, the method and axum route template the
+//! `http.server` span records; the span's own spelling
+//! (`POST /v2/sandboxes/{sandboxID}/connect`) works too, since both are
+//! normalized with [`normalize_route`], Datadog's tag rules. Every endpoint
+//! not listed gets the `default` limit, [`DEFAULT_RPS`] unless the config
+//! sets one, so every public endpoint is always capped and no limit can be
+//! zero.
 //!
-//! Each listed endpoint is one token bucket in Redis, shared by every
-//! replica, so the cap holds however many replicas the autoscaler runs. The
-//! bucket refills at the limit and holds at most one second of it, so short
-//! bursts up to the limit pass and nothing above it does.
+//! Each endpoint is one token bucket in Redis, shared by every replica of
+//! the service, so the cap holds however many replicas the autoscaler runs.
+//! The bucket refills at the limit and holds at most one second of it, so
+//! short bursts up to the limit pass and nothing above it does.
 //!
 //! Limits are blunt: they don't look at what the request would do, so a
 //! limit on connect also sheds connects to running sandboxes once it is
@@ -27,26 +30,31 @@
 //!
 //! # Configuration
 //!
-//! - `SPACE_API_RATE_LIMITS`: a JSON object from resource name to requests
-//!   per second, plus an optional `default` for every endpoint not listed.
-//!   Unset or empty means the built-in default for every endpoint; so does
-//!   an invalid value, which is logged.
-//! - `SPACE_API_RATE_LIMIT_MODE`: `observe` (the default), `enforce` or `off`.
-//!   `observe` charges the buckets and reports what it would refuse, but
-//!   admits everything, so a limit can be checked against real traffic before
-//!   it is enforced. Because it charges exactly as `enforce` would, its
-//!   rejected count is the count `enforce` would refuse.
-//! - `SPACE_SHARED_VALKEY_URL`: the buckets' store, the cluster-mode-enabled
-//!   shared Valkey, through its configuration endpoint. Each endpoint's bucket
-//!   is one key, so the endpoints spread across its shards. Unset means no
-//!   limits.
+//! Each service reads its own two variables, `SPACE_API_*` for space-api and
+//! `SPACE_DATA_PLANE_*` for space-data-plane (see [`RateLimitedService`]):
+//!
+//! - `SPACE_API_RATE_LIMITS` / `SPACE_DATA_PLANE_RATE_LIMITS`: a JSON object
+//!   from resource name to requests per second, plus an optional `default`
+//!   for every endpoint not listed. Unset or empty means the built-in default
+//!   for every endpoint; so does an invalid value, which is logged.
+//! - `SPACE_API_RATE_LIMIT_MODE` / `SPACE_DATA_PLANE_RATE_LIMIT_MODE`:
+//!   `observe` (the default), `enforce` or `off`. `observe` charges the
+//!   buckets and reports what it would refuse, but admits everything, so a
+//!   limit can be checked against real traffic before it is enforced.
+//!   Because it charges exactly as `enforce` would, its rejected count is the
+//!   count `enforce` would refuse.
+//! - `SPACE_SHARED_VALKEY_URL`, shared by both: the buckets' store, the
+//!   cluster-mode-enabled shared Valkey, through its configuration endpoint.
+//!   Each endpoint's bucket is one key, so the endpoints spread across its
+//!   shards, and the two services' keys never collide. Unset means no limits.
 //!
 //! Like the admission limiters it fails open: with no usable store, on any
 //! store error, or when a take exceeds [`TAKE_TIMEOUT`], it admits.
 //!
-//! Each decision emits
-//! `sandbox.api.rate_limit.decision`, tagged `resource_name`, `mode` and
-//! `decision` (`admitted`, `rejected` or `store_unavailable`).
+//! Each decision emits the service's decision counter
+//! (`sandbox.api.rate_limit.decision` or `data_plane.rate_limit.decision`),
+//! tagged `resource_name`, `mode` and `decision` (`admitted`, `rejected` or
+//! `store_unavailable`).
 //!
 //! Every limit is cluster-wide today. A per-tenant cap would add the tenant
 //! to [`RateLimitRequest`] and to the bucket key; handlers don't change.
@@ -59,11 +67,52 @@ use std::{
 
 use pplx_space_sandbox_admission_store::{RequestRateBucket, TokenOutcome, request_rate_key};
 
-use crate::cluster_admission::rate_limited_retry_after;
+use rand::RngExt as _;
 
-const LIMITS_ENV: &str = "SPACE_API_RATE_LIMITS";
-const MODE_ENV: &str = "SPACE_API_RATE_LIMIT_MODE";
 const STORE_URL_ENV: &str = "SPACE_SHARED_VALKEY_URL";
+
+/// The service a limiter guards. It picks the service's configuration
+/// variables, the namespace of its bucket keys and its decision metric, so
+/// space-api and space-data-plane limit independently over one store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RateLimitedService {
+    /// space-api's public routes.
+    Api,
+    /// space-data-plane's routes: envd and Native files, process and session
+    /// traffic, and sandbox service-port proxying.
+    DataPlane,
+}
+
+impl RateLimitedService {
+    pub const fn limits_env(self) -> &'static str {
+        match self {
+            Self::Api => "SPACE_API_RATE_LIMITS",
+            Self::DataPlane => "SPACE_DATA_PLANE_RATE_LIMITS",
+        }
+    }
+
+    pub const fn mode_env(self) -> &'static str {
+        match self {
+            Self::Api => "SPACE_API_RATE_LIMIT_MODE",
+            Self::DataPlane => "SPACE_DATA_PLANE_RATE_LIMIT_MODE",
+        }
+    }
+
+    /// The service segment of its bucket keys.
+    const fn key_namespace(self) -> &'static str {
+        match self {
+            Self::Api => "api",
+            Self::DataPlane => "data_plane",
+        }
+    }
+
+    const fn decision_metric(self) -> &'static str {
+        match self {
+            Self::Api => "sandbox.api.rate_limit.decision",
+            Self::DataPlane => "data_plane.rate_limit.decision",
+        }
+    }
+}
 
 /// Bound on one bucket take. Every public request waits on it, so a stalled
 /// store must cost little before the request is admitted anyway; an
@@ -111,7 +160,7 @@ impl RateLimitMode {
         }
     }
 
-    fn parse(value: Option<&str>) -> Self {
+    fn parse(env: &str, value: Option<&str>) -> Self {
         match value.map(str::trim).filter(|value| !value.is_empty()) {
             None | Some("observe") => Self::Observe,
             Some("enforce") => Self::Enforce,
@@ -119,7 +168,8 @@ impl RateLimitMode {
             Some(other) => {
                 tracing::warn!(
                     value = other,
-                    "unknown {MODE_ENV}; rate limits run in observe mode"
+                    env,
+                    "unknown rate limit mode; rate limits run in observe mode"
                 );
                 Self::Observe
             }
@@ -171,26 +221,32 @@ fn burst(rps: f64) -> f64 {
 /// The limiter's settings.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RequestRateLimitConfig {
+    pub service: RateLimitedService,
     pub mode: RateLimitMode,
     pub limits: RateLimits,
     pub redis_url: Option<String>,
 }
 
 impl RequestRateLimitConfig {
-    pub fn from_env() -> Self {
-        let limits = std::env::var(LIMITS_ENV).ok();
+    pub fn from_env(service: RateLimitedService) -> Self {
+        let limits = std::env::var(service.limits_env()).ok();
         let limits = match parse_limits(limits.as_deref().unwrap_or_default()) {
             Ok(limits) => limits,
             Err(error) => {
                 tracing::error!(
                     %error,
-                    "invalid {LIMITS_ENV}; every endpoint gets the built-in default of {DEFAULT_RPS} rps"
+                    env = service.limits_env(),
+                    "invalid rate limits; every endpoint gets the built-in default of {DEFAULT_RPS} rps"
                 );
                 RateLimits::default()
             }
         };
         Self {
-            mode: RateLimitMode::parse(std::env::var(MODE_ENV).ok().as_deref()),
+            service,
+            mode: RateLimitMode::parse(
+                service.mode_env(),
+                std::env::var(service.mode_env()).ok().as_deref(),
+            ),
             limits,
             redis_url: std::env::var(STORE_URL_ENV)
                 .ok()
@@ -200,7 +256,7 @@ impl RequestRateLimitConfig {
     }
 }
 
-/// Parse `SPACE_API_RATE_LIMITS`: `{"default": <rps>, "<resource name>":
+/// Parse `SPACE_API_RATE_LIMITS` or `SPACE_DATA_PLANE_RATE_LIMITS`: `{"default": <rps>, "<resource name>":
 /// <rps>, ...}`. Blank, or no `default`, leaves [`DEFAULT_RPS`] for unlisted
 /// endpoints. Every limit must be positive, so no endpoint can be configured
 /// shut. Two spellings of one resource name are refused rather than one
@@ -252,6 +308,7 @@ pub struct RateLimited {
 }
 
 struct Limits {
+    service: RateLimitedService,
     mode: RateLimitMode,
     default_rps: f64,
     /// Listed limits by normalized resource name.
@@ -267,8 +324,8 @@ pub struct RequestRateLimiter {
 }
 
 impl RequestRateLimiter {
-    pub fn from_env() -> Self {
-        Self::with_config(RequestRateLimitConfig::from_env())
+    pub fn from_env(service: RateLimitedService) -> Self {
+        Self::with_config(RequestRateLimitConfig::from_env(service))
     }
 
     pub fn with_config(config: RequestRateLimitConfig) -> Self {
@@ -276,11 +333,15 @@ impl RequestRateLimiter {
             return Self::disabled();
         }
         let Some(url) = config.redis_url else {
-            tracing::warn!("{STORE_URL_ENV} is unset; request rate limits disabled");
+            tracing::warn!(
+                service = config.service.key_namespace(),
+                "{STORE_URL_ENV} is unset; request rate limits disabled"
+            );
             return Self::disabled();
         };
         match RequestRateBucket::from_cluster_url(&url) {
             Ok(bucket) => Self::with_bucket(
+                config.service,
                 config.mode,
                 config.limits,
                 bucket.with_timeout(TAKE_TIMEOUT),
@@ -293,13 +354,19 @@ impl RequestRateLimiter {
     }
 
     /// Limits over `bucket`, without reading the environment.
-    pub fn with_bucket(mode: RateLimitMode, limits: RateLimits, bucket: RequestRateBucket) -> Self {
-        Self::with_bucket_in_scope(mode, limits, bucket, CLUSTER_SCOPE)
+    pub fn with_bucket(
+        service: RateLimitedService,
+        mode: RateLimitMode,
+        limits: RateLimits,
+        bucket: RequestRateBucket,
+    ) -> Self {
+        Self::with_bucket_in_scope(service, mode, limits, bucket, CLUSTER_SCOPE)
     }
 
     /// [`Self::with_bucket`] with the bucket keys under `scope` instead of
     /// the cluster's, so concurrent tests can share one Redis.
     pub fn with_bucket_in_scope(
+        service: RateLimitedService,
         mode: RateLimitMode,
         limits: RateLimits,
         bucket: RequestRateBucket,
@@ -309,12 +376,14 @@ impl RequestRateLimiter {
             return Self::disabled();
         }
         tracing::info!(
+            service = service.key_namespace(),
             default_rps = limits.default_rps,
             mode = mode.as_str(),
             "request rate limit default configured"
         );
         for limit in &limits.endpoints {
             tracing::info!(
+                service = service.key_namespace(),
                 resource_name = %limit.route,
                 rps = limit.rps,
                 mode = mode.as_str(),
@@ -323,6 +392,7 @@ impl RequestRateLimiter {
         }
         Self {
             limits: Some(Arc::new(Limits {
+                service,
                 mode,
                 default_rps: limits.default_rps,
                 endpoints: limits
@@ -358,13 +428,13 @@ impl RequestRateLimiter {
             .get(request.route)
             .copied()
             .unwrap_or(limits.default_rps);
-        let key = request_rate_key(&limits.scope, request.route);
+        let key = bucket_key(limits.service, &limits.scope, request.route);
         let (decision, refused) = match limits.bucket.take(&key, rps, burst(rps)).await {
             Ok(TokenOutcome::Admitted { .. }) => (metrics::Decision::Admitted, None),
             Ok(TokenOutcome::RateLimited { remaining }) => (
                 metrics::Decision::Rejected,
                 Some(RateLimited {
-                    retry_after: rate_limited_retry_after(remaining, rps),
+                    retry_after: retry_after(remaining, rps),
                 }),
             ),
             Err(error) => {
@@ -372,7 +442,7 @@ impl RequestRateLimiter {
                 (metrics::Decision::StoreUnavailable, None)
             }
         };
-        metrics::decision(request.route, limits.mode, decision);
+        metrics::decision(limits.service, request.route, limits.mode, decision);
         match (limits.mode, refused) {
             (RateLimitMode::Enforce, Some(refused)) => Err(refused),
             _ => Ok(()),
@@ -380,10 +450,46 @@ impl RequestRateLimiter {
     }
 }
 
+/// The Redis key of `service`'s bucket for `route` within `scope`, such as
+/// `space:data_plane:rate_limit:cluster:post_/files`.
+pub fn bucket_key(service: RateLimitedService, scope: &str, route: &str) -> String {
+    request_rate_key(service.key_namespace(), scope, route)
+}
+
+/// Smallest `Retry-After` the header can carry: delay-seconds is an integer.
+pub const RETRY_AFTER_FLOOR: Duration = Duration::from_secs(1);
+/// Largest wait a refusal names before its jitter, for limits under one
+/// token an hour.
+const RETRY_AFTER_CAP: Duration = Duration::from_secs(60 * 60);
+/// Upper end of the whole-second jitter added to every refusal, so callers
+/// shed together don't retry together.
+pub const RETRY_AFTER_JITTER: Duration = Duration::from_secs(4);
+
+/// The `Retry-After` for a refusal by a bucket left with `remaining` tokens
+/// that refills at `rps`: the first whole second the missing token exists,
+/// floored at [`RETRY_AFTER_FLOOR`] and capped at an hour, plus 0 to
+/// [`RETRY_AFTER_JITTER`] of jitter, drawn per refusal.
+fn retry_after(remaining: f64, rps: f64) -> Duration {
+    let wait = (1.0 - remaining) / rps;
+    let earliest = if wait <= 0.0 {
+        0
+    } else {
+        // Round a partial second up so the hint doesn't fall due before the
+        // token exists. NaN, infinity or a wait too long for a `Duration`
+        // saturate to the cap.
+        Duration::try_from_secs_f64(wait)
+            .map(|wait| wait.as_secs() + u64::from(wait.subsec_nanos() > 0))
+            .unwrap_or(u64::MAX)
+    };
+    let earliest = earliest.clamp(RETRY_AFTER_FLOOR.as_secs(), RETRY_AFTER_CAP.as_secs());
+    let jitter = rand::rng().random_range(0..=RETRY_AFTER_JITTER.as_secs());
+    Duration::from_secs(earliest + jitter)
+}
+
 mod metrics {
     use pplx_space_metrics_emit::{counter, tag};
 
-    use super::RateLimitMode;
+    use super::{RateLimitMode, RateLimitedService};
 
     #[derive(Debug, Clone, Copy)]
     pub(super) enum Decision {
@@ -392,14 +498,19 @@ mod metrics {
         StoreUnavailable,
     }
 
-    pub(super) fn decision(route: &str, mode: RateLimitMode, decision: Decision) {
+    pub(super) fn decision(
+        service: RateLimitedService,
+        route: &str,
+        mode: RateLimitMode,
+        decision: Decision,
+    ) {
         let decision = match decision {
             Decision::Admitted => "admitted",
             Decision::Rejected => "rejected",
             Decision::StoreUnavailable => "store_unavailable",
         };
         counter(
-            "sandbox.api.rate_limit.decision",
+            service.decision_metric(),
             1,
             &[
                 tag("resource_name", route),

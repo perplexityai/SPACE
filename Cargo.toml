@@ -134,6 +134,7 @@ members = [
     "crates/l10_foundation/redis/limiter",
     "crates/l30_storage/sandbox/admission/store",
     "crates/l40_api/sandbox/admission",
+    "crates/l40_api/request/rate/limit",
     "crates/l20_domain/public/api",
     "crates/l40_api/native/files",
     "crates/l40_api/public/api/http",
@@ -605,6 +606,7 @@ pplx-space-upload-writer = { path = "crates/l10_foundation/upload/writer" }
 pplx-space-postgres-contention = { path = "crates/l10_foundation/postgres/contention" }
 pplx-space-redis-limiter = { path = "crates/l10_foundation/redis/limiter" }
 pplx-space-sandbox-admission = { path = "crates/l40_api/sandbox/admission" }
+pplx-space-request-rate-limit = { path = "crates/l40_api/request/rate/limit" }
 pplx-space-sandbox-admission-model = { path = "crates/l20_domain/sandbox/admission/model" }
 pplx-space-sandbox-admission-store = { path = "crates/l30_storage/sandbox/admission/store" }
 pplx-space-public-api = { path = "crates/l20_domain/public/api" }

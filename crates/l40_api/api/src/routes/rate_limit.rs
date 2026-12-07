@@ -1,7 +1,7 @@
 //! The request-rate limit middleware: keys each request by its Datadog
 //! resource name and asks the cluster-wide [`RequestRateLimiter`] before any
 //! other work, including auth. Handlers never see it. The limits and modes
-//! live in [`pplx_space_sandbox_admission::request_rate_limit`].
+//! live in [`pplx_space_request_rate_limit`].
 
 use axum::{
     extract::{MatchedPath, Request, State},
@@ -11,7 +11,7 @@ use axum::{
 };
 use pplx_space_http_server::HttpSpanMetadata;
 use pplx_space_public_api_http::PublicApiError;
-use pplx_space_sandbox_admission::request_rate_limit::{
+use pplx_space_request_rate_limit::{
     RateLimitRequest, RateLimited, RequestRateLimiter, normalize_route,
 };
 
