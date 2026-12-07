@@ -290,7 +290,8 @@ async fn a_saved_due_check_asks_once_then_waits() -> TestResult {
 /// settling answer asked again off its doubling backoff from 10 s (the cap
 /// included), or charged before the deadline; a wait due later than its
 /// re-ask; a round asked before the deadline paced by the 300 s window, or one
-/// asked past it paced by the backoff; and a new round numbered or bound
+/// asked past it paced by the backoff; a settling item leased before it's due,
+/// or a wait that rewrites the answer; and a new round numbered or bound
 /// wrongly or overwriting the answer.
 #[tokio::test(flavor = "current_thread")]
 async fn a_settling_answer_is_asked_again_on_a_doubling_backoff() -> TestResult {
@@ -325,36 +326,47 @@ async fn a_settling_answer_is_asked_again_on_a_doubling_backoff() -> TestResult 
     // `asked` is how long after the first check fell due each round was asked.
     let first = POLICY.first_check_in;
     let mut asked = Duration::ZERO;
+    let kept = |o: Option<Observation>| {
+        o.map(|o| {
+            (
+                o.accepted_round,
+                o.accepted_round_issued_at,
+                o.accepted_report,
+            )
+        })
+    };
     for backoff in [10, 20, 40, 80, 160, 160].map(Duration::from_secs) {
         let round = question.round;
         let applying = report(&db.pool, rollout, question, Census::Complete, &settling).await?;
         accepted(&db.pool, node, &applying).await?;
-        let answered = effects(&db.pool, rollout, node).await?.observation;
+        assert!(lease(&db.pool, rollout, 1).await?.is_empty(), "early tick");
 
         let early = backoff - Duration::from_secs(1);
         age_answer(&db.pool, node, first + asked + early, early).await?;
+        let answered = effects(&db.pool, rollout, node).await?.observation;
         let target = due(&db.pool, rollout).await?;
         assert_eq!(
             checked(&db.pool, &target).await?,
             Check::Waiting(Wait::Settling { round }),
             "{backoff:?}"
         );
+        let observation = effects(&db.pool, rollout, node).await?.observation;
+        assert_eq!(observation, answered, "{backoff:?}");
         assert_eq!(schedule(&db.pool, rollout, node).await?, waited());
         let due_in = next_check_in(&db.pool, rollout, node).await?;
         assert!(due_in <= Duration::from_secs(1), "{backoff:?}: {due_in:?}");
 
         age_answer(&db.pool, node, first + asked + backoff, backoff).await?;
+        let answered = effects(&db.pool, rollout, node).await?.observation;
         let target = due(&db.pool, rollout).await?;
         let Check::Asked(again) = checked(&db.pool, &target).await? else {
             panic!("round {round} wasn't asked again at {backoff:?}");
         };
         assert_eq!((again.round, again.assignment_generation), (round + 1, 12));
         assert_eq!(schedule(&db.pool, rollout, node).await?, waited());
-        let kept = effects(&db.pool, rollout, node).await?.observation;
-        assert_eq!(
-            kept.map(|o| o.accepted_report),
-            answered.map(|o| o.accepted_report)
-        );
+        let asked_again = effects(&db.pool, rollout, node).await?;
+        assert_eq!(asked_again.assignment.map(|a| a.0), Some(12));
+        assert_eq!(kept(asked_again.observation), kept(answered));
         question = again;
         asked += backoff;
     }
@@ -363,15 +375,21 @@ async fn a_settling_answer_is_asked_again_on_a_doubling_backoff() -> TestResult 
     // charged.
     let applying = report(&db.pool, rollout, question, Census::Complete, &settling).await?;
     accepted(&db.pool, node, &applying).await?;
+    assert!(lease(&db.pool, rollout, 1).await?.is_empty(), "early tick");
     let before = POLICY.attempt_deadline - Duration::from_secs(1);
     let cap = SETTLING_RECHECK_MAX;
     let early = cap - Duration::from_secs(1);
     age_answer(&db.pool, node, before + early, early).await?;
+    let answered = effects(&db.pool, rollout, node).await?.observation;
     let target = due(&db.pool, rollout).await?;
     let waiting = Check::Waiting(Wait::Settling {
         round: question.round,
     });
     assert_eq!(checked(&db.pool, &target).await?, waiting);
+    assert_eq!(
+        effects(&db.pool, rollout, node).await?.observation,
+        answered
+    );
     assert_eq!(schedule(&db.pool, rollout, node).await?, waited());
     age_answer(&db.pool, node, before + cap, cap).await?;
     let target = due(&db.pool, rollout).await?;
@@ -389,14 +407,20 @@ async fn a_settling_answer_is_asked_again_on_a_doubling_backoff() -> TestResult 
     // Asked past the deadline, it waits out the report window.
     let applying = report(&db.pool, rollout, charged, Census::Complete, &settling).await?;
     accepted(&db.pool, node, &applying).await?;
+    assert!(lease(&db.pool, rollout, 1).await?.is_empty(), "early tick");
     let after = POLICY.attempt_deadline + Duration::from_secs(1);
     let early = REPORT_MAX_AGE - Duration::from_secs(1);
     age_answer(&db.pool, node, after + early, early).await?;
+    let answered = effects(&db.pool, rollout, node).await?.observation;
     let target = due(&db.pool, rollout).await?;
     let waiting = Check::Waiting(Wait::Settling {
         round: charged.round,
     });
     assert_eq!(checked(&db.pool, &target).await?, waiting);
+    assert_eq!(
+        effects(&db.pool, rollout, node).await?.observation,
+        answered
+    );
     assert_eq!(
         schedule(&db.pool, rollout, node).await?,
         ("pending".to_owned(), 1, true)
