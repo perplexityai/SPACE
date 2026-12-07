@@ -179,6 +179,8 @@ pub(crate) trait SlotHost: Send + Sync + 'static {
     fn observed(&self) {}
     /// Test seam between a delivery's acceptance and arming its pass.
     fn accepted(&self) {}
+    /// Test seam between a pass's decision and arming what follows it.
+    fn decided(&self) {}
     /// A new network namespace no sandbox can name, gone once the file drops.
     fn scratch_namespace(&self) -> io::Result<File> {
         std::thread::spawn(|| {

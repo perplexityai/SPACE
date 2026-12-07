@@ -9,8 +9,9 @@ use tonic::Status;
 use uuid::Uuid;
 
 use super::{
-    AcceptError, Acceptance, AtomicWriteError, DesiredAssignment, FirewallAssignments,
-    IncomingAssignment, OpenError, Ordering, Reverted, Unavailable, write_record,
+    AcceptError, Acceptance, AtomicWriteError, DesiredAssignment, Fallback, FirewallAssignments,
+    IncomingAssignment, OpenError, Ordering, Refusal, Reverted, Unavailable, encode_record,
+    write_record,
 };
 use crate::service::artifact_fs;
 
@@ -406,4 +407,38 @@ fn a_revert_restores_the_record_before_it() {
     );
     assert!(!path.exists());
     assert_eq!(current(&open(&path)), None);
+}
+
+/// Catches a restart that loses an undecided record's fallback to a newer
+/// acceptance that never landed, or keeps a refusal of a generation the record
+/// has since reached without one, as a release that predates the files leaves.
+#[test]
+fn a_restart_reads_only_the_files_that_still_hold() {
+    let (_dir, path) = record_path();
+    let store = open(&path);
+    let (twelve, thirteen) = (document(&[DNS]), document(&[WEB]));
+    store.accept(NODE, incoming(12, 1, &twelve)).unwrap();
+    store.crash_after.store(1, Ordering::SeqCst);
+    store.accept(NODE, incoming(13, 2, &thirteen)).unwrap_err();
+    let fallback = open(&path).fallback().as_deref().cloned();
+    let undecided = Fallback {
+        generation: 12,
+        previous: None,
+    };
+    assert_eq!(fallback, Some(undecided));
+
+    let (_dir, path) = record_path();
+    let store = open(&path);
+    store.accept(NODE, incoming(12, 1, &twelve)).unwrap();
+    store.keep(12);
+    let refusal = Refusal {
+        node_id: NODE,
+        generation: 13,
+        revision_id: Uuid::from_u128(2),
+        error: "refused".into(),
+    };
+    store.refuse(refusal.clone()).unwrap();
+    assert_eq!(open(&path).refusal().as_deref(), Some(&refusal));
+    write_record(&path, &encode_record(&accepted(13, 2, &thirteen))).unwrap();
+    assert_eq!(open(&path).refusal(), None);
 }

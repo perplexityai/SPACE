@@ -391,10 +391,10 @@ pub(crate) fn firewall_assignment_trial(trial: &crate::firewall::rules::trial::T
     counter("node_mgr.firewall_rules.assignment_trial", 1, &tags);
 }
 
-/// 1 while this node's firewall binding refuses the newest assignment
-/// generation delivered to it, by its trial or its first install, until a
-/// pass keeps that generation or a newer one; else 0. Kept on disk, so it
-/// survives a restart. Emitted every 15 s while the binding runs; no tags.
+/// 1 while this node's firewall binding remembers a generation it refused, by
+/// its trial or its first install, until a pass keeps that generation or a
+/// newer one; else 0. Kept on disk, so it survives a restart. Emitted every
+/// 15 s while the binding runs; no tags.
 #[cfg(target_os = "linux")]
 pub(crate) fn firewall_assignment_refused(refused: bool) {
     gauge(

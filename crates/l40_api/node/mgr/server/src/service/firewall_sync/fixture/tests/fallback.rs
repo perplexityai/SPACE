@@ -216,6 +216,26 @@ async fn a_replay_racing_a_revert_arms_only_the_record() {
     assert_eq!(armed, Some(12));
 }
 
+// Catches a revert that re-arms the record it took back over a redelivery
+// that committed the generation again meanwhile, leaving it undecided.
+#[tokio::test]
+async fn a_recommit_racing_a_revert_is_decided() {
+    let bound = bind_all(REFUSES_13, Some(12)).await;
+    let (reverted, rearm) = gate(&bound.host.decided);
+    sync_all(&bound.service, 13).await;
+    bounded(reverted).await.unwrap();
+    assert_eq!(recorded(&bound), Some(12));
+    assert_eq!(
+        sync_all(&bound.service, 13).await,
+        FirewallAssignmentAcceptance::Committed
+    );
+    rearm.send(()).unwrap();
+    armed(&bound.service, 12).await;
+    settled(&bound.service).await;
+    assert_eq!(recorded(&bound), Some(12));
+    assert!(!sidecar(&bound, "fallback").exists());
+}
+
 /// Where node-manager stops on the way from 12 to 13 and back.
 #[derive(Clone, Copy, Debug)]
 enum Crash {

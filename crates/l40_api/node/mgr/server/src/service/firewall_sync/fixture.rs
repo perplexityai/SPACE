@@ -27,7 +27,7 @@
 //! on the only one listed, and none verifies, a node-wide binding takes the
 //! record back to the generation before it, or to none, which launches
 //! unchecked; the slots kept their old tables. Anything else leaves it
-//! undecided until a redelivery or restart. A generation refused so, or by
+//! undecided, and launches checked against it, until a redelivery or restart. A generation refused so, or by
 //! its trial, is remembered on disk until a pass keeps it or a newer one, and
 //! answers a question about it as the trial's refusal does; a redelivery
 //! tries it again. A revert that can't be written is reread once, then leaves
@@ -723,14 +723,18 @@ impl FirewallSync {
             Verdict::Revert(_) if !node_wide => Verdict::Undecided,
             verdict => verdict,
         };
-        let assignments = self.assignments.clone();
-        let decided = pool.task_tracker.spawn_blocking(move || match verdict {
-            Verdict::Keep => {
-                assignments.keep(generation);
-                None
-            }
-            Verdict::Revert(error) => Some(revert(&assignments, generation, error)),
-            Verdict::Undecided => None,
+        let (assignments, host) = (self.assignments.clone(), self.fixture.host.clone());
+        let decided = pool.task_tracker.spawn_blocking(move || {
+            let reverted = match verdict {
+                Verdict::Keep => {
+                    assignments.keep(generation);
+                    None
+                }
+                Verdict::Revert(error) => Some(revert(&assignments, generation, error)),
+                Verdict::Undecided => None,
+            };
+            host.decided();
+            reverted
         });
         let reverted = match decided.await {
             Ok(reverted) => reverted,
@@ -745,12 +749,14 @@ impl FirewallSync {
                     "firewall assignment's first install refused; record taken back"
                 );
                 node_manager::firewall_install_fallback(FirewallFallback::Reverted);
-                // Unless a newer generation was armed meanwhile.
+                // The record as of now, which a redelivery may have committed again,
+                // unless a newer generation was armed meanwhile.
                 self.wanted.send_if_modified(|wanted| match wanted {
                     Some(armed) if armed.generation == generation => {
                         *wanted = None;
-                        if let Some(previous) = previous {
-                            arm(wanted, previous.node_id, previous.generation, false);
+                        if let Ok(Some(now)) = self.assignments.current() {
+                            let deciding = self.deciding(now.generation);
+                            arm(wanted, now.node_id, now.generation, deciding);
                         }
                         true
                     }

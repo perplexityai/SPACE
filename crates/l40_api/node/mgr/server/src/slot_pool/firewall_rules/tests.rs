@@ -336,6 +336,8 @@ pub(crate) struct FakeHost {
     pub(crate) observed: Hook,
     /// Fired once, after a delivery's acceptance.
     pub(crate) accepted: Hook,
+    /// Fired once, after a pass's decision.
+    pub(crate) decided: Hook,
 }
 
 impl FakeHost {
@@ -353,6 +355,7 @@ impl FakeHost {
             installed: Mutex::default(),
             observed: Mutex::default(),
             accepted: Mutex::default(),
+            decided: Mutex::default(),
         })
     }
 
@@ -507,6 +510,10 @@ impl SlotHost for FakeHost {
 
     fn accepted(&self) {
         fire(&self.accepted);
+    }
+
+    fn decided(&self) {
+        fire(&self.decided);
     }
 
     /// Fresh each time, as a new namespace is.

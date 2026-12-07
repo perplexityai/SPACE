@@ -11,9 +11,11 @@
 //! that predates them reads the record as before:
 //! - `.fallback.json`, written before each new generation's record: what a
 //!   refusal of that generation's first install reverts to, until a pass
-//!   decides. One for another generation than the record's is stale.
-//! - `.refused.json`: the newest generation refused here, by its trial or its
-//!   first install, until a pass keeps that generation or a newer one.
+//!   decides. One for a newer generation whose record never landed still
+//!   carries the record's own unless it names the record; any other is stale.
+//! - `.refused.json`: a generation refused here, by its trial or its first
+//!   install, until a pass keeps it or a newer one. One no newer than the
+//!   record counts only while the record is undecided.
 //!
 //! Either one unreadable is logged and read as absent.
 
@@ -387,13 +389,16 @@ impl FirewallAssignments {
             .writer
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.refusal().is_some_and(|r| r.generation <= generation) {
+            self.refusal.store(None);
+            // First, so the fallback a failed removal leaves has a restart decide again.
+            if !self.remove_logged(REFUSED) {
+                return;
+            }
+        }
         if self.fallback().is_some_and(|f| f.generation == generation) {
             self.remove_logged(FALLBACK);
             self.fallback.store(None);
-        }
-        if self.refusal().is_some_and(|r| r.generation <= generation) {
-            self.remove_logged(REFUSED);
-            self.refusal.store(None);
         }
     }
 
@@ -455,12 +460,14 @@ impl FirewallAssignments {
             .map_err(|error| AcceptError::Write(error.into_status()))
     }
 
-    fn remove_logged(&self, suffix: &str) {
+    fn remove_logged(&self, suffix: &str) -> bool {
         let path = sibling(&self.path, suffix);
-        if let Err(error) = self.durable(FileOp::Remove(&path)) {
-            let error = error.into_status();
-            tracing::warn!(path = %path.display(), %error, "firewall assignment file not removed");
-        }
+        let Err(error) = self.durable(FileOp::Remove(&path)) else {
+            return true;
+        };
+        let error = error.into_status();
+        tracing::warn!(path = %path.display(), %error, "firewall assignment file not removed");
+        false
     }
 
     /// Runs one write or removal, durably.
@@ -540,7 +547,19 @@ fn load_sidecars(
             },
         ))
     });
-    let fallback = fallback.filter(|f| current.map(|c| c.generation) == Some(f.generation));
+    let fallback = fallback.and_then(|f| {
+        let current = current?;
+        if f.generation == current.generation {
+            return Some(f);
+        }
+        // A newer generation's whose record never landed, which carried an
+        // undecided record's own fallback forward.
+        let carried = f.generation > current.generation && f.previous.as_deref() != Some(current);
+        carried.then_some(Fallback {
+            generation: current.generation,
+            previous: f.previous,
+        })
+    });
     let refusal = read_sidecar(&sibling(path, REFUSED), |bytes| {
         let file: RefusalFile = serde_json::from_slice(bytes)?;
         Ok((
@@ -553,7 +572,15 @@ fn load_sidecars(
             },
         ))
     });
-    let refusal = refusal.filter(|r| current.is_none_or(|c| c.node_id == r.node_id));
+    // One no newer than the record holds only while the record is undecided.
+    let refusal = refusal.filter(|r| {
+        current.is_none_or(|c| {
+            let undecided = fallback
+                .as_ref()
+                .is_some_and(|f| f.generation == c.generation);
+            c.node_id == r.node_id && (r.generation > c.generation || undecided)
+        })
+    });
     (fallback.map(Arc::new), refusal.map(Arc::new))
 }
 
