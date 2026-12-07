@@ -89,15 +89,21 @@ pub(super) async fn set_timeout(
         ));
     }
     let current_policy = sandbox.auto_lifecycle.clone().normalized();
-    let (Some(config), [stage]) = (
+    let (Some(config), Some(stage)) = (
         crate::e2b::lifecycle_config_from_policy(&current_policy),
-        current_policy.stages.as_slice(),
+        current_policy.stages.first(),
     ) else {
         return Err(PublicApiError::failed_precondition(
             "unsupported idle timeout policy",
         ));
     };
-    if crate::e2b::access_idle_policy(stage.at, config.auto_pause, config.auto_resume).normalized()
+    if crate::e2b::access_idle_policy_with_delete(
+        stage.at,
+        config.auto_pause,
+        config.auto_resume,
+        config.delete_after_secs,
+    )
+    .normalized()
         != current_policy
     {
         return Err(PublicApiError::failed_precondition(

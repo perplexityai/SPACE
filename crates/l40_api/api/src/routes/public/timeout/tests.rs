@@ -550,6 +550,34 @@ async fn dormant_timeout_persists_without_waking_and_caches_retries() -> TestDbR
 }
 
 #[tokio::test]
+async fn timeout_keeps_trailing_delete_stage() -> TestDbResult<()> {
+    let db = pg_test_db().await?;
+    let app = app(&db.pool).await?;
+    let policy = crate::e2b::access_idle_policy_with_delete(900, true, true, Some(3_600));
+    let id = seed(&db.pool, "suspended", &policy, None).await?;
+    let (_, public) = send(&app, "GET", id, None, json!(null)).await?;
+    assert_eq!(public["idle_timeout"], "900s");
+    assert_eq!(public["idle_action"], "suspend");
+    let (status, response) = send(
+        &app,
+        "POST",
+        id,
+        Some(&id.to_string()),
+        json!({"timeout":"90s"}),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    let (_, public) = send(&app, "GET", id, None, json!(null)).await?;
+    assert_eq!(public["idle_timeout"], "90s");
+    assert_eq!(public["idle_action"], "suspend");
+    assert_eq!(
+        stored_policy(&db.pool, id).await?,
+        crate::e2b::access_idle_policy_with_delete(90, true, true, Some(3_600)).normalized()
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn running_timeout_restarts_clock_without_using_stale_publication() -> TestDbResult<()> {
     if !crate::test_support::enter_sim_worker_process() {
         return Ok(());

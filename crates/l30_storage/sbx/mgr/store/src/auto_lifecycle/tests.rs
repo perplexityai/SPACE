@@ -773,3 +773,38 @@ fn connect_floor_survives_activity_without_changing_policy_or_other_clocks() {
     super::extend_access_deadline(&mut reset, &policy, 1000).unwrap();
     assert_eq!(compute_next_auto_event(&policy, &reset), Some(1000));
 }
+
+#[test]
+fn connect_floor_extends_suspend_and_keeps_trailing_delete_stage() {
+    let mut policy = sample_policy();
+    policy.stages[0].action = AutoLifecycleIdleAction::Suspend;
+    policy.stages[1].action = AutoLifecycleIdleAction::Delete;
+    let mut state = initial_runtime_state(&policy, 100);
+    assert!(super::extend_access_deadline(&mut state, &policy, 800).unwrap());
+    assert_eq!(compute_next_auto_event(&policy, &state), Some(800));
+    let suspend = due_stage(&policy, &state, 800).unwrap();
+    assert_eq!(
+        (suspend.2, suspend.3),
+        (AutoLifecycleIdleAction::Suspend, 800)
+    );
+    let delete = due_stage(&policy, &state, 1000).unwrap();
+    assert_eq!(
+        (delete.2, delete.3),
+        (AutoLifecycleIdleAction::Delete, 1000)
+    );
+    // A floor at the delete window keeps the Suspend first.
+    assert!(super::extend_access_deadline(&mut state, &policy, 1000).unwrap());
+    let suspend = due_stage(&policy, &state, 1000).unwrap();
+    assert_eq!(
+        (suspend.2, suspend.3),
+        (AutoLifecycleIdleAction::Suspend, 1000)
+    );
+    let delete = due_stage(&policy, &state, 1001).unwrap();
+    assert_eq!(
+        (delete.2, delete.3),
+        (AutoLifecycleIdleAction::Delete, 1001)
+    );
+
+    policy.stages[0].action = AutoLifecycleIdleAction::Pause;
+    super::extend_access_deadline(&mut state, &policy, 1000).unwrap_err();
+}
