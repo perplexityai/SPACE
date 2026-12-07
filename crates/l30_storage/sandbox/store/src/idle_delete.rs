@@ -43,10 +43,12 @@ struct CandidateRow {
     auto_lifecycle_json: sqlx::types::Json<AutoLifecyclePolicy>,
 }
 
-/// Read up to `limit` `suspended` sandboxes managed by `managed_by` after `cursor`.
+/// Read up to `limit` `suspended` sandboxes managed by `managed_by` after `cursor`
+/// whose auto-lifecycle policy has a delete stage.
 ///
-/// Reads through `idx_sandboxes_lifecycle_changed_at (lifecycle, lifecycle_changed_at)`
-/// and breaks ties by `id`.
+/// Sandboxes without a delete stage can never be due, so they are skipped. Reads
+/// through `idx_sandboxes_lifecycle_delete_stage_changed_at`, whose key repeats
+/// the containment test with the same literal so the planner matches it.
 pub async fn candidates_page(
     executor: impl Executor<'_>,
     managed_by: SubstrateKind,
@@ -54,7 +56,7 @@ pub async fn candidates_page(
     limit: u32,
 ) -> Result<Vec<SuspendedIdleDeleteCandidate>, DbError> {
     let rows: Vec<CandidateRow> = sqlx::query_as(sql!(
-        "SELECT id,
+        r#"SELECT id,
                 org_id,
                 lifecycle_changed_at,
                 GREATEST(0, FLOOR(EXTRACT(EPOCH FROM NOW() - lifecycle_changed_at)))::BIGINT
@@ -63,9 +65,10 @@ pub async fn candidates_page(
            FROM sandboxes
           WHERE lifecycle = $1
             AND managed_by = $2
+            AND auto_lifecycle_json @> '{"stages":[{"action":"delete"}]}'
             AND (lifecycle_changed_at, id) > ($3, $4)
           ORDER BY lifecycle_changed_at ASC, id ASC
-          LIMIT $5"
+          LIMIT $5"#
     ))
     .bind(SandboxLifecycle::Suspended.as_str())
     .bind(managed_by)
@@ -86,3 +89,6 @@ pub async fn candidates_page(
         })
         .collect())
 }
+
+#[cfg(test)]
+mod tests;
