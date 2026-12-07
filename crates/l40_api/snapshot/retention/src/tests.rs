@@ -1558,15 +1558,32 @@ mod postgres {
             return Ok(());
         }
         let delay = super::benchmark_backend_delay();
+        // Match the production `max_concurrent_deletes` concurrency (8) with a
+        // matching pool so the 2,000 per-candidate claim/finalize transactions
+        // per tick do not serialize over a single connection.
+        let concurrency = std::num::NonZeroU32::new(8).expect("non-zero benchmark concurrency");
         for (keep_n, sparse, min_age) in [
             (5, true, None),
             (1, false, Some(std::time::Duration::from_secs(604_800))),
         ] {
-            let Some(db) = try_pg_test_db().await? else {
+            let Some(db) =
+                pplx_space_db_test_fixtures::try_pg_test_db_with_max_connections(concurrency.get())
+                    .await?
+            else {
                 return Ok(());
             };
             let pool = &db.pool;
             let histories = if sparse { 100_000 } else { 1_000 };
+            // Seed the fixture under `session_replication_role = replica` to
+            // skip per-row FK trigger lookups (~410k checks in the 100k case).
+            // Every referenced user, org, sandbox, and snapshot already exists
+            // or is inserted earlier in this transaction, none of the three
+            // tables have INSERT triggers, and `SET LOCAL` resets to `origin`
+            // on commit before ANALYZE and `reconciler.tick()` run.
+            let mut bulk = pool.begin().await?;
+            sqlx::query(sql!("SET LOCAL session_replication_role = replica"))
+                .execute(&mut *bulk)
+                .await?;
             sqlx::query(sql!(
                 "INSERT INTO sandboxes(id,user_id,org_id,network_policy_generation)
                  SELECT ('10000000-0000-7000-8000-' || lpad(to_hex(g),12,'0'))::uuid,
@@ -1575,7 +1592,7 @@ mod postgres {
             .bind(SEEDED_USER_ID)
             .bind(SEEDED_ORG_ID)
             .bind(histories)
-            .execute(pool)
+            .execute(&mut *bulk)
             .await?;
             sqlx::query(sql!(
                 "INSERT INTO snapshots(id,sandbox_id,type,state,timestamp)
@@ -1585,35 +1602,37 @@ mod postgres {
                    FROM generate_series(1,$1::int) g"
             ))
             .bind(histories)
-            .execute(pool)
+            .execute(&mut *bulk)
             .await?;
             sqlx::query(sql!(
                 "INSERT INTO snapshots(id,sandbox_id,type,state,timestamp)
                  SELECT space_uuid_v7(),
                         ('10000000-0000-7000-8000-' || lpad(to_hex(g),12,'0'))::uuid,
                         'full','ready',NOW()-INTERVAL '1 day'
-                   FROM generate_series(1,$1::int) g CROSS JOIN generate_series(1,$2::int) k
-                  WHERE g % $3::int = 0"
+                   FROM generate_series($3::int,$1::int,$3::int) g
+                        CROSS JOIN generate_series(1,$2::int) k"
             ))
             .bind(histories)
             .bind(keep_n)
             .bind(if sparse { 100 } else { 1 })
-            .execute(pool)
+            .execute(&mut *bulk)
             .await?;
-            // Explicit ids: the column default is the PL/pgSQL
-            // `space_uuid_v7()`, which costs about 8x a `gen_random_uuid()`
-            // call and is paid 105,000 times here. Location ids are never
-            // ordered on — discovery joins them by `snapshot_id` and the
-            // unique constraint keeps the join one-to-one — so the id
+            // Explicit monotonic ids: the column default is the PL/pgSQL
+            // `space_uuid_v7()` (expensive across 105,000 rows), and random
+            // UUIDs cause B-tree page splits on the primary key. Location ids
+            // are never ordered on — discovery joins them by `snapshot_id` and
+            // the unique constraint keeps the join one-to-one — so the id
             // generator is free to change. The snapshot ids above are not:
             // discovery pages by snapshot id, so their ordering relative to
             // the explicitly numbered rows is part of the fixture.
             sqlx::query(sql!(
                 "INSERT INTO snapshot_storage_locations(id,snapshot_id,storage_connection_string)
-                 SELECT gen_random_uuid(), id, 's3://test-bucket/snap/' || id FROM snapshots"
+                 SELECT ('30000000-0000-7000-8000-' || lpad(to_hex(row_number() OVER ()),12,'0'))::uuid,
+                        id, 's3://test-bucket/snap/' || id FROM snapshots"
             ))
-            .execute(pool)
+            .execute(&mut *bulk)
             .await?;
+            bulk.commit().await?;
             for query in [
                 "ANALYZE snapshots",
                 "ANALYZE sandboxes",
@@ -1630,6 +1649,7 @@ mod postgres {
             let mut policy = super::config(1_000);
             policy.keep_n = u32::try_from(keep_n)?;
             policy.min_age = min_age;
+            policy.max_concurrent_deletes = concurrency;
             let mut reconciler = super::Reconciler::new(
                 policy,
                 SnapshotRetentionDbStore::new(Db::from(pool.clone())),
@@ -1638,7 +1658,8 @@ mod postgres {
             let started = std::time::Instant::now();
             let report = reconciler.tick().await;
             println!(
-                "postgres=true sparse={sparse} keep_n={keep_n} ttl={min_age:?} candidate_cap=2000 delete_cap=1000 concurrency=1 backend_ms={} elapsed_ms={} pruned={} backend_calls={}",
+                "postgres=true sparse={sparse} keep_n={keep_n} ttl={min_age:?} candidate_cap=2000 delete_cap=1000 concurrency={} backend_ms={} elapsed_ms={} pruned={} backend_calls={}",
+                concurrency.get(),
                 delay.as_millis(),
                 started.elapsed().as_millis(),
                 report.pruned,
