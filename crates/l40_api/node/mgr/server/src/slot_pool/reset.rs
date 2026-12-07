@@ -263,7 +263,8 @@ pub(super) async fn lock_ready<'a>(
         let Ok(conn) = pool.db.lock() else {
             return Ok(None);
         };
-        if pool.ready_rules_wanted() == installed {
+        let wanted = pool.ready_rules_wanted();
+        if wanted == installed {
             return Ok(Some(conn));
         }
         drop(conn);
@@ -276,20 +277,21 @@ pub(super) async fn lock_ready<'a>(
             installer.install_ready_rules(slot_id, None)
         };
         let job = pool.task_tracker.spawn_blocking(install).await;
-        installed = tried(pool, slot_id, job)?;
+        installed = tried(slot_id, wanted, job)?;
     }
 }
 
-/// What an install task returned, or for one that panicked the generation
-/// wanted now, so the slot still goes Ready, as after a refused install.
+/// What an install task returned, or for one that panicked `wanted`, read
+/// before it started, so the slot still goes Ready on the generation tried,
+/// as after a refused install.
 pub(super) fn tried(
-    pool: &NetworkPool,
     slot_id: u32,
+    wanted: Option<u64>,
     job: Result<Result<Option<u64>, RulesNotStarted>, tokio::task::JoinError>,
 ) -> Result<Option<u64>, RulesNotStarted> {
     job.unwrap_or_else(|error| {
         tracing::warn!(slot_id, %error, "firewall rule install task failed");
-        Ok(pool.ready_rules_wanted())
+        Ok(wanted)
     })
 }
 

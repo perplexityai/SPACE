@@ -1193,7 +1193,8 @@ async fn install_validated(
 ) -> ReadyValidationUpdate {
     // With nothing wanted, as with sync off, the write's check catches a
     // ruleset accepted meanwhile; at shutdown, it skips the write if one is.
-    if pool.ready_rules_wanted().is_none() || pool.shutdown_token.is_cancelled() {
+    let wanted = pool.ready_rules_wanted();
+    if wanted.is_none() || pool.shutdown_token.is_cancelled() {
         return update;
     }
     if let ReadyValidationUpdate::Healthy {
@@ -1212,7 +1213,7 @@ async fn install_validated(
         };
         let job = pool.task_tracker.spawn_blocking(install).await;
         // Not started, the write is skipped and the next cycle revalidates.
-        *installed = tried(pool, slot_id, job).unwrap_or_else(|error| {
+        *installed = tried(slot_id, wanted, job).unwrap_or_else(|error| {
             tracing::warn!(slot_id, %error, "firewall rule install not started; slot revalidates next cycle");
             None
         });

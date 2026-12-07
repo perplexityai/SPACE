@@ -142,6 +142,49 @@ async fn a_refused_install_is_remembered_until_a_reset_verifies() {
     assert_eq!(census(&bound, 2, 12).await, [mismatched, ineligible()]);
 }
 
+// Catches a create or revalidation whose install job panics after a newer
+// ruleset is accepted mid-install taking it as the newer one's, so its slot
+// goes Ready on the older one.
+#[tokio::test]
+async fn a_panicked_install_counts_as_the_generation_it_tried() {
+    let verified = [SlotOutcome::Verified, ineligible()];
+    for revalidated in [false, true] {
+        let bound = bind_missing(Some(12)).await;
+        let pool = bound.service.pool.clone();
+        if revalidated {
+            degraded(&pool, 0);
+        }
+        // The install of 12 commits, then panics once 13 has passed.
+        let (enter, entered) = oneshot::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        hook(&bound.host.installed, move || {
+            let _ = enter.send(());
+            let _ = released.recv_timeout(BOUND);
+            panic!("injected install panic");
+        });
+        let making = tokio::spawn(async move {
+            if revalidated {
+                revalidate(&pool, recoverable(&pool)).await
+            } else {
+                create(&pool).await;
+                false
+            }
+        });
+        bounded(entered).await.unwrap();
+        sync_all(&bound.service, 13).await;
+        assert_eq!(passed(&bound.service, 13).await.unwrap(), []);
+        release.send(()).unwrap();
+        let retried = bounded(making).await.unwrap();
+        if revalidated {
+            assert!(retried, "skipped on 12");
+            assert_eq!(state(&bound, 0), SlotState::Missing);
+            let pool = &bound.service.pool;
+            assert!(!revalidate(pool, recoverable(pool)).await);
+        }
+        assert_eq!(census(&bound, 1, 13).await, verified, "{revalidated}");
+    }
+}
+
 // Catches a create, pooled reset or startup recovery that makes a slot ready
 // when its namespace couldn't be opened, so nft never ran and a pass that
 // already listed leaves it blank, or one that never retries it.
