@@ -191,6 +191,7 @@ struct ItemResponse {
     current_assignment: Option<AssignmentResponse>,
     assignment_changed_since_issue: Option<bool>,
     evidence: Option<EvidenceResponse>,
+    blocker: Option<&'static str>,
 }
 
 #[derive(Debug, Serialize)]
@@ -237,6 +238,7 @@ fn item_response(item: &RolloutItem) -> ItemResponse {
             age_seconds: evidence.age_seconds,
             within_report_window: evidence.within_report_window(),
         }),
+        blocker: item.blocker.map(store::Blocker::as_str),
     }
 }
 

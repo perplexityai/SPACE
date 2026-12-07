@@ -137,6 +137,8 @@ struct Item {
     attempts: u64,
     last_error: Option<String>,
     issued: Option<Issued>,
+    /// Absent from a server that predates it.
+    blocker: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -544,11 +546,19 @@ fn render_items(items: &[Item]) -> String {
     }
     let mut table = Table::new();
     table.load_style(UTF8_FULL_CONDENSED);
-    table.set_header(vec!["NODE", "PHASE", "ATTEMPTS", "ISSUED", "LAST ERROR"]);
+    table.set_header(vec![
+        "NODE",
+        "PHASE",
+        "BLOCKER",
+        "ATTEMPTS",
+        "ISSUED",
+        "LAST ERROR",
+    ]);
     for item in items {
         table.add_row(vec![
             item.node_id.to_string(),
             item.phase.clone(),
+            item.blocker.clone().unwrap_or_else(|| "-".to_string()),
             item.attempts.to_string(),
             opt_num(
                 item.issued

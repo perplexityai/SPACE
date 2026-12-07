@@ -126,6 +126,10 @@ another rollout is unfinished or while the server doesn't enable rollouts. A
 push answers with the rollout, its generation, the new revision and the change
 against the default by rule ID. A rollout starts with a canary on one node.
 Once `rollout show` says promotion is ready, `promote` moves it on to rolling.
+`rollout items` shows `node_offline` as a pending item's blocker while its
+node is offline: the controller doesn't lease it, so it holds the rollout open
+until the node returns, its registration is deleted before it's issued, or the
+rollout is aborted.
 
 `pause`, `resume`, `promote` and `abort` need `--reason`, which the audit log
 records, and `--if-generation` with the generation `rollout show` printed. A

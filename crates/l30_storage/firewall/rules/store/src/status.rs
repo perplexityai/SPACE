@@ -60,6 +60,14 @@ pub struct RolloutStatus {
     pub items: ItemCounts,
     /// Whether `to_revision_id` is the adopted default.
     pub adopted: bool,
+    /// When the rollout started or its header last changed (a phase change,
+    /// or a user it names deleted), or an item was last issued or reached
+    /// done or failed, whichever is latest. Leases, waits and charges aren't
+    /// progress. The admin API doesn't serve it.
+    pub last_progress_at: Timestamp,
+    /// Whole seconds since `last_progress_at` on the database clock, rounded
+    /// down; negative only if that clock stepped back.
+    pub progress_age_seconds: i64,
 }
 
 impl RolloutStatus {
@@ -107,6 +115,26 @@ pub struct RolloutItem {
     /// it answered: its age, not proof. A round issued before this item's
     /// issuance can't prove it.
     pub evidence: Option<Evidence>,
+    /// Why an unfinished rollout's pending item isn't leased, where that's
+    /// its node. `None` doesn't mean it will be: a pause, slots, the failure
+    /// hold, the canary pin and its check's schedule aren't named.
+    pub blocker: Option<Blocker>,
+}
+
+/// What keeps a pending item from being leased.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Blocker {
+    /// Its node isn't online as leasing judges it: unreachable, its status
+    /// stale, or no status at all.
+    NodeOffline,
+}
+
+impl Blocker {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NodeOffline => "node_offline",
+        }
+    }
 }
 
 impl RolloutItem {
@@ -182,6 +210,8 @@ struct StatusRow {
     failed: i64,
     /// Every item, so one in a phase the counts don't name is seen.
     targets: i64,
+    last_progress_at: OffsetDateTime,
+    progress_age_seconds: i64,
 }
 
 impl StatusRow {
@@ -225,6 +255,8 @@ impl StatusRow {
                 .map_err(DbError::from)?,
             items,
             adopted: self.adopted,
+            last_progress_at: timestamp(self.last_progress_at).map_err(DbError::from)?,
+            progress_age_seconds: self.progress_age_seconds,
         })
     }
 }
@@ -242,7 +274,10 @@ pub async fn read_rollout(
                 r.created_by_user_id, r.updated_at, r.updated_by_user_id, r.finished_at,
                 c.singleton IS NOT NULL AS controlled,
                 c.enrollment_default_revision_id IS NOT DISTINCT FROM r.to_revision_id AS adopted,
-                n.unissued, n.awaiting_proof, n.in_flight, n.done, n.failed, n.targets
+                n.unissued, n.awaiting_proof, n.in_flight, n.done, n.failed, n.targets,
+                p.at AS last_progress_at,
+                floor(extract(epoch FROM statement_timestamp() - p.at))::bigint
+                    AS progress_age_seconds
          FROM firewall_rules_rollouts r
          LEFT JOIN firewall_rules_control c ON c.singleton
          CROSS JOIN LATERAL (
@@ -252,10 +287,14 @@ pub async fn read_rollout(
                     count(*) FILTER (WHERE phase = $3) AS in_flight,
                     count(*) FILTER (WHERE phase = $4) AS done,
                     count(*) FILTER (WHERE phase = $5) AS failed,
-                    count(*) AS targets
+                    count(*) AS targets,
+                    -- Done and failed items are never updated again.
+                    greatest(max(issued_at), max(updated_at) FILTER (WHERE phase IN ($4, $5)))
+                        AS item_progress_at
              FROM firewall_rules_rollout_items
              WHERE rollout_id = r.id
          ) n
+         CROSS JOIN LATERAL (SELECT greatest(r.updated_at, n.item_progress_at) AS at) p
          WHERE r.id = $1"
     ))
     .bind(id)
@@ -284,7 +323,10 @@ pub async fn list_rollouts(
                 r.created_by_user_id, r.updated_at, r.updated_by_user_id, r.finished_at,
                 c.singleton IS NOT NULL AS controlled,
                 c.enrollment_default_revision_id IS NOT DISTINCT FROM r.to_revision_id AS adopted,
-                n.unissued, n.awaiting_proof, n.in_flight, n.done, n.failed, n.targets
+                n.unissued, n.awaiting_proof, n.in_flight, n.done, n.failed, n.targets,
+                p.at AS last_progress_at,
+                floor(extract(epoch FROM statement_timestamp() - p.at))::bigint
+                    AS progress_age_seconds
          FROM (SELECT id, to_revision_id, phase, reason, generation, created_at,
                       created_by_user_id, updated_at, updated_by_user_id, finished_at
                FROM firewall_rules_rollouts
@@ -300,10 +342,14 @@ pub async fn list_rollouts(
                     count(*) FILTER (WHERE phase = $5) AS in_flight,
                     count(*) FILTER (WHERE phase = $6) AS done,
                     count(*) FILTER (WHERE phase = $7) AS failed,
-                    count(*) AS targets
+                    count(*) AS targets,
+                    -- Done and failed items are never updated again.
+                    greatest(max(issued_at), max(updated_at) FILTER (WHERE phase IN ($6, $7)))
+                        AS item_progress_at
              FROM firewall_rules_rollout_items
              WHERE rollout_id = r.id
          ) n
+         CROSS JOIN LATERAL (SELECT greatest(r.updated_at, n.item_progress_at) AS at) p
          ORDER BY r.id DESC"
     ))
     .bind(unfinished_only)
@@ -344,6 +390,7 @@ struct ItemRow {
     accepted_round: Option<i64>,
     accepted_round_issued_at: Option<OffsetDateTime>,
     age_seconds: Option<i64>,
+    offline: Option<bool>,
 }
 
 impl ItemRow {
@@ -397,6 +444,7 @@ impl ItemRow {
             updated_at: timestamp(updated_at)?,
             current_assignment,
             evidence,
+            blocker: (self.offline == Some(true)).then_some(Blocker::NodeOffline),
         })
     }
 }
@@ -418,7 +466,7 @@ pub async fn list_rollout_items(
                 page.issued_assignment_generation, page.issued_at, page.next_check_at,
                 page.lease_expires_at, page.updated_at, page.assignment_generation,
                 page.revision_id, page.accepted_round, page.accepted_round_issued_at,
-                page.age_seconds
+                page.age_seconds, page.offline
          FROM firewall_rules_rollouts r
          LEFT JOIN LATERAL (
              SELECT i.node_id, i.phase, i.attempts, i.last_error,
@@ -427,10 +475,15 @@ pub async fn list_rollout_items(
                     a.assignment_generation, a.revision_id,
                     o.accepted_round, o.accepted_round_issued_at,
                     floor(extract(epoch FROM statement_timestamp() - o.accepted_round_issued_at))
-                        ::bigint AS age_seconds
+                        ::bigint AS age_seconds,
+                    -- Leasing's online test, for an unfinished rollout's pending item.
+                    r.finished_at IS NULL AND i.phase = $5
+                        AND NOT coalesce(nss.reachable AND nss.stale_after > statement_timestamp(),
+                                         false) AS offline
              FROM firewall_rules_rollout_items i
              LEFT JOIN firewall_rules_node_assignments a ON a.node_id = i.node_id
              LEFT JOIN firewall_rules_node_observations o ON o.node_id = i.node_id
+             LEFT JOIN node_status_snapshots nss ON nss.node_id = i.node_id
              WHERE i.rollout_id = r.id
                AND ($2::text IS NULL OR i.phase = $2)
                AND ($3::uuid IS NULL OR i.node_id > $3)
@@ -444,6 +497,7 @@ pub async fn list_rollout_items(
     .bind(phase.map(ItemPhase::as_str))
     .bind(after)
     .bind(i64::from(limit.get()) + 1)
+    .bind(ItemPhase::Pending.as_str())
     .fetch_all(executor.into_sqlx())
     .await
     .map_err(DbError::from)?;

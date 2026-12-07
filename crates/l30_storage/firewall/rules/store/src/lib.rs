@@ -96,7 +96,7 @@ pub use start::{
     StartedRollout, start_rollback, start_rollout, valid_reason,
 };
 pub use status::{
-    CurrentAssignment, Evidence, Issued, ItemCounts, ItemPage, RolloutItem, RolloutPage,
+    Blocker, CurrentAssignment, Evidence, Issued, ItemCounts, ItemPage, RolloutItem, RolloutPage,
     RolloutStatus, list_rollout_items, list_rollouts, read_rollout,
 };
 

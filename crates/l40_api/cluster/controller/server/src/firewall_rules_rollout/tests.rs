@@ -11,6 +11,7 @@ use pplx_space_firewall_rules_store::{
     Acceptance, Census, Failure, PendingRound, RevisionId, SlotEvidence, SlotOutcome, Stamp,
     accept_report, list_rollouts, rollout_phase,
 };
+use pplx_space_metrics_emit::test_capture::{CapturedValue, capture_values_guard};
 use pplx_space_node_status_store::test_support::{SnapshotSeed, upsert_snapshot};
 use pplx_space_node_test_fixtures::insert_ready_worker_node;
 use pplx_space_postgres_pool::Db;
@@ -442,6 +443,7 @@ async fn the_loop_runs_only_when_configured_and_stops_on_shutdown() -> TestResul
         ..CONFIG
     };
     let shutdown = CancellationToken::new();
+    let values = capture_values_guard();
     let on = tokio::spawn(run(Some(hourly), db.pool.clone(), shutdown.clone()));
     let deadline = tokio::time::Instant::now() + WAIT;
     while snapshot(&db.pool).await?.assignments.is_empty() {
@@ -454,6 +456,102 @@ async fn the_loop_runs_only_when_configured_and_stops_on_shutdown() -> TestResul
     }
     shutdown.cancel();
     tokio::time::timeout(WAIT, on).await??;
+    // Reported before the tick issued.
+    assert!(
+        gauges(&values.finish()).contains(&("firewall_rules.rollout.items", "phase:unissued", 1.0)),
+        "the loop didn't report"
+    );
+    Ok(())
+}
+
+/// Each gauge as name, tag and value.
+fn gauges(values: &[CapturedValue]) -> Vec<(&str, &str, f64)> {
+    values
+        .iter()
+        .map(|value| {
+            let [tag] = &value.tags[..] else {
+                panic!("one tag expected: {value:?}");
+            };
+            (value.name.as_str(), tag.as_str(), value.value)
+        })
+        .collect()
+}
+
+/// Catches a phase left unreported, which leaves a stale series once the
+/// rollout moves on, the age reported under another phase, a finished
+/// rollout reported as unfinished, and nothing reported when none is.
+#[tokio::test(flavor = "current_thread")]
+async fn the_report_names_every_phase_and_the_unfinished_rollouts_age() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    let reported = async || {
+        let values = capture_values_guard();
+        report(pool).await;
+        let values = values.finish();
+        gauges(&values)
+            .into_iter()
+            .map(|(name, tag, value)| (name.to_owned(), tag.to_owned(), value))
+            .collect::<Vec<_>>()
+    };
+    let expected = |items: [f64; 5], ages: [f64; 3]| {
+        let items = ["unissued", "awaiting_proof", "in_flight", "done", "failed"]
+            .into_iter()
+            .zip(items)
+            .map(|(phase, count)| ("firewall_rules.rollout.items", phase, count));
+        let ages = ["canary", "rolling", "paused"]
+            .into_iter()
+            .zip(ages)
+            .map(|(phase, age)| ("firewall_rules.rollout.progress_age_seconds", phase, age));
+        items
+            .chain(ages)
+            .map(|(name, phase, value)| (name.to_owned(), format!("phase:{phase}"), value))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(reported().await, expected([0.0; 5], [0.0; 3]));
+
+    let (finished, _) = targets(pool, "completed", 1).await?;
+    // Inserted aged, which an update's trigger would restamp.
+    let aged = async |phase: &str, hours: i32| -> TestResult<RolloutId> {
+        let rollout = RolloutId(Uuid::now_v7());
+        sqlx::query(sql!(
+            "INSERT INTO firewall_rules_rollouts (
+                 id, to_revision_id, phase, unfinished_slot, reason, created_at, updated_at
+             )
+             SELECT $1, to_revision_id, $3, 1, 'test', now() - make_interval(hours => $4),
+                    now() - make_interval(hours => $4)
+             FROM firewall_rules_rollouts WHERE id = $2"
+        ))
+        .bind(rollout)
+        .bind(finished)
+        .bind(phase)
+        .bind(hours)
+        .execute(pool)
+        .await?;
+        Ok(rollout)
+    };
+    let age_under = |reported: &[(String, String, f64)], phase: &str| {
+        reported
+            .iter()
+            .find(|(name, tag, _)| {
+                name.ends_with("age_seconds") && *tag == format!("phase:{phase}")
+            })
+            .map_or(0.0, |(_, _, age)| *age)
+    };
+    let rolling = aged("rolling", 1).await?;
+    save_targets(pool, rolling, &[NodeId::new(), NodeId::new()]).await?;
+    let got = reported().await;
+    let age = age_under(&got, "rolling");
+    assert!((3600.0..=3601.0).contains(&age), "{got:?}");
+    assert_eq!(got, expected([2.0, 0.0, 0.0, 0.0, 0.0], [0.0, age, 0.0]));
+
+    set_phase(pool, rolling, "aborted").await?;
+    aged("paused", 2).await?;
+    let got = reported().await;
+    let age = age_under(&got, "paused");
+    assert!((7200.0..=7201.0).contains(&age), "{got:?}");
+    assert_eq!(got, expected([0.0; 5], [0.0, 0.0, age]));
     Ok(())
 }
 

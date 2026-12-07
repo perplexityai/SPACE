@@ -58,7 +58,7 @@ pub(crate) async fn adopt(pool: &PgPool, version: i64, rules: &str) -> TestResul
 
 /// Rewrite `node`'s snapshot: `reachable`, going stale `stale_in_secs` from
 /// now (negative is already stale).
-async fn set_status(
+pub(crate) async fn set_status(
     pool: &PgPool,
     node: NodeId,
     reachable: bool,

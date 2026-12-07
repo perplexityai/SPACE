@@ -298,7 +298,8 @@ struct PageQuery {
 
 /// Catches newest-first rollout pages refused as a cursor that went
 /// backwards, node-order item pages refused the other way, a repeated or
-/// rising cursor followed, a lost filter, and a column out of place.
+/// rising cursor followed, a lost filter, a column out of place, and an item
+/// blocker dropped or required of an older server.
 #[tokio::test]
 async fn list_and_items_follow_every_page() {
     let app = Router::new()
@@ -324,7 +325,12 @@ async fn list_and_items_follow_every_page() {
                 Json(match (query.phase.as_deref(), query.after.as_deref()) {
                     (Some("in_flight"), None) => json!({"items": [], "next_after": null}),
                     (None, None) => json!({"items": [item_json(N1)], "next_after": N1}),
-                    (None, Some(N1)) => json!({"items": [item_json(N2)], "next_after": N2}),
+                    (None, Some(N1)) => {
+                        let mut offline = item_json(N2);
+                        offline["phase"] = json!("pending");
+                        offline["blocker"] = json!("node_offline");
+                        json!({"items": [offline], "next_after": N2})
+                    }
                     (None, Some(N2)) => json!({"items": [item_json(N3)], "next_after": null}),
                     other => panic!("unexpected query {other:?}"),
                 })
@@ -375,9 +381,21 @@ async fn list_and_items_follow_every_page() {
             .await
             .unwrap();
         assert!(rendered.contains(N2) && rendered.contains(N3), "{rendered}");
+        // N1 has no blocker field, as an older server sends.
         assert_eq!(
             row(&rendered, N1),
-            [N1, "failed", "3", "4242", "proof timed out"]
+            [N1, "failed", "-", "3", "4242", "proof timed out"]
+        );
+        assert_eq!(
+            row(&rendered, N2),
+            [
+                N2,
+                "pending",
+                "node_offline",
+                "3",
+                "4242",
+                "proof timed out"
+            ]
         );
         let raw = client
             .firewall_command(firewall(&["rollout", "items", R3, "--json"]))

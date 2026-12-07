@@ -14,8 +14,10 @@
 //! check passes, so issuance stops while checks stall, for whatever reason:
 //! the operator sees `awaiting_proof` hold while `unissued` stops falling, and
 //! pauses or aborts. A node that never comes back holds its slot until the
-//! rollout is aborted: its check is never leased, so never failed. One whose
-//! `nodes` row is deleted before it's issued no longer holds completion.
+//! rollout is aborted: its check is never leased, so never failed. Its item
+//! lists the `node_offline` blocker, and the rollout's progress age, reported
+//! before every tick ([`report`]), keeps growing. One whose `nodes` row is
+//! deleted before it's issued no longer holds completion.
 //!
 //! The gate: while any item is failed, rolling leases only due checks
 //! ([`lease_checks`]), and once a check fails, the tick releases the first
@@ -45,6 +47,7 @@
 //! API's abort queues as well, for nodes this loop issued to, and the control
 //! plane must be disposable.
 
+use std::num::NonZeroU32;
 use std::time::Duration;
 
 use pplx_space_accounts::NodeId;
@@ -55,14 +58,16 @@ use pplx_space_firewall_rules_store::{
     Check, CheckPolicy, Completion, HeaderPhase, Issuance, LeasedTarget, MoveWakeup, OpenRefusal,
     RecheckWakeup, Refusal, Requeue, RolloutId, Unproven, Wait, Wakeup, Work, all_targets_done,
     check_target, complete_rollout, fail_target, issue_and_release, issue_canary_and_release,
-    lease_checks, lease_first_canary, lease_targets, redrive_expired, requeue, rollout_has_failed,
-    unfinished_rollout,
+    lease_checks, lease_first_canary, lease_targets, list_rollouts, redrive_expired, requeue,
+    rollout_has_failed, rollout_phase, unfinished_rollout,
 };
 use pplx_space_postgres_pool::{DbError, Executor};
 use pplx_space_state_reconciliation::ReconcileReason;
 use sqlx::pool::PoolConnection;
 use sqlx::{PgConnection, PgPool};
 use tokio_util::sync::CancellationToken;
+
+use crate::metrics::firewall_rules as metrics;
 
 pub(crate) mod settings;
 #[cfg(test)]
@@ -430,6 +435,44 @@ const fn round(step: &Step) -> Option<u64> {
     }
 }
 
+/// Report the unfinished rollout's item counts and progress age, as the
+/// metrics module says. A failed read reports nothing.
+pub(crate) async fn report(pool: &PgPool) {
+    let unfinished = match list_rollouts(pool, true, None, NonZeroU32::MIN).await {
+        Ok(page) => page.rollouts.into_iter().next(),
+        Err(error) => {
+            tracing::warn!(%error, "reading the firewall rules rollout's progress failed");
+            return;
+        }
+    };
+    let items = unfinished
+        .as_ref()
+        .map(|status| status.items)
+        .unwrap_or_default();
+    for (phase, count) in [
+        ("unissued", items.unissued),
+        ("awaiting_proof", items.awaiting_proof),
+        ("in_flight", items.in_flight),
+        ("done", items.done),
+        ("failed", items.failed),
+    ] {
+        metrics::rollout_items(phase, count);
+    }
+    for phase in [
+        HeaderPhase::Canary,
+        HeaderPhase::Rolling,
+        HeaderPhase::Paused,
+    ] {
+        let age = unfinished
+            .as_ref()
+            .filter(|status| status.phase == phase)
+            .map_or(0, |status| {
+                u64::try_from(status.progress_age_seconds).unwrap_or(0)
+            });
+        metrics::rollout_progress_age(rollout_phase(phase), age);
+    }
+}
+
 /// Tick under `config` until `shutdown`. With no config, wait for shutdown
 /// without touching the database. Leader-only: `run_reconcilers` starts it
 /// once elected (or on the single replica election skips) and stops it with
@@ -448,6 +491,12 @@ pub(crate) async fn run(config: Option<Config>, pool: PgPool, shutdown: Cancella
             biased;
             () = shutdown.cancelled() => return,
             _ = interval.tick() => {}
+        }
+        // The rollout as the last tick left it.
+        tokio::select! {
+            biased;
+            () = shutdown.cancelled() => return,
+            () = report(&pool) => {}
         }
         // Raced against shutdown: a dropped transaction rolls back, and the
         // tick's remaining leases lapse.

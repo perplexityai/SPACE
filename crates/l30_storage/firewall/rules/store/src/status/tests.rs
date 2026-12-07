@@ -7,7 +7,9 @@ use uuid::Uuid;
 
 use super::*;
 use crate::Unproven;
-use crate::tests::{rollout, save_targets, set_phase, wait_for_lock_waiters};
+use crate::tests::{
+    online_nodes, rollout, save_targets, set_phase, set_status, wait_for_lock_waiters,
+};
 
 fn limit(n: u32) -> NonZeroU32 {
     NonZeroU32::new(n).expect("a page holds at least one")
@@ -357,5 +359,130 @@ async fn a_view_is_one_snapshot() -> TestResult {
     let after = read_rollout(pool, rollout).await?;
     assert_ne!(before, after);
     assert!(read == before || read == after, "{read:?}");
+    Ok(())
+}
+
+/// Catches progress read from any item update (a lease, wait or charge bumps
+/// `updated_at`), a term dropped from either read (the header's change, an
+/// issuance, a done or a failed item), or its age taken the wrong way round.
+#[tokio::test(flavor = "current_thread")]
+async fn progress_is_the_latest_header_change_issuance_or_outcome() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    // Inserted rather than updated, which the triggers would restamp.
+    let rollout = RolloutId(Uuid::now_v7());
+    sqlx::query(sql!(
+        "WITH revision AS (
+             INSERT INTO firewall_rules_revisions (id, ruleset_format_version, ruleset)
+             VALUES (gen_random_uuid(), 1, '[]'::jsonb)
+             RETURNING id)
+         INSERT INTO firewall_rules_rollouts (
+             id, to_revision_id, phase, unfinished_slot, reason, created_at, updated_at
+         )
+         SELECT $1, id, 'rolling', 1, 'test', now() - interval '5 hours',
+                now() - interval '5 hours'
+         FROM revision"
+    ))
+    .bind(rollout)
+    .execute(pool)
+    .await?;
+    let item = async |phase: &str, issued_hours: Option<i32>, updated_hours: i32| {
+        sqlx::query(sql!(
+            "INSERT INTO firewall_rules_rollout_items (
+                 rollout_id, node_id, phase, issued_assignment_generation, issued_at, updated_at
+             )
+             VALUES ($1, gen_random_uuid(), $2, CASE WHEN $3::int IS NOT NULL THEN 1 END,
+                     now() - make_interval(hours => $3), now() - make_interval(hours => $4))"
+        ))
+        .bind(rollout)
+        .bind(phase)
+        .bind(issued_hours)
+        .bind(updated_hours)
+        .execute(pool)
+        .await
+    };
+    let ages = async || -> TestResult<[i64; 2]> {
+        let read = read_rollout(pool, rollout).await?.ok_or("no rollout")?;
+        let listed = list_rollouts(pool, true, None, limit(1)).await?.rollouts;
+        let [listed] = &listed[..] else {
+            return Err("not listed".into());
+        };
+        assert_eq!(read.last_progress_at, listed.last_progress_at);
+        Ok([read.progress_age_seconds, listed.progress_age_seconds])
+    };
+    let within = |ages: [i64; 2], hours: i64| {
+        let floor = hours * 3600;
+        assert!(
+            ages.iter().all(|age| (floor..=floor + 1).contains(age)),
+            "{ages:?} not {hours} hours"
+        );
+    };
+
+    // Leased just now, which isn't progress: the header's start is.
+    item("pending", None, 0).await?;
+    within(ages().await?, 5);
+    item("pending", Some(4), 0).await?;
+    within(ages().await?, 4);
+    item("done", Some(4), 3).await?;
+    within(ages().await?, 3);
+    item("failed", Some(4), 2).await?;
+    within(ages().await?, 2);
+    set_phase(pool, rollout, "paused").await?;
+    within(ages().await?, 0);
+    Ok(())
+}
+
+/// Catches a blocker named by another test than leasing's (unreachable,
+/// stale, or no status at all), and one named on an item that isn't pending
+/// or of a finished rollout.
+#[tokio::test(flavor = "current_thread")]
+async fn a_pending_item_whose_node_is_offline_names_it() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    let rollout = rollout(pool, "rolling").await?;
+    let nodes = online_nodes(pool, 6).await?;
+    let [online, unreachable, stale, in_flight, done, failed] = nodes[..] else {
+        unreachable!()
+    };
+    let unknown = NodeId::new();
+    save_targets(pool, rollout, &[nodes.as_slice(), &[unknown]].concat()).await?;
+    set_item(pool, rollout, unreachable, "pending", Some(1), None).await?;
+    set_item(pool, rollout, in_flight, "in_flight", None, None).await?;
+    set_item(pool, rollout, done, "done", Some(1), None).await?;
+    set_item(pool, rollout, failed, "failed", Some(1), None).await?;
+    for node in [unreachable, in_flight, done, failed] {
+        set_status(pool, node, false, 60.0).await?;
+    }
+    set_status(pool, stale, true, -1.0).await?;
+
+    let blockers: Vec<_> = items(pool, rollout)
+        .await?
+        .into_iter()
+        .map(|item| (item.node_id, item.blocker))
+        .collect();
+    let offline = Some(Blocker::NodeOffline);
+    let mut expected = vec![
+        (online, None),
+        (unreachable, offline),
+        (stale, offline),
+        (in_flight, None),
+        (done, None),
+        (failed, None),
+        (unknown, offline),
+    ];
+    expected.sort_by_key(|(node, _)| node.as_uuid());
+    assert_eq!(blockers, expected);
+
+    set_phase(pool, rollout, "aborted").await?;
+    let blockers: Vec<_> = items(pool, rollout)
+        .await?
+        .into_iter()
+        .filter_map(|item| item.blocker)
+        .collect();
+    assert_eq!(blockers, []);
     Ok(())
 }
