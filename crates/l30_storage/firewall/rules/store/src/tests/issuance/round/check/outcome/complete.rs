@@ -1,8 +1,12 @@
 //! Completing a rollout against real Postgres, its targets proven through the
 //! outcome tests' real path.
 
+use std::sync::Arc;
+
 use pplx_space_db_test_fixtures::SEED_USER_ID;
+use pplx_space_node_model::SubstrateKind;
 use pplx_space_rollout_queue::HeaderPhase;
+use tokio::sync::Barrier;
 use tokio::task::JoinHandle;
 
 use super::*;
@@ -58,8 +62,16 @@ async fn rollout_with(
 }
 
 async fn completion(pool: &PgPool, rollout: RolloutId) -> Result<Completion, StoredStateError> {
+    completion_with(pool, rollout, &mut Queue::Wake).await
+}
+
+async fn completion_with(
+    pool: &PgPool,
+    rollout: RolloutId,
+    wakeup: &mut impl MoveWakeup,
+) -> Result<Completion, StoredStateError> {
     let mut conn = pool.acquire().await.map_err(DbError::from)?;
-    complete_rollout(&mut conn, rollout).await
+    complete_rollout(&mut conn, rollout, wakeup).await
 }
 
 fn spawn_completion(
@@ -68,6 +80,39 @@ fn spawn_completion(
 ) -> JoinHandle<Result<Completion, StoredStateError>> {
     let pool = pool.clone();
     tokio::spawn(async move { completion(&pool, rollout).await })
+}
+
+/// `node`'s assignment and its trigger's generation.
+async fn moved(pool: &PgPool, node: NodeId) -> TestResult<(Option<(i64, Uuid)>, Option<i64>)> {
+    let assignment = sqlx::query_as(sql!(
+        "SELECT assignment_generation, revision_id
+         FROM firewall_rules_node_assignments WHERE node_id = $1"
+    ))
+    .bind(node)
+    .fetch_optional(pool)
+    .await?;
+    let trigger = sqlx::query_scalar(sql!(
+        "SELECT generation FROM node_reconcile_triggers WHERE node_id = $1"
+    ))
+    .bind(node)
+    .fetch_optional(pool)
+    .await?;
+    Ok((assignment, trigger))
+}
+
+/// The real wakeup, met twice at its barrier before it queues: the
+/// completion holds its locks in between.
+struct Paused(Arc<Barrier>);
+
+impl MoveWakeup for Paused {
+    async fn wake_all<C>(&mut self, tx: &mut C, nodes: &[NodeId]) -> Result<u64, DbError>
+    where
+        for<'a> &'a mut C: Executor<'a>,
+    {
+        self.0.wait().await;
+        self.0.wait().await;
+        Queue::Wake.wake_all(tx, nodes).await
+    }
 }
 
 async fn adopted(pool: &PgPool) -> TestResult<Option<RevisionId>> {
@@ -183,6 +228,10 @@ async fn completion_adopts_the_revision_and_finishes_the_rollout() -> TestResult
         );
         assert_eq!(snapshot(&db.pool).await?, completed);
         previous = AdoptedRevision::Revision(revision);
+        // Not a live worker, so the next completion moves nothing.
+        sqlx::query(sql!("UPDATE nodes SET state = 'deleted'"))
+            .execute(&db.pool)
+            .await?;
     }
     Ok(())
 }
@@ -296,5 +345,160 @@ async fn completion_after_the_last_check_sees_it_done() -> TestResult {
             previous: AdoptedRevision::NoRevision
         }
     );
+    Ok(())
+}
+
+/// Catches a completion that leaves another live worker unassigned or on the
+/// previous default, moves it at the same generation or unwoken, or commits
+/// on a short wake; one that moves or wakes a worker already on a re-rolled
+/// default, another revision or a node that isn't a live worker; and a save
+/// that overwrites a target.
+#[tokio::test(flavor = "current_thread")]
+async fn completion_moves_every_other_live_worker_to_the_new_default() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    // The first adoption: nothing is saved anywhere but the target.
+    let (first, _) = rollout_with(pool, "rolling", &[Fate::Done]).await?;
+    let r1 = revision_of(pool, first).await?;
+    let nodes = online_nodes(pool, 4).await?;
+    let [joined, cluster, deleted, direct] = nodes[..] else {
+        panic!("{nodes:?}");
+    };
+    for (node, statement) in [
+        (
+            cluster,
+            sql!("UPDATE nodes SET role = 'cluster' WHERE id = $1"),
+        ),
+        (
+            deleted,
+            sql!("UPDATE nodes SET state = 'deleted' WHERE id = $1"),
+        ),
+    ] {
+        sqlx::query(statement).bind(node).execute(pool).await?;
+    }
+    sqlx::query(sql!("UPDATE nodes SET managed_by = $2 WHERE id = $1"))
+        .bind(direct)
+        .bind(SubstrateKind::Space)
+        .execute(pool)
+        .await?;
+    let target = sqlx::query_scalar::<_, NodeId>(sql!(
+        "SELECT node_id FROM firewall_rules_rollout_items WHERE rollout_id = $1"
+    ))
+    .bind(first)
+    .fetch_one(pool)
+    .await?;
+    let before = snapshot(pool).await?;
+    let failed = completion_with(pool, first, &mut Queue::Reports(0)).await;
+    assert!(
+        matches!(failed, Err(StoredStateError::Database(_))),
+        "{failed:?}"
+    );
+    assert_eq!(snapshot(pool).await?, before);
+    assert_eq!(
+        completion(pool, first).await?,
+        Completion::Completed {
+            revision: RevisionId(r1),
+            previous: AdoptedRevision::NoRevision
+        }
+    );
+    assert!(matches!(moved(pool, joined).await?, (Some((1, r)), Some(_)) if r == r1));
+    for node in [cluster, deleted, direct] {
+        assert_eq!(moved(pool, node).await?, (None, None), "{node}");
+    }
+
+    // The second: each worker on the first default moves, however it got
+    // there; one on another revision stays.
+    let fetched = online_nodes(pool, 1).await?[0];
+    assert!(assign_default(&Db::from(pool.clone()), fetched).await?);
+    let other = online_nodes(pool, 1).await?[0];
+    assign(pool, other, 3).await?;
+    let (second, leased) = rollout_with(pool, "rolling", &[Fate::Done]).await?;
+    let r2 = revision_of(pool, second).await?;
+    let issued = moved(pool, leased[0].node_id).await?;
+    assert!(assign_default(&Db::from(pool.clone()), leased[0].node_id).await?);
+    assert_eq!(moved(pool, leased[0].node_id).await?, issued);
+    let mut before = Vec::new();
+    for node in [joined, target, fetched, other] {
+        before.push((node, moved(pool, node).await?));
+    }
+    assert_eq!(
+        completion(pool, second).await?,
+        Completion::Completed {
+            revision: RevisionId(r2),
+            previous: AdoptedRevision::Revision(RevisionId(r1))
+        }
+    );
+    for (node, (assignment, trigger)) in before {
+        let after = moved(pool, node).await?;
+        match assignment {
+            Some((generation, revision)) if revision == r1 => {
+                assert_eq!(after.0, Some((generation + 1, r2)), "{node}");
+                assert_ne!(after.1, trigger, "{node} wasn't woken");
+            }
+            _ => assert_eq!(after, (assignment, trigger), "{node}"),
+        }
+    }
+
+    // A rollback re-rolling the adopted default: its target and a worker that
+    // fetched it are already on it, and stay unbumped and unwoken.
+    let (third, leased) = rollout_with(pool, "rolling", &[Fate::Done]).await?;
+    let r3 = revision_of(pool, third).await?;
+    sqlx::query(sql!(
+        "UPDATE firewall_rules_control SET enrollment_default_revision_id = $1"
+    ))
+    .bind(r3)
+    .execute(pool)
+    .await?;
+    let on_it = online_nodes(pool, 1).await?[0];
+    assert!(assign_default(&Db::from(pool.clone()), on_it).await?);
+    let unassigned = online_nodes(pool, 1).await?[0];
+    let mut before = Vec::new();
+    for node in [leased[0].node_id, on_it] {
+        before.push((node, moved(pool, node).await?));
+    }
+    assert!(matches!(
+        completion(pool, third).await?,
+        Completion::Completed { .. }
+    ));
+    for (node, assignment) in before {
+        assert_eq!(moved(pool, node).await?, assignment, "{node}");
+    }
+    assert!(matches!(moved(pool, unassigned).await?, (Some((1, r)), Some(_)) if r == r3));
+    Ok(())
+}
+
+/// Catches a Fetch's save that reads the default before the control lock or
+/// without it: a worker that registers while completion commits, too late
+/// for completion to see, would keep the old default.
+#[tokio::test(flavor = "current_thread")]
+async fn a_save_waiting_on_completion_takes_the_new_default() -> TestResult {
+    let Some(db) = try_pg_test_db_with_max_connections(5).await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    adopt(pool, 1, "[]").await?;
+    let (rollout, _) = rollout_with(pool, "rolling", &[Fate::Done]).await?;
+    let revision = revision_of(pool, rollout).await?;
+    // Something to wake, so the completion pauses in its wakeup.
+    online_nodes(pool, 1).await?;
+    let barrier = Arc::new(Barrier::new(2));
+    let mut paused = Paused(barrier.clone());
+    let completing = {
+        let pool = pool.clone();
+        tokio::spawn(async move { completion_with(&pool, rollout, &mut paused).await })
+    };
+    tokio::time::timeout(Duration::from_secs(10), barrier.wait()).await?;
+    let joined = online_nodes(pool, 1).await?[0];
+    let saving = {
+        let db = Db::from(pool.clone());
+        tokio::spawn(async move { assign_default(&db, joined).await })
+    };
+    wait_for_lock_waiters(pool, 1).await?;
+    barrier.wait().await;
+    assert!(matches!(completing.await??, Completion::Completed { .. }));
+    assert!(saving.await??);
+    assert_eq!(moved(pool, joined).await?.0, Some((1, revision)));
     Ok(())
 }

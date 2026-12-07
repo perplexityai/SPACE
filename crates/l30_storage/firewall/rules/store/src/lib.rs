@@ -32,11 +32,14 @@
 //!
 //! [`open_round`] asks an issued target's node to verify that assignment,
 //! with its wakeup. [`fetch_instructions`] reads one node's assignment and
-//! pending round. [`accept_report`] records the node's answer to that round.
-//! [`check_target`] judges a leased due check: it asks, waits, or writes the
-//! item's outcome (done, a retry or failed). [`complete_rollout`] finishes a
-//! rolling rollout once every saved target is done, adopting its revision;
-//! [`all_targets_done`] says, unlocked, whether it might.
+//! pending round, and [`assign_default`] first saves a node that has none, or
+//! a stale one, on the default. [`accept_report`] records the node's answer
+//! to that round. [`check_target`] judges a leased due check: it asks, waits,
+//! or writes the item's outcome (done, a retry or failed). [`complete_rollout`]
+//! finishes a rolling rollout once every saved target is done, adopting its
+//! revision and moving every other live worker on the old default, or on
+//! none, to it unless it's there already; [`all_targets_done`] says,
+//! unlocked, whether it might.
 //!
 //! [`pause_rollout`], [`resume_rollout`], [`promote_rollout`] and
 //! [`abort_rollout`] are an operator's phase changes. Promotion trusts the
@@ -67,7 +70,7 @@ pub use check::{
     Check, CheckPolicy, CheckPolicyError, RecheckWakeup, Unproven, Wait, check_target,
 };
 pub use complete::{Completion, all_targets_done, complete_rollout};
-pub use fetch::{Assignment, NodeInstructions, PendingRound, fetch_instructions};
+pub use fetch::{Assignment, NodeInstructions, PendingRound, assign_default, fetch_instructions};
 pub use issue::{
     Issuance, Refusal, Stamp, Wakeup, issue_and_release, issue_canary_and_release,
     issue_first_assignment,
@@ -77,7 +80,7 @@ pub use lease::{
     redrive_expired, renew_lease, requeue, rollout_has_failed, unfinished_rollout,
 };
 pub use operator::{
-    AbortWakeup, ChangePhaseError, PhaseChange, PhaseChanged, PhaseRefusal, abort_rollout,
+    ChangePhaseError, MoveWakeup, PhaseChange, PhaseChanged, PhaseRefusal, abort_rollout,
     pause_rollout, promote_rollout, resume_rollout,
 };
 pub use pplx_space_rollout_queue::{HeaderPhase, MAX_LEASE, RedriveReport, clamp_lease};

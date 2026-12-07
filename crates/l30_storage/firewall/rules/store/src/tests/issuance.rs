@@ -137,9 +137,9 @@ impl Wakeup for Queue {
     }
 }
 
-/// An abort's wakeups, queued as the API queues them: [`Queue::Reports`]
+/// A mover's wakeups, queued as the API queues an abort's: [`Queue::Reports`]
 /// answers its count instead.
-impl AbortWakeup for Queue {
+impl MoveWakeup for Queue {
     async fn wake_all<C>(&mut self, tx: &mut C, nodes: &[NodeId]) -> Result<u64, DbError>
     where
         for<'a> &'a mut C: Executor<'a>,

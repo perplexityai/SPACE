@@ -229,8 +229,11 @@ service ClusterApi {
 
   // The calling worker's firewall assignment and pending verification round,
   // read from one snapshot. The server resolves the worker from the caller's
-  // reviewed node identity; the request names nothing. Read-only: fetching
-  // twice changes nothing. After the auth layer's UNAUTHENTICATED and
+  // reviewed node identity; the request names nothing. A worker with no
+  // assignment is first saved on the adopted default, if there is one, at
+  // generation 1, and one assigned another revision while no unfinished
+  // rollout targets it is moved to that default a generation up; otherwise
+  // fetching changes nothing. After the auth layer's UNAUTHENTICATED and
   // UNAVAILABLE: PERMISSION_DENIED unless the caller holds the fetch authority
   // and its reviewed node name maps to exactly one live worker registration
   // whose UID matches; FAILED_PRECONDITION when that worker isn't enrolled or

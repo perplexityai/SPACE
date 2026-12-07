@@ -4,23 +4,34 @@
 //! releasing the slot. Nothing else writes the default.
 //!
 //! Done is final ([`check_target`](crate::check_target)), so completion trusts
-//! it: it reads no report, assignment or node. It writes no assignment,
-//! observation, lease or wakeup; the targets already hold the revision, and
-//! the default only matters to enrollment and the next push's review.
+//! it and leaves the targets alone. Every other live worker on the previous
+//! default, or with none, it moves to the new one, one generation up, and
+//! wakes, as an abort does; none is asked to prove it. One already on it, as
+//! when a rollback re-rolls the default, it leaves alone. It leaves the rows
+//! of nodes that aren't live workers, which pile up as nodes are replaced, so
+//! its cost follows the live fleet: one whose registration was deleted keeps
+//! the previous default until a Fetch after it returns finds it stale and
+//! [`assign_default`](crate::assign_default) moves it.
 //!
 //! Locks in start's order: the control row, then the rollout row, then it
 //! reads the items, running [`pplx_space_rollout_queue::complete_if_drained`]
-//! on these tables.
+//! on these tables. Then every other live worker's assignment row (the upsert
+//! locks those it skips too), then the moved ones' `nodes` rows (key share)
+//! and their wakeups.
 
+use pplx_space_accounts::NodeId;
+use pplx_space_node_registration_store::live_workers;
 use pplx_space_postgres_pool::{DbError, Executor};
 use pplx_space_rollout_queue::{Drain, FailedItems, HeaderPhase, Leasing, PhaseStore};
 use pplx_space_sql_locator::sql;
 use sqlx::{Connection, PgConnection};
 
 use crate::lease::NO_FAILURE_BUDGET;
+use crate::operator::wake_moved;
 use crate::start::lock_control;
 use crate::{
-    AdoptedRevision, ItemPhase, RevisionId, RolloutId, StoredStateError, roll_back, rollout_phase,
+    AdoptedRevision, ItemPhase, MoveWakeup, RevisionId, RolloutId, StoredStateError, roll_back,
+    rollout_phase,
 };
 
 /// What [`complete_rollout`] did.
@@ -37,12 +48,14 @@ pub enum Completion {
 }
 
 /// Complete `rollout_id` and adopt its revision, if it's rolling and it has
-/// saved targets, every one done. A canary waits for its promotion, and a
-/// failed target holds the rollout open: there's no failure budget. Commits
-/// before it returns; otherwise nothing is written.
+/// saved targets, every one done, waking the workers it moves through
+/// `wakeup`. A canary waits for its promotion, and a failed target holds the
+/// rollout open: there's no failure budget. Commits before it returns;
+/// otherwise nothing is written.
 pub async fn complete_rollout(
     conn: &mut PgConnection,
     rollout_id: RolloutId,
+    wakeup: &mut impl MoveWakeup,
 ) -> Result<Completion, StoredStateError> {
     // Its own transaction, never a savepoint: a caller's locks would break the
     // lock order, and its snapshot the read after the header lock.
@@ -50,7 +63,7 @@ pub async fn complete_rollout(
         .begin_with(sql!("BEGIN ISOLATION LEVEL READ COMMITTED"))
         .await
         .map_err(DbError::from)?;
-    match complete(&mut tx, rollout_id).await {
+    match complete(&mut tx, rollout_id, wakeup).await {
         Ok(completed @ Completion::Completed { .. }) => {
             tx.commit().await.map_err(DbError::from)?;
             Ok(completed)
@@ -95,13 +108,14 @@ async fn targets_done(
 async fn complete(
     tx: &mut PgConnection,
     rollout_id: RolloutId,
+    wakeup: &mut impl MoveWakeup,
 ) -> Result<Completion, StoredStateError> {
     let previous = lock_control(&mut *tx)
         .await
         .map_err(DbError::from)?
         .ok_or(StoredStateError::MissingControlRow)?;
     let mut completing = Completing {
-        tx,
+        tx: &mut *tx,
         rollout_id,
         adopted: None,
     };
@@ -109,13 +123,55 @@ async fn complete(
         .await
         .map_err(DbError::from)?;
     // Set exactly when `write_completed` returns true.
-    Ok(match completing.adopted.filter(|_| completed) {
-        Some(revision) => Completion::Completed {
-            revision,
-            previous: previous.into(),
-        },
-        None => Completion::NotComplete,
+    let Some(revision) = completing.adopted.filter(|_| completed) else {
+        return Ok(Completion::NotComplete);
+    };
+    let moved = move_others(&mut *tx, rollout_id, revision, previous).await?;
+    wake_moved(&mut *tx, &moved, wakeup).await?;
+    Ok(Completion::Completed {
+        revision,
+        previous: previous.into(),
     })
+}
+
+/// Save each live worker that isn't one of `rollout_id`'s targets on
+/// `revision`, one generation up, if it has no assignment or is on a
+/// `previous` that isn't `revision`, returning them. Under the control and
+/// rollout locks no other writer changes these rows. Only live workers: those
+/// are the ones to wake, and a returning one's Fetch moves the rest.
+async fn move_others(
+    tx: &mut PgConnection,
+    rollout_id: RolloutId,
+    revision: RevisionId,
+    previous: Option<RevisionId>,
+) -> Result<Vec<NodeId>, DbError> {
+    // Every live Kubernetes worker, read under the control lock. Moved workers
+    // skip a start's qualification; every live worker qualifies today.
+    let workers = live_workers(&mut *tx).await?;
+    // With no previous default the update matches nothing: an assignment
+    // always names a revision. A row it skips isn't returned, so isn't woken.
+    Ok(sqlx::query_scalar::<_, NodeId>(sql!(
+        "INSERT INTO firewall_rules_node_assignments (node_id, assignment_generation, revision_id)
+         SELECT node, 1, $2
+         FROM unnest($4::uuid[]) AS node
+         WHERE NOT EXISTS (
+             SELECT 1
+             FROM firewall_rules_rollout_items i
+             WHERE i.rollout_id = $1
+               AND i.node_id = node)
+         ON CONFLICT (node_id) DO UPDATE
+         SET assignment_generation = firewall_rules_node_assignments.assignment_generation + 1,
+             revision_id = EXCLUDED.revision_id
+         WHERE firewall_rules_node_assignments.revision_id = $3
+           AND firewall_rules_node_assignments.revision_id <> EXCLUDED.revision_id
+         RETURNING node_id"
+    ))
+    .bind(rollout_id)
+    .bind(revision)
+    .bind(previous)
+    .bind(&workers)
+    .fetch_all(&mut *tx)
+    .await?)
 }
 
 struct Completing<'c> {
