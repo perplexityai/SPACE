@@ -7,6 +7,11 @@ use testcontainers_modules::redis::Redis;
 
 use super::*;
 
+const CONNECT: &str = "post_/v2/sandboxes/_sandboxid_/connect";
+const RESUME: &str = "post_/sandboxes/_sandboxid_/resume";
+const CREATE: &str = "post_/v2/sandboxes";
+const GET: &str = "get_/sandboxes/_sandboxid_";
+
 /// A limit name no other test process shares, so tests can share one Redis.
 fn unique(name: &str) -> String {
     format!("{name}_{}", std::process::id())
@@ -52,7 +57,7 @@ fn route(route: &str) -> RateLimitRequest<'_> {
 #[test]
 fn limits_parse_with_a_default_burst_and_scope() {
     let limits = parse_limits(
-        r#"{"restore":{"rps":400,"routes":["ecw.connect","ecw.resume"]},
+        r#"{"restore":{"rps":400,"routes":["POST /v2/sandboxes/{sandboxID}/connect","post_/sandboxes/_sandboxid_/resume"]},
             "all":{"rps":10,"burst":15,"routes":["*"],"scope":"cluster"}}"#,
     )
     .expect("valid limits");
@@ -70,12 +75,36 @@ fn limits_parse_with_a_default_burst_and_scope() {
                 name: "restore".to_string(),
                 rps: 400.0,
                 burst: 800.0,
-                routes: vec!["ecw.connect".to_string(), "ecw.resume".to_string()],
+                routes: vec![
+                    "post_/v2/sandboxes/_sandboxid_/connect".to_string(),
+                    "post_/sandboxes/_sandboxid_/resume".to_string(),
+                ],
                 scope: RateLimitScope::Cluster,
             },
         ]
     );
     assert_eq!(parse_limits("  "), Ok(Vec::new()));
+}
+
+#[test]
+fn routes_normalize_like_datadog_resource_names() {
+    for (raw, normalized) in [
+        (
+            "POST /v2/sandboxes/{sandboxID}/connect",
+            "post_/v2/sandboxes/_sandboxid_/connect",
+        ),
+        (
+            "post_/v2/sandboxes/_sandboxid_/connect",
+            "post_/v2/sandboxes/_sandboxid_/connect",
+        ),
+        (
+            "POST /v1/sandboxes/{sandbox_id}:wake",
+            "post_/v1/sandboxes/_sandbox_id_:wake",
+        ),
+        ("  GET   /healthz ", "get_/healthz"),
+    ] {
+        assert_eq!(normalize_route(raw), normalized, "{raw}");
+    }
 }
 
 #[test]
@@ -129,7 +158,7 @@ async fn no_limits_or_no_redis_admit_everything() {
         let limiter = RequestRateLimiter::with_config(config);
         assert!(!limiter.is_enabled());
         for _ in 0..3 {
-            assert_eq!(limiter.check(&route("ecw.connect")).await, Ok(()));
+            assert_eq!(limiter.check(&route(CONNECT)).await, Ok(()));
         }
     }
 }
@@ -144,7 +173,7 @@ async fn an_unreachable_redis_fails_open() -> TestResult {
         bucket,
     );
     for _ in 0..3 {
-        assert_eq!(limiter.check(&route("ecw.connect")).await, Ok(()));
+        assert_eq!(limiter.check(&route(CONNECT)).await, Ok(()));
     }
     Ok(())
 }
@@ -154,7 +183,7 @@ async fn an_enforced_spent_limit_refuses_only_its_routes() -> TestResult {
     let name = unique("enforced");
     let Some((_redis, limiter)) = limiter(
         RateLimitMode::Enforce,
-        vec![slow_limit(&name, 2.0, &["ecw.connect", "ecw.resume"])],
+        vec![slow_limit(&name, 2.0, &[CONNECT, RESUME])],
     )
     .await?
     else {
@@ -162,9 +191,9 @@ async fn an_enforced_spent_limit_refuses_only_its_routes() -> TestResult {
     };
 
     // Connect and resume share the bucket.
-    assert_eq!(limiter.check(&route("ecw.connect")).await, Ok(()));
-    assert_eq!(limiter.check(&route("ecw.resume")).await, Ok(()));
-    for spent in ["ecw.connect", "ecw.resume"] {
+    assert_eq!(limiter.check(&route(CONNECT)).await, Ok(()));
+    assert_eq!(limiter.check(&route(RESUME)).await, Ok(()));
+    for spent in [CONNECT, RESUME] {
         let refused = limiter
             .check(&route(spent))
             .await
@@ -179,7 +208,7 @@ async fn an_enforced_spent_limit_refuses_only_its_routes() -> TestResult {
     }
     // A route the limit doesn't list never charges it.
     for _ in 0..5 {
-        assert_eq!(limiter.check(&route("ecw.create")).await, Ok(()));
+        assert_eq!(limiter.check(&route(CREATE)).await, Ok(()));
     }
     Ok(())
 }
@@ -194,7 +223,7 @@ async fn observe_mode_charges_but_admits() -> TestResult {
     };
     let capture = pplx_space_metrics_emit::test_capture::capture_counters_guard();
     for _ in 0..4 {
-        assert_eq!(limiter.check(&route("native.create")).await, Ok(()));
+        assert_eq!(limiter.check(&route("post_/v1/sandboxes")).await, Ok(()));
     }
     let captured = capture.finish();
     let decisions = captured
@@ -207,7 +236,9 @@ async fn observe_mode_charges_but_admits() -> TestResult {
                 "{metric:?}"
             );
             assert!(
-                metric.tags.contains(&"route:native.create".to_string()),
+                metric
+                    .tags
+                    .contains(&"resource_name:post_/v1/sandboxes".to_string()),
                 "{metric:?}"
             );
             metric
@@ -230,7 +261,7 @@ async fn a_request_charges_every_limit_that_lists_it() -> TestResult {
         RateLimitMode::Enforce,
         vec![
             slow_limit(&all, 2.0, &["*"]),
-            slow_limit(&connect, 1.0, &["ecw.connect"]),
+            slow_limit(&connect, 1.0, &[CONNECT]),
         ],
     )
     .await?
@@ -239,16 +270,16 @@ async fn a_request_charges_every_limit_that_lists_it() -> TestResult {
     };
 
     // Takes one from each.
-    assert_eq!(limiter.check(&route("ecw.connect")).await, Ok(()));
+    assert_eq!(limiter.check(&route(CONNECT)).await, Ok(()));
     // The connect limit is spent; the total still has tokens for other routes.
     let refused = limiter
-        .check(&route("ecw.connect"))
+        .check(&route(CONNECT))
         .await
         .expect_err("the connect limit is spent");
     assert_eq!(refused.limit, connect);
     // That refused connect still charged the total, which is now spent.
     let refused = limiter
-        .check(&route("ecw.get"))
+        .check(&route(GET))
         .await
         .expect_err("the total is spent");
     assert_eq!(refused.limit, all);

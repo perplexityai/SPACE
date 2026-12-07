@@ -53,10 +53,7 @@ pub async fn record_sandbox_route_metrics(
     response
 }
 
-pub(super) fn sandbox_route_metric(
-    method: &Method,
-    path: &str,
-) -> Option<SandboxApiMetricIdentity> {
+fn sandbox_route_metric(method: &Method, path: &str) -> Option<SandboxApiMetricIdentity> {
     let segments = path
         .trim_matches('/')
         .split('/')

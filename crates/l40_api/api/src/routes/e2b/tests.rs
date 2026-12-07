@@ -1585,7 +1585,13 @@ async fn one_token_limiter(
         name,
         rps: 0.001,
         burst: 1.0,
-        routes: routes.iter().map(|route| route.to_string()).collect(),
+        routes: routes
+            .iter()
+            .map(|route| match *route {
+                "*" => route.to_string(),
+                route => pplx_space_sandbox_admission::request_rate_limit::normalize_route(route),
+            })
+            .collect(),
         scope: RateLimitScope::Cluster,
     };
     Ok(Some((
@@ -1604,7 +1610,14 @@ async fn an_enforced_spent_rate_limit_refuses_its_routes_before_auth() -> TestRe
     let Some((_redis, limiter)) = one_token_limiter(
         RateLimitMode::Enforce,
         "restore_before_auth",
-        &["ecw.connect", "ecw.resume", "native.create"],
+        // Datadog's spelling and the span's both work.
+        &[
+            "post_/e2b/api/v2/sandboxes/_sandboxid_/connect",
+            "POST /e2b/api/sandboxes/{sandboxID}/connect",
+            "post_/e2b/api/sandboxes/_sandboxid_/resume",
+            "post_/v1/sandboxes",
+            "post_/api/v1/sandboxes",
+        ],
     )
     .await?
     else {

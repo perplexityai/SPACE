@@ -1,91 +1,54 @@
 use axum::http::Method;
 
-use super::{OTHER_ROUTE, route_name};
-use crate::metrics::sandbox::api::SandboxApiSurface;
+use super::{UNMATCHED_ROUTE, resource_name};
 
 #[test]
-fn routes_are_named_by_surface_and_operation_under_every_mount() {
-    for (method, path, name, surface) in [
-        (
-            Method::POST,
-            "/sandboxes/abc/connect",
-            "ecw.connect",
-            SandboxApiSurface::Ecw,
-        ),
+fn requests_are_keyed_by_their_datadog_resource_name() {
+    for (method, raw, matched, expected) in [
         (
             Method::POST,
             "/v2/sandboxes/abc/connect",
-            "ecw.connect",
-            SandboxApiSurface::Ecw,
+            "/v2/sandboxes/{sandboxID}/connect",
+            "post_/v2/sandboxes/_sandboxid_/connect",
         ),
         (
             Method::POST,
-            "/e2b/api/v2/sandboxes/abc/connect",
-            "ecw.connect",
-            SandboxApiSurface::Ecw,
-        ),
-        (
-            Method::POST,
-            "/sandboxes/abc/resume",
-            "ecw.resume",
-            SandboxApiSurface::Ecw,
-        ),
-        (
-            Method::POST,
-            "/v2/sandboxes",
-            "ecw.create",
-            SandboxApiSurface::Ecw,
-        ),
-        (
-            Method::GET,
-            "/sandboxes/abc",
-            "ecw.get",
-            SandboxApiSurface::Ecw,
+            "/e2b/api/sandboxes/abc/resume",
+            "/e2b/api/sandboxes/{sandboxID}/resume",
+            "post_/e2b/api/sandboxes/_sandboxid_/resume",
         ),
         (
             Method::POST,
             "/v1/sandboxes",
-            "native.create",
-            SandboxApiSurface::Native,
+            "/v1/sandboxes",
+            "post_/v1/sandboxes",
+        ),
+        // A native action keeps its verb, as on the span.
+        (
+            Method::POST,
+            "/v1/sandboxes/sbx_1:wake",
+            "/v1/sandboxes/{sandbox_id}",
+            "post_/v1/sandboxes/_sandbox_id_:wake",
         ),
         (
             Method::POST,
-            "/api/v1/sandboxes",
-            "native.create",
-            SandboxApiSurface::Native,
-        ),
-        (
-            Method::GET,
-            "/v1/sandboxes/abc",
-            "native.get",
-            SandboxApiSurface::Native,
+            "/api/v1/sandboxes/sbx_1:restore",
+            "/api/v1/sandboxes/{sandbox_id}",
+            "post_/api/v1/sandboxes/_sandbox_id_:restore",
         ),
     ] {
         assert_eq!(
-            route_name(&method, path),
-            (name.to_string(), surface),
-            "{method} {path}"
+            resource_name(&method, raw, Some(matched)),
+            expected,
+            "{raw}"
         );
     }
 }
 
 #[test]
-fn unnamed_routes_are_other_with_the_surface_of_their_mount() {
-    for (method, path, surface) in [
-        (Method::GET, "/v1/templates", SandboxApiSurface::Native),
-        (Method::GET, "/api/v1/templates", SandboxApiSurface::Native),
-        (Method::GET, "/templates", SandboxApiSurface::Ecw),
-        (
-            Method::POST,
-            "/e2b/api/v3/templates",
-            SandboxApiSurface::Ecw,
-        ),
-        (Method::GET, "/openapi.json", SandboxApiSurface::Ecw),
-    ] {
-        assert_eq!(
-            route_name(&method, path),
-            (OTHER_ROUTE.to_string(), surface),
-            "{method} {path}"
-        );
-    }
+fn an_unmatched_request_never_keys_by_its_raw_path() {
+    assert_eq!(
+        resource_name(&Method::GET, "/no/such/route/123", None),
+        UNMATCHED_ROUTE
+    );
 }
