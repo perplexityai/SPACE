@@ -1556,12 +1556,11 @@ async fn send_unauthenticated(app: &Router, method: Method, uri: String) -> Test
         .await?)
 }
 
-/// A request-rate limiter whose only limit, over `routes`, holds one token
-/// that refills too slowly to grant another during a test. `None` without a
-/// test Redis.
+/// A limiter giving each listed endpoint one token that won't refill during
+/// the test, in a bucket scope of its own so tests can share one Redis.
 async fn one_token_limiter(
     mode: pplx_space_sandbox_admission::request_rate_limit::RateLimitMode,
-    name: &str,
+    scope: &str,
     routes: &[&str],
 ) -> TestResult<
     Option<(
@@ -1570,39 +1569,31 @@ async fn one_token_limiter(
     )>,
 > {
     use pplx_space_sandbox_admission::request_rate_limit::{
-        RateLimit, RateLimitScope, RequestRateLimiter,
+        RateLimit, RequestRateLimiter, normalize_route,
     };
     use pplx_space_sandbox_admission_store::{RequestRateBucket, request_rate_key};
 
     let Some((redis, url)) = pplx_space_db_test_fixtures::try_redis_url().await? else {
         return Ok(None);
     };
-    // Unique per test process, so tests can share one Redis.
-    let name = format!("{name}_{}", std::process::id());
+    let scope = format!("test_{scope}_{}", std::process::id());
     let bucket = RequestRateBucket::from_url(&url)?;
-    bucket.clear(&request_rate_key("cluster", &name)).await?;
-    let limit = RateLimit {
-        name,
-        rps: 0.001,
-        burst: 1.0,
-        routes: routes
-            .iter()
-            .map(|route| match *route {
-                "*" => route.to_string(),
-                route => pplx_space_sandbox_admission::request_rate_limit::normalize_route(route),
-            })
-            .collect(),
-        scope: RateLimitScope::Cluster,
-    };
+    let mut limits = Vec::new();
+    for route in routes {
+        let route = normalize_route(route);
+        bucket.clear(&request_rate_key(&scope, &route)).await?;
+        limits.push(RateLimit { route, rps: 0.001 });
+    }
     Ok(Some((
         redis,
-        RequestRateLimiter::with_bucket(mode, vec![limit], bucket),
+        RequestRateLimiter::with_bucket_in_scope(mode, limits, bucket, &scope),
     )))
 }
 
-/// An enforced, spent limit refuses its routes before auth runs: no API key
-/// is sent, and the answer is the limit's 429, not a 401. Routes it doesn't
-/// list still reach auth.
+/// An enforced, spent limit refuses its endpoint before auth runs: no API
+/// key is sent, and the answer is the limit's 429, not a 401. Limits are
+/// configured by Datadog resource name, so this also proves the middleware
+/// sees axum's matched route. Endpoints not listed still reach auth.
 #[tokio::test]
 async fn an_enforced_spent_rate_limit_refuses_its_routes_before_auth() -> TestResult {
     use pplx_space_sandbox_admission::request_rate_limit::RateLimitMode;
@@ -1628,15 +1619,6 @@ async fn an_enforced_spent_rate_limit_refuses_its_routes_before_auth() -> TestRe
     let app = crate::routes::shared_host_router(state);
     let sandbox_id = SandboxId::new();
 
-    // The first connect takes the only token and goes on to auth.
-    let first = send_unauthenticated(
-        &app,
-        Method::POST,
-        format!("/e2b/api/v2/sandboxes/{sandbox_id}/connect"),
-    )
-    .await?;
-    assert_eq!(first.status(), StatusCode::UNAUTHORIZED);
-
     for uri in [
         format!("/e2b/api/v2/sandboxes/{sandbox_id}/connect"),
         format!("/e2b/api/sandboxes/{sandbox_id}/connect"),
@@ -1644,6 +1626,10 @@ async fn an_enforced_spent_rate_limit_refuses_its_routes_before_auth() -> TestRe
         "/v1/sandboxes".to_string(),
         "/api/v1/sandboxes".to_string(),
     ] {
+        // Each endpoint has its own bucket: the first request takes its only
+        // token and goes on to auth, the second is refused.
+        let first = send_unauthenticated(&app, Method::POST, uri.clone()).await?;
+        assert_eq!(first.status(), StatusCode::UNAUTHORIZED, "{uri}");
         let response = send_unauthenticated(&app, Method::POST, uri.clone()).await?;
         assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS, "{uri}");
         assert!(
@@ -1674,8 +1660,12 @@ async fn an_enforced_spent_rate_limit_refuses_its_routes_before_auth() -> TestRe
 async fn an_observed_spent_rate_limit_admits() -> TestResult {
     use pplx_space_sandbox_admission::request_rate_limit::RateLimitMode;
 
-    let Some((_redis, limiter)) =
-        one_token_limiter(RateLimitMode::Observe, "observe_before_auth", &["*"]).await?
+    let Some((_redis, limiter)) = one_token_limiter(
+        RateLimitMode::Observe,
+        "observe_before_auth",
+        &["post_/e2b/api/v2/sandboxes/_sandboxid_/connect"],
+    )
+    .await?
     else {
         return Ok(());
     };

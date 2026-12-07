@@ -1,15 +1,24 @@
 //! Cluster-wide request-rate limits for space-api, applied by one middleware
 //! in front of every public route so handlers never see them.
 //!
-//! The middleware keys each request by its Datadog resource name: the
-//! method and axum route template the `http.server` span records, such as
-//! `POST /v2/sandboxes/{sandboxID}/connect`, which Datadog shows as
-//! `post_/v2/sandboxes/_sandboxid_/connect`. Limits list routes in either
-//! spelling: both are normalized with [`normalize_route`], Datadog's tag
-//! rules, before they are compared. A request takes one token from every
-//! limit that lists its route. Each limit is a token bucket in Redis shared
-//! by every replica, so it holds its value however many replicas the
-//! autoscaler runs.
+//! A limit is one Datadog resource name and one number:
+//!
+//! ```text
+//! SPACE_API_RATE_LIMITS='{"post_/v2/sandboxes/_sandboxid_/connect": 400}'
+//! ```
+//!
+//! That endpoint is then capped at 400 requests per second across the whole
+//! cluster. The resource name is the one APM shows for the endpoint, the
+//! method and axum route template the `http.server` span records; the span's
+//! own spelling (`POST /v2/sandboxes/{sandboxID}/connect`) works too, since
+//! both are normalized with [`normalize_route`], Datadog's tag rules. An
+//! endpoint not listed is not limited, so the config is the full list of
+//! what is covered.
+//!
+//! Each listed endpoint is one token bucket in Redis, shared by every
+//! replica, so the cap holds however many replicas the autoscaler runs. The
+//! bucket refills at the limit and holds at most one second of it, so short
+//! bursts up to the limit pass and nothing above it does.
 //!
 //! Limits are blunt: they don't look at what the request would do, so a
 //! limit on connect also sheds connects to running sandboxes once it is
@@ -17,11 +26,9 @@
 //!
 //! # Configuration
 //!
-//! - `SPACE_API_RATE_LIMITS`: a JSON object of named limits, for example
-//!   `{"wake":{"rps":400,"routes":["post_/v2/sandboxes/_sandboxid_/connect"]}}`.
-//!   `burst` defaults to twice `rps`. The route `*` matches every request.
-//!   `scope` defaults to, and today only accepts, `cluster`. Unset or empty
-//!   means no limits; an invalid value is logged and also means no limits.
+//! - `SPACE_API_RATE_LIMITS`: a JSON object from resource name to requests
+//!   per second. Unset or empty means no limits; an invalid value is logged
+//!   and also means no limits.
 //! - `SPACE_API_RATE_LIMIT_MODE`: `observe` (the default), `enforce` or `off`.
 //!   `observe` charges the buckets and reports what it would refuse, but
 //!   admits everything, so a limit can be checked against real traffic before
@@ -32,31 +39,26 @@
 //! Like the admission limiters it fails open: with no usable Redis, or on any
 //! Redis error, it admits.
 //!
-//! Each decision emits `sandbox.api.rate_limit.decision`, tagged `limit`,
-//! `resource_name`, `scope`, `mode` and `decision` (`admitted`, `rejected` or
-//! `store_unavailable`).
+//! Each decision on a limited endpoint emits
+//! `sandbox.api.rate_limit.decision`, tagged `resource_name`, `mode` and
+//! `decision` (`admitted`, `rejected` or `store_unavailable`).
 //!
-//! # Scopes
-//!
-//! A limit's [`RateLimitScope`] picks the bucket a request charges. Today
-//! every limit is cluster-wide: one bucket per limit. A per-tenant scope adds
-//! a variant here and the tenant to [`RateLimitRequest`]; the bucket key then
-//! carries the tenant, and neither the middleware's shape nor any handler
-//! changes.
+//! Every limit is cluster-wide today. A per-tenant cap would add the tenant
+//! to [`RateLimitRequest`] and to the bucket key; handlers don't change.
 
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::Arc,
+    time::Duration,
+};
 
 use pplx_space_sandbox_admission_store::{RequestRateBucket, TokenOutcome, request_rate_key};
-use serde::Deserialize;
 
 use crate::cluster_admission::rate_limited_retry_after;
 
 const LIMITS_ENV: &str = "SPACE_API_RATE_LIMITS";
 const MODE_ENV: &str = "SPACE_API_RATE_LIMIT_MODE";
 const REDIS_URL_ENV: &str = "SPACE_REDIS_URL";
-
-/// The route name that matches every request.
-pub const ANY_ROUTE: &str = "*";
 
 /// Normalize a route the way Datadog normalizes tag values, so a resource
 /// name copied from Datadog (`post_/v2/sandboxes/_sandboxid_/connect`) and
@@ -115,57 +117,22 @@ impl RateLimitMode {
     }
 }
 
-/// Whose bucket a limit charges.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RateLimitScope {
-    /// One bucket for the whole cluster.
-    #[default]
-    Cluster,
-}
+/// Every bucket is cluster-wide today; the key leaves room for a tenant.
+const CLUSTER_SCOPE: &str = "cluster";
 
-impl RateLimitScope {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Cluster => "cluster",
-        }
-    }
-
-    fn bucket_key(self, limit: &str, _request: &RateLimitRequest<'_>) -> String {
-        match self {
-            Self::Cluster => request_rate_key(self.as_str(), limit),
-        }
-    }
-}
-
-/// One named limit: a bucket refilling at `rps` up to `burst`, charged by
-/// every request to one of `routes`, each normalized by [`normalize_route`]
-/// or [`ANY_ROUTE`].
+/// One endpoint's cap: `rps` requests per second across the cluster for the
+/// normalized resource name `route`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RateLimit {
-    pub name: String,
+    pub route: String,
     pub rps: f64,
-    pub burst: f64,
-    pub routes: Vec<String>,
-    pub scope: RateLimitScope,
 }
 
 impl RateLimit {
-    fn applies_to(&self, route: &str) -> bool {
-        self.routes
-            .iter()
-            .any(|listed| listed == ANY_ROUTE || listed == route)
+    /// The bucket holds one second of the limit, and at least one token.
+    fn burst(&self) -> f64 {
+        self.rps.max(1.0)
     }
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RateLimitSpec {
-    rps: f64,
-    burst: Option<f64>,
-    routes: Vec<String>,
-    #[serde(default)]
-    scope: RateLimitScope,
 }
 
 /// The limiter's settings.
@@ -197,54 +164,32 @@ impl RequestRateLimitConfig {
     }
 }
 
-/// Parse `SPACE_API_RATE_LIMITS`. Blank means no limits.
+/// Parse `SPACE_API_RATE_LIMITS`: `{"<resource name>": <rps>, ...}`. Blank
+/// means no limits. Two spellings of one resource name are refused rather
+/// than one silently winning.
 pub fn parse_limits(raw: &str) -> Result<Vec<RateLimit>, String> {
     if raw.trim().is_empty() {
         return Ok(Vec::new());
     }
-    let specs: BTreeMap<String, RateLimitSpec> =
+    let specs: BTreeMap<String, f64> =
         serde_json::from_str(raw).map_err(|error| error.to_string())?;
-    specs
+    let mut limits = BTreeMap::new();
+    for (listed, rps) in specs {
+        let route = normalize_route(&listed);
+        if route.is_empty() {
+            return Err(format!("resource name {listed:?} is empty"));
+        }
+        if !(rps.is_finite() && rps > 0.0) {
+            return Err(format!("{listed}: the limit must be a positive number"));
+        }
+        if limits.insert(route.clone(), rps).is_some() {
+            return Err(format!("{route} is listed twice"));
+        }
+    }
+    Ok(limits
         .into_iter()
-        .map(|(name, spec)| {
-            if name.is_empty()
-                || !name
-                    .bytes()
-                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
-            {
-                return Err(format!(
-                    "limit name {name:?} must be lowercase letters, digits and underscores"
-                ));
-            }
-            if !(spec.rps.is_finite() && spec.rps > 0.0) {
-                return Err(format!("limit {name}: rps must be a positive number"));
-            }
-            let burst = spec.burst.unwrap_or(spec.rps * 2.0);
-            if !(burst.is_finite() && burst >= 1.0) {
-                return Err(format!("limit {name}: burst must be at least 1"));
-            }
-            if spec.routes.is_empty() || spec.routes.iter().any(|route| route.trim().is_empty()) {
-                return Err(format!("limit {name}: routes must list at least one route"));
-            }
-            Ok(RateLimit {
-                name,
-                rps: spec.rps,
-                burst,
-                routes: spec
-                    .routes
-                    .iter()
-                    .map(|route| {
-                        if route == ANY_ROUTE {
-                            route.clone()
-                        } else {
-                            normalize_route(route)
-                        }
-                    })
-                    .collect(),
-                scope: spec.scope,
-            })
-        })
-        .collect()
+        .map(|(route, rps)| RateLimit { route, rps })
+        .collect())
 }
 
 /// What the limiter knows about a request. Per-tenant scopes add the tenant
@@ -259,16 +204,16 @@ pub struct RateLimitRequest<'a> {
 /// The request was refused: retry no sooner than `retry_after`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RateLimited {
-    /// The limit that refused it. With several spent, the one asking for the
-    /// longest wait.
-    pub limit: String,
     pub retry_after: Duration,
 }
 
 struct Limits {
     mode: RateLimitMode,
-    limits: Vec<RateLimit>,
+    /// By normalized resource name.
+    limits: HashMap<String, RateLimit>,
     bucket: RequestRateBucket,
+    /// The bucket keys' scope segment; tests use their own to share a Redis.
+    scope: String,
 }
 
 #[derive(Clone)]
@@ -306,16 +251,24 @@ impl RequestRateLimiter {
         limits: Vec<RateLimit>,
         bucket: RequestRateBucket,
     ) -> Self {
+        Self::with_bucket_in_scope(mode, limits, bucket, CLUSTER_SCOPE)
+    }
+
+    /// [`Self::with_bucket`] with the bucket keys under `scope` instead of
+    /// the cluster's, so concurrent tests can share one Redis.
+    pub fn with_bucket_in_scope(
+        mode: RateLimitMode,
+        limits: Vec<RateLimit>,
+        bucket: RequestRateBucket,
+        scope: &str,
+    ) -> Self {
         if mode == RateLimitMode::Off || limits.is_empty() {
             return Self::disabled();
         }
         for limit in &limits {
             tracing::info!(
-                limit = %limit.name,
+                resource_name = %limit.route,
                 rps = limit.rps,
-                burst = limit.burst,
-                routes = ?limit.routes,
-                scope = limit.scope.as_str(),
                 mode = mode.as_str(),
                 "request rate limit configured"
             );
@@ -323,8 +276,12 @@ impl RequestRateLimiter {
         Self {
             limits: Some(Arc::new(Limits {
                 mode,
-                limits,
+                limits: limits
+                    .into_iter()
+                    .map(|limit| (limit.route.clone(), limit))
+                    .collect(),
                 bucket,
+                scope: scope.to_string(),
             })),
         }
     }
@@ -339,42 +296,31 @@ impl RequestRateLimiter {
         self.limits.is_some()
     }
 
-    /// Take one token from every limit that lists the request's route.
-    /// Refuses only in [`RateLimitMode::Enforce`] when one is spent; admits on
+    /// Take one token from the request's endpoint limit, if it has one.
+    /// Refuses only in [`RateLimitMode::Enforce`] when it is spent; admits on
     /// any Redis error.
     pub async fn check(&self, request: &RateLimitRequest<'_>) -> Result<(), RateLimited> {
         let Some(limits) = &self.limits else {
             return Ok(());
         };
-        let mut refused: Option<RateLimited> = None;
-        for limit in limits
-            .limits
-            .iter()
-            .filter(|limit| limit.applies_to(request.route))
-        {
-            let key = limit.scope.bucket_key(&limit.name, request);
-            let decision = match limits.bucket.take(&key, limit.rps, limit.burst).await {
-                Ok(TokenOutcome::Admitted { .. }) => metrics::Decision::Admitted,
-                Ok(TokenOutcome::RateLimited { remaining }) => {
-                    let retry_after = rate_limited_retry_after(remaining, limit.rps);
-                    if refused
-                        .as_ref()
-                        .is_none_or(|refused| retry_after > refused.retry_after)
-                    {
-                        refused = Some(RateLimited {
-                            limit: limit.name.clone(),
-                            retry_after,
-                        });
-                    }
-                    metrics::Decision::Rejected
-                }
-                Err(error) => {
-                    tracing::debug!(%error, limit = %limit.name, "request rate limit store unavailable; admitting");
-                    metrics::Decision::StoreUnavailable
-                }
-            };
-            metrics::decision(limit, request.route, limits.mode, decision);
-        }
+        let Some(limit) = limits.limits.get(request.route) else {
+            return Ok(());
+        };
+        let key = request_rate_key(&limits.scope, &limit.route);
+        let (decision, refused) = match limits.bucket.take(&key, limit.rps, limit.burst()).await {
+            Ok(TokenOutcome::Admitted { .. }) => (metrics::Decision::Admitted, None),
+            Ok(TokenOutcome::RateLimited { remaining }) => (
+                metrics::Decision::Rejected,
+                Some(RateLimited {
+                    retry_after: rate_limited_retry_after(remaining, limit.rps),
+                }),
+            ),
+            Err(error) => {
+                tracing::debug!(%error, resource_name = %limit.route, "request rate limit store unavailable; admitting");
+                (metrics::Decision::StoreUnavailable, None)
+            }
+        };
+        metrics::decision(&limit.route, limits.mode, decision);
         match (limits.mode, refused) {
             (RateLimitMode::Enforce, Some(refused)) => Err(refused),
             _ => Ok(()),
@@ -385,7 +331,7 @@ impl RequestRateLimiter {
 mod metrics {
     use pplx_space_metrics_emit::{counter, tag};
 
-    use super::{RateLimit, RateLimitMode};
+    use super::RateLimitMode;
 
     #[derive(Debug, Clone, Copy)]
     pub(super) enum Decision {
@@ -394,12 +340,7 @@ mod metrics {
         StoreUnavailable,
     }
 
-    pub(super) fn decision(
-        limit: &RateLimit,
-        route: &str,
-        mode: RateLimitMode,
-        decision: Decision,
-    ) {
+    pub(super) fn decision(route: &str, mode: RateLimitMode, decision: Decision) {
         let decision = match decision {
             Decision::Admitted => "admitted",
             Decision::Rejected => "rejected",
@@ -409,9 +350,7 @@ mod metrics {
             "sandbox.api.rate_limit.decision",
             1,
             &[
-                tag("limit", limit.name.as_str()),
                 tag("resource_name", route),
-                tag("scope", limit.scope.as_str()),
                 tag("mode", mode.as_str()),
                 tag("decision", decision),
             ],
