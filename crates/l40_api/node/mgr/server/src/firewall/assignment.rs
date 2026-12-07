@@ -382,23 +382,20 @@ impl FirewallAssignments {
     }
 
     /// The first pass kept `generation`: drops its fallback, and any refusal
-    /// no newer. A removal that fails is logged; a restart then decides again,
-    /// or reads the refusal again.
+    /// no newer. A removal that fails is logged; a refusal it leaves no
+    /// longer counts, and a fallback it leaves has a restart decide again.
     pub fn keep(&self, generation: u64) {
         let _writer = self
             .writer
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if self.refusal().is_some_and(|r| r.generation <= generation) {
-            self.refusal.store(None);
-            // First, so the fallback a failed removal leaves has a restart decide again.
-            if !self.remove_logged(REFUSED) {
-                return;
-            }
-        }
         if self.fallback().is_some_and(|f| f.generation == generation) {
             self.remove_logged(FALLBACK);
             self.fallback.store(None);
+        }
+        if self.refusal().is_some_and(|r| r.generation <= generation) {
+            self.remove_logged(REFUSED);
+            self.refusal.store(None);
         }
     }
 
@@ -460,14 +457,12 @@ impl FirewallAssignments {
             .map_err(|error| AcceptError::Write(error.into_status()))
     }
 
-    fn remove_logged(&self, suffix: &str) -> bool {
+    fn remove_logged(&self, suffix: &str) {
         let path = sibling(&self.path, suffix);
-        let Err(error) = self.durable(FileOp::Remove(&path)) else {
-            return true;
-        };
-        let error = error.into_status();
-        tracing::warn!(path = %path.display(), %error, "firewall assignment file not removed");
-        false
+        if let Err(error) = self.durable(FileOp::Remove(&path)) {
+            let error = error.into_status();
+            tracing::warn!(path = %path.display(), %error, "firewall assignment file not removed");
+        }
     }
 
     /// Runs one write or removal, durably.

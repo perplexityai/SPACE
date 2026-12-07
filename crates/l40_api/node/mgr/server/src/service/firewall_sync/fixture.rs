@@ -27,11 +27,12 @@
 //! on the only one listed, and none verifies, a node-wide binding takes the
 //! record back to the generation before it, or to none, which launches
 //! unchecked; the slots kept their old tables. Anything else leaves it
-//! undecided, and launches checked against it, until a redelivery or restart. A generation refused so, or by
-//! its trial, is remembered on disk until a pass keeps it or a newer one, and
-//! answers a question about it as the trial's refusal does; a redelivery
-//! tries it again. A revert that can't be written is reread once, then leaves
-//! the record, which launches are checked against as before.
+//! undecided, and launches checked against it, until a redelivery or
+//! restart. A generation refused so, or by its trial, is remembered on disk
+//! until a pass keeps it or a newer one, and answers a question about it as
+//! the trial's refusal does; a redelivery tries it again. A revert that can't
+//! be written is reread once, then leaves the record, which launches are
+//! checked against as before.
 //!
 //! The record binds the node: without one, the first accepted assignment
 //! binds the delivery's node ID, durably before it is acknowledged, and an
