@@ -12,7 +12,9 @@ use super::verify::{Verification, verify_with};
 use super::{Nft, render};
 use crate::slot_pool::firewall_rules::cut_install_error;
 
-/// The whole trial's budget, inside node-ctl's 10 s budget for a delivery.
+/// The budget the trial's nft runs share, inside node-ctl's 10 s budget for a
+/// delivery, which the untimed scheduling and namespace creation before them
+/// also spend.
 const BUDGET: Duration = crate::host_command::PROBE_BUDGET;
 
 #[derive(Debug, PartialEq, Eq)]
