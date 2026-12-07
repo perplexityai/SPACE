@@ -20,7 +20,8 @@
 //! assignment for any other node is refused after that. A record that can't
 //! be read leaves the store unavailable, refusing deliveries and launches
 //! until a delivery rereads it. A reread replaces any armed pass with a fresh
-//! one of the record, or none without one.
+//! one of the record, or none without one, and keeps the slots' refusals when
+//! the record is still the armed node and generation.
 //!
 //! An uncertain result, such as an inconclusive readback, a job that ended
 //! without a result or a store that can't confirm it, is only its slot's: the
@@ -597,13 +598,19 @@ impl FirewallSync {
     }
 
     /// Replaces any armed pass with a fresh one of the record, if it can be
-    /// read: a reread record may not be the one armed.
+    /// read: a reread record may not be the one armed. The fresh pass keeps
+    /// the armed one's refusals when the record names its node and generation.
     fn arm_recorded(&self) {
         if let Ok(recorded) = self.assignments.current() {
             self.wanted.send_modify(|wanted| {
-                *wanted = None;
+                let armed = wanted.take();
                 if let Some(recorded) = recorded {
                     arm(wanted, recorded.node_id, recorded.generation);
+                }
+                if let (Some(fresh), Some(armed)) = (wanted.as_mut(), armed)
+                    && (fresh.node_id, fresh.generation) == (armed.node_id, armed.generation)
+                {
+                    fresh.refused = armed.refused;
                 }
             });
         }

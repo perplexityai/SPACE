@@ -482,3 +482,31 @@ async fn a_refusal_lasts_until_an_install_there_verifies() {
     let round_3 = bounded(sync.observe(pool, 13, 3).unwrap()).await;
     assert_eq!(outcomes(&round_3), [SlotOutcome::Verified, mismatch]);
 }
+
+// Catches a store reread of the same record that forgets a refusal before an
+// install on its slot verifies.
+#[tokio::test]
+async fn a_reread_of_the_armed_record_keeps_its_refusals() {
+    use SlotState::Leased;
+    let refuses = Some(Fault::Refuses);
+    let bound = bind_slots(BoundSlots::All, refuses, None, WAIT, &[Leased, Leased]).await;
+    let (sync, pool) = (
+        bound.service.firewall_sync.clone().unwrap(),
+        &bound.service.pool,
+    );
+    sync_all(&bound.service, 12).await;
+    passed(&bound.service, 12).await.unwrap();
+
+    // The delivery that rereads 12 arms a fresh pass, which doesn't reach busy slot 1.
+    *bound.host.fault.lock().unwrap() = None;
+    make_unavailable(&sync.assignments);
+    let held = busy(pool, 1);
+    sync_all(&bound.service, 12).await;
+    passed(&bound.service, 12).await.unwrap();
+    drop(held);
+    let refused = SlotOutcome::Failed(Failure::InstallRefused {
+        error: REFUSAL.into(),
+    });
+    let round_1 = bounded(sync.observe(pool, 12, 1).unwrap()).await;
+    assert_eq!(outcomes(&round_1), [SlotOutcome::Verified, refused]);
+}
