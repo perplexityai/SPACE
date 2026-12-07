@@ -14,7 +14,8 @@
 //! check passes, so issuance stops while checks stall, for whatever reason:
 //! the operator sees `awaiting_proof` hold while `unissued` stops falling, and
 //! pauses or aborts. A node that never comes back holds its slot until the
-//! rollout is aborted: its check is never leased, so never failed.
+//! rollout is aborted: its check is never leased, so never failed. One whose
+//! `nodes` row is deleted before it's issued no longer holds completion.
 //!
 //! The gate: while any item is failed, rolling leases only due checks
 //! ([`lease_checks`]), and once a check fails, the tick releases the first
@@ -30,12 +31,12 @@
 //!
 //! Promotion, pause, resume and abort are an operator's. The controller
 //! writes the rollout's phase only to complete it: every rolling tick, once
-//! every saved target is done, [`complete_rollout`] finishes it and adopts its
-//! revision, moving the other live workers not on it yet to it and queuing
-//! their wakeups with [`RevivingWakeup`]. An abort moves each target still on
-//! the rollout's revision to the adopted one, if there is one, and queues the
-//! workers' wakeups itself, reviving held ones, since no check follows to ask
-//! them.
+//! every saved target is done or unissued on a deleted node,
+//! [`complete_rollout`] finishes it and adopts its revision, moving the other
+//! live workers not on it yet to it and queuing their wakeups with
+//! [`RevivingWakeup`]. An abort moves each target still on the rollout's
+//! revision to the adopted one, if there is one, and queues the workers'
+//! wakeups itself, reviving held ones, since no check follows to ask them.
 //!
 //! It runs only where [`settings::ENABLED_ENV`] turns it on, which only Kind
 //! allows: no production pacing, lease or check policy is approved. Before
@@ -310,7 +311,7 @@ pub(crate) async fn tick(pool: &PgPool, config: &Config) -> Result<Vec<Handled>,
     Ok(handled)
 }
 
-/// Complete `rollout` if every saved target is done. Every rolling tick
+/// Complete `rollout` if [`complete_rollout`] allows it. Every rolling tick
 /// tries, leased or not, so a rollout proven before a controller stopped
 /// completes on any leader's next tick. The unlocked read spares the control
 /// lock, which starts and Fetch's saves wait on, while completion can't

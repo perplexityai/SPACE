@@ -5,7 +5,9 @@
 //! Progress is out of the rollout's targets, its items as frozen at the
 //! start, whatever nodes are registered now. Done stays done: an item's
 //! evidence age and a later assignment are reported beside it, never
-//! folded into it.
+//! folded into it. A completed rollout's pending items are the unissued ones
+//! its completion skipped, their nodes' rows deleted, each saying so in
+//! `last_error`.
 
 use std::num::NonZeroU32;
 
