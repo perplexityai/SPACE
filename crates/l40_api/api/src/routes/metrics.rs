@@ -53,7 +53,10 @@ pub async fn record_sandbox_route_metrics(
     response
 }
 
-fn sandbox_route_metric(method: &Method, path: &str) -> Option<SandboxApiMetricIdentity> {
+pub(super) fn sandbox_route_metric(
+    method: &Method,
+    path: &str,
+) -> Option<SandboxApiMetricIdentity> {
     let segments = path
         .trim_matches('/')
         .split('/')
@@ -64,7 +67,7 @@ fn sandbox_route_metric(method: &Method, path: &str) -> Option<SandboxApiMetricI
     native_route_metric(method, segments).or_else(|| ecw_route_metric(method, segments))
 }
 
-fn normalized_route_segments<'a>(segments: &'a [&'a str]) -> &'a [&'a str] {
+pub(super) fn normalized_route_segments<'a>(segments: &'a [&'a str]) -> &'a [&'a str] {
     match segments {
         ["api", "v1", ..] => segments.get(1..).unwrap_or(segments),
         ["e2b", "api", ..] => segments.get(2..).unwrap_or(segments),

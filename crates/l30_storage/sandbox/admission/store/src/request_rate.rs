@@ -2,15 +2,20 @@ use pplx_space_redis_limiter::token_bucket::{ConsumeOutcome, RedisTokenBucket};
 
 use crate::{AdmissionStoreError, TokenOutcome};
 
-/// Redis key for the cluster-wide request-rate cap on space-api's
-/// restore-capable routes. Namespaced apart from the activation bucket so the
-/// two never charge each other.
-const RESTORE_ROUTE_REQUEST_BUCKET: &str = "space:api:restore_route_requests";
+/// Prefix of every space-api request-rate bucket key, namespaced apart from
+/// the activation bucket so the two never charge each other.
+const REQUEST_RATE_KEY_PREFIX: &str = "space:api:rate_limit";
 
-/// The cluster-wide request token bucket for space-api's restore-capable
-/// routes, shared by every replica that points at the same Redis. Unlike
-/// [`crate::ActivationBucket`] it is charged once per request, whatever the
-/// request turns out to do.
+/// The Redis key of the request-rate bucket for `limit` within `scope`, such
+/// as `cluster`. Every replica that names the same scope and limit shares the
+/// bucket.
+pub fn request_rate_key(scope: &str, limit: &str) -> String {
+    format!("{REQUEST_RATE_KEY_PREFIX}:{scope}:{limit}")
+}
+
+/// space-api's request-rate token buckets, shared by every replica that
+/// points at the same Redis. Unlike [`crate::ActivationBucket`] a bucket is
+/// charged once per request, whatever the request turns out to do.
 #[derive(Clone)]
 pub struct RequestRateBucket {
     bucket: RedisTokenBucket,
@@ -25,16 +30,18 @@ impl RequestRateBucket {
         Ok(Self { bucket })
     }
 
-    /// Atomically refill the bucket at `refill_rps` up to `burst`, then take
-    /// one token if it holds one. `refill_rps` and `burst` must be positive.
+    /// Atomically refill the bucket at `key` at `refill_rps` up to `burst`,
+    /// then take one token if it holds one. `refill_rps` and `burst` must be
+    /// positive.
     pub async fn take(
         &self,
+        key: &str,
         refill_rps: f64,
         burst: f64,
     ) -> Result<TokenOutcome, AdmissionStoreError> {
         let outcome = self
             .bucket
-            .consume(RESTORE_ROUTE_REQUEST_BUCKET, refill_rps, burst, 1.0)
+            .consume(key, refill_rps, burst, 1.0)
             .await
             .map_err(AdmissionStoreError::from_inner)?;
         Ok(match outcome {
@@ -43,11 +50,11 @@ impl RequestRateBucket {
         })
     }
 
-    /// Delete the bucket so a test starts from a full one.
+    /// Delete the bucket at `key` so a test starts from a full one.
     #[cfg(feature = "test-support")]
-    pub async fn clear(&self) -> Result<(), AdmissionStoreError> {
+    pub async fn clear(&self, key: &str) -> Result<(), AdmissionStoreError> {
         self.bucket
-            .clear(RESTORE_ROUTE_REQUEST_BUCKET)
+            .clear(key)
             .await
             .map_err(AdmissionStoreError::from_inner)
     }
