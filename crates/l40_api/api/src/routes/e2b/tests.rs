@@ -1544,6 +1544,73 @@ async fn e2b_request_log_carries_client_address_and_user_agent() {
     assert_missing_event_field(event, "org_id");
 }
 
+async fn send_unauthenticated(app: &Router, method: Method, uri: String) -> TestResult<Response> {
+    Ok(app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(method)
+                .uri(uri)
+                .header(header::HOST, TEST_ECW_API_HOST)
+                .body(Body::empty())?,
+        )
+        .await?)
+}
+
+/// A spent restore-route cap refuses connect and resume before auth runs: no
+/// API key is sent, and the answer is the cap's 429, not a 401. Other routes
+/// still reach auth.
+#[tokio::test]
+async fn a_spent_restore_route_cap_refuses_connect_and_resume_before_auth() -> TestResult {
+    use pplx_space_db_test_fixtures::try_redis_url;
+    use pplx_space_sandbox_admission::restore_route_rate_cap::RestoreRouteRateCap;
+    use pplx_space_sandbox_admission_store::RequestRateBucket;
+
+    let Some((_redis, redis_url)) = try_redis_url().await? else {
+        return Ok(());
+    };
+    // The bucket key is fixed, so this test takes its own logical DB.
+    let bucket = RequestRateBucket::from_url(&format!("{}/9", redis_url.trim_end_matches('/')))?;
+    bucket.clear().await?;
+    let mut state = test_state().await;
+    // One token, refilling too slowly to grant another during the test.
+    state.restore_route_rate_cap = RestoreRouteRateCap::with_bucket(0.001, 1.0, bucket);
+    let app =
+        path_root_router_with_ecw_hosts(state.clone(), test_ecw_host_config()).with_state(state);
+    let sandbox_id = SandboxId::new();
+
+    // The first connect takes the only token and goes on to auth.
+    let first: Response = send_unauthenticated(
+        &app,
+        Method::POST,
+        format!("/v2/sandboxes/{sandbox_id}/connect"),
+    )
+    .await?;
+    assert_eq!(first.status(), StatusCode::UNAUTHORIZED);
+
+    for uri in [
+        format!("/v2/sandboxes/{sandbox_id}/connect"),
+        format!("/sandboxes/{sandbox_id}/connect"),
+        format!("/sandboxes/{sandbox_id}/resume"),
+    ] {
+        let response: Response = send_unauthenticated(&app, Method::POST, uri.clone()).await?;
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS, "{uri}");
+        assert!(
+            response.headers().contains_key(header::RETRY_AFTER),
+            "{uri}"
+        );
+    }
+    for (method, uri) in [
+        (Method::GET, format!("/sandboxes/{sandbox_id}")),
+        (Method::POST, format!("/sandboxes/{sandbox_id}/pause")),
+        (Method::POST, "/v2/sandboxes".to_string()),
+    ] {
+        let response: Response = send_unauthenticated(&app, method, uri.clone()).await?;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{uri}");
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn e2b_fork_request_log_omits_raw_caller_metadata() {
     let events = Arc::new(Mutex::new(Vec::new()));

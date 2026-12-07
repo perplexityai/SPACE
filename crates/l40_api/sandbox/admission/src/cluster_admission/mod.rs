@@ -793,7 +793,7 @@ fn check_unscheduled_pod_backlog(
 /// rejection it is always in `[0, 1)` however many callers are queued behind it.
 /// Everything above the floor is therefore policy, and the policy is to spread
 /// the shed population rather than pick one number for all of it.
-fn rate_limited_retry_after(remaining: f64, refill_rps: f64) -> Duration {
+pub(crate) fn rate_limited_retry_after(remaining: f64, refill_rps: f64) -> Duration {
     // Every activation requests exactly one token, so the deficit is whatever
     // fraction of that token the bucket is short.
     jittered_retry_after(earliest_refill(1.0 - remaining, refill_rps))

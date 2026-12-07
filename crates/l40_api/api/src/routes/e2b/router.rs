@@ -66,10 +66,56 @@ fn protected_e2b_api_routes(state: AppState) -> Router<AppState> {
             state.clone(),
             crate::middleware::auth::require_e2b_api_key,
         ))
+        // Outside auth, so a capped request is refused before any database
+        // work, including the API-key lookup.
+        .layer(middleware::from_fn_with_state(
+            state.restore_route_rate_cap.clone(),
+            cap_restore_routes,
+        ))
         .merge(file_upload_routes().layer(middleware::from_fn_with_state(
             state,
             require_file_upload_capability_or_api_key,
         )))
+}
+
+/// Refuse a connect or resume once the cluster-wide request cap is spent,
+/// before any handler or auth work. Every other route passes through.
+async fn cap_restore_routes(
+    State(cap): State<pplx_space_sandbox_admission::restore_route_rate_cap::RestoreRouteRateCap>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if request.method() == axum::http::Method::POST
+        && is_restore_route(request.uri().path())
+        && let Err(refused) = cap.check().await
+    {
+        return super::E2bApiError::server_rate_limited()
+            .with_retry_after(refused.retry_after)
+            .into_response();
+    }
+    next.run(request).await
+}
+
+/// `/sandboxes/{id}/connect`, `/v2/sandboxes/{id}/connect` and
+/// `/sandboxes/{id}/resume`: the ECW routes that can restore a sandbox.
+pub(super) fn is_restore_route(path: &str) -> bool {
+    let path = path.trim_start_matches('/');
+    let (v2, path) = match path.strip_prefix("v2/") {
+        Some(rest) => (true, rest),
+        None => (false, path),
+    };
+    let mut segments = path.split('/');
+    match (
+        segments.next(),
+        segments.next(),
+        segments.next(),
+        segments.next(),
+    ) {
+        (Some("sandboxes"), Some(id), Some(action), None) if !id.is_empty() => {
+            action == "connect" || (action == "resume" && !v2)
+        }
+        _ => false,
+    }
 }
 
 async fn require_file_upload_capability_or_api_key(

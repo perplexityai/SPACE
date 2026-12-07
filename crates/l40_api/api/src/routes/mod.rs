@@ -45,6 +45,11 @@ pub struct AppState {
     /// reconnect operations. Guardrail against a single client saturating the
     /// Kubernetes control-plane API. See [`crate::client_concurrency`].
     pub client_concurrency: crate::client_concurrency::ClientConcurrencyLimiter,
+    /// Blunt cluster-wide request cap on the ECW connect and resume routes,
+    /// checked before auth. See
+    /// [`pplx_space_sandbox_admission::restore_route_rate_cap`].
+    pub restore_route_rate_cap:
+        pplx_space_sandbox_admission::restore_route_rate_cap::RestoreRouteRateCap,
     /// Per-org and per-user live-sandbox limits for native creates. See
     /// [`crate::native_sandbox_limits`].
     pub native_sandbox_limits: crate::native_sandbox_limits::NativeSandboxLimits,
@@ -330,6 +335,9 @@ impl AppState {
             template_controller,
             client_classification,
             client_concurrency,
+            restore_route_rate_cap:
+                pplx_space_sandbox_admission::restore_route_rate_cap::RestoreRouteRateCap::from_env(
+                ),
             native_sandbox_limits,
             readiness,
             drain_signal,

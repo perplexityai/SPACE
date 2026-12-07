@@ -1,7 +1,8 @@
 //! The sandbox admission limiters' state in Redis.
 //!
 //! [`ActivationBucket`] is the cluster-wide sandbox activation token bucket,
-//! under one fixed key. [`ConcurrencySlots`] holds each client's in-flight
+//! under one fixed key. [`RequestRateBucket`] is the cluster-wide request cap
+//! on space-api's restore-capable routes, under another. [`ConcurrencySlots`] holds each client's in-flight
 //! slots, under a key per client bucket that [`slot_key`] names.
 //! [`LivePendingSet`] holds the sandboxes each client is starting, which the
 //! per-client live cap counts before the substrate shows them, under one
@@ -19,6 +20,7 @@ mod activation;
 mod concurrency;
 mod error;
 mod live_pending;
+mod request_rate;
 
 pub use activation::{ActivationBucket, TokenOutcome};
 pub use concurrency::{ConcurrencyBucket, ConcurrencySlots, SlotKey, SlotOutcome, slot_key};
@@ -26,3 +28,4 @@ pub use error::AdmissionStoreError;
 pub use live_pending::{LivePendingSet, PendingOwners, PendingRead, ReserveVerdict};
 pub use pplx_space_sandbox_admission_model::CountedIds;
 pub use pplx_space_sandbox_admission_model::pending::{Member, PendingTiming};
+pub use request_rate::RequestRateBucket;
