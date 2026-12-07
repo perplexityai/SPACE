@@ -44,6 +44,9 @@ from space_smoke.capabilities import (
     NodeContainer,
     LimiterProbeOutcome,
     PodNetwork,
+    FirewallRulesReadback,
+    HeldProcesses,
+    NodeServiceContainer,
     TcpProbe,
     TcpTarget,
     AdminNodeGroupView,
@@ -198,6 +201,7 @@ from space_smoke.runtime import (
     NoWarmPoolPod,
     ScenarioTimedOut,
     SmokeConfigurationError,
+    InconclusiveSmoke,
     cleanup_seconds_left,
     run_concurrently,
 )
@@ -641,6 +645,33 @@ def _recorded_environment_placement_gate(recorded: str) -> dict[str, str | None]
         raise SmokeConfigurationError(
             "the recorded environment placement gate holds an entry a restore cannot write"
         )
+    return standing
+
+
+def _check_firewall_rules_env(values: Mapping[str, str | None]) -> None:
+    for key, value in values.items():
+        accepts = FIREWALL_RULES_ENV_KEYS.get(key)
+        if accepts is None:
+            raise ValueError(f"refusing non-firewall-rules env key {key!r}")
+        if value is not None and (not isinstance(value, str) or not accepts(value)):
+            raise ValueError(f"refusing firewall rules env value {value!r} for {key}")
+
+
+def _recorded_firewall_rules_env(recorded: str) -> dict[str, str | None]:
+    """The standing firewall rules settings a Lease recorded, refused unless every entry is restorable."""
+
+    try:
+        standing = json.loads(recorded)
+    except json.JSONDecodeError as error:
+        raise SmokeConfigurationError("the recorded firewall rules settings are not JSON") from error
+    if not isinstance(standing, dict) or not standing:
+        raise SmokeConfigurationError("the recorded firewall rules settings are not a mapping")
+    try:
+        _check_firewall_rules_env(standing)
+    except ValueError as error:
+        raise SmokeConfigurationError(
+            f"the recorded firewall rules settings hold an entry a restore cannot write: {error}"
+        ) from error
     return standing
 
 
@@ -1190,6 +1221,78 @@ TEMPLATE_CAMPAIGN_ENV_KEYS = (
     f"controller:{TEMPLATE_STORAGE_ALLOW_PLAINTEXT_ENDPOINTS_ENV}",
 )
 TEMPLATE_CAMPAIGN_ENV_VALUES = frozenset({"", "true", "false"})
+# The firewall rules rollout path's switches, which no Kind chart turns on
+# (`space_smoke/firewall_rules.py`), keyed `<workload>:<key>` in the order a
+# run turns them on: the Internal API's enrollment and grants first, then
+# node-manager's binding before node-ctl delivers (node-ctl doesn't resend a
+# Sync node-manager refused), the controller, and the public APIs last.
+FIREWALL_RULES_ENV_ANNOTATION = "space.pplx.net/smoke-firewall-rules-env"
+# Stamped on the node-ctl Lease by the firewall rules writer, so a killed
+# writer's Lease can be reclaimed, as the slot-pool writer's node-manager
+# Lease can.
+FIREWALL_RULES_NODE_CTL_HOLDER_ANNOTATION = "space.pplx.net/smoke-firewall-rules-node-ctl-holder"
+FIREWALL_RULES_WORKLOADS = ("internal-api", "node-manager", "node-ctl", "controller", "api", "admin-api")
+FIREWALL_RULES_DAEMONSETS: Mapping[str, tuple[str, str]] = {
+    "node-manager": (f"space-{NODE_MANAGER}", NODE_MANAGER),
+    "node-ctl": (f"space-{NODE_CTL}", NODE_CTL),
+}
+FIREWALL_RULES_ENROLLMENT_ENV = "SPACE_FIREWALL_RULES_ENROLLMENT_ENABLED"
+CLUSTER_API_ALLOWED_SERVICE_ACCOUNTS_ENV = "SPACE_CLUSTER_API_AUTH_ALLOWED_SERVICE_ACCOUNTS"
+_FIREWALL_RULES_FLAG = frozenset({"", "true", "false"})
+_FIREWALL_RULES_TIMING = re.compile(r"[1-9][0-9]{0,3}")
+FIREWALL_RULES_ENV_KEYS: Mapping[str, Callable[[str], bool]] = {
+    f"internal-api:{FIREWALL_RULES_ENROLLMENT_ENV}": _FIREWALL_RULES_FLAG.__contains__,
+    "internal-api:SPACE_CLUSTER_API_AUTH_FIREWALL_RULES_FETCH_SERVICE_ACCOUNTS": {"", "space-node-ctl"}.__contains__,
+    "internal-api:SPACE_CLUSTER_API_AUTH_FIREWALL_RULES_REPORT_SERVICE_ACCOUNTS": {"", "space-node-ctl"}.__contains__,
+    "node-manager:SPACE_NODEMGR_FIREWALL_RULES_SYNC_ENABLED": _FIREWALL_RULES_FLAG.__contains__,
+    "node-manager:SPACE_NODEMGR_NETWORK_POOL_TARGET": {"0", "1"}.__contains__,
+    "node-manager:SPACE_NODEMGR_NETWORK_POOL_RETAIN_READY": {"0", "1"}.__contains__,
+    "node-ctl:SPACE_NODECTL_FIREWALL_RULES_ENABLED": _FIREWALL_RULES_FLAG.__contains__,
+    # A test hook naming the one worker whose reports node-ctl drops.
+    "node-ctl:SPACE_NODECTL_TEST_FIREWALL_RULES_WITHHOLD_REPORT": lambda v: bool(
+        re.fullmatch(r"[a-z0-9]([a-z0-9.-]{0,61}[a-z0-9])?", v)
+    ),
+    "controller:SPACE_FIREWALL_RULES_CONTROLLER_ENABLED": _FIREWALL_RULES_FLAG.__contains__,
+    "controller:SPACE_FIREWALL_RULES_CONTROLLER_TICK_SECS": lambda v: bool(_FIREWALL_RULES_TIMING.fullmatch(v)),
+    "controller:SPACE_FIREWALL_RULES_CONTROLLER_FIRST_CHECK_IN_SECS": lambda v: bool(_FIREWALL_RULES_TIMING.fullmatch(v)),
+    "controller:SPACE_FIREWALL_RULES_CONTROLLER_REVISIT_IN_SECS": lambda v: bool(_FIREWALL_RULES_TIMING.fullmatch(v)),
+    f"api:{FIREWALL_RULES_ENROLLMENT_ENV}": _FIREWALL_RULES_FLAG.__contains__,
+    f"admin-api:{FIREWALL_RULES_ENROLLMENT_ENV}": _FIREWALL_RULES_FLAG.__contains__,
+}
+# The test-owned destinations' interface in each worker's host network
+# namespace, and the name their listeners run under.
+FIREWALL_RULES_DESTINATION_LINK = "space-smoke-fw"
+FIREWALL_RULES_LISTENER_NAME = "space-smoke-fw-listener"
+# Outside every private range the guest's pre-TPROXY guardrails drop, and
+# outside the sandbox namespace policy's exceptions.
+FIREWALL_RULES_DESTINATION_NETWORK = ipaddress.IPv4Network("198.18.0.0/15")
+# Where a worker's node-manager saves the firewall assignment it accepted.
+FIREWALL_RULES_ASSIGNMENT_RECORD = "/space/run/node-manager/firewall-assignment.json"
+# The bounded session that holds firewall assignment rows (`hold_firewall_rules_assignments`).
+FIREWALL_RULES_HOLD_APPLICATION = "space-smoke-firewall-hold"
+FIREWALL_RULES_NODE_ROUND_SQL = """\
+SELECT coalesce((
+    SELECT json_build_object(
+        'pending_round', pending_round,
+        'pending_round_issued_at', pending_round_issued_at,
+        'accepted_round', accepted_round,
+        'accepted_generation', (accepted_report->>'assignment_generation')::bigint)
+    FROM firewall_rules_node_observations WHERE node_id = '{node_id}'), 'null'::json)
+"""
+FIREWALL_RULES_HOLD_HELD_SQL = f"""\
+SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+               WHERE application_name = '{FIREWALL_RULES_HOLD_APPLICATION}' AND query LIKE 'SELECT pg_sleep%')
+"""
+FIREWALL_RULES_HOLD_BLOCKED_SQL = f"""\
+SELECT coalesce(json_agg(json_build_object('pid', a.pid, 'state', a.state, 'query', left(a.query, 200))), '[]')
+FROM pg_stat_activity a
+WHERE EXISTS (SELECT 1 FROM pg_stat_activity h
+              WHERE h.application_name = '{FIREWALL_RULES_HOLD_APPLICATION}' AND h.pid = ANY(pg_blocking_pids(a.pid)))
+"""
+FIREWALL_RULES_HOLD_END_SQL = f"""\
+SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity
+WHERE application_name = '{FIREWALL_RULES_HOLD_APPLICATION}'
+"""
 SELECTOR_KEY_ENV = "SPACE_SANDBOX_NODE_SELECTOR_KEY"
 SELECTOR_VALUE_ENV = "SPACE_SANDBOX_NODE_SELECTOR_VALUE"
 SELECTOR_LABELS_ENV = "SPACE_SANDBOX_NODE_SELECTOR_LABELS"
@@ -1243,6 +1346,8 @@ KIND_NODE_API_PORT = 9800
 # The node-local paths `block_node_traffic` cuts.
 NODE_TRAFFIC_OBJECT_STORE = "object-store"
 NODE_TRAFFIC_NODE_API = "node-api"
+# node-ctl's own calls to the Internal API, by its container's cgroup.
+NODE_TRAFFIC_NODE_CTL_INTERNAL_API = "node-ctl-internal-api"
 KIND_INTERNAL_API_SELECTOR = "app.kubernetes.io/name=space-internal-api"
 PENDING_BACKUP_QUEUE_SQL = """\
 SELECT artifact_id::text, artifact_kind FROM node_local_backup_pending
@@ -1787,6 +1892,49 @@ class AdminReapIncomplete(SmokeConfigurationError):
     def __init__(self, message: str, pending: Sequence[str]) -> None:
         super().__init__(message)
         self.pending = list(pending)
+
+
+class NodeManagerWatch:
+    """A running `stop_node_manager_when` watch."""
+
+    def __init__(
+        self, harness: KindHarness, node_name: str, process: subprocess.Popen[str], tag: str, timeout: float
+    ) -> None:
+        self._harness, self._node_name, self._process = harness, node_name, process
+        self._tag, self._timeout, self._cancelled = tag, timeout, False
+
+    def cancel(self) -> None:
+        """End the watch on the node too: a killed `docker exec` leaves it running."""
+
+        if self._process.poll() is None:
+            self._cancelled = True
+            self._harness._docker_exec(self._node_name, "pkill", "-f", self._tag)
+            self._process.kill()
+            self._process.wait(timeout=30)
+
+    def wait(self) -> HeldProcesses | None:
+        """The held processes, also after a cancel that came once it had stopped them."""
+
+        try:
+            out, err = self._process.communicate(timeout=self._timeout)
+        finally:
+            self.cancel()
+        lines = [line for line in (out or "").splitlines() if line.startswith("{")]
+        held = None
+        if lines:
+            report = json.loads(lines[-1])
+            held = HeldProcesses(
+                node_name=self._node_name,
+                main=int(report["main"]),
+                pids=tuple(int(pid) for pid in report["stopped"]),
+                stopped_at=float(report["at"]),
+                detail=report,
+            )
+        if self._process.returncode not in (0, 2) and not self._cancelled:
+            if held is not None:
+                self._harness.continue_held(held)
+            raise SmokeConfigurationError(f"the node-manager watch on {self._node_name} failed: {err!r:.300}")
+        return held
 
 
 class KindHarness:
@@ -4982,6 +5130,481 @@ class KindHarness:
             ownership=ownership,
         )
 
+    # --- firewall rules settings -----------------------------------------------
+
+    def _firewall_rules_deployment(self, workload: str) -> str | None:
+        if workload == "admin-api":
+            return self._admin_api_deployment()
+        return {
+            "internal-api": self._internal_api_deployment,
+            "controller": self._controller_deployment,
+            "api": self._public_api_deployment,
+        }[workload]()
+
+    def firewall_rules_env(self) -> dict[str, str | None]:
+        """`<workload>:<key>` literals of the firewall rules settings; no admin-api keys on a bench without one."""
+
+        env: dict[str, str | None] = {}
+        for workload in FIREWALL_RULES_WORKLOADS:
+            keys = [key.split(":", 1)[1] for key in FIREWALL_RULES_ENV_KEYS if key.startswith(f"{workload}:")]
+            if workload in FIREWALL_RULES_DAEMONSETS:
+                daemonset, container = FIREWALL_RULES_DAEMONSETS[workload]
+                literals = {key: self._daemonset_env_literal(daemonset, container, key) for key in keys}
+            else:
+                name = self._firewall_rules_deployment(workload)
+                if name is None:
+                    continue
+                literals = self._deployment_env_literals(name, keys)
+            env.update({f"{workload}:{key}": value for key, value in literals.items()})
+        return env
+
+    def cluster_api_allowed_service_accounts(self) -> str | None:
+        """The literal ClusterApi caller allowlist on the Internal API."""
+
+        return self._deployment_env_literals(
+            self._internal_api_deployment(), (CLUSTER_API_ALLOWED_SERVICE_ACCOUNTS_ENV,)
+        )[CLUSTER_API_ALLOWED_SERVICE_ACCOUNTS_ENV]
+
+    def set_firewall_rules_env(
+        self,
+        values: Mapping[str, str | None],
+        *,
+        restore: bool,
+        record: Mapping[str, str | None] | None = None,
+    ) -> None:
+        """Write the allowlisted firewall rules settings, awaiting each workload before the next.
+
+        Forward order to turn them on, reverse to `restore`. Only under the
+        public API mutation Lease; `record`, written to the Lease in the same
+        guarded patch as its renewal before the write, is what the next
+        holder's repair puts back if this run is killed.
+        """
+
+        _check_firewall_rules_env(values)
+        action = "a firewall rules settings write"
+        ownership = self._held_public_api_lease(action)
+        annotations = (
+            {FIREWALL_RULES_ENV_ANNOTATION: json.dumps(dict(record), sort_keys=True)}
+            if record is not None
+            else None
+        )
+        self._renew_lease(ownership, action, annotations)
+        self._write_firewall_rules_env(values, ownership=ownership, restore=restore)
+
+    def clear_firewall_rules_env_record(self) -> None:
+        action = "clearing the firewall rules settings record"
+        self._renew_lease(
+            self._held_public_api_lease(action), action, {FIREWALL_RULES_ENV_ANNOTATION: None}
+        )
+
+    def _write_firewall_rules_env(
+        self, values: Mapping[str, str | None], *, ownership: _LeaseOwnership, restore: bool
+    ) -> None:
+        self._require_isolated_kind("firewall rules env override")
+        order = reversed(FIREWALL_RULES_WORKLOADS) if restore else iter(FIREWALL_RULES_WORKLOADS)
+        for workload in order:
+            assignments = {
+                key.split(":", 1)[1]: value for key, value in values.items() if key.startswith(f"{workload}:")
+            }
+            if not assignments:
+                continue
+            self._renew_lease(ownership, f"a firewall rules write on {workload}")
+            if workload in FIREWALL_RULES_DAEMONSETS:
+                self._write_firewall_rules_daemonset(workload, assignments)
+                continue
+            name = self._firewall_rules_deployment(workload)
+            if name is None:
+                raise SmokeConfigurationError(f"refusing a {workload} env write on a bench that runs none")
+            with self._fast_rollout(name, ownership):
+                if self._set_deployment_env_only(name, assignments):
+                    self._await_deployment_rollout(name, timeout=300)
+            if workload in ("api", "admin-api"):
+                self.wait_public_api_ready(timeout=300)
+
+    def _write_firewall_rules_daemonset(self, workload: str, assignments: Mapping[str, str | None]) -> None:
+        """One write and rollout under that DaemonSet's own Lease, held only for it.
+
+        Each is stamped with its holder, as the network-slot writer's
+        node-manager Lease is, so a killed holder's Lease can be reclaimed.
+        """
+
+        daemonset, container = FIREWALL_RULES_DAEMONSETS[workload]
+        if workload == "node-manager":
+            release = self.acquire_worker_network_slots_mutation()
+            ownership = self._node_manager_lease_ownership
+        else:
+            release = self.acquire_node_ctl_mutation(stamped=True)
+            ownership = self._node_ctl_lease_ownership
+        try:
+            if ownership is None:
+                raise SmokeConfigurationError(f"refusing a {daemonset} write without its mutation Lease")
+            self._renew_lease(ownership, f"a firewall rules write on {daemonset}")
+            _require_ok(
+                self.kubectl(
+                    "set", "env", f"daemonset/{daemonset}", "-c", container,
+                    *[f"{k}-" if v is None else f"{k}={v}" for k, v in assignments.items()],
+                    timeout=30,
+                ),
+                f"set env on {daemonset}",
+            )
+            self._await_daemonset_rollout(daemonset, timeout=600)
+        finally:
+            release()
+
+    # --- firewall rules on the node --------------------------------------------
+
+    def node_service_container(
+        self, node_name: str, component: str, *, pod: str | None = None
+    ) -> NodeServiceContainer:
+        """The worker node service's pod and container; `pod` names it, else the node's one pod."""
+
+        pod = pod or self._node_service_pod(node_name, component)
+        document = json.loads(
+            _require_ok(self.kubectl("get", "pod", pod, "-o", "json", timeout=15), f"read {pod}") or "{}"
+        )
+        statuses = [
+            status for status in (document.get("status") or {}).get("containerStatuses") or ()
+            if status.get("name") == component
+        ]
+        specs = [
+            spec for spec in (document.get("spec") or {}).get("containers") or () if spec.get("name") == component
+        ]
+        if len(statuses) != 1 or len(specs) != 1 or not (document.get("metadata") or {}).get("uid"):
+            raise SmokeConfigurationError(f"{pod} reports no single {component} container status")
+        status = statuses[0]
+        last = (status.get("lastState") or {}).get("terminated") or {}
+        probe = specs[0].get("livenessProbe") or {}
+        return NodeServiceContainer(
+            pod=pod,
+            pod_uid=str(document["metadata"]["uid"]),
+            container_id=str(status.get("containerID") or "").partition("://")[2],
+            restart_count=int(status.get("restartCount") or 0),
+            ready=bool(status.get("ready")),
+            last_container_id=str(last["containerID"]).partition("://")[2] if last.get("containerID") else None,
+            last_exit_code=last.get("exitCode"),
+            last_reason=last.get("reason"),
+            liveness_period_seconds=probe.get("periodSeconds", 10) if probe else None,
+            liveness_failure_threshold=probe.get("failureThreshold", 3) if probe else None,
+        )
+
+    def stop_node_manager_when(
+        self, node_name: str, mode: str, *, netns: Sequence[str] = (), marker: str = "-", timeout: float = 60
+    ) -> NodeManagerWatch:
+        """Arm a watch that SIGSTOPs the worker's node-manager at a moment of its firewall pass.
+
+        Returns once the watch runs; its `wait` gives the held processes, or
+        None if the moment never came, and `cancel` ends it. `mid-pass`: its nft
+        child enters a second of the `netns` slots (the child is stopped
+        too). `trial`: its nft child runs in a namespace no slot or the host
+        has. `settled`: every `netns` slot's table holds `marker`.
+        """
+
+        if mode not in ("mid-pass", "trial", "settled") or not all(re.fullmatch(r"sns-[A-Za-z0-9-]+", n) for n in netns):
+            raise ValueError(f"refusing node-manager stop {mode} {list(netns)}")
+        if not re.fullmatch(r"[A-Za-z0-9:_-]+", marker):
+            raise ValueError(f"refusing marker {marker!r}")
+        self._require_isolated_kind("on-node process faults")
+        tag = f"space-smoke-watch-{uuid.uuid4().hex}"
+        process = subprocess.Popen(
+            ["docker", "exec", self._kind_node_container(node_name), "python3", "-c", _STOP_NODE_MANAGER_SCRIPT,
+             mode, str(timeout), marker, tag, *netns],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        assert process.stdout is not None
+        if process.stdout.readline().strip() != "armed":
+            process.kill()
+            raise SmokeConfigurationError(f"the node-manager watch on {node_name} didn't start: {process.communicate()[1]!r:.300}")
+
+        return NodeManagerWatch(self, node_name, process, tag, timeout + 30)
+
+    def stop_processes(self, node_name: str, pids: Sequence[int], main: int) -> HeldProcesses:
+        """SIGSTOP `pids` on a Kind node in one exec."""
+
+        self._require_isolated_kind("on-node process faults")
+        if not pids or main not in pids:
+            raise ValueError(f"refusing to stop {list(pids)} without {main}")
+        result = self._docker_exec(node_name, "python3", "-c", _SIGNAL_PROCESSES_SCRIPT, "STOP", *map(str, pids))
+        report = json.loads(_require_ok(result, f"stop {list(pids)} on {node_name}").strip().splitlines()[-1])
+        return HeldProcesses(node_name=node_name, main=main, pids=tuple(pids), stopped_at=float(report["at"]), detail=report)
+
+    def kill_held(self, held: HeldProcesses, container_id: str) -> float:
+        """SIGKILL every held pid, only while each is still stopped and `main` is in `container_id`; the node clock after they're reaped."""
+
+        if not re.fullmatch(r"[0-9a-f]{64}", container_id):
+            raise SmokeConfigurationError(f"refusing to kill without a container id, got {container_id!r}")
+        self._require_isolated_kind("on-node process faults")
+        result = self._docker_exec(
+            held.node_name, "python3", "-c", _KILL_HELD_SCRIPT, container_id, str(held.main), *map(str, held.pids)
+        )
+        report = json.loads((result.stdout or "{}").strip().splitlines()[-1] if result.stdout.strip() else "{}")
+        if result.returncode == 3:
+            raise InconclusiveSmoke(f"the held processes on {held.node_name} moved on before the kill: {report}")
+        _require_ok(result, f"kill {list(held.pids)} on {held.node_name}")
+        return float(report["at"])
+
+    def continue_held(self, held: HeldProcesses) -> None:
+        self._require_isolated_kind("on-node process faults")
+        _require_ok(
+            self._docker_exec(held.node_name, "python3", "-c", _SIGNAL_PROCESSES_SCRIPT, "CONT", *map(str, held.pids)),
+            f"continue {list(held.pids)} on {held.node_name}",
+        )
+
+    def controller_containers(self) -> list[tuple[ControllerPod, str, int]]:
+        """Each controller pod, its container id and main pid on its Kind node."""
+
+        found = []
+        for pod in self.controller_pods():
+            document = json.loads(
+                _require_ok(self.kubectl("get", "pod", pod.name, "-o", "json", timeout=15), f"read {pod.name}") or "{}"
+            )
+            container_id = next(
+                (str(entry.get("containerID") or "").partition("://")[2]
+                 for entry in (document.get("status") or {}).get("containerStatuses") or ()
+                 if entry.get("name") == CONTROLLER_CONTAINER),
+                "",
+            )
+            inspected = json.loads(
+                _require_ok(self._docker_exec(pod.node, "crictl", "inspect", container_id), f"inspect {pod.name}")
+            )
+            found.append((pod, container_id, int(inspected["info"]["pid"])))
+        return found
+
+    def firewall_rules_node_round(self, node_id: str) -> dict[str, object] | None:
+        """The node's firewall verification round row: pending and accepted rounds, None without one."""
+
+        output = self._psql(
+            FIREWALL_RULES_NODE_ROUND_SQL.format(node_id=_sql_uuid(node_id)),
+            action=f"read node {node_id}'s firewall round",
+            timeout=30,
+        )
+        return json.loads(output) if output and output != "null" else None
+
+    def hold_firewall_rules_assignments(self, node_ids: Sequence[str], *, seconds: int) -> Callable[[], None]:
+        """Hold the nodes' firewall assignment rows FOR SHARE in a session bounded by `seconds`; the release.
+
+        Issuance's upsert waits behind it. The session ends itself at the
+        bound, and with its connection.
+        """
+
+        self._require_isolated_kind("a firewall assignment row hold")
+        if not node_ids or not 0 < seconds <= 300:
+            raise ValueError(f"refusing a firewall assignment hold of {list(node_ids)} for {seconds} s")
+        ids = _sql_uuid_list(node_ids)
+        rows = self._psql(
+            f"SELECT count(*) FROM firewall_rules_node_assignments WHERE node_id IN ({ids})",
+            action="count the firewall assignment rows to hold", timeout=30,
+        )
+        if rows != str(len(node_ids)):
+            raise SmokeConfigurationError(f"{rows} firewall assignment rows to hold for {len(node_ids)} nodes")
+        command = [
+            "kubectl", "--context", self.config.context, "-n", KIND_NAMESPACE, "exec", "-i", "space-postgres-0", "--",
+            "env", "PGHOST=127.0.0.1", "PGSSLMODE=require", f"PGAPPNAME={FIREWALL_RULES_HOLD_APPLICATION}",
+            "psql", "-U", "spaceuser", "-d", "spacedb", "-v", "ON_ERROR_STOP=1", "-tA",
+        ]
+        process = subprocess.Popen(
+            command, env=self._subprocess_env(), stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL, text=True,
+        )
+        assert process.stdin is not None
+        process.stdin.write(
+            "BEGIN;\n"
+            f"SELECT count(*) FROM (SELECT 1 FROM firewall_rules_node_assignments WHERE node_id IN ({ids}) FOR SHARE) held;\n"
+            f"SELECT pg_sleep({seconds});\nROLLBACK;\n"
+        )
+        process.stdin.close()
+
+        def release() -> None:
+            self._psql(FIREWALL_RULES_HOLD_END_SQL, action="end the firewall assignment hold", timeout=30)
+            try:
+                process.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=30)
+            # A terminated backend leaves pg_stat_activity shortly after.
+            for _ in range(20):
+                if self._psql(FIREWALL_RULES_HOLD_HELD_SQL, action="read the firewall assignment hold", timeout=30) == "f":
+                    return
+                time.sleep(0.5)
+            raise SmokeConfigurationError("the firewall assignment hold outlived its end")
+
+        deadline = time.monotonic() + 30
+        while self._psql(FIREWALL_RULES_HOLD_HELD_SQL, action="read the firewall assignment hold", timeout=30) != "t":
+            if process.poll() is not None or time.monotonic() > deadline:
+                release()
+                raise SmokeConfigurationError("the firewall assignment hold never took its rows")
+            time.sleep(0.5)
+        return release
+
+    def firewall_rules_hold_blocked(self) -> list[dict[str, object]]:
+        """Backends waiting behind the firewall assignment hold: pid, state and query."""
+
+        output = self._psql(FIREWALL_RULES_HOLD_BLOCKED_SQL, action="read who waits on the firewall hold", timeout=30)
+        return json.loads(output or "[]")
+
+    def backends_alive(self, pids: Sequence[int]) -> list[int]:
+        if not pids:
+            return []
+        output = self._psql(
+            f"SELECT pid FROM pg_stat_activity WHERE pid IN ({', '.join(str(int(pid)) for pid in pids)})",
+            action="read backends", timeout=30,
+        )
+        return [int(line) for line in output.split()]
+
+    def worker_network_slots(self, node_name: str) -> list[dict[str, object]]:
+        """The worker's node-manager `network_slots` rows but `missing` ones: slot id, state, health and sandbox."""
+
+        self._require_isolated_kind("on-node operations")
+        result = self._docker_exec(node_name, "python3", "-c", _READ_NETWORK_SLOTS_SCRIPT, timeout=30)
+        rows = json.loads(_require_ok(result, f"read {node_name}'s network slots") or "[]")
+        return [dict(zip(("slot_id", "state", "health", "sandbox_id"), row)) for row in rows]
+
+    def drop_firewall_rules_table(self, node_name: str, netns: str) -> None:
+        """Delete table ip space_firewall_rules in one slot namespace on the worker."""
+
+        if not re.fullmatch(r"sns-[A-Za-z0-9-]+", netns):
+            raise ValueError(f"refusing namespace {netns!r}")
+        self._require_isolated_kind("on-node netfilter faults")
+        _require_ok(
+            self._docker_exec(
+                node_name, "nsenter", f"--net=/var/run/netns/{netns}", "nft", "delete", "table", "ip", "space_firewall_rules"
+            ),
+            f"drop the firewall rules table in {netns} on {node_name}",
+        )
+
+    def firecracker_pid(self, node_name: str, sandbox_id: str) -> int | None:
+        uuid_text = str(uuid.UUID(sandbox_id.removeprefix("sbx_")))
+        result = self._docker_exec(node_name, "pgrep", "-f", f"^/firecracker --id {uuid_text}( |$)")
+        pids = result.stdout.split()
+        return int(pids[0]) if len(pids) == 1 else None
+
+    def firewall_rules_recorded_generation(self, node_name: str) -> int | None:
+        """The generation node-manager's saved firewall assignment record holds, None without one."""
+
+        result = self._docker_exec(node_name, "cat", FIREWALL_RULES_ASSIGNMENT_RECORD)
+        if result.returncode != 0 and "No such file" in result.detail():
+            return None
+        return int(json.loads(_require_ok(result, f"read {node_name}'s firewall record"))["generation"])
+
+    def start_firewall_rules_destinations(self, node_name: str, address: str, ports: Sequence[int]) -> None:
+        """HTTP listeners on `address` in the worker's host network namespace, which its guests reach.
+
+        The address goes on a dummy interface of its own; listeners are
+        replaced if a run left them.
+        """
+
+        ip = ipaddress.IPv4Address(address)
+        if ip not in FIREWALL_RULES_DESTINATION_NETWORK or not ports:
+            raise ValueError(f"refusing firewall rules destination {address}:{list(ports)}")
+        for port in ports:
+            if isinstance(port, bool) or not isinstance(port, int) or not 1024 < port < 65536:
+                raise ValueError(f"refusing firewall rules destination port {port!r}")
+        # Answers any request with 200 once its headers end.
+        server = (
+            f'$0="{FIREWALL_RULES_LISTENER_NAME}"; '
+            "my $s=IO::Socket::INET->new(LocalAddr=>$ARGV[0],LocalPort=>$ARGV[1],Listen=>64,ReuseAddr=>1) "
+            'or die "listen: $!"; '
+            "while (my $c=$s->accept) { while (defined(my $l=<$c>)) { last if $l =~ /^\\r?\\n$/ } "
+            'print $c "HTTP/1.1 200 OK\\r\\nContent-Length: 3\\r\\nConnection: close\\r\\n\\r\\nok\\n"; close $c }'
+        )
+        lines = [
+            "set -eu",
+            f"pkill -f '^{FIREWALL_RULES_LISTENER_NAME}' || true",
+            # A run's leftovers must let go of the ports before the binds.
+            f"for _ in $(seq 50); do pgrep -f '^{FIREWALL_RULES_LISTENER_NAME}' >/dev/null || break; sleep 0.1; done",
+            f"nsenter -t 1 -n -- ip link add {FIREWALL_RULES_DESTINATION_LINK} type dummy 2>/dev/null || true",
+            f"nsenter -t 1 -n -- ip link set {FIREWALL_RULES_DESTINATION_LINK} up",
+            f"nsenter -t 1 -n -- ip addr replace {ip}/32 dev {FIREWALL_RULES_DESTINATION_LINK}",
+        ]
+        for port in ports:
+            lines.append(
+                f"nsenter -t 1 -n -- setsid perl -MIO::Socket::INET -e {shlex.quote(server)} {ip} {port} "
+                "</dev/null >/dev/null 2>&1 &"
+            )
+        lines += ["sleep 1", f"pgrep -f '^{FIREWALL_RULES_LISTENER_NAME}' | wc -l"]
+        output = _require_ok(
+            self._node_shell_exec(node_name, "\n".join(lines) + "\n", timeout=60),
+            f"start the firewall rules destinations on {node_name}",
+        )
+        if output.strip().splitlines()[-1:] != [str(len(ports))]:
+            raise SmokeConfigurationError(f"{node_name} runs {output.strip()!r} listeners, not {len(ports)}")
+
+    def stop_firewall_rules_destinations(self, node_name: str) -> None:
+        script = (
+            f"pkill -f '^{FIREWALL_RULES_LISTENER_NAME}' || true\n"
+            f"nsenter -t 1 -n -- ip link del {FIREWALL_RULES_DESTINATION_LINK} 2>/dev/null || true\n"
+        )
+        _require_ok(
+            self._node_shell_exec(node_name, script, timeout=60),
+            f"stop the firewall rules destinations on {node_name}",
+        )
+
+    def firewall_rules_readbacks(self, node_name: str, sandbox_id: str | None) -> list[FirewallRulesReadback]:
+        """`nft -j list table ip space_firewall_rules` in slot network namespaces, found on the node.
+
+        With `sandbox_id`, the namespace the node names for its Firecracker
+        process; without, each slot namespace (one with a guest tap) no VM
+        runs in.
+        """
+
+        if sandbox_id is not None:
+            uuid_text = str(uuid.UUID(sandbox_id.removeprefix("sbx_")))
+            select = [
+                f"pid=$(pgrep -f '^/firecracker --id {uuid_text}( |$)' | head -n1)",
+                'names=""; [ -n "$pid" ] && names=$(ip netns identify "$pid")',
+            ]
+        else:
+            select = [
+                'busy=" "',
+                "for pid in $(pgrep -f '^/firecracker --id '); do busy=\"$busy$(ip netns identify \"$pid\") \"; done",
+                'names=""',
+                "for name in $(ip netns list | awk '{print $1}'); do",
+                '  case "$busy" in *" $name "*) continue;; esac',
+                '  nsenter --net="/var/run/netns/$name" ip link show tap0 >/dev/null 2>&1 && names="$names $name"',
+                "done",
+            ]
+        script = "\n".join(
+            [
+                "set -u",
+                *select,
+                "err=$(mktemp)",
+                "for name in $names; do",
+                '  out=$(nsenter --net="/var/run/netns/$name" nft -j list table ip space_firewall_rules 2>"$err")',
+                '  echo "READBACK $name $? $(printf %s "$out" | base64 -w0) $(head -c 400 "$err" | base64 -w0)"',
+                "done",
+                'rm -f "$err"',
+            ]
+        )
+        output = _require_ok(
+            self._node_shell_exec(node_name, script + "\n", timeout=60), f"read back firewall rules on {node_name}"
+        )
+        readbacks: list[FirewallRulesReadback] = []
+        for line in output.splitlines():
+            parts = line.split(" ")
+            if len(parts) < 3 or parts[0] != "READBACK":
+                continue
+            decoded = [base64.b64decode(part).decode(errors="replace") for part in parts[3:5]]
+            readbacks.append(
+                FirewallRulesReadback(
+                    node_name=node_name,
+                    netns=parts[1],
+                    exit_code=int(parts[2]),
+                    stdout=decoded[0] if decoded else "",
+                    stderr=decoded[1] if len(decoded) > 1 else "",
+                )
+            )
+        return readbacks
+
+    def firewall_rules_assignment_recorded(self, node_name: str) -> bool:
+        """Whether the worker's node-manager has a saved firewall assignment record."""
+
+        output = _require_ok(
+            self._node_shell_exec(
+                node_name, f"if test -e {FIREWALL_RULES_ASSIGNMENT_RECORD}; then echo yes; else echo no; fi\n", timeout=60
+            ),
+            f"look for the firewall assignment record on {node_name}",
+        )
+        return output.strip() == "yes"
+
     # --- node-ctl admission fence -------------------------------------------
 
     @property
@@ -5605,12 +6228,38 @@ class KindHarness:
 
     def unblock_node_traffic(self, node_name: str, path: str) -> None:
         self._require_isolated_kind("node traffic faults")
+        if path == NODE_TRAFFIC_NODE_CTL_INTERNAL_API:
+            # By tag: node-ctl's cgroup or the pods' addresses may have changed.
+            for line in self.smoke_traffic_rules(node_name):
+                parts = shlex.split(line)
+                if parts[:1] == ["-A"] and f"space-smoke-{path}" in parts:
+                    _require_ok(
+                        self._docker_exec(node_name, "iptables", "-D", *parts[1:]), f"unblock {path} on {node_name}"
+                    )
+            return
         for rule in self._node_traffic_rules(node_name, path):
             while self._docker_exec(node_name, "iptables", "-C", *rule).returncode == 0:
                 _require_ok(
                     self._docker_exec(node_name, "iptables", "-D", *rule),
                     f"unblock {path} on {node_name}",
                 )
+
+    def stopped_node_services(self, node_name: str) -> list[str]:
+        """node-manager or node-ctl processes on the Kind node left stopped (State T)."""
+
+        result = self._docker_exec(
+            node_name, "sh", "-c",
+            "for d in /proc/[0-9]*; do c=$(cat $d/comm 2>/dev/null); case $c in space-nodemgr-s|space-nodectl-s) "
+            "grep -q '^State:.T' $d/status 2>/dev/null && echo \"${d#/proc/} $c\";; esac; done; true",
+        )
+        output = _require_ok(result, f"look for stopped node services on {node_name}")
+        return output.splitlines()
+
+    def smoke_traffic_rules(self, node_name: str) -> list[str]:
+        """Every smoke-tagged netfilter rule left on the Kind node."""
+
+        listing = _require_ok(self._docker_exec(node_name, "iptables", "-S"), f"list rules on {node_name}")
+        return [line for line in listing.splitlines() if "space-smoke-" in line]
 
     def _node_traffic_rules(self, node_name: str, path: str) -> list[tuple[str, ...]]:
         tag = ("-m", "comment", "--comment", f"space-smoke-{path}")
@@ -5638,6 +6287,28 @@ class KindHarness:
             # node-api's host port, unanswered rather than refused: a node
             # that is up but unreachable.
             return [("INPUT", "-p", "tcp", "--dport", str(KIND_NODE_API_PORT), *tag, "-j", "DROP")]
+        if path == NODE_TRAFFIC_NODE_CTL_INTERNAL_API:
+            listing = self.kubectl("get", "pods", "-l", KIND_INTERNAL_API_SELECTOR, "-o", "json", timeout=15)
+            ips = [
+                str((item.get("status") or {}).get("podIP"))
+                for item in json.loads(_require_ok(listing, "list internal-api pods") or "{}").get("items", [])
+                if (item.get("status") or {}).get("podIP")
+            ]
+            container_id = self.node_service_container(node_name, NODE_CTL).container_id
+            pid = _require_ok(
+                self._docker_exec(node_name, "pgrep", "-x", "space-nodectl-s"), f"find node-ctl on {node_name}"
+            ).split()
+            cgroup = _require_ok(
+                self._docker_exec(node_name, "cat", f"/proc/{pid[0]}/cgroup"), f"read node-ctl's cgroup on {node_name}"
+            ).strip().partition("::")[2] if len(pid) == 1 else ""
+            if not ips or not container_id or container_id not in cgroup:
+                raise SmokeConfigurationError(f"no node-ctl cgroup {cgroup!r} or internal-api pod {ips} to block")
+            # Refused at once, so a call in flight fails rather than waits.
+            return [
+                ("OUTPUT", "-d", ip, "-p", "tcp", "-m", "cgroup", "--path", cgroup, *tag,
+                 "-j", "REJECT", "--reject-with", "tcp-reset")
+                for ip in ips
+            ]
         raise ValueError(f"refusing unknown node traffic path {path!r}")
 
     def scale_controller(self, replicas: int, *, timeout: float) -> int:
@@ -6061,6 +6732,35 @@ class KindHarness:
                 "clearing the worker network-slot setting record",
                 {NETWORK_POOL_MAX_SLOTS_ANNOTATION: None},
             )
+        recorded_firewall = annotations.get(FIREWALL_RULES_ENV_ANNOTATION)
+        if isinstance(recorded_firewall, str) and recorded_firewall:
+            standing_firewall = _recorded_firewall_rules_env(recorded_firewall)
+            if self._admin_api_deployment() is None:
+                # A Deployment that's gone carries nothing to put back.
+                standing_firewall = {
+                    key: value for key, value in standing_firewall.items() if not key.startswith("admin-api:")
+                }
+            self._renew_lease(ownership, "an orphaned firewall rules settings repair")
+            try:
+                self._write_firewall_rules_env(standing_firewall, ownership=ownership, restore=True)
+            except SmokeConfigurationError as error:
+                raise SmokeConfigurationError(
+                    f"could not put back the firewall rules settings {standing_firewall} an earlier run "
+                    f"recorded: {error}; the record stays on the Lease, so the next preflight retries the repair"
+                ) from error
+            after_firewall = {
+                key: value for key, value in self.firewall_rules_env().items() if key in standing_firewall
+            }
+            if after_firewall != standing_firewall:
+                raise SmokeConfigurationError(
+                    f"the firewall rules settings read {after_firewall} after their repair, not the "
+                    f"recorded {standing_firewall}"
+                )
+            self._renew_lease(
+                ownership,
+                "clearing the firewall rules settings record",
+                {FIREWALL_RULES_ENV_ANNOTATION: None},
+            )
         # Before the gate: a run turns the gate on first and these second.
         recorded_campaign = annotations.get(TEMPLATE_CAMPAIGN_ENV_ANNOTATION)
         if isinstance(recorded_campaign, str) and recorded_campaign:
@@ -6273,6 +6973,7 @@ class KindHarness:
             ACTIVATION_UPGRADE_POLICY_SOURCE_ANNOTATION,
             TEMPLATE_CAMPAIGN_ENV_ANNOTATION,
             NETWORK_POOL_MAX_SLOTS_ANNOTATION,
+            FIREWALL_RULES_ENV_ANNOTATION,
         )
         if not any(annotations.get(key) for key in recorded_keys):
             return False
@@ -6283,7 +6984,7 @@ class KindHarness:
             raise SmokeConfigurationError(
                 "refusing to run while the public API mutation Lease records a limiter fault, "
                 "worker network-slot setting, environment placement gate, activation-upgrade runtime policy, "
-                "or template campaign settings "
+                "template campaign or firewall rules settings "
                 f"(holder {spec.get('holderIdentity') or '<none>'}): {error}"
             ) from error
         release()
@@ -9331,10 +10032,21 @@ class KindHarness:
     # its one-hour default on an unparseable value, and restoring must not
     # change what the bench ran with.
 
-    def acquire_node_ctl_mutation(self) -> Callable[[], None]:
+    def acquire_node_ctl_mutation(self, *, stamped: bool = False) -> Callable[[], None]:
+        """`stamped` marks this holder on the Lease, so it can be reclaimed if it dies holding it."""
+
         context_hash = hashlib.sha256(self.config.context.encode()).hexdigest()[:16]
+        stamp = (FIREWALL_RULES_NODE_CTL_HOLDER_ANNOTATION,) if stamped else ()
         ownership = self._acquire_named_mutation_lease(
-            f"space-smoke-node-ctl-{context_hash}", "worker node-ctl DaemonSet mutation"
+            f"space-smoke-node-ctl-{context_hash}",
+            "worker node-ctl DaemonSet mutation",
+            # Only a stamped holder reclaims a dead stamped one; others keep
+            # waiting out a dead holder's Lease, as before.
+            reclaim_dead_holder=(
+                partial(_has_lease_holder_marker, annotation_key=FIREWALL_RULES_NODE_CTL_HOLDER_ANNOTATION) if stamped else None
+            ),
+            holder_annotations=stamp,
+            clear_on_release=stamp,
         )
         self._node_ctl_lease_ownership = ownership
 
@@ -11551,6 +12263,143 @@ row="$(printf '%s\n' "$sandboxes" | grep -F '__SHORT_ID__' || true)"
 printf '%s\n' "$row" | grep -oE '┆ *(__STATES__) *┆' | head -n 1 | tr -d '┆ '
 """
 
+# Watches the worker's node-manager and SIGSTOPs it (and an nft child) at a
+# moment of its firewall pass; see `stop_node_manager_when`. Prints one JSON
+# line; exit 2 when the moment never came.
+_STOP_NODE_MANAGER_SCRIPT = r"""
+import json, os, signal, subprocess, sys, time
+# argv[4] is the watch's tag, which `cancel` finds it by.
+mode, deadline, marker, names = sys.argv[1], time.time() + float(sys.argv[2]), sys.argv[3], sys.argv[5:]
+
+def read(path):
+    try:
+        with open(path) as f:
+            return f.read()
+    except OSError:
+        return ""
+
+def netns(pid):
+    try:
+        return os.stat(f"/proc/{pid}/ns/net").st_ino
+    except OSError:
+        return None
+
+managers = [p for p in os.listdir("/proc") if p.isdigit() and read(f"/proc/{p}/comm").strip() == "space-nodemgr-s"]
+if len(managers) != 1:
+    sys.exit(f"expected one node-manager, found {managers}")
+nm = int(managers[0])
+slots = {os.stat(f"/var/run/netns/{n}").st_ino: n for n in names}
+known = {os.stat(f"/var/run/netns/{n}").st_ino for n in os.listdir("/var/run/netns")} | {netns(1)}
+print("armed", flush=True)
+
+def nft_children():
+    found = []
+    for task in os.listdir(f"/proc/{nm}/task") if os.path.isdir(f"/proc/{nm}/task") else ():
+        for child in read(f"/proc/{nm}/task/{task}/children").split():
+            if read(f"/proc/{child}/comm").strip() == "nft":
+                found.append(int(child))
+    return found
+
+def marked(name):
+    out = subprocess.run(
+        ["nsenter", f"--net=/var/run/netns/{name}", "nft", "-j", "list", "table", "ip", "space_firewall_rules"],
+        capture_output=True, text=True,
+    )
+    return out.returncode == 0 and marker in out.stdout
+
+first = None
+while time.time() < deadline:
+    child, ino = None, None
+    if mode == "settled":
+        if not all(marked(name) for name in names):
+            time.sleep(0.05)
+            continue
+    else:
+        for pid in nft_children():
+            ino = netns(pid)
+            if mode == "trial" and ino is not None and ino not in known:
+                child = pid
+            elif mode == "mid-pass" and ino in slots:
+                if first is None:
+                    first = ino
+                elif ino != first:
+                    child = pid
+            if child:
+                break
+        if child is None:
+            continue
+    stopped = []
+    for pid in ([child] if child else []) + [nm]:
+        try:
+            os.kill(pid, signal.SIGSTOP)
+            stopped.append(pid)
+        except ProcessLookupError:
+            pass
+    report = {"main": nm, "stopped": stopped, "at": time.time(), "mode": mode}
+    # At once, so a cancel from here on still learns what to continue.
+    print(json.dumps(report), flush=True)
+    if child:
+        report["netns"] = slots.get(ino, ino)
+        report["first"] = slots.get(first)
+        links = subprocess.run(["nsenter", f"--net=/proc/{child}/ns/net", "ip", "-o", "link"], capture_output=True, text=True)
+        report["links"] = [line.split(":")[1].strip() for line in links.stdout.splitlines() if ":" in line]
+    print(json.dumps(report))
+    sys.exit(0)
+sys.exit(2)
+"""
+_SIGNAL_PROCESSES_SCRIPT = r"""
+import json, os, signal, sys, time
+sent = []
+for pid in map(int, sys.argv[2:]):
+    try:
+        os.kill(pid, getattr(signal, "SIG" + sys.argv[1]))
+        sent.append(pid)
+    except ProcessLookupError:
+        pass
+print(json.dumps({"sent": sent, "at": time.time()}))
+"""
+# SIGKILLs held pids only while every one is still stopped and the main one
+# runs in the named container; exit 3 otherwise, killing nothing.
+_KILL_HELD_SCRIPT = r"""
+import json, os, signal, sys, time
+container, main, pids = sys.argv[1], int(sys.argv[2]), [int(p) for p in sys.argv[3:]]
+
+def status(pid):
+    try:
+        with open(f"/proc/{pid}/status") as f:
+            return dict(line.split(":", 1) for line in f if ":" in line).get("State", "").strip()
+    except OSError:
+        return None
+
+def cgroup(pid):
+    try:
+        with open(f"/proc/{pid}/cgroup") as f:
+            return f.read()
+    except OSError:
+        return ""
+
+states = {pid: status(pid) for pid in pids}
+if not all(state and state.startswith("T") for state in states.values()) or container not in cgroup(main):
+    print(json.dumps({"states": states, "cgroup": cgroup(main).strip()}))
+    sys.exit(3)
+for pid in pids:
+    os.kill(pid, signal.SIGKILL)
+for _ in range(100):
+    if all(status(pid) in (None, "Z (zombie)") for pid in pids):
+        print(json.dumps({"at": time.time()}))
+        sys.exit(0)
+    time.sleep(0.1)
+print(json.dumps({"states": {pid: status(pid) for pid in pids}}))
+sys.exit(5)
+"""
+_READ_NETWORK_SLOTS_SCRIPT = r"""
+import json, sqlite3
+conn = sqlite3.connect("file:/space/run/node-manager/node-manager.db?mode=ro", uri=True, timeout=5.0)
+conn.execute("PRAGMA busy_timeout = 5000")
+print(json.dumps(conn.execute(
+    "SELECT slot_id, state, health, NULLIF(sandbox_id, '') FROM network_slots WHERE state != 'missing' ORDER BY slot_id"
+).fetchall()))
+"""
 # Stops the node's one node-manager. Its RPCs then wait, so a suspend that
 # reached `suspending` can't capture while the scenario faults its runtime.
 _HOLD_NODE_MANAGER_SCRIPT = r"""set -eu

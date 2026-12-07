@@ -81,6 +81,11 @@ Postgres rows:
   tombstone sweep in `scripts/tests/lib/bootstrap-kind-stack.sh`): a
   restarted Kind worker's Node returns under a tombstoned row, and no API
   clears a tombstone.
+- Workers' `firewall_rules_node_assignments` rows held `FOR SHARE` by a
+  session that ends itself within 300 s (`hold_firewall_rules_assignments`):
+  stalls the cluster-controller inside an issuance, so a kill lands while it
+  holds the item's lease. It changes no value, but the lock marks the rows.
+  No API pauses an issuance.
 
 Node database files:
 
