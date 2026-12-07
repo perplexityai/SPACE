@@ -4877,10 +4877,9 @@ async fn delete_execution_fenced_refuses_replacement_and_blocks_concurrent_activ
             .await?;
         let placed = outcome.active_node_id.expect("node");
         let lease = outcome.lease_completion.expect("lease");
-        let exp_gen = if wait_until_ready { 1 } else { 2 };
         assert_eq!(
             outcome.binding.expect("binding").execution_generation,
-            exp_gen
+            if wait_until_ready { 1 } else { 2 }
         );
         if wait_until_ready {
             sqlx::query("UPDATE sandboxes SET lifecycle = 'failed' WHERE id = $1")
@@ -4889,21 +4888,15 @@ async fn delete_execution_fenced_refuses_replacement_and_blocks_concurrent_activ
                 .await?;
         }
         sbx_create::record_created_placement_if_unplaced_creating(pool, sandbox_id, placed).await?;
-        let fin = sbx_create::finalize_created(
-            pool,
-            sandbox_id,
-            "started",
-            "on_node",
-            Some(placed),
-            true,
-            None,
-        )
-        .await?;
+        let p = Some(placed);
+        let fin =
+            sbx_create::finalize_created(pool, sandbox_id, "started", "on_node", p, true, None)
+                .await?;
         let row = get_sbx(pool, sandbox_id).await?.expect("row");
         assert!(fin == !wait_until_ready && row.active_node_id.is_none() == wait_until_ready);
         fences.push(CreateRollbackFence {
             created_at: row.created_at,
-            active_node_id: Some(placed),
+            active_node_id: p,
             restore_lease_token: None,
             execution_generation: Some(lease.generation),
             activation_attempt_id: Some(lease.attempt_id),
@@ -4919,12 +4912,10 @@ async fn delete_execution_fenced_refuses_replacement_and_blocks_concurrent_activ
         .reserve_direct_activation_route_identity(sbx_a, node_id)
         .await?;
     let mut tx_a = db.begin().await?;
-    assert!(
-        substrate
-            .verify_create_rollback_execution_in(&mut tx_a, sbx_a, fa)
-            .await?
-            .is_none()
-    );
+    let va = substrate
+        .verify_create_rollback_execution_in(&mut tx_a, sbx_a, fa)
+        .await?;
+    assert!(va.is_none());
     tx_a.rollback().await?;
     assert_eq!(state.get(&sbx_a.to_string()).await?.status, "running");
     for (g, cleared, exp_gen) in [(1, false, Some(2)), (2, false, Some(2)), (3, true, None)] {
@@ -4934,10 +4925,10 @@ async fn delete_execution_fenced_refuses_replacement_and_blocks_concurrent_activ
             .await?;
         assert!(res == cleared && slot.is_teardown_confirmed());
         state.get(&sbx_a.to_string()).await.unwrap_err();
-        let cur_gen = route_identities::get(pool, sbx_a)
+        let cur = route_identities::get(pool, sbx_a)
             .await?
             .map(|r| r.execution_generation);
-        assert_eq!(cur_gen, exp_gen);
+        assert_eq!(cur, exp_gen);
     }
 
     route_identities::delete(pool, sbx_b).await?;
@@ -4946,12 +4937,10 @@ async fn delete_execution_fenced_refuses_replacement_and_blocks_concurrent_activ
     let claimed_b = sbx_create::claim_failed_create_for_delete(&mut tx_b, sbx_b, fb, None)
         .await?
         .expect("claimed");
-    assert!(
-        substrate
-            .verify_create_rollback_execution_in(&mut tx_b, sbx_b, fb)
-            .await?
-            .is_some()
-    );
+    let vb = substrate
+        .verify_create_rollback_execution_in(&mut tx_b, sbx_b, fb)
+        .await?;
+    assert!(vb.is_some());
     tx_b.commit().await?;
 
     let r1 = substrate
@@ -4978,6 +4967,44 @@ async fn delete_execution_fenced_refuses_replacement_and_blocks_concurrent_activ
     tx.commit().await?;
     assert!(get_sbx(pool, sbx_b).await?.is_none());
 
+    use pplx_space_node_api_sim::scripted_worker::{
+        ScriptedReply as SR, ScriptedWorkerConfig as SWC, start_scripted_worker,
+    };
+    use pplx_space_sbx_mgr_client::proto::{SandboxInfo, SandboxLifecycleState, StateResponse};
+    let sbx_d = SandboxId::new();
+    let started_msg = StateResponse {
+        sandboxes: vec![SandboxInfo {
+            sandbox_id: sbx_d.to_string(),
+            lifecycle: Some(SandboxLifecycleState::Started as i32),
+            ..Default::default()
+        }],
+        missing_ids: vec![],
+    };
+    for (st_reply, exp_adm) in [
+        (SR::message(&StateResponse::default()), true),
+        (SR::Status(tonic::Status::unavailable("probe")), true),
+        (SR::message(&started_msg), false),
+    ] {
+        let u = tonic::Status::unavailable("disk");
+        let w = start_scripted_worker(SWC::new([
+            ("WorkerApi/DeleteSandbox", SR::Status(u)),
+            ("WorkerApi/SandboxState", st_reply),
+        ]))
+        .await?;
+        let nid = NodeId::new();
+        let ep = format!("http://127.0.0.1:{}", w.port);
+        insert_ready_worker(pool, nid, &ep, "9.0.0").await?;
+        let slot = sbx_create::CreateRollbackClaimSlot::new();
+        let res = substrate
+            .delete_created_execution(sbx_d, Some(nid), None, Some(&slot))
+            .await;
+        assert!(
+            res.is_err()
+                && slot.is_node_delete_admitted() == exp_adm
+                && !slot.is_teardown_confirmed()
+        );
+    }
+
     let sbx_c = SandboxId::new();
     insert_creating_sandbox(pool, sbx_c, SubstrateKind::Space, None).await?;
     sqlx::query(sql!(
@@ -4992,12 +5019,12 @@ async fn delete_execution_fenced_refuses_replacement_and_blocks_concurrent_activ
     let c2 = substrate
         .advance_direct_activation_route_generation(sbx_c)
         .await;
+    let prov =
+        pplx_space_direct_store::route_provenance::last_execution_generation(pool, sbx_c).await?;
     assert!(
         matches!(c1, Err(SubstrateError::Conflict { .. }))
             && matches!(c2, Err(SubstrateError::Conflict { .. }))
-            && pplx_space_direct_store::route_provenance::last_execution_generation(pool, sbx_c)
-                .await?
-                .is_none()
+            && prov.is_none()
     );
     drop(server);
     Ok(())

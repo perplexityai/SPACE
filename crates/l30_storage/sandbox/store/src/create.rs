@@ -11,10 +11,8 @@ use uuid::Uuid;
 
 use crate::{SandboxMetadata, SandboxRecord, SandboxStoreError};
 
-/// Ownership witness captured by an on-demand cold or restore `create`,
-/// fencing rollback teardown and row deletion so a lost create cannot tear
-/// down or delete a sandbox already claimed by a successor activation or an
-/// explicit delete.
+/// Ownership witness captured by an on-demand cold or restore `create` to fence
+/// rollback teardown and row deletion against successor activations or deletes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CreateRollbackFence {
     pub created_at: time::OffsetDateTime,
@@ -22,21 +20,12 @@ pub struct CreateRollbackFence {
     pub restore_lease_token: Option<Uuid>,
     pub execution_generation: Option<i64>,
     pub activation_attempt_id: Option<SandboxActivationAttemptId>,
-    /// When `true`, only a `failed` row (with `restore_lease_token IS NULL`)
-    /// matches — used after `finalize_created` loses its CAS, when any live
-    /// `creating`, `restoring`, or `started` row belongs to another writer.
+    /// Match only a `failed` row with `restore_lease_token IS NULL` (lost CAS).
     pub only_failed: bool,
 }
 
-/// Commit-attributed witness for a `deleting` transition written by
-/// [`claim_failed_create_for_delete`].
-///
-/// Combines the claiming transaction's 64-bit PostgreSQL `xid8`, the tuple's
-/// `xmin`, and `sandboxes.lifecycle_changed_at` so compensation and retry
-/// re-claims survive ordinary non-lifecycle updates while rejecting aborted
-/// claim transactions, current-version [`crate::delete::mark_deleting`]
-/// updates, and rolling-upgrade `mark_deleting` updates from older replicas
-/// executing a running `delete_sandbox` operation.
+/// Commit-attributed witness (`xid8` + `xmin` + `lifecycle_changed_at`) for a
+/// `deleting` transition written by [`claim_failed_create_for_delete`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CreateRollbackDeleteClaim {
     pub xact_id: u64,
@@ -47,25 +36,19 @@ pub struct CreateRollbackDeleteClaim {
 /// Disposition of [`restore_failed_create_from_deleting`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RestoreRollbackClaimOutcome {
-    /// The claim owned `deleting` and restored the row to `failed`.
     Restored,
-    /// `allow_restore` was `false`, and the claim still owns `deleting` with no
-    /// running `delete_sandbox` blocker.
     StillClaimed,
-    /// The row is gone, moved off `deleting`, or belongs to a newer claim.
     Superseded,
-    /// A running `delete_sandbox` operation may still be executing on an older
-    /// replica (or in preflight before `mark_deleting`); retain the claim and
-    /// retry after it finishes.
     DeferredByRunningDelete,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 enum ClaimProgress {
     #[default]
     Unmutated,
     DestructiveDispatched,
     NodeDeleteAdmitted,
+    PodsDeleted,
     TeardownConfirmed,
 }
 
@@ -92,90 +75,96 @@ impl CreateRollbackClaimSlot {
         }))
     }
 
+    fn inner(&self) -> std::sync::MutexGuard<'_, ClaimSlotState> {
+        self.0.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
     pub fn is_empty(&self) -> bool {
-        let state = *self.0.lock().unwrap_or_else(|p| p.into_inner());
-        state.confirmed.is_none() && state.tentative.is_none()
+        let s = *self.inner();
+        s.confirmed.is_none() && s.tentative.is_none()
     }
 
     pub fn confirmed(&self) -> Option<CreateRollbackDeleteClaim> {
-        self.0.lock().unwrap_or_else(|p| p.into_inner()).confirmed
+        self.inner().confirmed
     }
 
     pub fn is_cancelled(&self) -> bool {
-        self.0.lock().unwrap_or_else(|p| p.into_inner()).cancelled
+        self.inner().cancelled
     }
 
     pub fn cancel_if_undispatched(&self) -> bool {
-        let mut state = self.0.lock().unwrap_or_else(|p| p.into_inner());
-        state.cancelled = true;
-        state.progress == ClaimProgress::Unmutated
+        let mut s = self.inner();
+        s.cancelled = true;
+        s.progress == ClaimProgress::Unmutated
     }
 
     pub fn try_mark_destructive_dispatched(&self) -> bool {
-        let mut state = self.0.lock().unwrap_or_else(|p| p.into_inner());
-        if state.progress == ClaimProgress::Unmutated {
-            if state.cancelled {
+        let mut s = self.inner();
+        if s.progress == ClaimProgress::Unmutated {
+            if s.cancelled {
                 return false;
             }
-            state.progress = ClaimProgress::DestructiveDispatched;
+            s.progress = ClaimProgress::DestructiveDispatched;
         }
         true
     }
 
     pub fn clear_unconfirmed_dispatch(&self) {
-        let mut state = self.0.lock().unwrap_or_else(|p| p.into_inner());
-        if state.progress == ClaimProgress::DestructiveDispatched {
-            state.progress = ClaimProgress::Unmutated;
+        let mut s = self.inner();
+        if s.progress == ClaimProgress::DestructiveDispatched {
+            s.progress = ClaimProgress::Unmutated;
         }
+    }
+
+    fn advance(&self, next: ClaimProgress) {
+        let mut s = self.inner();
+        s.progress = s.progress.max(next);
     }
 
     pub fn is_node_delete_admitted(&self) -> bool {
-        matches!(
-            self.0.lock().unwrap_or_else(|p| p.into_inner()).progress,
-            ClaimProgress::NodeDeleteAdmitted | ClaimProgress::TeardownConfirmed
-        )
+        self.inner().progress >= ClaimProgress::NodeDeleteAdmitted
     }
 
     pub fn mark_node_delete_admitted(&self) {
-        let mut state = self.0.lock().unwrap_or_else(|p| p.into_inner());
-        if matches!(
-            state.progress,
-            ClaimProgress::Unmutated | ClaimProgress::DestructiveDispatched
-        ) {
-            state.progress = ClaimProgress::NodeDeleteAdmitted;
-        }
+        self.advance(ClaimProgress::NodeDeleteAdmitted);
+    }
+
+    pub fn are_pods_deleted(&self) -> bool {
+        self.inner().progress >= ClaimProgress::PodsDeleted
+    }
+
+    pub fn mark_pods_deleted(&self) {
+        self.advance(ClaimProgress::PodsDeleted);
     }
 
     pub fn is_teardown_confirmed(&self) -> bool {
-        self.0.lock().unwrap_or_else(|p| p.into_inner()).progress
-            == ClaimProgress::TeardownConfirmed
+        self.inner().progress >= ClaimProgress::TeardownConfirmed
     }
 
     pub fn mark_teardown_confirmed(&self) {
-        self.0.lock().unwrap_or_else(|p| p.into_inner()).progress =
-            ClaimProgress::TeardownConfirmed;
+        self.advance(ClaimProgress::TeardownConfirmed);
     }
 
     pub fn candidates(&self) -> impl Iterator<Item = CreateRollbackDeleteClaim> {
-        let state = *self.0.lock().unwrap_or_else(|p| p.into_inner());
-        let second = state.confirmed.filter(|c| Some(*c) != state.tentative);
-        state.tentative.into_iter().chain(second)
+        let s = *self.inner();
+        s.tentative
+            .into_iter()
+            .chain(s.confirmed.filter(|c| Some(*c) != s.tentative))
     }
 
     pub fn set_tentative(&self, claim: CreateRollbackDeleteClaim) {
-        self.0.lock().unwrap_or_else(|p| p.into_inner()).tentative = Some(claim);
+        self.inner().tentative = Some(claim);
     }
 
     pub fn confirm(&self, claim: CreateRollbackDeleteClaim) {
-        let mut state = self.0.lock().unwrap_or_else(|p| p.into_inner());
-        state.confirmed = Some(claim);
-        state.tentative = None;
+        let mut s = self.inner();
+        (s.confirmed, s.tentative) = (Some(claim), None);
     }
 
     pub fn clear(&self) {
-        let mut state = self.0.lock().unwrap_or_else(|p| p.into_inner());
-        *state = ClaimSlotState {
-            cancelled: state.cancelled,
+        let mut s = self.inner();
+        *s = ClaimSlotState {
+            cancelled: s.cancelled,
             ..Default::default()
         };
     }
@@ -183,26 +172,21 @@ impl CreateRollbackClaimSlot {
 
 /// Whether `record` still matches `fence` prior to claiming `deleting`.
 pub fn create_rollback_row_matches(record: &SandboxRecord, fence: CreateRollbackFence) -> bool {
+    let tok = record.restore_lease_token;
     let lifecycle_ok = match record.lifecycle.as_str() {
         "restoring" => {
             !fence.only_failed
                 && fence.restore_lease_token.is_some()
-                && record.restore_lease_token == fence.restore_lease_token
+                && tok == fence.restore_lease_token
         }
-        "failed" => record.restore_lease_token.is_none(),
-        "started" => !fence.only_failed && record.restore_lease_token.is_none(),
-        "creating" => {
-            !fence.only_failed
-                && fence.restore_lease_token.is_none()
-                && record.restore_lease_token.is_none()
-        }
+        "failed" => tok.is_none(),
+        "started" => !fence.only_failed && tok.is_none(),
+        "creating" => !fence.only_failed && fence.restore_lease_token.is_none() && tok.is_none(),
         _ => false,
     };
-    let node_ok = fence.active_node_id.is_none_or(|expected| {
-        record
-            .active_node_id
-            .is_none_or(|actual| actual == expected)
-    });
+    let node_ok = fence
+        .active_node_id
+        .is_none_or(|exp| record.active_node_id.is_none_or(|act| act == exp));
     record.created_at == fence.created_at && lifecycle_ok && node_ok
 }
 
@@ -621,10 +605,7 @@ fn bind_rollback_ownership(
 }
 
 /// Lock a failed create's `sandboxes` row and mark it `deleting` when it still
-/// matches `fence` (or `prior_claim`'s committed `deleting` transition),
-/// returning the commit-attributed [`CreateRollbackDeleteClaim`] witness.
-///
-/// The caller must pass its open transaction.
+/// matches `fence` or `prior_claim` inside `tx`.
 pub async fn claim_failed_create_for_delete<C>(
     tx: &mut C,
     sandbox_id: SandboxId,
@@ -658,16 +639,7 @@ where
     .transpose()
 }
 
-/// Compensate or inspect a create-rollback delete claim under `FOR UPDATE`
-/// (waiting out any unacknowledged in-flight claim commit or abort). When
-/// `allow_restore` is `true`, restores `lifecycle` from `deleting` to `failed`
-/// only when `claim` committed, `fence` still matches, and no newer explicit
-/// delete or successor execution took ownership; when `false`, reports
-/// [`RestoreRollbackClaimOutcome::StillClaimed`],
-/// [`RestoreRollbackClaimOutcome::DeferredByRunningDelete`], or
-/// [`RestoreRollbackClaimOutcome::Superseded`].
-///
-/// The caller must pass its open transaction.
+/// Compensate or inspect a create-rollback delete claim under `FOR UPDATE` in `tx`.
 pub async fn restore_failed_create_from_deleting<C>(
     tx: &mut C,
     sandbox_id: SandboxId,

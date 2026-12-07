@@ -158,8 +158,10 @@ fn on_demand_create_and_post_rollback_errors_demote_when_sandbox_survives() {
         (CE::rate_limited("s").with_retry_after_header(hint), s429),
         (CE::lock_contention(), s503),
     ] {
-        let rem = post_rollback_controller_error(err.clone(), true);
-        let ret = post_rollback_controller_error(err, false);
+        let (rem, ret) = (
+            post_rollback_controller_error(err.clone(), true),
+            post_rollback_controller_error(err, false),
+        );
         assert_eq!((rem.status(), ret.status()), (exp, s500));
         assert!(!ret.is_lock_contention() && no_hints(&rem) && no_hints(&ret));
     }
@@ -241,8 +243,10 @@ fn on_demand_create_and_post_rollback_errors_demote_when_sandbox_survives() {
     };
 
     for ((e1, exp), (e2, _)) in mk_transient().into_iter().zip(mk_transient()) {
-        let rem = on_demand_create_terminal_error(e1, true);
-        let ret = on_demand_create_terminal_error(e2, false);
+        let (rem, ret) = (
+            on_demand_create_terminal_error(e1, true),
+            on_demand_create_terminal_error(e2, false),
+        );
         assert_eq!((rem.status(), ret.status()), (exp, s500));
         assert!(no_hints(&rem) && no_hints(&ret) && !ret.to_string().ends_with("; retry"));
         assert!(
@@ -265,7 +269,6 @@ fn on_demand_create_and_post_rollback_errors_demote_when_sandbox_survives() {
         (E::Unsupported { message: m() }, S::NOT_IMPLEMENTED),
     ] {
         let out = on_demand_create_terminal_error(det, false);
-        assert_eq!(out.status(), exp);
-        assert!(no_hints(&out));
+        assert!(out.status() == exp && no_hints(&out));
     }
 }

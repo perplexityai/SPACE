@@ -1077,7 +1077,7 @@ impl super::lifecycle_controller::LifecycleController {
                     }
                 }
                 if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                    let (substrate, db, id, fence, claimed) = (
+                    let (s, d, id, fence, c) = (
                         self.substrate.clone(),
                         self.db.clone(),
                         self.id,
@@ -1091,24 +1091,18 @@ impl super::lifecycle_controller::LifecycleController {
                             None => None,
                         };
                         if matches!(res, Some(Err(SubstrateError::NotFound { .. }))) {
-                            claimed.mark_teardown_confirmed();
+                            c.mark_teardown_confirmed();
                         }
-                        if claimed.is_node_delete_admitted() || matches!(res, Some(Ok(true))) {
-                            settle_confirmed_rollback(
-                                substrate, db, id, fence, claimed, live_cap, None,
-                            )
-                            .await;
+                        if c.is_node_delete_admitted() || matches!(res, Some(Ok(true))) {
+                            settle_confirmed_rollback(s, d, id, fence, c, live_cap, None).await;
                             return;
                         }
-                        if claimed.is_empty() {
-                            return;
-                        }
-                        let Some(fence) = fence else {
+                        let Some(f) = fence.filter(|_| !c.is_empty()) else {
                             return;
                         };
                         let mut delay = std::time::Duration::from_millis(50);
                         for _ in 0..8 {
-                            if release_create_rollback_claim(&db, id, fence, &claimed).await {
+                            if release_create_rollback_claim(&d, id, f, &c).await {
                                 return;
                             }
                             tokio::time::sleep(delay).await;
@@ -1130,31 +1124,26 @@ impl super::lifecycle_controller::LifecycleController {
             let (s, d, c) = (substrate.clone(), db.clone(), Arc::clone(&claimed));
             tokio::spawn(async move {
                 rollback_node_delete(|| async {
+                    let cancel = || SubstrateError::Failed {
+                        message: "create rollback cancelled".into(),
+                    };
                     if c.is_cancelled() {
-                        return Err(SubstrateError::Failed {
-                            message: "create rollback cancelled".to_string(),
-                        });
+                        return Err(cancel());
                     }
-                    match fence {
-                        None => {
-                            if !c.try_mark_destructive_dispatched() {
-                                return Err(SubstrateError::Failed {
-                                    message: "create rollback cancelled".to_string(),
-                                });
-                            }
-                            let res = s.delete_execution(sandbox_id).await.map(|()| true);
-                            if matches!(res, Ok(true) | Err(SubstrateError::NotFound { .. })) {
-                                c.mark_teardown_confirmed();
-                            } else if !matches!(
-                                res,
-                                Err(SubstrateError::NodeDeleteNotAdmitted { .. })
-                            ) {
-                                c.clear_unconfirmed_dispatch();
-                            }
-                            res
+                    let Some(f) = fence else {
+                        if !c.try_mark_destructive_dispatched() {
+                            return Err(cancel());
                         }
-                        Some(f) => s.delete_created_exec(&d, sandbox_id, f, &c).await,
-                    }
+                        let res = s.delete_execution(sandbox_id).await.map(|()| true);
+                        if matches!(res, Ok(true) | Err(SubstrateError::NotFound { .. })) {
+                            c.mark_teardown_confirmed();
+                        } else if !matches!(res, Err(SubstrateError::NodeDeleteNotAdmitted { .. }))
+                        {
+                            c.clear_unconfirmed_dispatch();
+                        }
+                        return res;
+                    };
+                    s.delete_created_exec(&d, sandbox_id, f, &c).await
                 })
                 .await
             })
@@ -1174,9 +1163,9 @@ impl super::lifecycle_controller::LifecycleController {
             .as_mut()
             .expect("spawned rollback task")
             .await
-            .unwrap_or_else(|err| {
+            .unwrap_or_else(|e| {
                 Err(SubstrateError::Failed {
-                    message: format!("create rollback task failed: {err}"),
+                    message: format!("create rollback task failed: {e}"),
                 })
             });
         guard.in_flight = None;
@@ -1197,12 +1186,12 @@ impl super::lifecycle_controller::LifecycleController {
                 Some(f) => release_create_rollback_claim(db, sandbox_id, f, &claimed).await,
                 None => true,
             };
-            return matches!(result, Ok(false))
-                && pplx_space_sandbox_store::get(db, sandbox_id)
-                    .await
-                    .is_ok_and(|r| r.is_none());
+            let absent = pplx_space_sandbox_store::get(db, sandbox_id)
+                .await
+                .is_ok_and(|r| r.is_none());
+            return matches!(result, Ok(false)) && absent;
         }
-        let await_settlement = confirmed || claimed.is_teardown_confirmed();
+        let await_settlement = confirmed || claimed.are_pods_deleted();
         let (done_tx, done_rx) = tokio::sync::oneshot::channel();
         let live_cap = guard.live_cap.take();
         tokio::spawn(settle_confirmed_rollback(

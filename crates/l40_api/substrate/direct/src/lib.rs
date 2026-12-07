@@ -1638,31 +1638,33 @@ impl DirectSubstrate {
         Ok((generation_matches && attempt_matches).then_some(()))
     }
 
-    async fn advance_direct_activation_route_generation(
-        &self,
+    async fn ensure_not_deleting_for_route_reservation(
+        tx: &mut Tx<'_>,
         sandbox_id: SandboxId,
-    ) -> Result<Option<(i64, i64)>, SubstrateError> {
-        use pplx_space_sandbox_store::row_locks::lock_lifecycle_no_key_update;
-        let err = direct_route_generation_reservation_error;
-        let mut tx = self.pool.begin().await.map_err(err)?;
-        let lifecycle = lock_lifecycle_no_key_update(&mut tx, sandbox_id)
+    ) -> Result<(), SubstrateError> {
+        let lc = pplx_space_sandbox_store::row_locks::lock_lifecycle_no_key_update(tx, sandbox_id)
             .await
-            .map_err(err)?;
-        if lifecycle.as_deref() == Some(SandboxLifecycle::Deleting.as_str()) {
+            .map_err(direct_route_generation_reservation_error)?;
+        if lc.as_deref() == Some(SandboxLifecycle::Deleting.as_str()) {
             return Err(SubstrateError::Conflict {
                 message: format!("sandbox {sandbox_id} is deleting"),
             });
         }
+        Ok(())
+    }
+
+    async fn advance_direct_activation_route_generation(
+        &self,
+        sandbox_id: SandboxId,
+    ) -> Result<Option<(i64, i64)>, SubstrateError> {
+        let err = direct_route_generation_reservation_error;
+        let mut tx = self.pool.begin().await.map_err(err)?;
+        Self::ensure_not_deleting_for_route_reservation(&mut tx, sandbox_id).await?;
         let reserved = route_provenance::advance_generations(&mut tx, sandbox_id)
             .await
             .map_err(err)?;
         tx.commit().await.map_err(err)?;
-        Ok(reserved.map(|reserved| {
-            (
-                reserved.last_route_generation,
-                reserved.last_execution_generation,
-            )
-        }))
+        Ok(reserved.map(|r| (r.last_route_generation, r.last_execution_generation)))
     }
 
     async fn recover_direct_route_provenance(
@@ -1674,17 +1676,7 @@ impl DirectSubstrate {
             .begin()
             .await
             .db_context("failed to begin direct route provenance recovery")?;
-        let lifecycle = pplx_space_sandbox_store::row_locks::lock_lifecycle_no_key_update(
-            &mut transaction,
-            sandbox_id,
-        )
-        .await
-        .map_err(direct_route_generation_reservation_error)?;
-        if lifecycle.as_deref() == Some(SandboxLifecycle::Deleting.as_str()) {
-            return Err(SubstrateError::Conflict {
-                message: format!("sandbox {sandbox_id} is deleting"),
-            });
-        }
+        Self::ensure_not_deleting_for_route_reservation(&mut transaction, sandbox_id).await?;
         let active_receipt_retained = self
             .retain_active_direct_route_provenance(&mut transaction, sandbox_id)
             .await?;
@@ -2463,33 +2455,46 @@ impl DirectSubstrate {
                 }
             } else if let Some(slot) = claim_slot {
                 use pplx_space_sbx_mgr_client::proto::{SandboxLifecycleState, StateRequest};
-                let admitted =
-                    !pplx_space_sbx_mgr_client::is_retained_filesystem_only_copy_status(&err)
-                        && !pplx_space_sbx_mgr_client::is_suspend_publication_pending_status(&err)
-                        && tokio::time::timeout(
-                            Duration::from_secs(3),
-                            client.sandbox_state(StateRequest {
-                                sandbox_ids: vec![sandbox_id.to_string()],
-                            }),
-                        )
-                        .await
-                        .ok()
-                        .and_then(Result::ok)
-                        .is_some_and(|r| {
-                            r.into_inner().sandboxes.iter().any(|s| {
-                                s.sandbox_id == sandbox_id.to_string()
-                                    && s.lifecycle() == SandboxLifecycleState::Deleting
-                            })
-                        });
-                if admitted {
-                    slot.mark_node_delete_admitted();
-                    return Err(SubstrateError::NodeDeleteNotAdmitted {
-                        message: format!(
-                            "sandbox {sandbox_id} direct node-local delete admitted; awaiting completion: {err}"
-                        ),
-                    });
+                use tonic::Code as TC;
+                let rejected =
+                    pplx_space_sbx_mgr_client::is_retained_filesystem_only_copy_status(&err)
+                        || pplx_space_sbx_mgr_client::is_suspend_publication_pending_status(&err)
+                        || matches!(
+                            err.code(),
+                            TC::InvalidArgument
+                                | TC::Unauthenticated
+                                | TC::PermissionDenied
+                                | TC::Unimplemented
+                        );
+                if rejected {
+                    slot.clear_unconfirmed_dispatch();
+                } else {
+                    let req = StateRequest {
+                        sandbox_ids: vec![sandbox_id.to_string()],
+                    };
+                    let probe =
+                        tokio::time::timeout(Duration::from_secs(3), client.sandbox_state(req))
+                            .await
+                            .ok()
+                            .and_then(Result::ok);
+                    match probe.map(|r| {
+                        r.into_inner()
+                            .sandboxes
+                            .into_iter()
+                            .find(|s| s.sandbox_id == sandbox_id.to_string())
+                    }) {
+                        Some(Some(s)) if s.lifecycle() == SandboxLifecycleState::Deleting => {
+                            slot.mark_node_delete_admitted();
+                            return Err(SubstrateError::NodeDeleteNotAdmitted {
+                                message: format!(
+                                    "sandbox {sandbox_id} direct delete admitted: {err}"
+                                ),
+                            });
+                        }
+                        Some(Some(_)) => slot.clear_unconfirmed_dispatch(),
+                        Some(None) | None => slot.mark_node_delete_admitted(),
+                    }
                 }
-                slot.clear_unconfirmed_dispatch();
             }
             return Err(direct_delete_error(sandbox_id, err));
         }

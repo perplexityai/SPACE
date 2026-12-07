@@ -692,7 +692,9 @@ impl KubernetesSubstrate {
         // runtime" and fall through to the pod-delete loop instead of
         // short-circuiting. Genuine infra faults still propagate, and a delete
         // reports them as not admitted (see `runtime_unconfirmed`).
+        let pods_deleted = claim_slot.is_some_and(|s| s.are_pods_deleted());
         let pod_ip = match &fenced {
+            Some(_) if pods_deleted => None,
             Some(fenced) => self
                 .confirmed_fenced_runtime(sandbox_id, fenced, mode, stop_route)
                 .await
@@ -945,7 +947,7 @@ impl KubernetesSubstrate {
                     progress,
                 ));
             }
-            if let Some(pod_uid) = fenced.verified_pod_uid.as_ref() {
+            if let Some(pod_uid) = fenced.verified_pod_uid.as_ref().filter(|_| !pods_deleted) {
                 Self::admit_rollback_dispatch(claim_slot)?;
                 match delete_sandbox_pod_fenced(
                     &self.k8s,
@@ -996,12 +998,12 @@ impl KubernetesSubstrate {
                     fenced.identity.generation.unwrap_or(i64::MIN),
                 )
                 .await?;
-            if !older_pods.is_empty() {
+            if !pods_deleted && !older_pods.is_empty() {
                 Self::admit_rollback_dispatch(claim_slot)?;
-                self.delete_tracked_pods(older_pods).await?;
+                self.sweep_tracked_pods(older_pods, claim_slot).await?;
             }
             if let Some(slot) = claim_slot {
-                slot.mark_teardown_confirmed();
+                slot.mark_pods_deleted();
             }
 
             // Generation-guarded, so a successor installed while this teardown
@@ -1013,9 +1015,18 @@ impl KubernetesSubstrate {
                 .forget_fenced_pod_tracking(sandbox_uuid, &fenced.identity, placement_clock)
                 .await?
             {
-                return self
+                let out = self
                     .classify_lost_tracking_release(sandbox_id, fence, progress)
-                    .await;
+                    .await?;
+                if out == RetireExecutionOutcome::Retired
+                    && let Some(slot) = claim_slot
+                {
+                    slot.mark_teardown_confirmed();
+                }
+                return Ok(out);
+            }
+            if let Some(slot) = claim_slot {
+                slot.mark_teardown_confirmed();
             }
             return Ok(RetireExecutionOutcome::Retired);
         }
@@ -1069,6 +1080,28 @@ impl KubernetesSubstrate {
                 return Err(SubstrateError::Failed {
                     message: format!("failed to delete sandbox pod {pod_name}: {err}"),
                 });
+            }
+        }
+        Ok(())
+    }
+
+    async fn sweep_tracked_pods(
+        &self,
+        pod_names: Vec<String>,
+        claim_slot: Option<&pplx_space_sandbox_store::create::CreateRollbackClaimSlot>,
+    ) -> Result<(), SubstrateError> {
+        for pod_name in pod_names {
+            match delete_sandbox_pod(&self.k8s, &pod_name).await {
+                Ok(()) => {
+                    if let Some(s) = claim_slot {
+                        s.mark_node_delete_admitted();
+                    }
+                }
+                Err(err) if is_not_found_error(&err) => {}
+                Err(err) => {
+                    let message = format!("failed to delete sandbox pod {pod_name}: {err}");
+                    return Err(SubstrateError::Failed { message });
+                }
             }
         }
         Ok(())
@@ -1139,12 +1172,12 @@ impl KubernetesSubstrate {
         // recorded on the *active* row, so nothing here can be one, even if an
         // execution appears while this runs.
         let inactive = self.store.inactive_execution_pod_names(sandbox_id).await?;
-        if !inactive.is_empty() {
+        if !claim_slot.is_some_and(|s| s.are_pods_deleted()) && !inactive.is_empty() {
             Self::admit_rollback_dispatch(claim_slot)?;
-            self.delete_tracked_pods(inactive).await?;
+            self.sweep_tracked_pods(inactive, claim_slot).await?;
         }
         if let Some(slot) = claim_slot {
-            slot.mark_teardown_confirmed();
+            slot.mark_pods_deleted();
         }
         // Then the placement state the sandbox is left holding. The clear
         // re-proves the absence inside its own lock, so an execution created
@@ -1169,6 +1202,9 @@ impl KubernetesSubstrate {
                 mismatch: PodFenceMismatch::ExecutionMissing,
                 progress: TeardownProgress::NothingMutated,
             });
+        }
+        if let Some(slot) = claim_slot {
+            slot.mark_teardown_confirmed();
         }
         Ok(RetireExecutionOutcome::Retired)
     }
