@@ -638,6 +638,16 @@ pub(super) async fn create_slot(
     generation: u64,
     repair: bool,
 ) -> bool {
+    create_slot_with(pool, slot_id, generation, repair, net::teardown_network).await
+}
+
+pub(super) async fn create_slot_with(
+    pool: std::sync::Arc<NetworkPool>,
+    slot_id: u32,
+    generation: u64,
+    repair: bool,
+    teardown: fn(&str, &NetId, Option<&str>) -> Result<(), net::NetworkTeardownError>,
+) -> bool {
     let Some(claim) = ResetClaim::acquire(&pool, slot_id) else {
         return false;
     };
@@ -675,11 +685,12 @@ pub(super) async fn create_slot(
                 || !same_namespace
                 || net::reset_network_slot(&ns, &net, pod_netns.as_deref()).is_err()
             {
-                setup_pool.handoff_network_namespace(
+                setup_pool.handoff_network_namespace_with(
                     slot_id,
                     generation,
                     SlotState::Creating,
                     pod_netns.as_deref(),
+                    teardown,
                 )?;
                 net::setup_network(&ns, &net, pod_netns.as_deref())
                     .map_err(SlotCreateError::Setup)?;

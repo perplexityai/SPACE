@@ -266,7 +266,10 @@ pub(crate) async fn create(pool: &Arc<NetworkPool>) -> u32 {
     host_networking_built(pool);
     let (slot_id, generation) =
         super::super::worker::claim_missing_for_create(pool, false).unwrap();
-    let created = super::super::worker::create_slot(pool.clone(), slot_id, generation, false);
+    // Refuses host teardown should that bypass ever fail.
+    let (teardown, _) = super::super::reset::refusing_teardown!();
+    let created =
+        super::super::worker::create_slot_with(pool.clone(), slot_id, generation, false, teardown);
     assert!(bounded(created).await);
     slot_id
 }
