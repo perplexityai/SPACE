@@ -4,16 +4,17 @@
 //! A limit is one Datadog resource name and one number:
 //!
 //! ```text
-//! SPACE_API_RATE_LIMITS='{"post_/v2/sandboxes/_sandboxid_/connect": 400}'
+//! SPACE_API_RATE_LIMITS='{"default": 1000, "post_/v2/sandboxes/_sandboxid_/connect": 400}'
 //! ```
 //!
-//! That endpoint is then capped at 400 requests per second across the whole
-//! cluster. The resource name is the one APM shows for the endpoint, the
+//! Connect is then capped at 400 requests per second across the whole
+//! cluster, and every other endpoint at 1000 each. The resource name is the one APM shows for the endpoint, the
 //! method and axum route template the `http.server` span records; the span's
 //! own spelling (`POST /v2/sandboxes/{sandboxID}/connect`) works too, since
-//! both are normalized with [`normalize_route`], Datadog's tag rules. An
-//! endpoint not listed is not limited, so the config is the full list of
-//! what is covered.
+//! both are normalized with [`normalize_route`], Datadog's tag rules. Every
+//! endpoint not listed gets the `default` limit, [`DEFAULT_RPS`] unless the
+//! config sets one, so every public endpoint is always capped and no limit
+//! can be zero.
 //!
 //! Each listed endpoint is one token bucket in Redis, shared by every
 //! replica, so the cap holds however many replicas the autoscaler runs. The
@@ -27,8 +28,9 @@
 //! # Configuration
 //!
 //! - `SPACE_API_RATE_LIMITS`: a JSON object from resource name to requests
-//!   per second. Unset or empty means no limits; an invalid value is logged
-//!   and also means no limits.
+//!   per second, plus an optional `default` for every endpoint not listed.
+//!   Unset or empty means the built-in default for every endpoint; so does
+//!   an invalid value, which is logged.
 //! - `SPACE_API_RATE_LIMIT_MODE`: `observe` (the default), `enforce` or `off`.
 //!   `observe` charges the buckets and reports what it would refuse, but
 //!   admits everything, so a limit can be checked against real traffic before
@@ -39,7 +41,7 @@
 //! Like the admission limiters it fails open: with no usable Redis, or on any
 //! Redis error, it admits.
 //!
-//! Each decision on a limited endpoint emits
+//! Each decision emits
 //! `sandbox.api.rate_limit.decision`, tagged `resource_name`, `mode` and
 //! `decision` (`admitted`, `rejected` or `store_unavailable`).
 //!
@@ -120,6 +122,15 @@ impl RateLimitMode {
 /// Every bucket is cluster-wide today; the key leaves room for a tenant.
 const CLUSTER_SCOPE: &str = "cluster";
 
+/// The `SPACE_API_RATE_LIMITS` key that sets the limit for every endpoint
+/// not listed. No resource name collides with it: they all start with the
+/// method.
+pub const DEFAULT_KEY: &str = "default";
+
+/// Each endpoint's limit when neither it nor `default` is listed.
+pub const DEFAULT_RPS: f64 = 1000.0;
+const _: () = assert!(DEFAULT_RPS > 0.0, "the default must not shut endpoints");
+
 /// One endpoint's cap: `rps` requests per second across the cluster for the
 /// normalized resource name `route`.
 #[derive(Debug, Clone, PartialEq)]
@@ -128,18 +139,32 @@ pub struct RateLimit {
     pub rps: f64,
 }
 
-impl RateLimit {
-    /// The bucket holds one second of the limit, and at least one token.
-    fn burst(&self) -> f64 {
-        self.rps.max(1.0)
+/// Every endpoint's limit: its own when listed, `default_rps` otherwise.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RateLimits {
+    pub default_rps: f64,
+    pub endpoints: Vec<RateLimit>,
+}
+
+impl Default for RateLimits {
+    fn default() -> Self {
+        Self {
+            default_rps: DEFAULT_RPS,
+            endpoints: Vec::new(),
+        }
     }
+}
+
+/// The bucket holds one second of the limit, and at least one token.
+fn burst(rps: f64) -> f64 {
+    rps.max(1.0)
 }
 
 /// The limiter's settings.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RequestRateLimitConfig {
     pub mode: RateLimitMode,
-    pub limits: Vec<RateLimit>,
+    pub limits: RateLimits,
     pub redis_url: Option<String>,
 }
 
@@ -149,8 +174,11 @@ impl RequestRateLimitConfig {
         let limits = match parse_limits(limits.as_deref().unwrap_or_default()) {
             Ok(limits) => limits,
             Err(error) => {
-                tracing::error!(%error, "invalid {LIMITS_ENV}; no request rate limits apply");
-                Vec::new()
+                tracing::error!(
+                    %error,
+                    "invalid {LIMITS_ENV}; every endpoint gets the built-in default of {DEFAULT_RPS} rps"
+                );
+                RateLimits::default()
             }
         };
         Self {
@@ -164,32 +192,40 @@ impl RequestRateLimitConfig {
     }
 }
 
-/// Parse `SPACE_API_RATE_LIMITS`: `{"<resource name>": <rps>, ...}`. Blank
-/// means no limits. Two spellings of one resource name are refused rather
-/// than one silently winning.
-pub fn parse_limits(raw: &str) -> Result<Vec<RateLimit>, String> {
+/// Parse `SPACE_API_RATE_LIMITS`: `{"default": <rps>, "<resource name>":
+/// <rps>, ...}`. Blank, or no `default`, leaves [`DEFAULT_RPS`] for unlisted
+/// endpoints. Every limit must be positive, so no endpoint can be configured
+/// shut. Two spellings of one resource name are refused rather than one
+/// silently winning.
+pub fn parse_limits(raw: &str) -> Result<RateLimits, String> {
     if raw.trim().is_empty() {
-        return Ok(Vec::new());
+        return Ok(RateLimits::default());
     }
     let specs: BTreeMap<String, f64> =
         serde_json::from_str(raw).map_err(|error| error.to_string())?;
-    let mut limits = BTreeMap::new();
+    let mut limits = RateLimits::default();
+    let mut endpoints = BTreeMap::new();
     for (listed, rps) in specs {
+        if !(rps.is_finite() && rps > 0.0) {
+            return Err(format!("{listed}: the limit must be a positive number"));
+        }
+        if listed == DEFAULT_KEY {
+            limits.default_rps = rps;
+            continue;
+        }
         let route = normalize_route(&listed);
         if route.is_empty() {
             return Err(format!("resource name {listed:?} is empty"));
         }
-        if !(rps.is_finite() && rps > 0.0) {
-            return Err(format!("{listed}: the limit must be a positive number"));
-        }
-        if limits.insert(route.clone(), rps).is_some() {
+        if endpoints.insert(route.clone(), rps).is_some() {
             return Err(format!("{route} is listed twice"));
         }
     }
-    Ok(limits
+    limits.endpoints = endpoints
         .into_iter()
         .map(|(route, rps)| RateLimit { route, rps })
-        .collect())
+        .collect();
+    Ok(limits)
 }
 
 /// What the limiter knows about a request. Per-tenant scopes add the tenant
@@ -209,8 +245,9 @@ pub struct RateLimited {
 
 struct Limits {
     mode: RateLimitMode,
-    /// By normalized resource name.
-    limits: HashMap<String, RateLimit>,
+    default_rps: f64,
+    /// Listed limits by normalized resource name.
+    endpoints: HashMap<String, f64>,
     bucket: RequestRateBucket,
     /// The bucket keys' scope segment; tests use their own to share a Redis.
     scope: String,
@@ -227,13 +264,11 @@ impl RequestRateLimiter {
     }
 
     pub fn with_config(config: RequestRateLimitConfig) -> Self {
-        if config.mode == RateLimitMode::Off || config.limits.is_empty() {
+        if config.mode == RateLimitMode::Off {
             return Self::disabled();
         }
         let Some(url) = config.redis_url else {
-            tracing::warn!(
-                "request rate limits are configured but {REDIS_URL_ENV} is unset; limits disabled"
-            );
+            tracing::warn!("{REDIS_URL_ENV} is unset; request rate limits disabled");
             return Self::disabled();
         };
         match RequestRateBucket::from_url(&url) {
@@ -246,11 +281,7 @@ impl RequestRateLimiter {
     }
 
     /// Limits over `bucket`, without reading the environment.
-    pub fn with_bucket(
-        mode: RateLimitMode,
-        limits: Vec<RateLimit>,
-        bucket: RequestRateBucket,
-    ) -> Self {
+    pub fn with_bucket(mode: RateLimitMode, limits: RateLimits, bucket: RequestRateBucket) -> Self {
         Self::with_bucket_in_scope(mode, limits, bucket, CLUSTER_SCOPE)
     }
 
@@ -258,14 +289,19 @@ impl RequestRateLimiter {
     /// the cluster's, so concurrent tests can share one Redis.
     pub fn with_bucket_in_scope(
         mode: RateLimitMode,
-        limits: Vec<RateLimit>,
+        limits: RateLimits,
         bucket: RequestRateBucket,
         scope: &str,
     ) -> Self {
-        if mode == RateLimitMode::Off || limits.is_empty() {
+        if mode == RateLimitMode::Off {
             return Self::disabled();
         }
-        for limit in &limits {
+        tracing::info!(
+            default_rps = limits.default_rps,
+            mode = mode.as_str(),
+            "request rate limit default configured"
+        );
+        for limit in &limits.endpoints {
             tracing::info!(
                 resource_name = %limit.route,
                 rps = limit.rps,
@@ -276,9 +312,11 @@ impl RequestRateLimiter {
         Self {
             limits: Some(Arc::new(Limits {
                 mode,
-                limits: limits
+                default_rps: limits.default_rps,
+                endpoints: limits
+                    .endpoints
                     .into_iter()
-                    .map(|limit| (limit.route.clone(), limit))
+                    .map(|limit| (limit.route, limit.rps))
                     .collect(),
                 bucket,
                 scope: scope.to_string(),
@@ -296,31 +334,33 @@ impl RequestRateLimiter {
         self.limits.is_some()
     }
 
-    /// Take one token from the request's endpoint limit, if it has one.
-    /// Refuses only in [`RateLimitMode::Enforce`] when it is spent; admits on
+    /// Take one token from the request's endpoint bucket, at its listed
+    /// limit or the default. Refuses only in [`RateLimitMode::Enforce`] when it is spent; admits on
     /// any Redis error.
     pub async fn check(&self, request: &RateLimitRequest<'_>) -> Result<(), RateLimited> {
         let Some(limits) = &self.limits else {
             return Ok(());
         };
-        let Some(limit) = limits.limits.get(request.route) else {
-            return Ok(());
-        };
-        let key = request_rate_key(&limits.scope, &limit.route);
-        let (decision, refused) = match limits.bucket.take(&key, limit.rps, limit.burst()).await {
+        let rps = limits
+            .endpoints
+            .get(request.route)
+            .copied()
+            .unwrap_or(limits.default_rps);
+        let key = request_rate_key(&limits.scope, request.route);
+        let (decision, refused) = match limits.bucket.take(&key, rps, burst(rps)).await {
             Ok(TokenOutcome::Admitted { .. }) => (metrics::Decision::Admitted, None),
             Ok(TokenOutcome::RateLimited { remaining }) => (
                 metrics::Decision::Rejected,
                 Some(RateLimited {
-                    retry_after: rate_limited_retry_after(remaining, limit.rps),
+                    retry_after: rate_limited_retry_after(remaining, rps),
                 }),
             ),
             Err(error) => {
-                tracing::debug!(%error, resource_name = %limit.route, "request rate limit store unavailable; admitting");
+                tracing::debug!(%error, resource_name = request.route, "request rate limit store unavailable; admitting");
                 (metrics::Decision::StoreUnavailable, None)
             }
         };
-        metrics::decision(&limit.route, limits.mode, decision);
+        metrics::decision(request.route, limits.mode, decision);
         match (limits.mode, refused) {
             (RateLimitMode::Enforce, Some(refused)) => Err(refused),
             _ => Ok(()),

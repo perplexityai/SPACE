@@ -1561,7 +1561,8 @@ async fn send_unauthenticated(app: &Router, method: Method, uri: String) -> Test
 }
 
 /// A limiter giving each listed endpoint one token that won't refill during
-/// the test, in a bucket scope of its own so tests can share one Redis.
+/// the test, and every other endpoint a default too high to spend, in a
+/// bucket scope of its own so tests can share one Redis.
 async fn one_token_limiter(
     mode: pplx_space_sandbox_admission::request_rate_limit::RateLimitMode,
     scope: &str,
@@ -1573,7 +1574,7 @@ async fn one_token_limiter(
     )>,
 > {
     use pplx_space_sandbox_admission::request_rate_limit::{
-        RateLimit, RequestRateLimiter, normalize_route,
+        RateLimit, RateLimits, RequestRateLimiter, normalize_route,
     };
     use pplx_space_sandbox_admission_store::{RequestRateBucket, request_rate_key};
 
@@ -1590,7 +1591,15 @@ async fn one_token_limiter(
     }
     Ok(Some((
         redis,
-        RequestRateLimiter::with_bucket_in_scope(mode, limits, bucket, &scope),
+        RequestRateLimiter::with_bucket_in_scope(
+            mode,
+            RateLimits {
+                default_rps: 1000.0,
+                endpoints: limits,
+            },
+            bucket,
+            &scope,
+        ),
     )))
 }
 
