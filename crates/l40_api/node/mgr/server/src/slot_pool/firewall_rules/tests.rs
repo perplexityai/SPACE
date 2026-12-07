@@ -275,10 +275,17 @@ pub(crate) async fn fill(pool: &Arc<NetworkPool>, repair: bool) -> (u32, bool) {
     host_networking_built(pool);
     let (slot_id, generation) =
         super::super::worker::claim_missing_for_create(pool, repair).unwrap();
-    // Refuses host teardown should that bypass ever fail.
+    // Refuses host teardown and in-place reset should that bypass ever fail.
     let (teardown, _) = super::super::reset::refusing_teardown!();
-    let created =
-        super::super::worker::create_slot_with(pool.clone(), slot_id, generation, repair, teardown);
+    let (reset_in_place, _) = super::super::reset::refusing_reset!();
+    let created = super::super::worker::create_slot_with(
+        pool.clone(),
+        slot_id,
+        generation,
+        repair,
+        teardown,
+        reset_in_place,
+    );
     (slot_id, bounded(created).await)
 }
 
