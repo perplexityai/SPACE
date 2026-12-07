@@ -349,12 +349,40 @@ macro_rules! refusing_reset {
 #[cfg(test)]
 pub(super) use refusing_reset;
 
+/// Expands to a retained-cache cleanup that refuses and the count of its
+/// calls, as [`refusing_teardown`] does for teardown.
+#[cfg(test)]
+macro_rules! refusing_cleanup {
+    () => {{
+        static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        fn refuse_cleanup(
+            _: &crate::net::SlotInfo,
+        ) -> Result<(), crate::slot_pool::reset::SlotResetError> {
+            CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err(crate::slot_pool::reset::SlotResetError::External {
+                message: "a slot this test does not own".into(),
+                disposition: crate::slot_pool::reset::SlotResetDisposition::RetryCleanup,
+            })
+        }
+        (refuse_cleanup, &CALLS)
+    }};
+}
+#[cfg(test)]
+pub(super) use refusing_cleanup;
+
 pub(super) async fn reset_slot_with(
     pool: std::sync::Arc<NetworkPool>,
     slot_id: u32,
     teardown: fn(&str, &NetId, Option<&str>) -> Result<(), net::NetworkTeardownError>,
 ) -> ResetAttempt {
-    reset_slot_with_in_place(pool, slot_id, teardown, net::reset_network_slot).await
+    reset_slot_with_in_place(
+        pool,
+        slot_id,
+        teardown,
+        net::reset_network_slot,
+        neutralize_retained_cache_for_lease,
+    )
+    .await
 }
 
 pub(super) async fn reset_slot_with_in_place(
@@ -362,6 +390,7 @@ pub(super) async fn reset_slot_with_in_place(
     slot_id: u32,
     teardown: fn(&str, &NetId, Option<&str>) -> Result<(), net::NetworkTeardownError>,
     reset_in_place: fn(&str, &NetId, Option<&str>) -> Result<(), String>,
+    neutralize_cache: fn(&SlotInfo) -> Result<(), SlotResetError>,
 ) -> ResetAttempt {
     if pool.shutdown_token.is_cancelled() {
         return ResetAttempt::Done;
@@ -485,7 +514,7 @@ pub(super) async fn reset_slot_with_in_place(
             return Ok(());
         }
         assert_lease_process_stopped(&lease_info)?;
-        neutralize_retained_cache_for_lease(&lease_info)?;
+        neutralize_cache(&lease_info)?;
         assert_retained_cache_clean_for_lease(&sandbox_cache_dir, &lease_info)?;
         let net = NetId::from_slot(slot_id);
         let ns = net.ns();
