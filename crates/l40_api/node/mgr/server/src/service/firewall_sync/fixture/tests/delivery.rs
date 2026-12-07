@@ -277,6 +277,7 @@ async fn a_refused_ruleset_fails_its_item_with_nfts_error() {
 
     // On its last attempt.
     let policy = CheckPolicy {
+        first_check_in: Duration::from_secs(90),
         revisit_in: Duration::from_secs(30),
         attempt_deadline: Duration::from_secs(3600),
         max_attempts: 1,

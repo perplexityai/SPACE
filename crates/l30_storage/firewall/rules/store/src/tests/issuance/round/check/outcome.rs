@@ -567,9 +567,10 @@ async fn a_check_never_asked_is_charged_past_the_deadline_until_it_fails() -> Te
 }
 
 /// Catches a verdict that counts though its round was asked before issuance or
-/// too long ago, and a stale answer charged wrongly around the deadline. Also
-/// an empty complete census refused as proof, a done keeping the last error,
-/// and a too-short `proof_max_age`.
+/// too long ago, an early one asked again before it's 10 s old, and a stale
+/// answer charged wrongly around the deadline. Also an empty complete census
+/// refused as proof, a done keeping the last error, and a too-short
+/// `proof_max_age`.
 #[tokio::test(flavor = "current_thread")]
 async fn a_stale_or_early_match_is_asked_again_not_done() -> TestResult {
     let Some(db) = try_pg_test_db().await? else {

@@ -59,9 +59,9 @@ fn the_defaults_are_the_documented_ones() -> TestResult {
         Some(Config {
             tick: secs(TICK_ENV),
             lease: secs(LEASE_ENV),
-            first_check_in: secs(FIRST_CHECK_IN_ENV),
             active_limit: documented(ACTIVE_LIMIT_ENV),
             policy: CheckPolicy {
+                first_check_in: secs(FIRST_CHECK_IN_ENV),
                 revisit_in: secs(REVISIT_IN_ENV),
                 attempt_deadline: secs(ATTEMPT_DEADLINE_ENV),
                 max_attempts: documented(MAX_ATTEMPTS_ENV),

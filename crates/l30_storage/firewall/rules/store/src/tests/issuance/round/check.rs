@@ -5,6 +5,7 @@
 use pplx_space_cluster_trigger_queue::wakeup_held_tx;
 
 use super::*;
+use crate::check::SETTLING_RECHECK_MAX;
 use crate::test_support::make_checks_due;
 
 mod outcome;
@@ -12,6 +13,7 @@ mod promote;
 
 /// Fixture values only: no production pacing is approved.
 const POLICY: CheckPolicy = CheckPolicy {
+    first_check_in: FIRST_CHECK_IN,
     revisit_in: Duration::from_secs(150),
     attempt_deadline: Duration::from_secs(900),
     max_attempts: MAX_ATTEMPTS,
@@ -284,11 +286,14 @@ async fn a_saved_due_check_asks_once_then_waits() -> TestResult {
     Ok(())
 }
 
-/// Drives generation 12 through round 7, an Applying answer and round 8.
-/// Catches a settling answer asked again at the wrong age or charged wrongly,
-/// and a new round numbered or bound wrongly or overwriting the answer.
+/// Drives generation 12 from round 7 through Applying answers. Catches a
+/// settling answer asked again off its doubling backoff from 10 s (the cap
+/// included), or charged before the deadline; a wait due later than its
+/// re-ask; a round asked before the deadline paced by the 300 s window, or one
+/// asked past it paced by the backoff; and a new round numbered or bound
+/// wrongly or overwriting the answer.
 #[tokio::test(flavor = "current_thread")]
-async fn a_settling_answer_is_asked_again_once_its_round_is_too_old() -> TestResult {
+async fn a_settling_answer_is_asked_again_on_a_doubling_backoff() -> TestResult {
     let Some(db) = try_pg_test_db().await? else {
         return Ok(());
     };
@@ -312,64 +317,137 @@ async fn a_settling_answer_is_asked_again_once_its_round_is_too_old() -> TestRes
     assert!(requeue(&db.pool, &target, &RELEASE).await?);
 
     let target = due(&db.pool, rollout).await?;
-    let Check::Asked(seventh) = checked(&db.pool, &target).await? else {
+    let Check::Asked(mut question) = checked(&db.pool, &target).await? else {
         panic!("the due check didn't ask");
     };
-    assert_eq!((seventh.round, seventh.assignment_generation), (7, 12));
+    assert_eq!((question.round, question.assignment_generation), (7, 12));
     let settling = [SlotOutcome::Verified, SlotOutcome::Applying];
-    let applying = report(&db.pool, rollout, seventh, Census::Complete, &settling).await?;
-    accepted(&db.pool, node, &applying).await?;
-    let answered = effects(&db.pool, rollout, node).await?.observation;
+    // `asked` is how long after the first check fell due each round was asked.
+    let first = POLICY.first_check_in;
+    let mut asked = Duration::ZERO;
+    for backoff in [10, 20, 40, 80, 160, 160].map(Duration::from_secs) {
+        let round = question.round;
+        let applying = report(&db.pool, rollout, question, Census::Complete, &settling).await?;
+        accepted(&db.pool, node, &applying).await?;
+        let answered = effects(&db.pool, rollout, node).await?.observation;
 
-    assert!(lease(&db.pool, rollout, 1).await?.is_empty(), "early tick");
+        let early = backoff - Duration::from_secs(1);
+        age_answer(&db.pool, node, first + asked + early, early).await?;
+        let target = due(&db.pool, rollout).await?;
+        assert_eq!(
+            checked(&db.pool, &target).await?,
+            Check::Waiting(Wait::Settling { round }),
+            "{backoff:?}"
+        );
+        assert_eq!(schedule(&db.pool, rollout, node).await?, waited());
+        let due_in = next_check_in(&db.pool, rollout, node).await?;
+        assert!(due_in <= Duration::from_secs(1), "{backoff:?}: {due_in:?}");
+
+        age_answer(&db.pool, node, first + asked + backoff, backoff).await?;
+        let target = due(&db.pool, rollout).await?;
+        let Check::Asked(again) = checked(&db.pool, &target).await? else {
+            panic!("round {round} wasn't asked again at {backoff:?}");
+        };
+        assert_eq!((again.round, again.assignment_generation), (round + 1, 12));
+        assert_eq!(schedule(&db.pool, rollout, node).await?, waited());
+        let kept = effects(&db.pool, rollout, node).await?.observation;
+        assert_eq!(
+            kept.map(|o| o.accepted_report),
+            answered.map(|o| o.accepted_report)
+        );
+        question = again;
+        asked += backoff;
+    }
+
+    // Asked just before the deadline, it keeps its backoff past it, then is
+    // charged.
+    let applying = report(&db.pool, rollout, question, Census::Complete, &settling).await?;
+    accepted(&db.pool, node, &applying).await?;
+    let before = POLICY.attempt_deadline - Duration::from_secs(1);
+    let cap = SETTLING_RECHECK_MAX;
+    let early = cap - Duration::from_secs(1);
+    age_answer(&db.pool, node, before + early, early).await?;
     let target = due(&db.pool, rollout).await?;
-    assert_eq!(
-        checked(&db.pool, &target).await?,
-        Check::Waiting(Wait::Settling { round: 7 })
-    );
-    assert_eq!(
-        effects(&db.pool, rollout, node).await?.observation,
-        answered
-    );
+    let waiting = Check::Waiting(Wait::Settling {
+        round: question.round,
+    });
+    assert_eq!(checked(&db.pool, &target).await?, waiting);
     assert_eq!(schedule(&db.pool, rollout, node).await?, waited());
-
-    age(&db.pool, AGE_ANSWER, node, REPORT_MAX_AGE).await?;
-    age(&db.pool, AGE_ISSUE, node, POLICY.attempt_deadline / 2).await?;
+    age_answer(&db.pool, node, before + cap, cap).await?;
     let target = due(&db.pool, rollout).await?;
-    let answered = effects(&db.pool, rollout, node).await?.observation;
-    let Check::Asked(eighth) = checked(&db.pool, &target).await? else {
-        panic!("the old answer wasn't asked again");
+    let Check::Retried {
+        unproven,
+        asked: charged,
+        attempts,
+    } = checked(&db.pool, &target).await?
+    else {
+        panic!("the settling answer wasn't charged past the deadline");
     };
-    assert_eq!((eighth.round, eighth.assignment_generation), (8, 12));
-    let asked = effects(&db.pool, rollout, node).await?;
-    assert_eq!(asked.assignment.map(|assignment| assignment.0), Some(12));
-    let kept = |o: Option<Observation>| {
-        o.map(|o| {
-            (
-                o.accepted_round,
-                o.accepted_round_issued_at,
-                o.accepted_report,
-            )
-        })
-    };
-    assert_eq!(kept(asked.observation), kept(answered));
+    let round = question.round;
+    assert_eq!((unproven, attempts), (Unproven::NoProof { round }, 1));
 
-    let applying = report(&db.pool, rollout, eighth, Census::Complete, &settling).await?;
+    // Asked past the deadline, it waits out the report window.
+    let applying = report(&db.pool, rollout, charged, Census::Complete, &settling).await?;
     accepted(&db.pool, node, &applying).await?;
-    age(&db.pool, AGE_ANSWER, node, REPORT_MAX_AGE).await?;
-    age(&db.pool, AGE_ISSUE, node, POLICY.attempt_deadline).await?;
+    let after = POLICY.attempt_deadline + Duration::from_secs(1);
+    let early = REPORT_MAX_AGE - Duration::from_secs(1);
+    age_answer(&db.pool, node, after + early, early).await?;
+    let target = due(&db.pool, rollout).await?;
+    let waiting = Check::Waiting(Wait::Settling {
+        round: charged.round,
+    });
+    assert_eq!(checked(&db.pool, &target).await?, waiting);
+    assert_eq!(
+        schedule(&db.pool, rollout, node).await?,
+        ("pending".to_owned(), 1, true)
+    );
+    age_answer(&db.pool, node, after + REPORT_MAX_AGE, REPORT_MAX_AGE).await?;
     let target = due(&db.pool, rollout).await?;
     let Check::Retried {
         unproven, attempts, ..
     } = checked(&db.pool, &target).await?
     else {
-        panic!("the old answer wasn't charged past the deadline");
+        panic!("the settling answer wasn't charged at the report window");
     };
-    assert_eq!(
-        (unproven, attempts),
-        (Unproven::NoProof { round: 8 }, target.attempts)
-    );
+    let round = charged.round;
+    assert_eq!((unproven, attempts), (Unproven::NoProof { round }, 2));
     Ok(())
+}
+
+/// Move `node`'s issuance and accepted round back by these ages on one clock
+/// reading, so the round's distance from issuance is exact.
+async fn age_answer(pool: &PgPool, node: NodeId, issued: Duration, answer: Duration) -> TestResult {
+    sqlx::query(sql!(
+        "WITH clock AS (SELECT clock_timestamp() AS reading),
+              item AS (
+                  UPDATE firewall_rules_rollout_items
+                  SET issued_at = clock.reading - make_interval(secs => $2)
+                  FROM clock
+                  WHERE node_id = $1)
+         UPDATE firewall_rules_node_observations
+         SET accepted_round_issued_at = clock.reading - make_interval(secs => $3)
+         FROM clock
+         WHERE node_id = $1"
+    ))
+    .bind(node)
+    .bind(issued.as_secs_f64())
+    .bind(answer.as_secs_f64())
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// How long until `node`'s check falls due.
+async fn next_check_in(pool: &PgPool, rollout: RolloutId, node: NodeId) -> TestResult<Duration> {
+    let secs = sqlx::query_scalar::<_, f64>(sql!(
+        "SELECT extract(epoch FROM next_check_at - clock_timestamp())::float8
+         FROM firewall_rules_rollout_items WHERE rollout_id = $1 AND node_id = $2"
+    ))
+    .bind(rollout)
+    .bind(node)
+    .fetch_one(pool)
+    .await?;
+    Ok(Duration::try_from_secs_f64(secs)?)
 }
 
 /// Catches a check before it's due, a first question refused past the deadline,

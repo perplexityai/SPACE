@@ -28,9 +28,9 @@ const EPOCH: u64 = 7;
 const CONFIG: Config = Config {
     tick: Duration::from_secs(1),
     lease: Duration::from_secs(600),
-    first_check_in: Duration::from_secs(90),
     active_limit: 2,
     policy: CheckPolicy {
+        first_check_in: Duration::from_secs(90),
         revisit_in: Duration::from_secs(150),
         attempt_deadline: Duration::from_secs(900),
         max_attempts: 3,
@@ -486,7 +486,7 @@ async fn the_canary_is_proved_then_the_promoted_rollout_completes() -> TestResul
     };
     assert_eq!(
         stamp.next_check_at,
-        Some(stamp.issued_at + CONFIG.first_check_in)
+        Some(stamp.issued_at + CONFIG.policy.first_check_in)
     );
     let issued = snapshot(&db.pool).await?;
     assert_eq!(issued.assignments.len(), 1);
@@ -736,7 +736,7 @@ async fn after_a_controller_dies_mid_tick_the_next_one_finishes_its_work() -> Te
         let issuance = issue_and_release(
             &mut conn,
             &leased[1],
-            CONFIG.first_check_in,
+            CONFIG.policy.first_check_in,
             &mut FirewallWakeup,
         )
         .await?;
