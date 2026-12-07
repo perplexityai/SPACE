@@ -222,6 +222,36 @@ guest, so it cannot show that a request above the node's guest maximum was
 capped. To check a guest's memory, read it inside the sandbox, for example
 `MemTotal` in `/proc/meminfo`, which sits slightly below the allocation.
 
+## Delete window at create
+
+The reserved metadata key `space.delete_after` adds a delete window to a
+sandbox that suspends on timeout. Its value is a duration such as `30d` (one
+number followed by `s`, `m`, `h` or `d`). After the sandbox has had no access
+for that long, it is due for deletion. The window must be longer than `timeout`
+and requires `autoPause`; otherwise create returns HTTP 400. ECW consumes the
+key, so it does not appear in the sandbox's stored metadata.
+
+The window is an idle deadline of its own and does not wait for the suspend to
+have completed. A sandbox whose suspend has not happened by then, for example
+because it kept failing, can be deleted without having been suspended.
+
+Later timeout, connect and refresh calls, and resumes that keep `autoPause`,
+change only the suspend timeout and keep the delete window. A timeout at or
+past the window moves deletion to one second after the suspend, so deletion
+never comes earlier than the window. A resume with `autoPause=false` deletes on
+timeout instead and drops the window.
+
+Deploy an API version supporting this key to every replica before callers send
+it. An older version stores the key as ordinary metadata and creates the
+sandbox with no delete window, so a sandbox whose metadata still shows
+`space.delete_after` was created that way. ECW has no call that adds the window
+afterwards; such a sandbox keeps the policy the older version gave it, which
+suspends on timeout with `autoPause` and deletes on timeout without it. After a
+rollback, new creates behave as on the older version, and a sandbox already
+created with a window keeps it in its stored policy. A version that also
+predates keeping the window across timeout changes replaces that policy, and so
+drops the window, at the sandbox's next timeout, connect or refresh call.
+
 ## Compatibility contract
 
 ECW supports the E2B-shaped sandbox create, list, inspect, delete, connect,

@@ -24,8 +24,10 @@ use serde_json::Value;
 use time::OffsetDateTime;
 
 use crate::models::SandboxResponse;
+#[cfg(test)]
+pub(crate) use pplx_space_sandbox_lifecycle::timeout_policy::auto_lifecycle_policy;
 pub(crate) use pplx_space_sandbox_lifecycle::timeout_policy::{
-    E2bLifecycleConfig, access_idle_policy, access_idle_policy_with_delete, auto_lifecycle_policy,
+    E2bLifecycleConfig, access_idle_policy, access_idle_policy_with_delete,
     lifecycle_config_from_policy, policy_for_timeout_update,
 };
 
