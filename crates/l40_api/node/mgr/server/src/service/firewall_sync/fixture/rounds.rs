@@ -288,7 +288,8 @@ impl FirewallSync {
         if pending {
             return Some(Apply::Pending);
         }
-        wanted.refused.get(&slot_id).cloned().map(Apply::Refused)
+        let refused = wanted.refused.get(&slot_id);
+        refused.map(|(_, error)| Apply::Refused(error.clone()))
     }
 }
 

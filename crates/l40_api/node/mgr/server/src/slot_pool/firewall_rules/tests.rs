@@ -428,6 +428,8 @@ pub(crate) struct FakeHost {
     pub(crate) installed: Hook,
     /// Fired once, after an observation's last read.
     pub(crate) observed: Hook,
+    /// Fired once, after an apply releases its slot.
+    pub(crate) applied: Hook,
 }
 
 impl FakeHost {
@@ -445,6 +447,7 @@ impl FakeHost {
             looked_up: Mutex::default(),
             installed: Mutex::default(),
             observed: Mutex::default(),
+            applied: Mutex::default(),
         })
     }
 
@@ -587,6 +590,10 @@ impl SlotHost for FakeHost {
 
     fn observed(&self) {
         fire(&self.observed);
+    }
+
+    fn applied(&self) {
+        fire(&self.applied);
     }
 
     /// Fresh each time, as a new namespace is.
@@ -862,6 +869,7 @@ fn only_a_failed_install_left_unmatched_is_refused() {
         (Some(InstallOutcome::Committed), mismatch(), current(), None),
     ] {
         let attempt = SlotFirewallAttempt {
+            sequence: 0,
             node_id: NODE,
             assignment_generation: 12,
             revision_id: Uuid::from_u128(12),

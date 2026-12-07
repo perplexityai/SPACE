@@ -185,6 +185,45 @@ async fn a_panicked_install_counts_as_the_generation_it_tried() {
     }
 }
 
+// Catches a pass's verified result for a slot, recorded after a later reset's
+// refused install there, erasing that refusal, or a newer verified install
+// leaving it.
+#[tokio::test]
+async fn a_pass_result_recorded_late_keeps_a_newer_refusal() {
+    let bound = bind_missing(Some(12)).await;
+    let pool = &bound.service.pool;
+    create(pool).await;
+    // A redelivery reruns the pass, whose verified read of slot 0 is held
+    // after it releases the slot.
+    let (entered, release) = gate(&bound.host.applied);
+    sync_all(&bound.service, 12).await;
+    bounded(entered).await.unwrap();
+    released(&bound).await;
+    // As a scrub leaves it.
+    bound.host.tables.lock().unwrap().clear();
+    *bound.host.fault.lock().unwrap() = Some(Fault::Refuses);
+    reset(pool, 0).await;
+    release.send(()).unwrap();
+    passed(&bound.service, 12).await.unwrap();
+    let refused = SlotOutcome::Failed(Failure::InstallRefused {
+        error: REFUSAL.into(),
+    });
+    assert_eq!(census(&bound, 1, 12).await, [refused, ineligible()]);
+    *bound.host.fault.lock().unwrap() = None;
+    released(&bound).await;
+    reset(pool, 0).await;
+    // Older rules after the verified reset: a mismatch, not a refusal.
+    let older = installed(11);
+    bound
+        .host
+        .tables
+        .lock()
+        .unwrap()
+        .insert(bound.namespaces[0], older);
+    let mismatched = SlotOutcome::Failed(Failure::RulesMismatch);
+    assert_eq!(census(&bound, 2, 12).await, [mismatched, ineligible()]);
+}
+
 // Catches a create, pooled reset or startup recovery that makes a slot ready
 // when its namespace couldn't be opened, so nft never ran and a pass that
 // already listed leaves it blank, or one that never retries it.

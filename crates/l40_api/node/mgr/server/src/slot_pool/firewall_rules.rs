@@ -127,6 +127,9 @@ pub struct NamespaceIdentity {
 /// with the assignment and slot it was made for.
 #[derive(Debug)]
 pub struct SlotFirewallAttempt {
+    /// Taken as the attempt starts, under the slot's ownership, so a later
+    /// attempt on the slot has a higher one.
+    pub sequence: u64,
     pub node_id: NodeId,
     pub assignment_generation: u64,
     pub revision_id: Uuid,
@@ -177,6 +180,8 @@ pub(crate) trait SlotHost: Send + Sync + 'static {
     fn looked_up(&self) {}
     /// Test seam between an observation's last read and its final checks.
     fn observed(&self) {}
+    /// Test seam after an apply releases its slot, before its caller hears.
+    fn applied(&self) {}
     /// A new network namespace no sandbox can name, gone once the file drops.
     fn scratch_namespace(&self) -> io::Result<File> {
         std::thread::spawn(|| {
@@ -246,7 +251,11 @@ impl NetworkPool {
         // pool.db cannot block the runtime and dropping this future cannot
         // release the slot while nft can still run.
         self.task_tracker
-            .spawn_blocking(move || apply_blocking(&pool, &assignments, request, &*host, &*nft))
+            .spawn_blocking(move || {
+                let report = apply_blocking(&pool, &assignments, request, &*host, &*nft);
+                host.applied();
+                report
+            })
             .await
     }
 
@@ -435,6 +444,9 @@ fn attempt(
     host: &dyn SlotHost,
     nft: &Nft<'_>,
 ) -> SlotFirewallReport {
+    let sequence = pool
+        .firewall_attempts
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let info = &target.record.info;
     let owner = SlotTarget::of(info);
     // Both checked under ownership, before nft runs.
@@ -462,6 +474,7 @@ fn attempt(
     };
     let current = still_current(pool, assignments, desired, target.record, &path, namespace);
     SlotFirewallReport::Attempted(Box::new(SlotFirewallAttempt {
+        sequence,
         node_id: desired.node_id,
         assignment_generation: desired.generation,
         revision_id: desired.revision_id,

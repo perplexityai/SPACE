@@ -575,6 +575,7 @@ async fn a_busy_slot_runs_nothing_until_redelivery() {
 
 fn attempted(readback: Verification, current: Result<(), Stale>) -> SlotFirewallReport {
     SlotFirewallReport::Attempted(Box::new(SlotFirewallAttempt {
+        sequence: 0,
         node_id: NODE,
         assignment_generation: 12,
         revision_id: Uuid::from_u128(12),

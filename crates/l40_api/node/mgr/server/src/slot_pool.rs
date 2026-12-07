@@ -463,6 +463,9 @@ pub struct NetworkPool {
     /// revalidation leave the fleet ruleset alone.
     #[cfg(target_os = "linux")]
     pub(crate) ready_rules: std::sync::OnceLock<firewall_rules::ReadyRules>,
+    /// The next slot firewall attempt's number.
+    #[cfg(target_os = "linux")]
+    firewall_attempts: std::sync::atomic::AtomicU64,
     #[cfg(test)]
     test_host_networking_built: AtomicBool,
 }
@@ -652,6 +655,8 @@ impl NetworkPool {
             node_status_dirty,
             #[cfg(target_os = "linux")]
             ready_rules: std::sync::OnceLock::new(),
+            #[cfg(target_os = "linux")]
+            firewall_attempts: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
             test_host_networking_built: AtomicBool::new(false),
         });
@@ -711,6 +716,8 @@ impl NetworkPool {
             node_status_dirty,
             #[cfg(target_os = "linux")]
             ready_rules: std::sync::OnceLock::new(),
+            #[cfg(target_os = "linux")]
+            firewall_attempts: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
             test_host_networking_built: AtomicBool::new(false),
         })
