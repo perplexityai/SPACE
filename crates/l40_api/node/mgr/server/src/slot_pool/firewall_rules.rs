@@ -261,7 +261,7 @@ impl NetworkPool {
 
     /// Installs the accepted assignment in a slot about to go Ready, and
     /// reads it back; the accepted generation, if any. A failed install is
-    /// only reported: the slot still goes Ready, and its launch installs
+    /// only reported: the slot still goes Ready, and its launch checks it
     /// again. `Err` is a namespace that couldn't be pinned, so nft never ran
     /// and the slot isn't Ready until a retry. A revalidation names the idle
     /// `validated` generation it read, so a slot leased since is left alone,

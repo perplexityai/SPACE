@@ -39,7 +39,8 @@
 //! a create, pooled reset or revalidation makes ready, before it goes Ready, so
 //! a slot made after its pass listed isn't blank. A create or reset whose
 //! generation is superseded meanwhile installs again, and a revalidation is
-//! retried; a failed install is remembered, as a pass's is.
+//! retried; a failed install is remembered, as a pass's is, and one whose job
+//! panics goes Ready unverified.
 //!
 //! It also gates each runtime launch (`start`). A start waits for the pass to
 //! settle, then applies the accepted assignment to its own slot and launches
