@@ -38,7 +38,8 @@
 //! or writes the item's outcome (done, a retry or failed). [`complete_rollout`]
 //! finishes a rolling rollout once every saved target is done, adopting its
 //! revision and moving every other live worker on the old default, or on
-//! none, to it; [`all_targets_done`] says, unlocked, whether it might.
+//! none, to it unless it's there already; [`all_targets_done`] says,
+//! unlocked, whether it might.
 //!
 //! [`pause_rollout`], [`resume_rollout`], [`promote_rollout`] and
 //! [`abort_rollout`] are an operator's phase changes. Promotion trusts the

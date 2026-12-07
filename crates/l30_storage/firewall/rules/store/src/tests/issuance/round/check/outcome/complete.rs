@@ -350,8 +350,9 @@ async fn completion_after_the_last_check_sees_it_done() -> TestResult {
 
 /// Catches a completion that leaves another live worker unassigned or on the
 /// previous default, moves it at the same generation or unwoken, or commits
-/// on a short wake; one that moves a re-rolled target, another revision or a
-/// node that isn't a live worker; and a save that overwrites a target.
+/// on a short wake; one that moves or wakes a worker already on a re-rolled
+/// default, another revision or a node that isn't a live worker; and a save
+/// that overwrites a target.
 #[tokio::test(flavor = "current_thread")]
 async fn completion_moves_every_other_live_worker_to_the_new_default() -> TestResult {
     let Some(db) = try_pg_test_db().await? else {
@@ -440,7 +441,8 @@ async fn completion_moves_every_other_live_worker_to_the_new_default() -> TestRe
         }
     }
 
-    // A rollback re-rolling the adopted default: its target is already on it.
+    // A rollback re-rolling the adopted default: its target and a worker that
+    // fetched it are already on it, and stay unbumped and unwoken.
     let (third, leased) = rollout_with(pool, "rolling", &[Fate::Done]).await?;
     let r3 = revision_of(pool, third).await?;
     sqlx::query(sql!(
@@ -449,12 +451,21 @@ async fn completion_moves_every_other_live_worker_to_the_new_default() -> TestRe
     .bind(r3)
     .execute(pool)
     .await?;
-    let target_before = moved(pool, leased[0].node_id).await?;
+    let on_it = online_nodes(pool, 1).await?[0];
+    assert!(assign_default(&Db::from(pool.clone()), on_it).await?);
+    let unassigned = online_nodes(pool, 1).await?[0];
+    let mut before = Vec::new();
+    for node in [leased[0].node_id, on_it] {
+        before.push((node, moved(pool, node).await?));
+    }
     assert!(matches!(
         completion(pool, third).await?,
         Completion::Completed { .. }
     ));
-    assert_eq!(moved(pool, leased[0].node_id).await?, target_before);
+    for (node, assignment) in before {
+        assert_eq!(moved(pool, node).await?, assignment, "{node}");
+    }
+    assert!(matches!(moved(pool, unassigned).await?, (Some((1, r)), Some(_)) if r == r3));
     Ok(())
 }
 

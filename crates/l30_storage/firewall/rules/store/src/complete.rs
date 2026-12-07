@@ -6,8 +6,9 @@
 //! Done is final ([`check_target`](crate::check_target)), so completion trusts
 //! it and leaves the targets alone. Every other live worker on the previous
 //! default, or with none, it moves to the new one, one generation up, and
-//! wakes, as an abort does; none is asked to prove it. It leaves the rows of
-//! nodes that aren't live workers, which pile up as nodes are replaced, so
+//! wakes, as an abort does; none is asked to prove it. One already on it, as
+//! when a rollback re-rolls the default, it leaves alone. It leaves the rows
+//! of nodes that aren't live workers, which pile up as nodes are replaced, so
 //! its cost follows the live fleet: one whose registration was deleted keeps
 //! the previous default until a Fetch after it returns finds it stale and
 //! [`assign_default`](crate::assign_default) moves it.
@@ -134,10 +135,10 @@ async fn complete(
 }
 
 /// Save each live worker that isn't one of `rollout_id`'s targets on
-/// `revision`, one generation up, if it's on `previous` or has no
-/// assignment, returning them. Under the control and rollout locks no other
-/// writer changes these rows. Only live workers: those are the ones to wake,
-/// and a returning one's Fetch moves the rest.
+/// `revision`, one generation up, if it has no assignment or is on a
+/// `previous` that isn't `revision`, returning them. Under the control and
+/// rollout locks no other writer changes these rows. Only live workers: those
+/// are the ones to wake, and a returning one's Fetch moves the rest.
 async fn move_others(
     tx: &mut PgConnection,
     rollout_id: RolloutId,
@@ -148,7 +149,7 @@ async fn move_others(
     // skip a start's qualification; every live worker qualifies today.
     let workers = live_workers(&mut *tx).await?;
     // With no previous default the update matches nothing: an assignment
-    // always names a revision.
+    // always names a revision. A row it skips isn't returned, so isn't woken.
     Ok(sqlx::query_scalar::<_, NodeId>(sql!(
         "INSERT INTO firewall_rules_node_assignments (node_id, assignment_generation, revision_id)
          SELECT node, 1, $2
@@ -162,6 +163,7 @@ async fn move_others(
          SET assignment_generation = firewall_rules_node_assignments.assignment_generation + 1,
              revision_id = EXCLUDED.revision_id
          WHERE firewall_rules_node_assignments.revision_id = $3
+           AND firewall_rules_node_assignments.revision_id <> EXCLUDED.revision_id
          RETURNING node_id"
     ))
     .bind(rollout_id)
