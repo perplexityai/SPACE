@@ -7,7 +7,9 @@ use std::time::Duration;
 
 use deadpool_redis::{Config as RedisPoolConfig, Pool, Runtime};
 use pplx_space_accounts::ClientId;
-use pplx_space_redis_limiter::span::{RedisEndpoint, record_redis_result, redis_client_span};
+use pplx_space_redis_limiter::span::{
+    RedisEndpoint, evalsha_query_text, record_redis_result, redis_client_span,
+};
 use pplx_space_sandbox_admission_model::CountedIds;
 use pplx_space_sandbox_admission_model::pending::{
     Member, PendingFuture, PendingMembers, PendingTiming,
@@ -146,7 +148,18 @@ impl LivePendingSet {
     where
         T: redis::FromRedisValue + Send,
     {
-        let span = redis_client_span("EVALSHA", &self.endpoint);
+        // `args[0]` is always the script's op literal (`read`, `reserve`, ...),
+        // so the resource stays low-cardinality.
+        let span = {
+            let op = args.first().map_or("", String::as_str);
+            let resource = format!("EVALSHA live_pending.{op}");
+            let words: Vec<&dyn std::fmt::Display> = args
+                .iter()
+                .map(|arg| arg as &dyn std::fmt::Display)
+                .collect();
+            let query_text = evalsha_query_text(&LIVE_PENDING_SCRIPT, &self.prefix, &words);
+            redis_client_span("EVALSHA", &resource, &query_text, &self.endpoint)
+        };
         async move {
             let result = tokio::time::timeout(OP_TIMEOUT, async {
                 let mut conn = self.pool.get().await?;
