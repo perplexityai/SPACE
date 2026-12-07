@@ -12,6 +12,7 @@ use crate::slot_pool::firewall_rules::observe::{
 };
 use crate::slot_pool::firewall_rules::tests::REFUSAL;
 use crate::slot_pool::{FirewallObservation, SlotOutcome};
+use serde_json::Value;
 
 const VERIFIED: (Slot, Reason) = (Slot::Verified, Reason::Unspecified);
 const MISMATCHED: (Slot, Reason) = (Slot::Failed, Reason::RulesMismatch);
@@ -47,6 +48,19 @@ fn complete(round: u64, generation: u64, slots: &[(Slot, Reason)]) -> FirewallRu
         extra_namespaces: Some(0),
         install_refused: String::new(),
     }
+}
+
+/// Sets each namespace's table, then makes nft refuse every slot install. The
+/// record's first pass kept it, so a redelivery's refusals revert nothing.
+fn refuse_kept(bound: &Bound, tables: &[(NamespaceIdentity, Option<Vec<Value>>)]) {
+    let mut held = bound.host.tables.lock().unwrap();
+    for (namespace, table) in tables {
+        match table {
+            Some(table) => held.insert(*namespace, table.clone()),
+            None => held.remove(namespace),
+        };
+    }
+    *bound.host.fault.lock().unwrap() = Some(Fault::Refuses);
 }
 
 fn outcomes(observed: &Observed) -> Vec<SlotOutcome> {
@@ -171,7 +185,7 @@ async fn only_pending_apply_work_is_applying() {
     };
     // Armed and not yet listed: the worker hasn't run on this runtime.
     sync.wanted.send_modify(|wanted| {
-        arm(wanted, NODE, 12);
+        arm(wanted, NODE, 12, false);
     });
     assert_eq!(sync.applying(12, 0, &target(1)), Some(Apply::Pending));
     assert_eq!(sync.applying(11, 0, &target(1)), None);
@@ -401,16 +415,13 @@ fn evidence_is_the_observation_in_the_reports_terms() {
 #[tokio::test]
 async fn a_refused_install_reads_refused_whatever_its_table_lists() {
     use SlotState::{Leased, Ready};
-    let refuses = Some(Fault::Refuses);
-    let bound = bind_slots(BoundSlots::All, refuses, None, WAIT, &[Leased, Ready]).await;
+    let bound = bind_slots(BoundSlots::All, None, Some(12), WAIT, &[Leased, Ready]).await;
     // Slot 0 keeps 11; idle slot 1 has no table.
     let older = bound.namespaces[0];
-    bound
-        .host
-        .tables
-        .lock()
-        .unwrap()
-        .insert(older, installed(11));
+    refuse_kept(
+        &bound,
+        &[(older, Some(installed(11))), (bound.namespaces[1], None)],
+    );
     sync_all(&bound.service, 12).await;
     passed(&bound.service, 12).await.unwrap();
     let mut expected = complete(7, 12, &[REFUSED, REFUSED]);
@@ -432,11 +443,14 @@ async fn a_refused_install_reads_refused_whatever_its_table_lists() {
 #[tokio::test]
 async fn a_refusal_lasts_until_an_install_there_verifies() {
     use SlotState::Leased;
-    let refuses = Some(Fault::Refuses);
-    let bound = bind_slots(BoundSlots::All, refuses, None, WAIT, &[Leased, Leased]).await;
+    let bound = bind_slots(BoundSlots::All, None, Some(12), WAIT, &[Leased, Leased]).await;
     let (sync, pool) = (
         bound.service.firewall_sync.clone().unwrap(),
         &bound.service.pool,
+    );
+    refuse_kept(
+        &bound,
+        &[(bound.namespaces[0], None), (bound.namespaces[1], None)],
     );
     sync_all(&bound.service, 12).await;
     passed(&bound.service, 12).await.unwrap();
@@ -453,7 +467,7 @@ async fn a_refusal_lasts_until_an_install_there_verifies() {
     *bound.host.fault.lock().unwrap() = None;
     let held = busy(pool, 1);
     sync.wanted.send_modify(|wanted| {
-        arm(wanted, NODE, 12);
+        arm(wanted, NODE, 12, false);
     });
     assert_eq!(sync.applying(12, 1, &target), Some(Apply::Pending));
     passed(&bound.service, 12).await.unwrap();
@@ -489,11 +503,14 @@ async fn a_refusal_lasts_until_an_install_there_verifies() {
 #[tokio::test]
 async fn a_reread_of_the_armed_record_keeps_its_refusals() {
     use SlotState::Leased;
-    let refuses = Some(Fault::Refuses);
-    let bound = bind_slots(BoundSlots::All, refuses, None, WAIT, &[Leased, Leased]).await;
+    let bound = bind_slots(BoundSlots::All, None, Some(12), WAIT, &[Leased, Leased]).await;
     let (sync, pool) = (
         bound.service.firewall_sync.clone().unwrap(),
         &bound.service.pool,
+    );
+    refuse_kept(
+        &bound,
+        &[(bound.namespaces[0], None), (bound.namespaces[1], None)],
     );
     sync_all(&bound.service, 12).await;
     passed(&bound.service, 12).await.unwrap();

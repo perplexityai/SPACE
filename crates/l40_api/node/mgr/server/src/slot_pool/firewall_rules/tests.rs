@@ -287,6 +287,8 @@ pub(crate) enum Fault {
     Unlistable,
     /// Refuses without committing, as nft does a ruleset the kernel rejects.
     Refuses,
+    /// Refuses as `Refuses` only generations from this one on.
+    RefusesFrom(u64),
 }
 
 /// No slot names this namespace kind.
@@ -332,6 +334,8 @@ pub(crate) struct FakeHost {
     pub(crate) installed: Hook,
     /// Fired once, after an observation's last read.
     pub(crate) observed: Hook,
+    /// Fired once, after a delivery's acceptance.
+    pub(crate) accepted: Hook,
 }
 
 impl FakeHost {
@@ -348,6 +352,7 @@ impl FakeHost {
             looked_up: Mutex::default(),
             installed: Mutex::default(),
             observed: Mutex::default(),
+            accepted: Mutex::default(),
         })
     }
 
@@ -400,6 +405,13 @@ impl FakeHost {
             false => *self.fault.lock().unwrap(),
         };
         let command = args.join(" ");
+        let fault = match fault {
+            Some(Fault::RefusesFrom(from)) => {
+                let refused = command == SUBMIT && generation_of(&added(stdin)) >= Some(from);
+                refused.then_some(Fault::Refuses)
+            }
+            fault => fault,
+        };
         if !scratch {
             let mut calls = self.calls.lock().unwrap();
             calls.push((namespace, command.clone()));
@@ -459,6 +471,11 @@ pub(crate) fn fake_nft(host: &Arc<FakeHost>) -> Arc<Nft<'static>> {
     })
 }
 
+/// The generation whose [`document`] built `table`.
+fn generation_of(table: &[Value]) -> Option<u64> {
+    table.get(2)?["rule"]["expr"][1]["match"]["right"].as_u64()
+}
+
 /// What a submitted batch adds after the add and delete that make the
 /// replacement valid.
 fn added(batch: &[u8]) -> Vec<Value> {
@@ -486,6 +503,10 @@ impl SlotHost for FakeHost {
 
     fn observed(&self) {
         fire(&self.observed);
+    }
+
+    fn accepted(&self) {
+        fire(&self.accepted);
     }
 
     /// Fresh each time, as a new namespace is.

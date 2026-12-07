@@ -1,14 +1,26 @@
 //! The firewall assignment this node durably accepted: [`FirewallAssignments`]
 //! accepts the control plane's assignments in generation order and publishes
 //! each one only after its record is durable. Accepted is not installed:
-//! nothing here touches nftables.
+//! nothing here touches nftables. Only [`FirewallAssignments::revert`], after
+//! a generation's first install was refused, takes the record back.
 //!
 //! The record is one file, in production
 //! [`NODE_MANAGER_FIREWALL_ASSIGNMENT_FILE`](pplx_space_host_layout::paths::NODE_MANAGER_FIREWALL_ASSIGNMENT_FILE)
 //! beside node-manager's database. A node-manager that predates it ignores it.
+//! Two files beside it, which the record's format never names, so a release
+//! that predates them reads the record as before:
+//! - `.fallback.json`, written before each new generation's record: what a
+//!   refusal of that generation's first install reverts to, until a pass
+//!   decides. One for another generation than the record's is stale.
+//! - `.refused.json`: the newest generation refused here, by its trial or its
+//!   first install, until a pass keeps that generation or a newer one.
+//!
+//! Either one unreadable is logged and read as absent.
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -25,6 +37,7 @@ use crate::service::artifact_fs::{self, AtomicWriteError, BoundedReadError, MAX_
 pub(crate) mod tests;
 
 const RECORD_FORMAT_VERSION: u32 = 1;
+const SIDECAR_FORMAT_VERSION: u32 = 1;
 
 /// The record file; `revision` is the canonical document.
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -35,6 +48,24 @@ struct Record {
     generation: u64,
     revision_id: Uuid,
     revision: String,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FallbackFile {
+    format_version: u32,
+    generation: u64,
+    previous: Option<Record>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RefusalFile {
+    format_version: u32,
+    node_id: Uuid,
+    generation: u64,
+    revision_id: Uuid,
+    error: String,
 }
 
 /// Read first, so a newer format is reported as one.
@@ -59,6 +90,31 @@ pub struct DesiredAssignment {
     pub generation: u64,
     pub revision_id: Uuid,
     pub revision: FirewallRuleRevision,
+}
+
+/// What a refused first install of `generation` reverts to: the record
+/// before it, or none.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Fallback {
+    pub generation: u64,
+    pub previous: Option<Arc<DesiredAssignment>>,
+}
+
+/// A delivered generation this node refused, with nft's error.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Refusal {
+    pub node_id: NodeId,
+    pub generation: u64,
+    pub revision_id: Uuid,
+    pub error: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Reverted {
+    /// The record is now this, or gone.
+    To(Option<Arc<DesiredAssignment>>),
+    /// The generation is no longer the undecided record, so nothing changed.
+    Moved,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -122,12 +178,19 @@ pub enum OpenError {
 
 pub struct FirewallAssignments {
     path: PathBuf,
-    /// Spans compare, durable replace and publication.
+    /// Spans compare, durable replace and publication, of every file.
     writer: Mutex<()>,
     current: ArcSwapOption<DesiredAssignment>,
+    /// For the current generation only.
+    fallback: ArcSwapOption<Fallback>,
+    refusal: ArcSwapOption<Refusal>,
     unavailable: AtomicBool,
     #[cfg(test)]
     write: fn(&Path, &[u8]) -> Result<(), AtomicWriteError>,
+    /// File writes and removals left before every later one fails unrun, as
+    /// if node-manager stopped there.
+    #[cfg(test)]
+    pub(crate) crash_after: AtomicUsize,
 }
 
 impl FirewallAssignments {
@@ -139,13 +202,19 @@ impl FirewallAssignments {
     /// mutex, which keeps a second process from writing; the store's own mutex
     /// serializes acceptance within the process.
     pub fn open(path: &Path) -> Result<Self, OpenError> {
+        let current = load(path)?;
+        let (fallback, refusal) = load_sidecars(path, current.as_deref());
         Ok(Self {
             path: path.to_owned(),
             writer: Mutex::new(()),
-            current: ArcSwapOption::new(load(path)?),
+            current: ArcSwapOption::new(current),
+            fallback: ArcSwapOption::new(fallback),
+            refusal: ArcSwapOption::new(refusal),
             unavailable: AtomicBool::new(false),
             #[cfg(test)]
             write: write_record,
+            #[cfg(test)]
+            crash_after: AtomicUsize::new(usize::MAX),
         })
     }
 
@@ -156,23 +225,48 @@ impl FirewallAssignments {
             path: path.to_owned(),
             writer: Mutex::new(()),
             current: ArcSwapOption::empty(),
+            fallback: ArcSwapOption::empty(),
+            refusal: ArcSwapOption::empty(),
             unavailable: AtomicBool::new(true),
             #[cfg(test)]
             write: write_record,
+            #[cfg(test)]
+            crash_after: AtomicUsize::new(usize::MAX),
         }
     }
 
     /// Loads the record again as [`open`](Self::open) does, which ends
-    /// [`Unavailable`]: the read makes what it reads durable first.
+    /// [`Unavailable`]: the read makes what it reads durable first. A refusal
+    /// only in memory, newer than the file's, is kept.
     pub fn reopen(&self) -> Result<(), OpenError> {
         // A writer that panicked published nothing, so the record decides.
         let _writer = self
             .writer
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.current.store(load(&self.path)?);
+        let current = load(&self.path)?;
+        let (fallback, refusal) = load_sidecars(&self.path, current.as_deref());
+        let kept = self.refusal.load_full();
+        let refusal = match (refusal, kept) {
+            (Some(read), Some(kept)) if kept.generation > read.generation => Some(kept),
+            (None, kept) => kept,
+            (read, _) => read,
+        };
+        self.current.store(current);
+        self.fallback.store(fallback);
+        self.refusal.store(refusal);
         self.unavailable.store(false, Ordering::Release);
         Ok(())
+    }
+
+    /// The current generation's fallback while its first pass hasn't decided.
+    pub fn fallback(&self) -> Option<Arc<Fallback>> {
+        self.fallback.load_full()
+    }
+
+    /// The newest generation refused here, until one as new is kept.
+    pub fn refusal(&self) -> Option<Arc<Refusal>> {
+        self.refusal.load_full()
     }
 
     /// The accepted assignment, or `None` before the first one.
@@ -215,7 +309,17 @@ impl FirewallAssignments {
         };
 
         let _writer = self.writer.lock().map_err(|_| Unavailable)?;
-        if let Some(saved) = self.current()? {
+        // A refused generation still names one revision.
+        if let Some(refused) = self.refusal()
+            && refused.generation == assignment.generation
+            && refused.revision_id != assignment.revision_id
+        {
+            return Err(AcceptError::Conflict {
+                generation: assignment.generation,
+            });
+        }
+        let saved = self.current()?;
+        if let Some(saved) = &saved {
             if saved.node_id != expected_node {
                 return Err(AcceptError::BoundToOtherNode {
                     bound: saved.node_id,
@@ -229,7 +333,7 @@ impl FirewallAssignments {
                 });
             }
             if assignment.generation == saved.generation {
-                return if *saved == assignment {
+                return if **saved == assignment {
                     Ok(Acceptance::Replayed)
                 } else {
                     Err(AcceptError::Conflict {
@@ -242,11 +346,29 @@ impl FirewallAssignments {
         if bytes.len() as u64 > max_record_bytes {
             return Err(AcceptError::TooLarge);
         }
-        #[cfg(test)]
-        let write = self.write;
-        #[cfg(not(test))]
-        let write = write_record;
-        write(&self.path, &bytes).map_err(|error| match error {
+        // An undecided generation is no fallback: a refusal goes back past it.
+        let previous = match self.fallback() {
+            Some(undecided)
+                if saved.as_ref().map(|s| s.generation) == Some(undecided.generation) =>
+            {
+                undecided.previous.clone()
+            }
+            _ => saved,
+        };
+        let fallback = Fallback {
+            generation: assignment.generation,
+            previous,
+        };
+        self.durable(FileOp::Write(
+            &sibling(&self.path, FALLBACK),
+            &encode_fallback(&fallback),
+        ))
+        .map_err(|error| AcceptError::Write(error.into_status()))?;
+        let written = self.durable(FileOp::Write(&self.path, &bytes));
+        if !matches!(written, Err(AtomicWriteError::NotReplaced(_))) {
+            self.fallback.store(Some(Arc::new(fallback)));
+        }
+        written.map_err(|error| match error {
             AtomicWriteError::NotReplaced(status) => AcceptError::Write(status),
             AtomicWriteError::NotSynced(status) => {
                 self.unavailable.store(true, Ordering::Release);
@@ -255,6 +377,112 @@ impl FirewallAssignments {
         })?;
         self.publish(assignment);
         Ok(Acceptance::Committed)
+    }
+
+    /// The first pass kept `generation`: drops its fallback, and any refusal
+    /// no newer. A removal that fails is logged; a restart then decides again,
+    /// or reads the refusal again.
+    pub fn keep(&self, generation: u64) {
+        let _writer = self
+            .writer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.fallback().is_some_and(|f| f.generation == generation) {
+            self.remove_logged(FALLBACK);
+            self.fallback.store(None);
+        }
+        if self.refusal().is_some_and(|r| r.generation <= generation) {
+            self.remove_logged(REFUSED);
+            self.refusal.store(None);
+        }
+    }
+
+    /// Takes the record back from `generation`, whose first install nft
+    /// refused with `error`, to its fallback, unless it is no longer the
+    /// undecided record. The refusal is published first and stays even if a
+    /// write fails; the fallback stays until the record is back, so a restart
+    /// decides again.
+    pub fn revert(&self, generation: u64, error: String) -> Result<Reverted, AcceptError> {
+        let _writer = self.writer.lock().map_err(|_| Unavailable)?;
+        let (Some(current), Some(fallback)) = (self.current()?, self.fallback()) else {
+            return Ok(Reverted::Moved);
+        };
+        if (current.generation, fallback.generation) != (generation, generation) {
+            return Ok(Reverted::Moved);
+        }
+        let refusal = Refusal {
+            node_id: current.node_id,
+            generation,
+            revision_id: current.revision_id,
+            error,
+        };
+        let bytes = encode_refusal(&refusal);
+        self.refusal.store(Some(Arc::new(refusal)));
+        let refused = self.durable(FileOp::Write(&sibling(&self.path, REFUSED), &bytes));
+        refused.map_err(|error| AcceptError::Write(error.into_status()))?;
+        let previous = fallback.previous.clone();
+        let restored = match &previous {
+            Some(previous) => self.durable(FileOp::Write(&self.path, &encode_record(previous))),
+            None => self.durable(FileOp::Remove(&self.path)),
+        };
+        restored.map_err(|error| match error {
+            AtomicWriteError::NotReplaced(status) => AcceptError::Write(status),
+            AtomicWriteError::NotSynced(status) => {
+                self.unavailable.store(true, Ordering::Release);
+                AcceptError::Unsynced(status)
+            }
+        })?;
+        self.current.store(previous.clone());
+        self.fallback.store(None);
+        // Stale now that the record is back.
+        self.remove_logged(FALLBACK);
+        Ok(Reverted::To(previous))
+    }
+
+    /// Remembers a delivery's generation that its trial refused, if newer
+    /// than the record; a failed write is returned, but it is still remembered.
+    pub fn refuse(&self, refusal: Refusal) -> Result<(), AcceptError> {
+        let _writer = self.writer.lock().map_err(|_| Unavailable)?;
+        let current = self.current()?;
+        if current.is_some_and(|current| current.generation >= refusal.generation)
+            || self.refusal().as_deref() == Some(&refusal)
+        {
+            return Ok(());
+        }
+        let bytes = encode_refusal(&refusal);
+        self.refusal.store(Some(Arc::new(refusal)));
+        self.durable(FileOp::Write(&sibling(&self.path, REFUSED), &bytes))
+            .map_err(|error| AcceptError::Write(error.into_status()))
+    }
+
+    fn remove_logged(&self, suffix: &str) {
+        let path = sibling(&self.path, suffix);
+        if let Err(error) = self.durable(FileOp::Remove(&path)) {
+            let error = error.into_status();
+            tracing::warn!(path = %path.display(), %error, "firewall assignment file not removed");
+        }
+    }
+
+    /// Runs one write or removal, durably.
+    fn durable(&self, op: FileOp<'_>) -> Result<(), AtomicWriteError> {
+        #[cfg(test)]
+        if self
+            .crash_after
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                left.checked_sub(1)
+            })
+            .is_err()
+        {
+            return Err(AtomicWriteError::NotReplaced(Status::unavailable(
+                "injected crash",
+            )));
+        }
+        match op {
+            #[cfg(test)]
+            FileOp::Write(path, bytes) if path == self.path => (self.write)(path, bytes),
+            FileOp::Write(path, bytes) => write_record(path, bytes),
+            FileOp::Remove(path) => remove_durable(path),
+        }
     }
 
     /// Moves the published assignment only to a higher generation, so an older
@@ -270,31 +498,120 @@ impl FirewallAssignments {
     }
 }
 
-fn load(path: &Path) -> Result<Option<Arc<DesiredAssignment>>, OpenError> {
-    read_record(path)?
-        .map(|record| {
-            Ok(Arc::new(DesiredAssignment {
-                node_id: NodeId::from_uuid(record.node_id),
-                generation: record.generation,
-                revision_id: record.revision_id,
-                revision: decode_revision(&record.revision)?,
-            }))
-        })
-        .transpose()
+enum FileOp<'a> {
+    Write(&'a Path, &'a [u8]),
+    Remove(&'a Path),
 }
 
-fn encode_record(assignment: &DesiredAssignment) -> Vec<u8> {
-    let record = Record {
+const FALLBACK: &str = "fallback";
+const REFUSED: &str = "refused";
+
+/// `firewall-assignment.json`'s `firewall-assignment.<suffix>.json`.
+fn sibling(path: &Path, suffix: &str) -> PathBuf {
+    path.with_extension(format!("{suffix}.json"))
+}
+
+fn load(path: &Path) -> Result<Option<Arc<DesiredAssignment>>, OpenError> {
+    read_record(path)?.map(decode_record).transpose()
+}
+
+fn decode_record(record: Record) -> Result<Arc<DesiredAssignment>, OpenError> {
+    Ok(Arc::new(DesiredAssignment {
+        node_id: NodeId::from_uuid(record.node_id),
+        generation: record.generation,
+        revision_id: record.revision_id,
+        revision: decode_revision(&record.revision)?,
+    }))
+}
+
+/// The record's fallback, if for its generation, and a refusal for its node.
+fn load_sidecars(
+    path: &Path,
+    current: Option<&DesiredAssignment>,
+) -> (Option<Arc<Fallback>>, Option<Arc<Refusal>>) {
+    let fallback = read_sidecar(&sibling(path, FALLBACK), |bytes| {
+        let file: FallbackFile = serde_json::from_slice(bytes)?;
+        let previous = file.previous.map(decode_record).transpose()?;
+        Ok((
+            file.format_version,
+            Fallback {
+                generation: file.generation,
+                previous,
+            },
+        ))
+    });
+    let fallback = fallback.filter(|f| current.map(|c| c.generation) == Some(f.generation));
+    let refusal = read_sidecar(&sibling(path, REFUSED), |bytes| {
+        let file: RefusalFile = serde_json::from_slice(bytes)?;
+        Ok((
+            file.format_version,
+            Refusal {
+                node_id: NodeId::from_uuid(file.node_id),
+                generation: file.generation,
+                revision_id: file.revision_id,
+                error: file.error,
+            },
+        ))
+    });
+    let refusal = refusal.filter(|r| current.is_none_or(|c| c.node_id == r.node_id));
+    (fallback.map(Arc::new), refusal.map(Arc::new))
+}
+
+fn read_sidecar<T>(
+    path: &Path,
+    decode: impl FnOnce(&[u8]) -> Result<(u32, T), OpenError>,
+) -> Option<T> {
+    let read = match read_bounded_record(path, 2 * MAX_RECORD_BYTES) {
+        Ok(None) => return None,
+        Ok(Some(bytes)) => decode(&bytes).and_then(|(version, read)| match version {
+            SIDECAR_FORMAT_VERSION => Ok(read),
+            other => Err(OpenError::Format(other)),
+        }),
+        Err(error) => Err(error),
+    };
+    read.inspect_err(|error| {
+        tracing::warn!(path = %path.display(), %error, "firewall assignment file unreadable; ignored");
+    })
+    .ok()
+}
+
+fn record(assignment: &DesiredAssignment) -> Record {
+    Record {
         format_version: RECORD_FORMAT_VERSION,
         node_id: assignment.node_id.as_uuid(),
         generation: assignment.generation,
         revision_id: assignment.revision_id,
         revision: encode_revision(&assignment.revision),
-    };
-    match serde_json::to_vec(&record) {
+    }
+}
+
+fn encode_record(assignment: &DesiredAssignment) -> Vec<u8> {
+    to_json(&record(assignment))
+}
+
+fn encode_fallback(fallback: &Fallback) -> Vec<u8> {
+    to_json(&FallbackFile {
+        format_version: SIDECAR_FORMAT_VERSION,
+        generation: fallback.generation,
+        previous: fallback.previous.as_deref().map(record),
+    })
+}
+
+fn encode_refusal(refusal: &Refusal) -> Vec<u8> {
+    to_json(&RefusalFile {
+        format_version: SIDECAR_FORMAT_VERSION,
+        node_id: refusal.node_id.as_uuid(),
+        generation: refusal.generation,
+        revision_id: refusal.revision_id,
+        error: refusal.error.clone(),
+    })
+}
+
+fn to_json(value: &impl serde::Serialize) -> Vec<u8> {
+    match serde_json::to_vec(value) {
         Ok(bytes) => bytes,
-        // Integers, UUIDs and a string always serialize.
-        Err(error) => unreachable!("firewall assignment record serialization failed: {error}"),
+        // Integers, UUIDs and strings always serialize.
+        Err(error) => unreachable!("firewall assignment file serialization failed: {error}"),
     }
 }
 
@@ -303,23 +620,52 @@ fn encode_record(assignment: &DesiredAssignment) -> Vec<u8> {
 /// synced first: a rename whose directory sync failed, or never ran, is only
 /// trusted once it is durable.
 fn read_record(path: &Path) -> Result<Option<Record>, OpenError> {
-    match std::fs::symlink_metadata(path) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(source) => return Err(OpenError::Read(source)),
-        Ok(_) => {}
-    }
-    let bytes =
-        artifact_fs::read_bounded(path, MAX_RECORD_BYTES, true).map_err(|error| match error {
-            BoundedReadError::Open(status) => OpenError::Open(status),
-            BoundedReadError::Sync(source) => OpenError::Sync(source),
-            BoundedReadError::Read(source) => OpenError::Read(source),
-            BoundedReadError::TooLarge => OpenError::TooLarge,
-        })?;
+    let Some(bytes) = read_bounded_record(path, MAX_RECORD_BYTES)? else {
+        return Ok(None);
+    };
     let Format { format_version } = serde_json::from_slice(&bytes)?;
     if format_version != RECORD_FORMAT_VERSION {
         return Err(OpenError::Format(format_version));
     }
     Ok(Some(serde_json::from_slice(&bytes)?))
+}
+
+fn read_bounded_record(path: &Path, max_bytes: u64) -> Result<Option<Vec<u8>>, OpenError> {
+    match std::fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(source) => return Err(OpenError::Read(source)),
+        Ok(_) => {}
+    }
+    artifact_fs::read_bounded(path, max_bytes, true)
+        .map(Some)
+        .map_err(|error| match error {
+            BoundedReadError::Open(status) => OpenError::Open(status),
+            BoundedReadError::Sync(source) => OpenError::Sync(source),
+            BoundedReadError::Read(source) => OpenError::Read(source),
+            BoundedReadError::TooLarge => OpenError::TooLarge,
+        })
+}
+
+/// Unlink beneath the pinned parent, then the parent's `sync_all`; an absent
+/// file is removed.
+fn remove_durable(path: &Path) -> Result<(), AtomicWriteError> {
+    use nix::unistd::{UnlinkatFlags, unlinkat};
+    let (parent, name) = artifact_fs::parent(path).map_err(AtomicWriteError::NotReplaced)?;
+    match unlinkat(&parent, name, UnlinkatFlags::NoRemoveDir) {
+        Ok(()) | Err(nix::errno::Errno::ENOENT) => {}
+        Err(errno) => {
+            return Err(AtomicWriteError::NotReplaced(Status::unavailable(format!(
+                "remove {}: {errno}",
+                path.display()
+            ))));
+        }
+    }
+    parent.sync_all().map_err(|error| {
+        AtomicWriteError::NotSynced(Status::unavailable(format!(
+            "sync {}'s directory: {error}",
+            path.display()
+        )))
+    })
 }
 
 /// Temp file, `sync_all`, rename, parent `sync_all`.

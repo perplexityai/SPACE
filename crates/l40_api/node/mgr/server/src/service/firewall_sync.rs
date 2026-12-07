@@ -1,5 +1,6 @@
 //! `SyncFirewallRules`: node-ctl delivers this node's firewall assignment,
-//! which is durably accepted and then applied to every eligible slot, or asks
+//! which is durably accepted and then applied to every eligible slot, or taken
+//! back if nft refuses that first install, or asks
 //! a verification round's question, or both. The binding (`fixture`) also
 //! gates each runtime launch on the accepted assignment. Only
 //! `SPACE_NODEMGR_FIREWALL_RULES_SYNC_ENABLED`, on Linux, binds a node;

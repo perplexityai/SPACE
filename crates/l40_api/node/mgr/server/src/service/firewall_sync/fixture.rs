@@ -21,6 +21,18 @@
 //! answered, and so is a question about it, with nft's error and no census;
 //! a trial that couldn't tell is an error.
 //!
+//! While the record's fallback is on disk, as after its acceptance, each run
+//! of its pass also decides it before settling, so starts wait for that. A
+//! slot that verifies keeps it. Once nft refuses the install on two slots, or
+//! on the only one listed, and none verifies, a node-wide binding takes the
+//! record back to the generation before it, or to none, which launches
+//! unchecked; the slots kept their old tables. Anything else leaves it
+//! undecided until a redelivery or restart. A generation refused so, or by
+//! its trial, is remembered on disk until a pass keeps it or a newer one, and
+//! answers a question about it as the trial's refusal does; a redelivery
+//! tries it again. A revert that can't be written is reread once, then leaves
+//! the record, which launches are checked against as before.
+//!
 //! The record binds the node: without one, the first accepted assignment
 //! binds the delivery's node ID, durably before it is acknowledged, and an
 //! assignment for any other node is refused after that. A record that can't
@@ -85,12 +97,13 @@ use uuid::Uuid;
 
 use super::super::NodeManagerService;
 use crate::firewall::assignment::{
-    AcceptError, Acceptance, FirewallAssignments, IncomingAssignment,
+    AcceptError, Acceptance, FirewallAssignments, IncomingAssignment, Reverted,
 };
 use crate::firewall::rules::Nft;
+use crate::firewall::rules::install::InstallOutcome;
 use crate::firewall::rules::trial::{Trial, trial_with};
 use crate::firewall::rules::verify::Verification;
-use crate::metrics::node_manager::{self, LaunchRefusal};
+use crate::metrics::node_manager::{self, FirewallFallback, LaunchRefusal};
 use crate::net::SlotInfo;
 use crate::proto::{
     FirewallAssignmentAcceptance, FirewallRulesAssignment, FirewallRulesObservation,
@@ -105,6 +118,9 @@ use crate::slot_pool::{
 mod rounds;
 #[cfg(test)]
 mod tests;
+
+/// How often the binding reports whether it refuses its assignment.
+const REPORT_EVERY: Duration = Duration::from_secs(15);
 
 /// What the binding trusts instead of the wire.
 pub(crate) struct FirewallSyncFixture {
@@ -165,6 +181,8 @@ struct Wanted {
     /// Each slot where an install of this generation failed and none has
     /// verified since, with nft's error.
     refused: HashMap<u32, String>,
+    /// Its record has a fallback this run of the pass has yet to decide on.
+    deciding: bool,
 }
 
 struct Item {
@@ -175,8 +193,11 @@ struct Item {
 }
 
 impl Wanted {
-    /// Every slot has a result, or the inventory failed.
+    /// Decided, and every slot has a result or the inventory failed.
     fn settled(&self) -> bool {
+        if self.deciding {
+            return false;
+        }
         match &self.pass {
             Some(Ok(items)) => items.iter().all(|item| item.dispatch.is_some()),
             Some(Err(_)) => true,
@@ -212,6 +233,8 @@ impl NodeManagerService {
         sync.arm_recorded();
         self.device_op_tasks
             .spawn(sync.clone().work(self.pool.clone()));
+        self.device_op_tasks
+            .spawn(sync.clone().report(self.pool.clone()));
         self.firewall_sync = Some(sync);
         self
     }
@@ -263,32 +286,58 @@ impl FirewallSync {
             (_, Some((refused, _))) if refused != generation => Err(format!(
                 "the question is about generation {generation}, not the refused {refused}"
             )),
-            // No census: nothing about the slots answers for a refused ruleset.
-            (_, Some((_, revision_id))) => Ok(FirewallRulesObservation {
-                node_id: node_id.to_string(),
-                round: Some(round),
-                assignment_generation: Some(generation),
-                revision_id,
-                manager_epoch: Some(self.fixture.manager_epoch),
-                extra_namespaces: Some(0),
-                install_refused: reply.install_refused.clone(),
-                ..FirewallRulesObservation::default()
-            }),
-            _ => match runnable(self.assignments.current(), node_id, generation) {
-                Err(not_runnable) => Err(not_runnable.to_string()),
-                // No server-side bound: the sweep's budget or the round's eviction ends it,
-                // and a dropped call leaves the round to finish in the cache.
-                Ok(_) => match self.observe(&service.pool, generation, round) {
-                    Ok(answer) => answer.await.evidence(self.fixture.manager_epoch),
-                    Err(refused) => Err(refused.to_string()),
-                },
-            },
+            (_, Some((_, revision_id))) => {
+                let error = reply.install_refused.clone();
+                Ok(self.refused((node_id, round, generation), revision_id, error))
+            }
+            _ => {
+                let observed = match runnable(self.assignments.current(), node_id, generation) {
+                    Err(not_runnable) => Err(not_runnable.to_string()),
+                    // No server-side bound: the sweep's budget or the round's eviction ends it,
+                    // and a dropped call leaves the round to finish in the cache.
+                    Ok(_) => match self.observe(&service.pool, generation, round) {
+                        Ok(answer) => answer.await.evidence(self.fixture.manager_epoch),
+                        Err(refused) => Err(refused.to_string()),
+                    },
+                };
+                // Read after the sweep, which waits for its pass to decide.
+                match self.assignments.refusal() {
+                    Some(refusal)
+                        if (refusal.node_id, refusal.generation) == (node_id, generation) =>
+                    {
+                        let (revision_id, error) =
+                            (refusal.revision_id.to_string(), refusal.error.clone());
+                        Ok(self.refused((node_id, round, generation), revision_id, error))
+                    }
+                    _ => observed,
+                }
+            }
         };
         match answer {
             Ok(observation) => reply.observation = Some(observation),
             Err(unanswered) => reply.unanswered = unanswered,
         }
         Ok(reply)
+    }
+
+    /// The answer for a refused generation. No census: nothing about the
+    /// slots answers for a refused ruleset.
+    fn refused(
+        &self,
+        (node_id, round, generation): (NodeId, u64, u64),
+        revision_id: String,
+        install_refused: String,
+    ) -> FirewallRulesObservation {
+        FirewallRulesObservation {
+            node_id: node_id.to_string(),
+            round: Some(round),
+            assignment_generation: Some(generation),
+            revision_id,
+            manager_epoch: Some(self.fixture.manager_epoch),
+            extra_namespaces: Some(0),
+            install_refused,
+            ..FirewallRulesObservation::default()
+        }
     }
 
     /// Durably accepts `assignment` and arms its pass, unless this node
@@ -324,9 +373,13 @@ impl FirewallSync {
                     .assignments
                     .accept(node_id, incoming)
                     .map_err(accept_status)?;
-                // In the same job, so a cancelled caller can't strand a durable acceptance.
-                sync.wanted
-                    .send_if_modified(|wanted| arm(wanted, node_id, generation));
+                sync.fixture.host.accepted();
+                // In the same job, so a cancelled caller can't strand a durable acceptance,
+                // and only while it's the record, which a revert may have taken back.
+                let deciding = sync.deciding(generation);
+                sync.wanted.send_if_modified(|wanted| {
+                    sync.recorded(generation) && arm(wanted, node_id, generation, deciding)
+                });
                 Ok(acceptance)
             })
             .await?;
@@ -394,6 +447,20 @@ impl FirewallSync {
             Trial::Holds => Ok(None),
             Trial::Refused(error) => {
                 tracing::warn!(generation, %revision_id, error, "firewall assignment refused");
+                let refusal = crate::firewall::assignment::Refusal {
+                    node_id,
+                    generation,
+                    revision_id,
+                    error: error.clone(),
+                };
+                let sync = self.clone();
+                let remember = move || Ok(sync.assignments.refuse(refusal));
+                let remembered = service
+                    .off_runtime("remember a refused firewall assignment", remember)
+                    .await;
+                if let Err(error) = remembered.and_then(|it| it.map_err(accept_status)) {
+                    tracing::warn!(generation, %error, "firewall assignment refusal not saved");
+                }
                 Ok(Some(error))
             }
             Trial::Untested(why) => {
@@ -590,10 +657,13 @@ impl FirewallSync {
                     self.update(generation, |wanted| wanted.pass = Some(pass));
                     match self.left(generation) {
                         Left::Slots(work) => work,
-                        Left::Unlisted | Left::Superseded => continue,
+                        // The inventory failed: nothing to decide on.
+                        Left::Unlisted => Vec::new(),
+                        Left::Superseded => continue,
                     }
                 }
             };
+            let mut tally = Tally::default();
             // Once superseded, the slot apply refuses the rest before nft, and their
             // results are dropped.
             for (index, slot_id, expected) in work {
@@ -608,6 +678,7 @@ impl FirewallSync {
                 let report = pool
                     .apply_firewall_rules_with(&self.assignments, request, host, nft)
                     .await;
+                tally.count(&report);
                 let done = dispatch(&report);
                 tracing::info!(
                     generation,
@@ -626,7 +697,110 @@ impl FirewallSync {
                     }
                 });
             }
+            self.decide(&pool, generation, tally).await;
         }
+    }
+
+    /// Ends a deciding run of `generation`'s pass by keeping, reverting or
+    /// leaving it undecided, then lets it settle. A worker shutting down
+    /// decides nothing, leaving the fallback for the restart.
+    async fn decide(self: &Arc<Self>, pool: &Arc<NetworkPool>, generation: u64, tally: Tally) {
+        let listed = match self.wanted.borrow().as_ref() {
+            Some(wanted)
+                if wanted.generation == generation && wanted.claimed && wanted.deciding =>
+            {
+                match &wanted.pass {
+                    Some(Ok(items)) => items.len(),
+                    _ => 0,
+                }
+            }
+            _ => return,
+        };
+        // Only a node-wide binding gates launches.
+        let node_wide = matches!(self.fixture.slots, BoundSlots::All);
+        let verdict = match tally.verdict(listed) {
+            _ if pool.shutdown_token.is_cancelled() => Verdict::Undecided,
+            Verdict::Revert(_) if !node_wide => Verdict::Undecided,
+            verdict => verdict,
+        };
+        let assignments = self.assignments.clone();
+        let decided = pool.task_tracker.spawn_blocking(move || match verdict {
+            Verdict::Keep => {
+                assignments.keep(generation);
+                None
+            }
+            Verdict::Revert(error) => Some(revert(&assignments, generation, error)),
+            Verdict::Undecided => None,
+        });
+        let reverted = match decided.await {
+            Ok(reverted) => reverted,
+            Err(error) => Some(Err(error.to_string())),
+        };
+        match reverted {
+            Some(Ok(Reverted::To(previous))) => {
+                let to = previous.as_ref().map(|previous| previous.generation);
+                tracing::warn!(
+                    generation,
+                    to,
+                    "firewall assignment's first install refused; record taken back"
+                );
+                node_manager::firewall_install_fallback(FirewallFallback::Reverted);
+                // Unless a newer generation was armed meanwhile.
+                self.wanted.send_if_modified(|wanted| match wanted {
+                    Some(armed) if armed.generation == generation => {
+                        *wanted = None;
+                        if let Some(previous) = previous {
+                            arm(wanted, previous.node_id, previous.generation, false);
+                        }
+                        true
+                    }
+                    _ => false,
+                });
+                return;
+            }
+            Some(Err(error)) => {
+                tracing::error!(
+                    generation,
+                    error,
+                    "firewall assignment's first install refused, but the record could not be taken back"
+                );
+                node_manager::firewall_install_fallback(FirewallFallback::Failed);
+            }
+            Some(Ok(Reverted::Moved)) | None => {}
+        }
+        self.update(generation, |wanted| wanted.deciding = false);
+    }
+
+    /// Whether a run of `generation`'s pass has its fallback to decide on.
+    fn deciding(&self, generation: u64) -> bool {
+        let fallback = self.assignments.fallback();
+        fallback.is_some_and(|fallback| fallback.generation == generation)
+    }
+
+    /// Whether the record is at `generation`.
+    fn recorded(&self, generation: u64) -> bool {
+        let current = self.assignments.current().ok().flatten();
+        current.is_some_and(|current| current.generation == generation)
+    }
+
+    /// Reports every [`REPORT_EVERY`] whether a delivered generation is
+    /// refused, until the worker ends or node-manager shuts down.
+    async fn report(self: Arc<Self>, pool: Arc<NetworkPool>) {
+        let mut every = tokio::time::interval(REPORT_EVERY);
+        every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                biased;
+                () = pool.shutdown_token.cancelled() => return,
+                () = self.ended.cancelled() => return,
+                _ = every.tick() => {}
+            }
+            self.report_refused();
+        }
+    }
+
+    fn report_refused(&self) {
+        node_manager::firewall_assignment_refused(self.assignments.refusal().is_some());
     }
 
     /// The run's slots: the bound one at whatever occupies it when reached, or
@@ -701,7 +875,8 @@ impl FirewallSync {
             self.wanted.send_modify(|wanted| {
                 let armed = wanted.take();
                 if let Some(recorded) = recorded {
-                    arm(wanted, recorded.node_id, recorded.generation);
+                    let deciding = self.deciding(recorded.generation);
+                    arm(wanted, recorded.node_id, recorded.generation, deciding);
                 }
                 if let (Some(fresh), Some(armed)) = (wanted.as_mut(), armed)
                     && (fresh.node_id, fresh.generation) == (armed.node_id, armed.generation)
@@ -744,9 +919,10 @@ impl FirewallSync {
     }
 }
 
-/// Arms `generation` unless a newer one is armed. A delivery during a pass
-/// joins it; one after the pass settles lists again.
-fn arm(wanted: &mut Option<Wanted>, node_id: NodeId, generation: u64) -> bool {
+/// Arms `generation` unless a newer one is armed, `deciding` if its record
+/// has a fallback. A delivery during a pass joins it; one after the pass
+/// settles lists again.
+fn arm(wanted: &mut Option<Wanted>, node_id: NodeId, generation: u64, deciding: bool) -> bool {
     match wanted {
         Some(armed) if armed.generation > generation => false,
         Some(armed) if armed.generation == generation => {
@@ -754,6 +930,7 @@ fn arm(wanted: &mut Option<Wanted>, node_id: NodeId, generation: u64) -> bool {
             if again {
                 armed.claimed = false;
                 armed.pass = None;
+                armed.deciding = deciding;
             }
             again
         }
@@ -764,9 +941,80 @@ fn arm(wanted: &mut Option<Wanted>, node_id: NodeId, generation: u64) -> bool {
                 claimed: false,
                 pass: None,
                 refused: HashMap::new(),
+                deciding,
             });
             true
         }
+    }
+}
+
+/// A run of a pass's slots that decide its generation.
+#[derive(Default)]
+struct Tally {
+    verified: bool,
+    /// Slots still current whose install nft refused and that read back
+    /// without it, with the first error.
+    refused: usize,
+    error: Option<String>,
+}
+
+enum Verdict {
+    Keep,
+    Revert(String),
+    Undecided,
+}
+
+impl Tally {
+    /// Anything but a verified slot or nft's own refusal is no evidence.
+    fn count(&mut self, report: &Result<SlotFirewallReport, JoinError>) {
+        let Ok(SlotFirewallReport::Attempted(attempt)) = report else {
+            return;
+        };
+        if attempt.verified() {
+            self.verified = true;
+        } else if let (Some(InstallOutcome::Rejected { .. }), Verification::Mismatch(_), Ok(())) =
+            (&attempt.submitted, &attempt.readback, &attempt.current)
+        {
+            self.refused += 1;
+            let error = attempt.refused().filter(|error| !error.is_empty());
+            let error = error.unwrap_or_else(|| "nft exited 1 without an error".to_owned());
+            self.error.get_or_insert(error);
+        }
+    }
+
+    /// So one flaky slot among `listed` never reverts a node.
+    fn verdict(self, listed: usize) -> Verdict {
+        match self {
+            Tally { verified: true, .. } => Verdict::Keep,
+            Tally {
+                refused,
+                error: Some(error),
+                ..
+            } if refused >= 2 || listed == 1 => Verdict::Revert(error),
+            _ => Verdict::Undecided,
+        }
+    }
+}
+
+/// Takes `generation` back, rereading the record once if that fails, in case
+/// the write landed anyway.
+fn revert(
+    assignments: &FirewallAssignments,
+    generation: u64,
+    error: String,
+) -> Result<Reverted, String> {
+    let failed = match assignments.revert(generation, error) {
+        Ok(reverted) => return Ok(reverted),
+        Err(failed) => failed.to_string(),
+    };
+    if let Err(reread) = assignments.reopen() {
+        return Err(format!("{failed}; reread: {reread}"));
+    }
+    match assignments.current() {
+        Ok(current) if current.as_ref().is_none_or(|c| c.generation != generation) => {
+            Ok(Reverted::To(current))
+        }
+        _ => Err(failed),
     }
 }
 

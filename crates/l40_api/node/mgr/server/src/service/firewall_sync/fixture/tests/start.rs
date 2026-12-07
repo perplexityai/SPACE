@@ -19,9 +19,9 @@ use crate::slot_pool::NewLeaseMemoryReservation;
 
 /// The accepted generation and the leased slot's table as the launcher ran,
 /// and whether an acceptance was still held back.
-type Seen = (Option<u64>, Option<Vec<Value>>, bool);
+pub(super) type Seen = (Option<u64>, Option<Vec<Value>>, bool);
 
-type Launched = Arc<Mutex<Vec<Seen>>>;
+pub(super) type Launched = Arc<Mutex<Vec<Seen>>>;
 
 /// The execution environment every start's launch is verified against.
 const ENVIRONMENT: &str = "sha256:abababababababababababababababababababababababababababababababab";
@@ -35,7 +35,7 @@ pub(super) fn acknowledged() -> Result<LaunchRuntimeResponse, Status> {
 }
 
 /// Two ready slots under a node-wide binding, with `accepted` in the record.
-async fn bind_all(fault: Option<Fault>, accepted: Option<u64>) -> Bound {
+pub(super) async fn bind_all(fault: Option<Fault>, accepted: Option<u64>) -> Bound {
     let ready = [SlotState::Ready; 2];
     bind_slots(BoundSlots::All, fault, accepted, WAIT, &ready).await
 }
@@ -51,7 +51,7 @@ pub(super) async fn pooled(service: &NodeManagerService) -> SlotInfo {
 }
 
 /// A launcher that records what it ran under, then answers with `reply`.
-fn launcher(
+pub(super) fn launcher(
     bound: &mut Bound,
     lease: &SlotInfo,
     reply: impl Fn() -> Result<LaunchRuntimeResponse, Status> + Send + Sync + 'static,

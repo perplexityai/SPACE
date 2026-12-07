@@ -10,7 +10,7 @@ use uuid::Uuid;
 
 use super::{
     AcceptError, Acceptance, AtomicWriteError, DesiredAssignment, FirewallAssignments,
-    IncomingAssignment, OpenError, Ordering, Unavailable, write_record,
+    IncomingAssignment, OpenError, Ordering, Reverted, Unavailable, write_record,
 };
 use crate::service::artifact_fs;
 
@@ -357,4 +357,53 @@ fn racing_accepts_serialize() {
         other => panic!("expected one winner: {other:?}"),
     };
     assert_state(&store, &path, &winner);
+}
+
+/// Catches a revert to anything but the record before the refused generation,
+/// past any undecided one, byte for byte as an older release reads it, or to
+/// no file without one; one that touches a generation no longer the
+/// undecided record; or a refusal the reopened store forgets, or lets the
+/// refused generation name another revision.
+#[test]
+fn a_revert_restores_the_record_before_it() {
+    let (_dir, path) = record_path();
+    let store = open(&path);
+    let (twelve, thirteen, fourteen) = (document(&[DNS]), document(&[WEB]), document(&[]));
+    store.accept(NODE, incoming(12, 1, &twelve)).unwrap();
+    store.keep(12);
+    let record = std::fs::read(&path).unwrap();
+    store.accept(NODE, incoming(13, 2, &thirteen)).unwrap();
+    store.accept(NODE, incoming(14, 3, &fourteen)).unwrap();
+    assert_eq!(store.revert(13, "refused".into()).unwrap(), Reverted::Moved);
+    let reverted = store.revert(14, "refused".into()).unwrap();
+    assert_eq!(
+        reverted,
+        Reverted::To(Some(accepted(12, 1, &twelve).into()))
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), record);
+    assert!(!path.with_extension("fallback.json").exists());
+
+    let reopened = open(&path);
+    assert_eq!(current(&reopened), Some(accepted(12, 1, &twelve)));
+    assert_eq!(reopened.fallback(), None);
+    let refusal = reopened.refusal().unwrap();
+    assert_eq!(
+        (refusal.generation, refusal.error.as_str()),
+        (14, "refused")
+    );
+    let other = reopened.accept(NODE, incoming(14, 4, &fourteen));
+    assert!(
+        matches!(other, Err(AcceptError::Conflict { .. })),
+        "{other:?}"
+    );
+
+    let (_dir, path) = record_path();
+    let store = open(&path);
+    store.accept(NODE, incoming(12, 1, &twelve)).unwrap();
+    assert_eq!(
+        store.revert(12, "refused".into()).unwrap(),
+        Reverted::To(None)
+    );
+    assert!(!path.exists());
+    assert_eq!(current(&open(&path)), None);
 }

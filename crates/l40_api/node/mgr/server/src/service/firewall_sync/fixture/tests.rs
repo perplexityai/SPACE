@@ -26,6 +26,7 @@ use crate::slot_pool::{
 };
 
 mod delivery;
+mod fallback;
 mod linux;
 mod observe;
 mod start;

@@ -390,3 +390,34 @@ pub(crate) fn firewall_assignment_trial(trial: &crate::firewall::rules::trial::T
     let tags = [tag("outcome", outcome)];
     counter("node_mgr.firewall_rules.assignment_trial", 1, &tags);
 }
+
+/// 1 while this node's firewall binding refuses the newest assignment
+/// generation delivered to it, by its trial or its first install, until a
+/// pass keeps that generation or a newer one; else 0. Kept on disk, so it
+/// survives a restart. Emitted every 15 s while the binding runs; no tags.
+#[cfg(target_os = "linux")]
+pub(crate) fn firewall_assignment_refused(refused: bool) {
+    gauge(
+        "node_mgr.firewall_rules.assignment_refused",
+        f64::from(u8::from(refused)),
+        &[],
+    );
+}
+
+#[cfg(target_os = "linux")]
+metric_vocabulary!(
+    /// What became of a record whose first install nft refused.
+    FirewallFallback {
+        /// Taken back to the generation before it, or to none.
+        Reverted => "reverted",
+        /// Couldn't be written, so it and its launch refusals stay.
+        Failed => "failed",
+    }
+);
+
+/// Each generation whose first install nft refused, by `outcome`.
+#[cfg(target_os = "linux")]
+pub(crate) fn firewall_install_fallback(outcome: FirewallFallback) {
+    let tags = [tag("outcome", outcome)];
+    counter("node_mgr.firewall_rules.install_fallback", 1, &tags);
+}
