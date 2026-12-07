@@ -136,6 +136,7 @@ fn a_pooled_create_answers_retryable_only_when_its_claim_was_released() {
 #[test]
 fn on_demand_create_and_post_rollback_errors_demote_when_sandbox_survives() {
     use crate::controllers::substrate::{ActivationRejectionKind as K, SubstrateError as E};
+    use ControllerError as CE;
     use StatusCode as S;
     use pplx_space_sandbox_model::SandboxActivationAttemptId;
 
@@ -147,31 +148,23 @@ fn on_demand_create_and_post_rollback_errors_demote_when_sandbox_survives() {
         S::CONFLICT,
     );
     let hint = Duration::from_secs(2);
-    let no_hints = |e: &ControllerError| {
+    let no_hints = |e: &CE| {
         e.retry_after().is_none()
             && e.retry_after_header().is_none()
             && e.retry_after_cause().is_none()
     };
     for (err, exp) in [
-        (
-            ControllerError::service_unavailable("u").with_retry_after(hint),
-            s503,
-        ),
-        (
-            ControllerError::rate_limited("s").with_retry_after_header(hint),
-            s429,
-        ),
-        (ControllerError::lock_contention(), s503),
+        (CE::service_unavailable("u").with_retry_after(hint), s503),
+        (CE::rate_limited("s").with_retry_after_header(hint), s429),
+        (CE::lock_contention(), s503),
     ] {
-        let (rem, ret) = (
-            post_rollback_controller_error(err.clone(), true),
-            post_rollback_controller_error(err, false),
-        );
+        let rem = post_rollback_controller_error(err.clone(), true);
+        let ret = post_rollback_controller_error(err, false);
         assert_eq!((rem.status(), ret.status()), (exp, s500));
         assert!(!ret.is_lock_contention() && no_hints(&rem) && no_hints(&ret));
     }
     assert_eq!(
-        post_rollback_controller_error(ControllerError::conflict("c"), false).status(),
+        post_rollback_controller_error(CE::conflict("c"), false).status(),
         s409
     );
 
@@ -197,10 +190,6 @@ fn on_demand_create_and_post_rollback_errors_demote_when_sandbox_survives() {
         kind,
         live_cap,
     };
-    let sealed = |orphaned| E::NodeSealed {
-        message: m(),
-        orphaned,
-    };
     let mk_transient = || {
         let u503 = [
             E::Unavailable {
@@ -219,8 +208,14 @@ fn on_demand_create_and_post_rollback_errors_demote_when_sandbox_survives() {
                 message: m(),
                 phase: None,
             },
-            sealed(false),
-            sealed(true),
+            E::NodeSealed {
+                message: m(),
+                orphaned: false,
+            },
+            E::NodeSealed {
+                message: m(),
+                orphaned: true,
+            },
             E::RestoreInFlight {
                 message: m(),
                 lease_remaining: Some(hint),
@@ -246,10 +241,8 @@ fn on_demand_create_and_post_rollback_errors_demote_when_sandbox_survives() {
     };
 
     for ((e1, exp), (e2, _)) in mk_transient().into_iter().zip(mk_transient()) {
-        let (rem, ret) = (
-            on_demand_create_terminal_error(e1, true),
-            on_demand_create_terminal_error(e2, false),
-        );
+        let rem = on_demand_create_terminal_error(e1, true);
+        let ret = on_demand_create_terminal_error(e2, false);
         assert_eq!((rem.status(), ret.status()), (exp, s500));
         assert!(no_hints(&rem) && no_hints(&ret) && !ret.to_string().ends_with("; retry"));
         assert!(

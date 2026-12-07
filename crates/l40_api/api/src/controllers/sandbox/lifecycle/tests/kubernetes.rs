@@ -398,26 +398,21 @@ async fn rollback_created_sandbox_fenced_restores_failed_on_error_or_cancellatio
         only_failed: false,
     };
     let seed_k8s = |lifecycle: &'static str, exec_pod: Option<&'static str>| async move {
-        let sbx_id = SandboxId::new();
-        pplx_space_sandbox_test_fixtures::insert_unplaced_k8s_sandbox(pool_ref, sbx_id, lifecycle)
+        let id = SandboxId::new();
+        pplx_space_sandbox_test_fixtures::insert_unplaced_k8s_sandbox(pool_ref, id, lifecycle)
             .await?;
         if let Some(pod_name) = exec_pod {
-            insert_creating_claim(pool_ref, sbx_id, 1, pod_name, "space").await?;
+            insert_creating_claim(pool_ref, id, 1, pod_name, "space").await?;
         }
-        let row = get_sbx(db_ref, sbx_id).await?.expect("seeded row");
-        pplx_space_db_test_fixtures::TestDbResult::Ok((
-            sbx_id,
-            row.clone(),
-            mk_fence(row.created_at, exec_pod.map(|_| 1)),
-        ))
+        let row = get_sbx(db_ref, id).await?.expect("seeded row");
+        let f = mk_fence(row.created_at, exec_pod.map(|_| 1));
+        pplx_space_db_test_fixtures::TestDbResult::Ok((id, row, f))
     };
     let (err_client, err_log) = scripted_kube_client(|_| {
         kube_status(hyper::http::StatusCode::INTERNAL_SERVER_ERROR, "Err")
     });
-    let controller = SandboxController::new(kubernetes(substrate_with_store_and_client(
-        pool.clone(),
-        err_client,
-    )));
+    let err_sub = substrate_with_store_and_client(pool.clone(), err_client);
+    let controller = SandboxController::new(kubernetes(err_sub));
 
     for (lifecycle, exec_pod, bad_att, exp_rem, exp_lc) in [
         ("creating", None, false, true, ""),
@@ -430,12 +425,10 @@ async fn rollback_created_sandbox_fenced_restores_failed_on_error_or_cancellatio
             fence.activation_attempt_id =
                 Some(pplx_space_sandbox_model::SandboxActivationAttemptId::new());
         }
-        assert_eq!(
-            controller
-                .rollback_created_sandbox_fenced(&db_handle, sbx_id, fence)
-                .await,
-            exp_rem
-        );
+        let rem = controller
+            .rollback_created_sandbox_fenced(&db_handle, sbx_id, fence)
+            .await;
+        assert_eq!(rem, exp_rem);
         if exp_rem {
             assert!(
                 controller
@@ -483,10 +476,8 @@ async fn rollback_created_sandbox_fenced_restores_failed_on_error_or_cancellatio
         notify_entered.notify_one();
         KubeReply::Hang
     });
-    let hang_controller = SandboxController::new(kubernetes(substrate_with_store_and_client(
-        pool.clone(),
-        hang_client,
-    )));
+    let hang_sub = substrate_with_store_and_client(pool.clone(), hang_client);
+    let hang_controller = SandboxController::new(kubernetes(hang_sub));
     let (sbx_cancel, _, cancel_fence) = seed_k8s("creating", Some("sbx-cancel-pod")).await?;
     {
         let rollback =
@@ -513,23 +504,21 @@ async fn rollback_created_sandbox_fenced_restores_failed_on_error_or_cancellatio
     .execute(&pool)
     .await?;
     let mut lock_tx = pool.begin().await?;
-    let wait_blocked_pid = |holder_pid: i32| async move {
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-        while !sqlx::query_scalar::<_, bool>(sql!(
+    let wait_blocked_pid =
+        |holder_pid: i32| async move {
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !sqlx::query_scalar::<_, bool>(sql!(
             "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)))"
         ))
         .bind(holder_pid)
         .fetch_one(pool_ref)
         .await?
         {
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "timed out waiting for cleanup lock wait"
-            );
+            assert!(tokio::time::Instant::now() < deadline, "cleanup lock wait timed out");
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
-        TestResult::Ok(())
-    };
+            TestResult::Ok(())
+        };
     let holder_pid: i32 = sqlx::query_scalar(sql!(
         "SELECT pg_backend_pid() FROM sandbox_observed_states WHERE sandbox_id = $1 FOR UPDATE"
     ))
@@ -537,23 +526,22 @@ async fn rollback_created_sandbox_fenced_restores_failed_on_error_or_cancellatio
     .fetch_one(&mut *lock_tx)
     .await?;
     {
-        let post_rollback =
-            controller.rollback_created_sandbox_fenced(&db_handle, sbx_post, post_fence);
-        tokio::pin!(post_rollback);
+        let post_rb = controller.rollback_created_sandbox_fenced(&db_handle, sbx_post, post_fence);
+        tokio::pin!(post_rb);
         tokio::select! {
             res = wait_blocked_pid(holder_pid) => res?,
-            _ = &mut post_rollback => panic!("blocked post-teardown cleanup returned early"),
+            _ = &mut post_rb => panic!("blocked post-teardown cleanup returned early"),
         }
     }
     lock_tx.rollback().await?;
     wait_for_lc(sbx_post, None).await?;
-    let obs_remaining: i64 = sqlx::query_scalar(sql!(
+    let obs_rem: i64 = sqlx::query_scalar(sql!(
         "SELECT COUNT(*) FROM sandbox_observed_states WHERE sandbox_id = $1"
     ))
     .bind(sbx_post.as_uuid())
     .fetch_one(&pool)
     .await?;
-    assert_eq!(obs_remaining, 0);
+    assert_eq!(obs_rem, 0);
 
     // Deferred release: a running `delete_sandbox` operation after `xmin`
     // moved keeps the claim alive (`false`) until the operation exits without
@@ -599,35 +587,43 @@ async fn rollback_created_sandbox_fenced_restores_failed_on_error_or_cancellatio
     wait_for_lc(sbx_def, Some("failed")).await?;
 
     // Live and cancelled callers both survive a transient post-pod-delete
-    // tracking error, report `true` if an explicit delete removes the row
+    // tracking error, retry settlement when an activation-completion receipt
+    // clears `activation_attempt_id` on the same route (while refusing a
+    // different route), report `true` if an explicit delete removes the row
     // before confirmed preparation reclaims it, defer while a preflight
     // `delete_sandbox` operation is `running`, and settle once it exits.
-    let (sbx_live, _, live_fence) = seed_k8s("creating", Some("sbx-live-pod")).await?;
+    use pplx_space_sandbox_model::SandboxActivationAttemptId as AttId;
+    let (live_att, sup_att) = (AttId::new(), AttId::new());
+    let (sbx_live, _, mut live_fence) = seed_k8s("creating", Some("sbx-live-pod")).await?;
+    let (sbx_sup, _, mut sup_fence) = seed_k8s("creating", Some("sbx-sup-pod")).await?;
     let (sbx_gone, _, gone_fence) = seed_k8s("creating", Some("sbx-gone-pod")).await?;
     let (sbx_ret, _, ret_fence) = seed_k8s("creating", Some("sbx-ret-pod")).await?;
-    for (id, uid) in [
-        (sbx_live, "uid-live"),
-        (sbx_gone, "uid-gone"),
-        (sbx_ret, "uid-ret"),
+    (
+        live_fence.activation_attempt_id,
+        sup_fence.activation_attempt_id,
+    ) = (Some(live_att), Some(sup_att));
+    for (id, uid, att) in [
+        (sbx_live, "uid-live", Some(live_att.as_uuid())),
+        (sbx_sup, "uid-sup", Some(sup_att.as_uuid())),
+        (sbx_gone, "uid-gone", None),
+        (sbx_ret, "uid-ret", None),
     ] {
         sqlx::query(sql!(
-            "UPDATE sandbox_k8s_executions SET pod_uid = $2 WHERE sandbox_id = $1"
+            "UPDATE sandbox_k8s_executions SET pod_uid = $2, activation_attempt_id = $3, route_activation_id = $3 WHERE sandbox_id = $1"
         ))
         .bind(id.as_uuid())
         .bind(uid)
+        .bind(att)
         .execute(&pool)
         .await?;
     }
-    sqlx::query(sql!("CREATE SEQUENCE _retire_seq"))
-        .execute(&pool)
-        .await?;
-    sqlx::query(sql!(
-        "CREATE FUNCTION fail_k8s_exec_retire_once() RETURNS trigger LANGUAGE plpgsql AS $$
+    sqlx::raw_sql(sql!(
+        "CREATE SEQUENCE _retire_seq;
+         CREATE FUNCTION fail_k8s_exec_retire_once() RETURNS trigger LANGUAGE plpgsql AS $$
          BEGIN
              IF OLD.active AND NOT NEW.active THEN
                  CASE nextval('_retire_seq')
-                     WHEN 1, 3 THEN
-                         RAISE EXCEPTION 'injected post-pod-delete tracking failure';
+                     WHEN 1, 3 THEN RAISE EXCEPTION 'injected post-pod-delete tracking failure';
                      WHEN 4 THEN
                          INSERT INTO public_operations (operation_id, org_id, kind, target_type, target_id, state)
                          SELECT '01950000-0000-7000-8000-000000000099'::uuid, org_id, 'delete_sandbox', 'sandbox', OLD.sandbox_id::text, 'running'
@@ -636,14 +632,22 @@ async fn rollback_created_sandbox_fenced_restores_failed_on_error_or_cancellatio
                  END CASE;
              END IF;
              RETURN NEW;
-         END; $$"
-    ))
-    .execute(&pool)
-    .await?;
-    sqlx::query(sql!(
-        "CREATE TRIGGER trg_fail_k8s_exec_retire_once
-         BEFORE UPDATE ON sandbox_k8s_executions
-         FOR EACH ROW EXECUTE FUNCTION fail_k8s_exec_retire_once()"
+         END; $$;
+         CREATE TRIGGER trg_fail_k8s_exec_retire_once BEFORE UPDATE ON sandbox_k8s_executions
+         FOR EACH ROW EXECUTE FUNCTION fail_k8s_exec_retire_once();
+         CREATE FUNCTION complete_att_on_settle() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+             IF (SELECT is_called FROM _retire_seq) AND NEW.lifecycle = 'deleting' THEN
+                 UPDATE sandbox_k8s_executions
+                    SET activation_attempt_id = NULL,
+                        route_activation_id = CASE WHEN pod_name = 'sbx-sup-pod'
+                            THEN '01950000-0000-7000-8000-000000000088'::uuid ELSE route_activation_id END
+                  WHERE sandbox_id = NEW.id AND activation_attempt_id IS NOT NULL;
+             END IF;
+             RETURN NULL;
+         END; $$;
+         CREATE CONSTRAINT TRIGGER trg_complete_att_on_settle AFTER UPDATE ON sandboxes
+         DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION complete_att_on_settle();"
     ))
     .execute(&pool)
     .await?;
@@ -654,16 +658,18 @@ async fn rollback_created_sandbox_fenced_restores_failed_on_error_or_cancellatio
     );
     let (del_entered_k, del_release_k) = (Arc::clone(&del_entered), Arc::clone(&del_release));
     let deleted_pods = Arc::new(Mutex::new(std::collections::HashSet::<String>::new()));
+    let deleted_pods_k = Arc::clone(&deleted_pods);
     let (ret_client, _) = scripted_kube_client_async(move |req| {
         let (entered, release, deleted_pods) = (
             Arc::clone(&del_entered_k),
             Arc::clone(&del_release_k),
-            Arc::clone(&deleted_pods),
+            Arc::clone(&deleted_pods_k),
         );
         async move {
             use hyper::http::{Method, StatusCode};
             let pod = [
                 ("sbx-live-pod", "uid-live"),
+                ("sbx-sup-pod", "uid-sup"),
                 ("sbx-gone-pod", "uid-gone"),
                 ("sbx-ret-pod", "uid-ret"),
             ]
@@ -673,10 +679,8 @@ async fn rollback_created_sandbox_fenced_restores_failed_on_error_or_cancellatio
                 (Method::GET, Some((name, uid)))
                     if !deleted_pods.lock().unwrap().contains(name) =>
                 {
-                    KubeReply::Json(
-                        StatusCode::OK,
-                        serde_json::json!({"apiVersion": "v1", "kind": "Pod", "metadata": {"name": name, "namespace": "space", "uid": uid}}),
-                    )
+                    let body = serde_json::json!({"apiVersion": "v1", "kind": "Pod", "metadata": {"name": name, "namespace": "space", "uid": uid}});
+                    KubeReply::Json(StatusCode::OK, body)
                 }
                 (Method::DELETE, Some((name, _)))
                     if deleted_pods.lock().unwrap().insert(name.into()) =>
@@ -691,25 +695,27 @@ async fn rollback_created_sandbox_fenced_restores_failed_on_error_or_cancellatio
             }
         }
     });
-    let ret_controller = SandboxController::new(kubernetes(substrate_with_store_and_client(
-        pool.clone(),
-        ret_client,
-    )));
-    assert!(
-        ret_controller
-            .rollback_created_sandbox_fenced(&db_handle, sbx_live, live_fence)
-            .await
-    );
-    assert!(get_sbx(&db_handle, sbx_live).await?.is_none());
+    let ret_sub = substrate_with_store_and_client(pool.clone(), ret_client);
+    let ret_controller = SandboxController::new(kubernetes(ret_sub));
+    let live_ok = ret_controller
+        .rollback_created_sandbox_fenced(&db_handle, sbx_live, live_fence)
+        .await;
+    assert!(live_ok && get_sbx(&db_handle, sbx_live).await?.is_none());
+    let sup_slot = c::CreateRollbackClaimSlot::new();
+    sup_slot.mark_node_delete_admitted();
+    let sup_prep = ret_controller
+        .lifecycle
+        .substrate
+        .prepare_confirmed_create_rollback(&db_handle, sbx_sup, sup_fence, &sup_slot)
+        .await?;
+    use crate::controllers::substrate::ConfirmedRollbackPrep::Superseded;
+    assert!(sup_prep == Superseded && !deleted_pods.lock().unwrap().contains("sbx-sup-pod"));
 
     {
         let gone_rb =
             ret_controller.rollback_created_sandbox_fenced(&db_handle, sbx_gone, gone_fence);
         tokio::pin!(gone_rb);
-        tokio::select! {
-            () = del_entered.notified() => {}
-            _ = &mut gone_rb => panic!("sbx_gone DELETE returned early"),
-        }
+        tokio::select! { () = del_entered.notified() => {}, _ = &mut gone_rb => panic!("early") }
         sqlx::query(sql!("DELETE FROM sandboxes WHERE id = $1"))
             .bind(sbx_gone.as_uuid())
             .execute(&pool)
@@ -719,13 +725,9 @@ async fn rollback_created_sandbox_fenced_restores_failed_on_error_or_cancellatio
     }
 
     {
-        let rollback =
-            ret_controller.rollback_created_sandbox_fenced(&db_handle, sbx_ret, ret_fence);
-        tokio::pin!(rollback);
-        tokio::select! {
-            () = del_entered.notified() => {}
-            _ = &mut rollback => panic!("in-flight DELETE returned early"),
-        }
+        let rb = ret_controller.rollback_created_sandbox_fenced(&db_handle, sbx_ret, ret_fence);
+        tokio::pin!(rb);
+        tokio::select! { () = del_entered.notified() => {}, _ = &mut rb => panic!("early") }
     }
     for _ in 0..8 {
         tokio::task::yield_now().await;
@@ -741,21 +743,18 @@ async fn rollback_created_sandbox_fenced_restores_failed_on_error_or_cancellatio
     .fetch_one(&pool)
     .await?
     {
-        assert!(
-            tokio::time::Instant::now() < op_deadline,
-            "injected delete_sandbox not inserted"
-        );
+        assert!(tokio::time::Instant::now() < op_deadline, "injected op missing");
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     }
     for _ in 0..2 {
         let mut hold_tx = pool.begin().await?;
-        let hold_pid: i32 = sqlx::query_scalar(sql!(
+        let pid: i32 = sqlx::query_scalar(sql!(
             "SELECT pg_backend_pid() FROM sandboxes WHERE id = $1 FOR SHARE"
         ))
         .bind(sbx_ret.as_uuid())
         .fetch_one(&mut *hold_tx)
         .await?;
-        wait_blocked_pid(hold_pid).await?;
+        wait_blocked_pid(pid).await?;
         hold_tx.rollback().await?;
     }
     assert_lc(sbx_ret, "deleting").await?;

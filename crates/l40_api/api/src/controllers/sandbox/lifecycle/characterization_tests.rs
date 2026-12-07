@@ -884,23 +884,15 @@ async fn completed_actions_keep_a_terminal_lifecycle_that_landed_mid_flight(
 
         let result = run_action(&controller, pool, sandbox_id, Some(&sandbox), action, None).await;
         if (action, landed) == (SandboxAction::Start, Some("deleting")) {
+            let status = result.expect_err("start refuses deleting").status();
+            let rt_status = worker.state().get(&sandbox_id.to_string()).await?.status;
             assert_eq!(
-                result.expect_err("start refuses deleting").status(),
-                StatusCode::CONFLICT
-            );
-            assert_eq!(
-                worker.state().get(&sandbox_id.to_string()).await?.status,
-                resident
+                (status, rt_status.as_str()),
+                (StatusCode::CONFLICT, resident)
             );
         } else {
-            assert_eq!(
-                result?,
-                serde_json::json!({
-                    "ok": true,
-                    "action": action.as_str(),
-                    "sandbox_id": sandbox_id.to_string(),
-                }),
-            );
+            let ok = serde_json::json!({ "ok": true, "action": action.as_str(), "sandbox_id": sandbox_id.to_string() });
+            assert_eq!(result?, ok);
         }
         let expected = match landed {
             None => Row::new(completed, completed_placement),

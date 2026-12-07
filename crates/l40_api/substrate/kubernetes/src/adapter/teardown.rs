@@ -989,15 +989,17 @@ impl KubernetesSubstrate {
             // nothing else reliably collects them once this sandbox leaves the
             // failed-cleanup scan. The successor's own generation is excluded
             // by the bound, not by a name comparison.
-            self.delete_tracked_pods(
-                self.store
-                    .tracked_execution_pod_names_before_generation(
-                        sandbox_id,
-                        fenced.identity.generation.unwrap_or(i64::MIN),
-                    )
-                    .await?,
-            )
-            .await?;
+            let older_pods = self
+                .store
+                .tracked_execution_pod_names_before_generation(
+                    sandbox_id,
+                    fenced.identity.generation.unwrap_or(i64::MIN),
+                )
+                .await?;
+            if !older_pods.is_empty() {
+                Self::admit_rollback_dispatch(claim_slot)?;
+                self.delete_tracked_pods(older_pods).await?;
+            }
             if let Some(slot) = claim_slot {
                 slot.mark_teardown_confirmed();
             }
