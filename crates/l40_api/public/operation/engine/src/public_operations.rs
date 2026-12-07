@@ -792,6 +792,16 @@ impl PublicOperationStore {
         &self,
         input: CompleteClaimedPublicOperation,
     ) -> Result<bool, PublicOperationStoreError> {
+        Ok(self
+            .complete_claimed_operation_with_duration(input)
+            .await?
+            .is_some())
+    }
+
+    pub async fn complete_claimed_operation_with_duration(
+        &self,
+        input: CompleteClaimedPublicOperation,
+    ) -> Result<Option<f64>, PublicOperationStoreError> {
         complete_claimed_operation(&self.db, input).await
     }
 
@@ -813,6 +823,16 @@ impl PublicOperationStore {
         &self,
         input: FailClaimedPublicOperation,
     ) -> Result<bool, PublicOperationStoreError> {
+        Ok(self
+            .fail_claimed_operation_with_duration(input)
+            .await?
+            .is_some())
+    }
+
+    pub async fn fail_claimed_operation_with_duration(
+        &self,
+        input: FailClaimedPublicOperation,
+    ) -> Result<Option<f64>, PublicOperationStoreError> {
         fail_claimed_operation(&self.db, input).await
     }
 
@@ -827,6 +847,17 @@ impl PublicOperationStore {
         input: ExpirePublicOperation,
         claim_token: &str,
     ) -> Result<bool, PublicOperationStoreError> {
+        Ok(self
+            .expire_claimed_operation_with_duration(input, claim_token)
+            .await?
+            .is_some())
+    }
+
+    pub async fn expire_claimed_operation_with_duration(
+        &self,
+        input: ExpirePublicOperation,
+        claim_token: &str,
+    ) -> Result<Option<f64>, PublicOperationStoreError> {
         expire_claimed_operation(&self.db, input, claim_token).await
     }
 
@@ -850,6 +881,13 @@ impl PublicOperationStore {
         &self,
         input: ReleaseClaimedPublicOperation,
     ) -> Result<ReleasedClaim, PublicOperationStoreError> {
+        Ok(self.release_claimed_operation_with_duration(input).await?.0)
+    }
+
+    pub async fn release_claimed_operation_with_duration(
+        &self,
+        input: ReleaseClaimedPublicOperation,
+    ) -> Result<(ReleasedClaim, Option<f64>), PublicOperationStoreError> {
         release_claimed_operation(&self.db, input).await
     }
 
@@ -1924,6 +1962,7 @@ pub struct OverdueQueuedPublicOperation {
     pub kind: OperationKind,
     pub attempts: i32,
     pub progress_message: String,
+    pub duration_ms: f64,
 }
 
 #[derive(Debug, Clone)]
@@ -2010,17 +2049,25 @@ impl PublicOperationGcReport {
 /// once that transaction commits.
 #[must_use]
 #[derive(Debug, Default)]
-pub struct SupersededCreates(Vec<ApiProduct>);
+pub struct SupersededCreates(Vec<(ApiProduct, Option<f64>)>);
 
 impl SupersededCreates {
     /// Count the canceled creates; call after the transaction commits.
     pub fn record(self) {
-        for api_product in self.0 {
+        for (api_product, duration_ms) in self.0 {
             crate::metrics::operations::completed(
                 api_product.as_str(),
                 OperationKind::CreateSandbox.as_str(),
                 OperationState::Canceled.as_str(),
             );
+            if let Some(duration_ms) = duration_ms {
+                crate::metrics::operations::duration(
+                    api_product.as_str(),
+                    OperationKind::CreateSandbox.as_str(),
+                    OperationState::Canceled.as_str(),
+                    duration_ms,
+                );
+            }
         }
     }
 }
@@ -2178,12 +2225,12 @@ async fn cancel_superseded_create_tx<C>(
     create_id: OperationId,
     delete_id: OperationId,
     carried_error: Option<serde_json::Value>,
-) -> Result<(), PublicOperationStoreError>
+) -> Result<Option<f64>, PublicOperationStoreError>
 where
     for<'a> &'a mut C: Executor<'a>,
 {
     let (progress_message, code, error) = superseded_create(create_id, delete_id, carried_error);
-    operation_store::operations::cancel_superseded_create(
+    let duration_ms = operation_store::operations::cancel_superseded_create(
         &mut *tx,
         create_id,
         &progress_message,
@@ -2202,7 +2249,7 @@ where
         }),
     )
     .await?;
-    Ok(())
+    Ok(duration_ms)
 }
 
 /// Cancel the queued, unclaimed creates of `target_id` that `delete_id`, a
@@ -2234,10 +2281,11 @@ where
         .map(|create| (create.operation_id, create.api_product));
     let mut superseded = SupersededCreates::default();
     for (create, api_product) in creates {
-        superseded
-            .0
-            .push(parse_stored_enum("api_product", &api_product)?);
-        cancel_superseded_create_tx(tx, OperationId::from_uuid(create), delete_id, None).await?;
+        let api_product = parse_stored_enum("api_product", &api_product)?;
+        let duration_ms =
+            cancel_superseded_create_tx(tx, OperationId::from_uuid(create), delete_id, None)
+                .await?;
+        superseded.0.push((api_product, duration_ms));
     }
     Ok(superseded)
 }
@@ -2523,9 +2571,9 @@ async fn claim_operations(
 async fn complete_claimed_operation(
     db: &Db,
     input: CompleteClaimedPublicOperation,
-) -> Result<bool, PublicOperationStoreError> {
+) -> Result<Option<f64>, PublicOperationStoreError> {
     let mut tx = db.begin().await?;
-    let updated = operation_store::operations::complete_claimed(
+    let duration_ms = operation_store::operations::complete_claimed_with_duration(
         &mut tx,
         input.operation_id,
         &input.claim_token,
@@ -2534,7 +2582,7 @@ async fn complete_claimed_operation(
     )
     .await?;
 
-    if updated {
+    if duration_ms.is_some() {
         operation_store::events::append(
             &mut tx,
             input.operation_id,
@@ -2547,15 +2595,15 @@ async fn complete_claimed_operation(
         .await?;
     }
     tx.commit().await?;
-    Ok(updated)
+    Ok(duration_ms)
 }
 
 async fn fail_claimed_operation(
     db: &Db,
     input: FailClaimedPublicOperation,
-) -> Result<bool, PublicOperationStoreError> {
+) -> Result<Option<f64>, PublicOperationStoreError> {
     let mut tx = db.begin().await?;
-    let updated = operation_store::operations::fail_claimed(
+    let duration_ms = operation_store::operations::fail_claimed_with_duration(
         &mut tx,
         input.operation_id,
         &input.claim_token,
@@ -2567,7 +2615,7 @@ async fn fail_claimed_operation(
     )
     .await?;
 
-    if updated {
+    if duration_ms.is_some() {
         operation_store::events::append(
             &mut tx,
             input.operation_id,
@@ -2581,16 +2629,16 @@ async fn fail_claimed_operation(
         .await?;
     }
     tx.commit().await?;
-    Ok(updated)
+    Ok(duration_ms)
 }
 
 async fn expire_claimed_operation(
     db: &Db,
     input: ExpirePublicOperation,
     claim_token: &str,
-) -> Result<bool, PublicOperationStoreError> {
+) -> Result<Option<f64>, PublicOperationStoreError> {
     let mut tx = db.begin().await?;
-    let updated = operation_store::operations::expire_claimed(
+    let duration_ms = operation_store::operations::expire_claimed_with_duration(
         &mut tx,
         input.operation_id,
         claim_token,
@@ -2602,7 +2650,7 @@ async fn expire_claimed_operation(
     )
     .await?;
 
-    if updated {
+    if duration_ms.is_some() {
         operation_store::events::append(
             &mut tx,
             input.operation_id,
@@ -2612,7 +2660,7 @@ async fn expire_claimed_operation(
         .await?;
     }
     tx.commit().await?;
-    Ok(updated)
+    Ok(duration_ms)
 }
 
 fn expired_event(input: &ExpirePublicOperation) -> serde_json::Value {
@@ -2645,11 +2693,13 @@ async fn expire_overdue_queued_operations(
     let overdue = rows
         .into_iter()
         .map(|row| {
+            let kind = parse_stored_enum("kind", &row.kind)?;
             Ok(OverdueQueuedPublicOperation {
                 id: OperationId::from_uuid(row.operation_id),
-                kind: parse_stored_enum("kind", &row.kind)?,
+                kind,
                 attempts: row.attempts,
                 progress_message: row.progress_message,
+                duration_ms: row.duration_ms,
             })
         })
         .collect::<Result<Vec<_>, PublicOperationStoreError>>()?;
@@ -2695,7 +2745,7 @@ async fn expire_overdue_queued_operations(
 async fn release_claimed_operation(
     db: &Db,
     input: ReleaseClaimedPublicOperation,
-) -> Result<ReleasedClaim, PublicOperationStoreError> {
+) -> Result<(ReleasedClaim, Option<f64>), PublicOperationStoreError> {
     let mut tx = db.begin().await?;
     // Locked before looking for a delete, so one committing meanwhile is
     // either seen below or, waiting on this row, sees the requeued create
@@ -2708,16 +2758,21 @@ async fn release_claimed_operation(
     .await?;
     let Some(kind) = kind else {
         tx.rollback().await?;
-        return Ok(ReleasedClaim::Lost);
+        return Ok((ReleasedClaim::Lost, None));
     };
     if input.cancel_if_superseded
         && kind == OperationKind::CreateSandbox.as_str()
         && let Some(delete_id) = superseding_delete_tx(&mut tx, input.operation_id).await?
     {
-        cancel_superseded_create_tx(&mut tx, input.operation_id, delete_id, input.carried_error)
-            .await?;
+        let duration_ms = cancel_superseded_create_tx(
+            &mut tx,
+            input.operation_id,
+            delete_id,
+            input.carried_error,
+        )
+        .await?;
         tx.commit().await?;
-        return Ok(ReleasedClaim::Superseded { delete_id });
+        return Ok((ReleasedClaim::Superseded { delete_id }, duration_ms));
     }
     let updated = operation_store::operations::requeue_claimed(
         &mut tx,
@@ -2745,11 +2800,14 @@ async fn release_claimed_operation(
         .await?;
     }
     tx.commit().await?;
-    Ok(if updated {
-        ReleasedClaim::Requeued
-    } else {
-        ReleasedClaim::Lost
-    })
+    Ok((
+        if updated {
+            ReleasedClaim::Requeued
+        } else {
+            ReleasedClaim::Lost
+        },
+        None,
+    ))
 }
 
 async fn gc_expired(

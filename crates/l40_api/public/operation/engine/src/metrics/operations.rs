@@ -166,6 +166,44 @@ pub fn execution(
     );
 }
 
+/// How long an operation took end-to-end from creation (`created_at`) to
+/// reaching a terminal state (`completed_at`), measured by the database clock.
+///
+/// Emitted once per terminalized operation alongside [`completed_by`].
+pub fn duration_by(
+    api_product: &str,
+    kind: &str,
+    state: &str,
+    executor: OperationExecutor,
+    duration_ms: f64,
+) {
+    distribution(
+        "operations.duration_ms",
+        duration_ms,
+        &[
+            tag("api_product", api_product),
+            tag("kind", kind),
+            tag("state", state),
+            tag("executor", executor),
+        ],
+    );
+}
+
+/// [`duration_by`] without an `executor` tag, for operations terminalized
+/// without an executor (such as queued expiry sweeps, expiry at first claim,
+/// or enqueue-time cancellation).
+pub fn duration(api_product: &str, kind: &str, state: &str, duration_ms: f64) {
+    distribution(
+        "operations.duration_ms",
+        duration_ms,
+        &[
+            tag("api_product", api_product),
+            tag("kind", kind),
+            tag("state", state),
+        ],
+    );
+}
+
 /// Whether a dispatcher claim is an operation's first attempt or a retry after
 /// a requeue.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -683,7 +683,7 @@ async fn hand_back_stopped(
     operation: ClaimedPublicOperation,
 ) {
     match store
-        .release_claimed_operation(ReleaseClaimedPublicOperation {
+        .release_claimed_operation_with_duration(ReleaseClaimedPublicOperation {
             claim_token,
             operation_id: operation.id,
             progress_message: "handed back: the dispatcher running it stopped".to_owned(),
@@ -695,25 +695,33 @@ async fn hand_back_stopped(
         })
         .await
     {
-        Ok(ReleasedClaim::Superseded { delete_id }) => {
+        Ok((ReleasedClaim::Superseded { delete_id }, duration_ms)) => {
             pplx_space_public_operation_engine::metrics::operations::completed(
                 operation.api_product.as_str(),
                 operation.kind.as_str(),
                 OperationState::Canceled.as_str(),
             );
+            if let Some(duration_ms) = duration_ms {
+                pplx_space_public_operation_engine::metrics::operations::duration(
+                    operation.api_product.as_str(),
+                    operation.kind.as_str(),
+                    OperationState::Canceled.as_str(),
+                    duration_ms,
+                );
+            }
             tracing::info!(
                 operation_id = %operation.id,
                 delete_operation_id = %delete_id,
                 "public create canceled instead of handed back: a later delete supersedes it"
             );
         }
-        Ok(ReleasedClaim::Requeued) => tracing::info!(
+        Ok((ReleasedClaim::Requeued, _)) => tracing::info!(
             operation_id = %operation.id,
             kind = operation.kind.as_str(),
             "public-operation-dispatcher stopped an execution as it shut down; handed it back"
         ),
         // It recorded an outcome, or lost its claim, before it was stopped.
-        Ok(ReleasedClaim::Lost) => {}
+        Ok((ReleasedClaim::Lost, _)) => {}
         Err(error) => tracing::warn!(
             operation_id = %operation.id,
             error = %error,
@@ -742,7 +750,7 @@ async fn hand_back_busy_key(
          locally; handing it back"
     );
     match store
-        .release_claimed_operation(ReleaseClaimedPublicOperation {
+        .release_claimed_operation_with_duration(ReleaseClaimedPublicOperation {
             claim_token,
             operation_id: operation.id,
             progress_message: "waiting for an earlier operation on the same sandbox".to_owned(),
@@ -754,20 +762,28 @@ async fn hand_back_busy_key(
         })
         .await
     {
-        Ok(ReleasedClaim::Superseded { delete_id }) => {
+        Ok((ReleasedClaim::Superseded { delete_id }, duration_ms)) => {
             // Not an execution, so counted as a cancel at enqueue is.
             pplx_space_public_operation_engine::metrics::operations::completed(
                 operation.api_product.as_str(),
                 operation.kind.as_str(),
                 OperationState::Canceled.as_str(),
             );
+            if let Some(duration_ms) = duration_ms {
+                pplx_space_public_operation_engine::metrics::operations::duration(
+                    operation.api_product.as_str(),
+                    operation.kind.as_str(),
+                    OperationState::Canceled.as_str(),
+                    duration_ms,
+                );
+            }
             tracing::info!(
                 operation_id = %operation.id,
                 delete_operation_id = %delete_id,
                 "public create canceled instead of handed back: a later delete supersedes it"
             );
         }
-        Ok(ReleasedClaim::Requeued | ReleasedClaim::Lost) => {}
+        Ok((ReleasedClaim::Requeued | ReleasedClaim::Lost, _)) => {}
         Err(error) => tracing::warn!(
             operation_id = %operation.id,
             error = %error,

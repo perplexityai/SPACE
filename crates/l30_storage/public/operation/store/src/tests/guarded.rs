@@ -473,3 +473,83 @@ async fn a_live_key_binding_is_not_taken_by_another_request() -> TestResult {
     assert!(record_row(pool, renewed).await?.is_some());
     Ok(())
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn terminal_writes_return_db_clock_duration_or_none_when_claim_lost() -> TestResult {
+    let db = pg_test_db().await?;
+    let pool = &db.pool;
+
+    let (completed, token, _) = claimed(pool, OperationKind::WakeSandbox).await?;
+    sqlx::query(sql!(
+        "UPDATE public_operations
+         SET created_at = NOW() - INTERVAL '30 seconds'
+         WHERE operation_id = $1"
+    ))
+    .bind(completed.as_uuid())
+    .execute(pool)
+    .await?;
+
+    assert!(
+        operations::complete_claimed_with_duration(
+            pool,
+            completed,
+            "wrong-token",
+            "done",
+            serde_json::json!({}),
+        )
+        .await?
+        .is_none()
+    );
+    let duration_ms = operations::complete_claimed_with_duration(
+        pool,
+        completed,
+        &token,
+        "done",
+        serde_json::json!({}),
+    )
+    .await?
+    .expect("matched claim returns duration");
+    assert!(duration_ms >= 30_000.0, "{duration_ms}");
+    assert!(
+        operations::complete_claimed_with_duration(
+            pool,
+            completed,
+            &token,
+            "done",
+            serde_json::json!({}),
+        )
+        .await?
+        .is_none()
+    );
+
+    let (failed, token, _) = claimed(pool, OperationKind::CreateSandbox).await?;
+    sqlx::query(sql!(
+        "UPDATE public_operations
+         SET created_at = NOW() - INTERVAL '30 seconds'
+         WHERE operation_id = $1"
+    ))
+    .bind(failed.as_uuid())
+    .execute(pool)
+    .await?;
+    let fail_duration_ms = operations::fail_claimed_with_duration(pool, failed, &token, terminal())
+        .await?
+        .expect("matched fail returns duration");
+    assert!(fail_duration_ms >= 30_000.0, "{fail_duration_ms}");
+
+    let (expired, token, _) = claimed(pool, OperationKind::CreateSandbox).await?;
+    sqlx::query(sql!(
+        "UPDATE public_operations
+         SET created_at = NOW() - INTERVAL '30 seconds'
+         WHERE operation_id = $1"
+    ))
+    .bind(expired.as_uuid())
+    .execute(pool)
+    .await?;
+    let expire_duration_ms =
+        operations::expire_claimed_with_duration(pool, expired, &token, terminal())
+            .await?
+            .expect("matched expire returns duration");
+    assert!(expire_duration_ms >= 30_000.0, "{expire_duration_ms}");
+
+    Ok(())
+}

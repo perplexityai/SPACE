@@ -1609,6 +1609,25 @@ higher backlog until its samples age out, so filter to the current leader
 where possible. Use the `total` gauges rather than summing the tagged ones
 for the same reason.
 
+## Public operations duration
+
+Every process that terminalizes a public operation (the cluster-controller
+dispatcher or an API process running an operation inline, plus expiry sweeps
+and enqueue-time cancellations) emits one sample to `operations.duration_ms`
+when the operation reaches a terminal state:
+
+| Metric | Tags | Value |
+| --- | --- | --- |
+| `operations.duration_ms` | `api_product`, `kind`, `state`, optional `executor` | End-to-end distribution in milliseconds from `created_at` to `completed_at` on the database clock, covering queue wait, retries, and execution |
+
+Because every executor emits samples for the operations it terminalizes,
+aggregate `operations.duration_ms` as a distribution (percentiles or count)
+across replicas rather than combining replicas with `max`. For Native
+`wake_sandbox` with `state:succeeded`, this measures time-to-ready. For Native
+`create_sandbox`, fresh creates wait for readiness before succeeding, while a
+retry that finds an existing row can record `state:succeeded` before readiness
+is confirmed.
+
 ## Environment placement shadow
 
 While `SPACE_ENVIRONMENT_PLACEMENT_GATE` is `shadow`, each substrate reports

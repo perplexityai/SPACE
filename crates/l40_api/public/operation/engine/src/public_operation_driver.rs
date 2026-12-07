@@ -417,8 +417,8 @@ where
         let mut report = TickReport::default();
         // The expiry undoes this claim's attempt, as the operation never ran.
         let attempts = (attempts - 1).max(0);
-        if store
-            .expire_claimed_operation(
+        if let Some(duration_ms) = store
+            .expire_claimed_operation_with_duration(
                 m1_expiry(operation_id, kind, attempts, max_age),
                 &claim_token,
             )
@@ -431,6 +431,12 @@ where
                 api_product_label,
                 kind.as_str(),
                 OperationState::Expired.as_str(),
+            );
+            crate::metrics::operations::duration(
+                api_product_label,
+                kind.as_str(),
+                OperationState::Expired.as_str(),
+                duration_ms,
             );
             tracing::warn!(
                 operation_id = %operation_id,
@@ -521,15 +527,15 @@ where
     // The outcome this claim recorded, or `None` if the claim was lost first.
     let recorded = match result.state {
         OperationState::Succeeded => {
-            let updated = store
-                .complete_claimed_operation(CompleteClaimedPublicOperation {
+            let duration_ms = store
+                .complete_claimed_operation_with_duration(CompleteClaimedPublicOperation {
                     claim_token,
                     operation_id,
                     progress_message: result.progress_message,
                     result_json: result.result_json.unwrap_or_else(|| serde_json::json!({})),
                 })
                 .await?;
-            if updated {
+            if let Some(duration_ms) = duration_ms {
                 report.succeeded += 1;
                 crate::metrics::operations::completed_by(
                     api_product_label,
@@ -537,8 +543,15 @@ where
                     OperationState::Succeeded.as_str(),
                     executor,
                 );
+                crate::metrics::operations::duration_by(
+                    api_product_label,
+                    kind.as_str(),
+                    OperationState::Succeeded.as_str(),
+                    executor,
+                    duration_ms,
+                );
             }
-            updated.then_some(ExecutionOutcome::Succeeded)
+            duration_ms.map(|_| ExecutionOutcome::Succeeded)
         }
         OperationState::Failed => {
             let terminal_error_code = result
@@ -548,8 +561,8 @@ where
             let span = tracing::Span::current();
             span.record("otel.status_code", "ERROR");
             span.record("otel.status_description", terminal_error_label.as_str());
-            let updated = store
-                .fail_claimed_operation(FailClaimedPublicOperation {
+            let duration_ms = store
+                .fail_claimed_operation_with_duration(FailClaimedPublicOperation {
                     claim_token,
                     operation_id,
                     progress_message: result.progress_message,
@@ -559,7 +572,7 @@ where
                         .unwrap_or_else(|| serde_json::json!({})),
                 })
                 .await?;
-            if updated {
+            if let Some(duration_ms) = duration_ms {
                 report.failed += 1;
                 crate::metrics::operations::failed(
                     api_product_label,
@@ -573,8 +586,15 @@ where
                     OperationState::Failed.as_str(),
                     executor,
                 );
+                crate::metrics::operations::duration_by(
+                    api_product_label,
+                    kind.as_str(),
+                    OperationState::Failed.as_str(),
+                    executor,
+                    duration_ms,
+                );
             }
-            updated.then_some(ExecutionOutcome::Failed)
+            duration_ms.map(|_| ExecutionOutcome::Failed)
         }
         // Executors only produce the known states; an `Other` here would be a
         // programming error, and releasing the claim is the safe reading.
@@ -653,8 +673,8 @@ where
                     }),
                     result.terminal_error_json,
                 );
-                let updated = store
-                    .fail_claimed_operation(FailClaimedPublicOperation {
+                let duration_ms = store
+                    .fail_claimed_operation_with_duration(FailClaimedPublicOperation {
                         claim_token,
                         operation_id,
                         progress_message: m1_deadline_message(max_age_seconds),
@@ -662,7 +682,7 @@ where
                         terminal_error_json,
                     })
                     .await?;
-                if updated {
+                if let Some(duration_ms) = duration_ms {
                     report.failed += 1;
                     crate::metrics::operations::failed(
                         api_product_label,
@@ -675,6 +695,13 @@ where
                         kind.as_str(),
                         OperationState::Failed.as_str(),
                         executor,
+                    );
+                    crate::metrics::operations::duration_by(
+                        api_product_label,
+                        kind.as_str(),
+                        OperationState::Failed.as_str(),
+                        executor,
+                        duration_ms,
                     );
                     crate::metrics::operations::deadline_exceeded(
                         api_product_label,
@@ -691,7 +718,7 @@ where
                         "public operation exceeded the M1 terminalization deadline"
                     );
                 }
-                updated.then_some(ExecutionOutcome::Failed)
+                duration_ms.map(|_| ExecutionOutcome::Failed)
             } else if deferral_exhausted_after.is_some()
                 || (!preserve_retry_budget
                     && retry_budget_exhausted(attempts, config.max_retry_attempts))
@@ -738,8 +765,8 @@ where
                          {progress_message}"
                     ),
                 };
-                let updated = store
-                    .fail_claimed_operation(FailClaimedPublicOperation {
+                let duration_ms = store
+                    .fail_claimed_operation_with_duration(FailClaimedPublicOperation {
                         claim_token,
                         operation_id,
                         progress_message,
@@ -747,7 +774,7 @@ where
                         terminal_error_json,
                     })
                     .await?;
-                if updated {
+                if let Some(duration_ms) = duration_ms {
                     if let Some(elapsed) = deferral_exhausted_after {
                         tracing::warn!(
                             operation_id = %operation_id,
@@ -771,8 +798,15 @@ where
                         OperationState::Failed.as_str(),
                         executor,
                     );
+                    crate::metrics::operations::duration_by(
+                        api_product_label,
+                        kind.as_str(),
+                        OperationState::Failed.as_str(),
+                        executor,
+                        duration_ms,
+                    );
                 }
-                updated.then_some(ExecutionOutcome::Failed)
+                duration_ms.map(|_| ExecutionOutcome::Failed)
             } else {
                 let retry_hint = result
                     .retry_after
@@ -784,8 +818,8 @@ where
                     }
                     None => retry_hint,
                 };
-                let released = store
-                    .release_claimed_operation(ReleaseClaimedPublicOperation {
+                let (released, duration_ms) = store
+                    .release_claimed_operation_with_duration(ReleaseClaimedPublicOperation {
                         claim_token,
                         operation_id,
                         progress_message,
@@ -823,6 +857,15 @@ where
                             OperationState::Canceled.as_str(),
                             executor,
                         );
+                        if let Some(duration_ms) = duration_ms {
+                            crate::metrics::operations::duration_by(
+                                api_product_label,
+                                kind.as_str(),
+                                OperationState::Canceled.as_str(),
+                                executor,
+                                duration_ms,
+                            );
+                        }
                         tracing::info!(
                             operation_id = %operation_id,
                             delete_operation_id = %delete_id,
@@ -905,6 +948,12 @@ pub async fn expire_overdue_queued_operations(
             ApiProduct::Native.as_str(),
             operation.kind.as_str(),
             OperationState::Expired.as_str(),
+        );
+        crate::metrics::operations::duration(
+            ApiProduct::Native.as_str(),
+            operation.kind.as_str(),
+            OperationState::Expired.as_str(),
+            operation.duration_ms,
         );
         tracing::warn!(
             operation_id = %operation.id,
