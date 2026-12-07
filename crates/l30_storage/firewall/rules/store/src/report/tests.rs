@@ -27,8 +27,8 @@ fn incomplete(
 /// canonical order, read back by the derived `Deserialize`. Catches a renamed
 /// field, tag or value, which a retained document would then compare as a
 /// conflict, a gap order other than host-wide first, then by slot, or an
-/// install error kept with a NUL, which jsonb refuses, or past its bound or
-/// cut inside a character.
+/// install error, a node's refusal's included, kept with a NUL, which jsonb
+/// refuses, or past its bound or cut inside a character.
 #[test]
 fn every_document_variant_is_written_as_frozen_and_reads_back() {
     let census = Census::Incomplete {
@@ -111,7 +111,24 @@ fn every_document_variant_is_written_as_frozen_and_reads_back() {
         })
     );
     let complete = Report::new(7, 12, revision, 1, Census::Complete, slots).unwrap();
-    for report in [report, complete] {
+    let error = format!("no\0s{}", "\u{20ac}".repeat(50));
+    let refused = Report::install_refused(7, 12, revision, 1, error).unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&refused.document).unwrap(),
+        json!({
+            "schema_version": 1,
+            "round": 7,
+            "assignment_generation": 12,
+            "revision_id": "00000000-0000-0000-0000-000000000000",
+            "manager_epoch": 1,
+            "census": "incomplete",
+            "census_gaps": [],
+            "extra_namespaces": 0,
+            "slots": [],
+            "install_refused": format!("nos{}", "\u{20ac}".repeat(41)),
+        })
+    );
+    for report in [report, complete, refused] {
         let read = serde_json::from_str::<ReportV1>(&report.document).unwrap();
         assert_eq!(serde_json::to_string(&read).unwrap(), report.document);
     }

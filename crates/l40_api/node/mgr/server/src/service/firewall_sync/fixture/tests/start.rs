@@ -332,6 +332,103 @@ async fn acceptance_is_ordered_against_a_start() {
     );
 }
 
+// Catches a ruleset nft refused, or whose trial couldn't tell, written or
+// applied to a slot; a refusal without nft's error, a question about it left
+// unanswered, or one about another generation answered; an untested one
+// answered as refused; or a launch that no longer runs on the ruleset the node
+// kept, as when a refused delivery leaves an unreadable record unread.
+#[tokio::test]
+async fn a_ruleset_that_does_not_hold_is_never_accepted() {
+    let mut bound = bind_all(None, Some(12)).await;
+    let (record, installs) = (std::fs::read(&bound.path).unwrap(), bound.host.installs());
+    make_unavailable(&bound.service.firewall_sync.clone().unwrap().assignments);
+    *bound.host.scratch_fault.lock().unwrap() = Some(Fault::Refuses);
+    let asked = SyncFirewallRulesRequest {
+        question: ask(7, 13),
+        ..delivery(13)
+    };
+    let observation = FirewallRulesObservation {
+        node_id: NODE.to_string(),
+        round: Some(7),
+        assignment_generation: Some(13),
+        revision_id: Uuid::from_u128(13).to_string(),
+        manager_epoch: Some(EPOCH),
+        extra_namespaces: Some(0),
+        install_refused: REFUSAL.into(),
+        ..FirewallRulesObservation::default()
+    };
+    let refused = SyncFirewallRulesResponse {
+        observation: Some(observation),
+        install_refused: REFUSAL.into(),
+        ..SyncFirewallRulesResponse::default()
+    };
+    assert_eq!(sync(&bound.service, asked).await.unwrap(), refused);
+    let elsewhere = SyncFirewallRulesRequest {
+        question: ask(8, 12),
+        ..delivery(14)
+    };
+    let elsewhere = sync(&bound.service, elsewhere).await.unwrap();
+    assert_eq!(elsewhere.install_refused, REFUSAL);
+    assert_eq!(elsewhere.observation, None, "{elsewhere:?}");
+    assert!(
+        elsewhere.unanswered.contains("not the refused 14"),
+        "{elsewhere:?}"
+    );
+    *bound.host.scratch_fault.lock().unwrap() = Some(Fault::Unlistable);
+    let untested = sync(&bound.service, delivery(13)).await.unwrap_err();
+    assert_eq!(untested.code(), Code::Unavailable, "{untested:?}");
+    assert!(
+        untested.message().contains("could not be tried"),
+        "{untested:?}"
+    );
+    let trials = [installed(13), installed(14), installed(13)];
+    assert_eq!(bound.host.trials(), trials);
+    assert_eq!(std::fs::read(&bound.path).unwrap(), record);
+    assert_eq!(bound.host.installs(), installs);
+
+    let lease = pooled(&bound.service).await;
+    let launched = launcher(&mut bound, &lease, acknowledged);
+    start(&bound.service, &lease, &bound.host.link(0))
+        .await
+        .unwrap();
+    assert_eq!(
+        *launched.lock().unwrap(),
+        [(Some(12), Some(installed(12)), true)]
+    );
+}
+
+// Catches a trial that holds the order, so a launch waits for it and is
+// refused as "an acceptance is still running", or a replay tried again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_launch_runs_during_a_trial() {
+    let mut bound = bind_all(None, Some(12)).await;
+    let lease = pooled(&bound.service).await;
+    let launched = launcher(&mut bound, &lease, acknowledged);
+    let (entered, release) = gate(&bound.host.tried);
+    let service = bound.service.clone();
+    let accepting = tokio::spawn(async move { sync(&service, delivery(13)).await });
+    bounded(entered).await.unwrap();
+    start(&bound.service, &lease, &bound.host.link(0))
+        .await
+        .unwrap();
+    assert_eq!(
+        *launched.lock().unwrap(),
+        [(Some(12), Some(installed(12)), true)]
+    );
+    release.send(()).unwrap();
+    let accepted = bounded(accepting).await.unwrap().unwrap();
+    assert_eq!(
+        accepted.acceptance(),
+        FirewallAssignmentAcceptance::Committed
+    );
+    let replayed = sync(&bound.service, delivery(13)).await.unwrap();
+    assert_eq!(
+        replayed.acceptance(),
+        FirewallAssignmentAcceptance::Replayed
+    );
+    assert_eq!(bound.host.trials(), [installed(13)]);
+}
+
 type Starting = tokio::task::JoinHandle<Result<(), Status>>;
 type Accepting = tokio::task::JoinHandle<Result<SyncFirewallRulesResponse, Status>>;
 

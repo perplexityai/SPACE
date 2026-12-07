@@ -45,6 +45,7 @@ fn complete(round: u64, generation: u64, slots: &[(Slot, Reason)]) -> FirewallRu
         census_gaps: Vec::new(),
         slots: (0..).zip(slots).map(slot).collect(),
         extra_namespaces: Some(0),
+        install_refused: String::new(),
     }
 }
 

@@ -289,6 +289,8 @@ pub(crate) enum Fault {
     Refuses,
 }
 
+/// No slot names this namespace kind.
+const SCRATCH: &str = "/proc/self/ns/user";
 /// What nft says when it refuses a submission.
 pub(crate) const REFUSAL: &str = "Error: Could not process rule: Operation not supported";
 
@@ -313,6 +315,12 @@ fn fire(slot: &Hook) {
 pub(crate) struct FakeHost {
     links: TempDir,
     pub(crate) fault: Mutex<Option<Fault>>,
+    /// The fault in the scratch namespace, in place of `fault`.
+    pub(crate) scratch_fault: Mutex<Option<Fault>>,
+    /// Each table a trial submitted, kept apart from the slots' records.
+    trials: Mutex<Vec<Vec<Value>>>,
+    /// Fired once, after the next trial's install.
+    pub(crate) tried: Hook,
     pub(crate) tables: Mutex<HashMap<NamespaceIdentity, Vec<Value>>>,
     /// Each install's namespace and the table it submitted.
     installs: Mutex<Vec<(NamespaceIdentity, Vec<Value>)>>,
@@ -331,6 +339,9 @@ impl FakeHost {
         Arc::new(Self {
             links: tempfile::tempdir().unwrap(),
             fault: Mutex::new(fault),
+            scratch_fault: Mutex::default(),
+            trials: Mutex::default(),
+            tried: Mutex::default(),
             tables: Mutex::default(),
             installs: Mutex::default(),
             calls: Mutex::default(),
@@ -371,25 +382,46 @@ impl FakeHost {
         calls.iter().map(|(_, command)| command.clone()).collect()
     }
 
+    /// The namespace every trial runs in, which no slot names.
+    fn scratch() -> NamespaceIdentity {
+        identity(std::fs::metadata(SCRATCH)).unwrap()
+    }
+
+    pub(crate) fn trials(&self) -> Vec<Vec<Value>> {
+        self.trials.lock().unwrap().clone()
+    }
+
     /// nft's reply, or None once it timed out.
     pub(crate) fn reply(&self, netns: &File, args: &[&str], stdin: &[u8]) -> Option<Output> {
         let namespace = identity(netns.metadata()).unwrap();
+        let scratch = namespace == Self::scratch();
+        let fault = match scratch {
+            true => *self.scratch_fault.lock().unwrap(),
+            false => *self.fault.lock().unwrap(),
+        };
         let command = args.join(" ");
-        let fault = *self.fault.lock().unwrap();
-        self.calls
-            .lock()
-            .unwrap()
-            .push((namespace, command.clone()));
+        if !scratch {
+            let mut calls = self.calls.lock().unwrap();
+            calls.push((namespace, command.clone()));
+        }
         if command == SUBMIT {
             let table = added(stdin);
-            self.installs
-                .lock()
-                .unwrap()
-                .push((namespace, table.clone()));
+            match scratch {
+                true => self.trials.lock().unwrap().push(table.clone()),
+                false => self
+                    .installs
+                    .lock()
+                    .unwrap()
+                    .push((namespace, table.clone())),
+            }
             if !matches!(fault, Some(Fault::Drops | Fault::Refuses)) {
                 self.tables.lock().unwrap().insert(namespace, table);
             }
-            fire(&self.installed);
+            fire(if scratch {
+                &self.tried
+            } else {
+                &self.installed
+            });
             return match fault {
                 Some(Fault::Rejects) => Some(output(1, Vec::new())),
                 Some(Fault::Refuses) => Some(Output {
@@ -454,6 +486,16 @@ impl SlotHost for FakeHost {
 
     fn observed(&self) {
         fire(&self.observed);
+    }
+
+    /// Fresh each time, as a new namespace is.
+    fn scratch_namespace(&self) -> io::Result<File> {
+        let mut tables = self
+            .tables
+            .lock()
+            .map_err(|_| io::Error::other("poisoned"))?;
+        tables.remove(&Self::scratch());
+        File::open(SCRATCH)
     }
 }
 

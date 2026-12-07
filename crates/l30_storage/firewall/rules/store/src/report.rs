@@ -33,8 +33,9 @@ const MAX_INSTALL_ERROR_BYTES: usize = 128;
 const MAX_EXTRA_NAMESPACES: u64 = 64 * MAX_REPORT_SLOTS as u64;
 /// The accepted document's only schema version. Any change to an existing
 /// document's form needs a new one: a retained document would otherwise compare
-/// as a conflict. A new value leaves every existing document as it was. No
-/// caller stores a report yet, so version 1 may still change until one does.
+/// as a conflict. A new value, or a new key omitted when unset, leaves every
+/// existing document as it was. No caller stores a report yet, so version 1
+/// may still change until one does.
 const DOCUMENT_VERSION: u64 = 1;
 
 /// Why a report isn't well formed.
@@ -175,6 +176,11 @@ pub(crate) struct ReportV1 {
     pub(crate) census_gaps: Vec<CensusGap>,
     pub(crate) extra_namespaces: u64,
     pub(crate) slots: Vec<SlotV1>,
+    /// nft's error when the worker refused the generation before accepting
+    /// it; the census is then incomplete with nothing listed. Omitted
+    /// otherwise, so every other document reads as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) install_refused: Option<String>,
 }
 
 impl ReportV1 {
@@ -289,18 +295,13 @@ impl Report {
         }
         for slot in &mut slots {
             stored("slot_generation", slot.slot_generation)?;
-            // Cut, not refused, so a sender with a longer bound still reports; jsonb
-            // refuses a NUL.
             if let SlotOutcome::Failed(Failure::InstallRefused { error }) = &mut slot.outcome {
-                error.retain(|c| c != '\0');
-                error.truncate(error.floor_char_boundary(MAX_INSTALL_ERROR_BYTES));
+                cut(error);
             }
         }
-        let (stored_round, stored_generation, stored_epoch) = (
-            stored("round", round)?,
-            stored("assignment_generation", assignment_generation)?,
-            stored("manager_epoch", manager_epoch)?,
-        );
+        stored("round", round)?;
+        stored("assignment_generation", assignment_generation)?;
+        stored("manager_epoch", manager_epoch)?;
         let (census, census_gaps, extra_namespaces) = match census {
             Census::Complete => (CensusV1::Complete, Vec::new(), 0),
             Census::Incomplete {
@@ -353,21 +354,67 @@ impl Report {
             census_gaps,
             extra_namespaces,
             slots: slots.into_iter().map(SlotV1::from).collect(),
+            install_refused: None,
         };
+        Ok(Self::of(document, revision_id))
+    }
+
+    /// The worker's answer that it refused the generation's ruleset before
+    /// accepting it, with nft's `error`.
+    pub fn install_refused(
+        round: u64,
+        assignment_generation: u64,
+        revision_id: RevisionId,
+        manager_epoch: u64,
+        mut error: String,
+    ) -> Result<Self, InvalidReport> {
+        stored("round", round)?;
+        stored("assignment_generation", assignment_generation)?;
+        stored("manager_epoch", manager_epoch)?;
+        cut(&mut error);
+        let document = ReportV1 {
+            schema_version: DOCUMENT_VERSION,
+            round,
+            assignment_generation,
+            revision_id: revision_id.0,
+            manager_epoch,
+            census: CensusV1::Incomplete,
+            census_gaps: Vec::new(),
+            extra_namespaces: 0,
+            slots: Vec::new(),
+            install_refused: Some(error),
+        };
+        Ok(Self::of(document, revision_id))
+    }
+
+    /// Its integers were checked by [`stored`].
+    fn of(document: ReportV1, revision_id: RevisionId) -> Self {
+        let (round, assignment_generation, manager_epoch) = (
+            document.round.cast_signed(),
+            document.assignment_generation.cast_signed(),
+            document.manager_epoch.cast_signed(),
+        );
         let document = match serde_json::to_string(&document) {
             Ok(text) => text,
             // Every map key is a string and no type here returns an error, so
             // writing to a String cannot fail.
             Err(error) => unreachable!("report serialization failed: {error}"),
         };
-        Ok(Self {
-            round: stored_round,
-            assignment_generation: stored_generation,
+        Self {
+            round,
+            assignment_generation,
             revision_id,
-            manager_epoch: stored_epoch,
+            manager_epoch,
             document,
-        })
+        }
     }
+}
+
+/// Cut, not refused, so a sender with a longer bound still reports; jsonb
+/// refuses a NUL.
+fn cut(error: &mut String) {
+    error.retain(|c| c != '\0');
+    error.truncate(error.floor_char_boundary(MAX_INSTALL_ERROR_BYTES));
 }
 
 /// Every stored integer is a `BIGINT`.

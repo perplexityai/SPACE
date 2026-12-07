@@ -1557,11 +1557,13 @@ message FirewallRulesPendingRound {
 }
 
 // A worker's observation, answering one round. Every field but a slot's
-// `error` is required: an unset field is malformed, never 0. Integers above
-// 2^63-1 are malformed.
-// node-ctl copies these from space.node.v1.FirewallRulesObservation field by
-// field, so add a field to both and require it here: an older node-ctl that
-// drops it then fails closed instead of sending a more favorable report.
+// `error` and `install_refused` is required, except that a refusal leaves
+// `census` UNSPECIFIED: an unset field is malformed, never 0. Integers above
+// 2^63-1 are malformed. node-ctl copies these from
+// space.node.v1.FirewallRulesObservation field by field, so add a field to
+// both and require it here, or, like `install_refused`, make dropping it
+// malformed: an older node-ctl that drops it then fails closed instead of
+// sending a more favorable report.
 message ReportFirewallRulesRequest {
   // The canonical node ID FetchFirewallRules returned.
   string node_id = 1;
@@ -1587,6 +1589,10 @@ message ReportFirewallRulesRequest {
   // How many managed namespaces no slot accounts for, at most 1048576. Only
   // an older node-manager sends more than 0.
   optional uint64 extra_namespaces = 9;
+  // Set when the worker refused the generation's ruleset before accepting
+  // it: nft's error, of which at most 128 bytes are kept. `census` is then
+  // UNSPECIFIED, with no gaps or slots and `extra_namespaces` 0.
+  string install_refused = 10;
 }
 
 message ReportFirewallRulesResponse {
