@@ -166,6 +166,79 @@ pub fn execution(
     );
 }
 
+/// How long an operation took end-to-end from creation (`created_at`) to
+/// reaching a terminal state (`completed_at`), measured by the database clock.
+///
+/// Emitted once per terminalized operation alongside [`completed_by`], with an
+/// optional `template_name` tag for `create_sandbox` operations.
+pub fn duration_by(
+    api_product: &str,
+    kind: &str,
+    state: &str,
+    executor: OperationExecutor,
+    template_name: Option<&str>,
+    duration_ms: f64,
+) {
+    if let Some(template_name) = template_name {
+        distribution(
+            "operations.duration_ms",
+            duration_ms,
+            &[
+                tag("api_product", api_product),
+                tag("kind", kind),
+                tag("state", state),
+                tag("executor", executor),
+                tag("template_name", template_name),
+            ],
+        );
+    } else {
+        distribution(
+            "operations.duration_ms",
+            duration_ms,
+            &[
+                tag("api_product", api_product),
+                tag("kind", kind),
+                tag("state", state),
+                tag("executor", executor),
+            ],
+        );
+    }
+}
+
+/// [`duration_by`] without an `executor` tag, for operations terminalized
+/// without an executor (such as queued expiry sweeps, expiry at first claim,
+/// or enqueue-time cancellation).
+pub fn duration(
+    api_product: &str,
+    kind: &str,
+    state: &str,
+    template_name: Option<&str>,
+    duration_ms: f64,
+) {
+    if let Some(template_name) = template_name {
+        distribution(
+            "operations.duration_ms",
+            duration_ms,
+            &[
+                tag("api_product", api_product),
+                tag("kind", kind),
+                tag("state", state),
+                tag("template_name", template_name),
+            ],
+        );
+    } else {
+        distribution(
+            "operations.duration_ms",
+            duration_ms,
+            &[
+                tag("api_product", api_product),
+                tag("kind", kind),
+                tag("state", state),
+            ],
+        );
+    }
+}
+
 /// Whether a dispatcher claim is an operation's first attempt or a retry after
 /// a requeue.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

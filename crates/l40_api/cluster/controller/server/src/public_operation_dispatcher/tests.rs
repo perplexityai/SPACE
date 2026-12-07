@@ -1304,6 +1304,104 @@ async fn claim_records_how_long_the_operation_waited_in_the_queue() -> TestResul
     Ok(())
 }
 
+#[tokio::test]
+async fn completion_records_end_to_end_duration_ms() -> TestResult {
+    let Some(db) = pplx_space_db_test_fixtures::try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let org_id = seed_org(&db.pool).await?;
+    let store = PublicOperationStore::new(db.pool.clone());
+    let operation_id = create_queued_operation(
+        &store,
+        OrgId::from_uuid(org_id),
+        ApiProduct::Native,
+        OperationKind::WakeSandbox,
+        "sbx_duration_wake",
+    )
+    .await?;
+    aged::operation_requested_and_due_30_seconds_ago(&db.pool, operation_id).await?;
+
+    let values = pplx_space_metrics_emit::test_capture::capture_values_guard();
+    tick(&single_claim_config(), &store, &AlwaysSuccessExecutor).await?;
+    let duration = values
+        .finish()
+        .into_iter()
+        .find(|metric| metric.name == "operations.duration_ms")
+        .expect("end-to-end duration is recorded");
+
+    assert_eq!(
+        duration.tags,
+        [
+            "api_product:native",
+            "kind:wake_sandbox",
+            "state:succeeded",
+            "executor:dispatcher",
+        ]
+    );
+    assert!(duration.value >= 30_000.0, "{}", duration.value);
+    Ok(())
+}
+
+#[tokio::test]
+async fn create_sandbox_duration_includes_template_name() -> TestResult {
+    let Some(db) = pplx_space_db_test_fixtures::try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let org_id = seed_org(&db.pool).await?;
+    let store = PublicOperationStore::new(db.pool.clone());
+    let created = store
+        .create_operation(
+            pplx_space_public_operation_engine::public_operations::CreatePublicOperation {
+                org_id: OrgId::from_uuid(org_id),
+                actor_user_id: None,
+                api_product: ApiProduct::Native,
+                kind: OperationKind::CreateSandbox,
+                target_type: Some(OperationTargetType::Sandbox),
+                target_id: Some("sbx_duration_create"),
+                payload_json: serde_json::json!({
+                    "request": {
+                        "template": "asi-prod:latest",
+                    }
+                }),
+                idempotency: None,
+                traceparent: None,
+            },
+        )
+        .await?;
+    assert!(matches!(
+        created,
+        pplx_space_public_operation_engine::public_operations::CreatePublicOperationResult::Created(_)
+    ));
+
+    let executor = FixedExecutor {
+        supported_kinds: &[OperationKind::CreateSandbox],
+        state: OperationState::Succeeded,
+        requeue_reason: PublicOperationRequeueReason::TransientFailure,
+        progress_message: "sandbox is ready",
+        claim_token: Arc::new(Mutex::new(None)),
+    };
+    let values = pplx_space_metrics_emit::test_capture::capture_values_guard();
+    tick(&single_claim_config(), &store, &executor).await?;
+    let duration = values
+        .finish()
+        .into_iter()
+        .find(|metric| metric.name == "operations.duration_ms")
+        .expect("end-to-end duration is recorded");
+
+    assert_eq!(
+        duration.tags,
+        [
+            "api_product:native",
+            "kind:create_sandbox",
+            "state:succeeded",
+            "executor:dispatcher",
+            "template_name:asi-prod",
+        ]
+    );
+    assert!(duration.value >= 0.0, "{}", duration.value);
+    Ok(())
+}
+
 async fn backdate_operations(pool: &PgPool, operation_ids: &[OperationId]) -> TestResult {
     aged::operations_created_1801_seconds_ago(pool, operation_ids).await?;
     Ok(())

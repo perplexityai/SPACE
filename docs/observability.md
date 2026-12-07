@@ -1591,6 +1591,7 @@ that are queued or running every 15 seconds and emits:
 | `operations.backlog.running` | `api_product`, `kind` | Operations claimed by the dispatcher or an API process |
 | `operations.backlog.oldest_queued_age_seconds` | `api_product`, `kind` | How long ago the oldest queued one was requested; 0 when none is queued |
 | `operations.backlog.total.queued`, `operations.backlog.total.running`, `operations.backlog.total.oldest_queued_age_seconds` | none | The same over every product and kind |
+| `operations.duration_ms` | `api_product`, `kind`, `state`, optional `executor`, optional `template_name` (`create_sandbox`) | End-to-end distribution in milliseconds from `created_at` to `completed_at` on the database clock, emitted once on terminalization; for Native `create_sandbox` and `wake_sandbox` with `state:succeeded`, this measures time-to-ready across queue wait, retries, and execution |
 
 The age is `NOW() - requested_at` on the database clock, so an operation
 requeued for a retry keeps the age of its first request. Every known

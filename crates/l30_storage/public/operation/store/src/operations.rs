@@ -964,11 +964,11 @@ pub async fn cancel_superseded_create<C>(
     progress_message: &str,
     code: &str,
     error: serde_json::Value,
-) -> Result<(), DbError>
+) -> Result<Option<f64>, DbError>
 where
     for<'a> &'a mut C: Executor<'a>,
 {
-    sqlx::query(sql!(
+    let duration_ms = sqlx::query_scalar::<_, f64>(sql!(
         "UPDATE public_operations
          SET state = $2,
              claim_token = '',
@@ -978,16 +978,17 @@ where
              terminal_error_json = $5,
              payload_json = payload_json #- '{federated_create,service_grant_base64}'::text[],
              updated_at = NOW()
-         WHERE operation_id = $1"
+         WHERE operation_id = $1
+         RETURNING GREATEST(EXTRACT(EPOCH FROM (completed_at - created_at)) * 1000, 0)::DOUBLE PRECISION"
     ))
     .bind(create_id.as_uuid())
     .bind(OperationState::Canceled.as_str())
     .bind(progress_message)
     .bind(code)
     .bind(Json(error))
-    .execute(tx.into_sqlx())
+    .fetch_optional(tx.into_sqlx())
     .await?;
-    Ok(())
+    Ok(duration_ms)
 }
 
 /// One expiry for [`expire_each`]: the operations, and for each, at the
@@ -1325,7 +1326,28 @@ pub async fn complete_claimed(
     progress_message: &str,
     result_json: serde_json::Value,
 ) -> Result<bool, DbError> {
-    let updated = sqlx::query_scalar::<_, Uuid>(sql!(
+    Ok(complete_claimed_with_duration(
+        executor,
+        operation_id,
+        claim_token,
+        progress_message,
+        result_json,
+    )
+    .await?
+    .is_some())
+}
+
+/// Like [`complete_claimed`], returning the end-to-end duration in milliseconds
+/// from `created_at` to `completed_at` by the database clock, or `None` if the
+/// claim was lost.
+pub async fn complete_claimed_with_duration(
+    executor: impl Executor<'_>,
+    operation_id: OperationId,
+    claim_token: &str,
+    progress_message: &str,
+    result_json: serde_json::Value,
+) -> Result<Option<f64>, DbError> {
+    let duration_ms = sqlx::query_scalar::<_, f64>(sql!(
         "UPDATE public_operations
          SET state = $3,
              claim_token = '',
@@ -1339,7 +1361,7 @@ pub async fn complete_claimed(
          WHERE operation_id = $1
            AND claim_token = $2
            AND state = $6
-         RETURNING operation_id"
+         RETURNING GREATEST(EXTRACT(EPOCH FROM (completed_at - created_at)) * 1000, 0)::DOUBLE PRECISION"
     ))
     .bind(operation_id.as_uuid())
     .bind(claim_token)
@@ -1349,7 +1371,7 @@ pub async fn complete_claimed(
     .bind(OperationState::Running.as_str())
     .fetch_optional(executor.into_sqlx())
     .await?;
-    Ok(updated.is_some())
+    Ok(duration_ms)
 }
 
 /// A terminal error, as [`fail_claimed`] and [`expire_claimed`] record it.
@@ -1369,7 +1391,23 @@ pub async fn fail_claimed(
     claim_token: &str,
     terminal: TerminalError<'_>,
 ) -> Result<bool, DbError> {
-    let updated = sqlx::query_scalar::<_, Uuid>(sql!(
+    Ok(
+        fail_claimed_with_duration(executor, operation_id, claim_token, terminal)
+            .await?
+            .is_some(),
+    )
+}
+
+/// Like [`fail_claimed`], returning the end-to-end duration in milliseconds
+/// from `created_at` to `completed_at` by the database clock, or `None` if the
+/// claim was lost.
+pub async fn fail_claimed_with_duration(
+    executor: impl Executor<'_>,
+    operation_id: OperationId,
+    claim_token: &str,
+    terminal: TerminalError<'_>,
+) -> Result<Option<f64>, DbError> {
+    let duration_ms = sqlx::query_scalar::<_, f64>(sql!(
         "UPDATE public_operations
          SET state = $3,
              claim_token = '',
@@ -1384,7 +1422,7 @@ pub async fn fail_claimed(
          WHERE operation_id = $1
            AND claim_token = $2
            AND state = $7
-         RETURNING operation_id"
+         RETURNING GREATEST(EXTRACT(EPOCH FROM (completed_at - created_at)) * 1000, 0)::DOUBLE PRECISION"
     ))
     .bind(operation_id.as_uuid())
     .bind(claim_token)
@@ -1395,7 +1433,7 @@ pub async fn fail_claimed(
     .bind(OperationState::Running.as_str())
     .fetch_optional(executor.into_sqlx())
     .await?;
-    Ok(updated.is_some())
+    Ok(duration_ms)
 }
 
 /// Record `operation_id`, running under `claim_token`, expired with
@@ -1408,7 +1446,23 @@ pub async fn expire_claimed(
     claim_token: &str,
     terminal: TerminalError<'_>,
 ) -> Result<bool, DbError> {
-    let updated = sqlx::query_scalar::<_, Uuid>(sql!(
+    Ok(
+        expire_claimed_with_duration(executor, operation_id, claim_token, terminal)
+            .await?
+            .is_some(),
+    )
+}
+
+/// Like [`expire_claimed`], returning the end-to-end duration in milliseconds
+/// from `created_at` to `completed_at` by the database clock, or `None` if the
+/// claim was lost.
+pub async fn expire_claimed_with_duration(
+    executor: impl Executor<'_>,
+    operation_id: OperationId,
+    claim_token: &str,
+    terminal: TerminalError<'_>,
+) -> Result<Option<f64>, DbError> {
+    let duration_ms = sqlx::query_scalar::<_, f64>(sql!(
         "UPDATE public_operations
          SET state = $3,
              claim_token = '',
@@ -1425,7 +1479,7 @@ pub async fn expire_claimed(
          WHERE operation_id = $1
            AND claim_token = $2
            AND state = $7
-         RETURNING operation_id"
+         RETURNING GREATEST(EXTRACT(EPOCH FROM (completed_at - created_at)) * 1000, 0)::DOUBLE PRECISION"
     ))
     .bind(operation_id.as_uuid())
     .bind(claim_token)
@@ -1436,7 +1490,7 @@ pub async fn expire_claimed(
     .bind(OperationState::Running.as_str())
     .fetch_optional(executor.into_sqlx())
     .await?;
-    Ok(updated.is_some())
+    Ok(duration_ms)
 }
 
 /// A queued operation [`lock_overdue_queued`] found.
@@ -1446,6 +1500,8 @@ pub struct OverdueQueuedRow {
     pub kind: String,
     pub attempts: i32,
     pub progress_message: String,
+    pub duration_ms: f64,
+    pub raw_template: Option<String>,
 }
 
 /// Up to `limit` of the oldest queued, unclaimed, never-started
@@ -1464,7 +1520,12 @@ where
     for<'a> &'a mut C: Executor<'a>,
 {
     Ok(sqlx::query_as::<_, OverdueQueuedRow>(sql!(
-        "SELECT operation_id, kind, attempts, progress_message
+        "SELECT operation_id,
+                kind,
+                attempts,
+                progress_message,
+                GREATEST(EXTRACT(EPOCH FROM (NOW() - created_at)) * 1000, 0)::DOUBLE PRECISION AS duration_ms,
+                payload_json -> 'request' ->> 'template' AS raw_template
          FROM public_operations
          WHERE state = $1
            AND claim_token = ''
