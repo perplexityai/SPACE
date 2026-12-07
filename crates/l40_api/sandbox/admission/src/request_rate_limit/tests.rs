@@ -24,19 +24,27 @@ fn slow_limit(route: &str) -> RateLimit {
     }
 }
 
-/// A limiter over a test Redis in its own scope with every bucket emptied
-/// first, or `None` when no test Redis is available.
+fn limits(default_rps: f64, endpoints: Vec<RateLimit>) -> RateLimits {
+    RateLimits {
+        default_rps,
+        endpoints,
+    }
+}
+
+/// A limiter over a test Redis in its own scope with the buckets of
+/// `routes` emptied first, or `None` when no test Redis is available.
 async fn limiter(
     mode: RateLimitMode,
     scope: &str,
-    limits: Vec<RateLimit>,
+    limits: RateLimits,
+    routes: &[&str],
 ) -> TestResult<Option<(Option<ContainerAsync<Redis>>, RequestRateLimiter)>> {
     let Some((node, url)) = try_redis_url().await? else {
         return Ok(None);
     };
     let bucket = RequestRateBucket::from_url(&url)?;
-    for limit in &limits {
-        bucket.clear(&request_rate_key(scope, &limit.route)).await?;
+    for route in routes {
+        bucket.clear(&request_rate_key(scope, route)).await?;
     }
     Ok(Some((
         node,
@@ -49,29 +57,43 @@ fn route(route: &str) -> RateLimitRequest<'_> {
 }
 
 #[test]
-fn limits_are_one_number_per_resource_name() {
-    let limits = parse_limits(
-        r#"{"POST /v2/sandboxes/{sandboxID}/connect": 400,
+fn limits_are_one_number_per_resource_name_and_a_default() {
+    let parsed = parse_limits(
+        r#"{"default": 50,
+            "POST /v2/sandboxes/{sandboxID}/connect": 400,
             "post_/sandboxes/_sandboxid_/resume": 0.5}"#,
     )
     .expect("valid limits");
     assert_eq!(
-        limits,
-        vec![
-            RateLimit {
-                route: RESUME.to_string(),
-                rps: 0.5,
-            },
-            RateLimit {
-                route: CONNECT.to_string(),
-                rps: 400.0,
-            },
-        ]
+        parsed,
+        limits(
+            50.0,
+            vec![
+                RateLimit {
+                    route: RESUME.to_string(),
+                    rps: 0.5,
+                },
+                RateLimit {
+                    route: CONNECT.to_string(),
+                    rps: 400.0,
+                },
+            ]
+        )
     );
     // One second of the limit, and at least one token.
-    assert_eq!(limits[1].burst(), 400.0);
-    assert_eq!(limits[0].burst(), 1.0);
-    assert_eq!(parse_limits("  "), Ok(Vec::new()));
+    assert_eq!(burst(400.0), 400.0);
+    assert_eq!(burst(0.5), 1.0);
+}
+
+#[test]
+fn an_unset_default_is_the_built_in_one() {
+    for raw in ["", "  ", "{}"] {
+        assert_eq!(parse_limits(raw), Ok(RateLimits::default()), "{raw:?}");
+    }
+    assert_eq!(
+        parse_limits(r#"{"post_/v1/sandboxes": 5}"#).map(|limits| limits.default_rps),
+        Ok(DEFAULT_RPS)
+    );
 }
 
 #[test]
@@ -100,6 +122,8 @@ fn invalid_limits_are_refused() {
     for raw in [
         "not json",
         r#"{"post_/v1/sandboxes": 0}"#,
+        r#"{"default": 0}"#,
+        r#"{"default": -5}"#,
         r#"{"post_/v1/sandboxes": -1}"#,
         r#"{"post_/v1/sandboxes": "10"}"#,
         r#"{"post_/v1/sandboxes": {"rps": 10}}"#,
@@ -124,21 +148,16 @@ fn the_mode_defaults_to_observe() {
 }
 
 #[tokio::test]
-async fn no_limits_or_no_redis_admit_everything() {
+async fn off_or_no_redis_admit_everything() {
     for config in [
         RequestRateLimitConfig {
             mode: RateLimitMode::Enforce,
-            limits: Vec::new(),
-            redis_url: Some("redis://127.0.0.1:1".to_string()),
-        },
-        RequestRateLimitConfig {
-            mode: RateLimitMode::Enforce,
-            limits: vec![slow_limit(CONNECT)],
+            limits: limits(0.001, vec![slow_limit(CONNECT)]),
             redis_url: None,
         },
         RequestRateLimitConfig {
             mode: RateLimitMode::Off,
-            limits: vec![slow_limit(CONNECT)],
+            limits: limits(0.001, vec![slow_limit(CONNECT)]),
             redis_url: Some("redis://127.0.0.1:1".to_string()),
         },
     ] {
@@ -154,8 +173,11 @@ async fn no_limits_or_no_redis_admit_everything() {
 async fn an_unreachable_redis_fails_open() -> TestResult {
     // Nothing listens on port 1, so every take errors.
     let bucket = RequestRateBucket::from_url("redis://127.0.0.1:1")?;
-    let limiter =
-        RequestRateLimiter::with_bucket(RateLimitMode::Enforce, vec![slow_limit(CONNECT)], bucket);
+    let limiter = RequestRateLimiter::with_bucket(
+        RateLimitMode::Enforce,
+        limits(0.001, vec![slow_limit(CONNECT)]),
+        bucket,
+    );
     for _ in 0..3 {
         assert_eq!(limiter.check(&route(CONNECT)).await, Ok(()));
     }
@@ -163,11 +185,12 @@ async fn an_unreachable_redis_fails_open() -> TestResult {
 }
 
 #[tokio::test]
-async fn each_endpoint_has_its_own_bucket_and_unlisted_ones_are_unlimited() -> TestResult {
+async fn each_endpoint_has_its_own_bucket() -> TestResult {
     let Some((_redis, limiter)) = limiter(
         RateLimitMode::Enforce,
         &unique("enforced"),
-        vec![slow_limit(CONNECT), slow_limit(RESUME)],
+        limits(1000.0, vec![slow_limit(CONNECT), slow_limit(RESUME)]),
+        &[CONNECT, RESUME, CREATE],
     )
     .await?
     else {
@@ -188,7 +211,7 @@ async fn each_endpoint_has_its_own_bucket_and_unlisted_ones_are_unlimited() -> T
     );
     assert_eq!(limiter.check(&route(RESUME)).await, Ok(()));
     assert!(limiter.check(&route(RESUME)).await.is_err());
-    // An endpoint not listed is never limited.
+    // An endpoint not listed has the default's own bucket.
     for _ in 0..5 {
         assert_eq!(limiter.check(&route(CREATE)).await, Ok(()));
     }
@@ -200,7 +223,8 @@ async fn observe_mode_charges_but_admits() -> TestResult {
     let Some((_redis, limiter)) = limiter(
         RateLimitMode::Observe,
         &unique("observed"),
-        vec![slow_limit("post_/v1/sandboxes")],
+        limits(1000.0, vec![slow_limit("post_/v1/sandboxes")]),
+        &["post_/v1/sandboxes"],
     )
     .await?
     else {
@@ -210,8 +234,6 @@ async fn observe_mode_charges_but_admits() -> TestResult {
     for _ in 0..4 {
         assert_eq!(limiter.check(&route("post_/v1/sandboxes")).await, Ok(()));
     }
-    // An unlisted endpoint emits nothing.
-    assert_eq!(limiter.check(&route(CREATE)).await, Ok(()));
     let captured = capture.finish();
     let decisions = captured
         .iter()
@@ -235,5 +257,36 @@ async fn observe_mode_charges_but_admits() -> TestResult {
         })
         .collect::<Vec<_>>();
     assert_eq!(decisions, ["admitted", "rejected", "rejected", "rejected"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_unlisted_endpoint_gets_the_default_in_its_own_bucket() -> TestResult {
+    let unmatched = "unmatched";
+    let Some((_redis, limiter)) = limiter(
+        RateLimitMode::Enforce,
+        &unique("default"),
+        limits(
+            0.001,
+            vec![RateLimit {
+                route: CONNECT.to_string(),
+                rps: 1000.0,
+            }],
+        ),
+        &[CONNECT, CREATE, unmatched],
+    )
+    .await?
+    else {
+        return Ok(());
+    };
+    // Each unlisted endpoint has one default token of its own.
+    for unlisted in [CREATE, unmatched] {
+        assert_eq!(limiter.check(&route(unlisted)).await, Ok(()), "{unlisted}");
+        assert!(limiter.check(&route(unlisted)).await.is_err(), "{unlisted}");
+    }
+    // A listed endpoint keeps its own limit.
+    for _ in 0..5 {
+        assert_eq!(limiter.check(&route(CONNECT)).await, Ok(()));
+    }
     Ok(())
 }
