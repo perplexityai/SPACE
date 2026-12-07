@@ -1591,7 +1591,6 @@ that are queued or running every 15 seconds and emits:
 | `operations.backlog.running` | `api_product`, `kind` | Operations claimed by the dispatcher or an API process |
 | `operations.backlog.oldest_queued_age_seconds` | `api_product`, `kind` | How long ago the oldest queued one was requested; 0 when none is queued |
 | `operations.backlog.total.queued`, `operations.backlog.total.running`, `operations.backlog.total.oldest_queued_age_seconds` | none | The same over every product and kind |
-| `operations.duration_ms` | `api_product`, `kind`, `state`, optional `executor`, optional `template_name` (`create_sandbox`) | End-to-end distribution in milliseconds from `created_at` to `completed_at` on the database clock, emitted once on terminalization; for Native `create_sandbox` and `wake_sandbox` with `state:succeeded`, this measures time-to-ready across queue wait, retries, and execution |
 
 The age is `NOW() - requested_at` on the database clock, so an operation
 requeued for a retry keeps the age of its first request. Every known
@@ -1609,6 +1608,25 @@ window containing both the old and new leader can retain the old leader's
 higher backlog until its samples age out, so filter to the current leader
 where possible. Use the `total` gauges rather than summing the tagged ones
 for the same reason.
+
+## Public operations duration
+
+Every process that terminalizes a public operation (the cluster-controller
+dispatcher or an API process running an operation inline, plus expiry sweeps
+and enqueue-time cancellations) emits one sample to `operations.duration_ms`
+when the operation reaches a terminal state:
+
+| Metric | Tags | Value |
+| --- | --- | --- |
+| `operations.duration_ms` | `api_product`, `kind`, `state`, optional `executor` | End-to-end distribution in milliseconds from `created_at` to `completed_at` on the database clock, covering queue wait, retries, and execution |
+
+Because every executor emits samples for the operations it terminalizes,
+aggregate `operations.duration_ms` as a distribution (percentiles or count)
+across replicas rather than combining replicas with `max`. For Native
+`wake_sandbox` with `state:succeeded`, this measures time-to-ready. For Native
+`create_sandbox`, fresh creates wait for readiness before succeeding, while a
+retry that finds an existing row can record `state:succeeded` before readiness
+is confirmed.
 
 ## Environment placement shadow
 

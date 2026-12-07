@@ -1859,18 +1859,6 @@ impl ClaimedPublicOperation {
         Some(sandbox_id.to_string())
     }
 
-    /// The canonical template name for a `create_sandbox` operation, extracted
-    /// from `payload.request.template`. Returns `None` for other operation
-    /// kinds or if the payload omits or cannot parse the template reference.
-    pub fn template_name(&self) -> Option<String> {
-        let raw = self
-            .payload
-            .get("request")
-            .and_then(|request| request.get("template"))
-            .and_then(serde_json::Value::as_str);
-        parse_template_name(self.kind, raw)
-    }
-
     /// The work-queue key the dispatcher serializes on: the `sbx_<uuid>`
     /// target of an operation in a sandbox's queue, the one the queue lock
     /// is keyed by. A fork, and any operation that names no sandbox, has no
@@ -1968,16 +1956,6 @@ pub struct OverdueQueuedPublicOperations<'a> {
     pub limit: u32,
 }
 
-fn parse_template_name(kind: OperationKind, raw: Option<&str>) -> Option<String> {
-    if kind != OperationKind::CreateSandbox {
-        return None;
-    }
-    let reference = raw?
-        .parse::<pplx_space_template_model::TemplateReference>()
-        .ok()?;
-    Some(reference.name().as_str().to_owned())
-}
-
 #[derive(Debug, Clone)]
 pub struct OverdueQueuedPublicOperation {
     pub id: OperationId,
@@ -1985,7 +1963,6 @@ pub struct OverdueQueuedPublicOperation {
     pub attempts: i32,
     pub progress_message: String,
     pub duration_ms: f64,
-    pub template_name: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -2088,7 +2065,6 @@ impl SupersededCreates {
                     api_product.as_str(),
                     OperationKind::CreateSandbox.as_str(),
                     OperationState::Canceled.as_str(),
-                    None,
                     duration_ms,
                 );
             }
@@ -2718,14 +2694,12 @@ async fn expire_overdue_queued_operations(
         .into_iter()
         .map(|row| {
             let kind = parse_stored_enum("kind", &row.kind)?;
-            let template_name = parse_template_name(kind, row.raw_template.as_deref());
             Ok(OverdueQueuedPublicOperation {
                 id: OperationId::from_uuid(row.operation_id),
                 kind,
                 attempts: row.attempts,
                 progress_message: row.progress_message,
                 duration_ms: row.duration_ms,
-                template_name,
             })
         })
         .collect::<Result<Vec<_>, PublicOperationStoreError>>()?;

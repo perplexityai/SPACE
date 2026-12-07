@@ -682,7 +682,6 @@ async fn hand_back_stopped(
     claim_token: String,
     operation: ClaimedPublicOperation,
 ) {
-    let template_name = operation.template_name();
     match store
         .release_claimed_operation_with_duration(ReleaseClaimedPublicOperation {
             claim_token,
@@ -707,7 +706,6 @@ async fn hand_back_stopped(
                     operation.api_product.as_str(),
                     operation.kind.as_str(),
                     OperationState::Canceled.as_str(),
-                    template_name.as_deref(),
                     duration_ms,
                 );
             }
@@ -744,7 +742,6 @@ async fn hand_back_busy_key(
     retry_after: Duration,
     executing_here: bool,
 ) {
-    let template_name = operation.template_name();
     tracing::warn!(
         operation_id = %operation.id,
         kind = operation.kind.as_str(),
@@ -777,7 +774,6 @@ async fn hand_back_busy_key(
                     operation.api_product.as_str(),
                     operation.kind.as_str(),
                     OperationState::Canceled.as_str(),
-                    template_name.as_deref(),
                     duration_ms,
                 );
             }

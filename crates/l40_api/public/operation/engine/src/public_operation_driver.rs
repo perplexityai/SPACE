@@ -409,7 +409,6 @@ where
     let api_product_label = api_product.as_str();
     let kind = operation.kind;
     let attempts = operation.attempts;
-    let template_name = operation.template_name();
     if let Some(max_age) = config.m1_max_age
         && expires_unrun(api_product, kind)
         && let Some(age_secs) = operation.age_at_first_claim_secs
@@ -437,7 +436,6 @@ where
                 api_product_label,
                 kind.as_str(),
                 OperationState::Expired.as_str(),
-                template_name.as_deref(),
                 duration_ms,
             );
             tracing::warn!(
@@ -497,7 +495,6 @@ where
     let api_product_label = api_product.as_str();
     let kind = operation.kind;
     let attempts = operation.attempts;
-    let template_name = operation.template_name();
     let renew_every = claim_renewal_interval(config.claim_stale_after);
     let mut renewal = tokio::time::interval(renew_every);
     renewal.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -551,7 +548,6 @@ where
                     kind.as_str(),
                     OperationState::Succeeded.as_str(),
                     executor,
-                    template_name.as_deref(),
                     duration_ms,
                 );
             }
@@ -595,7 +591,6 @@ where
                     kind.as_str(),
                     OperationState::Failed.as_str(),
                     executor,
-                    template_name.as_deref(),
                     duration_ms,
                 );
             }
@@ -706,7 +701,6 @@ where
                         kind.as_str(),
                         OperationState::Failed.as_str(),
                         executor,
-                        template_name.as_deref(),
                         duration_ms,
                     );
                     crate::metrics::operations::deadline_exceeded(
@@ -809,7 +803,6 @@ where
                         kind.as_str(),
                         OperationState::Failed.as_str(),
                         executor,
-                        template_name.as_deref(),
                         duration_ms,
                     );
                 }
@@ -870,7 +863,6 @@ where
                                 kind.as_str(),
                                 OperationState::Canceled.as_str(),
                                 executor,
-                                template_name.as_deref(),
                                 duration_ms,
                             );
                         }
@@ -961,7 +953,6 @@ pub async fn expire_overdue_queued_operations(
             ApiProduct::Native.as_str(),
             operation.kind.as_str(),
             OperationState::Expired.as_str(),
-            operation.template_name.as_deref(),
             operation.duration_ms,
         );
         tracing::warn!(

@@ -1501,7 +1501,6 @@ pub struct OverdueQueuedRow {
     pub attempts: i32,
     pub progress_message: String,
     pub duration_ms: f64,
-    pub raw_template: Option<String>,
 }
 
 /// Up to `limit` of the oldest queued, unclaimed, never-started
@@ -1524,8 +1523,7 @@ where
                 kind,
                 attempts,
                 progress_message,
-                GREATEST(EXTRACT(EPOCH FROM (NOW() - created_at)) * 1000, 0)::DOUBLE PRECISION AS duration_ms,
-                payload_json -> 'request' ->> 'template' AS raw_template
+                GREATEST(EXTRACT(EPOCH FROM (NOW() - created_at)) * 1000, 0)::DOUBLE PRECISION AS duration_ms
          FROM public_operations
          WHERE state = $1
            AND claim_token = ''
