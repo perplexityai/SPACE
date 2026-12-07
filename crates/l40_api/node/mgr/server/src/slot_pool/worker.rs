@@ -42,12 +42,14 @@ enum SlotCreateError {
     TaskJoin(String),
     #[error(transparent)]
     Validation(#[from] SlotValidationError),
+    #[error(transparent)]
+    Rules(#[from] RulesNotStarted),
 }
 
 impl SlotCreateError {
     fn is_transient(&self) -> bool {
         match self {
-            Self::Handoff(_) => true,
+            Self::Handoff(_) | Self::Rules(_) => true,
             Self::Setup(error) => error.is_transient(),
             Self::TaskJoin(_) => false,
             Self::Validation(error) => error.is_transient(),
@@ -701,9 +703,12 @@ pub(super) async fn create_slot_with(
         .map_err(|e| SlotCreateError::TaskJoin(e.to_string()))
         .and_then(|result| result);
 
-    let conn = match result {
-        Ok(()) => lock_ready(&pool, &claim, slot_id).await,
-        Err(_) => pool.db.lock().ok(),
+    let (result, conn) = match result {
+        Ok(()) => match lock_ready(&pool, &claim, slot_id).await {
+            Ok(conn) => (Ok(()), conn),
+            Err(error) => (Err(error.into()), pool.db.lock().ok()),
+        },
+        Err(error) => (Err(error), pool.db.lock().ok()),
     };
     let Some(conn) = conn else {
         return false;
@@ -1201,12 +1206,16 @@ async fn install_validated(
         let (installer, slot_id, generation) = (pool.clone(), *slot_id, *generation);
         // A missing slot can be taken for a lease meanwhile: held, the write
         // is skipped; taken already, the install leaves it alone.
-        let install = move || {
-            let _guard = SlotGuard::try_acquire(&installer, slot_id)?;
-            installer.install_ready_rules(slot_id, Some(generation))
+        let install = move || match SlotGuard::try_acquire(&installer, slot_id) {
+            Some(_guard) => installer.install_ready_rules(slot_id, Some(generation)),
+            None => Ok(None),
         };
         let job = pool.task_tracker.spawn_blocking(install).await;
-        *installed = tried(pool, slot_id, job);
+        // Not started, the write is skipped and the next cycle revalidates.
+        *installed = tried(pool, slot_id, job).unwrap_or_else(|error| {
+            tracing::warn!(slot_id, %error, "firewall rule install not started; slot revalidates next cycle");
+            None
+        });
     }
     update
 }

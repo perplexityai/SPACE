@@ -1829,8 +1829,12 @@ impl NetworkPool {
 /// Without nft there is no fleet ruleset to install.
 #[cfg(not(target_os = "linux"))]
 impl NetworkPool {
-    fn install_ready_rules(&self, _slot_id: u32, _validated: Option<u64>) -> Option<u64> {
-        None
+    fn install_ready_rules(
+        &self,
+        _slot_id: u32,
+        _validated: Option<u64>,
+    ) -> Result<Option<u64>, reset::RulesNotStarted> {
+        Ok(None)
     }
 
     fn ready_rules_wanted(&self) -> Option<u64> {

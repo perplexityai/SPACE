@@ -1,10 +1,12 @@
 //! Pool slots created, reset and revalidated under a node-wide binding, with
 //! their host networking taken as built, against the fake nft.
 
+use std::sync::atomic::Ordering;
+
 use crate::slot_pool::SlotOutcome;
 use crate::slot_pool::firewall_rules::observe::Failure;
 use crate::slot_pool::firewall_rules::tests::{
-    REFUSAL, adopt, busy, create, degraded, recoverable, reset, restarted, revalidate,
+    REFUSAL, adopt, busy, create, degraded, fill, recoverable, reset, restarted, revalidate,
 };
 
 use super::start::pooled;
@@ -138,6 +140,39 @@ async fn a_refused_install_is_remembered_until_a_reset_verifies() {
         .insert(bound.namespaces[0], older);
     let mismatched = SlotOutcome::Failed(Failure::RulesMismatch);
     assert_eq!(census(&bound, 2, 12).await, [mismatched, ineligible()]);
+}
+
+// Catches a create, pooled reset or startup recovery that makes a slot ready
+// when its namespace couldn't be opened, so nft never ran and a pass that
+// already listed leaves it blank, or one that never retries it.
+#[tokio::test]
+async fn a_slot_whose_namespace_cannot_be_opened_goes_ready_only_once_installed() {
+    let verified = [SlotOutcome::Verified, ineligible()];
+    let unpinnable = |bound: &Bound| bound.host.unpinnable.store(true, Ordering::SeqCst);
+    let bound = bind_missing(Some(12)).await;
+    let pool = &bound.service.pool;
+    unpinnable(&bound);
+    assert_eq!(fill(pool, false).await, (0, false));
+    assert_eq!(state(&bound, 0), SlotState::Missing);
+    assert_eq!(fill(pool, true).await, (0, true));
+    assert_eq!(census(&bound, 1, 12).await, verified);
+    released(&bound).await;
+    // As a scrub leaves it.
+    bound.host.tables.lock().unwrap().clear();
+    unpinnable(&bound);
+    reset(pool, 0).await;
+    assert_eq!(state(&bound, 0), SlotState::Dirty);
+    reset(pool, 0).await;
+    assert_eq!(census(&bound, 2, 12).await, verified);
+
+    let bound = bind_missing(Some(12)).await;
+    let pool = &bound.service.pool;
+    degraded(pool, 0);
+    unpinnable(&bound);
+    assert!(revalidate(pool, recoverable(pool)).await, "retried");
+    assert_eq!(state(&bound, 0), SlotState::Missing);
+    assert!(!revalidate(pool, recoverable(pool)).await);
+    assert_eq!(census(&bound, 1, 12).await, verified);
 }
 
 // Catches a slot revalidated after a restart's pass listed that is written

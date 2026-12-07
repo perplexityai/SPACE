@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::os::unix::process::ExitStatusExt as _;
 use std::process::{ExitStatus, Output};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use pplx_space_firewall_rules_protocol::decode_revision;
@@ -263,15 +264,22 @@ fn host_networking_built(pool: &NetworkPool) {
 /// Fills the lowest missing slot as the fill worker does, with its host
 /// networking taken as built; its ID.
 pub(crate) async fn create(pool: &Arc<NetworkPool>) -> u32 {
+    let (slot_id, created) = fill(pool, false).await;
+    assert!(created);
+    slot_id
+}
+
+/// Fills the lowest missing slot, or with `repair` the lowest degraded one,
+/// as [`create`] does; its ID and whether the fill succeeded.
+pub(crate) async fn fill(pool: &Arc<NetworkPool>, repair: bool) -> (u32, bool) {
     host_networking_built(pool);
     let (slot_id, generation) =
-        super::super::worker::claim_missing_for_create(pool, false).unwrap();
+        super::super::worker::claim_missing_for_create(pool, repair).unwrap();
     // Refuses host teardown should that bypass ever fail.
     let (teardown, _) = super::super::reset::refusing_teardown!();
     let created =
-        super::super::worker::create_slot_with(pool.clone(), slot_id, generation, false, teardown);
-    assert!(bounded(created).await);
-    slot_id
+        super::super::worker::create_slot_with(pool.clone(), slot_id, generation, repair, teardown);
+    (slot_id, bounded(created).await)
 }
 
 /// Resets a released slot as the reset worker does, with its host networking
@@ -412,6 +420,8 @@ pub(crate) struct FakeHost {
     installs: Mutex<Vec<(NamespaceIdentity, Vec<Value>)>>,
     /// Each nft run's namespace and arguments.
     calls: Mutex<Vec<(NamespaceIdentity, String)>>,
+    /// Fails the next namespace open.
+    pub(crate) unpinnable: AtomicBool,
     /// Fired once, after the next lookup.
     pub(crate) looked_up: Hook,
     /// Fired once, after the next install commits.
@@ -431,6 +441,7 @@ impl FakeHost {
             tables: Mutex::default(),
             installs: Mutex::default(),
             calls: Mutex::default(),
+            unpinnable: AtomicBool::default(),
             looked_up: Mutex::default(),
             installed: Mutex::default(),
             observed: Mutex::default(),
@@ -564,6 +575,9 @@ fn output(code: i32, stdout: Vec<u8>) -> Output {
 
 impl SlotHost for FakeHost {
     fn namespace_path(&self, slot: &SlotInfo) -> PathBuf {
+        if self.unpinnable.swap(false, Ordering::SeqCst) {
+            return self.links.path().join("absent");
+        }
         self.link(slot.slot)
     }
 

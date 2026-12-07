@@ -39,6 +39,11 @@ impl SlotValidationError {
     }
 }
 
+/// A ready slot's rules install couldn't pin its namespace, so nft never ran.
+#[derive(Debug, thiserror::Error)]
+#[error("cannot pin the sandbox network namespace to install its firewall rules: {0}")]
+pub(super) struct RulesNotStarted(#[source] pub(super) std::io::Error);
+
 #[derive(Debug, thiserror::Error)]
 pub(super) enum SlotResetError {
     #[error(
@@ -71,6 +76,8 @@ pub(super) enum SlotResetError {
     Teardown(#[from] net::NetworkTeardownError),
     #[error(transparent)]
     Handoff(#[from] NetworkHandoffError),
+    #[error(transparent)]
+    Rules(#[from] RulesNotStarted),
 }
 
 impl SlotResetError {
@@ -81,6 +88,7 @@ impl SlotResetError {
             Self::Teardown(_) | Self::Handoff(_) => SlotResetDisposition::RetryCleanup,
             Self::External { disposition, .. } => *disposition,
             Self::TaskJoin(_) => SlotResetDisposition::Quarantine,
+            Self::Rules(_) => SlotResetDisposition::RetryTransient,
         }
     }
 }
@@ -239,7 +247,8 @@ impl Drop for ResetClaim {
 }
 
 /// Locks pool.db once the generation last tried in the slot is the accepted
-/// one, installing again otherwise; `None` at shutdown or on a poisoned lock.
+/// one, installing again otherwise; `None` at shutdown or on a poisoned lock,
+/// and `Err` when an install couldn't pin the namespace, for a retry.
 /// A pass lists under this lock only after its acceptance commits, so that
 /// pass either finds the slot Ready or its generation is installed here. Each
 /// further turn needs a newer acceptance, or the store to flip. The install
@@ -248,16 +257,18 @@ pub(super) async fn lock_ready<'a>(
     pool: &'a std::sync::Arc<NetworkPool>,
     hold: &(impl Clone + Send + 'static),
     slot_id: u32,
-) -> Option<std::sync::MutexGuard<'a, Connection>> {
+) -> Result<Option<std::sync::MutexGuard<'a, Connection>>, RulesNotStarted> {
     let mut installed = None;
     loop {
-        let conn = pool.db.lock().ok()?;
+        let Ok(conn) = pool.db.lock() else {
+            return Ok(None);
+        };
         if pool.ready_rules_wanted() == installed {
-            return Some(conn);
+            return Ok(Some(conn));
         }
         drop(conn);
         if pool.shutdown_token.is_cancelled() {
-            return None;
+            return Ok(None);
         }
         let (hold, installer) = (hold.clone(), pool.clone());
         let install = move || {
@@ -265,20 +276,20 @@ pub(super) async fn lock_ready<'a>(
             installer.install_ready_rules(slot_id, None)
         };
         let job = pool.task_tracker.spawn_blocking(install).await;
-        installed = tried(pool, slot_id, job);
+        installed = tried(pool, slot_id, job)?;
     }
 }
 
-/// The generation an install task tried, or for one that panicked the one
+/// What an install task returned, or for one that panicked the generation
 /// wanted now, so the slot still goes Ready, as after a refused install.
 pub(super) fn tried(
     pool: &NetworkPool,
     slot_id: u32,
-    job: Result<Option<u64>, tokio::task::JoinError>,
-) -> Option<u64> {
+    job: Result<Result<Option<u64>, RulesNotStarted>, tokio::task::JoinError>,
+) -> Result<Option<u64>, RulesNotStarted> {
     job.unwrap_or_else(|error| {
         tracing::warn!(slot_id, %error, "firewall rule install task failed");
-        pool.ready_rules_wanted()
+        Ok(pool.ready_rules_wanted())
     })
 }
 
@@ -496,6 +507,17 @@ pub(super) async fn reset_slot_with_in_place(
     .map_err(|e| SlotResetError::TaskJoin(e.to_string()))
     .and_then(|result| result);
 
+    // After the scrub, so the slot isn't left blank.
+    let (result, ready) = match (result, reset_kind) {
+        (Ok(()), LeaseKind::Pooled) => {
+            let hold = (claim.clone(), mutation_claim.clone());
+            match lock_ready(&pool, &hold, slot_id).await {
+                Ok(conn) => (Ok(()), conn),
+                Err(error) => (Err(error.into()), None),
+            }
+        }
+        (result, _) => (result, None),
+    };
     match result {
         Ok(()) => {
             tracing::info!(
@@ -506,11 +528,8 @@ pub(super) async fn reset_slot_with_in_place(
                 "network slot reset blocking phase complete"
             );
             let changed = {
-                // After the scrub, so the slot isn't left blank.
                 let conn = match reset_kind {
-                    LeaseKind::Pooled => {
-                        lock_ready(&pool, &(claim.clone(), mutation_claim.clone()), slot_id).await
-                    }
+                    LeaseKind::Pooled => ready,
                     LeaseKind::Ephemeral => pool.db.lock().ok(),
                 };
                 let Some(conn) = conn else {

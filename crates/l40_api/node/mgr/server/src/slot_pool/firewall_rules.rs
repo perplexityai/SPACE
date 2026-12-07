@@ -12,7 +12,7 @@ use pplx_space_accounts::NodeId;
 use uuid::Uuid;
 
 use super::db::query_record_by_slot;
-use super::reset::SlotGuard;
+use super::reset::{RulesNotStarted, SlotGuard};
 use super::{NetworkPool, SlotHealth, SlotRecord, SlotState, SlotStoreError};
 use crate::firewall::assignment::{DesiredAssignment, FirewallAssignments, Unavailable};
 use crate::firewall::rules::install::{InstallOutcome, install_with};
@@ -251,17 +251,27 @@ impl NetworkPool {
     }
 
     /// Installs the accepted assignment in a slot about to go Ready, and
-    /// reads it back; the accepted generation, if any, whether or not nft
-    /// could run. A failure is only reported: the slot still goes Ready, and
-    /// its launch installs again. A revalidation names the idle `validated`
-    /// generation it read, so a slot leased since is left alone.
-    pub(super) fn install_ready_rules(&self, slot_id: u32, validated: Option<u64>) -> Option<u64> {
-        let rules = self.ready_rules.get()?;
+    /// reads it back; the accepted generation, if any. A failed install is
+    /// only reported: the slot still goes Ready, and its launch installs
+    /// again. `Err` is a namespace that couldn't be pinned, so nft never ran
+    /// and the slot isn't Ready until a retry. A revalidation names the idle
+    /// `validated` generation it read, so a slot leased since is left alone,
+    /// and its Ready write is fenced.
+    pub(super) fn install_ready_rules(
+        &self,
+        slot_id: u32,
+        validated: Option<u64>,
+    ) -> Result<Option<u64>, RulesNotStarted> {
+        let Some(rules) = self.ready_rules.get() else {
+            return Ok(None);
+        };
         // With none accepted, a later acceptance's pass covers the slot.
-        let desired = rules.assignments.current().ok().flatten()?;
-        let installed = Some(desired.generation);
-        // Reported as tried so the caller's loop ends; its Ready write meets
-        // the same store.
+        let Some(desired) = rules.assignments.current().ok().flatten() else {
+            return Ok(None);
+        };
+        let installed = Ok(Some(desired.generation));
+        // Reported as tried so a store fault isn't charged to the slot; its
+        // Ready write meets the same store.
         let Ok(Some(record)) = self.record(slot_id) else {
             return installed;
         };
@@ -278,9 +288,12 @@ impl NetworkPool {
             skip_matching: validated.is_some(),
         };
         let (host, nft) = (&*rules.host, &*rules.nft);
-        let report = attempt(self, &rules.assignments, &desired, target, host, nft);
-        if let SlotFirewallReport::Attempted(attempt) = report {
-            (rules.attempted)(&attempt);
+        match attempt(self, &rules.assignments, &desired, target, host, nft) {
+            SlotFirewallReport::Attempted(attempt) => (rules.attempted)(&attempt),
+            SlotFirewallReport::NotRun(NotRun::Namespace(error)) => {
+                return Err(RulesNotStarted(error));
+            }
+            SlotFirewallReport::NotRun(_) => {}
         }
         installed
     }
