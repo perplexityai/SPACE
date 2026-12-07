@@ -425,17 +425,7 @@ impl ClusterSandboxAdmission {
                     AdmissionRejectReason::RateLimited,
                     Some(remaining),
                 );
-                Err(ClusterAdmissionError {
-                    kind: ActivationRejectionKind::RateLimited,
-                    // Server-wide throttle, worded so a client can tell it apart
-                    // from the per-client concurrency limit: this one is not
-                    // caused by (nor fixable by) the client's own request rate.
-                    message: "Server rate limit: the sandbox platform is shedding \
-                              create/restore load to protect shared cluster capacity. \
-                              Not specific to your client — retry with backoff."
-                        .to_string(),
-                    retry_after: rate_limited_retry_after(remaining, self.config.refill_rps),
-                })
+                Err(self.rate_limited(remaining))
             }
             Err(error) => {
                 tracing::warn!(
@@ -448,6 +438,61 @@ impl ClusterSandboxAdmission {
                     AdmissionDecision::Accepted,
                     AdmissionRejectReason::StoreUnavailable,
                     None,
+                );
+                Ok(())
+            }
+        }
+    }
+}
+
+impl ClusterSandboxAdmission {
+    fn rate_limited(&self, remaining: f64) -> ClusterAdmissionError {
+        ClusterAdmissionError {
+            kind: ActivationRejectionKind::RateLimited,
+            // Server-wide throttle, worded so a client can tell it apart
+            // from the per-client concurrency limit: this one is not
+            // caused by (nor fixable by) the client's own request rate.
+            message: "Server rate limit: the sandbox platform is shedding \
+                      create/restore load to protect shared cluster capacity. \
+                      Not specific to your client — retry with backoff."
+                .to_string(),
+            retry_after: rate_limited_retry_after(remaining, self.config.refill_rps),
+        }
+    }
+
+    /// Refuse as [`Self::admit_activation`] would on an empty bucket, without
+    /// taking a token. Reads only the bucket: the limiter's other gates stay
+    /// with the charge. Admits when the limiter is disabled or has no store,
+    /// and fails open on a Redis error, without metering either: the charge
+    /// that follows meters its own decision. A refusal is final for its
+    /// request, so it is metered here as the rejection the charge would have
+    /// been.
+    pub async fn precheck_activation(
+        &self,
+        class: ClusterActivationClass,
+    ) -> Result<(), ClusterAdmissionError> {
+        if !self.admission_enabled() {
+            return Ok(());
+        }
+        let Some(bucket) = self.bucket.as_ref() else {
+            return Ok(());
+        };
+        match bucket.peek(self.config.refill_rps, self.config.burst).await {
+            Ok(remaining) if remaining < 1.0 => {
+                emit_decision(
+                    class,
+                    AdmissionDecision::Rejected,
+                    AdmissionRejectReason::RateLimited,
+                    Some(remaining),
+                );
+                Err(self.rate_limited(remaining))
+            }
+            Ok(_) => Ok(()),
+            Err(error) => {
+                tracing::debug!(
+                    %error,
+                    operation_class = %class.metric_class(),
+                    "cluster activation admission pre-check store unavailable; admitting"
                 );
                 Ok(())
             }
@@ -471,6 +516,22 @@ impl ActivationAdmission for ClusterSandboxAdmission {
                         error.kind(),
                     )
                 })
+        })
+    }
+
+    fn precheck(&self, class: ActivationAdmissionClass) -> ActivationAdmissionFuture<'_> {
+        let class = match class {
+            ActivationAdmissionClass::Cold => ClusterActivationClass::Cold,
+            ActivationAdmissionClass::Restore => ClusterActivationClass::Restore,
+        };
+        Box::pin(async move {
+            self.precheck_activation(class).await.map_err(|error| {
+                ActivationAdmissionRejection::new(
+                    error.to_string(),
+                    Some(error.retry_after()),
+                    error.kind(),
+                )
+            })
         })
     }
 

@@ -66,6 +66,22 @@ impl K8sStore {
         Ok((lifecycle, marker, ownership_remaining_secs))
     }
 
+    /// Whether a user restore claim would take the row fresh from
+    /// `suspended` right now; see
+    /// [`restore_lease::user_restore_claimable_from_suspended`].
+    pub(crate) async fn user_restore_claimable_from_suspended(
+        &self,
+        sandbox_id: SandboxId,
+    ) -> Result<bool, SubstrateError> {
+        restore_lease::user_restore_claimable_from_suspended(
+            &self.pool,
+            sandbox_id,
+            super::super::RESTORE_EXECUTION_OWNERSHIP_TTL_SECS,
+        )
+        .await
+        .db_context("failed to read sandbox restore claimability")
+    }
+
     pub(super) fn restore_ownership_collision(
         sandbox_id: SandboxId,
         ownership_remaining_secs: f64,

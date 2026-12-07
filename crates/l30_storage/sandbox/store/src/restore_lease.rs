@@ -222,6 +222,48 @@ pub async fn claim_user_restore(
     .await?)
 }
 
+/// Whether [`claim_user_restore`] would claim the row from `suspended` right
+/// now: a fresh claim, which a refused charge would only revert. Reads the
+/// same guards as that claim's `suspended` arm (no live restore lease, no
+/// active execution in `creating`/`created`/`recovering`/`running` updated
+/// within `execution_ownership_ttl_secs`, not pinned to a disk), and locks
+/// nothing, so a concurrent writer can change the answer before the caller
+/// acts on it. `false` for a missing row.
+///
+/// A caller can refuse a request it would shed before writing a claim; any
+/// other answer leaves it to the claim, whose own guards decide.
+pub async fn user_restore_claimable_from_suspended(
+    executor: impl Executor<'_>,
+    sandbox_id: SandboxId,
+    execution_ownership_ttl_secs: i64,
+) -> Result<bool, DbError> {
+    Ok(sqlx::query_scalar::<_, bool>(sql!(
+        "SELECT EXISTS (
+                 SELECT 1
+                   FROM sandboxes
+                  WHERE id = $1
+                    AND LOWER(TRIM(lifecycle)) = 'suspended'
+                    AND (
+                      restore_lease_expires_at IS NULL
+                      OR restore_lease_expires_at <= NOW()
+                    )
+                    AND NOT EXISTS (
+                      SELECT 1
+                        FROM sandbox_k8s_executions e
+                       WHERE e.sandbox_id = sandboxes.id
+                         AND e.active
+                         AND e.state IN ('creating', 'created', 'recovering', 'running')
+                         AND e.updated_at > NOW() - make_interval(secs => $2)
+                    )
+                    AND current_local_artifact_kind IS DISTINCT FROM 'disk'
+             )"
+    ))
+    .bind(sandbox_id)
+    .bind(execution_ownership_ttl_secs)
+    .fetch_one(executor.into_sqlx())
+    .await?)
+}
+
 /// Take the restore lease of a markerless `restoring` row without moving its
 /// lifecycle, so a retry may re-drive it. Writes an **operation step** (the
 /// lease claim). Returns the claimed row, or `None` when the row isn't a
@@ -709,3 +751,7 @@ pub async fn observe_user_restores(
         )
         .collect())
 }
+
+#[cfg(test)]
+#[path = "restore_lease/claimable_tests.rs"]
+mod claimable_tests;
