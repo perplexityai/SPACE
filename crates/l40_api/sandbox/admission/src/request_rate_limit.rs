@@ -36,10 +36,13 @@
 //!   admits everything, so a limit can be checked against real traffic before
 //!   it is enforced. Because it charges exactly as `enforce` would, its
 //!   rejected count is the count `enforce` would refuse.
-//! - `SPACE_REDIS_URL`: the buckets' Redis.
+//! - `SPACE_SHARED_VALKEY_URL`: the buckets' store, the cluster-mode-enabled
+//!   shared Valkey, through its configuration endpoint. Each endpoint's bucket
+//!   is one key, so the endpoints spread across its shards. Unset means no
+//!   limits.
 //!
-//! Like the admission limiters it fails open: with no usable Redis, or on any
-//! Redis error, it admits.
+//! Like the admission limiters it fails open: with no usable store, on any
+//! store error, or when a take exceeds [`TAKE_TIMEOUT`], it admits.
 //!
 //! Each decision emits
 //! `sandbox.api.rate_limit.decision`, tagged `resource_name`, `mode` and
@@ -60,7 +63,12 @@ use crate::cluster_admission::rate_limited_retry_after;
 
 const LIMITS_ENV: &str = "SPACE_API_RATE_LIMITS";
 const MODE_ENV: &str = "SPACE_API_RATE_LIMIT_MODE";
-const REDIS_URL_ENV: &str = "SPACE_REDIS_URL";
+const STORE_URL_ENV: &str = "SPACE_SHARED_VALKEY_URL";
+
+/// Bound on one bucket take. Every public request waits on it, so a stalled
+/// store must cost little before the request is admitted anyway; an
+/// in-region take is well under a millisecond.
+pub const TAKE_TIMEOUT: Duration = Duration::from_millis(50);
 
 /// Normalize a route the way Datadog normalizes tag values, so a resource
 /// name copied from Datadog (`post_/v2/sandboxes/_sandboxid_/connect`) and
@@ -184,7 +192,7 @@ impl RequestRateLimitConfig {
         Self {
             mode: RateLimitMode::parse(std::env::var(MODE_ENV).ok().as_deref()),
             limits,
-            redis_url: std::env::var(REDIS_URL_ENV)
+            redis_url: std::env::var(STORE_URL_ENV)
                 .ok()
                 .map(|url| url.trim().to_string())
                 .filter(|url| !url.is_empty()),
@@ -268,13 +276,17 @@ impl RequestRateLimiter {
             return Self::disabled();
         }
         let Some(url) = config.redis_url else {
-            tracing::warn!("{REDIS_URL_ENV} is unset; request rate limits disabled");
+            tracing::warn!("{STORE_URL_ENV} is unset; request rate limits disabled");
             return Self::disabled();
         };
-        match RequestRateBucket::from_url(&url) {
-            Ok(bucket) => Self::with_bucket(config.mode, config.limits, bucket),
+        match RequestRateBucket::from_cluster_url(&url) {
+            Ok(bucket) => Self::with_bucket(
+                config.mode,
+                config.limits,
+                bucket.with_timeout(TAKE_TIMEOUT),
+            ),
             Err(error) => {
-                tracing::warn!(%error, "request rate limiter could not build its Redis pool; limits disabled");
+                tracing::warn!(%error, "request rate limiter could not build its store client; limits disabled");
                 Self::disabled()
             }
         }

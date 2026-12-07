@@ -189,3 +189,51 @@ async fn concurrent_consumers_cannot_overspend_shared_bucket() -> TestResult {
     );
     Ok(())
 }
+
+/// A bucket on the cluster named by `SPACE_TEST_REDIS_CLUSTER_URL`, or `None`
+/// to skip: no cluster-mode container is started on demand.
+fn try_cluster_bucket() -> TestResult<Option<RedisTokenBucket>> {
+    match std::env::var("SPACE_TEST_REDIS_CLUSTER_URL") {
+        Ok(url) if !url.trim().is_empty() => Ok(Some(RedisTokenBucket::from_cluster_url(&url)?)),
+        _ => Ok(None),
+    }
+}
+
+#[tokio::test]
+async fn a_cluster_bucket_limits_keys_on_every_shard() -> TestResult {
+    let Some(bucket) = try_cluster_bucket()? else {
+        return Ok(());
+    };
+    // Enough keys that their slots cover every shard of a small cluster.
+    let run = Uuid::now_v7();
+    for index in 0..32 {
+        let key = format!("test:cluster:{run}:{index}");
+        bucket.clear(&key).await?;
+        assert!(matches!(
+            bucket.consume(&key, 0.001, 1.0, 1.0).await?,
+            ConsumeOutcome::Admitted { .. }
+        ));
+        assert!(matches!(
+            bucket.consume(&key, 0.001, 1.0, 1.0).await?,
+            ConsumeOutcome::RateLimited { .. }
+        ));
+        bucket.clear(&key).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_unreachable_cluster_errors_within_the_timeout() {
+    // A non-routable address never answers, so only the timeout ends the take.
+    let bucket = RedisTokenBucket::from_cluster_url("redis://10.255.255.1:6379")
+        .expect("the client builds lazily")
+        .with_timeout(Duration::from_millis(50));
+    let started = std::time::Instant::now();
+    let result = bucket.consume("test:unreachable", 6.0, 60.0, 1.0).await;
+    assert!(result.is_err(), "{result:?}");
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "{:?}",
+        started.elapsed()
+    );
+}
