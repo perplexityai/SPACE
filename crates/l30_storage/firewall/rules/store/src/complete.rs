@@ -301,12 +301,14 @@ impl PhaseStore for Completing<'_> {
         .execute(&mut *self.tx)
         .await?;
         // Every pending target is one `targets_done` skipped, even if its node
-        // has registered again since.
+        // has registered again since; `issued_at IS NULL` restates that it is
+        // unissued.
         sqlx::query(sql!(
             "UPDATE firewall_rules_rollout_items
              SET last_error = $3
              WHERE rollout_id = $1
-               AND phase = $2"
+               AND phase = $2
+               AND issued_at IS NULL"
         ))
         .bind(self.rollout_id)
         .bind(ItemPhase::Pending.as_str())
