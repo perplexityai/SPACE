@@ -341,6 +341,16 @@ pub(crate) fn degraded(pool: &NetworkPool, slot_id: u32) {
     assert_eq!(failed.unwrap(), 1);
 }
 
+/// Leaves whether firewall sync is on undecided, as before startup decides.
+pub(crate) fn undecided(pool: &NetworkPool) {
+    pool.firewall_sync_decided.send_replace(false);
+}
+
+/// Whether some slot work waits for that decision.
+pub(crate) fn awaiting_decision(pool: &NetworkPool) -> bool {
+    pool.firewall_sync_decided.receiver_count() > 0
+}
+
 /// Leaves every ready slot unvalidated, as a restart does.
 pub(crate) fn restarted(pool: &NetworkPool) {
     slots::mark_ready_slots_unvalidated(&pool.db.lock().unwrap(), now_secs()).unwrap();

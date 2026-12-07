@@ -51,6 +51,8 @@ async fn recover_pool() -> Result<(), Box<dyn std::error::Error>> {
         shutdown.clone(),
         std::sync::Arc::new(NodeCtlNodeStatusDirtySink),
     )?;
+    // No firewall binding here, as with sync off.
+    pool.decide_firewall_sync();
     let recovered = tokio::time::timeout(Duration::from_secs(15), async {
         while pool.counts()?.ready != 3 {
             tokio::time::sleep(Duration::from_millis(20)).await;

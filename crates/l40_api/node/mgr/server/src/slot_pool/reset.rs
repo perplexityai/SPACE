@@ -252,12 +252,16 @@ impl Drop for ResetClaim {
 /// A pass lists under this lock only after its acceptance commits, so that
 /// pass either finds the slot Ready or its generation is installed here. Each
 /// further turn needs a newer acceptance, or the store to flip. The install
-/// keeps `hold`, as the caller's blocking work does.
+/// keeps `hold`, as the caller's blocking work does. It waits first for
+/// startup to decide on a firewall binding.
 pub(super) async fn lock_ready<'a>(
     pool: &'a std::sync::Arc<NetworkPool>,
     hold: &(impl Clone + Send + 'static),
     slot_id: u32,
 ) -> Result<Option<std::sync::MutexGuard<'a, Connection>>, RulesNotStarted> {
+    if !pool.firewall_sync_decided().await {
+        return Ok(None);
+    }
     let mut installed = None;
     loop {
         let Ok(conn) = pool.db.lock() else {

@@ -68,6 +68,7 @@ impl NodeManagerService {
         if let Some(binding) = binding {
             return self.with_firewall_sync(binding);
         }
+        self.pool.decide_firewall_sync();
         self
     }
 

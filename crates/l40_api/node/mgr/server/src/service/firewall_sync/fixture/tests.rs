@@ -69,6 +69,16 @@ async fn bind_slots(
     wait: Duration,
     states: &[SlotState],
 ) -> Bound {
+    let mut bound = unbound(fault, accepted, states).await;
+    bound.service = rebind(bound.service, slots, &bound.path, &bound.host, wait);
+    if accepted.is_some() {
+        settled(&bound.service).await;
+    }
+    bound
+}
+
+/// As [`bind_slots`] leaves them, before the binding.
+async fn unbound(fault: Option<Fault>, accepted: Option<u64>, states: &[SlotState]) -> Bound {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("assignment.json");
     if let Some(generation) = accepted {
@@ -93,10 +103,6 @@ async fn bind_slots(
         if *state != SlotState::Missing {
             set_slot(&service.pool, slot, *state, 1);
         }
-    }
-    let service = rebind(service, slots, &path, &host, wait);
-    if accepted.is_some() {
-        settled(&service).await;
     }
     Bound {
         _dir: dir,

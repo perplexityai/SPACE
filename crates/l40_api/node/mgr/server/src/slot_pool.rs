@@ -466,6 +466,9 @@ pub struct NetworkPool {
     /// The next slot firewall attempt's number.
     #[cfg(target_os = "linux")]
     firewall_attempts: std::sync::atomic::AtomicU64,
+    /// Whether startup has decided on a node-wide firewall binding, either
+    /// way; create, reset and revalidation wait for it.
+    firewall_sync_decided: tokio::sync::watch::Sender<bool>,
     #[cfg(test)]
     test_host_networking_built: AtomicBool,
 }
@@ -657,6 +660,8 @@ impl NetworkPool {
             ready_rules: std::sync::OnceLock::new(),
             #[cfg(target_os = "linux")]
             firewall_attempts: std::sync::atomic::AtomicU64::new(0),
+            // The binding is decided after the pool opens.
+            firewall_sync_decided: tokio::sync::watch::Sender::new(false),
             #[cfg(test)]
             test_host_networking_built: AtomicBool::new(false),
         });
@@ -718,6 +723,7 @@ impl NetworkPool {
             ready_rules: std::sync::OnceLock::new(),
             #[cfg(target_os = "linux")]
             firewall_attempts: std::sync::atomic::AtomicU64::new(0),
+            firewall_sync_decided: tokio::sync::watch::Sender::new(true),
             #[cfg(test)]
             test_host_networking_built: AtomicBool::new(false),
         })
@@ -1823,6 +1829,24 @@ fn retire_stale_pod_namespace_lease(
 }
 
 impl NetworkPool {
+    /// Startup has decided whether a node-wide firewall binding installs the
+    /// accepted assignment in slots made ready. Until a caller of
+    /// [`Self::open`] calls this, create, reset and revalidation wait.
+    pub fn decide_firewall_sync(&self) {
+        self.firewall_sync_decided.send_replace(true);
+    }
+
+    /// Waits until [`Self::decide_firewall_sync`]; false at shutdown.
+    async fn firewall_sync_decided(&self) -> bool {
+        let mut decided = self.firewall_sync_decided.subscribe();
+        tokio::select! {
+            biased;
+            () = self.shutdown_token.cancelled() => false,
+            // The sender lives in `self`, so this never fails.
+            decided = decided.wait_for(|decided| *decided) => decided.is_ok(),
+        }
+    }
+
     /// Whether a test took this pool's host networking as built, so a create,
     /// reset or revalidation reaches what follows without root.
     fn host_networking_built(&self) -> bool {

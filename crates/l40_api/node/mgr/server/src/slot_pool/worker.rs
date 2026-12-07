@@ -1114,6 +1114,10 @@ pub(super) async fn validate_and_apply_recoverable_idle_records(
     records: Vec<SlotRecord>,
     domain: ValidationRetryDomain,
 ) -> Result<bool, ()> {
+    // Until then nothing reads as wanted, so a slot would go Ready uninstalled.
+    if !pool.firewall_sync_decided().await {
+        return Ok(true);
+    }
     let apply_config = config.clone();
     let installer = pool.clone();
     run_validation_pump(

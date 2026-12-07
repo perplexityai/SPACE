@@ -6,7 +6,8 @@ use std::sync::atomic::Ordering;
 use crate::slot_pool::SlotOutcome;
 use crate::slot_pool::firewall_rules::observe::Failure;
 use crate::slot_pool::firewall_rules::tests::{
-    REFUSAL, adopt, busy, create, degraded, fill, recoverable, reset, restarted, revalidate,
+    REFUSAL, adopt, awaiting_decision, busy, create, degraded, fill, recoverable, reset, restarted,
+    revalidate, undecided,
 };
 
 use super::start::pooled;
@@ -222,6 +223,55 @@ async fn a_pass_result_recorded_late_keeps_a_newer_refusal() {
         .insert(bound.namespaces[0], older);
     let mismatched = SlotOutcome::Failed(Failure::RulesMismatch);
     assert_eq!(census(&bound, 2, 12).await, [mismatched, ineligible()]);
+}
+
+// Catches startup recovery or a create writing a slot Ready, with nothing
+// installed, before the binding over a readable record is registered, or
+// holding recovery up once sync is decided off.
+#[tokio::test]
+async fn startup_recovery_waits_for_the_binding_to_be_decided() {
+    for (on, created) in [(true, false), (true, true), (false, false)] {
+        let mut bound = unbound(None, Some(12), &[SlotState::Missing; 2]).await;
+        let pool = bound.service.pool.clone();
+        if !created {
+            degraded(&pool, 0);
+        }
+        undecided(&pool);
+        let (making, read) = (pool.clone(), recoverable(&pool));
+        let making = tokio::spawn(async move {
+            if created {
+                create(&making).await;
+                false
+            } else {
+                revalidate(&making, read).await
+            }
+        });
+        bounded(async {
+            while !awaiting_decision(&pool) && !making.is_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        assert!(!making.is_finished(), "held until decided");
+        let (service, path, host) = (bound.service, &bound.path, &bound.host);
+        bound.service = match on {
+            true => rebind(service, BoundSlots::All, path, host, WAIT),
+            false => service.with_firewall_rules_sync(None),
+        };
+        assert!(!bounded(making).await.unwrap(), "{on}");
+        assert_eq!(state(&bound, 0), SlotState::Ready, "{on}");
+        let ns = bound.namespaces[0];
+        let installs = if on {
+            vec![(ns, installed(12))]
+        } else {
+            vec![]
+        };
+        assert_eq!(bound.host.submissions(), installs, "{on}");
+        if on {
+            let verified = [SlotOutcome::Verified, ineligible()];
+            assert_eq!(census(&bound, 1, 12).await, verified);
+        }
+    }
 }
 
 // Catches a create, pooled reset or startup recovery that makes a slot ready

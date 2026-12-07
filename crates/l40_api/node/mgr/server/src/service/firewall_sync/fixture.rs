@@ -232,6 +232,7 @@ impl NodeManagerService {
             let first = self.pool.ready_rules.set(rules).is_ok();
             debug_assert!(first, "one node-wide binding per pool");
         }
+        self.pool.decide_firewall_sync();
         sync.arm_recorded();
         self.device_op_tasks
             .spawn(sync.clone().work(self.pool.clone()));
