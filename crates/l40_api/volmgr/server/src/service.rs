@@ -257,7 +257,6 @@ impl VolumeManagerService {
         let worker_config = WorkerConfig::new(1, config.transfer_timeout, config.max_attempts)
             .with_kind_concurrency(PUSH_KIND, config.push_concurrency)
             .with_kind_concurrency(crate::executor::copy::KIND, config.push_concurrency)
-            .with_kind_concurrency(crate::executor::copy::CLASSED_KIND, config.push_concurrency)
             .with_kind_concurrency(crate::btrfs_push::KIND, config.push_concurrency)
             .with_kind_concurrency(PULL_KIND, config.pull_concurrency)
             .with_kind_active_job_limit(PULL_KIND, config.pull_concurrency)
@@ -305,11 +304,6 @@ impl VolumeManagerService {
         let payload = crate::executor::copy::CopyPayload::try_from(request.into_inner())
             .map_err(|error| Status::invalid_argument(error.to_string()))?;
         self.authorize_sandbox_subject(&peer, payload.subject(), operation)?;
-        if payload.kind() != kind {
-            return Err(Status::invalid_argument(
-                "copy RPC does not match destination storage class",
-            ));
-        }
         let json =
             serde_json::to_string(&payload).map_err(|error| Status::internal(error.to_string()))?;
         // Reuse live work, but reverify after completion: retention may have
@@ -719,10 +713,7 @@ fn job_to_proto(job: Job) -> Result<TransferJob, Status> {
         .as_ref()
         .map(|p| p.s3_uri.clone())
         .unwrap_or_default();
-    if matches!(
-        job.kind.as_str(),
-        crate::executor::copy::KIND | crate::executor::copy::CLASSED_KIND
-    ) {
+    if job.kind == crate::executor::copy::KIND {
         let copy: crate::executor::copy::CopyPayload = job
             .payload_as()
             .map_err(|error| Status::internal(format!("invalid copy job: {error}")))?;
@@ -1410,17 +1401,6 @@ impl VolumeManager for VolumeManagerService {
         request: Request<crate::proto::CopyObjectRequest>,
     ) -> Result<Response<SubmitTransferResponse>, Status> {
         self.submit_object_copy(request, "submit_copy_object", crate::executor::copy::KIND)
-    }
-
-    async fn submit_classed_copy_object(
-        &self,
-        request: Request<crate::proto::CopyObjectRequest>,
-    ) -> Result<Response<SubmitTransferResponse>, Status> {
-        self.submit_object_copy(
-            request,
-            "submit_classed_copy_object",
-            crate::executor::copy::CLASSED_KIND,
-        )
     }
 
     async fn get_transfer_job(
