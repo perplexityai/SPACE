@@ -212,7 +212,7 @@ fn lifecycle_cases(
 
 #[test]
 fn lifecycle_payload_fixture_decodes_and_re_encodes() -> TestResult {
-    let cases: Vec<(&str, SandboxLifecycleOperationPayload)> = SandboxLifecycleAction::ALL
+    let mut cases: Vec<(&str, SandboxLifecycleOperationPayload)> = SandboxLifecycleAction::ALL
         .iter()
         .flat_map(|&action| {
             lifecycle_cases(action)
@@ -225,11 +225,24 @@ fn lifecycle_payload_fixture_decodes_and_re_encodes() -> TestResult {
                             action,
                             rollback,
                             wake_activity,
+                            delete_if_idle: None,
                         },
                     )
                 })
         })
         .collect();
+    cases.push((
+        "delete if idle",
+        SandboxLifecycleOperationPayload {
+            sandbox_id: SANDBOX,
+            action: SandboxLifecycleAction::Delete,
+            rollback: None,
+            wake_activity: None,
+            delete_if_idle: Some(DeleteIfIdle {
+                idle_since: time::OffsetDateTime::from_unix_timestamp(1_767_323_045)?,
+            }),
+        },
+    ));
     assert_payload_fixture(
         "sandbox-lifecycle.json",
         include_str!("fixtures/sandbox-lifecycle.json"),
@@ -240,11 +253,16 @@ fn lifecycle_payload_fixture_decodes_and_re_encodes() -> TestResult {
                 action,
                 rollback,
                 wake_activity,
+                delete_if_idle,
             } = got;
             assert_eq!(sandbox_id, &want.sandbox_id, "{case}: sandbox_id");
             assert_eq!(action, &want.action, "{case}: action");
             assert_eq!(rollback, &want.rollback, "{case}: rollback");
             assert_eq!(wake_activity, &want.wake_activity, "{case}: wake_activity");
+            assert_eq!(
+                delete_if_idle, &want.delete_if_idle,
+                "{case}: delete_if_idle"
+            );
         },
     )
 }

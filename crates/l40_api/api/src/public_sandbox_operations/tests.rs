@@ -1331,6 +1331,7 @@ fn wake_payload_without_an_activity_is_wire_compatible_with_old_shape() {
             action: SandboxLifecycleAction::Wake,
             rollback: None,
             wake_activity,
+            delete_if_idle: None,
         }
         .into_json()
     };
@@ -1764,6 +1765,7 @@ fn claimed_delete_operation(
             action: SandboxLifecycleAction::Delete,
             rollback: None,
             wake_activity: None,
+            delete_if_idle: None,
         })
         .expect("delete payload serializes"),
         attempts: 1,
@@ -1808,6 +1810,7 @@ async fn pause_of_a_sandbox_without_a_runtime_fails_as_a_conflict() -> TestResul
                 action: SandboxLifecycleAction::Pause,
                 rollback: None,
                 wake_activity: None,
+                delete_if_idle: None,
             })?,
             ..claimed_delete_operation(sandbox_id, org_id, Some(user_id), ApiProduct::Native)
         };
@@ -1863,6 +1866,7 @@ async fn pause_of_a_sandbox_without_a_runtime_fails_as_a_conflict() -> TestResul
             action: SandboxLifecycleAction::Pause,
             rollback: None,
             wake_activity: None,
+            delete_if_idle: None,
         })?,
         ..claimed_delete_operation(sandbox_id, org_id, Some(user_id), ApiProduct::Native)
     };

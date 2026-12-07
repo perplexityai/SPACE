@@ -1110,6 +1110,7 @@ async fn enqueue_lifecycle_operation(
         action,
         rollback,
         wake_activity: None,
+        delete_if_idle: None,
     }
     .into_json();
     let input = CreatePublicOperation {

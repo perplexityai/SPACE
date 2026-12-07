@@ -1174,6 +1174,7 @@ mod not_running {
                     action: SandboxLifecycleAction::Wake,
                     rollback: None,
                     wake_activity: None,
+                    delete_if_idle: None,
                 }
                 .into_json(),
                 idempotency: None,
@@ -2071,6 +2072,7 @@ mod not_running {
                     action: SandboxLifecycleAction::Wake,
                     rollback: None,
                     wake_activity: None,
+                    delete_if_idle: None,
                 }
                 .into_json(),
                 None,

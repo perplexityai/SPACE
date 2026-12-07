@@ -2070,6 +2070,7 @@ where
         lock_sandbox_queue(tx, input.org_id, target_id).await?;
     }
     let operation_id = OperationId::new();
+    let guarded_delete = input.payload_json.get("delete_if_idle").is_some();
     // Stamp `requested_at` at insert, not at the transaction's start: a lock
     // wait above or in the caller can outlast an operation for the same
     // target that commits first, and the dispatcher orders by this column.
@@ -2108,6 +2109,7 @@ where
 
     let mut superseded = SupersededCreates::default();
     if input.kind == OperationKind::DeleteSandbox
+        && !guarded_delete
         && input.target_type == Some(OperationTargetType::Sandbox)
         && let Some(target_id) = input.target_id
     {
