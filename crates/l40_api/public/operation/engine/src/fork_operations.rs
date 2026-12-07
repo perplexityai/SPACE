@@ -226,32 +226,10 @@ impl From<ForkSandboxLifetimeSeconds> for u32 {
     }
 }
 
-/// Provider-neutral storage tier an explicitly classed fork's copied disk
-/// must land in. Both tiers are readable without a restore step; `Cold` is
-/// cheaper to store and costlier to read. The persisted names are part of
-/// the stored payload and request fingerprint.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum ForkDiskStorageClass {
-    #[serde(rename = "HOT")]
-    Hot,
-    #[serde(rename = "COLD")]
-    Cold,
-}
-
-impl From<ForkDiskStorageClass> for pplx_space_sbx_mgr_client::proto::ForkDiskStorageClass {
-    fn from(class: ForkDiskStorageClass) -> Self {
-        match class {
-            ForkDiskStorageClass::Hot => Self::Hot,
-            ForkDiskStorageClass::Cold => Self::Cold,
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ForkRequest {
     timeout: ForkSandboxLifetimeSeconds,
     count: ForkCount,
-    disk_storage_class: Option<ForkDiskStorageClass>,
 }
 
 impl ForkRequest {
@@ -259,18 +237,7 @@ impl ForkRequest {
         Ok(Self {
             timeout: timeout.unwrap_or(DEFAULT_FORK_TIMEOUT_SECONDS).try_into()?,
             count: count.unwrap_or(DEFAULT_FORK_COUNT).try_into()?,
-            disk_storage_class: None,
         })
-    }
-
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn with_disk_storage_class(mut self, class: ForkDiskStorageClass) -> Self {
-        self.disk_storage_class = Some(class);
-        self
-    }
-
-    pub(crate) const fn disk_storage_class(&self) -> Option<ForkDiskStorageClass> {
-        self.disk_storage_class
     }
 
     pub const fn timeout(self) -> ForkSandboxLifetimeSeconds {
@@ -308,9 +275,6 @@ pub struct ForkSandboxPayloadV1 {
     /// activation to it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     client_id: Option<ClientId>,
-    // An explicit class may only be encoded by the V2 envelope.
-    #[serde(skip)]
-    disk_storage_class: Option<ForkDiskStorageClass>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -596,39 +560,14 @@ pub struct ForkTargetConfig {
 pub enum ForkSandboxPayload {
     #[serde(rename = "1")]
     V1(ForkSandboxPayloadV1),
-    #[serde(rename = "2")]
-    V2 {
-        disk_storage_class: ForkDiskStorageClass,
-        #[serde(flatten)]
-        fork: ForkSandboxPayloadV1,
-    },
 }
 
 impl ForkSandboxPayload {
     pub fn into_v1(self) -> ForkSandboxPayloadV1 {
-        match self {
-            Self::V1(payload) => payload,
-            Self::V2 {
-                disk_storage_class,
-                mut fork,
-            } => {
-                fork.disk_storage_class = Some(disk_storage_class);
-                fork
-            }
-        }
+        let Self::V1(payload) = self;
+        payload
     }
 
-    pub fn from_payload(payload: ForkSandboxPayloadV1) -> Self {
-        match payload.disk_storage_class {
-            None => Self::V1(payload),
-            Some(disk_storage_class) => Self::V2 {
-                disk_storage_class,
-                fork: payload,
-            },
-        }
-    }
-
-    #[cfg(any(test, feature = "test-support"))]
     pub fn v1(payload: ForkSandboxPayloadV1) -> Self {
         Self::V1(payload)
     }
@@ -675,12 +614,7 @@ impl ForkSandboxPayloadV1 {
             target_sandbox_id: SandboxId::new(),
             workflow: ForkWorkflowState::AwaitingSource,
             client_id: None,
-            disk_storage_class: request.disk_storage_class(),
         }
-    }
-
-    pub const fn disk_storage_class(&self) -> Option<ForkDiskStorageClass> {
-        self.disk_storage_class
     }
 
     pub const fn source_sandbox_id(&self) -> SandboxId {
@@ -1113,7 +1047,7 @@ fn prepare_fork_operation(
         input.source_sandbox_id,
         pplx_space_env_vars::env_flag_var(FORK_PUBLIC_TARGET_ID_ENV, false),
     );
-    let payload_json = serde_json::to_value(ForkSandboxPayload::from_payload(payload))?;
+    let payload_json = serde_json::to_value(ForkSandboxPayload::v1(payload))?;
     Ok(PreparedForkOperation {
         source_id,
         payload_json,
@@ -1213,8 +1147,6 @@ struct ForkRequestFingerprint {
     // Omitted when empty so forks without additions keep their fingerprints.
     #[serde(skip_serializing_if = "crate::egress_profiles::EgressProfileSelection::is_empty")]
     egress_profile_additions: crate::egress_profiles::EgressProfileSelection,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    disk_storage_class: Option<ForkDiskStorageClass>,
 }
 
 fn fork_request_fingerprint(
@@ -1229,7 +1161,6 @@ fn fork_request_fingerprint(
         requested_count: request.count(),
         federated_subject_id: federated_subject_id.cloned(),
         egress_profile_additions: egress_profile_additions.clone(),
-        disk_storage_class: request.disk_storage_class(),
     })?;
     RequestFingerprint::parse(hex::encode(Sha256::digest(bytes))).map_err(Into::into)
 }
