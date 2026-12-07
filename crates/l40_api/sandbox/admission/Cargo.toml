@@ -55,6 +55,7 @@ tokio = { workspace = true, features = ["macros", "rt", "time"] }
 
 # internal
 pplx-space-db-test-fixtures = { workspace = true }
+pplx-space-metrics-emit = { workspace = true, features = ["test-capture"] }
 pplx-space-direct-coordinator = { workspace = true }
 pplx-space-node-model = { workspace = true }
 pplx-space-node-status-store = { workspace = true, features = ["test-support"] }

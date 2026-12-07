@@ -625,16 +625,15 @@ pub mod errors {
             )
         }
 
-        /// The cluster-wide request cap on restore-capable routes refused this
-        /// request before any work. Server-wide, like the activation
-        /// limiter's 429, and worded the same way so a client treats it as
-        /// load shedding rather than its own concurrency. Pair with
-        /// [`Self::with_retry_after`].
+        /// A cluster-wide request-rate limit refused this request before any
+        /// work. Server-wide, like the activation limiter's 429, and worded
+        /// the same way so a client treats it as load shedding rather than
+        /// its own concurrency. Pair with [`Self::with_retry_after`].
         pub fn server_rate_limited() -> Self {
             Self::new(
                 StatusCode::TOO_MANY_REQUESTS,
-                "Server rate limit: the sandbox platform is shedding connect/resume load to \
-                 protect shared cluster capacity. Not specific to your client — retry with backoff.",
+                "Server rate limit: the sandbox platform is shedding load to protect \
+                  shared cluster capacity. Not specific to your client — retry with backoff.",
             )
             .with_classification(ResponseOrigin::Cluster, ResponseKind::Admission)
         }
