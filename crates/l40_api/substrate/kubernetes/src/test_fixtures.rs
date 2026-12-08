@@ -1750,6 +1750,7 @@ pub mod pooled_adoption {
                 PREPARE_TIMEOUT,
             )
             .await
+            .map(|_| ())
     }
 
     /// A substrate that reaches the worker on `worker_port` as the claimed pod
