@@ -113,6 +113,23 @@ fn clamped_capacity_is_held_while_memory_is_unreadable() {
 }
 
 #[test]
+fn held_capacity_is_patched_back_over_a_delayed_older_patch() {
+    // This process last applied 0; a delayed patch to 40 landed after it.
+    // Memory is unreadable, so 0 is held and patched back.
+    let held = held_network_slot_capacity(true, None, true, Some("0"), Some("40"));
+    assert_eq!(
+        network_slot_capacity_to_apply("64", held, Some("0"), Some("40")),
+        Some("0")
+    );
+    // A fresh process has no attempt of its own and holds what the Node shows.
+    let held = held_network_slot_capacity(true, None, true, None, Some("40"));
+    assert_eq!(
+        network_slot_capacity_to_apply("64", held, None, Some("40")),
+        None
+    );
+}
+
+#[test]
 fn clamped_node_reopens_to_max_slots_under_a_node_manager_that_does_not_measure() {
     // A node-manager without memory admission answers the request with
     // neither a count nor the unreadable signal; a Node it left clamped at 3

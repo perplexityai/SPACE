@@ -85,7 +85,7 @@ async fn reconcile_serialized(
         status.leased_slots,
         status.memory_admittable_sandboxes,
     );
-    let desired = capacity.to_string();
+    let computed = capacity.to_string();
 
     let current_metadata = node_cache.metadata().ok_or_else(|| {
         NetworkSlotCapacityReconcileError::NodeCacheNotReady {
@@ -93,30 +93,28 @@ async fn reconcile_serialized(
         }
     })?;
 
-    if let Some(held) = held_network_slot_capacity(
+    let cached = current_metadata.network_slots_capacity.as_deref();
+    let held = held_network_slot_capacity(
         memory_clamp,
         status.memory_admittable_sandboxes,
         status.memory_admission_unreadable,
         applied.as_deref(),
-        current_metadata.network_slots_capacity.as_deref(),
-    ) {
+        cached,
+    );
+    if let Some(held) = held {
         tracing::warn!(
             %node_name,
             held,
             max_slots,
-            "node memory admission count unavailable; holding the advertised network-slot capacity"
+            "node memory admission count unavailable; holding the network-slot capacity"
         );
-        return Ok(());
     }
-
-    if network_slot_capacity_current(
-        current_metadata.network_slots_capacity.as_deref(),
-        applied.as_deref(),
-        &desired,
-    ) {
+    let Some(desired) = network_slot_capacity_to_apply(&computed, held, applied.as_deref(), cached)
+    else {
         tracing::debug!(%node_name, max_slots, capacity, "network-slot capacity already current");
         return Ok(());
-    }
+    };
+    let desired = desired.to_owned();
 
     // Recorded before the request: a patch that errors or times out may still
     // land, so the skip above trusts the cache only once it matches the last
@@ -138,7 +136,7 @@ async fn reconcile_serialized(
     tracing::info!(
         %node_name,
         max_slots,
-        capacity,
+        capacity = desired,
         leased_slots = status.leased_slots,
         memory_admittable_sandboxes = ?status.memory_admittable_sandboxes,
         "network-slot capacity advertised on Node status"
@@ -155,7 +153,7 @@ async fn reconcile_serialized(
 /// then fails a bound pod it has not yet admitted with
 /// an `OutOf<resource>` reason, as memory admission would have
 /// refused it. `None` means no memory count: `max_slots` here, though the
-/// reconcile holds an already-advertised capacity instead when node-manager
+/// reconcile holds the capacity it last advertised instead when node-manager
 /// reports memory unreadable (see [`held_network_slot_capacity`]).
 /// While memory is not the binding limit this returns `max_slots`, so the
 /// Node is not re-patched on every memory fluctuation.
@@ -209,9 +207,11 @@ pub(super) type AppliedNetworkSlotCapacity = std::sync::Arc<tokio::sync::Mutex<O
 /// With the clamp on, node-manager reports `memory_admission_unreadable` when
 /// it can't read node memory or its leases, and its allocate path then
 /// refuses new sandboxes. Falling back to `max_slots` would steer pods onto a
-/// node that refuses them, so while the Node shows an advertisement it is
-/// held (logged as this process's last attempt, else the Node's) until a
-/// count arrives. A node-manager that returns neither a count nor the signal
+/// node that refuses them, so while the Node shows an advertisement the
+/// capacity is held until a count arrives: this process's last attempt, else
+/// (a fresh process) what the Node shows. Holding the last attempt rather
+/// than the Node's value means a delayed older patch that overwrote it is
+/// patched back (see [`network_slot_capacity_to_apply`]). A node-manager that returns neither a count nor the signal
 /// doesn't measure, and gets `max_slots` like the clamp off. A Node with no
 /// advertisement gets `max_slots` too, even when this process attempted one:
 /// that attempt was rejected or the Node was replaced, and holding would
@@ -228,6 +228,18 @@ fn held_network_slot_capacity<'a>(
     }
     cached?;
     applied.or(cached)
+}
+
+/// The value to patch onto the Node, or `None` when it is already current:
+/// the held capacity when there is one, else the computed one.
+fn network_slot_capacity_to_apply<'a>(
+    computed: &'a str,
+    held: Option<&'a str>,
+    applied: Option<&str>,
+    cached: Option<&str>,
+) -> Option<&'a str> {
+    let desired = held.unwrap_or(computed);
+    (!network_slot_capacity_current(cached, applied, desired)).then_some(desired)
 }
 
 fn network_slot_capacity_current(
