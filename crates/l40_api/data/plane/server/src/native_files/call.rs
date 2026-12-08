@@ -358,6 +358,10 @@ impl FileCallFailure for CallFailure {
     fn is_lock_contention(&self) -> bool {
         false
     }
+
+    fn is_refused_for_successor(&self) -> bool {
+        matches!(self, Self::Worker(error) if error.is_refused_for_successor())
+    }
 }
 
 /// The public error for `operation`'s failed sandbox call.
@@ -435,5 +439,10 @@ impl FileCallFailure for WorkerCallError {
 
     fn is_lock_contention(&self) -> bool {
         false
+    }
+
+    fn is_refused_for_successor(&self) -> bool {
+        self.worker_failure()
+            .is_some_and(|failure| failure.is_refused_for_successor())
     }
 }

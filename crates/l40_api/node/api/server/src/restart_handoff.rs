@@ -252,6 +252,59 @@ pub(crate) fn mark_unsent_for_successor(status: Status) -> Status {
     }
 }
 
+/// The sandbox-manager connection a client-streamed write goes out on.
+///
+/// node-api cannot replay a streamed write, so its caller resends one the
+/// restart drain refused. The shared stream connection can stay pinned to the
+/// draining predecessor, which keeps refusing it, so for one handoff budget
+/// after a refusal each write dials the socket afresh, as the unary replay
+/// does, to reach whichever process owns it now. Writes share one
+/// single-flight dialer of their own, and any dial it made within
+/// [`SHARED_DIAL_TTL`] is reused even if a later refusal came in after it,
+/// so every write on this node-api dials at most about twice per second
+/// however often the predecessor refuses. A reused dial that still reaches
+/// a draining predecessor is refused again before dispatch, marked, and
+/// resent. One whose connection the predecessor has since closed fails
+/// unmarked, and the Native resend helper does not resend that failure, as
+/// the write may have been dispatched. A dial that fails sent nothing, so it
+/// returns marked for the successor.
+pub(crate) async fn sbx_streams_for_write(
+    clients: &BackendClients,
+) -> Result<SandboxManagerGrpcClient, Status> {
+    let refused_at = *clients
+        .write_handoff()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !refused_at.is_some_and(|at| at.elapsed() < PEER_RESTART_RETRY_POLICY.max_elapsed) {
+        return Ok(clients.sbx_streams());
+    };
+    #[cfg(test)]
+    if let Some(successor) = clients.sbx_successor_for_tests() {
+        return Ok(successor);
+    }
+    // Its own dialer: the stream replays' dialer also serves read probes,
+    // which need a dial newer than their failure and would otherwise hold
+    // up writes that could reuse a young one.
+    static WRITES: std::sync::OnceLock<RestartHandoffDialer<SandboxManagerGrpcClient>> =
+        std::sync::OnceLock::new();
+    let (_, result) = WRITES
+        .get_or_init(|| RestartHandoffDialer::new(SHARED_DIAL_TTL))
+        .fresh_client(0, None, &dial_fresh)
+        .await;
+    result.map_err(mark_restart_retry_on_successor)
+}
+
+/// Record a client-streamed write the restart drain refused, so the resend
+/// [`sbx_streams_for_write`] routes dials the successor.
+pub(crate) fn note_write_refusal(clients: &BackendClients, status: &Status) {
+    if is_restart_retry_on_successor(status) {
+        *clients
+            .write_handoff()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(tokio::time::Instant::now());
+    }
+}
+
 /// Forward one sandbox-manager RPC, replaying it only across a restart
 /// handoff.
 ///

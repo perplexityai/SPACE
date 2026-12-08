@@ -17,6 +17,9 @@ pub trait FileCallFailure: fmt::Display {
     fn is_refused_before_start(&self) -> bool;
     /// A statement in the answering server's own database lost a lock race.
     fn is_lock_contention(&self) -> bool;
+    /// Sandbox-manager's restart handoff refused the call before dispatch,
+    /// so the sandbox never saw it and its successor will serve it again.
+    fn is_refused_for_successor(&self) -> bool;
     /// The sandbox was refused the call because it is at rest and its wake
     /// policy does not let this request wake it, with the state it was in.
     fn sandbox_not_running(&self) -> Option<(SandboxId, SandboxLifecycle)> {
@@ -35,6 +38,7 @@ pub struct WorkerFailure {
     message: String,
     retry_after: Option<Duration>,
     refused_before_start: bool,
+    refused_for_successor: bool,
     guest_path_not_found: bool,
 }
 
@@ -48,6 +52,7 @@ impl WorkerFailure {
                 message: format!("sandbox storage is full: {}", status.message()),
                 retry_after: None,
                 refused_before_start: false,
+                refused_for_successor: false,
                 guest_path_not_found: false,
             };
         }
@@ -61,18 +66,25 @@ impl WorkerFailure {
                 message: status.message().to_owned(),
                 retry_after: Some(TRANSPORT_FAILURE_RETRY_AFTER),
                 refused_before_start: pplx_space_common_grpc::is_client_connect_failure(status),
+                refused_for_successor: false,
                 guest_path_not_found: false,
             };
         }
         // The backend's own message, not tonic's `code: …, message: …`
         // rendering, and its retry hint (a refusal made before anything
-        // started carries one) as `Retry-After`.
+        // started carries one) as `Retry-After`. A restart-handoff refusal
+        // carries none; the successor is seconds away, so a client that
+        // still sees one is told to try again as after a failed connection.
+        let refused_for_successor =
+            pplx_space_sbx_mgr_protocol::is_restart_retry_on_successor(status);
         Self {
             status: http_status_for_grpc_code(status.code()),
             message: status.message().to_owned(),
             retry_after: pplx_space_common_grpc::retry_after(status)
-                .map(|try_again| try_again.clamp(Duration::from_secs(1), Duration::from_secs(60))),
+                .map(|try_again| try_again.clamp(Duration::from_secs(1), Duration::from_secs(60)))
+                .or(refused_for_successor.then_some(TRANSPORT_FAILURE_RETRY_AFTER)),
             refused_before_start: pplx_space_common_grpc::is_refused_before_start(status),
+            refused_for_successor,
             guest_path_not_found: pplx_space_rpc_status_protocol::is_guest_path_not_found(status),
         }
     }
@@ -107,6 +119,10 @@ impl FileCallFailure for WorkerFailure {
 
     fn is_lock_contention(&self) -> bool {
         false
+    }
+
+    fn is_refused_for_successor(&self) -> bool {
+        self.refused_for_successor
     }
 }
 

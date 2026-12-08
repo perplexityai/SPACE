@@ -37,7 +37,14 @@ pub struct BackendClients {
     /// tests, which have no sandbox-manager socket to dial.
     #[cfg(test)]
     sbx_successor: Option<SandboxManagerGrpcClient>,
+    /// When sandbox-manager's restart drain last refused a client-streamed
+    /// write; see [`crate::restart_handoff::sbx_streams_for_write`].
+    write_handoff: WriteHandoff,
 }
+
+/// When sandbox-manager's restart drain last refused a `SpacedWrite` this
+/// node-api forwarded, shared by every clone of one [`BackendClients`].
+pub(crate) type WriteHandoff = std::sync::Arc<std::sync::Mutex<Option<tokio::time::Instant>>>;
 
 #[derive(Debug, thiserror::Error)]
 pub enum BackendClientError {
@@ -63,6 +70,7 @@ impl BackendClients {
             build_mgr: build_mgr_lazy(),
             #[cfg(test)]
             sbx_successor: None,
+            write_handoff: Default::default(),
         }
     }
 
@@ -81,6 +89,7 @@ impl BackendClients {
             build_mgr: build_mgr_lazy(),
             #[cfg(test)]
             sbx_successor: None,
+            write_handoff: Default::default(),
         })
     }
 
@@ -96,7 +105,12 @@ impl BackendClients {
             build_mgr: pplx_space_build_mgr_client::client_with_token(channel, "test-token")
                 .expect("test build-manager client"),
             sbx_successor: None,
+            write_handoff: Default::default(),
         }
+    }
+
+    pub(crate) fn write_handoff(&self) -> &WriteHandoff {
+        &self.write_handoff
     }
 
     /// Carry streamed sandbox-manager calls on `channel`, apart from the rest.

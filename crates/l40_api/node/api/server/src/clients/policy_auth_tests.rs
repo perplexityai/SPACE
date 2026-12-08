@@ -403,6 +403,7 @@ async fn backend_with_scope(
         build_mgr: pplx_space_build_mgr_client::client_with_token(channel, STATIC_TOKEN)
             .expect("backend bearer"),
         sbx_successor: None,
+        write_handoff: Default::default(),
     };
     (clients, calls, shutdown, servers)
 }

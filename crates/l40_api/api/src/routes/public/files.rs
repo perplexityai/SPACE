@@ -2,7 +2,9 @@ use pplx_space_accounts::OrgId;
 use pplx_space_postgres_pool::Db;
 use pplx_space_public_api_http::PublicJson;
 
+use std::borrow::Cow;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::metrics::sandbox::api::SandboxApiMetricIdentity;
 use axum::{
@@ -16,9 +18,10 @@ use futures_util::{Stream, StreamExt, stream};
 use pplx_space_guest_process::IdempotencyKey;
 use pplx_space_native_files::{
     BatchEntry, admit_list_entry, decode_write_batch_entries, decode_write_chunks, guest_key,
-    list_depth, parse_guest_path, parse_guest_user, public_file_info, shared_spaced_write_requests,
-    spaced_write_requests, start_read, validate_modified_filters, validate_read_length,
-    validate_tracking_enabled, validate_write_batch_shape, write_creating_parents,
+    list_depth, parse_guest_path, parse_guest_user, public_file_info,
+    resend_while_sandbox_manager_hands_over, shared_spaced_write_requests, start_read,
+    validate_modified_filters, validate_read_length, validate_tracking_enabled,
+    validate_write_batch_shape, write_creating_parents,
 };
 use pplx_space_node_api_client::NodeApiOperationBudget;
 use pplx_space_public_api::routes::{
@@ -207,46 +210,50 @@ pub async fn write_file(
     let guest_key = guest_key(WRITE_FILE, &idempotency_key, &fingerprint)?;
     bind_request_key(&state, &sandbox, WRITE_FILE, &idempotency_key, &fingerprint).await?;
     let metric = SandboxApiMetricIdentity::native("files_write");
+    // Kept for a resend and for a `parents` write's second attempt; each
+    // attempt copies one chunk at a time. node-api cannot replay a streamed
+    // write across sandbox-manager's restart handoff, so this server, which
+    // holds the whole body, resends it.
+    let chunks: Arc<[Vec<u8>]> = chunks.into();
+    let sent = AtomicBool::new(false);
+    let (state_ref, sandbox_ref, path_ref, chunks_ref, user_ref, sent_ref) =
+        (&state, &sandbox, &path, &chunks, &user, &sent);
+    let attempt = |key: IdempotencyKey| {
+        resend_while_sandbox_manager_hands_over(move || {
+            let requests = stream::iter(shared_spaced_write_requests(
+                sandbox_ref.id,
+                path_ref.clone(),
+                append,
+                key.clone(),
+                Arc::clone(chunks_ref),
+                user_ref.clone(),
+            ));
+            let sent_before = sent_ref.swap(true, Ordering::Relaxed);
+            async move {
+                let sandbox = sandbox_for_send(&state_ref.pool, sandbox_ref, sent_before).await?;
+                state_ref
+                    .sandbox_controller
+                    .spaced_write(&state_ref.pool, &sandbox, metric, requests)
+                    .await
+            }
+        })
+    };
     if !parents {
-        let response = state
-            .sandbox_controller
-            .spaced_write(
-                &state.pool,
-                &sandbox,
-                metric,
-                stream::iter(spaced_write_requests(
-                    sandbox.id, path, append, guest_key, chunks, user,
-                )),
-            )
-            .await
-            .map_err(controller_error)?;
+        let response = attempt(guest_key).await.map_err(controller_error)?;
         return Ok(Json(FileWriteResponse {
             bytes_written: response.bytes_written,
         }));
     }
-    // Kept for a second attempt; each attempt copies one chunk at a time.
-    let chunks: Arc<[Vec<u8>]> = chunks.into();
-    let attempt = |key: IdempotencyKey| {
-        state.sandbox_controller.spaced_write(
-            &state.pool,
-            &sandbox,
-            metric,
-            stream::iter(shared_spaced_write_requests(
-                sandbox.id,
-                path.clone(),
-                append,
-                key,
-                Arc::clone(&chunks),
-                user.clone(),
-            )),
-        )
-    };
     let response = write_creating_parents(
         &guest_key,
         [path.as_str()],
         user.as_ref(),
         |key| attempt(key.clone()),
-        |request| mkdir_parent(&state, &state.pool, &sandbox, request),
+        // A mkdir follows a write send, which may have started the wake.
+        |request| async move {
+            let sandbox = sandbox_for_send(&state_ref.pool, sandbox_ref, true).await?;
+            mkdir_parent(state_ref, &state_ref.pool, &sandbox, request).await
+        },
         sandbox.id,
     )
     .await
@@ -254,6 +261,29 @@ pub async fn write_file(
     Ok(Json(FileWriteResponse {
         bytes_written: response.bytes_written,
     }))
+}
+
+/// The sandbox row a write's send connects with. Each send connects through
+/// the access path, which charges an implicit wake when the row it is given
+/// is dormant. The first send uses the row the request was authorized with.
+/// A later send (a resend after a restart-handoff refusal, or a `parents`
+/// write's mkdir and second attempt) reads the row again: the request's row still
+/// shows the lifecycle from before the first send, so it would charge again
+/// for a wake that send already started. The current row is charged only
+/// when no earlier send started the wake.
+async fn sandbox_for_send<'a>(
+    db: &Db,
+    sandbox: &'a Sandbox,
+    sent_before: bool,
+) -> Result<Cow<'a, Sandbox>, ControllerError> {
+    if !sent_before {
+        return Ok(Cow::Borrowed(sandbox));
+    }
+    crate::controllers::sandbox::fetch_sandbox(db, sandbox.id)
+        .await
+        .map_err(|error| crate::controllers::db_contention_error("reload the sandbox", &error))?
+        .map(Cow::Owned)
+        .ok_or_else(|| ControllerError::not_found("sandbox no longer exists"))
 }
 
 pub async fn write_file_batch(
@@ -288,13 +318,26 @@ pub async fn write_file_batch(
         &fingerprint,
     )
     .await?;
+    // As for a single write, a send after the first reads the row again, so
+    // a wake an earlier send started is not charged twice.
+    let sent = AtomicBool::new(false);
+    let (state_ref, sandbox_ref, sent_ref) = (&state, &sandbox, &sent);
     let attempt = |entries: Vec<SpacedWriteBatchEntry>, key: &IdempotencyKey| {
-        state.sandbox_controller.spaced_write_batch(
-            &state.pool,
-            &sandbox,
-            SandboxApiMetricIdentity::native("files_write_batch"),
-            pplx_space_native_files::write_batch_request(sandbox.id, entries, key, user.as_ref()),
-        )
+        let request =
+            pplx_space_native_files::write_batch_request(sandbox.id, entries, key, user.as_ref());
+        let sent_before = sent_ref.swap(true, Ordering::Relaxed);
+        async move {
+            let sandbox = sandbox_for_send(&state_ref.pool, sandbox_ref, sent_before).await?;
+            state_ref
+                .sandbox_controller
+                .spaced_write_batch(
+                    &state_ref.pool,
+                    &sandbox,
+                    SandboxApiMetricIdentity::native("files_write_batch"),
+                    request,
+                )
+                .await
+        }
     };
     let response = if parents {
         let paths: Vec<String> = entries.iter().map(|entry| entry.path.clone()).collect();
@@ -303,7 +346,11 @@ pub async fn write_file_batch(
             paths.iter().map(String::as_str),
             user.as_ref(),
             |key| attempt(entries.clone(), key),
-            |request| mkdir_parent(&state, &state.pool, &sandbox, request),
+            // A mkdir follows a write send, which may have started the wake.
+            |request| async move {
+                let sandbox = sandbox_for_send(&state_ref.pool, sandbox_ref, true).await?;
+                mkdir_parent(state_ref, &state_ref.pool, &sandbox, request).await
+            },
             sandbox.id,
         )
         .await

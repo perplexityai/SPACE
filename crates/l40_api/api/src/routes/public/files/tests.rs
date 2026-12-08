@@ -5,7 +5,7 @@ use pplx_space_native_files::limits::{
 };
 use pplx_space_native_files::{
     decode_write_payload, deepest_parent_directories, public_file_event_kind, public_file_type,
-    spaced_mkdir_request, write_parent_directory,
+    spaced_mkdir_request, spaced_write_requests, write_parent_directory,
 };
 use pplx_space_public_api::{FileEventKind, FileType, PublicSandboxId};
 use pplx_space_sandbox_model::SandboxId;
@@ -993,6 +993,59 @@ mod key_binding {
             ],
         )
         .await
+    }
+}
+
+/// A write's later sends read its sandbox again, so the access path charges
+/// one implicit wake per write: a wake an earlier send started is not charged
+/// again, and a refused send that started none does not use up the charge.
+mod later_sends {
+    use super::batch_body_limits::seed_stopped_sandbox;
+    use super::*;
+    use crate::controllers::sandbox::{fetch_sandbox, lifecycle::SandboxAction};
+    use crate::controllers::substrate::ExecutionActivityKind;
+    use pplx_space_db_test_fixtures::{TestDbResult, pg_test_db};
+    use pplx_space_sandbox_store::action_stamp::{
+        ActionStamp, StartSubstrate, stamp_action_lifecycle,
+    };
+
+    fn charges_a_wake(sandbox: &Sandbox) -> bool {
+        SandboxAction::ImplicitWake(ExecutionActivityKind::Access)
+            .activation_class(sandbox.lifecycle.parse().ok())
+            .is_some()
+    }
+
+    #[tokio::test]
+    async fn a_later_send_charges_only_a_wake_no_earlier_send_started() -> TestDbResult<()> {
+        let test_db = pg_test_db().await?;
+        let id = seed_stopped_sandbox(&test_db.pool).await?;
+        let db = Db::from(test_db.pool.clone());
+        let authorized = fetch_sandbox(&db, id).await?.ok_or("seeded sandbox")?;
+
+        assert!(charges_a_wake(
+            &*sandbox_for_send(&db, &authorized, false).await?
+        ));
+        // The first send was refused before it woke anything.
+        assert!(charges_a_wake(
+            &*sandbox_for_send(&db, &authorized, true).await?
+        ));
+
+        // The first send's wake started the sandbox; the request's row still
+        // reads stopped.
+        if !stamp_action_lifecycle(
+            &test_db.pool,
+            id,
+            ActionStamp::Start(StartSubstrate::ClaimsRestoring),
+        )
+        .await?
+        {
+            return Err("the stopped row takes the start stamp".into());
+        }
+        assert!(charges_a_wake(&authorized));
+        assert!(!charges_a_wake(
+            &*sandbox_for_send(&db, &authorized, true).await?
+        ));
+        Ok(())
     }
 }
 

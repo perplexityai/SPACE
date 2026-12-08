@@ -31,6 +31,9 @@ pub struct ControllerError {
     /// The backend refused this request before doing any of its work, as its
     /// status said (`pplx_space_common_grpc::is_refused_before_start`).
     refused_before_start: bool,
+    /// Sandbox-manager's restart handoff refused this call before dispatch
+    /// (`pplx_space_sbx_mgr_protocol::is_restart_retry_on_successor`).
+    refused_for_successor: bool,
     /// The guest reported the requested path missing, as its status said
     /// (`pplx_space_rpc_status_protocol::is_guest_path_not_found`).
     guest_path_not_found: bool,
@@ -173,6 +176,7 @@ impl ControllerError {
             retry_after_header: None,
             retry_after_cause: None,
             refused_before_start: false,
+            refused_for_successor: false,
             guest_path_not_found: false,
         }
     }
@@ -717,9 +721,11 @@ impl From<tonic::Status> for ControllerError {
         let http_status = failure.status();
         let retry_after = failure.retry_after();
         let refused_before_start = failure.is_refused_before_start();
+        let refused_for_successor = failure.is_refused_for_successor();
         let guest_path_not_found = failure.is_guest_path_not_found();
         let mut error = Self::new(http_status, failure.into_message());
         error.refused_before_start = refused_before_start;
+        error.refused_for_successor = refused_for_successor;
         error.guest_path_not_found = guest_path_not_found;
         match retry_after {
             Some(try_again) => error.with_retry_after_header(try_again),
@@ -776,6 +782,10 @@ impl pplx_space_native_files::FileCallFailure for ControllerError {
 
     fn is_lock_contention(&self) -> bool {
         ControllerError::is_lock_contention(self)
+    }
+
+    fn is_refused_for_successor(&self) -> bool {
+        self.refused_for_successor
     }
 
     fn sandbox_not_running(
