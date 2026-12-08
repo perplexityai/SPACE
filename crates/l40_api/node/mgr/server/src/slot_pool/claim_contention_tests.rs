@@ -230,8 +230,10 @@ async fn reset_slot_defers_a_claimed_sandbox_and_requeues_itself() {
 
         let claim = holder.claim(&pool, &sandbox_id);
         let (teardown, teardowns) = refusing_teardown!();
+        let (reset_in_place, _) = refusing_reset!();
+        let (cleanup, _) = refusing_cleanup!();
         assert_eq!(
-            reset_slot_with(pool.clone(), 0, teardown).await,
+            reset_slot_with_in_place(pool.clone(), 0, teardown, reset_in_place, cleanup).await,
             ResetAttempt::ClaimHeld {
                 sandbox_id: sandbox_id.clone()
             },
