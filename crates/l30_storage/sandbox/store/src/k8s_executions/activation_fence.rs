@@ -94,10 +94,10 @@ pub async fn complete_attempt(
 }
 
 /// Clear the fence `activation_attempt_id` holds on the active execution at
-/// `generation`, whatever the sandbox's lifecycle, once the caller knows the
-/// attempt is finished. Writes an **operation step** (the attempt's release).
-/// Returns the number of rows changed: `0` when the attempt no longer holds
-/// the fence.
+/// `generation` when the sandbox is not `deleting` or `deleted`, once the
+/// caller knows the attempt is finished. Writes an **operation step** (the
+/// attempt's release). Returns the number of rows changed: `0` when the
+/// attempt no longer holds the fence or a delete owns the sandbox.
 pub async fn release_finished_attempt(
     executor: impl Executor<'_>,
     sandbox_id: SandboxId,
@@ -105,13 +105,23 @@ pub async fn release_finished_attempt(
     activation_attempt_id: SandboxActivationAttemptId,
 ) -> Result<u64, DbError> {
     let changed = sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions
-                SET activation_attempt_id = NULL,
-                    activation_attempt_expires_at = NULL,
-                    activation_attempt_target_state = NULL,
-                    updated_at = updated_at + INTERVAL '1 microsecond'
-              WHERE sandbox_id = $1 AND generation = $2 AND active
-                AND activation_attempt_id = $3"
+        "WITH live_sandbox AS (
+             SELECT id
+               FROM sandboxes
+              WHERE id = $1
+                AND LOWER(TRIM(lifecycle)) NOT IN ('deleting', 'deleted')
+              FOR NO KEY UPDATE
+         )
+         UPDATE sandbox_k8s_executions execution
+            SET activation_attempt_id = NULL,
+                activation_attempt_expires_at = NULL,
+                activation_attempt_target_state = NULL,
+                updated_at = execution.updated_at + INTERVAL '1 microsecond'
+           FROM live_sandbox
+          WHERE execution.sandbox_id = live_sandbox.id
+            AND execution.generation = $2
+            AND execution.active
+            AND execution.activation_attempt_id = $3"
     ))
     .bind(sandbox_id)
     .bind(generation)

@@ -1542,7 +1542,10 @@ mod test_substrate;
 pub(crate) mod tests;
 mod wait_ready;
 
-pub use adapter::{GenerationTeardownEvidence, observe_generation_teardown_with_node_api};
+pub use adapter::{
+    CreateRollbackTeardownLock, GenerationTeardownEvidence, ReleasedAttemptProbe,
+    ReleasedAttemptProof, observe_generation_teardown_with_node_api,
+};
 use execution::WakeTarget;
 pub use node_sync::SyncNodeInventoryError;
 use pod_ops::ExecutionHydrationOutcome;

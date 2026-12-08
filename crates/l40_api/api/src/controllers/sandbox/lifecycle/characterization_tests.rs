@@ -715,10 +715,9 @@ async fn unreachable_runtime_fails_actions_without_writing_lifecycle() -> TestRe
 /// Direct suspend writes no `suspending` claim, so a newer claim's silent
 /// success is the Kubernetes test's.
 ///
-/// A wake from `suspended` is a worker-local restore that leaves the row
-/// `suspended` for the CAS to advance, so it reaches `started` only because
-/// the handler takes its fence from Direct's capabilities, which do not fence
-/// `suspended`.
+/// A wake from `suspended` is a worker-local restore that reserves a Direct
+/// route generation before calling the node (refusing a landed `deleting` row
+/// with a 409) and otherwise leaves the row `suspended` for the CAS to advance.
 #[rstest::rstest]
 #[tokio::test(flavor = "current_thread")]
 async fn wake_completion_outcome_maps_to_the_wake_response(
@@ -771,8 +770,8 @@ async fn wake_completion_outcome_maps_to_the_wake_response(
             "action": "wake",
             "sandbox_id": sandbox_id.to_string(),
         });
-        match moved_to {
-            None => {
+        match (prior, moved_to) {
+            (_, None) => {
                 assert_eq!(result?, ok_body, "woken from {prior}");
                 assert_eq!(
                     row(pool, sandbox_id).await?,
@@ -780,7 +779,16 @@ async fn wake_completion_outcome_maps_to_the_wake_response(
                     "woken from {prior}"
                 );
             }
-            Some(lifecycle) => {
+            ("suspended", Some("deleting")) => {
+                let st = result.expect_err("restore refuses deleting").status();
+                let ws = worker.state().get(&sandbox_id.to_string()).await?.status;
+                assert_eq!((st, ws.as_str()), (StatusCode::CONFLICT, prior));
+                assert_eq!(
+                    row(pool, sandbox_id).await?,
+                    Some(Row::new("deleting", "on_node"))
+                );
+            }
+            (_, Some(lifecycle)) => {
                 let error = result.expect_err("a lost completion CAS fails the wake");
                 assert_eq!(
                     error.status(),
@@ -824,8 +832,10 @@ async fn wake_completion_outcome_maps_to_the_wake_response(
 /// over it. A landed `restoring`, a restore lease or evacuation restore
 /// claim, is kept by resume, pause and suspend, which on direct neither claim
 /// nor drive a restore, so its owner's completion still matches; start, stop
-/// and kill write over it. Only start also writes the placement (`on_node`),
-/// so the row is seeded `unplaced` with its active node still assigned.
+/// and kill write over it. Direct start reserves a route generation before
+/// calling the node and refuses a landed `deleting` row with a 409. Only start
+/// also writes the placement (`on_node`), so the row is seeded `unplaced` with
+/// its active node still assigned.
 #[rstest::rstest]
 #[case::start(SandboxAction::Start, "stopped", "stopped", "started")]
 #[case::resume(SandboxAction::Resume, "paused", "paused", "started")]
@@ -867,16 +877,18 @@ async fn completed_actions_keep_a_terminal_lifecycle_that_landed_mid_flight(
             land_lifecycle(pool, sandbox_id, node_id, lifecycle).await?;
         }
 
-        let body = run_action(&controller, pool, sandbox_id, Some(&sandbox), action, None).await?;
-
-        assert_eq!(
-            body,
-            serde_json::json!({
-                "ok": true,
-                "action": action.as_str(),
-                "sandbox_id": sandbox_id.to_string(),
-            }),
-        );
+        let result = run_action(&controller, pool, sandbox_id, Some(&sandbox), action, None).await;
+        if (action, landed) == (SandboxAction::Start, Some("deleting")) {
+            let status = result.expect_err("start refuses deleting").status();
+            let rt_status = worker.state().get(&sandbox_id.to_string()).await?.status;
+            assert_eq!(
+                (status, rt_status.as_str()),
+                (StatusCode::CONFLICT, resident)
+            );
+        } else {
+            let ok = serde_json::json!({ "ok": true, "action": action.as_str(), "sandbox_id": sandbox_id.to_string() });
+            assert_eq!(result?, ok);
+        }
         let expected = match landed {
             None => Row::new(completed, completed_placement),
             Some("suspended") if action == SandboxAction::Start => {

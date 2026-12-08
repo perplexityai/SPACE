@@ -206,9 +206,38 @@ impl SandboxController {
     }
 
     /// Forwards to `LifecycleController::rollback_created_sandbox`.
+    #[cfg(all(test, feature = "kubernetes"))]
     pub(super) async fn rollback_created_sandbox(&self, db: &Db, sandbox_id: SandboxId) {
         self.lifecycle
             .rollback_created_sandbox(db, sandbox_id)
             .await
+    }
+
+    /// Forwards to `LifecycleController::rollback_fenced`.
+    pub(super) async fn rollback_created_sandbox_fenced(
+        &self,
+        db: &Db,
+        id: SandboxId,
+        fence: pplx_space_sandbox_store::create::CreateRollbackFence,
+    ) -> bool {
+        self.lifecycle.rollback_fenced(db, id, Some(fence)).await
+    }
+
+    pub(super) async fn rollback_created_and_release_lease(
+        &self,
+        db: &Db,
+        id: SandboxId,
+        fence: pplx_space_sandbox_store::create::CreateRollbackFence,
+        lease: Option<pplx_space_substrate::ActivationLeaseCompletion>,
+    ) -> bool {
+        use pplx_space_substrate::SubstrateAdapter;
+        let removed = self.rollback_created_sandbox_fenced(db, id, fence).await;
+        if !removed {
+            self.lifecycle
+                .substrate
+                .complete_activation_lease(id, lease)
+                .await;
+        }
+        removed
     }
 }

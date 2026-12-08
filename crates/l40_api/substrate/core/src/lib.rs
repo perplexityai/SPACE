@@ -454,6 +454,8 @@ pub struct CreateExecutionRequest<'a> {
 
 pub struct CreateExecutionOutcome {
     pub lease_completion: Option<ActivationLeaseCompletion>,
+    /// Attempt fence `(generation, attempt_id)` when no `lease_completion` was issued.
+    pub rollback_attempt: Option<(i64, SandboxActivationAttemptId)>,
     pub sandbox_id: SandboxId,
     pub binding: Option<ExecutionBinding>,
     pub initial_lifecycle: &'static str,

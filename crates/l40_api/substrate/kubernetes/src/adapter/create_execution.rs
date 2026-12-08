@@ -191,6 +191,10 @@ impl KubernetesSubstrate {
                     })?;
                 return Ok(CreateExecutionOutcome {
                     lease_completion: None,
+                    // A joined create does not own `owner_attempt_id`; keep its
+                    // own losing `requested_attempt_id` so rollback cannot tear
+                    // down the owner's active execution.
+                    rollback_attempt: Some((execution.generation, requested_attempt_id)),
                     sandbox_id,
                     command_ready: binding.is_some(),
                     binding,
@@ -555,15 +559,9 @@ impl KubernetesSubstrate {
                          converges and the client's data-plane retry reaches it"
                     );
                     cancel_guard.defuse();
-                    self.store
-                        .release_activation_attempt_best_effort(
-                            sandbox_id,
-                            execution.generation,
-                            activation_attempt_id,
-                        )
-                        .await;
                     return Ok(CreateExecutionOutcome {
                         lease_completion: None,
+                        rollback_attempt: Some((execution.generation, activation_attempt_id)),
                         sandbox_id,
                         binding: None,
                         initial_lifecycle: "started",
@@ -702,18 +700,12 @@ impl KubernetesSubstrate {
         }
 
         cancel_guard.defuse();
-        self.store
-            .release_activation_attempt_best_effort(
-                sandbox_id,
-                execution.generation,
-                activation_attempt_id,
-            )
-            .await;
         Ok(CreateExecutionOutcome {
             lease_completion: Some(pplx_space_substrate::ActivationLeaseCompletion {
                 generation: execution.generation,
                 attempt_id: activation_attempt_id,
             }),
+            rollback_attempt: None,
             sandbox_id,
             binding: Some(binding),
             initial_lifecycle,
