@@ -731,7 +731,9 @@ pub(super) mod service_tests {
         let launched_id = launched.to_string();
         let mut recharge = Box::pin(service.record_launched_vcpus(&launched_id, default_vcpus));
         assert!(
-            futures_util::poll!(recharge.as_mut()).is_pending(),
+            tokio::time::timeout(std::time::Duration::from_millis(200), recharge.as_mut())
+                .await
+                .is_err(),
             "a recharge waits for an admission decision in progress"
         );
         assert_eq!(service.configured_vcpus_for_status().await, Some(8));
