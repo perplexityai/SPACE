@@ -98,7 +98,8 @@ async fn get(h: &AdminRouterHarness, path: String) -> serde_json::Value {
 /// Catches a field dropped or renamed in a view, awaiting promotion outside
 /// a canary with a done target, adoption not read from the control row or
 /// read as "anything adopted", the unfinished filter or an item filter or
-/// cursor not passed through, and two count fields swapped.
+/// cursor not passed through, two count fields swapped, and a completed
+/// rollout's skipped targets not reported or another phase's counted.
 #[tokio::test(flavor = "current_thread")]
 async fn each_view_answers_the_stored_progress() -> TestResult {
     let Some(h) = admin_router_harness().await? else {
@@ -147,6 +148,7 @@ async fn each_view_answers_the_stored_progress() -> TestResult {
         "finished_at": null,
         "targets": 18,
         "items": {"unissued": 3, "awaiting_proof": 4, "in_flight": 5, "done": 0, "failed": 6},
+        "skipped": 0,
         "adopted": false,
         "awaiting_promotion": false,
     });
@@ -190,6 +192,40 @@ async fn each_view_answers_the_stored_progress() -> TestResult {
             .collect()
     };
     let reason = "test rollout";
+    // A completed rollout's unissued targets are the ones its completion
+    // skipped.
+    sqlx::query(sql!(
+        "INSERT INTO firewall_rules_rollout_items (rollout_id, node_id, phase)
+         SELECT $1, gen_random_uuid(), 'pending' FROM generate_series(1, 2)"
+    ))
+    .bind(completed)
+    .execute(pool)
+    .await?;
+    assert_eq!(
+        get(&h, format!("/firewall-rollouts/{completed}")).await["skipped"],
+        2
+    );
+    let page = get(&h, "/firewall-rollouts".to_owned()).await;
+    let skipped: Vec<_> = page["rollouts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|rollout| json!([rollout["id"], rollout["skipped"]]))
+        .collect();
+    assert_eq!(
+        skipped,
+        [
+            json!([canary.0, 0]),
+            json!([aborted.0, 0]),
+            json!([completed.0, 2])
+        ]
+    );
+    sqlx::query(sql!(
+        "DELETE FROM firewall_rules_rollout_items WHERE rollout_id = $1"
+    ))
+    .bind(completed)
+    .execute(pool)
+    .await?;
     assert_eq!(
         listed(get(&h, "/firewall-rollouts?unfinished=true".to_owned()).await),
         [json!([canary.0, reason, true])]

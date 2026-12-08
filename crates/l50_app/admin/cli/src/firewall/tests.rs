@@ -64,6 +64,7 @@ fn rollout_json(id: &str, phase: &str) -> Value {
         "finished_at": null,
         "targets": 10,
         "items": {"unissued": 4, "awaiting_proof": 3, "in_flight": 2, "done": 1, "failed": 0},
+        "skipped": 0,
         "adopted": false,
         "awaiting_promotion": true,
     })
@@ -243,6 +244,46 @@ async fn rollout_show_renders_phase_targets_counts_adoption_and_promotion() {
             .await
             .unwrap();
         assert_eq!(serde_json::from_str::<Value>(&raw).unwrap()["targets"], 10);
+    })
+    .await;
+}
+
+/// Catches a completed rollout shown without its skipped targets and a server
+/// that doesn't report them shown as having none. The show test above catches
+/// the line added to a rollout that isn't completed.
+#[tokio::test]
+async fn rollout_show_renders_a_completed_rollouts_skipped_targets() {
+    let app = Router::new().route(
+        "/admin/api/v1/firewall-rollouts/{spec}",
+        get(|Path(spec): Path<String>| async move {
+            let mut rollout = rollout_json(&spec, "completed");
+            rollout["finished_at"] = json!("2026-11-01T02:00:00Z");
+            match spec.as_str() {
+                R1 => rollout["skipped"] = json!(2),
+                R2 => {}
+                // A server from before the count.
+                _ => {
+                    if let Some(fields) = rollout.as_object_mut() {
+                        fields.remove("skipped");
+                    }
+                }
+            }
+            Json(rollout)
+        }),
+    );
+    with_server(app, |client| async move {
+        for (id, skipped) in [(R1, "2"), (R2, "0"), (R3, "unknown")] {
+            let rendered = client
+                .firewall_command(firewall(&["rollout", "show", id]))
+                .await
+                .unwrap();
+            assert!(
+                rendered.ends_with(&format!(
+                    "\nFinished: 2026-11-01T02:00:00Z\nSkipped: {skipped}"
+                )),
+                "{id}: {rendered}"
+            );
+        }
     })
     .await;
 }

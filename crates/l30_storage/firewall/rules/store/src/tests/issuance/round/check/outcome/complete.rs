@@ -224,6 +224,7 @@ async fn completion_adopts_the_revision_and_finishes_the_rollout() -> TestResult
         assert_eq!(snapshot(&db.pool).await?.1, delivery);
         assert_eq!(unfinished_rollout(&db.pool).await?, None);
         assert_eq!(adopted(&db.pool).await?, Some(revision));
+        assert_eq!(skipped(&db.pool, rollout).await?, 0);
 
         let completed = snapshot(&db.pool).await?;
         assert_eq!(
@@ -266,6 +267,14 @@ async fn item(
     .await?)
 }
 
+/// The targets `rollout`'s status read reports completion skipped.
+async fn skipped(pool: &PgPool, rollout: RolloutId) -> TestResult<u64> {
+    Ok(read_rollout(pool, rollout)
+        .await?
+        .ok_or("no rollout")?
+        .skipped())
+}
+
 /// What happens to the last target's node before completion runs.
 #[derive(Clone, Copy, Debug)]
 enum Node {
@@ -277,8 +286,10 @@ enum Node {
 
 /// Catches the regression where an unissued target whose `nodes` row is
 /// deleted holds the rollout open until an abort; a completion that leaves
-/// the skipped target no reason, or rewrites the done one; and a skipped
-/// target that returns and whose Fetch keeps it on the previous default.
+/// the skipped target no reason, or rewrites the done one; a status read
+/// that doesn't count it as skipped once completed, or counts it before; and a
+/// skipped target that returns and whose Fetch keeps it on the previous
+/// default.
 #[tokio::test(flavor = "current_thread")]
 async fn completion_skips_unissued_targets_whose_node_is_deleted() -> TestResult {
     let Some(db) = try_pg_test_db().await? else {
@@ -299,6 +310,7 @@ async fn completion_skips_unissued_targets_whose_node_is_deleted() -> TestResult
     deregister(&db.pool, unissued).await?;
     let revision = RevisionId(revision_of(&db.pool, rollout).await?);
     let proven = item(&db.pool, rollout, done).await?;
+    assert_eq!(skipped(&db.pool, rollout).await?, 0);
 
     assert!(all_targets_done(&db.pool, rollout).await?);
     assert_eq!(
@@ -318,10 +330,13 @@ async fn completion_skips_unissued_targets_whose_node_is_deleted() -> TestResult
             false
         )
     );
+    assert_eq!(skipped(&db.pool, rollout).await?, 1);
 
     insert_ready_worker_node(&db.pool, unissued).await?;
     assert!(assign_default(&Db::from(db.pool.clone()), unissued).await?);
     assert!(matches!(moved(&db.pool, unissued).await?, (Some((2, r)), _) if r == revision.0));
+    // Its return proves nothing it applied.
+    assert_eq!(skipped(&db.pool, rollout).await?, 1);
     Ok(())
 }
 
@@ -329,8 +344,8 @@ async fn completion_skips_unissued_targets_whose_node_is_deleted() -> TestResult
 /// budget), with no targets (an empty set drains), or of a canary with its
 /// target done; one that skips a deleted node's issued, in-flight or failed
 /// target, completes with no done target, or still skips a node registered
-/// again; a
-/// refusal that writes anything; and a missing control row taken for no
+/// again; a refusal that writes anything; an aborted rollout's unissued
+/// targets counted as skipped; and a missing control row taken for no
 /// default.
 #[tokio::test(flavor = "current_thread")]
 async fn an_unproven_rollout_completes_nothing() -> TestResult {
@@ -378,6 +393,7 @@ async fn an_unproven_rollout_completes_nothing() -> TestResult {
         );
         // Frees the slot for the next row.
         set_phase(&db.pool, rollout, "aborted").await?;
+        assert_eq!(skipped(&db.pool, rollout).await?, 0, "{fates:?} {node:?}");
     }
 
     let (rollout, _) = rollout_with(&db.pool, "rolling", &[Done]).await?;

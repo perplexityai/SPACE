@@ -68,6 +68,18 @@ impl RolloutStatus {
     pub fn awaiting_promotion(&self) -> bool {
         self.phase == HeaderPhase::Canary && self.items.done > 0
     }
+
+    /// The targets completion skipped: a completed rollout's unissued
+    /// items, which still hold whatever their nodes last accepted. Zero for
+    /// any other phase, whose unissued items are still to issue or were
+    /// abandoned by an abort.
+    pub fn skipped(&self) -> u64 {
+        if self.phase == HeaderPhase::Completed {
+            self.items.unissued
+        } else {
+            0
+        }
+    }
 }
 
 /// A page of rollouts, newest first.
