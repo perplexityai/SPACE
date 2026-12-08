@@ -128,10 +128,11 @@ pub trait ActivationAdmission: Send + Sync {
     /// do only to feed a check (a pod-store scan, a record read).
     fn live_cap_configured(&self) -> bool;
 
-    /// Whether any live memory cap is configured, so callers with an already
-    /// resolved client key can skip reading the sandbox row for `memory_mib`
-    /// in count-only deployments.
-    fn live_memory_cap_configured(&self) -> bool {
+    /// Whether a live memory cap applies to `client`'s bucket, so callers with
+    /// an already resolved count-only client key can skip reading the sandbox
+    /// row for `memory_mib`.
+    fn live_memory_cap_applies(&self, client: &ClientId) -> bool {
+        let _ = client;
         false
     }
 }
@@ -470,13 +471,18 @@ impl RecoveryCharge {
             .is_some_and(|admission| admission.live_cap_configured())
     }
 
-    /// Whether a live memory cap is configured on the attached admission
-    /// handle.
+    /// Whether a live memory cap applies to this charge's resolved client
+    /// bucket (or could apply when the client key is still unresolved).
     #[cfg(feature = "kubernetes")]
-    pub fn live_memory_cap_configured(&self) -> bool {
-        self.admission
-            .as_ref()
-            .is_some_and(|admission| admission.live_memory_cap_configured())
+    pub fn live_memory_cap_applies(&self) -> bool {
+        let Some(admission) = self.admission.as_ref() else {
+            return false;
+        };
+        match self.attribution.key() {
+            KeyResolution::Resolved(Some(client)) => admission.live_memory_cap_applies(client),
+            KeyResolution::Resolved(None) => false,
+            KeyResolution::Unresolved => true,
+        }
     }
 
     /// The read-only pre-check of this activation's live cap.

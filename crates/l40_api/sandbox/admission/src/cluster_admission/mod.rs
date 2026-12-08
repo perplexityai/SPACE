@@ -514,8 +514,8 @@ impl ActivationAdmission for ClusterSandboxAdmission {
         self.live_cap.is_configured()
     }
 
-    fn live_memory_cap_configured(&self) -> bool {
-        self.live_cap.has_memory_cap()
+    fn live_memory_cap_applies(&self, client: &ClientId) -> bool {
+        self.live_cap.has_memory_cap_for(client)
     }
 }
 

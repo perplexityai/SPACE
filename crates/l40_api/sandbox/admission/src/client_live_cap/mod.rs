@@ -610,6 +610,13 @@ impl ClientLiveCap {
             || self.inner.config.unknown_memory_mib.is_some()
     }
 
+    pub fn has_memory_cap_for(&self, client: &ClientId) -> bool {
+        self.has_memory_cap()
+            && self
+                .check_for(client)
+                .is_some_and(|check| check.memory.is_some())
+    }
+
     fn check_for(&self, client: &ClientId) -> Option<CapCheck> {
         let config = &self.inner.config;
         if !config.any_cap() {

@@ -22,7 +22,7 @@ use super::*;
 /// caches the script under it, so a changed script would cost each server a
 /// `NOSCRIPT` reload at rollout and leave old and new replicas on different
 /// scripts.
-const SCRIPT_SHA1: &str = "e5f96856c7ef65fa6bad7e632bb06f060d4b0058";
+const SCRIPT_SHA1: &str = "06eee2e3a8d2f1375f9239b38d09becb68ec26be";
 
 /// The key every production call sends, spelled out rather than read from
 /// the constant it pins.
@@ -839,6 +839,97 @@ async fn stale_memory_field_is_ignored_when_id_becomes_pending_again() -> TestRe
         )
         .await?,
         ReserveVerdict::Admitted
+    );
+    Ok(())
+}
+
+/// Two concurrent reservations for the same sandbox each keep their own
+/// `:memory` weight under `sandbox|owner`: releasing the second owner must not
+/// drop or invalidate the first owner's weight.
+#[tokio::test]
+async fn releasing_second_owner_keeps_first_owners_memory_weight() -> TestResult {
+    let Some((_node, url)) = try_redis_url().await? else {
+        return Ok(());
+    };
+    let (set, _) = isolated(&url)?;
+    let alpha = id("alpha");
+    let ids = CountedIds::Exactly(vec![alpha.clone()]);
+    let member = |sandbox, owner: &'static str| Member {
+        client: &alpha,
+        sandbox,
+        owner,
+    };
+    let shared = SandboxId::new();
+
+    // First owner reserves `shared` at 4096 MiB.
+    let read = set.read_with_memory(&ids).await?;
+    assert_eq!(
+        set.reserve_with_memory(
+            &ids,
+            &read,
+            &member(shared, "owner-1"),
+            None,
+            0,
+            Some(MemoryCapCheck {
+                cap_mib: 6144,
+                visible_mib: 0,
+                incoming_mib: 4096,
+                fallback_mib: 1024,
+                scope: None,
+            }),
+            LONG,
+        )
+        .await?,
+        ReserveVerdict::Admitted
+    );
+
+    // Second owner joins the same sandbox at 4096 MiB (renewed).
+    let read = set.read_with_memory(&ids).await?;
+    assert_eq!(
+        set.reserve_with_memory(
+            &ids,
+            &read,
+            &member(shared, "owner-2"),
+            None,
+            0,
+            Some(MemoryCapCheck {
+                cap_mib: 6144,
+                visible_mib: 0,
+                incoming_mib: 4096,
+                fallback_mib: 1024,
+                scope: None,
+            }),
+            LONG,
+        )
+        .await?,
+        ReserveVerdict::Renewed
+    );
+
+    // Release the second owner; the first owner's 4096 MiB weight must remain.
+    set.release_in_redis(&member(shared, "owner-2")).await?;
+    let read = set.read_with_memory(&ids).await?;
+    assert_eq!(read.memory_mib(&shared), Some(4096));
+
+    // A 3072 MiB sibling must be refused under a 6144 MiB cap (4096 + 3072 > 6144);
+    // falling back to 1024 MiB would have wrongly admitted it (1024 + 3072 <= 6144).
+    assert_eq!(
+        set.reserve_with_memory(
+            &ids,
+            &read,
+            &member(SandboxId::new(), "sibling"),
+            None,
+            0,
+            Some(MemoryCapCheck {
+                cap_mib: 6144,
+                visible_mib: 0,
+                incoming_mib: 3072,
+                fallback_mib: 1024,
+                scope: None,
+            }),
+            LONG,
+        )
+        .await?,
+        ReserveVerdict::RefusedMemory
     );
     Ok(())
 }

@@ -335,7 +335,7 @@ impl KubernetesSubstrate {
         sandbox: Option<&Sandbox>,
     ) -> Result<(Option<pplx_space_accounts::ClientId>, Option<u64>), SubstrateError> {
         let needs_record = matches!(charge.attribution().key(), KeyResolution::Unresolved);
-        let needs_memory = charge.live_memory_cap_configured();
+        let needs_memory = charge.live_memory_cap_applies();
         let extract = |row: &Sandbox| {
             let record = if needs_record {
                 row.activating_client_id.clone()
