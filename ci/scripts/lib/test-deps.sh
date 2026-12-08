@@ -42,6 +42,12 @@ space_test_dependency_redis_image() {
     printf '%s\n' "${TESTCONTAINERS_REDIS_IMAGE:-public.ecr.aws/docker/library/redis:5.0}"
 }
 
+# Redis 7: the cluster tests' fixture sets the announced port at runtime,
+# which 5.0 does not support (pplx_space_db_test_fixtures::try_redis_cluster_url).
+space_test_dependency_redis_cluster_image() {
+    printf '%s\n' "${TESTCONTAINERS_REDIS_CLUSTER_IMAGE:-public.ecr.aws/docker/library/redis:7.4}"
+}
+
 # Run a command, ending it after the given number of seconds, so a registry
 # transfer that stalls fails over instead of holding the job until its own
 # deadline. In the foreground, so Ctrl-C at a terminal still reaches the

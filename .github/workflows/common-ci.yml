@@ -775,7 +775,8 @@ jobs:
           source ci/scripts/lib/test-deps.sh
           bash ci/scripts/background-step.sh start test-images \
             bash ci/scripts/mirror-images.sh pull \
-            "$(space_test_dependency_postgres_image)" "$(space_test_dependency_redis_image)"
+            "$(space_test_dependency_postgres_image)" "$(space_test_dependency_redis_image)" \
+            "$(space_test_dependency_redis_cluster_image)"
 
       # The Rust tests' M1 SDK check runs the OpenAPI generator from Docker Hub,
       # whose anonymous pull limit these runners also share. Pull its

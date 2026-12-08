@@ -9,7 +9,8 @@
 # scripts cannot start these servers themselves. The runner starts them on a
 # user-defined bridge network that the job container joins, and the setup
 # scripts find them through SPACE_NEXTEST_POSTGRES_ADDRESS and
-# SPACE_NEXTEST_REDIS_ADDRESS. `start` prints those assignments, one per line,
+# SPACE_NEXTEST_REDIS_ADDRESS, plus a one-node cluster-mode Redis through
+# SPACE_NEXTEST_REDIS_CLUSTER_ADDRESS. `start` prints those assignments, one per line,
 # for the caller to pass to the job container. They are container addresses
 # rather than names, so no test connection waits on Docker's embedded DNS.
 #
@@ -26,6 +27,7 @@ source "${SCRIPT_DIR}/lib/test-deps.sh"
 
 POSTGRES_NAME="space-ci-test-postgres"
 REDIS_NAME="space-ci-test-redis"
+REDIS_CLUSTER_NAME="space-ci-test-redis-cluster"
 OWNER_LABEL="space.ci.test-services"
 
 container_address() {
@@ -56,6 +58,7 @@ start() {
     fi
     space_pull_docker_image "$(space_test_dependency_postgres_image)" >&2
     space_pull_docker_image "$(space_test_dependency_redis_image)" >&2
+    space_pull_docker_image "$(space_test_dependency_redis_cluster_image)" >&2
     # For diagnosing a test that timed out acquiring a connection: Postgres
     # already logs a refused connection (too many clients), and this adds
     # every statement that took longer than a second. The log prints on every
@@ -70,6 +73,11 @@ start() {
         -c log_parameter_max_length=1024 >/dev/null
     docker run --detach --pull=never --name "${REDIS_NAME}" --label "${label}" \
         --network "${network}" "$(space_test_dependency_redis_image)" >/dev/null
+    # The cluster announces its address on this network, which the job
+    # container shares, so a cluster client follows the slot map to it.
+    docker run --detach --pull=never --name "${REDIS_CLUSTER_NAME}" --label "${label}" \
+        --network "${network}" "$(space_test_dependency_redis_cluster_image)" \
+        redis-server --cluster-enabled yes --save "" --appendonly no >/dev/null
 
     space_wait_for_test_postgres "${POSTGRES_NAME}"
     local deadline=$((SECONDS + 30))
@@ -81,16 +89,40 @@ start() {
         fi
         sleep 0.2
     done
-    local postgres_address redis_address
+    # A one-node cluster has met no peer, so it learns no address of its own
+    # and its slot map names none: announce the network address explicitly.
+    local redis_cluster_ip
+    redis_cluster_ip="$(container_address "${REDIS_CLUSTER_NAME}" "${network}")"
+    deadline=$((SECONDS + 30))
+    until docker exec "${REDIS_CLUSTER_NAME}" redis-cli config set cluster-announce-ip "${redis_cluster_ip}" >/dev/null 2>&1 &&
+        docker exec "${REDIS_CLUSTER_NAME}" redis-cli cluster addslotsrange 0 16383 >/dev/null 2>&1; do
+        if [ "${SECONDS}" -ge "${deadline}" ]; then
+            echo "The Redis cluster did not take its slots within 30 seconds" >&2
+            docker logs "${REDIS_CLUSTER_NAME}" >&2 || true
+            return 1
+        fi
+        sleep 0.2
+    done
+    until docker exec "${REDIS_CLUSTER_NAME}" redis-cli cluster info 2>/dev/null | grep -q '^cluster_state:ok'; do
+        if [ "${SECONDS}" -ge "${deadline}" ]; then
+            echo "The Redis cluster did not become ready within 30 seconds" >&2
+            docker logs "${REDIS_CLUSTER_NAME}" >&2 || true
+            return 1
+        fi
+        sleep 0.2
+    done
+    local postgres_address redis_address redis_cluster_address
     postgres_address="$(container_address "${POSTGRES_NAME}" "${network}")"
     redis_address="$(container_address "${REDIS_NAME}" "${network}")"
-    if [ -z "${postgres_address}" ] || [ -z "${redis_address}" ]; then
+    redis_cluster_address="${redis_cluster_ip}"
+    if [ -z "${postgres_address}" ] || [ -z "${redis_address}" ] || [ -z "${redis_cluster_address}" ]; then
         echo "The test services have no address on ${network}" >&2
         return 1
     fi
     trap - EXIT
     echo "SPACE_NEXTEST_POSTGRES_ADDRESS=${postgres_address}:5432"
     echo "SPACE_NEXTEST_REDIS_ADDRESS=${redis_address}:6379"
+    echo "SPACE_NEXTEST_REDIS_CLUSTER_ADDRESS=${redis_cluster_address}:6379"
 }
 
 # The servers' own logs. A retried test leaves the job green, so callers print
