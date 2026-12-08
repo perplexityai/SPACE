@@ -299,9 +299,9 @@ async fn each_view_answers_the_stored_progress() -> TestResult {
             "next_after": null,
         })
     );
-    // No node of the canary's other targets is registered.
+    // No node of the canary's other targets is registered, so each is removed.
     let pending = get(&h, format!("{path}/items?phase=pending")).await;
-    assert_eq!(pending["items"][0]["blocker"], "node_offline");
+    assert_eq!(pending["items"][0]["blocker"], "node_removed");
 
     // A page past PAGE_SIZE, and the cursor taken back.
     sqlx::query(sql!(

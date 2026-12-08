@@ -8,7 +8,7 @@ use uuid::Uuid;
 use super::*;
 use crate::Unproven;
 use crate::tests::{
-    online_nodes, rollout, save_targets, set_phase, set_status, wait_for_lock_waiters,
+    drain, online_nodes, rollout, save_targets, set_phase, set_status, wait_for_lock_waiters,
 };
 
 fn limit(n: u32) -> NonZeroU32 {
@@ -435,17 +435,29 @@ async fn progress_is_the_latest_header_change_issuance_or_outcome() -> TestResul
 }
 
 /// Catches a blocker named by another test than leasing's (unreachable,
-/// stale, or no status at all), and one named on an item that isn't pending
-/// or of a finished rollout.
+/// stale, or no status at all; deregistered, drained or terminating), a
+/// removed node named offline, which says it holds the rollout, and one named
+/// on an item that isn't pending or of a finished rollout.
 #[tokio::test(flavor = "current_thread")]
-async fn a_pending_item_whose_node_is_offline_names_it() -> TestResult {
+async fn a_pending_item_whose_node_is_offline_or_removed_names_it() -> TestResult {
     let Some(db) = try_pg_test_db().await? else {
         return Ok(());
     };
     let pool = &db.pool;
     let rollout = rollout(pool, "rolling").await?;
-    let nodes = online_nodes(pool, 6).await?;
-    let [online, unreachable, stale, in_flight, done, failed] = nodes[..] else {
+    let nodes = online_nodes(pool, 9).await?;
+    let [
+        online,
+        unreachable,
+        stale,
+        in_flight,
+        done,
+        failed,
+        draining,
+        drained,
+        terminating,
+    ] = nodes[..]
+    else {
         unreachable!()
     };
     let unknown = NodeId::new();
@@ -458,6 +470,11 @@ async fn a_pending_item_whose_node_is_offline_names_it() -> TestResult {
         set_status(pool, node, false, 60.0).await?;
     }
     set_status(pool, stale, true, -1.0).await?;
+    drain(pool, draining, Some("draining")).await?;
+    drain(pool, drained, Some("drained")).await?;
+    drain(pool, terminating, Some("terminating")).await?;
+    // Removed and offline: removal is named.
+    set_status(pool, drained, false, 60.0).await?;
 
     let blockers: Vec<_> = items(pool, rollout)
         .await?
@@ -465,6 +482,7 @@ async fn a_pending_item_whose_node_is_offline_names_it() -> TestResult {
         .map(|item| (item.node_id, item.blocker))
         .collect();
     let offline = Some(Blocker::NodeOffline);
+    let removed = Some(Blocker::NodeRemoved);
     let mut expected = vec![
         (online, None),
         (unreachable, offline),
@@ -472,7 +490,10 @@ async fn a_pending_item_whose_node_is_offline_names_it() -> TestResult {
         (in_flight, None),
         (done, None),
         (failed, None),
-        (unknown, offline),
+        (draining, None),
+        (drained, removed),
+        (terminating, removed),
+        (unknown, removed),
     ];
     expected.sort_by_key(|(node, _)| node.as_uuid());
     assert_eq!(blockers, expected);

@@ -22,9 +22,11 @@
 //!
 //! `active_limit` bounds the live leases, on the database clock, and the
 //! targets holding a slot: a target holds one from its first lease until its
-//! check passes, issued and not done, reachable or not. A first assignment is
-//! leased only into a free slot, so no more than `active_limit` targets are
-//! ever unproven; a due check uses its own. Only a claim, under the header
+//! check passes, issued and not done, reachable or not, unless it's pending on
+//! a removed node: one drained, terminating or deregistered, which runs no
+//! sandboxes. A first assignment is leased only into a free slot, so no more
+//! than `active_limit` targets on nodes that aren't removed are ever
+//! unproven; a due check uses its own. Only a claim, under the header
 //! lock, takes a slot; rolling issuance shares that lock, so no claim sees a
 //! lease lapse that a committing stamp found live.
 //!
@@ -97,9 +99,11 @@ pub enum Work {
 /// returns.
 ///
 /// A target is eligible while its node is online (reachable, with a status
-/// snapshot that isn't stale) and, once issued, while its check is due. In
-/// canary, once any target is issued, only issued targets are leased: the
-/// first committed assignment chose the canary.
+/// snapshot that isn't stale), not removed (drained or terminating), and, once
+/// issued, while its check is due. A draining node still serves sandboxes, so
+/// it's leased, except as a new canary. In canary, once any target is issued,
+/// only issued targets are leased: the first committed assignment chose the
+/// canary.
 pub async fn lease_targets(
     conn: &mut PgConnection,
     rollout_id: RolloutId,
@@ -359,9 +363,12 @@ impl ClaimStore for Claiming<'_> {
         Ok(self.held.iter().copied().map(NodeId::from_uuid).collect())
     }
 
-    /// Where eligibility is decided; `claim` mirrors the online and due
-    /// filters. Membership is the saved items; the node inventory only says
+    /// Where eligibility is decided; `claim` mirrors the online, removal and
+    /// due filters. Membership is the saved items; the node inventory only says
     /// whether a saved node may be leased now.
+    ///
+    /// A drained or terminating node is never leased, and a draining one isn't
+    /// chosen as canary: it would pin the rollout to a node on its way out.
     ///
     /// Online is the node's status snapshot: reachable, and not past the
     /// `stale_after` its writer derives from node-ctl's poll interval. A
@@ -396,12 +403,21 @@ impl ClaimStore for Claiming<'_> {
                      (SELECT count(*)
                       FROM firewall_rules_rollout_items i
                       WHERE i.rollout_id = $1
-                        AND ((i.issued_at IS NOT NULL AND i.phase <> $9)
+                        AND ((i.issued_at IS NOT NULL
+                              AND i.phase <> $9
+                              AND (i.phase <> $3
+                                   OR EXISTS (
+                                       SELECT 1
+                                       FROM nodes n
+                                       WHERE n.id = i.node_id
+                                         AND (n.drain_phase IS NULL
+                                              OR n.drain_phase = 'draining'))))
                              OR (i.phase = $2 AND i.lease_expires_at > clock.reading))),
                      ARRAY(SELECT node_id
                            FROM (SELECT i.node_id
                                  FROM firewall_rules_rollout_items i
                                  JOIN node_status_snapshots nss ON nss.node_id = i.node_id
+                                 JOIN nodes n ON n.id = i.node_id
                                  WHERE $7
                                    AND i.rollout_id = $1
                                    AND i.phase = $3
@@ -409,6 +425,7 @@ impl ClaimStore for Claiming<'_> {
                                    AND i.next_check_at <= clock_timestamp()
                                    AND nss.reachable
                                    AND nss.stale_after > clock_timestamp()
+                                   AND (n.drain_phase IS NULL OR n.drain_phase = 'draining')
                                    AND i.node_id <> ALL ($6)
                                  OFFSET 0) due
                            ORDER BY node_id
@@ -416,6 +433,7 @@ impl ClaimStore for Claiming<'_> {
                      ARRAY(SELECT i.node_id
                            FROM firewall_rules_rollout_items i
                            JOIN node_status_snapshots nss ON nss.node_id = i.node_id
+                           JOIN nodes n ON n.id = i.node_id
                            WHERE $8
                              AND i.rollout_id = $1
                              AND i.phase = $3
@@ -427,6 +445,7 @@ impl ClaimStore for Claiming<'_> {
                                         AND issued.issued_at IS NOT NULL) = 0)
                              AND nss.reachable
                              AND nss.stale_after > clock_timestamp()
+                             AND (n.drain_phase IS NULL OR (NOT $4 AND n.drain_phase = 'draining'))
                              AND i.node_id <> ALL ($6)
                            ORDER BY i.node_id
                            LIMIT $5)
@@ -472,11 +491,13 @@ impl ClaimStore for Claiming<'_> {
         lease_token: uuid::Uuid,
         lease: Duration,
     ) -> Result<Option<LeasedTarget>, sqlx::Error> {
-        // The online and due filters of `candidates` again, since either can
-        // change after the scan; a miss spends no attempt. The canary pin
-        // needs no recheck: under the header lock nothing of this rollout is
-        // in flight to issue. The item is locked first, as renewal does: an
-        // update that waited on its row would recheck on its old snapshot.
+        // The online, removal and due filters of `candidates` again, since any
+        // can change after the scan; a miss spends no attempt. A canary that
+        // started draining is left to issuance, which refuses it and gives
+        // its attempt back. The canary pin needs no recheck: under the header
+        // lock nothing of this rollout is in flight to issue. The item is
+        // locked first, as renewal does: an update that waited on its row
+        // would recheck on its old snapshot.
         sqlx::query(sql!(
             "SELECT 1
              FROM firewall_rules_rollout_items
@@ -505,9 +526,11 @@ impl ClaimStore for Claiming<'_> {
                AND EXISTS (
                    SELECT 1
                    FROM node_status_snapshots nss
+                   JOIN nodes n ON n.id = nss.node_id
                    WHERE nss.node_id = $2
                      AND nss.reachable
-                     AND nss.stale_after > clock_timestamp())
+                     AND nss.stale_after > clock_timestamp()
+                     AND (n.drain_phase IS NULL OR n.drain_phase = 'draining'))
              RETURNING attempts, issued_assignment_generation, issued_at"
         ))
         .bind(self.rollout_id)

@@ -72,6 +72,17 @@ pub(crate) async fn set_status(
     Ok(upsert_snapshot(pool, node, seed).await?)
 }
 
+/// Put `node` in drain `phase`, or out of any drain with `None`, as a drain or
+/// its cancel leaves the row.
+pub(crate) async fn drain(pool: &PgPool, node: NodeId, phase: Option<&str>) -> TestResult {
+    sqlx::query(sql!("UPDATE nodes SET drain_phase = $2 WHERE id = $1"))
+        .bind(node)
+        .bind(phase)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
 /// Stand in for the later assignment transaction: stamp `node`'s item as
 /// issued at `generation`, with its check `check_in_secs` from now (`None`
 /// for unscheduled). Leaves its phase and lease alone.
@@ -277,32 +288,50 @@ async fn before_an_assignment_commits_the_canary_may_move() -> TestResult {
 }
 
 /// Catches a canary that falls through to another node once the issued one
-/// can't be checked, which would put a second canary on the new rules.
+/// can't be checked, which would put a second canary on the new rules; one
+/// chosen on a draining node, which would pin the rollout to a node on its
+/// way out; and an issued canary not checked while it drains.
 #[tokio::test(flavor = "current_thread")]
 async fn after_an_assignment_commits_only_the_issued_canary_is_leased() -> TestResult {
     let Some(db) = try_pg_test_db().await? else {
         return Ok(());
     };
     let rollout = rollout(&db.pool, "canary").await?;
-    let nodes = online_nodes(&db.pool, 2).await?;
-    let (a, b) = (nodes[0], nodes[1]);
+    let nodes = online_nodes(&db.pool, 3).await?;
+    let (a, draining, b) = (nodes[0], nodes[1], nodes[2]);
     save_targets(&db.pool, rollout, &nodes).await?;
-    // B becomes the canary while A is offline; its assignment commits and
-    // its lease ends.
+    // B becomes the canary while A is offline and the other node drains; its
+    // assignment commits and its lease ends.
     set_status(&db.pool, a, false, 60.0).await?;
+    drain(&db.pool, draining, Some("draining")).await?;
     let canary = lease(&db.pool, rollout, 10).await?;
     assert_eq!(nodes_of(&canary), [b]);
     issue(&db.pool, rollout, b, 7, Some(-1.0)).await?;
     assert!(requeue(&db.pool, &canary[0], &RELEASE).await?);
     set_status(&db.pool, a, true, 60.0).await?;
+    drain(&db.pool, draining, None).await?;
 
     let leased = lease(&db.pool, rollout, 10).await?;
     assert_eq!(nodes_of(&leased), [b]);
     assert!(requeue(&db.pool, &leased[0], &RELEASE).await?);
+    // A draining canary still serves sandboxes, so it's still checked.
+    drain(&db.pool, b, Some("draining")).await?;
+    let leased = lease(&db.pool, rollout, 10).await?;
+    assert_eq!(nodes_of(&leased), [b]);
+    assert!(requeue(&db.pool, &leased[0], &RELEASE).await?);
+    drain(&db.pool, b, None).await?;
 
     // Each case fails the scan's other filters for B; the pin is decided
     // before them, so it still holds.
-    let cases: [(&str, &str); 4] = [
+    let cases: [(&str, &str); 5] = [
+        (
+            "drained",
+            sql!(
+                "UPDATE nodes n SET drain_phase = 'drained'
+                 FROM firewall_rules_rollout_items i
+                 WHERE i.rollout_id = $1 AND i.node_id = $2 AND n.id = i.node_id"
+            ),
+        ),
         (
             "offline",
             sql!(
@@ -343,8 +372,9 @@ async fn after_an_assignment_commits_only_the_issued_canary_is_leased() -> TestR
             .await?;
         let leased = lease(&db.pool, rollout, 10).await?;
         assert!(leased.is_empty(), "B {case}: leased {leased:?}");
-        // Back to online, pending and due for the next case.
+        // Back to online, undrained, pending and due for the next case.
         set_status(&db.pool, b, true, 60.0).await?;
+        drain(&db.pool, b, None).await?;
         sqlx::query(sql!(
             "UPDATE firewall_rules_rollout_items
              SET phase = 'pending', next_check_at = now() - interval '1 second'
@@ -396,9 +426,10 @@ async fn issued_targets_wait_for_their_scheduled_check() -> TestResult {
 
 /// Catches a slot freed before its target's check passes, offline or not,
 /// which lets an unproven revision spread as fast as leases turn over; one
-/// kept once it's done; one revoked when the leased node goes offline; and
-/// one held by a lapsed lease that issued nothing, which no controller can
-/// use.
+/// kept once it's done, or while its node is drained, which holds the rollout
+/// with a node that will never answer; one not taken back when that drain is
+/// cancelled; one revoked when the leased node goes offline; and one held by
+/// a lapsed lease that issued nothing, which no controller can use.
 #[tokio::test(flavor = "current_thread")]
 async fn in_rolling_a_target_holds_its_slot_until_its_check_passes() -> TestResult {
     let Some(db) = try_pg_test_db().await? else {
@@ -415,10 +446,19 @@ async fn in_rolling_a_target_holds_its_slot_until_its_check_passes() -> TestResu
     assert!(lease(&db.pool, rollout, 1).await?.is_empty());
     set_status(&db.pool, a, true, 60.0).await?;
 
-    // Released before A proves anything: A keeps its slot until it's done.
+    // Released before A proves anything: A keeps its slot until it's done,
+    // draining or not, but not while it's drained.
     issue(&db.pool, rollout, a, 1, Some(3600.0)).await?;
     assert!(requeue(&db.pool, &first[0], &RELEASE).await?);
     set_status(&db.pool, a, false, 60.0).await?;
+    assert!(lease(&db.pool, rollout, 1).await?.is_empty());
+    drain(&db.pool, a, Some("draining")).await?;
+    assert!(lease(&db.pool, rollout, 1).await?.is_empty());
+    drain(&db.pool, a, Some("drained")).await?;
+    let instead = lease(&db.pool, rollout, 1).await?;
+    assert_eq!(nodes_of(&instead), [b]);
+    assert!(requeue(&db.pool, &instead[0], &RELEASE).await?);
+    drain(&db.pool, a, None).await?;
     assert!(lease(&db.pool, rollout, 1).await?.is_empty());
     sqlx::query(sql!(
         "UPDATE firewall_rules_rollout_items SET phase = 'done', next_check_at = NULL
@@ -442,16 +482,30 @@ async fn in_rolling_a_target_holds_its_slot_until_its_check_passes() -> TestResu
     Ok(())
 }
 
-/// Catches an offline node or a header that doesn't lease being leased; and
-/// a finished rollout, or a wrong phase, read as the unfinished one.
+/// Catches an offline node, a drained or terminating one, or a header that
+/// doesn't lease being leased, which would issue the revision to a node its
+/// drain has terminated; a draining node that isn't, though it still serves
+/// sandboxes; one whose drain is cancelled that isn't leased again; and a
+/// finished rollout, or a wrong phase, read as the unfinished one.
 #[tokio::test(flavor = "current_thread")]
 async fn only_online_targets_of_a_leasing_rollout_are_leased() -> TestResult {
     let Some(db) = try_pg_test_db().await? else {
         return Ok(());
     };
     let rollout = rollout(&db.pool, "paused").await?;
-    let nodes = online_nodes(&db.pool, 4).await?;
-    let (unreachable, stale, deleted, eligible) = (nodes[0], nodes[1], nodes[2], nodes[3]);
+    let nodes = online_nodes(&db.pool, 7).await?;
+    let [
+        unreachable,
+        stale,
+        deleted,
+        drained,
+        terminating,
+        draining,
+        eligible,
+    ] = nodes[..]
+    else {
+        unreachable!()
+    };
     save_targets(&db.pool, rollout, &nodes).await?;
     set_status(&db.pool, unreachable, false, 60.0).await?;
     set_status(&db.pool, stale, true, -1.0).await?;
@@ -459,6 +513,11 @@ async fn only_online_targets_of_a_leasing_rollout_are_leased() -> TestResult {
         .bind(deleted)
         .execute(&db.pool)
         .await?;
+    // Removed before its check fell due, and before its first assignment.
+    issue(&db.pool, rollout, terminating, 1, Some(-1.0)).await?;
+    drain(&db.pool, terminating, Some("terminating")).await?;
+    drain(&db.pool, drained, Some("drained")).await?;
+    drain(&db.pool, draining, Some("draining")).await?;
 
     let unfinished = [Some((rollout, HeaderPhase::Paused)), None, None];
     for (phase, unfinished) in ["paused", "completed", "aborted"]
@@ -475,7 +534,16 @@ async fn only_online_targets_of_a_leasing_rollout_are_leased() -> TestResult {
         unfinished_rollout(&db.pool).await?,
         Some((rollout, HeaderPhase::Rolling))
     );
-    assert_eq!(nodes_of(&lease(&db.pool, rollout, 10).await?), [eligible]);
+    assert_eq!(
+        nodes_of(&lease(&db.pool, rollout, 10).await?),
+        [draining, eligible]
+    );
+    // Cancelled drains: the due check first, then the first assignment.
+    drain(&db.pool, terminating, None).await?;
+    drain(&db.pool, drained, None).await?;
+    let returned = lease(&db.pool, rollout, 10).await?;
+    assert_eq!(nodes_of(&returned), [terminating, drained]);
+    assert!(matches!(returned[0].work, Work::Check { .. }));
     Ok(())
 }
 
@@ -802,15 +870,19 @@ async fn a_finished_rollouts_live_lease_holds_its_node() -> TestResult {
     Ok(())
 }
 
-/// Catches a scan that spends its limit on nodes another rollout holds,
-/// which would find no work while an eligible node waits behind them.
+/// Catches a scan that spends its limit on nodes another rollout holds, or
+/// on removed ones (a drained target's first assignment, a terminating
+/// one's due check), which would find no work while an eligible node waits
+/// behind them.
 #[tokio::test(flavor = "current_thread")]
-async fn a_node_held_elsewhere_doesnt_use_up_the_scan() -> TestResult {
+async fn nodes_that_cant_be_leased_dont_use_up_the_scan() -> TestResult {
     let Some(db) = try_pg_test_db().await? else {
         return Ok(());
     };
-    let nodes = online_nodes(&db.pool, 2).await?;
-    let (a, b) = (nodes[0], nodes[1]);
+    let nodes = online_nodes(&db.pool, 4).await?;
+    let [a, drained, terminating, b] = nodes[..] else {
+        unreachable!()
+    };
     let old = rollout(&db.pool, "rolling").await?;
     save_targets(&db.pool, old, &[a]).await?;
     assert_eq!(nodes_of(&lease(&db.pool, old, 1).await?), [a]);
@@ -818,6 +890,9 @@ async fn a_node_held_elsewhere_doesnt_use_up_the_scan() -> TestResult {
 
     let new = rollout(&db.pool, "rolling").await?;
     save_targets(&db.pool, new, &nodes).await?;
+    issue(&db.pool, new, terminating, 1, Some(-1.0)).await?;
+    drain(&db.pool, terminating, Some("terminating")).await?;
+    drain(&db.pool, drained, Some("drained")).await?;
     let mut conn = db.pool.acquire().await?;
     let leased = lease_targets(&mut conn, new, 10, LEASE, 1).await?;
     assert_eq!(nodes_of(&leased), [b]);
@@ -825,16 +900,18 @@ async fn a_node_held_elsewhere_doesnt_use_up_the_scan() -> TestResult {
 }
 
 /// Catches a claim that trusts the scan, or rechecks before its row lock: a
-/// node that goes offline or stops being due after it would still be leased
-/// and charged an attempt.
+/// node that goes offline, is drained or stops being due after it would
+/// still be leased and charged an attempt.
 #[tokio::test(flavor = "current_thread")]
 async fn a_claim_rechecks_eligibility_at_the_write() -> TestResult {
     let Some(db) = try_pg_test_db_with_max_connections(4).await? else {
         return Ok(());
     };
     let rollout = rollout(&db.pool, "rolling").await?;
-    let nodes = online_nodes(&db.pool, 4).await?;
-    let (first, offline, not_due, eligible) = (nodes[0], nodes[1], nodes[2], nodes[3]);
+    let nodes = online_nodes(&db.pool, 5).await?;
+    let [first, offline, drained, not_due, eligible] = nodes[..] else {
+        unreachable!()
+    };
     save_targets(&db.pool, rollout, &nodes).await?;
     // Due checks, so the claim, which scans them first, writes `first` first.
     for node in [first, not_due, eligible] {
@@ -861,6 +938,7 @@ async fn a_claim_rechecks_eligibility_at_the_write() -> TestResult {
     wait_for_lock_waiters(&db.pool, 1).await?;
     set_status(&db.pool, first, false, 60.0).await?;
     set_status(&db.pool, offline, false, 60.0).await?;
+    drain(&db.pool, drained, Some("drained")).await?;
     sqlx::query(sql!(
         "UPDATE firewall_rules_rollout_items
          SET next_check_at = now() + interval '1 hour'
@@ -873,7 +951,7 @@ async fn a_claim_rechecks_eligibility_at_the_write() -> TestResult {
     locker.commit().await?;
 
     assert_eq!(nodes_of(&claiming.await??), [eligible]);
-    for node in [first, offline, not_due] {
+    for node in [first, offline, drained, not_due] {
         assert_eq!(item(&db.pool, rollout, node).await?.0, 0);
         let phase = sqlx::query_scalar::<_, String>(sql!(
             "SELECT phase FROM firewall_rules_rollout_items

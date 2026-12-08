@@ -164,8 +164,11 @@ against the default by rule ID. A rollout starts with a canary on one node.
 Once `rollout show` says promotion is ready, `promote` moves it on to rolling.
 `rollout items` shows `node_offline` as a pending item's blocker while its
 node is offline: the controller doesn't lease it, so it holds the rollout open
-until the node returns, its registration is deleted before it's issued, or the
-rollout is aborted.
+until the node returns or is removed, or the rollout is aborted. It shows
+`node_removed` while its node is removed (its registration deleted, or drained
+or terminating): the controller never leases it, and completion skips it,
+issued or not. A draining node still serves sandboxes, so it's issued and
+checked, but never made the canary.
 
 `pause`, `resume`, `promote` and `abort` need `--reason`, which the audit log
 records, and `--if-generation` with the generation `rollout show` printed. A
@@ -192,9 +195,10 @@ revision the answer prints.
 `rollout show` prints the phase and generation, the rollout's targets (the
 nodes frozen at its start) with their item counts, whether its revision is the
 adopted default, and whether promotion is ready. Once the rollout is completed,
-it also prints how many targets its completion skipped: ones not yet issued
-whose registration was deleted, which keep whatever they last accepted rather
-than the rollout's revision (`unknown` from a server that doesn't report them).
+it also prints how many targets its completion skipped: pending ones whose
+node was removed, none of which proved the rollout's revision, an unissued one
+keeping whatever it last accepted (`unknown` from a server that doesn't report
+them).
 `list` follows every page, newest first, and `--unfinished` keeps only canary,
 rolling and paused rollouts. `items` follows every page in node order, and
 `--phase` keeps one item phase. With `--json`, both print every page's entries

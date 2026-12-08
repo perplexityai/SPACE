@@ -1,17 +1,21 @@
 //! Completing a rollout: the one step that adopts a revision. In one
-//! transaction it confirms that every saved target is done, or unissued with
-//! its `nodes` row deleted, makes the rollout's revision the enrollment
-//! default, and finishes the rollout, releasing the slot. Nothing else writes
-//! the default.
+//! transaction it confirms that every saved target is done, or pending on a
+//! removed node, makes the rollout's revision the enrollment default, and
+//! finishes the rollout, releasing the slot. Nothing else writes the default.
+//!
+//! A removed node is deregistered (its `nodes` row deleted), drained or
+//! terminating: it runs no sandboxes, and an issued target on it may never
+//! answer. A draining node still serves sandboxes, so it isn't removed.
 //!
 //! Done is final ([`check_target`](crate::check_target)), so completion trusts
 //! it and leaves the targets alone. Any other target holds completion while
-//! its node is registered, and an issued, in-flight or failed one even once
-//! it's deleted; a deleted node that registers again holds it again. The
-//! targets it skipped stay pending, with [`SKIPPED_UNREGISTERED`] as their
-//! `last_error`, and aren't moved: like any node whose registration was
-//! deleted, one that returns is moved by its Fetch. Every other live worker
-//! on the previous default, or with none, it moves to the new one, one generation up, and
+//! its node isn't removed, and an in-flight or failed one even once it is; a
+//! node that registers again or whose drain is cancelled holds it again. The
+//! targets it skipped stay pending, issued or not, with
+//! [`SKIPPED_UNREGISTERED`] or [`SKIPPED_REMOVED`] as their `last_error`, and
+//! aren't moved: one that returns is moved by its Fetch, as any node whose
+//! registration was deleted is. Every other live worker on the previous
+//! default, or with none, it moves to the new one, one generation up, and
 //! wakes, as an abort does; none is asked to prove it. One already on it, as
 //! when a rollback re-rolls the default, it leaves alone. It leaves the rows
 //! of nodes that aren't live workers, which pile up as nodes are replaced, so
@@ -40,9 +44,15 @@ use crate::{
     rollout_phase,
 };
 
-/// The `last_error` of a pending target completion skipped.
+/// The `last_error` of a pending target completion skipped because its node
+/// wasn't registered.
 pub(crate) const SKIPPED_UNREGISTERED: &str =
     "skipped: the node wasn't registered when the rollout completed";
+
+/// The `last_error` of a pending target completion skipped because its node
+/// was drained or terminating.
+pub(crate) const SKIPPED_REMOVED: &str =
+    "skipped: the node was drained or terminating when the rollout completed";
 
 /// What [`complete_rollout`] did.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -58,7 +68,7 @@ pub enum Completion {
 }
 
 /// Complete `rollout_id` and adopt its revision, if it's rolling and it has
-/// a done target and every other one is done or unissued on a deleted node,
+/// a done target and every other one is done or pending on a removed node,
 /// waking the workers it moves through `wakeup`. A canary waits for its
 /// promotion, and a failed target holds the rollout open: there's no failure
 /// budget. Commits before it returns; otherwise nothing is written.
@@ -95,7 +105,7 @@ pub async fn all_targets_done(
     Ok(targets_done(executor, rollout_id).await?)
 }
 
-/// A done target, and every other one done or unissued on a deleted node.
+/// A done target, and every other one done or pending on a removed node.
 async fn targets_done(
     executor: impl Executor<'_>,
     rollout_id: RolloutId,
@@ -112,8 +122,12 @@ async fn targets_done(
                     WHERE i.rollout_id = $1
                       AND i.phase <> $2
                       AND (i.phase <> $3
-                           OR i.issued_at IS NOT NULL
-                           OR EXISTS (SELECT 1 FROM nodes n WHERE n.id = i.node_id)))"
+                           OR EXISTS (
+                               SELECT 1
+                               FROM nodes n
+                               WHERE n.id = i.node_id
+                                 AND (n.drain_phase IS NULL
+                                      OR n.drain_phase = 'draining'))))"
     ))
     .bind(rollout_id)
     .bind(ItemPhase::Done.as_str())
@@ -227,7 +241,7 @@ impl PhaseStore for Completing<'_> {
         }))
     }
 
-    /// An unissued target on a deleted node isn't open.
+    /// A pending target on a removed node isn't open.
     async fn drain(&mut self) -> Result<Drain, sqlx::Error> {
         let (open, failed, any_done) = sqlx::query_as::<_, (bool, i64, bool)>(sql!(
             "SELECT EXISTS (
@@ -236,9 +250,12 @@ impl PhaseStore for Completing<'_> {
                         WHERE i.rollout_id = $1
                           AND (i.phase = $3
                                OR (i.phase = $2
-                                   AND (i.issued_at IS NOT NULL
-                                        OR EXISTS (
-                                            SELECT 1 FROM nodes n WHERE n.id = i.node_id))))),
+                                   AND EXISTS (
+                                       SELECT 1
+                                       FROM nodes n
+                                       WHERE n.id = i.node_id
+                                         AND (n.drain_phase IS NULL
+                                              OR n.drain_phase = 'draining'))))),
                     (SELECT count(*)
                      FROM firewall_rules_rollout_items
                      WHERE rollout_id = $1
@@ -301,18 +318,21 @@ impl PhaseStore for Completing<'_> {
         .execute(&mut *self.tx)
         .await?;
         // Every pending target is one `targets_done` skipped, even if its node
-        // has registered again since; `issued_at IS NULL` restates that it is
-        // unissued.
+        // has registered again or returned to service since, which only the
+        // reason can then misstate.
         sqlx::query(sql!(
-            "UPDATE firewall_rules_rollout_items
-             SET last_error = $3
-             WHERE rollout_id = $1
-               AND phase = $2
-               AND issued_at IS NULL"
+            "UPDATE firewall_rules_rollout_items i
+             SET last_error = CASE
+                     WHEN EXISTS (SELECT 1 FROM nodes n WHERE n.id = i.node_id) THEN $4
+                     ELSE $3
+                 END
+             WHERE i.rollout_id = $1
+               AND i.phase = $2"
         ))
         .bind(self.rollout_id)
         .bind(ItemPhase::Pending.as_str())
         .bind(SKIPPED_UNREGISTERED)
+        .bind(SKIPPED_REMOVED)
         .execute(&mut *self.tx)
         .await?;
         self.adopted = Some(revision);

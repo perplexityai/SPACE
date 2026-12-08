@@ -13,12 +13,21 @@
 //! A target holds one of `active_limit`'s slots from its first lease until its
 //! check passes, so issuance stops while checks stall, for whatever reason:
 //! the operator sees `awaiting_proof` hold while `unissued` stops falling, and
-//! pauses or aborts. A node that never comes back holds its slot until the
-//! rollout is aborted: its check is never leased, so never failed. Its item
-//! lists the `node_offline` blocker, and the rollout's progress age, reported
-//! every tick period apart from the ticks ([`report`]), keeps growing. One
-//! whose `nodes` row is deleted before it's issued no longer holds
-//! completion.
+//! pauses or aborts. A node that never comes back, and isn't removed, holds
+//! its slot until the rollout is aborted: its check is never leased, so never
+//! failed. Its item lists the `node_offline` blocker, and the rollout's
+//! progress age, reported every tick period apart from the ticks
+//! ([`report`]), keeps growing.
+//!
+//! A removed node (deregistered, drained or terminating) runs no sandboxes
+//! and may never answer, so its target is never leased, holds no slot and,
+//! issued or not, no longer holds completion: its item lists the
+//! `node_removed` blocker, and completion counts it as skipped. A cancelled
+//! drain makes it a target like any other again. A draining node still
+//! serves sandboxes, so it's issued and checked, but never made the canary;
+//! a canary whose node is removed once issued still pins the rollout until an
+//! operator aborts it. A check leased as its node is removed ends as any
+//! check does, and fails it only if that lease was its last attempt.
 //!
 //! The gate: while any item is failed, rolling leases only due checks
 //! ([`lease_checks`]), and once a check fails, the tick releases the first
@@ -34,7 +43,7 @@
 //!
 //! Promotion, pause, resume and abort are an operator's. The controller
 //! writes the rollout's phase only to complete it: every rolling tick, once
-//! every saved target is done or unissued on a deleted node,
+//! every saved target is done or pending on a removed node,
 //! [`complete_rollout`] finishes it and adopts its revision, moving the other
 //! live workers not on it yet to it and queuing their wakeups with
 //! [`RevivingWakeup`]. An abort moves each target still on the rollout's

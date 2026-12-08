@@ -279,89 +279,138 @@ async fn skipped(pool: &PgPool, rollout: RolloutId) -> TestResult<u64> {
 #[derive(Clone, Copy, Debug)]
 enum Node {
     Registered,
+    Draining,
+    Drained,
+    Terminating,
+    /// Drained, then its drain cancelled.
+    Undrained,
     Deleted,
     /// Deleted, then registered again under its ID, not yet polled.
     Returned,
 }
 
-/// Catches the regression where an unissued target whose `nodes` row is
-/// deleted holds the rollout open until an abort; a completion that leaves
-/// the skipped target no reason, or rewrites the done one; a status read
-/// that doesn't count it as skipped once completed, or counts it before; and a
-/// skipped target that returns and whose Fetch keeps it on the previous
-/// default.
+impl Node {
+    async fn apply(self, pool: &PgPool, node: NodeId) -> TestResult {
+        match self {
+            Self::Registered => {}
+            Self::Draining => drain(pool, node, Some("draining")).await?,
+            Self::Drained => drain(pool, node, Some("drained")).await?,
+            Self::Terminating => drain(pool, node, Some("terminating")).await?,
+            Self::Undrained => {
+                drain(pool, node, Some("drained")).await?;
+                drain(pool, node, None).await?;
+            }
+            Self::Deleted => deregister(pool, node).await?,
+            Self::Returned => {
+                deregister(pool, node).await?;
+                insert_ready_worker_node(pool, node).await?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Catches the regression where a pending target whose node is removed
+/// (deregistered, drained or terminating), issued or not, holds the rollout
+/// open until an abort, as a target issued to a node its drain had already
+/// terminated did; a completion that leaves the skipped target no reason or
+/// the wrong one, or rewrites the done one; a status read that doesn't count
+/// it as skipped once completed, or counts it before; and a skipped target
+/// that returns and whose Fetch keeps it on the previous default.
 #[tokio::test(flavor = "current_thread")]
-async fn completion_skips_unissued_targets_whose_node_is_deleted() -> TestResult {
+async fn completion_skips_pending_targets_on_removed_nodes() -> TestResult {
+    use crate::complete::{SKIPPED_REMOVED, SKIPPED_UNREGISTERED};
     let Some(db) = try_pg_test_db().await? else {
         return Ok(());
     };
-    let previous = adopt(&db.pool, 1, "[]").await?;
-    let (rollout, leased) =
-        rollout_with(&db.pool, "rolling", &[Fate::Done, Fate::Unissued]).await?;
-    let (done, unissued) = (leased[0].node_id, leased[1].node_id);
-    sqlx::query(sql!(
-        "INSERT INTO firewall_rules_node_assignments (node_id, assignment_generation, revision_id)
-         VALUES ($1, 1, $2)"
-    ))
-    .bind(unissued)
-    .bind(previous)
-    .execute(&db.pool)
-    .await?;
-    deregister(&db.pool, unissued).await?;
-    let revision = RevisionId(revision_of(&db.pool, rollout).await?);
-    let proven = item(&db.pool, rollout, done).await?;
-    assert_eq!(skipped(&db.pool, rollout).await?, 0);
-
-    assert!(all_targets_done(&db.pool, rollout).await?);
-    assert_eq!(
-        completion(&db.pool, rollout).await?,
-        Completion::Completed {
-            revision,
-            previous: AdoptedRevision::Revision(previous)
+    adopt(&db.pool, 1, "[]").await?;
+    let rows = [
+        (Fate::Unissued, Node::Deleted, SKIPPED_UNREGISTERED),
+        (Fate::Issued, Node::Deleted, SKIPPED_UNREGISTERED),
+        (Fate::Unissued, Node::Drained, SKIPPED_REMOVED),
+        (Fate::Issued, Node::Terminating, SKIPPED_REMOVED),
+    ];
+    for (row, (fate, node, reason)) in rows.into_iter().enumerate() {
+        let previous = adopted(&db.pool).await?.ok_or("nothing adopted")?;
+        let (rollout, leased) = rollout_with(&db.pool, "rolling", &[Fate::Done, fate]).await?;
+        let (done, skipped_node) = (leased[0].node_id, leased[1].node_id);
+        let issued = matches!(fate, Fate::Issued);
+        if row == 0 {
+            sqlx::query(sql!(
+                "INSERT INTO firewall_rules_node_assignments
+                     (node_id, assignment_generation, revision_id)
+                 VALUES ($1, 1, $2)"
+            ))
+            .bind(skipped_node)
+            .bind(previous)
+            .execute(&db.pool)
+            .await?;
         }
-    );
-    assert_eq!(adopted(&db.pool).await?, Some(revision));
-    assert_eq!(item(&db.pool, rollout, done).await?, proven);
-    assert_eq!(
-        item(&db.pool, rollout, unissued).await?,
-        (
-            "pending".to_owned(),
-            Some(crate::complete::SKIPPED_UNREGISTERED.to_owned()),
-            false
-        )
-    );
-    assert_eq!(skipped(&db.pool, rollout).await?, 1);
+        node.apply(&db.pool, skipped_node).await?;
+        let revision = RevisionId(revision_of(&db.pool, rollout).await?);
+        let proven = item(&db.pool, rollout, done).await?;
+        assert_eq!(skipped(&db.pool, rollout).await?, 0, "{fate:?} {node:?}");
 
-    insert_ready_worker_node(&db.pool, unissued).await?;
-    assert!(assign_default(&Db::from(db.pool.clone()), unissued).await?);
-    assert!(matches!(moved(&db.pool, unissued).await?, (Some((2, r)), _) if r == revision.0));
-    // Its return proves nothing it applied.
-    assert_eq!(skipped(&db.pool, rollout).await?, 1);
+        assert!(
+            all_targets_done(&db.pool, rollout).await?,
+            "{fate:?} {node:?}"
+        );
+        assert_eq!(
+            completion(&db.pool, rollout).await?,
+            Completion::Completed {
+                revision,
+                previous: AdoptedRevision::Revision(previous)
+            },
+            "{fate:?} {node:?}"
+        );
+        assert_eq!(adopted(&db.pool).await?, Some(revision));
+        assert_eq!(item(&db.pool, rollout, done).await?, proven);
+        assert_eq!(
+            item(&db.pool, rollout, skipped_node).await?,
+            ("pending".to_owned(), Some(reason.to_owned()), issued),
+            "{fate:?} {node:?}"
+        );
+        assert_eq!(skipped(&db.pool, rollout).await?, 1, "{fate:?} {node:?}");
+
+        if row == 0 {
+            insert_ready_worker_node(&db.pool, skipped_node).await?;
+            assert!(assign_default(&Db::from(db.pool.clone()), skipped_node).await?);
+            assert!(
+                matches!(moved(&db.pool, skipped_node).await?, (Some((2, r)), _) if r == revision.0)
+            );
+            // Its return proves nothing it applied.
+            assert_eq!(skipped(&db.pool, rollout).await?, 1);
+        }
+    }
     Ok(())
 }
 
 /// Catches a completion with a target open, or failed (there's no failure
 /// budget), with no targets (an empty set drains), or of a canary with its
-/// target done; one that skips a deleted node's issued, in-flight or failed
-/// target, completes with no done target, or still skips a node registered
-/// again; a refusal that writes anything; an aborted rollout's unissued
+/// target done; one that skips a removed node's in-flight or failed target,
+/// a draining node's target, which still serves sandboxes, completes with no
+/// done target, or still skips a node registered again or whose drain was
+/// cancelled; a refusal that writes anything; an aborted rollout's unissued
 /// targets counted as skipped; and a missing control row taken for no
 /// default.
 #[tokio::test(flavor = "current_thread")]
 async fn an_unproven_rollout_completes_nothing() -> TestResult {
     use Fate::{Done, Failed, InFlight, Issued, Unissued};
-    use Node::{Deleted, Registered, Returned};
+    use Node::{Deleted, Drained, Draining, Registered, Returned, Undrained};
     let Some(db) = try_pg_test_db().await? else {
         return Ok(());
     };
     // Whether every saved target is done: a canary's are, but it waits.
-    let rows: [(&str, &[Fate], Node, bool); 10] = [
+    let rows: [(&str, &[Fate], Node, bool); 13] = [
         ("rolling", &[Done, Issued], Registered, false),
         ("rolling", &[Done, InFlight], Registered, false),
         ("rolling", &[Done, Failed], Registered, false),
         ("rolling", &[], Registered, false),
         ("canary", &[Done], Registered, true),
-        ("rolling", &[Done, Issued], Deleted, false),
+        ("rolling", &[Done, Issued], Draining, false),
+        ("rolling", &[Done, Unissued], Undrained, false),
+        ("rolling", &[Done, InFlight], Drained, false),
+        ("rolling", &[Done, Failed], Drained, false),
         ("rolling", &[Done, InFlight], Deleted, false),
         ("rolling", &[Done, Failed], Deleted, false),
         ("rolling", &[Unissued], Deleted, false),
@@ -369,11 +418,8 @@ async fn an_unproven_rollout_completes_nothing() -> TestResult {
     ];
     for (phase, fates, node, done) in rows {
         let (rollout, leased) = rollout_with(&db.pool, phase, fates).await?;
-        if let (Some(last), Deleted | Returned) = (leased.last(), node) {
-            deregister(&db.pool, last.node_id).await?;
-            if let Returned = node {
-                insert_ready_worker_node(&db.pool, last.node_id).await?;
-            }
+        if let Some(last) = leased.last() {
+            node.apply(&db.pool, last.node_id).await?;
         }
         assert_eq!(
             all_targets_done(&db.pool, rollout).await?,

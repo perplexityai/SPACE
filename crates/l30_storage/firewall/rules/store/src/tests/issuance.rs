@@ -472,9 +472,10 @@ async fn an_issued_target_is_resolved_from_its_stamp() -> TestResult {
 }
 
 /// Catches a node judged only before issuance waits: a node that goes
-/// offline while the wakeup waits on the node's trigger row would still be
-/// stamped, with the assignment and wakeup committed; and an old token that
-/// issues or releases once another controller took the item over.
+/// offline or is drained while the wakeup waits on the node's trigger row
+/// would still be stamped, with the assignment and wakeup committed; and an
+/// old token that issues or releases once another controller took the item
+/// over.
 #[tokio::test(flavor = "current_thread")]
 async fn a_node_that_goes_offline_while_issuance_waits_issues_nothing() -> TestResult {
     let Some(db) = try_pg_test_db_with_max_connections(4).await? else {
@@ -497,6 +498,15 @@ async fn a_node_that_goes_offline_while_issuance_waits_issues_nothing() -> TestR
     assert_eq!(issuing.await??, Issuance::Refused(Refusal::Lapsed));
     assert_eq!(effects(&db.pool, rollout, node).await?, before);
     set_status(&db.pool, node, true, 60.0).await?;
+
+    let locker = hold_trigger(&db.pool, node).await?;
+    let issuing = spawn_issue(&db.pool, &old);
+    wait_for_lock_waiters(&db.pool, 1).await?;
+    drain(&db.pool, node, Some("drained")).await?;
+    locker.commit().await?;
+    assert_eq!(issuing.await??, Issuance::Refused(Refusal::Lapsed));
+    assert_eq!(effects(&db.pool, rollout, node).await?, before);
+    drain(&db.pool, node, None).await?;
 
     lapse(&db.pool, rollout, node).await?;
     redrive_expired(&db.pool, rollout, MAX_ATTEMPTS).await?;
@@ -715,6 +725,52 @@ async fn ineligible_targets_issue_nothing() -> TestResult {
     .fetch_one(&db.pool)
     .await?;
     assert_eq!((registered, saved), (false, 3));
+    Ok(())
+}
+
+/// Catches issuance that judges a node by its status alone: a drained or
+/// terminating node, whose drain has stopped or terminated it, would be
+/// assigned a revision it can never prove, and a draining one made the
+/// canary; and a draining node refused while rolling, though it still serves
+/// sandboxes.
+#[tokio::test(flavor = "current_thread")]
+async fn a_removed_node_or_a_draining_canary_issues_nothing() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let rows: [(&str, Option<&str>, bool); 8] = [
+        ("canary", None, true),
+        ("canary", Some("draining"), false),
+        ("canary", Some("drained"), false),
+        ("canary", Some("terminating"), false),
+        ("rolling", None, true),
+        ("rolling", Some("draining"), true),
+        ("rolling", Some("drained"), false),
+        ("rolling", Some("terminating"), false),
+    ];
+    for (phase, drain_phase, issues) in rows {
+        let rollout = rollout(&db.pool, phase).await?;
+        let nodes = online_nodes(&db.pool, 1).await?;
+        save_targets(&db.pool, rollout, &nodes).await?;
+        drain(&db.pool, nodes[0], drain_phase).await?;
+        let target = held(&db.pool, rollout, nodes[0]).await?;
+        let issuance = issue_with(&db.pool, &target, Queue::Wake).await?;
+        if issues {
+            assert!(
+                matches!(issuance, Issuance::Issued(_)),
+                "{phase} {drain_phase:?}: {issuance:?}"
+            );
+        } else {
+            assert_eq!(
+                issuance,
+                Issuance::Refused(Refusal::NodeUnavailable),
+                "{phase} {drain_phase:?}"
+            );
+            assert_eq!(effects(&db.pool, rollout, nodes[0]).await?, Effects::NONE);
+        }
+        // Frees the slot for the next row.
+        set_phase(&db.pool, rollout, "aborted").await?;
+    }
     Ok(())
 }
 

@@ -1647,8 +1647,11 @@ nothing, and a read that never returns stops the reports; a tick that never
 returns doesn't. No rollout or node is a tag.
 As with the censuses above, combine replicas with `max`; under cumulative
 OTLP export a former leader's last value can linger. A target whose node is
-offline is listed with the `node_offline` blocker
-(`GET /firewall-rollouts/{rollout_id}/items`).
+offline is listed with the `node_offline` blocker, and one whose node is
+removed (deregistered, drained or terminating) with `node_removed`
+(`GET /firewall-rollouts/{rollout_id}/items`). A removed node's target still
+counts as `unissued` or `awaiting_proof`, though it holds no slot and
+completion skips it.
 
 ## Environment placement shadow
 
