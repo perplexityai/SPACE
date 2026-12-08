@@ -258,8 +258,12 @@ field in the fork body, in the same format, for example
 with the source's suspend on timeout standing in for `autoPause`: the source
 must suspend on timeout, and the window must be longer than the fork's
 `timeout`. Without the field, the fork keeps the source's window, if it has
-one. The source's policy is unchanged. An older version ignores the field and
-forks without a new window.
+one. The source's policy is unchanged. If the source stops suspending on
+timeout before the fork runs, the fork fails rather than create a sandbox
+without the window. An older API or cluster controller ignores the field and
+forks without the window, so send it only once every replica that serves or
+runs forks supports it. Before rolling back, stop sending it and wait for
+queued and running forks to finish.
 
 ## Compatibility contract
 

@@ -1098,7 +1098,7 @@ impl ForkSandboxOperationExecutor {
                 &config,
                 payload.requested_timeout_seconds(),
                 payload.requested_delete_after_seconds(),
-            );
+            )?;
             match tokio::time::timeout(
                 remaining,
                 self.with_claim_heartbeat(
@@ -1630,20 +1630,23 @@ fn create_request(
     config: &ForkTargetConfig,
     requested_timeout: ForkSandboxLifetimeSeconds,
     requested_delete_after_seconds: Option<u64>,
-) -> CreateSandboxRequest {
+) -> Result<CreateSandboxRequest, ForkExecutionError> {
     let mut auto_lifecycle =
         crate::e2b::policy_for_timeout_update(&config.auto_lifecycle, requested_timeout.get());
-    // A requested window replaces the source's; admission checked that the source suspends.
-    if let Some(delete_after_secs) = requested_delete_after_seconds
-        && let Some(lifecycle) = crate::e2b::lifecycle_config_from_policy(&auto_lifecycle)
-    {
+    // A requested window replaces the source's and needs the frozen source to suspend.
+    if let Some(delete_after_secs) = requested_delete_after_seconds {
+        let lifecycle = crate::e2b::lifecycle_config_from_policy(&auto_lifecycle)
+            .filter(|lifecycle| lifecycle.auto_pause)
+            .ok_or_else(|| {
+                ForkExecutionError::failed_precondition("space.delete_after requires autoPause")
+            })?;
         auto_lifecycle = crate::e2b::E2bLifecycleConfig {
             delete_after_secs: Some(delete_after_secs),
             ..lifecycle
         }
         .policy();
     }
-    CreateSandboxRequest {
+    Ok(CreateSandboxRequest {
         name: None,
         template: Some(config.template.clone()),
         runtime: config.runtime.clone(),
@@ -1659,7 +1662,7 @@ fn create_request(
         command_ready_wait: None,
         network_policy: config.network_policy.clone(),
         node_pool: None,
-    }
+    })
 }
 
 fn frozen_source_template_reference(

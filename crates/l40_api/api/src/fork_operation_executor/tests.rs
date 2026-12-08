@@ -306,7 +306,8 @@ fn create_request_applies_requested_fork_timeout() {
         &config,
         ForkSandboxLifetimeSeconds::try_from(42).unwrap(),
         None,
-    );
+    )
+    .unwrap();
     let policy = request.auto_lifecycle.unwrap();
 
     assert_eq!(
@@ -322,7 +323,8 @@ fn create_request_applies_timeout_to_disabled_source_lifecycle_policy() {
         &target_config(),
         ForkSandboxLifetimeSeconds::try_from(42).unwrap(),
         None,
-    );
+    )
+    .unwrap();
     let policy = request.auto_lifecycle.unwrap();
 
     assert_eq!(
@@ -343,6 +345,7 @@ fn create_request_gives_the_target_a_requested_delete_window() {
             ForkSandboxLifetimeSeconds::try_from(42).unwrap(),
             delete_after,
         )
+        .unwrap()
         .auto_lifecycle
         .unwrap()
         .stages
@@ -353,6 +356,29 @@ fn create_request_gives_the_target_a_requested_delete_window() {
 
     assert_eq!(stages(None), [(42, Suspend), (600, Delete)]);
     assert_eq!(stages(Some(3600)), [(42, Suspend), (3600, Delete)]);
+}
+
+#[test]
+fn create_request_refuses_a_delete_window_once_the_source_stops_suspending() {
+    let mut config = target_config();
+    config.auto_lifecycle = crate::e2b::access_idle_policy_with_delete(60, false, false, None);
+    let timeout = ForkSandboxLifetimeSeconds::try_from(42).unwrap();
+
+    let unchanged = create_request(&config, timeout, None).unwrap();
+    assert_eq!(
+        unchanged
+            .auto_lifecycle
+            .unwrap()
+            .stages
+            .last()
+            .map(|stage| stage.action),
+        Some(pplx_space_auto_lifecycle::AutoLifecycleIdleAction::Delete)
+    );
+    assert!(matches!(
+        create_request(&config, timeout, Some(3600)),
+        Err(ForkExecutionError::Terminal { message, .. })
+            if message == "space.delete_after requires autoPause"
+    ));
 }
 
 #[test]
