@@ -569,12 +569,16 @@ autoscaler-owned config has no slots left, the autoscaler deletes it.
 
 Use `warm-pool disable <uuid>` to disable an original config and its twins by
 ID, or `warm-pool retire <uuid>` to retire only that single config while active
-twins keep warming. Use `warm-pool update ... --disabled` when you're also
-changing sizing on a twin (`--template-release-id <twin-uuid>`) or an un-twinned
-release in the same write. That goes through the upsert, so it finds the config
-by template release, `--vcpu`, `--memory-mib`, and `--encryptable` rather than
-by ID, needs every sizing flag restated, keeps the target you pass, and marks
-the config manually owned.
+twins keep warming. Use `warm-pool update ... --disabled` only when disabling
+the exact existing shape (`--vcpu`, `--memory-mib`, and `--encryptable`
+matching that config) while also updating its slot targets or `--disk-mib` on a
+twin (`--template-release-id <twin-uuid>`) or an un-twinned release: because
+the upsert matches by template release, `--vcpu`, `--memory-mib`, and
+`--encryptable` rather than by ID, changing `--vcpu` or `--memory-mib` with
+`--disabled` inserts a new disabled shape and leaves the old shape enabled and
+warming (retire the old shape by ID with `warm-pool retire <uuid>` first). Every
+slot-target flag must be restated, and the matched config is marked manually
+owned.
 
 A template can't be deleted while one of its pool configs or rolling policies is
 enabled, or while one of its pools still has slots. Disable each policy through
