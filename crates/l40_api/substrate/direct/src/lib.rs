@@ -4547,12 +4547,19 @@ impl SubstrateAdapter for DirectSubstrate {
                         discard_retained_filesystem_reason: None,
                     })
                     .await
+                    && !is_idempotent_pool_rollback_delete(&delete_err)
                 {
                     tracing::warn!(
                         sandbox_id = %sandbox_id,
                         error = %delete_err,
                         "best-effort sandbox delete RPC failed after start failure"
                     );
+                    let _ = pplx_space_sandbox_store::create::record_created_placement_if_unplaced_creating(
+                        &self.pool,
+                        sandbox_id,
+                        node_id,
+                    )
+                    .await;
                 }
                 return Err(direct_create_start_status_error(err));
             }
