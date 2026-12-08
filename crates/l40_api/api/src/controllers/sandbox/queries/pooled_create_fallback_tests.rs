@@ -262,3 +262,51 @@ fn on_demand_create_and_post_rollback_errors_demote_when_sandbox_survives() {
         assert!(out.status() == exp && no_hints(&out));
     }
 }
+
+#[test]
+fn max_memory_mib_picks_conservative_upper_bound() {
+    assert_eq!(max_memory_mib(Some(4096), Some(512)), Some(4096));
+    assert_eq!(max_memory_mib(Some(512), Some(2048)), Some(2048));
+    assert_eq!(max_memory_mib(Some(1024), None), Some(1024));
+    assert_eq!(max_memory_mib(None, Some(2048)), Some(2048));
+    assert_eq!(max_memory_mib(None, None), None);
+}
+
+#[tokio::test]
+async fn create_admission_memory_skips_db_when_memory_cap_inactive() {
+    let unreachable_db = Db::from(
+        sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(std::time::Duration::from_millis(200))
+            .connect_lazy("postgres://space@127.0.0.1:1/space")
+            .unwrap(),
+    );
+    let template = TemplateName::parse("default").unwrap();
+
+    for (requested_memory_mib, restoring, expected) in [
+        (None, false, None),
+        (Some(2048), false, Some(2048)),
+        (None, true, None),
+    ] {
+        let requested = SandboxResources {
+            vcpu: None,
+            memory_mib: requested_memory_mib,
+            disk_mib: None,
+        };
+        let input = ColdCreateShapeInput {
+            capabilities: SubstrateCapabilities::KUBERNETES,
+            runtime: RuntimeKind::Firecracker,
+            boot_mode: CreateBootMode::Fallthrough,
+            template: &template,
+            content_hash: "sha256:test",
+            template_release_id: Uuid::now_v7(),
+            requested,
+            restoring,
+        };
+        let (memory_mib, prefetched) =
+            resolve_create_admission_memory(&unreachable_db, input, false, false, false)
+                .await
+                .expect("count-only create must not query the database");
+        assert_eq!(memory_mib, expected);
+        assert!(prefetched.is_none());
+    }
+}

@@ -5602,3 +5602,56 @@ async fn drain_preview_reservations_keep_unnamed_and_claimed_evidence() -> TestR
     tx.rollback().await?;
     Ok(())
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn store_max_enabled_memory_mib_respects_enabled_and_encryptable() -> TestResult {
+    let fixture = postgres_fixture().await?;
+    let (template_release_id, _, _) = seed_pool_config(&fixture.pool, 0x7b).await?;
+    // seed_pool_config inserts an enabled plaintext 1024 MiB config (preferred).
+    // Add a larger enabled plaintext config, a larger disabled plaintext config,
+    // and an enabled encryptable config.
+    for (memory_mib, target_ready_slots, enabled, encryptable) in [
+        (4096_i32, 1_i32, true, false),
+        (8192_i32, 1_i32, false, false),
+        (2048_i32, 1_i32, true, true),
+    ] {
+        sqlx::query(
+            "INSERT INTO kubernetes_pool_configs (
+                 id, template_release_id, vcpu, memory_mib, target_ready_slots,
+                 refill_per_tick, max_warming_slots, namespace, enabled, encryptable
+             )
+             VALUES ($1, $2, 2, $3, $4, 1, 2, 'space', $5, $6)",
+        )
+        .bind(Uuid::now_v7())
+        .bind(template_release_id)
+        .bind(memory_mib)
+        .bind(target_ready_slots)
+        .bind(enabled)
+        .bind(encryptable)
+        .execute(&fixture.pool)
+        .await?;
+    }
+
+    assert_eq!(
+        fixture
+            .store
+            .max_enabled_memory_mib(template_release_id, false)
+            .await?,
+        Some(4096)
+    );
+    assert_eq!(
+        fixture
+            .store
+            .max_enabled_memory_mib(template_release_id, true)
+            .await?,
+        Some(2048)
+    );
+    assert_eq!(
+        fixture
+            .store
+            .max_enabled_memory_mib(Uuid::now_v7(), false)
+            .await?,
+        None
+    );
+    Ok(())
+}
