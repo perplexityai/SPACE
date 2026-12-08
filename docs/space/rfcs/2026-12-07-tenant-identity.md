@@ -1,138 +1,169 @@
 # Tenant identity
 
-**Status: accepted.** SPACE has one identity concept for the owner of work: the
-tenant. The calling service is identified separately, by its API key. This RFC
-fixes the contract that callers and SPACE rely on, and the order in which the
-current organization, federated-owner and user model moves onto it. It
-supersedes the owner tuple in the
+**Status: proposal.** SPACE has one identity for the owner of work: the tenant.
+The calling service is identified separately, by its API key. This RFC fixes
+the end state that callers and SPACE rely on, and the order in which the current
+organization, federated-owner and user model moves onto it. It supersedes the
+owner tuple in the
 [federated owner ingress](../../../crates/l40_api/federated/identity/resolver/src/ingress.rs)
 for new callers.
 
 ## Decisions requested
 
 1. **Two identities.** `x-api-key` says which service calls. `x-tenant-id` says
-   which tenant the request is for. Quotas, rate limits, usage, dedicated node
-   groups, template ownership and customer-managed encryption key on the tenant.
-2. **The tenant ID is the caller's own ID, global and immutable.** SPACE keeps no
-   mapping and never rewrites the value.
-3. **Most tenants are never registered.** Only tenants with settings are set up
-   ahead of their first request.
+   which tenant the request is for.
+2. **The tenant ID is a column, not a table.** Every row that has an owner
+   stores `tenant_id` as the caller sent it. SPACE keeps no tenants table, no
+   registry and no mapping.
+3. **Platform keys are trusted.** SPACE does not check that a tenant ID is
+   legitimate. A platform key may name any tenant, including tenants with a
+   customer-managed key.
 
 ## Terms
 
 - **Tenant:** the customer that owns sandboxes, consumes quota and owns the
   encryption key. Identified by a `tenant_id` string chosen by the caller.
 - **Service:** the trusted client that calls SPACE, identified by its API key.
-- **Platform key:** an API key that serves many tenants and must name one on
-  each request.
+- **Platform key:** an API key that serves many tenants and names one on each
+  request.
 - **Single-tenant key:** an API key whose tenant is fixed on the key.
-- **Bespoke tenant:** a tenant with settings, such as dedicated nodes, a
-  customer-managed key or a custom quota.
 
-## The contract
+## End state
 
 ### Tenant ID
 
 - The tenant ID is the ID the calling platform already uses for the customer.
   Callers keep no mapping table.
+- It is an opaque string of 1 to 128 characters. SPACE stores and compares it
+  exactly as sent.
 - The namespace is global, not per API key. Two services that send the same
   tenant ID act for the same tenant, so one quota and one key cover every
   service that serves it.
 - The value never changes for a tenant. For a tenant with a customer-managed
-  key, it is the tenant reference that SPACE sends the key broker, and every
-  wrapped key is bound to it. A different value for the same customer is a
-  different tenant, and its data is unreadable under the first one's keys.
-  SPACE fails closed on a mismatch.
+  key it is the tenant reference SPACE sends the key broker, and every wrapped
+  key is bound to it. A different value for the same customer is a different
+  tenant, and its data is unreadable under the first one's keys.
 
 ### Requests
 
-| Key type | `x-tenant-id` | Missing header | Unknown tenant |
-| --- | --- | --- | --- |
-| Platform key | Required | 400, no fallback | Created with default settings |
-| Single-tenant key | Ignored if equal to the key's tenant, 400 if not | Uses the key's tenant | Not possible |
+| Key type | `x-tenant-id` | Missing header |
+| --- | --- | --- |
+| Platform key | Required, taken as sent | 400, no fallback |
+| Single-tenant key | Ignored if equal to the key's tenant, 400 if not | Uses the key's tenant |
 
-- SPACE trusts a platform key's claim for tenants with default settings. A
-  wrong ID can consume another tenant's quota or capacity. That is the accepted
-  cost of not registering every tenant.
+- A tenant ID SPACE has never seen is valid. Its first request creates its
+  first rows, with default settings.
 - During migration, `x-space-federated-org-id` is accepted as an alias for
   `x-tenant-id`. A request that sends both with different values gets a 400.
 
-### Sandboxes
+### Trust
 
-- A sandbox's tenant is read from its row, never from a later request. A
-  restore, fork or delete that names another tenant cannot move it.
-- A fork or restore inherits the parent's tenant.
-- Every read, exec and data-plane path scopes by the sandbox's tenant, not only
-  create.
+- SPACE trusts a platform key's tenant claim and does not verify it. Platform
+  keys are held only by our own services; the trust is in the key, not in the
+  header value.
+- The accepted cost: a buggy or compromised service holding a platform key can
+  act as any tenant. It can use that tenant's quota and capacity, and read,
+  exec into or delete that tenant's sandboxes, not only the ones it created.
+- Tenants with a customer-managed key get the same treatment. A per-tenant list
+  of allowed keys would protect only the key path, while the same platform key
+  can already exec into the tenant's running sandboxes and read decrypted data.
+  The customer's control is at the key broker: revoking the key stops their
+  sandboxes.
+- Every row records the API key that created it, so misuse can be traced to a
+  service.
 
-### Bespoke tenants
+### Storage
 
-- An operator sets a bespoke tenant up through one admin-only, idempotent call,
-  `RegisterTenant(tenant_id, settings)`, or a reviewed configuration entry. The
-  same call updates settings.
-- A registered tenant is `provisioning` until its settings are ready, then
-  `active`. A request for a tenant whose lookup fails, or that is still
-  `provisioning`, gets a 503, never default settings.
-- Deleting a tenant is admin-only and soft first. Rows that hold wrapped keys
-  are never removed by a cascade.
+- `tenant_id text NOT NULL` is the owner column on every owned row: sandboxes,
+  snapshots, archives, templates, template releases, node groups, warm pools,
+  public operations, idempotency records, API keys and the key tables.
+- Rows that belong to no tenant, such as generic templates and the shared node
+  groups, have `tenant_id` NULL. A check constraint on each table says which
+  rows may be NULL.
+- `tenant_id` is written once at insert and never updated. A trigger rejects
+  any update that changes it.
+- Child rows copy the tenant from their parent row, never from the request.
+  Forks, restores, snapshots, archives and template releases inherit it. A
+  request that names another tenant cannot move or adopt a row.
+- Every read, exec, data-plane and delete path scopes by the row's
+  `tenant_id`, not only create.
+
+### Tenant settings
+
+Most tenants have none. The few that do are described without a tenants table:
+
+- **Dedicated capacity** is a node group row with that `tenant_id`.
+- **Customer-managed key** and **custom quota** are entries in reviewed
+  configuration keyed by tenant ID, in the same shape as the request-rate limit
+  configuration. A tenant not listed gets defaults.
+
+### Keyed by tenant
+
+Quotas, request-rate limits, usage, dedicated node groups, template ownership
+and customer-managed encryption all key on `tenant_id`.
 
 ### Customer-managed keys
 
 - The key chain is unchanged: customer key, then a per-tenant intermediate key
   from the key broker, then one data encryption key (DEK) per sandbox, then the
   LUKS volume key.
+- The broker's tenant reference is `tenant_id`.
 - One DEK per sandbox for its whole life, wrapped under the tenant's current
   intermediate key. Rotation rewraps the DEK rows; LUKS headers and stored
   snapshots are untouched. A fork gets its own DEK.
-- A DEK row lives as long as any archive or snapshot that needs it.
-- SPACE authenticates to the key broker by workload identity, and exchanges it
-  for a short-lived, single-tenant token for enrolled tenants. No per-user
-  grant is needed, so suspend, restore and rotation work with no user present.
+- A DEK row lives as long as any archive or snapshot that needs it. Key tables
+  never delete by cascade.
+- SPACE authenticates to the key broker by workload identity. No per-user grant
+  is needed, so suspend, restore and rotation work with no user present.
 - Revocation reaches running sandboxes: a watchdog stops them within the
   documented window.
 
+### What goes away
+
+`organizations`, `users`, `sessions`, the federated owner and federated grant
+tables, the issuer columns and every `org_id` and `*_user_id` owner column. The
+actor on audit records is the API key.
+
 ## Migration
 
-The migration keeps every existing organization row and its ID, so foreign keys
-and the bindings of existing wrapped keys stay valid. Nothing is rewrapped.
+Existing rows keep the value the credential manager sends the key broker today:
+`upstream_org_id` for federated organizations and the organization's `id` for
+local ones. Existing wrapped keys stay valid and nothing is rewrapped.
 
-### Phase 1: minimum tenant identity
+### Phase 1: add and backfill
 
-1. Add `organizations.tenant_id`, a stored generated column equal to
-   `upstream_org_id` for federated organizations and to `id` for local ones.
-   This is the value the credential manager already sends the key broker, so
-   the binding is equal by construction, with no backfill job and no writer
-   change.
-2. After a read-only check finds no duplicates, add a unique index on it.
-3. Accept `x-tenant-id` at ingress, with the alias and mismatch rule above.
-4. The credential manager reads the broker tenant from `tenant_id`, and reports
-   any difference from the previous lookup.
-5. A dry-run tool unwraps every existing DEK through the new lookup. A clean
-   run gates any later change to the key path.
-6. Callers send `x-tenant-id`.
+1. Add nullable `tenant_id` to every owned table.
+2. Backfill in batches with `COALESCE(o.upstream_org_id, o.id::text)`, joined
+   through `org_id`. Before the backfill, a read-only check confirms that no two
+   organizations produce the same value; `upstream_org_id` is unique only per
+   issuer today.
+3. Every writer sets both `org_id` and `tenant_id`. A check reports any row
+   where they disagree.
+4. Accept `x-tenant-id` at ingress, with the alias and mismatch rules above.
 
-In this phase `sandboxes.org_id` is an immutable reference to a row whose
-`tenant_id` is immutable, so the sandbox's tenant is already pinned without a
-second copy that could drift.
+### Phase 2: switch
 
-### Phase 2: customer-managed keys on the tenant
+1. Make `tenant_id` NOT NULL where the table requires it, and add the
+   immutability trigger.
+2. Reads, scoping, quotas and rate limits move from `org_id` to `tenant_id`.
+3. The credential manager sends the broker `tenant_id`. A dry-run tool unwraps
+   every existing DEK through the new value first; a clean run gates the switch.
+4. Callers send `x-tenant-id`.
 
-The encryption flag lives on the tenant row and is set only through
-`RegisterTenant`. Key tables move from cascade to restrict deletes, the
-revocation watchdog lands, and authentication moves to workload identity.
+### Phase 3: remove
 
-### Phase 3: cleanup, in parallel with phase 2
+Drop the `org_id` and `*_user_id` columns, then `organizations`, `users`,
+`sessions` and the federated tables. Until phase 2 is stable, the key path, the
+key tables and `tenant_id` values do not change.
 
-- Remove the federated organization and user upserts and the issuer columns.
-- Rename `organizations` to `tenants` and drop the console branding columns.
-- Make the `*_user_id` columns nullable, record the API key as the actor, and
-  drop `users` and `sessions` last.
-- Add `sandboxes.tenant_id` when `org_id` goes away.
-- Until phase 2 is stable, the key path, the key tables and `tenant_id` values
-  do not change.
+## Open questions
+
+- Do template publication grants between tenants survive, or is a template
+  only generic or owned by one tenant?
+- Does a caller need to pass an end-user ID for audit, or is the API key enough?
 
 ## Not covered
 
 - Per-service sub-limits inside a tenant's quota.
 - Encryption of SPACE's own Postgres fields under the customer key.
-- Proving the tenant claim for tenants with default settings.
+- Proving a tenant claim.
