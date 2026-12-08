@@ -322,3 +322,14 @@ pub const SPACE_NATIVE_HIDDEN_OPERATIONS_FLAG: BoolFlag =
 /// back (or let only some through) by targeting.
 pub const SPACE_NATIVE_INLINE_OPERATIONS_FLAG: BoolFlag =
     BoolFlag::new("space-native-inline-operations", true);
+
+/// Boolean rollout gate for rejecting cold starts whose declared `memory_mib`
+/// exceeds the selected node's effective guest memory policy instead of
+/// silently clamping it. Evaluated by sandbox-manager with the sandbox id as
+/// the subject and the process's `SPACE_CLUSTER_ID` (when set) as the
+/// `cluster_id` attribute, so targeting can enable it per cluster or ramp by
+/// sandbox. Falls back off, preserving clamping until explicitly enabled;
+/// turning it off restores clamping for new starts. Omitted memory keeps
+/// template/default clamping regardless of this flag.
+pub const SPACE_SBX_MGR_REJECT_OVERSIZED_MEMORY_FLAG: BoolFlag =
+    BoolFlag::new("space-sbx-mgr-reject-oversized-memory", false);

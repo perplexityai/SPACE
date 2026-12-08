@@ -97,10 +97,13 @@ pub fn is_template_policy_dependency(status: &tonic::Status) -> bool {
 
 const MEMORY_POLICY_REFUSAL_METADATA: &str = "x-space-memory-policy-refusal";
 
+const MEMORY_POLICY_REFUSAL_PREFIX: &str = "requested memory_mib ";
+const MEMORY_POLICY_REFUSAL_INFIX: &str = " exceeds this node's allowed ";
+
 /// A declared cold-start memory size cannot be honored by this node's policy.
 pub fn memory_policy_refusal_status(requested_mib: u32, allowed_mib: u32) -> tonic::Status {
     let mut status = tonic::Status::failed_precondition(format!(
-        "requested memory_mib {requested_mib} exceeds this node's allowed {allowed_mib} MiB"
+        "{MEMORY_POLICY_REFUSAL_PREFIX}{requested_mib}{MEMORY_POLICY_REFUSAL_INFIX}{allowed_mib} MiB"
     ));
     status.metadata_mut().insert(
         MEMORY_POLICY_REFUSAL_METADATA,
@@ -115,6 +118,14 @@ pub fn is_memory_policy_refusal(status: &tonic::Status) -> bool {
             .metadata()
             .get(MEMORY_POLICY_REFUSAL_METADATA)
             .is_some_and(|value| value == "true")
+}
+
+/// Matches the message text emitted by [`memory_policy_refusal_status`] when
+/// transported through an error string that strips gRPC metadata (such as a
+/// kubelet `FailedCreatePodSandBox` event).
+pub fn is_memory_policy_refusal_message(message: &str) -> bool {
+    message.starts_with(MEMORY_POLICY_REFUSAL_PREFIX)
+        && message.contains(MEMORY_POLICY_REFUSAL_INFIX)
 }
 
 /// Set on a Stop error sandbox-manager answered before admitting the stop.

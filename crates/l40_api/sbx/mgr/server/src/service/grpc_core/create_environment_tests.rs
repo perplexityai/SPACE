@@ -1136,24 +1136,28 @@ async fn explicit_e1_selection_admits_custom_kernel_template_without_stock_kerne
     }
 }
 
-/// A declared cold-start shape must fit both node and service memory policy.
-/// Omitted memory still uses the template/default policy, including clamping.
+/// A declared cold-start shape must fit both node and service memory policy
+/// when the rollout flag is on. When the flag is off (the default) or memory
+/// is omitted, cold starts keep the existing clamping path.
 #[tokio::test]
 async fn cold_start_refuses_oversized_memory_before_allocation() {
     if !enter_isolated_test_process() {
         return;
     }
+    use pplx_space_feature_flags::{FeatureFlagClient, SPACE_SBX_MGR_REJECT_OVERSIZED_MEMORY_FLAG};
     use pplx_space_node_mgr_client::proto::{
         AllocateRequest, AllocateResponse, CleanupSandboxRequest, CleanupSandboxResponse,
     };
-    for (requested, service_cap, rejected) in [
-        (Some(513), None, true),
-        (Some(512), None, false),
-        (Some(257), Some(256), true),
-        (Some(256), Some(256), false),
-        (Some(128), Some(256), false),
-        (None, None, false),
-        (Some(0), None, false),
+    for (flag_enabled, requested, service_cap, rejected) in [
+        (false, Some(513), None, false),
+        (false, Some(257), Some(256), false),
+        (true, Some(513), None, true),
+        (true, Some(512), None, false),
+        (true, Some(257), Some(256), true),
+        (true, Some(256), Some(256), false),
+        (true, Some(128), Some(256), false),
+        (true, None, None, false),
+        (true, Some(0), None, false),
     ] {
         let build = bound_template(&bound(&definition("e0")));
         let node = node_manager(&definition("e0"), Node::Executes)
@@ -1173,6 +1177,14 @@ async fn cold_start_refuses_oversized_memory_before_allocation() {
             });
         let mut created = Created::new(crate::db::test_conn(), build.resolver(BUILD), node);
         created.fixture.service.config.max_memory_mib = service_cap;
+        created.fixture.service.feature_flags = if flag_enabled {
+            FeatureFlagClient::fixed_bools([(
+                SPACE_SBX_MGR_REJECT_OVERSIZED_MEMORY_FLAG.key(),
+                true,
+            )])
+        } else {
+            FeatureFlagClient::disabled()
+        };
         let sandbox_id = created
             .fixture
             .create(cold_request(CLUSTER_OWNED.1, None))
@@ -1203,7 +1215,12 @@ async fn cold_start_refuses_oversized_memory_before_allocation() {
         assert_eq!(
             error.code(),
             expected_code,
-            "request={requested:?} cap={service_cap:?}: {error}"
+            "flag={flag_enabled} request={requested:?} cap={service_cap:?}: {error}"
+        );
+        assert_eq!(
+            pplx_space_sbx_mgr_client::is_memory_policy_refusal(&error),
+            rejected,
+            "flag={flag_enabled} request={requested:?} cap={service_cap:?}: {error}"
         );
         let calls = created.fixture.node_manager.calls();
         assert_eq!(
