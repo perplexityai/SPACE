@@ -127,6 +127,13 @@ pub trait ActivationAdmission: Send + Sync {
     /// Whether any live cap is configured, so callers can skip the work they
     /// do only to feed a check (a pod-store scan, a record read).
     fn live_cap_configured(&self) -> bool;
+
+    /// Whether any live memory cap is configured, so callers with an already
+    /// resolved client key can skip reading the sandbox row for `memory_mib`
+    /// in count-only deployments.
+    fn live_memory_cap_configured(&self) -> bool {
+        false
+    }
 }
 
 /// The kind of client an activation is for (RFC "Per-client admission
@@ -461,6 +468,15 @@ impl RecoveryCharge {
         self.admission
             .as_ref()
             .is_some_and(|admission| admission.live_cap_configured())
+    }
+
+    /// Whether a live memory cap is configured on the attached admission
+    /// handle.
+    #[cfg(feature = "kubernetes")]
+    pub fn live_memory_cap_configured(&self) -> bool {
+        self.admission
+            .as_ref()
+            .is_some_and(|admission| admission.live_memory_cap_configured())
     }
 
     /// The read-only pre-check of this activation's live cap.

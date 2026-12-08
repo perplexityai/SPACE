@@ -22,7 +22,7 @@ use super::*;
 /// caches the script under it, so a changed script would cost each server a
 /// `NOSCRIPT` reload at rollout and leave old and new replicas on different
 /// scripts.
-const SCRIPT_SHA1: &str = "01b35e5fee98e58e8c8084a95c2f2376fbb90ad7";
+const SCRIPT_SHA1: &str = "e5f96856c7ef65fa6bad7e632bb06f060d4b0058";
 
 /// The key every production call sends, spelled out rather than read from
 /// the constant it pins.
@@ -705,6 +705,7 @@ async fn mixed_version_legacy_entry_uses_fallback_and_stale_memory_hash_is_ignor
         visible_mib: 0,
         incoming_mib: 1024,
         fallback_mib: 1024,
+        scope: None,
     };
     assert_eq!(
         set.reserve_with_memory(
@@ -728,6 +729,7 @@ async fn mixed_version_legacy_entry_uses_fallback_and_stale_memory_hash_is_ignor
         visible_mib: 0,
         incoming_mib: 512,
         fallback_mib: 1024,
+        scope: None,
     };
     assert_eq!(
         set.reserve_with_memory(
@@ -741,6 +743,102 @@ async fn mixed_version_legacy_entry_uses_fallback_and_stale_memory_hash_is_ignor
         )
         .await?,
         ReserveVerdict::RefusedMemory
+    );
+    Ok(())
+}
+
+/// Mixed-version rolling upgrade: an older replica removes a weighted pending
+/// reservation without clearing `:memory`, then later re-reserves the same
+/// sandbox ID with a new owner token. A weighted replica must ignore the stale
+/// weight from the previous owner and use `fallback_mib` instead.
+#[tokio::test]
+async fn stale_memory_field_is_ignored_when_id_becomes_pending_again() -> TestResult {
+    let Some((_node, url)) = try_redis_url().await? else {
+        return Ok(());
+    };
+    let (set, key) = isolated(&url)?;
+    let alpha = id("alpha");
+    let ids = CountedIds::Exactly(vec![alpha.clone()]);
+    let member = |sandbox, owner: &'static str| Member {
+        client: &alpha,
+        sandbox,
+        owner,
+    };
+    let reused = SandboxId::new();
+
+    // New replica reserves `reused` at 4096 MiB under owner "old-weighted".
+    let read = set.read_with_memory(&ids).await?;
+    assert_eq!(
+        set.reserve_with_memory(
+            &ids,
+            &read,
+            &member(reused, "old-weighted"),
+            None,
+            0,
+            Some(MemoryCapCheck {
+                cap_mib: 8192,
+                visible_mib: 0,
+                incoming_mib: 4096,
+                fallback_mib: 1024,
+                scope: None,
+            }),
+            LONG,
+        )
+        .await?,
+        ReserveVerdict::Admitted
+    );
+    let read = set.read_with_memory(&ids).await?;
+    assert_eq!(read.memory_mib(&reused), Some(4096));
+
+    // Simulate an older replica removing the member without clearing `:memory`,
+    // then later re-reserving the same sandbox ID under a new owner without
+    // writing `:memory`.
+    let mut conn = redis::Client::open(url.as_str())?
+        .get_multiplexed_async_connection()
+        .await?;
+    let _: () = redis::cmd("ZREM")
+        .arg(format!("{key}:members:alpha"))
+        .arg(format!("{reused}|old-weighted"))
+        .query_async(&mut conn)
+        .await?;
+    let read = set.read(&ids).await?;
+    assert_eq!(
+        set.reserve(
+            &ids,
+            &read,
+            &member(reused, "legacy-re-reserve"),
+            10,
+            0,
+            LONG
+        )
+        .await?,
+        ReserveVerdict::Admitted
+    );
+
+    // Weighted replica ignores the stale 4096|old-weighted field:
+    // read_with_memory reports None, and reserve charges fallback_mib (1024),
+    // admitting a 2048 MiB sibling under a 3072 MiB cap (1024 + 2048 == 3072).
+    let read = set.read_with_memory(&ids).await?;
+    assert_eq!(read.members(), &HashSet::from([reused]));
+    assert_eq!(read.memory_mib(&reused), None);
+    assert_eq!(
+        set.reserve_with_memory(
+            &ids,
+            &read,
+            &member(SandboxId::new(), "sibling"),
+            None,
+            0,
+            Some(MemoryCapCheck {
+                cap_mib: 3072,
+                visible_mib: 0,
+                incoming_mib: 2048,
+                fallback_mib: 1024,
+                scope: None,
+            }),
+            LONG,
+        )
+        .await?,
+        ReserveVerdict::Admitted
     );
     Ok(())
 }

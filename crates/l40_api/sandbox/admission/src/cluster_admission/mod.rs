@@ -513,6 +513,10 @@ impl ActivationAdmission for ClusterSandboxAdmission {
     fn live_cap_configured(&self) -> bool {
         self.live_cap.is_configured()
     }
+
+    fn live_memory_cap_configured(&self) -> bool {
+        self.live_cap.has_memory_cap()
+    }
 }
 
 fn live_cap_rejection(refusal: LiveCapRefusal) -> ActivationAdmissionRejection {

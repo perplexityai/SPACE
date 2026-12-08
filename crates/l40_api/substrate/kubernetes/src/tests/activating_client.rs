@@ -768,3 +768,50 @@ async fn waking_a_large_suspended_sandbox_charges_its_declared_memory_mib(
     );
     Ok(())
 }
+
+/// Count-only deployments (`live_memory_cap_configured() == false`) with an
+/// already-resolved client key must not perform an extra sandbox-row read on
+/// restore claim or takeover when no row was passed in, so an unreachable
+/// store cannot abort the activation after the claim.
+#[rstest::rstest]
+#[case::fresh_from_suspended(crate::store::RestoreClaim::FreshFromSuspended {
+    restore_lease_token: None,
+})]
+#[case::redrove_restoring_takeover(crate::store::RestoreClaim::RedroveRestoring {
+    restore_lease_token: None,
+})]
+#[tokio::test(flavor = "current_thread")]
+async fn count_only_restore_claim_cap_skips_sandbox_store_read(
+    #[case] claim: crate::store::RestoreClaim,
+) -> TestResult {
+    let substrate = substrate_with_unreachable_store();
+    // `MemoryCappedAdmission` inherits the default `live_memory_cap_configured() == false`,
+    // matching a count-only deployment.
+    let admission = Arc::new(MemoryCappedAdmission::new(2048));
+    let charge = pplx_space_substrate::RecoveryCharge::enforce(
+        Some(&admission),
+        pplx_space_substrate::CapPolicy::ReserveAtClaim,
+        pplx_space_substrate::ActivationAttribution::client(ClientId::parse("alpha")?),
+    );
+
+    let (decided, _) = substrate
+        .decide_restore_claim_cap(&charge, SandboxId::new(), claim, None)
+        .await
+        .expect("count-only restore must not read from the unreachable sandbox store");
+    let expected_cap = match claim {
+        crate::store::RestoreClaim::FreshFromSuspended { .. }
+        | crate::store::RestoreClaim::FreshFromStopped => pplx_space_substrate::CapPolicy::Reserved,
+        crate::store::RestoreClaim::RedroveRestoring { .. } => {
+            pplx_space_substrate::CapPolicy::Check
+        }
+    };
+    assert_eq!(decided.cap(), expected_cap);
+    assert_eq!(
+        *admission
+            .seen_memory_mib
+            .lock()
+            .expect("seen mutex poisoned"),
+        vec![None],
+    );
+    Ok(())
+}

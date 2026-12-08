@@ -764,3 +764,100 @@ async fn swap_preserves_pending_memory_weight() -> TestResult {
         .expect("3072 + 1024 == 4096 fits");
     Ok(())
 }
+
+/// When count and memory resolve to different client buckets (for example,
+/// `unknown` count cap 2 + per-client memory cap with `live_memory_mib.beta`,
+/// or the reverse), `reserve_with_memory` and `precheck_with_memory` enforce
+/// both scopes independently.
+#[cfg(feature = "kubernetes")]
+#[tokio::test]
+async fn separate_count_and_memory_scopes_enforce_both_caps() -> TestResult {
+    let Some((_node, url)) = try_redis_url().await? else {
+        return Ok(());
+    };
+    let quotas = pplx_space_feature_flags::SPACE_API_CLIENT_CONCURRENCY_QUOTAS_FLAG.key();
+    let flags = FeatureFlagClient::fixed_json([(
+        quotas,
+        serde_json::json!({
+            "live": { "beta": 5 },
+            "live_memory_mib": { "beta": 4096 },
+        }),
+    )]);
+
+    // Direction 1: unknown count cap 2 + per-client memory cap (no per-client
+    // count cap). `beta` has its own 4096 MiB memory cap, and still shares the
+    // `unknown` count cap of 2 with `gamma`.
+    let cap_count_unknown = ClientLiveCap::with_config(
+        kubernetes(Vec::new()),
+        ClientLiveCapConfig {
+            per_client: None,
+            unknown: cap(2),
+            per_client_memory_mib: cap(8192),
+            unknown_memory_mib: None,
+            known_clients: BTreeSet::new(),
+            concurrency_overrides_active: true,
+            redis_url: Some(url.clone()),
+        },
+        flags.clone(),
+    )
+    .isolated(&uuid::Uuid::now_v7().simple().to_string(), TIMING);
+
+    let beta = id("beta");
+    let gamma = id("gamma");
+    let _g1 = cap_count_unknown
+        .reserve_with_memory(&gamma, SandboxId::new(), Some(512))
+        .await?
+        .expect("gamma 1 admitted (unknown count 1/2)");
+    let _b1 = cap_count_unknown
+        .reserve_with_memory(&beta, SandboxId::new(), Some(512))
+        .await?
+        .expect("beta 1 admitted (unknown count 2/2, beta mem 512/4096)");
+    // Third sandbox for `beta` fits its 4096 MiB memory cap, but hits the
+    // shared `unknown` count cap of 2.
+    cap_count_unknown
+        .precheck_with_memory(&beta, SandboxId::new(), Some(512))
+        .await
+        .expect_err("beta must still be held to the shared unknown count cap of 2");
+    cap_count_unknown
+        .reserve_with_memory(&beta, SandboxId::new(), Some(512))
+        .await
+        .expect_err("beta reserve must still be refused by the shared unknown count cap of 2");
+
+    // Direction 2 (reverse): per-client count cap + unknown memory cap (no
+    // per-client memory cap). `beta` has its own count cap of 5, and still
+    // shares the `unknown` memory cap of 2048 MiB with `gamma`.
+    let cap_mem_unknown = ClientLiveCap::with_config(
+        kubernetes(Vec::new()),
+        ClientLiveCapConfig {
+            per_client: cap(10),
+            unknown: None,
+            per_client_memory_mib: None,
+            unknown_memory_mib: cap(2048),
+            known_clients: BTreeSet::new(),
+            concurrency_overrides_active: true,
+            redis_url: Some(url),
+        },
+        flags,
+    )
+    .isolated(&uuid::Uuid::now_v7().simple().to_string(), TIMING);
+
+    let _g_mem = cap_mem_unknown
+        .reserve_with_memory(&gamma, SandboxId::new(), Some(1536))
+        .await?
+        .expect("gamma 1536 MiB admitted (unknown mem 1536/2048)");
+    // `beta` is well under its own count cap of 5, but 1536 + 1024 > 2048 MiB
+    // in the shared `unknown` memory bucket.
+    cap_mem_unknown
+        .precheck_with_memory(&beta, SandboxId::new(), Some(1024))
+        .await
+        .expect_err("beta must still be held to the shared unknown memory cap of 2048 MiB");
+    cap_mem_unknown
+        .reserve_with_memory(&beta, SandboxId::new(), Some(1024))
+        .await
+        .expect_err("beta reserve must be refused by the shared unknown memory cap");
+    let _b_fits = cap_mem_unknown
+        .reserve_with_memory(&beta, SandboxId::new(), Some(512))
+        .await?
+        .expect("1536 + 512 == 2048 MiB fits");
+    Ok(())
+}

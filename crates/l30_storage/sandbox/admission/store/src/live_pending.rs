@@ -70,14 +70,24 @@ impl PendingRead {
     }
 }
 
+/// Separate client scope and read snapshot for the memory cap when it counts a
+/// different client bucket than the count cap (for example, `unknown` count cap
+/// combined with a per-client memory cap).
+#[derive(Debug, Clone, Copy)]
+pub struct MemoryCapScope<'a> {
+    pub ids: &'a CountedIds,
+    pub read: &'a PendingRead,
+}
+
 /// Optional memory-cap inputs checked alongside the count cap in
 /// [`LivePendingSet::reserve_with_memory`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct MemoryCapCheck {
+#[derive(Debug, Clone, Copy)]
+pub struct MemoryCapCheck<'a> {
     pub cap_mib: u64,
     pub visible_mib: u64,
     pub incoming_mib: u64,
     pub fallback_mib: u64,
+    pub scope: Option<MemoryCapScope<'a>>,
 }
 
 /// The script's verdict on one reservation.
@@ -271,7 +281,7 @@ impl LivePendingSet {
         member: &Member<'_>,
         cap: Option<u64>,
         visible: u64,
-        memory: Option<MemoryCapCheck>,
+        memory: Option<MemoryCapCheck<'_>>,
         timing: PendingTiming,
     ) -> Result<ReserveVerdict, AdmissionStoreError> {
         let (mode, listed) = mode_and_ids(ids);
@@ -281,11 +291,15 @@ impl LivePendingSet {
             .map(SandboxId::to_string)
             .collect::<Vec<_>>()
             .join(",");
+        let cutoff = memory
+            .and_then(|check| check.scope)
+            .map(|scope| earlier_cutoff(&read.cutoff, &scope.read.cutoff))
+            .unwrap_or(read.cutoff.as_str());
         let mut args = vec![
             "reserve".into(),
             mode.into(),
             listed,
-            read.cutoff.clone(),
+            cutoff.into(),
             member.client.as_str().into(),
             member.sandbox.to_string(),
             member.owner.into(),
@@ -300,6 +314,19 @@ impl LivePendingSet {
             args.push(memory.visible_mib.to_string());
             args.push(memory.incoming_mib.to_string());
             args.push(memory.fallback_mib.to_string());
+            if let Some(scope) = memory.scope {
+                let (mem_mode, mem_listed) = mode_and_ids(scope.ids);
+                let mem_read_members = scope
+                    .read
+                    .members
+                    .iter()
+                    .map(SandboxId::to_string)
+                    .collect::<Vec<_>>()
+                    .join(",");
+                args.push(mem_mode.into());
+                args.push(mem_listed);
+                args.push(mem_read_members);
+            }
         }
         let (verdict, _total): (String, i64) = self.invoke(args).await?;
         match verdict.as_str() {
@@ -418,5 +445,12 @@ impl PendingMembers for LivePendingSet {
         timing: PendingTiming,
     ) -> PendingFuture<'a, bool> {
         Box::pin(async move { Ok(self.swap_in_redis(member, to, timing).await?) })
+    }
+}
+
+fn earlier_cutoff<'a>(a: &'a str, b: &'a str) -> &'a str {
+    match (a.parse::<f64>(), b.parse::<f64>()) {
+        (Ok(ta), Ok(tb)) if tb < ta => b,
+        _ => a,
     }
 }

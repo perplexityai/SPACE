@@ -65,8 +65,8 @@ use pplx_space_feature_flags::{
     Attributes, FeatureFlagClient, SPACE_API_CLIENT_CONCURRENCY_QUOTAS_FLAG,
 };
 use pplx_space_sandbox_admission_store::{
-    CountedIds, LivePendingSet, Member, MemoryCapCheck, PendingOwners, PendingRead, PendingTiming,
-    ReserveVerdict,
+    CountedIds, LivePendingSet, Member, MemoryCapCheck, MemoryCapScope, PendingOwners, PendingRead,
+    PendingTiming, ReserveVerdict,
 };
 use pplx_space_sandbox_model::SandboxId;
 
@@ -154,10 +154,6 @@ impl ClientLiveCapConfig {
             || self.unknown.is_some()
             || self.per_client_memory_mib.is_some()
             || self.unknown_memory_mib.is_some()
-    }
-
-    fn any_per_client_cap(&self) -> bool {
-        self.per_client.is_some() || self.per_client_memory_mib.is_some()
     }
 }
 
@@ -254,53 +250,70 @@ fn decode_field<T: serde::de::DeserializeOwned>(
     }
 }
 
-/// One cap check, resolved from one key-set snapshot.
+/// One cap dimension (either count or declared memory), resolved from one
+/// key-set snapshot.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct CapCheck {
-    /// The resolved key, for metrics.
+struct DimensionCheck {
+    /// The resolved key, for metrics and refusal messages.
     key: String,
     ids: CountedIds,
-    cap: Option<NonZeroU64>,
-    memory_cap_mib: Option<NonZeroU64>,
+    cap: NonZeroU64,
 }
 
-/// Turn `id` into the check its key needs, or `None` when its key has no
-/// cap. `flag` is the quotas flag's value, if it resolved.
-fn resolve(
-    config: &ClientLiveCapConfig,
-    flag: Option<&QuotasFlag>,
-    id: &ClientId,
-) -> Option<CapCheck> {
-    if *id == ClientId::native() {
-        return None;
+/// One cap check, resolved independently per dimension so a memory assignment
+/// never changes which count bucket applies and vice versa.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CapCheck {
+    count: Option<DimensionCheck>,
+    memory: Option<DimensionCheck>,
+}
+
+struct ReadCounts {
+    primary_read: PendingRead,
+    visible_count: u64,
+    visible_mib: u64,
+    memory_read: Option<PendingRead>,
+    degraded: Option<Reason>,
+}
+
+impl CapCheck {
+    fn metric_key(&self) -> &str {
+        self.count
+            .as_ref()
+            .or(self.memory.as_ref())
+            .map(|dim| dim.key.as_str())
+            .expect("CapCheck always has at least one dimension")
     }
-    let empty = QuotasFlag::default();
-    let flag = flag.unwrap_or(&empty);
-    let mut key_set: BTreeSet<ClientId> = config
-        .known_clients
+}
+
+fn resolve_dimension(
+    known_clients: &BTreeSet<String>,
+    per_client: Option<NonZeroU64>,
+    unknown: Option<NonZeroU64>,
+    overrides: &HashMap<String, u64>,
+    override_ids: &BTreeSet<String>,
+    concurrency_overrides_active: bool,
+    id: &ClientId,
+) -> Option<DimensionCheck> {
+    let mut key_set: BTreeSet<ClientId> = known_clients
         .iter()
         .map(String::as_str)
-        // An id the flag names, in `live`, `live_memory_mib` or `overrides`,
-        // is listed only while the matching per-client cap is enabled: an id
-        // listed with no per-client cap would leave `unknown`'s cap for no
-        // cap, so a flag push would turn its cap off.
+        // An id the flag names, in this dimension's overrides or in
+        // concurrency `overrides`, is listed only while this dimension's
+        // per-client cap is enabled: an id listed with no per-client cap would
+        // leave `unknown`'s cap for no cap, so a flag push would turn its cap
+        // off.
         .chain(
-            flag.live
+            overrides
                 .keys()
                 .map(String::as_str)
-                .filter(|_| config.per_client.is_some()),
+                .filter(|_| per_client.is_some()),
         )
         .chain(
-            flag.live_memory_mib
-                .keys()
-                .map(String::as_str)
-                .filter(|_| config.per_client_memory_mib.is_some()),
-        )
-        .chain(
-            flag.override_ids
+            override_ids
                 .iter()
                 .map(String::as_str)
-                .filter(|_| config.concurrency_overrides_active && config.any_per_client_cap()),
+                .filter(|_| concurrency_overrides_active && per_client.is_some()),
         )
         .filter(|candidate| {
             !ClientId::RESERVED
@@ -311,46 +324,61 @@ fn resolve(
         .collect();
     // A flag tunes only a cap the environment turned on. Zero overrides were
     // dropped at parse, so an override never lifts a cap.
-    let flag_cap =
-        |overrides: &HashMap<String, u64>, key: &str, env: Option<NonZeroU64>| match overrides
-            .get(key)
-        {
-            Some(&value) => env.and(NonZeroU64::new(value)),
-            None => env,
-        };
+    let flag_cap = |key: &str, env: Option<NonZeroU64>| match overrides.get(key) {
+        Some(&value) => env.and(NonZeroU64::new(value)),
+        None => env,
+    };
     if key_set.contains(id) {
-        let cap = flag_cap(&flag.live, id.as_str(), config.per_client);
-        let memory_cap_mib = flag_cap(
-            &flag.live_memory_mib,
-            id.as_str(),
-            config.per_client_memory_mib,
-        );
-        if cap.is_none() && memory_cap_mib.is_none() {
-            return None;
-        }
-        return Some(CapCheck {
+        let cap = flag_cap(id.as_str(), per_client)?;
+        return Some(DimensionCheck {
             key: id.as_str().to_string(),
             ids: CountedIds::Exactly(vec![id.clone()]),
             cap,
-            memory_cap_mib,
         });
     }
-    let cap = flag_cap(&flag.live, ClientId::UNKNOWN, config.unknown);
-    let memory_cap_mib = flag_cap(
-        &flag.live_memory_mib,
-        ClientId::UNKNOWN,
-        config.unknown_memory_mib,
-    );
-    if cap.is_none() && memory_cap_mib.is_none() {
-        return None;
-    }
+    let cap = flag_cap(ClientId::UNKNOWN, unknown)?;
     key_set.remove(&ClientId::unknown());
-    Some(CapCheck {
+    Some(DimensionCheck {
         key: ClientId::UNKNOWN.to_string(),
         ids: CountedIds::AllExcept(key_set.into_iter().collect()),
         cap,
-        memory_cap_mib,
     })
+}
+
+/// Turn `id` into the check its key needs, or `None` when neither count nor
+/// memory caps apply. `flag` is the quotas flag's value, if it resolved.
+fn resolve(
+    config: &ClientLiveCapConfig,
+    flag: Option<&QuotasFlag>,
+    id: &ClientId,
+) -> Option<CapCheck> {
+    if *id == ClientId::native() {
+        return None;
+    }
+    let empty = QuotasFlag::default();
+    let flag = flag.unwrap_or(&empty);
+    let count = resolve_dimension(
+        &config.known_clients,
+        config.per_client,
+        config.unknown,
+        &flag.live,
+        &flag.override_ids,
+        config.concurrency_overrides_active,
+        id,
+    );
+    let memory = resolve_dimension(
+        &config.known_clients,
+        config.per_client_memory_mib,
+        config.unknown_memory_mib,
+        &flag.live_memory_mib,
+        &flag.override_ids,
+        config.concurrency_overrides_active,
+        id,
+    );
+    if count.is_none() && memory.is_none() {
+        return None;
+    }
+    Some(CapCheck { count, memory })
 }
 
 /// A teardown's snapshot of the pending entries it may forget.
@@ -393,12 +421,12 @@ impl LiveCapRefusal {
     }
 
     fn for_check(check: &CapCheck) -> Self {
-        if let Some(cap) = check.cap {
-            Self::count(&check.key, cap)
-        } else if let Some(cap_mib) = check.memory_cap_mib {
-            Self::memory(&check.key, cap_mib)
+        if let Some(count) = &check.count {
+            Self::count(&count.key, count.cap)
+        } else if let Some(memory) = &check.memory {
+            Self::memory(&memory.key, memory.cap)
         } else {
-            unreachable!("CapCheck always has at least one cap configured")
+            unreachable!("CapCheck always has at least one dimension")
         }
     }
 }
@@ -624,7 +652,7 @@ impl ClientLiveCap {
         } else {
             return true;
         };
-        emit(check, Decision::Admitted, reason, &cap.key);
+        emit(check, Decision::Admitted, reason, cap.metric_key());
         false
     }
 
@@ -660,7 +688,7 @@ impl ClientLiveCap {
                 Check::Reserve,
                 Decision::Admitted,
                 Reason::Misconfigured,
-                &check.key,
+                check.metric_key(),
             );
             return Ok(None);
         };
@@ -673,41 +701,60 @@ impl ClientLiveCap {
             sandbox,
             owner: &owner,
         };
+        let primary_ids = check
+            .count
+            .as_ref()
+            .or(check.memory.as_ref())
+            .map(|dim| &dim.ids)
+            .expect("CapCheck always has at least one dimension");
         let mut contended = false;
         for _ in 0..MAX_CHECK_PASSES {
-            let (read, visible, visible_mib, degraded) =
-                match self.read_and_count(store, &check, sandbox).await {
-                    Ok(counted) => counted,
-                    Err(reason) => {
-                        emit(Check::Reserve, Decision::Admitted, reason, &check.key);
-                        return Ok(None);
-                    }
-                };
-            let memory_check = check.memory_cap_mib.map(|cap_mib| MemoryCapCheck {
-                cap_mib: cap_mib.get(),
-                visible_mib,
+            let counts = match self.read_and_count(store, &check, sandbox).await {
+                Ok(counted) => counted,
+                Err(reason) => {
+                    emit(
+                        Check::Reserve,
+                        Decision::Admitted,
+                        reason,
+                        check.metric_key(),
+                    );
+                    return Ok(None);
+                }
+            };
+            let memory_check = check.memory.as_ref().map(|mem| MemoryCapCheck {
+                cap_mib: mem.cap.get(),
+                visible_mib: counts.visible_mib,
                 incoming_mib,
                 fallback_mib: DEFAULT_LIVE_CAP_MEMORY_MIB,
+                scope: counts.memory_read.as_ref().map(|read| MemoryCapScope {
+                    ids: &mem.ids,
+                    read,
+                }),
             });
             let verdict = store
                 .reserve_with_memory(
-                    &check.ids,
-                    &read,
+                    primary_ids,
+                    &counts.primary_read,
                     &member,
-                    check.cap.map(NonZeroU64::get),
-                    visible,
+                    check.count.as_ref().map(|dim| dim.cap.get()),
+                    counts.visible_count,
                     memory_check,
                     self.inner.timing,
                 )
                 .await;
             match verdict {
                 Ok(verdict @ (ReserveVerdict::Admitted | ReserveVerdict::Renewed)) => {
-                    let reason = match (verdict, degraded) {
+                    let reason = match (verdict, counts.degraded) {
                         (ReserveVerdict::Renewed, _) => Reason::AlreadyPending,
                         (_, Some(degraded)) => degraded,
                         _ => Reason::UnderCap,
                     };
-                    emit(Check::Reserve, Decision::Admitted, reason, &check.key);
+                    emit(
+                        Check::Reserve,
+                        Decision::Admitted,
+                        reason,
+                        check.metric_key(),
+                    );
                     return Ok(Some(LiveReservation::hold(
                         store.clone(),
                         client.clone(),
@@ -717,25 +764,30 @@ impl ClientLiveCap {
                     )));
                 }
                 Ok(ReserveVerdict::Refused) => {
+                    let count = check
+                        .count
+                        .as_ref()
+                        .expect("Refused only returned when a count cap is set");
                     emit(
                         Check::Reserve,
                         Decision::Rejected,
                         Reason::AtCap,
-                        &check.key,
+                        &count.key,
                     );
-                    return Err(LiveCapRefusal::for_check(&check));
+                    return Err(LiveCapRefusal::count(&count.key, count.cap));
                 }
                 Ok(ReserveVerdict::RefusedMemory) => {
+                    let memory = check
+                        .memory
+                        .as_ref()
+                        .expect("RefusedMemory only returned when a memory cap is set");
                     emit(
                         Check::Reserve,
                         Decision::Rejected,
                         Reason::AtMemoryCap,
-                        &check.key,
+                        &memory.key,
                     );
-                    let cap_mib = check
-                        .memory_cap_mib
-                        .expect("RefusedMemory only returned when a memory cap is set");
-                    return Err(LiveCapRefusal::memory(&check.key, cap_mib));
+                    return Err(LiveCapRefusal::memory(&memory.key, memory.cap));
                 }
                 Ok(ReserveVerdict::Retry) => {
                     contended = true;
@@ -750,7 +802,7 @@ impl ClientLiveCap {
                         Check::Reserve,
                         Decision::Admitted,
                         Reason::StoreUnavailable,
-                        &check.key,
+                        check.metric_key(),
                     );
                     return Ok(None);
                 }
@@ -764,7 +816,7 @@ impl ClientLiveCap {
                 Check::Reserve,
                 Decision::Admitted,
                 Reason::StoreUnavailable,
-                &check.key,
+                check.metric_key(),
             );
             return Ok(None);
         }
@@ -772,7 +824,7 @@ impl ClientLiveCap {
             Check::Reserve,
             Decision::Rejected,
             Reason::Contended,
-            &check.key,
+            check.metric_key(),
         );
         Err(LiveCapRefusal::for_check(&check))
     }
@@ -808,7 +860,7 @@ impl ClientLiveCap {
                 Check::Precheck,
                 Decision::Admitted,
                 Reason::Misconfigured,
-                &check.key,
+                check.metric_key(),
             );
             return Ok(());
         };
@@ -816,57 +868,66 @@ impl ClientLiveCap {
             .filter(|&mib| mib > 0)
             .unwrap_or(DEFAULT_LIVE_CAP_MEMORY_MIB);
         match self.read_and_count(store, &check, sandbox).await {
-            Ok((read, visible, visible_mib, degraded)) => {
-                let pending_count = read
-                    .members()
-                    .iter()
-                    .filter(|member| **member != sandbox)
-                    .count();
-                let total = visible.saturating_add(pending_count as u64);
-                if let Some(cap) = check.cap
-                    && total >= cap.get()
-                {
-                    emit(
-                        Check::Precheck,
-                        Decision::Rejected,
-                        Reason::AtCap,
-                        &check.key,
-                    );
-                    return Err(LiveCapRefusal::count(&check.key, cap));
+            Ok(counts) => {
+                if let Some(count) = &check.count {
+                    let pending_count = counts
+                        .primary_read
+                        .members()
+                        .iter()
+                        .filter(|member| **member != sandbox)
+                        .count();
+                    let total = counts.visible_count.saturating_add(pending_count as u64);
+                    if total >= count.cap.get() {
+                        emit(
+                            Check::Precheck,
+                            Decision::Rejected,
+                            Reason::AtCap,
+                            &count.key,
+                        );
+                        return Err(LiveCapRefusal::count(&count.key, count.cap));
+                    }
                 }
-                if let Some(memory_cap_mib) = check.memory_cap_mib {
-                    let pending_mib: u64 = read
+                if let Some(memory) = &check.memory {
+                    let mem_read = counts.memory_read.as_ref().unwrap_or(&counts.primary_read);
+                    let pending_mib: u64 = mem_read
                         .members()
                         .iter()
                         .filter(|member| **member != sandbox)
                         .map(|member| {
-                            read.memory_mib(member)
+                            mem_read
+                                .memory_mib(member)
                                 .unwrap_or(DEFAULT_LIVE_CAP_MEMORY_MIB)
                         })
                         .fold(0u64, u64::saturating_add);
-                    let total_mib = visible_mib
+                    let total_mib = counts
+                        .visible_mib
                         .saturating_add(pending_mib)
                         .saturating_add(incoming_mib);
-                    if total_mib > memory_cap_mib.get() {
+                    if total_mib > memory.cap.get() {
                         emit(
                             Check::Precheck,
                             Decision::Rejected,
                             Reason::AtMemoryCap,
-                            &check.key,
+                            &memory.key,
                         );
-                        return Err(LiveCapRefusal::memory(&check.key, memory_cap_mib));
+                        return Err(LiveCapRefusal::memory(&memory.key, memory.cap));
                     }
                 }
                 emit(
                     Check::Precheck,
                     Decision::Admitted,
-                    degraded.unwrap_or(Reason::UnderCap),
-                    &check.key,
+                    counts.degraded.unwrap_or(Reason::UnderCap),
+                    check.metric_key(),
                 );
                 Ok(())
             }
             Err(reason) => {
-                emit(Check::Precheck, Decision::Admitted, reason, &check.key);
+                emit(
+                    Check::Precheck,
+                    Decision::Admitted,
+                    reason,
+                    check.metric_key(),
+                );
                 Ok(())
             }
         }
@@ -876,43 +937,49 @@ impl ClientLiveCap {
     /// memory when a memory cap is active) not among them. `Err` carries the
     /// fail-open reason.
     ///
-    /// A stale pod cache counts no visible sandboxes, and the fourth value
-    /// says so: the check then bounds admissions by the pending set alone. A
-    /// frozen index must not refuse, since it may still hold sandboxes the
-    /// client has deleted, and the pending set still keeps the admissions of
-    /// one pending window within the cap.
-    async fn read_and_count(
+    /// A stale pod cache counts no visible sandboxes, and `degraded` says so:
+    /// the check then bounds admissions by the pending set alone. A frozen
+    /// index must not refuse, since it may still hold sandboxes the client has
+    /// deleted, and the pending set still keeps the admissions of one pending
+    /// window within the cap.
+    async fn read_count_only(
         &self,
         store: &LivePendingSet,
-        check: &CapCheck,
+        ids: &CountedIds,
         sandbox: SandboxId,
-    ) -> Result<(PendingRead, u64, u64, Option<Reason>), Reason> {
-        if check.memory_cap_mib.is_none() {
-            let read = store.read(&check.ids).await.map_err(|error| {
-                tracing::warn!(%error, "live cap pending set unavailable; admitting (fail open)");
-                Reason::StoreUnavailable
-            })?;
-            let (visible, degraded) = match self.inner.substrate.live_sandboxes_for_client(
-                &check.ids,
-                Some(sandbox),
-                read.members(),
-            ) {
+    ) -> Result<(PendingRead, u64, Option<Reason>), Reason> {
+        let read = store.read(ids).await.map_err(|error| {
+            tracing::warn!(%error, "live cap pending set unavailable; admitting (fail open)");
+            Reason::StoreUnavailable
+        })?;
+        let (visible, degraded) =
+            match self
+                .inner
+                .substrate
+                .live_sandboxes_for_client(ids, Some(sandbox), read.members())
+            {
                 LiveSandboxCount::Known(visible) => (visible, None),
                 LiveSandboxCount::Unknown(LiveSandboxCountUnknown::PodCacheStale) => {
                     (0, Some(Reason::PodCacheStale))
                 }
                 LiveSandboxCount::Unknown(reason) => return Err(unknown_reason(reason)),
             };
-            return Ok((read, visible, 0, degraded));
-        }
+        Ok((read, visible, degraded))
+    }
 
-        let read = store.read_with_memory(&check.ids).await.map_err(|error| {
+    async fn read_with_memory_usage(
+        &self,
+        store: &LivePendingSet,
+        ids: &CountedIds,
+        sandbox: SandboxId,
+    ) -> Result<(PendingRead, u64, u64, Option<Reason>), Reason> {
+        let read = store.read_with_memory(ids).await.map_err(|error| {
             tracing::warn!(%error, "live cap pending set unavailable; admitting (fail open)");
             Reason::StoreUnavailable
         })?;
         let (visible, visible_mib, degraded) =
             match self.inner.substrate.live_sandbox_usage_for_client(
-                &check.ids,
+                ids,
                 Some(sandbox),
                 read.members(),
                 DEFAULT_LIVE_CAP_MEMORY_MIB,
@@ -924,6 +991,66 @@ impl ClientLiveCap {
                 LiveSandboxUsage::Unknown(reason) => return Err(unknown_reason(reason)),
             };
         Ok((read, visible, visible_mib, degraded))
+    }
+
+    async fn read_and_count(
+        &self,
+        store: &LivePendingSet,
+        check: &CapCheck,
+        sandbox: SandboxId,
+    ) -> Result<ReadCounts, Reason> {
+        match (&check.count, &check.memory) {
+            (Some(count), None) => {
+                let (primary_read, visible_count, degraded) =
+                    self.read_count_only(store, &count.ids, sandbox).await?;
+                Ok(ReadCounts {
+                    primary_read,
+                    visible_count,
+                    visible_mib: 0,
+                    memory_read: None,
+                    degraded,
+                })
+            }
+            (None, Some(memory)) => {
+                let (primary_read, visible_count, visible_mib, degraded) = self
+                    .read_with_memory_usage(store, &memory.ids, sandbox)
+                    .await?;
+                Ok(ReadCounts {
+                    primary_read,
+                    visible_count,
+                    visible_mib,
+                    memory_read: None,
+                    degraded,
+                })
+            }
+            (Some(count), Some(memory)) if count.ids == memory.ids => {
+                let (primary_read, visible_count, visible_mib, degraded) = self
+                    .read_with_memory_usage(store, &count.ids, sandbox)
+                    .await?;
+                Ok(ReadCounts {
+                    primary_read,
+                    visible_count,
+                    visible_mib,
+                    memory_read: None,
+                    degraded,
+                })
+            }
+            (Some(count), Some(memory)) => {
+                let (primary_read, visible_count, count_degraded) =
+                    self.read_count_only(store, &count.ids, sandbox).await?;
+                let (mem_read, _mem_count, visible_mib, mem_degraded) = self
+                    .read_with_memory_usage(store, &memory.ids, sandbox)
+                    .await?;
+                Ok(ReadCounts {
+                    primary_read,
+                    visible_count,
+                    visible_mib,
+                    memory_read: Some(mem_read),
+                    degraded: count_degraded.or(mem_degraded),
+                })
+            }
+            (None, None) => unreachable!("CapCheck always has at least one dimension"),
+        }
     }
 
     /// The pending entries a teardown of `sandbox` may forget: those that

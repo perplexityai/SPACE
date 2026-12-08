@@ -334,16 +334,22 @@ impl KubernetesSubstrate {
         sandbox_id: SandboxId,
         sandbox: Option<&Sandbox>,
     ) -> Result<(Option<pplx_space_accounts::ClientId>, Option<u64>), SubstrateError> {
+        let needs_record = matches!(charge.attribution().key(), KeyResolution::Unresolved);
+        let needs_memory = charge.live_memory_cap_configured();
         let extract = |row: &Sandbox| {
-            let record = match charge.attribution().key() {
-                KeyResolution::Unresolved => row.activating_client_id.clone(),
-                KeyResolution::Resolved(_) => None,
+            let record = if needs_record {
+                row.activating_client_id.clone()
+            } else {
+                None
             };
             let memory_mib = row.memory_mib.and_then(|mib| u64::try_from(mib).ok());
             (record, memory_mib)
         };
         if let Some(row) = sandbox {
             return Ok(extract(row));
+        }
+        if !needs_record && !needs_memory {
+            return Ok((None, None));
         }
         let row = self.store.require_sandbox(sandbox_id).await?;
         Ok(extract(&row))
@@ -1956,7 +1962,12 @@ impl KubernetesSubstrate {
             && let Some(won_claim) = prepared.restore_claim
         {
             let charged = match self
-                .decide_restore_claim_cap(&intent.charge, sandbox_id, won_claim, Some(sandbox))
+                .decide_restore_claim_cap(
+                    &intent.charge,
+                    sandbox_id,
+                    won_claim,
+                    Some(&prepared.sandbox),
+                )
                 .await
             {
                 Ok((decided, reservation)) => {
