@@ -1920,13 +1920,25 @@ class NodeManagerWatch:
         try:
             out, err = self._process.communicate(timeout=self._timeout)
         except subprocess.TimeoutExpired:
-            # The cancel undoes any stop it made, reported or not.
+            # The cancel undoes any stop it made; a watch that ended first left its report unread.
             self.cancel()
+            if held := self._held(self._process.communicate(timeout=30)[0]):
+                self._harness.continue_held(held)
             raise SmokeConfigurationError(
                 f"the node-manager watch on {self._node_name} didn't end in {self._timeout} s"
             ) from None
         finally:
             self.cancel()
+        held = self._held(out)
+        if self._process.returncode not in (0, 2) and not self._cancelled:
+            if held is not None:
+                self._harness.continue_held(held)
+            raise SmokeConfigurationError(f"the node-manager watch on {self._node_name} failed: {err!r:.300}")
+        return held
+
+    def _held(self, out: str | None) -> HeldProcesses | None:
+        """The stop reported on the last line that parses, if any."""
+
         held = None
         for line in reversed([line for line in (out or "").splitlines() if line.startswith("{")]):
             try:
@@ -1941,10 +1953,6 @@ class NodeManagerWatch:
                 detail=report,
             )
             break
-        if self._process.returncode not in (0, 2) and not self._cancelled:
-            if held is not None:
-                self._harness.continue_held(held)
-            raise SmokeConfigurationError(f"the node-manager watch on {self._node_name} failed: {err!r:.300}")
         return held
 
 
@@ -5391,14 +5399,15 @@ class KindHarness:
     def hold_firewall_rules_assignments(self, node_ids: Sequence[str], *, seconds: int) -> Callable[[], None]:
         """Hold the nodes' firewall assignment rows FOR SHARE in a session bounded by `seconds`; the release.
 
-        Issuance's upsert waits behind it. Postgres ends the session if its
-        rows take longer than FIREWALL_RULES_HOLD_LOCK_WAIT_SECONDS to lock;
-        it ends itself at the bound, and with its connection.
+        Issuance's upsert waits behind it. Postgres ends the session if a
+        row takes longer than FIREWALL_RULES_HOLD_LOCK_WAIT_SECONDS to lock,
+        and its transaction at that wait plus `seconds`, however many row
+        locks it waited on; it ends itself at the bound, and with its connection.
         """
 
         self._require_isolated_kind("a firewall assignment row hold")
-        # The lock wait is bounded too, so the session ends within 300 s of its start.
-        if not node_ids or not 0 < seconds <= 300 - FIREWALL_RULES_HOLD_LOCK_WAIT_SECONDS:
+        # The transaction's deadline covers its lock waits too; 10 s of the 300 are left for connecting.
+        if not node_ids or not 0 < seconds <= 300 - 10 - FIREWALL_RULES_HOLD_LOCK_WAIT_SECONDS:
             raise ValueError(f"refusing a firewall assignment hold of {list(node_ids)} for {seconds} s")
         ids = _sql_uuid_list(node_ids)
         rows = self._psql(
@@ -5418,7 +5427,8 @@ class KindHarness:
         )
         assert process.stdin is not None
         process.stdin.write(
-            f"BEGIN;\nSET LOCAL lock_timeout = '{FIREWALL_RULES_HOLD_LOCK_WAIT_SECONDS}s';\n"
+            f"BEGIN;\nSET LOCAL transaction_timeout = '{FIREWALL_RULES_HOLD_LOCK_WAIT_SECONDS + seconds}s';\n"
+            f"SET LOCAL lock_timeout = '{FIREWALL_RULES_HOLD_LOCK_WAIT_SECONDS}s';\n"
             f"SELECT count(*) FROM (SELECT 1 FROM firewall_rules_node_assignments WHERE node_id IN ({ids}) FOR SHARE) held;\n"
             f"SELECT pg_sleep({seconds});\nROLLBACK;\n"
         )

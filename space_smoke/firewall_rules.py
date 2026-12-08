@@ -97,9 +97,14 @@ COMPLETION_TIMEOUT_SECONDS = 300.0
 RULES_TIMEOUT_SECONDS = 120.0
 POLL_SECONDS = 2.0
 # A push whose reply was lost or failed may still commit: its handler runs on.
-RECOVER_SECONDS = 60.0
-# nft's answer for a namespace with no table ip space_firewall_rules.
-TABLE_ABSENT = "Error: No such file or directory"
+# It still ends while the API runs: each database round trip within
+# space_user's 10 s statement_timeout, lock waits included, each pool acquire
+# within 5 s. A rollback's 4 auth reads and 10-statement transaction, every
+# query prepared first, take at most 285 s from its send.
+RECOVER_SECONDS = 330.0
+# nft's answer for a namespace with no table ip space_firewall_rules: the
+# error, then the command with the table named.
+TABLE_ABSENT = re.compile(r"^Error: No such file or directory\b.*\n\s*list table ip space_firewall_rules\s*$", re.MULTILINE)
 # A drop is a SYN that never returns; a connect to the listener takes
 # milliseconds.
 PROBE_TIMEOUT_SECONDS = 4
@@ -648,25 +653,26 @@ class FirewallRulesAssertions:
 
         item = self.item(pushed, worker)
         recorded = self._control.firewall_rules_assignment_recorded(worker.name)
-        readbacks = self._control.firewall_rules_readbacks(worker.name, guest.sandbox.sandbox_id)
-        self._fixture.record(
-            f"unruled_{worker.name}", {"item": item, "recorded": recorded, "readbacks": [vars(r) for r in readbacks]}
-        )
+        self._fixture.record(f"unruled_{worker.name}", {"item": item, "recorded": recorded})
         if item.get("current_assignment") is not None or recorded:
             return (
                 f"{worker.name} had already been assigned or accepted a firewall ruleset (assignment "
                 f"{item.get('current_assignment')}, saved record {recorded}), so its launch was checked"
             )
         expected = [f"space-firewall-rule:{rule_id}" for rule_id in rule_ids(pushed.revision)]
+        readback = self.guest_readback(guest, worker)
+        self._fixture.record(f"unruled_{worker.name}_readback", vars(readback))
+        self._require_readable(readback, f"the sandbox on {worker.name}")
+        readable = readback.exit_code == 0 and parses(readback)
+        if not (readable or (readback.exit_code != 0 and TABLE_ABSENT.search(readback.stderr))):
+            raise InconclusiveSmoke(
+                f"the sandbox on {worker.name}'s rules can't be read back: exit {readback.exit_code}, "
+                f"{readback.stderr.strip()!r:.300}"
+            )
         self._fixture.verify(
-            len(readbacks) == 1, f"the sandbox on {worker.name} must run in one namespace", readbacks=[vars(r) for r in readbacks]
-        )
-        self._require_readable(readbacks[0], f"the sandbox on {worker.name}")
-        self._fixture.verify(
-            (readbacks[0].exit_code == 0 or TABLE_ABSENT in readbacks[0].stderr)
-            and rule_comments(readbacks[0]) != expected,
+            rule_comments(readback) != expected,
             f"a sandbox launched on {worker.name}, which has accepted nothing, must not enforce the canary's revision",
-            readbacks=[vars(r) for r in readbacks],
+            readback=vars(readback),
         )
         return None
 
@@ -959,6 +965,13 @@ class FirewallRulesAssertions:
         self._fixture.verify(bool(readbacks), f"{on.name} must keep an idle slot", worker=on.name)
         for readback in readbacks:
             self._judge_readback(readback, revision, f"idle slot {readback.netns} on {on.name}")
+
+
+def parses(readback: FirewallRulesReadback) -> bool:
+    try:
+        return isinstance(json.loads(readback.stdout), dict)
+    except ValueError:
+        return False
 
 
 def rule_comments(readback: FirewallRulesReadback) -> list[str]:

@@ -417,11 +417,14 @@ class FirewallRulesFaults:
         try:
             pushed = self._firewall.push(revision, expected=default.revision_id, reason=f"space_smoke firewall faults {what}")
             self._firewall.require_canary(pushed, on)
-        except BaseException:
+        except BaseException as error:
             armed.cancel()
-            # A stop it made before the cancel.
-            if held := armed.wait():
-                self._control.continue_held(held)
+            # A stop it made before the cancel; a failing watch doesn't replace the push's error.
+            try:
+                if held := armed.wait():
+                    self._control.continue_held(held)
+            except Exception as watch_error:
+                error.add_note(f"the node-manager watch then failed too: {watch_error}")
             raise
         return pushed, armed.wait()
 
@@ -540,7 +543,7 @@ class FirewallRulesFaults:
         empty = self._firewall.guest_readback(guests[0], on)
         self._fixture.verify(
             (launched in idle or launched not in now)
-            and empty.exit_code != 0 and TABLE_ABSENT in empty.stderr,
+            and empty.exit_code != 0 and TABLE_ABSENT.search(empty.stderr) is not None,
             "the launch's slot held no rules before it, and no pass ran: the dropped leased slot has no table",
             launched=launched,
             dropped=[*idle, witness],
