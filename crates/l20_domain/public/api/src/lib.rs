@@ -1276,6 +1276,18 @@ pub struct CreateSandboxRequest {
         schemars(schema_with = "schema::optional_sandbox_resources_input")
     )]
     pub resources: Option<SandboxResources>,
+    /// Named size from the deployment's size catalog, resolved to that size's
+    /// vCPU, memory and disk. Cannot be combined with any `resources` field.
+    /// Refused when the deployment offers no named sizes.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    #[cfg_attr(
+        feature = "schema",
+        schemars(schema_with = "schema::optional_incubating_string")
+    )]
+    pub size: Option<String>,
     #[cfg_attr(feature = "serde", serde(default))]
     #[cfg_attr(
         feature = "schema",

@@ -209,6 +209,13 @@ fields, and invalid values return HTTP 400. Omitted fields retain the normal
 create defaults. ECW consumes `space.resources`, so it does not appear in the
 sandbox's stored metadata; other metadata is preserved.
 
+If the deployment offers [named sizes](api/index.md#named-sizes),
+`space.resources` may instead carry `size`, for example
+`{"size": "m"}`, and the create gets that size's shape as if its `vcpu`,
+`memory_mib` and `disk_mib` had been sent. `size` with any of those fields, a
+name the deployment does not offer, or any `size` when it offers none returns
+HTTP 400 before anything is created.
+
 An explicit CPU, memory, or disk override selects a cold boot, bypassing
 warm-pool and base-snapshot creation. The extension does not resize an existing
 sandbox, change a template, or alter fork, connect, or resume behavior. Requests

@@ -14,8 +14,8 @@
 use pplx_space_feature_flags::openfeature::flagd;
 use pplx_space_feature_flags::{
     Attributes, FeatureFlagClient, JsonFlag, SPACE_API_CLIENT_CONCURRENCY_LIMITER_FLAG,
-    SPACE_API_CLIENT_CONCURRENCY_QUOTAS_FLAG, SPACE_CLUSTER_RATE_LIMITER_FLAG,
-    SPACE_NET_GATEWAY_KNOWN_EGRESS_DOMAINS_FLAG,
+    SPACE_API_CLIENT_CONCURRENCY_QUOTAS_FLAG, SPACE_API_SANDBOX_SIZES_FLAG,
+    SPACE_CLUSTER_RATE_LIMITER_FLAG, SPACE_NET_GATEWAY_KNOWN_EGRESS_DOMAINS_FLAG,
 };
 
 const REFERENCE_PATH: &str = concat!(
@@ -235,6 +235,49 @@ fn the_two_nesting_flags_arrive_stringified_from_flagd() {
                 .get("overrides")
                 .is_some_and(serde_json::Value::is_string),
             "the per-client override map should arrive stringified; got {quotas}"
+        );
+    });
+}
+
+/// The sandbox size catalog arrives from flagd with each size's shape as JSON
+/// text, the encoding the space-api reader decodes per entry.
+#[test]
+fn sandbox_size_entries_arrive_stringified_from_flagd() {
+    let directory = tempfile::tempdir().expect("a temp dir for the flag file");
+    let path = directory.path().join("sandbox-sizes.json");
+    std::fs::write(
+        &path,
+        format!(
+            r#"{{
+              "flags": {{
+                "{sizes}": {{
+                  "state": "ENABLED",
+                  "defaultVariant": "populated",
+                  "variants": {{ "populated": {{ "m": {{ "vcpu": 4, "memory_mib": 16384 }} }} }},
+                  "targeting": {{}}
+                }}
+              }}
+            }}"#,
+            sizes = SPACE_API_SANDBOX_SIZES_FLAG,
+        ),
+    )
+    .expect("write the flag file");
+
+    flagd_client(path.to_str().expect("utf-8 temp path"), |client| {
+        let sizes = client
+            .resolve_json(
+                SPACE_API_SANDBOX_SIZES_FLAG,
+                "space-cluster",
+                Attributes::default(),
+            )
+            .expect("the size catalog should resolve as JSON");
+        let entry = sizes
+            .get("m")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_else(|| panic!("the size entry should arrive stringified; got {sizes}"));
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(entry).expect("the entry text is JSON"),
+            serde_json::json!({ "vcpu": 4, "memory_mib": 16384 }),
         );
     });
 }

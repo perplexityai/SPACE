@@ -67,6 +67,7 @@ use crate::{
         metrics::RouteTemplateName,
         mirror::{idempotency_key, parse_rollback_body},
     },
+    sandbox_sizes::{SandboxSizeCatalog, SandboxSizeError},
 };
 
 use super::{
@@ -115,12 +116,19 @@ pub async fn create_sandbox(
             controller: &state.sandbox_controller,
             inline: inline_create::InlineCreate::from_env(&state),
         });
+    // The size catalog is read only for a create that names a size.
+    let sizes = if request.size.is_some() {
+        SandboxSizeCatalog::from_flags(&state.feature_flags)
+    } else {
+        Default::default()
+    };
     let response = create_native_sandbox_operation(
         &state.pool,
         org.id,
         actor.id,
         &idempotency_key,
         request,
+        &sizes,
         federated_create,
         pool_claims,
         state
@@ -243,12 +251,14 @@ pub(crate) async fn create_native_sandbox_operation(
     actor_user_id: UserId,
     idempotency_key: &IdempotencyKey,
     request: CreateSandboxRequest,
+    sizes: &SandboxSizeCatalog,
     federated_create: Option<crate::fork_operations::ForkFederatedCreateContext>,
     pool_claims: Option<NativeCreatePoolClaims<'_>>,
     sandbox_quota: Option<SandboxQuota>,
     inline: Option<&InlineLifecycle>,
 ) -> Result<SandboxOperationResponse, PublicApiError> {
-    let (request, mut fingerprint) = prepare_native_create_request(request)?;
+    let (mut request, mut fingerprint) = prepare_native_create_request(request)?;
+    resolve_native_create_size(&mut request, sizes)?;
     if let Some(profiles) = federated_create
         .as_ref()
         .and_then(|context| context.egress_profiles.as_ref())
@@ -671,6 +681,33 @@ fn prepare_native_create_request(
         request.idle_action = None;
     }
     Ok((with_native_create_defaults(request), fingerprint))
+}
+
+/// Replace a named `size` with the resources it stands for, so the recorded
+/// request carries an ordinary declared shape and no `size`.
+fn resolve_native_create_size(
+    request: &mut CreateSandboxRequest,
+    sizes: &SandboxSizeCatalog,
+) -> Result<(), PublicApiError> {
+    let Some(size) = request.size.take() else {
+        return Ok(());
+    };
+    if request.resources.as_ref().is_some_and(|resources| {
+        resources.vcpu.is_some() || resources.memory_mib.is_some() || resources.disk_mib.is_some()
+    }) {
+        return Err(PublicApiError::bad_request(
+            "size cannot be combined with resources.vcpu, resources.memory_mib or resources.disk_mib",
+        ));
+    }
+    let resources = sizes.resolve(&size).map_err(|error| {
+        let message = match error {
+            SandboxSizeError::Disabled => format!("size: {error}"),
+            SandboxSizeError::Unknown { .. } => format!("size {error}"),
+        };
+        PublicApiError::bad_request(message)
+    })?;
+    request.resources = Some(resources);
+    Ok(())
 }
 
 fn with_native_create_defaults(mut request: CreateSandboxRequest) -> CreateSandboxRequest {

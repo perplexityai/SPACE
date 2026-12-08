@@ -233,6 +233,13 @@ async fn admin_create_precheck(
     pplx_space_public_api::limits::validate_create_request(&request.sandbox).map_err(|error| {
         AdminSandboxActionError::new(StatusCode::BAD_REQUEST, error.to_string())
     })?;
+    // Named sizes resolve only on the public and ECW create routes.
+    if request.sandbox.size.is_some() {
+        return Err(AdminSandboxActionError::new(
+            StatusCode::BAD_REQUEST,
+            "sandbox.size is not accepted on the admin create; set sandbox.resources instead",
+        ));
+    }
     let org_id = request.org_id;
     // Placement is off by default; a pin issued while the gate is off is
     // rejected outright (no persisted intent, no deferred replay).

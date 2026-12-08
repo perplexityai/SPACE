@@ -58,6 +58,7 @@ pub mod reconcile_queue {
 pub use pplx_space_substrate::retry_deferral;
 pub mod routes;
 mod run;
+mod sandbox_sizes;
 /// The template build-jobs facade moved to `pplx-space-template-store`; this
 /// path keeps its old callers unchanged.
 pub mod template_build_jobs_store {
