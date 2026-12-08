@@ -23,6 +23,17 @@ fn clamped_capacity_is_published_when_the_node_has_no_advertisement() {
 }
 
 #[test]
+fn capacity_current_reads_the_canonical_quantity_the_api_server_returns() {
+    assert!(network_slot_capacity_current(
+        Some("1k"),
+        Some("1000"),
+        "1000"
+    ));
+    assert!(network_slot_capacity_current(Some("2Ki"), None, "2048"));
+    assert!(!network_slot_capacity_current(Some("1k"), None, "999"));
+}
+
+#[test]
 fn capacity_current_detects_missing_advertisement() {
     assert!(!network_slot_capacity_current(None, None, "40"));
 }
@@ -121,6 +132,19 @@ fn held_capacity_is_never_raised_and_is_lowered_back_over_a_delayed_patch() {
         .map(str::to_owned);
     assert_eq!(
         network_slot_capacity_to_apply("64", held.as_deref(), &mut applied, Some("40")).as_deref(),
+        Some("0")
+    );
+    // The API server returns 1000 as `1k`; the held 0 still wins.
+    let mut applied = Some("0".to_owned());
+    let held = held_network_slot_capacity(true, None, true, applied.as_deref(), Some("1k"))
+        .map(str::to_owned);
+    assert_eq!(
+        network_slot_capacity_to_apply("64", held.as_deref(), &mut applied, Some("1k")).as_deref(),
+        Some("0")
+    );
+    // A Node value that can't be decoded never displaces the held one.
+    assert_eq!(
+        held_network_slot_capacity(true, None, true, Some("0"), Some("1.5k")),
         Some("0")
     );
     // This process last attempted 40, which never landed; the Node shows 0.

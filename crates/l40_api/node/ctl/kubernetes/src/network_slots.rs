@@ -225,18 +225,56 @@ fn held_network_slot_capacity<'a>(
         return None;
     }
     let cached = cached?;
-    match applied {
-        Some(applied)
-            if applied
-                .parse::<u32>()
-                .ok()
-                .zip(cached.parse::<u32>().ok())
-                .is_some_and(|(applied, cached)| applied < cached) =>
+    match (applied, network_slot_count(cached)) {
+        // A Node value that can't be decoded never displaces the held one.
+        (Some(applied), None) => Some(applied),
+        (Some(applied), Some(cached))
+            if network_slot_count(applied).is_some_and(|applied| applied < cached) =>
         {
             Some(applied)
         }
         _ => Some(cached),
     }
+}
+
+/// The whole count a network-slot capacity quantity denotes. The API server
+/// returns quantities in canonical form, so 1000 slots read back as `1k`:
+/// plain digits with an optional decimal (`k` to `E`) or binary (`Ki` to
+/// `Ei`) suffix are decoded, anything else (a fraction, an exponent, a sign)
+/// is `None`.
+fn network_slot_count(quantity: &str) -> Option<u64> {
+    let digits = quantity.bytes().take_while(u8::is_ascii_digit).count();
+    let (number, suffix) = quantity.split_at(digits);
+    let number: u64 = number.parse().ok()?;
+    let multiplier: u64 = match suffix {
+        "" => 1,
+        "k" => 1_000,
+        "M" => 1_000_000,
+        "G" => 1_000_000_000,
+        "T" => 1_000_000_000_000,
+        "P" => 1_000_000_000_000_000,
+        "E" => 1_000_000_000_000_000_000,
+        "Ki" => 1 << 10,
+        "Mi" => 1 << 20,
+        "Gi" => 1 << 30,
+        "Ti" => 1 << 40,
+        "Pi" => 1 << 50,
+        "Ei" => 1 << 60,
+        _ => return None,
+    };
+    number.checked_mul(multiplier)
+}
+
+/// Whether the capacity quantity `cached` (the Node's, or one this process
+/// recorded) denotes `value`: compared as counts, so `1k` matches `1000`, and
+/// literally when either side can't be decoded.
+fn network_slot_capacity_shows(cached: Option<&str>, value: &str) -> bool {
+    cached.is_some_and(
+        |cached| match (network_slot_count(cached), network_slot_count(value)) {
+            (Some(cached), Some(value)) => cached == value,
+            _ => cached == value,
+        },
+    )
 }
 
 /// The value to patch onto the Node, or `None` when it already shows it, and
@@ -260,7 +298,7 @@ fn network_slot_capacity_to_apply(
 ) -> Option<String> {
     if let Some(held) = held {
         *applied = Some(held.to_owned());
-        return (cached != Some(held)).then(|| held.to_owned());
+        return (!network_slot_capacity_shows(cached, held)).then(|| held.to_owned());
     }
     if network_slot_capacity_current(cached, applied.as_deref(), computed) {
         return None;
@@ -277,7 +315,8 @@ fn network_slot_capacity_current(
     applied: Option<&str>,
     desired: &str,
 ) -> bool {
-    cached == Some(desired) && applied.is_none_or(|applied| applied == desired)
+    network_slot_capacity_shows(cached, desired)
+        && applied.is_none_or(|applied| network_slot_capacity_shows(Some(applied), desired))
 }
 
 fn network_slot_capacity_apply(node_name: &str, desired: &str) -> serde_json::Value {
