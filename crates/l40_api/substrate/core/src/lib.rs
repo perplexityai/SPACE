@@ -202,11 +202,35 @@ pub struct ActivationLeaseCompletion {
     pub attempt_id: SandboxActivationAttemptId,
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct EffectiveSandboxShape {
+    pub vcpu: Option<u32>,
+    pub memory_mib: Option<u32>,
+    pub disk_mib: Option<u32>,
+}
+
+impl EffectiveSandboxShape {
+    pub fn from_proto(
+        shape: Option<pplx_space_sbx_mgr_client::proto::SandboxEffectiveShape>,
+    ) -> Option<Self> {
+        let shape = shape?;
+        if shape.vcpu.is_none() && shape.memory_mib.is_none() && shape.disk_mib.is_none() {
+            return None;
+        }
+        Some(Self {
+            vcpu: shape.vcpu,
+            memory_mib: shape.memory_mib,
+            disk_mib: shape.disk_mib,
+        })
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ExecutionActivation {
     pub binding: ExecutionBinding,
     pub completion: ActivationCompletion,
     pub lease_completion: Option<ActivationLeaseCompletion>,
+    pub effective_shape: Option<EffectiveSandboxShape>,
 }
 
 impl ExecutionActivation {
@@ -215,6 +239,7 @@ impl ExecutionActivation {
             binding,
             completion: ActivationCompletion::Owned,
             lease_completion: None,
+            effective_shape: None,
         }
     }
 
@@ -223,7 +248,13 @@ impl ExecutionActivation {
             binding,
             completion: ActivationCompletion::Joined,
             lease_completion: None,
+            effective_shape: None,
         }
+    }
+
+    pub fn with_effective_shape(mut self, effective_shape: Option<EffectiveSandboxShape>) -> Self {
+        self.effective_shape = effective_shape;
+        self
     }
 }
 
@@ -461,6 +492,8 @@ pub struct CreateExecutionOutcome {
     pub initial_lifecycle: &'static str,
     pub initial_placement: &'static str,
     pub active_node_id: Option<NodeId>,
+    /// Effective runtime shape reported by the node when known at create time.
+    pub effective_shape: Option<EffectiveSandboxShape>,
     /// Whether the runtime reached command-readiness before create returned.
     /// `false` on the slow-tail path where the readiness wait exhausted its
     /// ALB-aware budget: the pod is left running and the sandbox is reported

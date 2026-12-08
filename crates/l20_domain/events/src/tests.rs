@@ -508,3 +508,47 @@ fn transition_cleanup_states_reach_the_emitted_event() {
         assert!(emitted.contains(value), "{field} carried {emitted:?}");
     }
 }
+
+#[test]
+fn effective_shape_fields_reach_the_emitted_event_beside_requested_shape() {
+    let captured = emitted_fields(
+        SandboxEventType::CreateCompleted,
+        SandboxEventDetails::default()
+            .vcpu("4")
+            .memory_mib("8192")
+            .disk_mib("10240")
+            .with_effective_shape(Some(4), Some(3968), Some(10240)),
+    );
+
+    assert_eq!(emitted_field(&captured, "vcpu"), "\"4\"");
+    assert_eq!(emitted_field(&captured, "memory_mib"), "\"8192\"");
+    assert_eq!(emitted_field(&captured, "disk_mib"), "\"10240\"");
+    assert_eq!(emitted_field(&captured, "effective_vcpu"), "\"4\"");
+    assert_eq!(emitted_field(&captured, "effective_memory_mib"), "\"3968\"");
+    assert_eq!(emitted_field(&captured, "effective_disk_mib"), "\"10240\"");
+}
+
+#[test]
+fn effective_shape_fields_are_omitted_when_unknown() {
+    let captured = emitted_fields(
+        SandboxEventType::CreateCompleted,
+        SandboxEventDetails::default()
+            .vcpu("2")
+            .memory_mib("1024")
+            .disk_mib("4096"),
+    );
+
+    assert_eq!(emitted_field(&captured, "vcpu"), "\"2\"");
+    assert_eq!(emitted_field(&captured, "memory_mib"), "\"1024\"");
+    assert_eq!(emitted_field(&captured, "disk_mib"), "\"4096\"");
+    for field in [
+        "effective_vcpu",
+        "effective_memory_mib",
+        "effective_disk_mib",
+    ] {
+        assert!(
+            !captured.iter().any(|(name, _)| name == field),
+            "unknown {field} must be omitted, got {captured:?}"
+        );
+    }
+}

@@ -533,6 +533,7 @@ impl WorkerApi for SimWorkerApiService {
             boot_mode_used: req.boot_mode,
             reused_existing: false,
             route_identity,
+            effective_shape: None,
         }))
     }
 
@@ -597,6 +598,7 @@ impl WorkerApi for SimWorkerApiService {
             log_path: String::new(),
             vsock_uds_path: String::new(),
             route_identity: Some(route_identity),
+            effective_shape: None,
         }))
     }
 
@@ -715,6 +717,7 @@ impl WorkerApi for SimWorkerApiService {
                 record_route_identity(self.state.node_id(), &rec)
                     .unwrap_or_else(|| sim_direct_route_identity(self.state.node_id(), None)),
             ),
+            effective_shape: None,
         }))
     }
 
@@ -1843,6 +1846,7 @@ async fn sim_wake(
         sandbox_id: rec.sandbox_id,
         transition: transition.into(),
         route_identity,
+        effective_shape: None,
     }))
 }
 

@@ -290,6 +290,7 @@ async fn a_wake_records_its_client_only_when_it_activated(
                 sandbox_id: sandbox_id.to_string(),
                 transition: transition as i32,
                 route_identity: with_receipt.then(|| identity(node_id, 2)),
+                effective_shape: None,
             },
             ReceiptRecord::Write(&activating),
             activated_earlier,

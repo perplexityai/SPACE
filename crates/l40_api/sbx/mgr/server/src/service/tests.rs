@@ -934,6 +934,7 @@ pub(crate) mod service_tests {
             hex::encode(
                 ResumeResponse {
                     route_identity: Some(route_identity.clone()),
+                    ..Default::default()
                 }
                 .encode_to_vec()
             )
@@ -6567,6 +6568,7 @@ pub(crate) mod service_tests {
             namespace: "test-netns",
             vcpu: Some(1),
             memory_mib: 512,
+            effective_shape: None,
             has_netns_path: true,
             execution: &execution,
             execution_generation: Some(1),
@@ -6609,6 +6611,167 @@ pub(crate) mod service_tests {
                 .all(|value| !value.contains(credential_marker)),
             "sandbox events must not expose exact restore URI credentials"
         );
+    }
+
+    #[tokio::test]
+    async fn clamped_memory_policy_produces_requested_not_equal_effective_on_event() {
+        use tracing_subscriber::layer::SubscriberExt as _;
+
+        let service = SandboxManagerService::new_with_options(
+            crate::db::test_conn(),
+            SandboxManagerServiceOptions::for_test(),
+        );
+        let requested_memory_mib = 8192;
+        let node_memory_policy = super::start::NodeSandboxMemoryPolicy {
+            cgroup_memory_mib: 4096,
+            guest_memory_max_mib: 3968,
+            headroom_mib: 128,
+        };
+        let memory_policy =
+            service.resolve_sandbox_memory_policy(requested_memory_mib, node_memory_policy);
+        assert_eq!(memory_policy.requested_memory_mib, 8192);
+        assert_eq!(memory_policy.effective_memory_mib, 3968);
+        assert!(memory_policy.effective_memory_mib < memory_policy.requested_memory_mib);
+
+        let effective_shape = super::create_support::effective_shape_opt(
+            Some(4),
+            Some(memory_policy.effective_memory_mib),
+            Some(10240),
+        );
+
+        let capture = SandboxEventCapture::default();
+        let subscriber = tracing_subscriber::registry().with(capture.clone());
+        let guard = tracing::subscriber::set_default(subscriber);
+        let sandbox_id = SandboxId::new().to_string();
+        let execution = pplx_space_execution_spec::ExecutionMetadata::initial_firecracker(
+            pplx_space_cpu_arch::Arch::Aarch64,
+            vec![],
+        );
+
+        emit_runtime_activated_event(RuntimeActivatedEvent {
+            sandbox_id: &sandbox_id,
+            boot_type: "fresh",
+            pid: 1,
+            spaced_host_pid: Some(2),
+            net_gateway_pid: 3,
+            sandbox_uid: 10_000,
+            network_slot: 1,
+            guest_cid: 4,
+            guest_ip: "192.0.2.2",
+            guest_gateway: "192.0.2.1",
+            namespace: "test-netns",
+            vcpu: Some(4),
+            memory_mib: u32::try_from(memory_policy.cgroup_memory_mib).unwrap_or(u32::MAX),
+            effective_shape,
+            has_netns_path: true,
+            execution: &execution,
+            execution_generation: Some(1),
+            restored_snapshot_storage_uri: None,
+            restored_snapshot_local_artifact_id: None,
+            local_artifact_id: None,
+            volume_encryption: false,
+        });
+        let shape = effective_shape.expect("resolved effective shape");
+        pplx_space_events::emit_sandbox_event(
+            &sandbox_id,
+            pplx_space_events::SandboxEventType::CreateCompleted,
+            pplx_space_events::SandboxEventSource::Api,
+            pplx_space_events::SandboxEventDetails::default()
+                .vcpu("4")
+                .memory_mib(requested_memory_mib.to_string())
+                .disk_mib("10240")
+                .with_effective_shape(shape.vcpu, shape.memory_mib, shape.disk_mib),
+        );
+        drop(guard);
+
+        let events = capture.events.lock().unwrap();
+        let activated = events
+            .iter()
+            .find(|event| {
+                event
+                    .get("event_type")
+                    .is_some_and(|value| value == "runtime_activated")
+            })
+            .expect("runtime_activated event");
+        assert_eq!(
+            activated.get("memory_mib").map(String::as_str),
+            Some("4096")
+        );
+        assert_eq!(
+            activated.get("effective_vcpu").map(String::as_str),
+            Some("4")
+        );
+        assert_eq!(
+            activated.get("effective_memory_mib").map(String::as_str),
+            Some("3968")
+        );
+        assert_eq!(
+            activated.get("effective_disk_mib").map(String::as_str),
+            Some("10240")
+        );
+
+        let created = events
+            .iter()
+            .find(|event| {
+                event
+                    .get("event_type")
+                    .is_some_and(|value| value == "create_completed")
+            })
+            .expect("create_completed event");
+        assert_eq!(created.get("memory_mib").map(String::as_str), Some("8192"));
+        assert_eq!(
+            created.get("effective_memory_mib").map(String::as_str),
+            Some("3968")
+        );
+        assert_ne!(
+            created.get("memory_mib"),
+            created.get("effective_memory_mib")
+        );
+    }
+
+    #[test]
+    fn effective_shape_proto_backward_and_forward_compatibility() {
+        use prost::Message as _;
+
+        #[derive(Clone, PartialEq, prost::Message)]
+        struct LegacyStartResponse {
+            #[prost(string, tag = "1")]
+            sandbox_id: String,
+            #[prost(uint32, tag = "2")]
+            pid: u32,
+        }
+
+        let sandbox_id = SandboxId::new().to_string();
+        // Old peer payload (no effective_shape) decodes cleanly as None.
+        let legacy_bytes = LegacyStartResponse {
+            sandbox_id: sandbox_id.clone(),
+            pid: 42,
+        }
+        .encode_to_vec();
+        let decoded_from_legacy = StartResponse::decode(legacy_bytes.as_slice()).unwrap();
+        assert_eq!(decoded_from_legacy.sandbox_id, sandbox_id);
+        assert_eq!(decoded_from_legacy.pid, 42);
+        assert_eq!(decoded_from_legacy.effective_shape, None);
+
+        // New peer payload round-trips effective_shape and is safely decoded by an old peer.
+        let shape = crate::proto::SandboxEffectiveShape {
+            vcpu: Some(4),
+            memory_mib: Some(3968),
+            disk_mib: Some(10240),
+        };
+        let new_bytes = StartResponse {
+            sandbox_id: sandbox_id.clone(),
+            pid: 42,
+            effective_shape: Some(shape),
+            ..Default::default()
+        }
+        .encode_to_vec();
+        let decoded_new = StartResponse::decode(new_bytes.as_slice()).unwrap();
+        assert_eq!(decoded_new.effective_shape, Some(shape));
+
+        let decoded_by_legacy = LegacyStartResponse::decode(new_bytes.as_slice()).unwrap();
+        assert_eq!(decoded_by_legacy.sandbox_id, sandbox_id);
+        assert_eq!(decoded_by_legacy.pid, 42);
     }
 
     #[test]

@@ -269,7 +269,7 @@ pub(super) fn runtime_alive_in(run_dir: &Path, sandbox_id: &str) -> std::io::Res
     Ok(!matches!(state, "Z" | "X"))
 }
 
-fn rootfs_size_mb(cache_dir: &Path, sandbox_id: &str) -> Option<u32> {
+pub(super) fn rootfs_size_mb(cache_dir: &Path, sandbox_id: &str) -> Option<u32> {
     let rootfs = cache_dir
         .join(sandbox_id)
         .join("instance")

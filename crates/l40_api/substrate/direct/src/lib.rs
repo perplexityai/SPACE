@@ -4367,6 +4367,9 @@ impl SubstrateAdapter for DirectSubstrate {
                 initial_lifecycle: "started",
                 initial_placement: "on_node",
                 active_node_id: Some(node.id),
+                effective_shape: pplx_space_substrate::EffectiveSandboxShape::from_proto(
+                    create_response.effective_shape,
+                ),
                 command_ready: true,
             });
         }
@@ -4452,6 +4455,9 @@ impl SubstrateAdapter for DirectSubstrate {
                 initial_lifecycle: "started",
                 initial_placement: "on_node",
                 active_node_id: Some(node.id),
+                effective_shape: pplx_space_substrate::EffectiveSandboxShape::from_proto(
+                    resume_response.effective_shape,
+                ),
                 command_ready: true,
             });
         }
@@ -4581,6 +4587,9 @@ impl SubstrateAdapter for DirectSubstrate {
             initial_lifecycle: "started",
             initial_placement: "on_node",
             active_node_id: Some(node.id),
+            effective_shape: pplx_space_substrate::EffectiveSandboxShape::from_proto(
+                start_response.effective_shape,
+            ),
             command_ready: true,
         })
     }
@@ -4694,7 +4703,10 @@ impl SubstrateAdapter for DirectSubstrate {
             execution_object_id: sandbox_id.to_string(),
             runtime_endpoint: endpoint,
             execution_generation,
-        }))
+        })
+        .with_effective_shape(pplx_space_substrate::EffectiveSandboxShape::from_proto(
+            response.get_ref().effective_shape,
+        )))
     }
 
     async fn restore_execution(
@@ -4957,7 +4969,10 @@ impl SubstrateAdapter for DirectSubstrate {
             execution_object_id: sandbox.id.to_string(),
             runtime_endpoint: endpoint,
             execution_generation,
-        }))
+        })
+        .with_effective_shape(pplx_space_substrate::EffectiveSandboxShape::from_proto(
+            response.effective_shape,
+        )))
     }
 
     async fn runtime_client(

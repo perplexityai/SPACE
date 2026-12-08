@@ -2112,7 +2112,11 @@ impl SandboxController {
             .lifecycle_state(&sandbox.lifecycle)
             .placement(&sandbox.placement);
         let (create_event, details) = if outcome.command_ready {
-            let details = with_shape_source(details, shape_source, &backend, template);
+            let mut details = with_shape_source(details, shape_source, &backend, template);
+            if let Some(shape) = outcome.effective_shape {
+                details =
+                    details.with_effective_shape(shape.vcpu, shape.memory_mib, shape.disk_mib);
+            }
             (SandboxEventType::CreateCompleted, details)
         } else {
             (SandboxEventType::CreatePending, details)
