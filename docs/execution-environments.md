@@ -1567,12 +1567,19 @@ edits or detaches an existing pool) changes exactly that twin's config, so an
 edit of an earlier twin's pool stays on that twin after the default moves. An
 upsert of an original, named or resolved, also reaches the twin creates pick;
 only an original's upsert reaches a twin. Disabling an
-original's config by its id disables the config for the same shape on every one
-of its twins, whether or not creates boot twins, so an earlier twin's
-operator-managed config doesn't keep warming slots; disabling a twin's config
-changes only that config, though without a policy the twin's cold creates then
-take the original's shape. An autoscaler-owned config that's disabled is
-enabled again on the autoscaler's next pass, as an original's is.
+original's config by its id (`DELETE /admin/api/v1/warm-pools/{pool_id}`)
+disables the config for the same shape on every one of its twins, whether or not
+creates boot twins, so an earlier twin's operator-managed config doesn't keep
+warming slots; retiring an original's config through
+`POST /admin/api/v1/warm-pools/{pool_id}:retire` (`warm-pool retire <uuid>`)
+disables only that config row so active twins keep warming while the older
+environment's release drains; disabling a twin's config changes only that
+config, though without an enabled policy or another enabled plaintext config on
+the twin, fallthrough cold creates take an enabled plaintext config on the
+original while one remains, or fall back to the template build's shape once
+neither release has an enabled plaintext config. An autoscaler-owned config
+that's disabled while an enabled policy still selects its release is enabled
+again on the autoscaler's next pass.
 
 ### Template runtime upgrade campaigns
 
@@ -1695,19 +1702,23 @@ For each item, the driver:
    done, so the copy takes both originals' configs at the insert; for a shape
    both configure, the newer original's settings win. A manual config the twin
    already has for a shape is kept; one the autoscaler made for it first
-   takes the original's manual settings. An operator's pool-config disable
-   for the template, and an upsert where creates boot twins (the only case
-   it changes a twin), take the template's row lock before they look up the
-   twins they change too (the one creates resolve to, for an upsert; every
-   twin of the original, for a disable), so each either lands before the copy
-   reads the original's configs or sees the committed twin and changes its
-   config too. That holds for an edit or disable named by an original's
-   release ID. One named by a twin's release ID changes only that twin's
-   config, so after a later campaign, name the newest twin's release ID to
-   change its pool.
+   takes the original's manual settings. An operator's pool-config disable or
+   single-config retire for the template, and an upsert where creates boot
+   twins (the only case an upsert changes a twin), take the template's row lock
+   first, so a cascading disable or an original upsert either lands before the
+   copy reads the original's configs or sees the committed twin and changes its
+   config too, while a single-config retire serializes after an in-flight copy
+   before retiring only the named config. A `DELETE` disable of an original
+   release's config disables that shape across every twin, whereas an original
+   upsert (when creates boot twins) mirrors only to the single twin creates
+   currently resolve to; an upsert named by a twin's release ID changes only
+   that twin's config, so after a later campaign, name the newest twin's
+   release ID to change its pool.
    The original's configs stay enabled, so a rollback that moves the default
-   back finds its pools warm; until an operator disables them, each copied
-   pool warms slots for both releases, and only the twin's are claimed.
+   back finds its pools warm; until an operator retires them with
+   `POST /admin/api/v1/warm-pools/{pool_id}:retire` (`warm-pool retire <uuid>`),
+   each copied pool warms slots for both releases, and only the twin's are
+   claimed.
 
 A pass reads the releases on the source as it pages through them. A release
 registered on the source behind the cursor, by a builder that hasn't adopted

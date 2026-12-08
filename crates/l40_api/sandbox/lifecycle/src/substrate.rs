@@ -46,7 +46,9 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use uuid::Uuid;
 
 use pplx_space_sandbox_store::direct::sandbox_listing::Sandbox;
-use pplx_space_substrate::models::{ClusterPoolConfigRequest, ClusterPoolConfigResponse};
+use pplx_space_substrate::models::{
+    ClusterPoolConfigRequest, ClusterPoolConfigResponse, PoolConfigDisableScope,
+};
 
 use pplx_space_postgres_pool::{Db, Executor};
 use pplx_space_sandbox_store::create::{
@@ -1485,11 +1487,12 @@ impl SubstrateAdapter for Substrate {
     async fn disable_pool_config(
         &self,
         id: Uuid,
+        scope: PoolConfigDisableScope,
     ) -> Result<ClusterPoolConfigResponse, ControllerError> {
         match &self.inner {
-            Inner::Direct(substrate) => substrate.disable_pool_config(id).await,
+            Inner::Direct(substrate) => substrate.disable_pool_config(id, scope).await,
             #[cfg(feature = "kubernetes")]
-            Inner::Kubernetes(substrate) => substrate.disable_pool_config(id).await,
+            Inner::Kubernetes(substrate) => substrate.disable_pool_config(id, scope).await,
         }
     }
 

@@ -229,8 +229,9 @@ pub fn v1_router(state: AppState) -> Router<AppState> {
             get(warm_pools::list_warm_pools).put(warm_pools::upsert_warm_pool),
         )
         .route(
-            "/warm-pools/{pool_id}",
-            axum::routing::delete(warm_pools::disable_warm_pool),
+            "/warm-pools/{spec}",
+            axum::routing::delete(warm_pools::disable_warm_pool)
+                .post(warm_pools::dispatch_warm_pool_action),
         )
         .route(
             "/warm-pool-policies",

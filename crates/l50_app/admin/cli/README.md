@@ -18,11 +18,15 @@ space-admin-cli get-node       <node> [--json]
 space-admin-cli warm-pool list [--json]
 space-admin-cli warm-pool get <id|template-reference> [--json]
 space-admin-cli warm-pool create --template NAME --vcpu N --memory-mib N \
-  --target-ready-slots N --refill-per-tick N --max-warming-slots N
+  --target-ready-slots N --refill-per-tick N --max-warming-slots N \
+  [--content-hash HASH] [--template-release-id UUID] \
+  [--disk-mib N | --reset-disk-to-template-default] [--namespace NS] [--encryptable] [--disabled] [--json]
 space-admin-cli warm-pool add ...             # alias for warm-pool create
 space-admin-cli warm-pool update --template NAME@sha256:... --vcpu N ...
 space-admin-cli warm-pool disable <uuid> [--json]
                                                DELETE /admin/api/v1/warm-pools/{pool_id}
+space-admin-cli warm-pool retire  <uuid> [--json]
+                                               POST /admin/api/v1/warm-pools/{pool_id}:retire
 space-admin-cli runtime env list [--json]
 space-admin-cli runtime env default <environment> --reason TEXT [--strand] [--if-generation N] [--json]
 space-admin-cli runtime env state <environment> <allowed|deprecated|blocked> --reason TEXT [--strand] [--if-generation N] [--json]
@@ -464,16 +468,32 @@ What doesn't help:
 
 `warm-pool create` creates or updates a cluster warm-pool config through
 `PUT /admin/api/v1/warm-pools`; `warm-pool add` is an alias. The API upserts by
-resolved template release, `vcpu`, and `memory_mib`.
+resolved template release, `vcpu`, `memory_mib`, and `encryptable`; `disk_mib`
+and slot targets update that shape's config in place.
 
-Omit `--content-hash` to resolve the template's current `latest` release at the
-time the command runs. The stored pool config is pinned to the resolved
-`template_release_id`, so later `latest` promotions do not move that config.
-Pass `--content-hash` to pin an exact release explicitly.
+Omit `--content-hash` and `--template-release-id` to resolve the template's
+current `latest` release at the time the command runs. The stored pool config is
+pinned to the resolved `template_release_id`, so later `latest` promotions don't
+move that config. Pass `--content-hash` to pin a build's original release by
+digest, or `--template-release-id <uuid>` to select a specific release row:
+naming a twin release UUID updates only that twin without changing the original
+or other twins, whereas naming an original release UUID still mirrors the upsert
+to the twin that creates currently resolve to (use `warm-pool retire` to retire
+an original release's config without cascading to twins).
 
-`warm-pool update` uses the same API but requires `--template` to be an exact
-content-hash template reference such as `my-template@sha256:...`; tag references
-and digest prefixes are rejected before any API call.
+Pass `--disk-mib` to set a rootfs size override; omitting it preserves any
+existing override on that shape, while `--reset-disk-to-template-default`
+clears an existing override back to the template default. `--namespace` and
+`--encryptable` forward the corresponding request wire fields (`namespace` is
+accepted for round-trip compatibility while the Kubernetes substrate persists
+its configured sandbox namespace; `encryptable: true` is currently fenced
+server-side).
+
+`warm-pool update` uses the same API and requires `--template` to be an exact
+content-hash template reference such as `my-template@sha256:...` unless
+`--template-release-id <uuid>` is set, in which case a bare `my-template` name
+is also accepted; tag references and digest prefixes are always rejected before
+any API call.
 
 ```bash
 space-admin-cli warm-pool create \
@@ -486,13 +506,25 @@ space-admin-cli warm-pool create \
 ```
 
 Use `--disabled` to write the config without allowing the reconciler to fill
-it yet, and `--json` to print the raw API response.
+it yet, and `--json` to print the raw API response (including `managed_by`,
+`disk_mib`, `encryptable`, `template_release_id`, and `namespace`).
 
-### Disable one config
+### Disable or retire a config
 
-`warm-pool disable <uuid>` disables exactly one config through
-`DELETE /admin/api/v1/warm-pools/{pool_id}` and prints it. `<uuid>` must be the
-config's full UUID. Unlike `warm-pool get`, `disable` refuses ID prefixes and
+`warm-pool disable <uuid>` disables a config through
+`DELETE /admin/api/v1/warm-pools/{pool_id}` and prints it. When `<uuid>` belongs
+to a release in its build's original execution environment, the server also
+disables same-shape configs across its twins in the same transaction.
+
+`warm-pool retire <uuid>` retires only the named config through
+`POST /admin/api/v1/warm-pools/{pool_id}:retire` without cascading to twins, so
+active twin configs on a newer execution environment keep warming and serving
+creates while an older environment's release drains. Calling `:retire` against
+an API server that predates it fails closed with `405 Method Not Allowed`
+instead of silently cascading across twins.
+
+In both commands, `<uuid>` must be the config's full UUID. Unlike
+`warm-pool get`, `disable` and `retire` refuse ID prefixes and
 template references, even one that matches a single config. Config IDs are
 UUIDv7, which start with their creation time, so configs created close
 together, such as the ones one autoscaler pass creates, often share the
@@ -504,26 +536,50 @@ can name another once the first is deleted. Copy the full ID from
 ```bash
 space-admin-cli warm-pool get my-template@sha256:a710c90b3897 --json
 space-admin-cli warm-pool disable 01937b2e-4c1a-7d3f-9a2b-5e6f7a8b9c0d
+space-admin-cli warm-pool retire  01937b2e-4c1a-7d3f-9a2b-5e6f7a8b9c0d
 ```
 
 The API sets the config's `enabled` to false and its target ready slots to 0, so
 the reconciler drains its open slots. It leaves the config's other settings and
 its owner alone, which matters for a config a rolling policy created: while an
-enabled policy still selects that release, the autoscaler re-enables the config
-and sets its target from the policy again on its next pass. To make the disable
-stick, either disable the policy, after which a later autoscaler pass drains
-every config it manages across all its releases, or use
-`warm-pool update ... --disabled` on just this config, which takes it over as
-manual for good: the policy no longer manages that release and shape, even
-after you re-enable the config. Once a disabled autoscaler-owned config has no
-slots left, the autoscaler deletes it.
+enabled policy still selects that release (an un-twinned original release or the
+twin that creates currently resolve to), the autoscaler re-enables the config
+and sets its target from the policy again on its next pass. Once creates cut
+over to a twin, the policy follows that twin and leaves a retired original
+config disabled, so `warm-pool retire <uuid>` on an autoscaler-owned original
+sticks on its own.
 
-Use `warm-pool disable` to turn off a config you've identified by ID. Use
-`warm-pool update ... --disabled` when you're also changing the config's sizing
-in the same write. That goes through the upsert, so it finds the config by
-template release, `--vcpu` and `--memory-mib` rather than by ID, needs every
-sizing flag restated, keeps the target you pass, and marks the config manually
-owned.
+When a policy still selects the release you're disabling, either disable the
+policy (after which a later autoscaler pass drains every config it manages
+across all its releases), or detach just a twin release with
+`warm-pool update --template <name> --template-release-id <twin-uuid> ... --disabled`
+(or an un-twinned original release before any twin resolves creates), which
+takes that config over as manual for good: the policy no longer manages that
+release and shape, even after you re-enable the config. Don't run
+`warm-pool update ... --disabled` on an original release while creates resolve
+to a twin: an original upsert also mirrors `enabled: false` and `manual`
+ownership onto the resolved twin, stopping the twin from warming and detaching
+it from the autoscaler permanently (no API hands a `manual` config back to
+`autoscaler`). If that happens, restore warming on the serving twin without
+re-enabling the original by running
+`warm-pool update --template <name> --template-release-id <twin-uuid> ...`
+without `--disabled` and with explicit slot targets; the twin resumes warming as
+a manual config while the original stays disabled. Once a disabled
+autoscaler-owned config has no slots left, the autoscaler deletes it.
+
+Use `warm-pool disable <uuid>` to disable an original config and its twins by
+ID, or `warm-pool retire <uuid>` to retire only that single config while active
+twins keep warming. Use `warm-pool update ... --disabled` only on an existing
+shape (`--vcpu`, `--memory-mib`, and `--encryptable` matching that config) to
+detach an autoscaler-owned config or update its slot targets or disk settings in
+the same write on a twin (`--template-release-id <twin-uuid>`) or an un-twinned
+release. Because the upsert matches by template release, `--vcpu`,
+`--memory-mib`, and `--encryptable` rather than by ID, changing `--vcpu` or `--memory-mib` with `--disabled` inserts a new disabled shape and
+leaves the old shape enabled and warming: first disable the old shape (with
+`warm-pool retire <uuid>` for a manual or unselected config, or by detaching
+that exact old shape with `warm-pool update ... --disabled` or disabling the
+policy when an enabled policy still selects it). Every slot-target flag must be
+restated, and the matched config is marked manually owned.
 
 A template can't be deleted while one of its pool configs or rolling policies is
 enabled, or while one of its pools still has slots. Disable each policy through

@@ -1041,8 +1041,9 @@ impl SubstrateAdapter for KubernetesSubstrate {
     async fn disable_pool_config(
         &self,
         id: Uuid,
+        scope: PoolConfigDisableScope,
     ) -> Result<ClusterPoolConfigResponse, ControllerError> {
-        pool::disable_pool_config(&self.store, id).await
+        pool::disable_pool_config(&self.store, id, scope).await
     }
 
     async fn resolve_node_api_endpoint(

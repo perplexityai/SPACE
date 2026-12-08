@@ -8,11 +8,14 @@ impl K8sStore {
     /// pool-config write changes a config or looks up the twins it changes
     /// too (the one creates resolve to, for an upsert, which takes this only
     /// where creates boot twins, the only case it changes a twin; every twin
-    /// of an original, for a disable). The insert holds the row `FOR NO KEY UPDATE` while it makes
+    /// of an original, for a cascading disable; and `id` alone, for a
+    /// single-config retire so an in-flight twin insert copies `id`'s
+    /// pre-retire enabled settings first). The insert holds the row
+    /// `FOR NO KEY UPDATE` while it makes
     /// the twin and copies the original's manual configs to it in one
     /// transaction (`pplx_space_template_release_store::insert_twin`), which
     /// conflicts with this `FOR SHARE`. So either the copy reads this write,
-    /// or this write sees the committed twin and changes its config too;
+    /// or this write runs after the committed twin and its copied config;
     /// without it each could miss the other and leave the twin on the
     /// original's old settings. Taken before any config row, the order the
     /// insert takes them in.

@@ -1,3 +1,5 @@
+use std::{fmt, str::FromStr};
+
 use axum::{
     Extension, Json,
     extract::{Path, State},
@@ -65,6 +67,95 @@ pub async fn disable_warm_pool(
     {
         Ok(config) => Json(config).into_response(),
         Err(error) => controller_error(error).into_response(),
+    }
+}
+
+/// Custom actions dispatched on `POST /admin/api/v1/warm-pools/{pool_id}:<action>`.
+///
+/// Separate from `DELETE /warm-pools/{pool_id}` so rolling deploys fail closed:
+/// older API replicas ignore query parameters on `DELETE` and would cascade-disable
+/// active twins on the target environment, whereas `POST .../warm-pools/{pool_id}:retire`
+/// returns `405 Method Not Allowed` on any replica that predates non-cascading
+/// retirement.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub(super) enum WarmPoolAction {
+    Retire,
+}
+
+#[derive(Debug, Clone, Eq, PartialEq, thiserror::Error)]
+#[error("unknown warm-pool action {0:?}; expected retire")]
+pub(super) struct UnknownWarmPoolAction(String);
+
+impl WarmPoolAction {
+    #[cfg(test)]
+    pub(super) const ALL: &'static [Self] = &[Self::Retire];
+
+    pub(super) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Retire => "retire",
+        }
+    }
+}
+
+impl fmt::Display for WarmPoolAction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for WarmPoolAction {
+    type Err = UnknownWarmPoolAction;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "retire" => Ok(Self::Retire),
+            other => Err(UnknownWarmPoolAction(other.to_string())),
+        }
+    }
+}
+
+pub(super) fn parse_warm_pool_action(
+    spec: &str,
+) -> Result<(Uuid, WarmPoolAction), (StatusCode, Json<serde_json::Value>)> {
+    let Some((raw_id, raw_action)) = spec.split_once(':') else {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "warm-pool action path must be /warm-pools/{pool_id}:retire",
+        ));
+    };
+    let pool_id = Uuid::parse_str(raw_id).map_err(|err| {
+        api_error(
+            StatusCode::BAD_REQUEST,
+            format!("invalid warm-pool id {raw_id:?}: {err}"),
+        )
+    })?;
+    let action = raw_action
+        .parse::<WarmPoolAction>()
+        .map_err(|err| api_error(StatusCode::NOT_FOUND, err.to_string()))?;
+    Ok((pool_id, action))
+}
+
+pub async fn dispatch_warm_pool_action(
+    State(state): State<AppState>,
+    Extension(AuthUser(actor)): Extension<AuthUser>,
+    Path(spec): Path<String>,
+) -> axum::response::Response {
+    if let Err(err) = require_managing_org_admin(&state.pool, &actor).await {
+        return err.into_response();
+    }
+    let (pool_id, action) = match parse_warm_pool_action(&spec) {
+        Ok(parsed) => parsed,
+        Err(err) => return err.into_response(),
+    };
+    match action {
+        WarmPoolAction::Retire => match state
+            .template_controller
+            .retire_cluster_pool_config(pool_id)
+            .await
+        {
+            Ok(config) => Json(config).into_response(),
+            Err(error) => controller_error(error).into_response(),
+        },
     }
 }
 

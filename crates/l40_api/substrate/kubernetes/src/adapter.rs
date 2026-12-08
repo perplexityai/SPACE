@@ -23,7 +23,9 @@ use pplx_space_snapshot_model::{ArtifactKind, BackupSource};
 use pplx_space_substrate::DbContext;
 use pplx_space_substrate::PooledClaimRefusal;
 use pplx_space_substrate::controller_error::db_contention_error;
-use pplx_space_substrate::models::{ClusterPoolConfigRequest, ClusterPoolConfigResponse};
+use pplx_space_substrate::models::{
+    ClusterPoolConfigRequest, ClusterPoolConfigResponse, PoolConfigDisableScope,
+};
 use pplx_space_substrate::{
     AdmissionPoolClaim, AdmittedPoolClaim, AdmittedPoolClaimLookup, CreateBootMode,
     PooledExecutionClaim, PooledExecutionClaimAttempt, PooledExecutionClaimRequest,

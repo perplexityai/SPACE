@@ -19,7 +19,7 @@ use pplx_space_template_model::{BuildRunId, SystemTemplate, TemplateName, Templa
 use pplx_space_substrate::{
     BuilderClient, SubstrateAdapter,
     controller_error::{ControllerError, db_contention_error},
-    models::{ClusterPoolConfigRequest, ClusterPoolConfigResponse},
+    models::{ClusterPoolConfigRequest, ClusterPoolConfigResponse, PoolConfigDisableScope},
 };
 use pplx_space_template_store::build_jobs_store::{
     BuildBaseGrantId, BuilderPinnedGrants, RecordedBuild, TemplateBuildJobsStore,
@@ -719,7 +719,18 @@ impl<A: SubstrateAdapter> TemplateController<A> {
         &self,
         id: uuid::Uuid,
     ) -> Result<ClusterPoolConfigResponse, ControllerError> {
-        self.substrate.disable_pool_config(id).await
+        self.substrate
+            .disable_pool_config(id, PoolConfigDisableScope::CascadeTwins)
+            .await
+    }
+
+    pub async fn retire_cluster_pool_config(
+        &self,
+        id: uuid::Uuid,
+    ) -> Result<ClusterPoolConfigResponse, ControllerError> {
+        self.substrate
+            .disable_pool_config(id, PoolConfigDisableScope::SingleConfig)
+            .await
     }
 }
 

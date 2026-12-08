@@ -250,12 +250,27 @@ fn admin_openapi_value() -> Value {
             "/warm-pools/{pool_id}": {
                 "delete": {
                     "summary": "Disable a cluster warm-pool config",
+                    "description": "Disables the named config (enabled = false, target_ready_slots = 0, preserving managed_by). When the config belongs to a release in its build's original environment, also disables same-shape configs across its twins; use POST /warm-pools/{pool_id}:retire to retire one config without cascading to twins.",
                     "parameters": [
                         { "name": "pool_id", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } }
                     ],
                     "responses": {
                         "200": { "description": "Disabled warm-pool config" },
                         "404": { "description": "Warm-pool config not found" }
+                    }
+                }
+            },
+            "/warm-pools/{pool_id}:retire": {
+                "post": {
+                    "summary": "Retire one cluster warm-pool config without cascading to twins",
+                    "description": "Disables only the named config (enabled = false, target_ready_slots = 0, preserving managed_by), leaving active twin configs for the same shape untouched while the retired release drains.",
+                    "parameters": [
+                        { "name": "pool_id", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } }
+                    ],
+                    "responses": {
+                        "200": { "description": "Retired warm-pool config" },
+                        "400": { "description": "Malformed action path or invalid warm-pool UUID" },
+                        "404": { "description": "Warm-pool config or action not found" }
                     }
                 }
             },
