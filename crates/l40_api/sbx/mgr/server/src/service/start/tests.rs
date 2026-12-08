@@ -1973,4 +1973,38 @@ async fn cold_boot_is_admitted_as_a_cold_activation() {
     service.activation_seal.assert_quiesced();
 }
 
+#[test]
+fn cgroup_memory_mib_for_guest_uses_per_guest_headroom_capped_by_node() {
+    use pplx_space_node_runtime_core::cgroup::{
+        sandbox_guest_memory_max_mib, sandbox_memory_headroom_mib,
+    };
+
+    let scaled_64gib_node = NodeSandboxMemoryPolicy {
+        cgroup_memory_mib: 65_984,
+        guest_memory_max_mib: 65_536,
+        headroom_mib: 448,
+    };
+    for guest_mib in [1024u32, 2048, 4096, 8192, 16_384, 32_768, 65_536] {
+        let cgroup_mib = scaled_64gib_node.cgroup_memory_mib_for_guest(guest_mib);
+        assert_eq!(
+            cgroup_mib,
+            u64::from(guest_mib) + sandbox_memory_headroom_mib(u64::from(guest_mib)),
+            "guest={guest_mib} MiB should receive its per-guest formula headroom"
+        );
+        assert_eq!(
+            sandbox_guest_memory_max_mib(cgroup_mib),
+            Some(u64::from(guest_mib)),
+            "cgroup={cgroup_mib} MiB should invert back to guest={guest_mib} MiB"
+        );
+    }
+
+    let legacy_node = NodeSandboxMemoryPolicy {
+        cgroup_memory_mib: 8_320,
+        guest_memory_max_mib: 8_192,
+        headroom_mib: 128,
+    };
+    assert_eq!(legacy_node.cgroup_memory_mib_for_guest(1024), 1_152);
+    assert_eq!(legacy_node.cgroup_memory_mib_for_guest(8192), 8_320);
+}
+
 mod encrypted_cold_start;

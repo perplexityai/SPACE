@@ -474,7 +474,11 @@ pub(super) struct NodeSandboxMemoryPolicy {
 
 impl NodeSandboxMemoryPolicy {
     pub(super) fn cgroup_memory_mib_for_guest(self, guest_memory_mib: u32) -> u64 {
-        (u64::from(guest_memory_mib) + self.headroom_mib).min(self.cgroup_memory_mib)
+        let guest_mib = u64::from(guest_memory_mib);
+        let headroom_mib =
+            pplx_space_node_runtime_core::cgroup::sandbox_memory_headroom_mib(guest_mib)
+                .min(self.headroom_mib);
+        (guest_mib + headroom_mib).min(self.cgroup_memory_mib)
     }
 }
 
