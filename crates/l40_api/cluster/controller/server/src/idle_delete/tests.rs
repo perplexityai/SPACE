@@ -301,3 +301,47 @@ async fn a_fresh_reconciler_resumes_after_the_last_row_and_a_finished_walk_start
     assert_eq!(stored().await?, before);
     Ok(())
 }
+
+#[test]
+fn config_flag_retunes_limits_within_ceilings() {
+    use serde_json::json;
+
+    let local = ScanLimits {
+        page_size: 1_000,
+        max_pages_per_tick: 10,
+        max_per_tick: 100,
+    };
+    for (value, expected) in [
+        (None, local),
+        (Some(json!({})), local),
+        (
+            Some(json!({"page_size": 2_000, "max_pages_per_tick": 50, "max_per_tick": 500})),
+            ScanLimits {
+                page_size: 2_000,
+                max_pages_per_tick: 50,
+                max_per_tick: 500,
+            },
+        ),
+        (
+            Some(json!({"page_size": 10})),
+            ScanLimits {
+                page_size: 10,
+                ..local
+            },
+        ),
+        (
+            Some(json!({"page_size": 2_000, "max_pages_per_tick": 101})),
+            local,
+        ),
+        (Some(json!({"max_per_tick": 0})), local),
+        (Some(json!({"page_size": 10_001})), local),
+        (Some(json!({"page_size": "2000"})), local),
+        (Some(json!(2_000)), local),
+    ] {
+        assert_eq!(
+            effective_limits(local, value.clone()),
+            expected,
+            "{value:?}"
+        );
+    }
+}
