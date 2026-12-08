@@ -1567,12 +1567,16 @@ edits or detaches an existing pool) changes exactly that twin's config, so an
 edit of an earlier twin's pool stays on that twin after the default moves. An
 upsert of an original, named or resolved, also reaches the twin creates pick;
 only an original's upsert reaches a twin. Disabling an
-original's config by its id disables the config for the same shape on every one
-of its twins, whether or not creates boot twins, so an earlier twin's
-operator-managed config doesn't keep warming slots; disabling a twin's config
-changes only that config, though without a policy the twin's cold creates then
-take the original's shape. An autoscaler-owned config that's disabled is
-enabled again on the autoscaler's next pass, as an original's is.
+original's config by its id (`DELETE /admin/api/v1/warm-pools/{pool_id}`)
+disables the config for the same shape on every one of its twins, whether or not
+creates boot twins, so an earlier twin's operator-managed config doesn't keep
+warming slots; retiring an original's config through
+`POST /admin/api/v1/warm-pools/{pool_id}:retire` (`warm-pool retire <uuid>`)
+disables only that config row so active twins keep warming while the older
+environment's release drains; disabling a twin's config changes only that
+config, though without a policy the twin's cold creates then take the original's
+shape. An autoscaler-owned config that's disabled while an enabled policy still
+selects its release is enabled again on the autoscaler's next pass.
 
 ### Template runtime upgrade campaigns
 

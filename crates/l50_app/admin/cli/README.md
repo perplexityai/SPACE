@@ -542,21 +542,39 @@ space-admin-cli warm-pool retire  01937b2e-4c1a-7d3f-9a2b-5e6f7a8b9c0d
 The API sets the config's `enabled` to false and its target ready slots to 0, so
 the reconciler drains its open slots. It leaves the config's other settings and
 its owner alone, which matters for a config a rolling policy created: while an
-enabled policy still selects that release, the autoscaler re-enables the config
-and sets its target from the policy again on its next pass. To make the disable
-stick, either disable the policy, after which a later autoscaler pass drains
-every config it manages across all its releases, or use
-`warm-pool update ... --disabled` on just this config, which takes it over as
-manual for good: the policy no longer manages that release and shape, even
-after you re-enable the config. Once a disabled autoscaler-owned config has no
-slots left, the autoscaler deletes it.
+enabled policy still selects that release (an un-twinned original release or the
+twin that creates currently resolve to), the autoscaler re-enables the config
+and sets its target from the policy again on its next pass. Once creates cut
+over to a twin, the policy follows that twin and leaves a retired original
+config disabled, so `warm-pool retire <uuid>` on an autoscaler-owned original
+sticks on its own.
 
-Use `warm-pool disable` to turn off a config you've identified by ID. Use
-`warm-pool update ... --disabled` when you're also changing the config's sizing
-in the same write. That goes through the upsert, so it finds the config by
-template release, `--vcpu` and `--memory-mib` rather than by ID, needs every
-sizing flag restated, keeps the target you pass, and marks the config manually
-owned.
+When a policy still selects the release you're disabling, either disable the
+policy (after which a later autoscaler pass drains every config it manages
+across all its releases), or detach just a twin release with
+`warm-pool update --template <name> --template-release-id <twin-uuid> ... --disabled`
+(or an un-twinned original release before any twin resolves creates), which
+takes that config over as manual for good: the policy no longer manages that
+release and shape, even after you re-enable the config. Don't run
+`warm-pool update ... --disabled` on an original release while creates resolve
+to a twin: an original upsert also mirrors `enabled: false` and `manual`
+ownership onto the resolved twin, stopping the twin from warming and detaching
+it from the autoscaler permanently (no API hands a `manual` config back to
+`autoscaler`). If that happens, restore warming on the serving twin without
+re-enabling the original by running
+`warm-pool update --template <name> --template-release-id <twin-uuid> ...`
+without `--disabled` and with explicit slot targets; the twin resumes warming as
+a manual config while the original stays disabled. Once a disabled
+autoscaler-owned config has no slots left, the autoscaler deletes it.
+
+Use `warm-pool disable <uuid>` to disable an original config and its twins by
+ID, or `warm-pool retire <uuid>` to retire only that single config while active
+twins keep warming. Use `warm-pool update ... --disabled` when you're also
+changing sizing on a twin (`--template-release-id <twin-uuid>`) or an un-twinned
+release in the same write. That goes through the upsert, so it finds the config
+by template release, `--vcpu`, `--memory-mib`, and `--encryptable` rather than
+by ID, needs every sizing flag restated, keeps the target you pass, and marks
+the config manually owned.
 
 A template can't be deleted while one of its pool configs or rolling policies is
 enabled, or while one of its pools still has slots. Disable each policy through

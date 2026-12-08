@@ -231,8 +231,8 @@ Upgrade every `space-cluster-controller` replica before turning this on; see
 
 ## Learn more
 
-- [Operator CLI](../crates/l50_app/admin/cli/README.md): `warm-pool update`,
-  `get`, `disable` and `--disabled`.
+- [Operator CLI](../crates/l50_app/admin/cli/README.md): `warm-pool create`,
+  `update`, `get`, `disable`, `retire`, and `--disabled`.
 - [Observability](observability.md): the `warm_pool.slots` and
   `warm_pool.create_path.duration_ms` metrics show pool size and hits.
 - [Warm-pool design](space/design/warm-pools.md): how slots, claims, the
