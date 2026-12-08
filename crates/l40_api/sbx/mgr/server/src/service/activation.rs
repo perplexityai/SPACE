@@ -888,10 +888,7 @@ impl SandboxManagerService {
         let sandbox = self.lookup_sandbox(&sandbox_id)?;
         let effective_shape =
             if sandbox.state.is_unowned(SandboxState::Started) && sandbox.pid.is_some() {
-                super::create_support::effective_shape_from_sandbox(
-                    std::path::Path::new(CACHE_DIR),
-                    &sandbox,
-                )
+                super::create_support::effective_shape_from_sandbox(self.cache_root(), &sandbox)
             } else {
                 None
             };
