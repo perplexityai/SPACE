@@ -2461,6 +2461,7 @@ mod kubernetes_tests {
                 message: "test".to_string(),
             },
             dispatch,
+            restore_taken_over: false,
         };
         assert!(
             failure(WakeDispatchStatus::NotDispatched).operation_release_is_safe(),
@@ -5077,6 +5078,390 @@ mod kubernetes_tests {
             0,
             "no Wake may reach the node for a restore another owner holds"
         );
+        Ok(())
+    }
+
+    /// Arrange a fenced takeover at the owner's last point before its Wake: as
+    /// soon as the owner's execution is routable (its pod IP recorded, just
+    /// before the dispatch check), a trigger stands in for the re-drive that
+    /// took the restore over. It changes the row's token to `winner`, leases
+    /// the restore to it for a minute and clears the owner's fence, as
+    /// `take_over_unsent_user_restore` does.
+    async fn take_over_once_routable(pool: &PgPool, winner: Uuid) -> Result<(), BoxError> {
+        let executions = pplx_space_db_test_fixtures::physical_table("sandbox_k8s_executions")?;
+        let create_function = format!(
+            "CREATE FUNCTION take_over_once_routable() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN
+                 UPDATE sandboxes
+                    SET restore_lease_token = '{winner}',
+                        restore_lease_expires_at = NOW() + INTERVAL '1 minute'
+                  WHERE id = NEW.sandbox_id
+                    AND lifecycle = 'restoring';
+                 UPDATE {executions}
+                    SET restore_dispatch_fence_token = NULL,
+                        restore_dispatch_fence_expires_at = NULL
+                  WHERE sandbox_id = NEW.sandbox_id
+                    AND active;
+                 RETURN NEW;
+             END $$"
+        );
+        sqlx::query(sqlx::AssertSqlSafe(sql!(create_function.as_str())))
+            .execute(pool)
+            .await?;
+        // A row trigger needs the table, which a schema variant may have
+        // renamed out from under a compatibility view.
+        let create_trigger = format!(
+            "CREATE TRIGGER take_over_once_routable
+                 AFTER UPDATE OF pod_ip, state ON {executions}
+                 FOR EACH ROW
+                 WHEN (NEW.active AND NEW.state = 'running' AND NEW.pod_ip IS NOT NULL
+                       AND NEW.restore_dispatch_fence_token IS NOT NULL)
+                 EXECUTE FUNCTION take_over_once_routable()"
+        );
+        sqlx::query(sqlx::AssertSqlSafe(sql!(create_trigger.as_str())))
+            .execute(pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Whether the restore is leased to `token`.
+    async fn restore_leased_to(
+        pool: &PgPool,
+        sandbox_id: SandboxId,
+        token: Uuid,
+    ) -> Result<bool, BoxError> {
+        Ok(sqlx::query_scalar::<_, bool>(sql!(
+            "SELECT restore_lease_token IS NOT DISTINCT FROM $2 FROM sandboxes WHERE id = $1"
+        ))
+        .bind(sandbox_id.as_uuid())
+        .bind(token)
+        .fetch_one(pool)
+        .await?)
+    }
+
+    /// A restore a re-drive took over before the owner's Wake was sent: the
+    /// owner sends no Wake, joins the re-drive instead, and its request
+    /// succeeds once the re-drive's restore reaches `started`, as a follower's
+    /// would.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_taken_over_restore_joins_its_re_drive_to_completion() -> Result<(), BoxError> {
+        if !pplx_space_node_api_sim::enter_sim_worker_process() {
+            return Ok(());
+        }
+        // Arrange.
+        let db = pplx_space_db_test_fixtures::pg_test_db().await?;
+        let pool = db.pool.clone();
+        let sandbox_id = SandboxId::new();
+        seed_restoring_sandbox_with_active_lease(&pool, sandbox_id, Duration::from_millis(200))
+            .await?;
+        let sandbox = fetch_sandbox(&pool, sandbox_id)
+            .await?
+            .expect("inserted sandbox must be visible");
+        let winner = Uuid::now_v7();
+        take_over_once_routable(&pool, winner).await?;
+        let wake_attempts = Arc::new(AtomicUsize::new(0));
+        let worker = start_sequenced_wake_worker(Arc::clone(&wake_attempts), Some(1), true).await?;
+        let mut substrate = substrate_with_store_client_and_proxy_port(
+            pool.clone(),
+            running_pod_kubernetes_client(Arc::new(Mutex::new(Vec::new())), "127.0.0.1"),
+            worker.port,
+        );
+        substrate.store = substrate
+            .store
+            .clone()
+            .with_restore_dispatch_fence(RestoreDispatchFence::Enabled);
+        // The re-drive finishes a little after it took over: it commits
+        // `started` under its own token.
+        let re_drive_finishes = async {
+            while !restore_leased_to(&pool, sandbox_id, winner).await? {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            sqlx::query(sql!(
+                "UPDATE sandboxes SET lifecycle = 'started'
+                  WHERE id = $1 AND restore_lease_token = $2"
+            ))
+            .bind(sandbox_id.as_uuid())
+            .bind(winner)
+            .execute(&pool)
+            .await?;
+            Ok::<_, BoxError>(())
+        };
+
+        // Act.
+        let (result, re_drive) = tokio::join!(
+            substrate.wake_execution_with_metric_identity(
+                &sandbox,
+                Duration::from_secs(5),
+                SandboxApiMetricIdentity::ecw("connect"),
+                pplx_space_substrate::RecoveryCharge::exempt_for_tests(),
+            ),
+            tokio::time::timeout(Duration::from_secs(10), re_drive_finishes),
+        );
+        re_drive.map_err(|_| "the takeover never happened")??;
+
+        // Assert.
+        let binding = result.map_err(|error| {
+            format!("a request whose restore was taken over must join the re-drive, got {error:?}")
+        })?;
+        assert_eq!(binding.completion, ActivationCompletion::Joined);
+        assert_eq!(
+            wake_attempts.load(Ordering::SeqCst),
+            0,
+            "the owner that lost its restore sends no Wake"
+        );
+        assert_eq!(sandbox_lifecycle(&pool, sandbox_id).await?, "started");
+        Ok(())
+    }
+
+    /// A re-drive that took the restore over and is still restoring at the
+    /// owner's readiness deadline: the owner, which sent no Wake, answers
+    /// the follower's retryable `RestoreInFlight`, whose retry hint comes from
+    /// the re-drive's lease.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_taken_over_restore_unfinished_at_the_deadline_answers_retryably()
+    -> Result<(), BoxError> {
+        if !pplx_space_node_api_sim::enter_sim_worker_process() {
+            return Ok(());
+        }
+        // Arrange.
+        let db = pplx_space_db_test_fixtures::pg_test_db().await?;
+        let pool = db.pool.clone();
+        let sandbox_id = SandboxId::new();
+        seed_restoring_sandbox_with_active_lease(&pool, sandbox_id, Duration::from_millis(200))
+            .await?;
+        let sandbox = fetch_sandbox(&pool, sandbox_id)
+            .await?
+            .expect("inserted sandbox must be visible");
+        let winner = Uuid::now_v7();
+        take_over_once_routable(&pool, winner).await?;
+        let wake_attempts = Arc::new(AtomicUsize::new(0));
+        let worker = start_sequenced_wake_worker(Arc::clone(&wake_attempts), Some(1), true).await?;
+        let mut substrate = substrate_with_store_client_and_proxy_port(
+            pool.clone(),
+            running_pod_kubernetes_client(Arc::new(Mutex::new(Vec::new())), "127.0.0.1"),
+            worker.port,
+        );
+        substrate.store = substrate
+            .store
+            .clone()
+            .with_restore_dispatch_fence(RestoreDispatchFence::Enabled);
+
+        // Act.
+        let result = substrate
+            .wake_execution_with_metric_identity(
+                &sandbox,
+                Duration::from_secs(2),
+                SandboxApiMetricIdentity::ecw("connect"),
+                pplx_space_substrate::RecoveryCharge::exempt_for_tests(),
+            )
+            .await;
+
+        // Assert.
+        assert!(restore_leased_to(&pool, sandbox_id, winner).await?);
+        let Err(SubstrateError::RestoreInFlight {
+            lease_remaining, ..
+        }) = result
+        else {
+            return Err(format!(
+                "a takeover unfinished at the deadline must answer retryably, got {result:?}"
+            )
+            .into());
+        };
+        let lease_remaining =
+            lease_remaining.ok_or("the retry hint must come from the re-drive's lease")?;
+        assert!(
+            lease_remaining > Duration::from_secs(30),
+            "the hint tracks the re-drive's minute-long lease, got {lease_remaining:?}"
+        );
+        assert_eq!(
+            wake_attempts.load(Ordering::SeqCst),
+            0,
+            "the owner that lost its restore sends no Wake"
+        );
+        assert_eq!(sandbox_lifecycle(&pool, sandbox_id).await?, "restoring");
+        Ok(())
+    }
+
+    /// A re-drive that took the restore over and gave it up, reverting the
+    /// row to `suspended`: the owner, which sent no Wake, answers retryably
+    /// as soon as the join observes the restore claimable, without waiting
+    /// out its readiness budget or re-driving the restore itself.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_taken_over_restore_whose_re_drive_reverts_answers_retryably_at_once()
+    -> Result<(), BoxError> {
+        if !pplx_space_node_api_sim::enter_sim_worker_process() {
+            return Ok(());
+        }
+        // Arrange.
+        let db = pplx_space_db_test_fixtures::pg_test_db().await?;
+        let pool = db.pool.clone();
+        let sandbox_id = SandboxId::new();
+        seed_restoring_sandbox_with_active_lease(&pool, sandbox_id, Duration::ZERO).await?;
+        let sandbox = fetch_sandbox(&pool, sandbox_id)
+            .await?
+            .expect("inserted sandbox must be visible");
+        let winner = Uuid::now_v7();
+        take_over_once_routable(&pool, winner).await?;
+        let wake_attempts = Arc::new(AtomicUsize::new(0));
+        let worker = start_sequenced_wake_worker(Arc::clone(&wake_attempts), Some(1), true).await?;
+        let mut substrate = substrate_with_store_client_and_proxy_port(
+            pool.clone(),
+            running_pod_kubernetes_client(Arc::new(Mutex::new(Vec::new())), "127.0.0.1"),
+            worker.port,
+        );
+        substrate.store = substrate
+            .store
+            .clone()
+            .with_restore_dispatch_fence(RestoreDispatchFence::Enabled);
+        let executions = pplx_space_db_test_fixtures::physical_table("sandbox_k8s_executions")?;
+        let retire_execution = format!(
+            "UPDATE {executions}
+                SET active = FALSE, state = 'replaced', pod_ip = NULL, updated_at = NOW()
+              WHERE sandbox_id = $1 AND active"
+        );
+        // The seeded lease has lapsed, so the owner claims the restore without
+        // a follower wait: the first restore wait it opens is the takeover
+        // join's.
+        let takeover_join_waiting = Arc::new(tokio::sync::Notify::new());
+        let _tracing = {
+            use tracing_subscriber::layer::SubscriberExt as _;
+            tracing::subscriber::set_default(tracing_subscriber::registry().with(SpanOpened {
+                span_name: "substrate.restore_waiter.wait",
+                entered: Arc::clone(&takeover_join_waiting),
+            }))
+        };
+        // The re-drive gives the restore up once the owner is joining it: it
+        // retires its execution and reverts the row to `suspended`, its lease
+        // lapsed.
+        let re_drive_reverts = async {
+            takeover_join_waiting.notified().await;
+            if !restore_leased_to(&pool, sandbox_id, winner).await? {
+                return Err("the owner joined a restore that was never taken over".into());
+            }
+            let mut tx = pool.begin().await?;
+            sqlx::query(sqlx::AssertSqlSafe(sql!(retire_execution.as_str())))
+                .bind(sandbox_id.as_uuid())
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query(sql!(
+                "UPDATE sandboxes
+                    SET lifecycle = 'suspended', restore_lease_expires_at = NOW()
+                  WHERE id = $1 AND restore_lease_token = $2"
+            ))
+            .bind(sandbox_id.as_uuid())
+            .bind(winner)
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            Ok::<_, BoxError>(())
+        };
+        let budget = Duration::from_secs(60);
+
+        // Act.
+        let started_at = StdInstant::now();
+        let (result, re_drive) = tokio::join!(
+            async {
+                let result = substrate
+                    .wake_execution_with_metric_identity(
+                        &sandbox,
+                        budget,
+                        SandboxApiMetricIdentity::ecw("connect"),
+                        pplx_space_substrate::RecoveryCharge::exempt_for_tests(),
+                    )
+                    .await;
+                (result, started_at.elapsed())
+            },
+            tokio::time::timeout(Duration::from_secs(10), re_drive_reverts),
+        );
+        re_drive.map_err(|_| "the owner never joined the takeover")??;
+        let (result, elapsed) = result;
+
+        // Assert.
+        let Err(SubstrateError::RestoreInFlight { message, .. }) = &result else {
+            return Err(
+                format!("a reverted re-drive must answer retryably, got {result:?}").into(),
+            );
+        };
+        assert!(
+            message.contains("re-drive lapsed unfinished"),
+            "the answer comes from the takeover join, got {message:?}"
+        );
+        assert!(
+            elapsed < budget / 2,
+            "the owner answers once the restore is claimable, not at its deadline; took {elapsed:?}"
+        );
+        assert_eq!(
+            wake_attempts.load(Ordering::SeqCst),
+            0,
+            "the owner that lost its restore sends no Wake"
+        );
+        assert_eq!(sandbox_lifecycle(&pool, sandbox_id).await?, "suspended");
+        Ok(())
+    }
+
+    /// A takeover found with less budget left than the join's first poll
+    /// delay: the join times out before any waiter observation, and the
+    /// retry hint still comes from the re-drive's lease.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_taken_over_restore_out_of_budget_before_its_first_poll_keeps_the_lease_hint()
+    -> Result<(), BoxError> {
+        if !pplx_space_node_api_sim::enter_sim_worker_process() {
+            return Ok(());
+        }
+        // Arrange.
+        let db = pplx_space_db_test_fixtures::pg_test_db().await?;
+        let pool = db.pool.clone();
+        let sandbox_id = SandboxId::new();
+        // Seed a lease that has already lapsed, so the owner claims the
+        // restore at once: the long join backoff below would otherwise also
+        // pace the owner's wait for that lease and spend the whole budget.
+        seed_restoring_sandbox_with_active_lease(&pool, sandbox_id, Duration::ZERO).await?;
+        let sandbox = fetch_sandbox(&pool, sandbox_id)
+            .await?
+            .expect("inserted sandbox must be visible");
+        let winner = Uuid::now_v7();
+        take_over_once_routable(&pool, winner).await?;
+        let wake_attempts = Arc::new(AtomicUsize::new(0));
+        let worker = start_sequenced_wake_worker(Arc::clone(&wake_attempts), Some(1), true).await?;
+        let mut substrate = substrate_with_store_client_and_proxy_port(
+            pool.clone(),
+            running_pod_kubernetes_client(Arc::new(Mutex::new(Vec::new())), "127.0.0.1"),
+            worker.port,
+        )
+        .with_recovery_join_backoff(Duration::from_secs(60), Duration::from_secs(60));
+        substrate.store = substrate
+            .store
+            .clone()
+            .with_restore_dispatch_fence(RestoreDispatchFence::Enabled);
+
+        // Act.
+        let result = substrate
+            .wake_execution_with_metric_identity(
+                &sandbox,
+                Duration::from_secs(2),
+                SandboxApiMetricIdentity::ecw("connect"),
+                pplx_space_substrate::RecoveryCharge::exempt_for_tests(),
+            )
+            .await;
+
+        // Assert.
+        assert!(restore_leased_to(&pool, sandbox_id, winner).await?);
+        let Err(SubstrateError::RestoreInFlight {
+            lease_remaining, ..
+        }) = result
+        else {
+            return Err(
+                format!("a takeover out of budget must answer retryably, got {result:?}").into(),
+            );
+        };
+        let lease_remaining = lease_remaining
+            .ok_or("the retry hint must come from the re-drive's lease before any poll")?;
+        assert!(
+            lease_remaining > Duration::from_secs(30),
+            "the hint tracks the re-drive's minute-long lease, got {lease_remaining:?}"
+        );
+        assert_eq!(wake_attempts.load(Ordering::SeqCst), 0);
         Ok(())
     }
 
