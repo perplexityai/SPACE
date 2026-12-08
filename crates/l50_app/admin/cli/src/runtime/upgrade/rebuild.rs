@@ -11,16 +11,15 @@ use pplx_space_execution_spec::EnvironmentReference;
 use pplx_space_template_model::{BuildRunId, SystemTemplate, TemplateName};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
-use std::{fmt, path::PathBuf, str::FromStr, time::Duration};
-use tokio::{sync::watch, time::Instant};
+use std::{collections::BTreeMap, collections::BTreeSet, fmt, path::PathBuf, str::FromStr};
+use tokio::{sync::watch, time::Duration, time::Instant};
 use uuid::Uuid;
 mod build;
 mod guards;
 mod pools;
 #[cfg(test)]
 mod tests;
-use build::{build_tpl, clear_pend, promote_tag, resolve_ext};
+use build::{build_tpl, clear_pend, fmt_dur, promote_tag, resolve_ext};
 use guards::{WireWarmPoolPolicy, apply_guards, fetch_disk_io_caps, restore_policies};
 use pools::{CustomManualDiskIoEntry, SeedBarrier, SeededDiskIo};
 use pools::{apply_seeds, load_custom_disk_io_file, stage_pools, wait_pools};
@@ -34,11 +33,7 @@ type PoolVec = Vec<WarmPoolConfigResponse>;
 type PolVec = Vec<WireWarmPoolPolicy>;
 type LiveQuad = (Vec<TemplateReleaseRow>, String, PoolVec, PolVec);
 const fn poll_dur(s: u64) -> Duration {
-    if cfg!(test) {
-        Duration::from_millis(2)
-    } else {
-        Duration::from_secs(s)
-    }
+    Duration::from_millis(if cfg!(test) { 2 } else { s * 1000 })
 }
 pub(super) const BUILD_POLL: Duration = poll_dur(2);
 pub(super) const POOL_POLL: Duration = poll_dur(5);
@@ -88,13 +83,13 @@ impl FromStr for ExtraRebuiltSpec {
     type Err = String;
     fn from_str(raw: &str) -> Result<Self, Self::Err> {
         let t = raw.trim();
-        let (spec, r_s) = t
-            .split_once('=')
-            .map_or((t, None), |(l, r)| (l, Some(r.trim())));
-        let r = r_s
-            .map(Uuid::parse_str)
-            .transpose()
-            .map_err(|e| e.to_string())?;
+        let (spec, r) = match t.split_once('=') {
+            Some((l, id)) => (
+                l,
+                Some(Uuid::parse_str(id.trim()).map_err(|e| e.to_string())?),
+            ),
+            None => (t, None),
+        };
         let split = spec.split_once('@').or_else(|| spec.split_once(':'));
         let (n, d) = split.ok_or_else(|| format!("expected <template>@<digest>, got {t:?}"))?;
         let tpl = TemplateName::parse(n.trim()).map_err(|e| e.to_string())?;
@@ -256,14 +251,11 @@ impl AdminClient {
         let io_p = args.custom_manual_disk_io_json.as_deref();
         let custom_io = io_p.map_or_else(|| Ok(Vec::new()), load_custom_disk_io_file)?;
         if !custom_io.is_empty() && args.pool_timeout <= SEED_BARRIER_WAIT {
-            return bad_arg!(
-                "--pool-timeout must exceed {}",
-                build::fmt_dur(SEED_BARRIER_WAIT)
-            );
+            return bad_arg!("--pool-timeout must exceed {}", fmt_dur(SEED_BARRIER_WAIT));
         }
         let cluster = self.fetch_cluster_identity().await?;
-        let sf = args.state_file.as_deref();
-        let store = UpgradeStateStore::new(sf, cluster.clone(), args.dry_run)?;
+        let store =
+            UpgradeStateStore::new(args.state_file.as_deref(), cluster.clone(), args.dry_run)?;
         let lock = store.lock_for_capture()?;
         let loaded = store.load_with_lock(lock.as_ref())?;
         let mut state = loaded.unwrap_or_else(|| UpgradeState::new(&cluster));
@@ -273,8 +265,8 @@ impl AdminClient {
             return unsup!("unfinished --drill build in state");
         }
         let policy = self.fetch_upgrade_policy().await?;
-        let want = (args.environment, PolicyEnvironmentState::Allowed, false);
         let envs = &policy.environments;
+        let want = (args.environment, PolicyEnvironmentState::Allowed, false);
         if !envs
             .iter()
             .any(|e| (e.environment_ref, e.state, e.memory_retired) == want)
@@ -299,6 +291,7 @@ impl AdminClient {
         };
         let caps = fetch_disk_io_caps(&ctx, custom_io.is_empty()).await?;
         let live = ctx.fetch_live().await?;
+        pools::check_no_encryptable_manual(&live.2, &target_templates)?;
         state.capture_baseline_policy(policy.to_saved_snapshot());
         let run_latest = capture_snaps(&mut state, (&live.0, &live.1, &live.3), &target_templates)?;
         let rolls = &state.rebuild.pending_latest_rollbacks;
@@ -337,21 +330,15 @@ impl AdminClient {
         }
     }
 }
-async fn run_pipeline(
-    ctx: Ctx<'_>,
-    state: &mut UpgradeState,
-    snap: &SnapData,
-) -> Res<(Value, String)> {
+type PipeOut = Res<(Value, String)>;
+async fn run_pipeline(ctx: Ctx<'_>, state: &mut UpgradeState, snap: &SnapData) -> PipeOut {
     let args = ctx.args;
     let (run_latest, (init_rels, _, init_pools, init_pols), caps, custom_io) = snap;
     let rc = (&init_rels[..], &*state);
     let extras = resolve_ext(&args.extra_rebuilt_specs, args.environment, rc)?;
-    let mut cands = BTreeMap::new();
-    for e in &extras {
-        cands.insert(e.template_name.clone(), e.content_hash);
-    }
-    let mut floors = BTreeMap::new();
-    let init_lp = (&init_rels[..], &init_pols[..]);
+    let kv = |e: &RebuiltTemplateRelease| (e.template_name.clone(), e.content_hash);
+    let mut cands: BTreeMap<_, _> = extras.iter().map(kv).collect();
+    let (mut floors, init_lp) = (BTreeMap::new(), (&init_rels[..], &init_pols[..]));
     let mut policy_guards = apply_guards(ctx, state, (init_lp, (&cands, &mut floors))).await?;
     let (mut rebuilt, mut job_ids) = (BTreeMap::new(), BTreeMap::<String, BuildRunId>::new());
     let zero = ContentHash::from_str(&"00".repeat(32)).expect("valid zero digest");
@@ -400,10 +387,8 @@ async fn run_pipeline(
         }
     }
     ctx.save_state(state)?;
-    for (k, r) in &rebuilt {
-        if !r.release_id.is_nil() {
-            cands.insert(k.clone(), r.content_hash);
-        }
+    for (k, r) in rebuilt.iter().filter(|(_, r)| !r.release_id.is_nil()) {
+        cands.insert(k.clone(), r.content_hash);
     }
     let (releases_now, pools_pre, pols_pre) = if args.dry_run {
         (init_rels.clone(), init_pools.clone(), init_pols.clone())
@@ -413,17 +398,13 @@ async fn run_pipeline(
         policy_guards.extend(apply_guards(ctx, state, ((&r, &p), (&cands, &mut floors))).await?);
         (r, wp, p)
     };
+    let ex_n = extras.iter().map(|e| e.template_name.as_str());
     let mut ordered_names = vec!["seed", "code-runtime"];
-    for e in &extras {
-        if !ordered_names.contains(&e.template_name.as_str()) {
-            ordered_names.push(e.template_name.as_str());
-        }
-    }
+    ordered_names.extend(ex_n.filter(|n| !matches!(*n, "seed" | "code-runtime")));
     let (pool_tmo, dl) = (args.pool_timeout, Instant::now() + args.pool_timeout);
     let pre_rpp = (&releases_now[..], &pools_pre[..], &pols_pre[..]);
-    let sc = (*caps, &floors, dl);
-    let se = (pre_rpp, (&init_pols[..], &custom_io[..]), sc);
-    let seeds = apply_seeds(ctx, state, (&se, &rebuilt)).await?;
+    let (io_p, sc) = ((&init_pols[..], &custom_io[..]), (*caps, &floors, dl));
+    let seeds = apply_seeds(ctx, state, (&(pre_rpp, io_p, sc), &rebuilt)).await?;
     let (pools_now, policies_now) = if args.dry_run {
         (pools_pre, pols_pre)
     } else {
@@ -435,9 +416,10 @@ async fn run_pipeline(
     let (pool_actions, waits) = stage_pools(ctx, state, (live_rpp, &rebuilt)).await?;
     let mut promoted = BTreeMap::new();
     if args.dry_run {
-        for e in &extras {
-            promoted.insert(e.template_name.clone(), e.release_id);
-        }
+        let ex_p = extras
+            .iter()
+            .map(|e| (e.template_name.clone(), e.release_id));
+        promoted.extend(ex_p);
     } else {
         wait_pools(ctx, ((&releases_now, &pools_now), &waits, (pool_tmo, dl))).await?;
         ctx.check_interrupted()?;
@@ -474,8 +456,9 @@ async fn run_pipeline(
         let dig = ch.map_or_else(|| "-".into(), |h| h.short_string());
         table.add_row([name.into(), uid(rid), dig, uid(pri), st]);
         let mut item = json!({ "template_name": name, "planned_build": planned, "job_id": job_ids.get(name), "release_id": rid, "content_hash": ch, "prior_latest_release_id": pri });
-        let obj = item.as_object_mut().expect("obj");
-        obj.retain(|_, v| !v.is_null());
+        item.as_object_mut()
+            .expect("obj")
+            .retain(|_, v| !v.is_null());
         templates.push(item);
     }
     let sf_str = ctx.store.path().display().to_string();
