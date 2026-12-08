@@ -5296,8 +5296,10 @@ mod kubernetes_tests {
         let db = pplx_space_db_test_fixtures::pg_test_db().await?;
         let pool = db.pool.clone();
         let sandbox_id = SandboxId::new();
-        seed_restoring_sandbox_with_active_lease(&pool, sandbox_id, Duration::from_millis(200))
-            .await?;
+        // Seed a lease that has already lapsed, so the owner claims the
+        // restore at once: the long join backoff below would otherwise also
+        // pace the owner's wait for that lease and spend the whole budget.
+        seed_restoring_sandbox_with_active_lease(&pool, sandbox_id, Duration::ZERO).await?;
         let sandbox = fetch_sandbox(&pool, sandbox_id)
             .await?
             .expect("inserted sandbox must be visible");
