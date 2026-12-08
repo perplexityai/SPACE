@@ -86,3 +86,45 @@ pub async fn candidates_page(
         })
         .collect())
 }
+
+/// Read the stored scan position for `managed_by`, if any.
+pub async fn load_scan_position(
+    executor: impl Executor<'_>,
+    managed_by: SubstrateKind,
+) -> Result<Option<IdleDeleteCursor>, DbError> {
+    let row: Option<(OffsetDateTime, SandboxId)> = sqlx::query_as(sql!(
+        "SELECT lifecycle_changed_at, sandbox_id
+           FROM idle_delete_scan_cursors
+          WHERE managed_by = $1"
+    ))
+    .bind(managed_by)
+    .fetch_optional(executor.into_sqlx())
+    .await?;
+    Ok(
+        row.map(|(lifecycle_changed_at, sandbox_id)| IdleDeleteCursor {
+            lifecycle_changed_at,
+            sandbox_id,
+        }),
+    )
+}
+
+/// Store the scan position for `managed_by`.
+pub async fn save_scan_position(
+    executor: impl Executor<'_>,
+    managed_by: SubstrateKind,
+    cursor: IdleDeleteCursor,
+) -> Result<(), DbError> {
+    sqlx::query(sql!(
+        "INSERT INTO idle_delete_scan_cursors (managed_by, lifecycle_changed_at, sandbox_id)
+         VALUES ($1, $2, $3)
+         ON CONFLICT (managed_by) DO UPDATE
+            SET lifecycle_changed_at = EXCLUDED.lifecycle_changed_at,
+                sandbox_id = EXCLUDED.sandbox_id"
+    ))
+    .bind(managed_by)
+    .bind(cursor.lifecycle_changed_at)
+    .bind(cursor.sandbox_id)
+    .execute(executor.into_sqlx())
+    .await?;
+    Ok(())
+}

@@ -129,6 +129,21 @@ impl IdleDeleteStore {
         )
     }
 
+    async fn load_scan_position(&self) -> Result<IdleDeleteCursor, PublicOperationStoreError> {
+        Ok(
+            idle_delete::load_scan_position(&self.db, SubstrateKind::Kubernetes)
+                .await?
+                .unwrap_or(IdleDeleteCursor::MIN),
+        )
+    }
+
+    async fn save_scan_position(
+        &self,
+        cursor: IdleDeleteCursor,
+    ) -> Result<(), PublicOperationStoreError> {
+        Ok(idle_delete::save_scan_position(&self.db, SubstrateKind::Kubernetes, cursor).await?)
+    }
+
     async fn enqueue_guarded_delete(
         &self,
         org_id: OrgId,
@@ -204,13 +219,12 @@ fn is_due(candidate: &SuspendedIdleDeleteCandidate) -> bool {
         .is_some_and(|delay| candidate.suspended_for_secs >= delay)
 }
 
-/// Stateful reconciler holding its in-memory keyset cursor across ticks.
+/// Reconciler that resumes each tick from the scan position stored by the last.
 pub struct Reconciler {
     config: ReconcilerConfig,
     store: IdleDeleteStore,
     feature_flags: FeatureFlagClient,
     cluster_id: Option<&'static ClusterId>,
-    cursor: IdleDeleteCursor,
     page_size: u32,
     max_pages_per_tick: u32,
 }
@@ -227,7 +241,6 @@ impl Reconciler {
             store,
             feature_flags,
             cluster_id,
-            cursor: IdleDeleteCursor::MIN,
             page_size: PAGE_SIZE,
             max_pages_per_tick: MAX_PAGES_PER_TICK,
         }
@@ -258,20 +271,21 @@ impl Reconciler {
             return Ok(TickReport::default());
         }
 
+        let mut cursor = self.store.load_scan_position().await?;
         let mut report = TickReport::default();
         let mut handled_due: u64 = 0;
 
         for _ in 0..self.max_pages_per_tick {
             let candidates = self
                 .store
-                .scan_suspended_page(self.cursor, self.page_size)
+                .scan_suspended_page(cursor, self.page_size)
                 .await?;
             let page_len = candidates.len();
             let mut hit_cap = false;
 
             for candidate in &candidates {
                 report.scanned += 1;
-                self.cursor = cursor_of(candidate);
+                cursor = cursor_of(candidate);
 
                 if !is_due(candidate) {
                     continue;
@@ -319,10 +333,11 @@ impl Reconciler {
                 break;
             }
             if page_len < self.page_size as usize {
-                self.cursor = IdleDeleteCursor::MIN;
+                cursor = IdleDeleteCursor::MIN;
                 break;
             }
         }
+        self.store.save_scan_position(cursor).await?;
 
         Ok(report)
     }
