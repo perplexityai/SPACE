@@ -100,8 +100,9 @@ async fn reconcile_serialized(
         status.memory_admission_unreadable,
         applied.as_deref(),
         cached,
-    );
-    if let Some(held) = held {
+    )
+    .map(str::to_owned);
+    if let Some(held) = held.as_deref() {
         tracing::warn!(
             %node_name,
             held,
@@ -109,17 +110,13 @@ async fn reconcile_serialized(
             "node memory admission count unavailable; holding the network-slot capacity"
         );
     }
-    let Some(desired) = network_slot_capacity_to_apply(&computed, held, applied.as_deref(), cached)
+    let Some(desired) =
+        network_slot_capacity_to_apply(&computed, held.as_deref(), &mut applied, cached)
     else {
         tracing::debug!(%node_name, max_slots, capacity, "network-slot capacity already current");
         return Ok(());
     };
-    let desired = desired.to_owned();
 
-    // Recorded before the request: a patch that errors or times out may still
-    // land, so the skip above trusts the cache only once it matches the last
-    // value attempted, and an uncertain outcome is always re-applied.
-    *applied = Some(desired.clone());
     let nodes: Api<Node> = Api::all(kube.clone());
     nodes
         .patch_status(
@@ -207,7 +204,7 @@ pub(super) type AppliedNetworkSlotCapacity = std::sync::Arc<tokio::sync::Mutex<O
 /// node that refuses them, so while the Node shows an advertisement the
 /// capacity is held until a count arrives. While unreadable it never raises
 /// the advertised capacity: the held value is the lower of this process's
-/// last attempt and what the Node shows (only the Node's, in a fresh
+/// decided value and what the Node shows (only the Node's, in a fresh
 /// process), so it lowers the Node back to what it last advertised if the
 /// Node shows more (a delayed older patch), and an increase that never landed
 /// is not pushed. A delayed older patch that lowered the Node is held at that
@@ -242,21 +239,34 @@ fn held_network_slot_capacity<'a>(
     }
 }
 
-/// The value to patch onto the Node, or `None` when it already shows it. A
-/// held capacity is compared with the Node alone: it is never above what the
-/// Node shows, so a cache behind the last attempt can't make it raise
-/// capacity. Otherwise the computed capacity, by
-/// [`network_slot_capacity_current`].
-fn network_slot_capacity_to_apply<'a>(
-    computed: &'a str,
-    held: Option<&'a str>,
-    applied: Option<&str>,
+/// The value to patch onto the Node, or `None` when it already shows it, and
+/// `applied` updated to the value this process decided on.
+///
+/// A held capacity is compared with the Node alone: it is never above what
+/// the Node shows, so a cache behind the last attempt can't make it raise
+/// capacity. It is recorded in `applied` whether or not it is patched, so a
+/// delayed patch that raises the Node later is lowered back on the next pass
+/// rather than becoming the new hold.
+///
+/// Otherwise the computed capacity, by [`network_slot_capacity_current`],
+/// recorded before the request: a patch that errors or times out may still
+/// land, so the skip trusts the cache only once it matches the last value
+/// attempted, and an uncertain outcome is always re-applied.
+fn network_slot_capacity_to_apply(
+    computed: &str,
+    held: Option<&str>,
+    applied: &mut Option<String>,
     cached: Option<&str>,
-) -> Option<&'a str> {
+) -> Option<String> {
     if let Some(held) = held {
-        return (cached != Some(held)).then_some(held);
+        *applied = Some(held.to_owned());
+        return (cached != Some(held)).then(|| held.to_owned());
     }
-    (!network_slot_capacity_current(cached, applied, computed)).then_some(computed)
+    if network_slot_capacity_current(cached, applied.as_deref(), computed) {
+        return None;
+    }
+    *applied = Some(computed.to_owned());
+    Some(computed.to_owned())
 }
 
 /// Current when the watched Node shows `desired` and this process's last

@@ -116,23 +116,53 @@ fn clamped_capacity_is_held_while_memory_is_unreadable() {
 fn held_capacity_is_never_raised_and_is_lowered_back_over_a_delayed_patch() {
     // This process last applied 0; a delayed patch to 40 landed after it.
     // Memory is unreadable, so 0 is held and patched back.
-    let held = held_network_slot_capacity(true, None, true, Some("0"), Some("40"));
+    let mut applied = Some("0".to_owned());
+    let held = held_network_slot_capacity(true, None, true, applied.as_deref(), Some("40"))
+        .map(str::to_owned);
     assert_eq!(
-        network_slot_capacity_to_apply("64", held, Some("0"), Some("40")),
+        network_slot_capacity_to_apply("64", held.as_deref(), &mut applied, Some("40")).as_deref(),
         Some("0")
     );
     // This process last attempted 40, which never landed; the Node shows 0.
     // Memory is unreadable, so capacity is not raised: no patch.
-    let held = held_network_slot_capacity(true, None, true, Some("40"), Some("0"));
+    let mut applied = Some("40".to_owned());
+    let held = held_network_slot_capacity(true, None, true, applied.as_deref(), Some("0"))
+        .map(str::to_owned);
     assert_eq!(
-        network_slot_capacity_to_apply("64", held, Some("40"), Some("0")),
+        network_slot_capacity_to_apply("64", held.as_deref(), &mut applied, Some("0")),
         None
     );
     // A fresh process has no attempt of its own and holds what the Node shows.
-    let held = held_network_slot_capacity(true, None, true, None, Some("40"));
+    let mut applied = None;
+    let held = held_network_slot_capacity(true, None, true, applied.as_deref(), Some("40"))
+        .map(str::to_owned);
     assert_eq!(
-        network_slot_capacity_to_apply("64", held, None, Some("40")),
+        network_slot_capacity_to_apply("64", held.as_deref(), &mut applied, Some("40")),
         None
+    );
+}
+
+#[test]
+fn held_capacity_survives_a_timed_out_increase_that_lands_late() {
+    // 1. Node shows 0; a patch to 40 is attempted and times out.
+    let mut applied = Some("0".to_owned());
+    assert_eq!(
+        network_slot_capacity_to_apply("40", None, &mut applied, Some("0")).as_deref(),
+        Some("40")
+    );
+    // 2. Memory goes unreadable while the Node still shows 0: 0 is held.
+    let held = held_network_slot_capacity(true, None, true, applied.as_deref(), Some("0"))
+        .map(str::to_owned);
+    assert_eq!(
+        network_slot_capacity_to_apply("64", held.as_deref(), &mut applied, Some("0")),
+        None
+    );
+    // 3. The timed-out patch lands and the Node shows 40: 0 is patched back.
+    let held = held_network_slot_capacity(true, None, true, applied.as_deref(), Some("40"))
+        .map(str::to_owned);
+    assert_eq!(
+        network_slot_capacity_to_apply("64", held.as_deref(), &mut applied, Some("40")).as_deref(),
+        Some("0")
     );
 }
 
