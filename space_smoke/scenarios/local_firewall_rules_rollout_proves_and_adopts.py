@@ -138,8 +138,8 @@ def firewall_rules_rollout_proves_and_adopts(test: smoke.KindAdmin) -> None:
         for guest in guests:
             firewall.expect_rules(guest, canary, REVISION_B)
         firewall.expect_rules(bystander, other, REVISION_B)
-        # The other worker's promotion pass listed its idle slot; a slot
-        # made after its worker's pass is left to the next delivery.
+        # The other worker's pass listed each ready slot; a slot made ready
+        # since installed the accepted B first.
         firewall.expect_idle_rules(other, REVISION_B)
         for guest in (guests[0], bystander):
             firewall.expect_blocked(guest, BLOCKED_PORT)
