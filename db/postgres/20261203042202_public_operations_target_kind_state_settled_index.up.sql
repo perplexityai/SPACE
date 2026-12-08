@@ -1,41 +1,41 @@
 -- no-transaction
 -- squawk-disable-assume-in-transaction
--- Composite settled-order B-tree on public_operations for per-target lifecycle
--- fence, active-queue, and retention anti-join probes.
+-- Composite settled-order B-tree on public_operations for per-target active
+-- queue probes and bounded rollout-fallback receipt checks.
 --
--- Per-sandbox operation retention, force-restart external-stop /
--- external-activation fences, and active per-sandbox operation checks probe a
--- target's operations by (org_id, target_type, target_id, kind, state) and
--- order or bound them by (COALESCE(completed_at, requested_at), operation_id).
--- The baseline partial index idx_public_operations_target covers only
--- (org_id, target_type, target_id), so a sandbox with thousands of succeeded
--- non-lifecycle operations (such as checkpoint_sandbox or update_sandbox) forces
--- a linear heap filter per candidate, and under force_generic_plan with an
--- array parameter on kind the planner can abandon idx_public_operations_target
--- for a sequential scan.
+-- Active per-sandbox queue probes (earliest_active_on_sandbox,
+-- sandbox_creates_in_flight, superseding_delete, joinable_on_sandbox, and
+-- external-operation in-flight fence checks) and bounded rollout-fallback
+-- receipt probes filter a target's operations by (org_id, target_type,
+-- target_id, kind, state) and order or bound them by
+-- (COALESCE(completed_at, requested_at), operation_id) — which equals
+-- (requested_at, operation_id) on queued and running rows where completed_at is
+-- NULL. The baseline partial index idx_public_operations_target covers only
+-- (org_id, target_type, target_id), so a sandbox with thousands of finished
+-- non-lifecycle operations within the normal gc_after window (such as
+-- checkpoint_sandbox or update_sandbox) forces a linear heap filter per probe,
+-- and under force_generic_plan with an array parameter on kind the planner can
+-- abandon idx_public_operations_target for a sequential scan.
 --
--- Ordering kind ahead of state serves both per-kind scalar probes (where
--- kind = k.kind AND state = 'succeeded' equality-pins all five leading columns
--- so COALESCE(completed_at, requested_at), operation_id is a single forward or
--- backward range seek with no Sort) and callers where kind is constrained at
--- top level while state spans multiple values or an OR (such as
--- earliest_active_on_sandbox, sandbox_creates_in_flight, superseding_delete,
--- joinable_on_sandbox, and external-stop / external-operation fence queries
--- since a baseline timestamp),
--- skipping non-lifecycle history on the target. Multi-kind ScalarArrayOp scans
--- with ORDER BY ... LIMIT 1 read only the listed kind slices and do a bounded
--- top-N Sort unless decomposed per kind; OR predicates across state under
--- force_generic_plan require UNION ALL by state (or literal kind IN (...)) to
--- keep this index. idx_public_operations_target stays for callers that filter
--- on (org_id, target_type, target_id) without kind.
+-- Ordering kind ahead of state serves both single-kind active or succeeded
+-- probes (where kind = $k AND state = ... pins the leading columns for a direct
+-- forward or backward range seek with no Sort) and callers where kind is
+-- constrained at top level while state spans queued and running (or an
+-- active-or-settled-since rollout fallback), skipping non-lifecycle history on
+-- the target. Multi-kind ScalarArrayOp scans with ORDER BY ... LIMIT 1 read
+-- only the listed kind slices and do a bounded top-N Sort unless decomposed per
+-- kind; OR predicates across state under force_generic_plan require UNION ALL
+-- by state (or literal kind IN (...)) to keep this index.
+-- idx_public_operations_target stays for callers that filter on
+-- (org_id, target_type, target_id) without kind.
 --
--- Not partial on target_type IS NOT NULL AND target_id IS NOT NULL or
--- state = 'succeeded': the migration guard forbids partial indexes in forward
--- and rollback migrations (see db/README.md). Targetless operations (where
--- target_type and target_id are NULL) and non-succeeded rows therefore carry
--- entries here too; operation_id makes every key unique, so B-tree
--- deduplication can't merge null-target or repeated-kind entries and each row
--- occupies a distinct index tuple.
+-- Not partial on target_type IS NOT NULL AND target_id IS NOT NULL or active
+-- states: the migration guard forbids partial indexes in forward and rollback
+-- migrations (see db/README.md). Targetless operations (where target_type and
+-- target_id are NULL) and terminal rows therefore carry entries here until GC
+-- sweeps them; operation_id makes every key unique, so B-tree deduplication
+-- can't merge null-target or repeated-kind entries and each row occupies a
+-- distinct index tuple.
 --
 -- public_operations has no UPDATE trigger. org_id, target_type, target_id,
 -- kind, requested_at, and operation_id never change after INSERT; state is
@@ -60,10 +60,11 @@
 -- applied. (If the migrator process is terminated after PostgreSQL finishes
 -- validating the index on the server but before SQLx inserts the
 -- _sqlx_migrations row, the valid index also lacks a history row and the next
--- run likewise fails with 42P07.) To recover, first confirm no session still
--- holds SHARE UPDATE EXCLUSIVE on public.public_operations via
--- pg_stat_progress_create_index and pg_locks (reported as in_progress by the
--- migrator), then run `DROP INDEX CONCURRENTLY IF EXISTS
+-- run likewise fails with 42P07.) To recover, first quiesce any running or
+-- retrying space-db-migrator jobs and confirm via pg_stat_activity,
+-- pg_stat_progress_create_index, and pg_locks that no session is building,
+-- waiting for SHARE UPDATE EXCLUSIVE on public.public_operations, or recording
+-- _sqlx_migrations, then run `DROP INDEX CONCURRENTLY IF EXISTS
 -- public.idx_public_operations_target_kind_state_settled;` manually and rerun
 -- `space-db-migrator control-plane up`. Don't run `space-db-migrator
 -- control-plane down` to clean up an unrecorded failed build, because `down`
