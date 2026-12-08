@@ -220,3 +220,66 @@ async fn a_create_without_a_size_is_recorded_alike_with_or_without_a_catalog() -
     assert!(with.get("size").is_none(), "{with}");
     Ok(())
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_retry_waits_for_a_same_key_create_in_flight_before_refusing_its_size() -> TestDbResult<()>
+{
+    let db = pg_test_db_with_max_connections(4).await?;
+    let org_id = OrgId::from_uuid(SEED_ORG_ID);
+    let key = IdempotencyKey::parse("sized-in-flight").expect("test key parses");
+    let request: CreateSandboxRequest =
+        serde_json::from_value(json!({ "template": "seed:latest", "size": "m" }))?;
+    let (_, fingerprint) =
+        super::super::prepare_native_create_request(request.clone()).expect("request is valid");
+    let idempotency = CreatePublicOperationIdempotency {
+        method: HttpOperationMethod::Post,
+        path_template: OperationPathTemplate::new(CREATE_SANDBOX_PATH_TEMPLATE),
+        key: &key,
+        request_fingerprint: &fingerprint,
+    };
+    let store = PublicOperationStore::new(pplx_space_postgres_pool::Db::from(db.pool.clone()));
+    // The first attempt holds the key until it records its create.
+    let first = store
+        .begin_operation_admission(org_id, ApiProduct::Native, &idempotency)
+        .await?;
+
+    let pool_db = pplx_space_postgres_pool::Db::from(db.pool.clone());
+    let no_sizes = crate::sandbox_sizes::SandboxSizeCatalog::default();
+    let retry = create_native_sandbox_operation(
+        &pool_db,
+        org_id,
+        UserId::new(),
+        &key,
+        request,
+        &no_sizes,
+        None,
+        None,
+        None,
+        None,
+    );
+    let first_commits = async {
+        wait_for_advisory_lock_waiter(&db.pool).await?;
+        let sandbox_id = PublicSandboxId::new().to_string();
+        let created = first
+            .create_or_roll_back(CreatePublicOperation {
+                org_id,
+                actor_user_id: None,
+                api_product: ApiProduct::Native,
+                kind: OperationKind::CreateSandbox,
+                target_type: Some(OperationTargetType::Sandbox),
+                target_id: Some(&sandbox_id),
+                payload_json: json!({}),
+                idempotency: Some(idempotency),
+                traceparent: None,
+            })
+            .await?;
+        match created {
+            CreatePublicOperationResult::Created(operation_id) => TestDbResult::Ok(operation_id),
+            other => Err(format!("the first attempt records its create: {other:?}").into()),
+        }
+    };
+    let (retry, first) = tokio::join!(retry, first_commits);
+    let retry = retry.expect("the retry replays the create recorded meanwhile");
+    assert_eq!(retry.operation_id, first?);
+    Ok(())
+}

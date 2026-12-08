@@ -277,25 +277,30 @@ pub(crate) async fn create_native_sandbox_operation(
     };
     // A size the catalog no longer resolves still lets a retry of the create
     // it once recorded replay, or conflict, as any other retry does; only a
-    // new create needs the size to resolve now.
+    // new create needs the size to resolve now. The lookup takes the key's
+    // lock, so a same-key create still in flight commits before it is read.
     let replay = match resolve_native_create_size(&mut request, sizes) {
         Ok(()) => None,
-        Err(refusal) => match store
-            .observe_operation_idempotency(org_id, ApiProduct::Native, &idempotency)
-            .await?
-        {
-            ObservePublicOperationIdempotency::Missing => return Err(refusal),
-            ObservePublicOperationIdempotency::Existing(operation_id) => {
-                Some(CreatePublicOperationResult::Existing(operation_id))
-            }
-            ObservePublicOperationIdempotency::Conflict {
-                operation_id,
-                expected_fingerprint,
-            } => Some(CreatePublicOperationResult::IdempotencyConflict {
-                operation_id,
-                expected_fingerprint,
-            }),
-        },
+        Err(refusal) => {
+            let admission = store
+                .begin_operation_admission(org_id, ApiProduct::Native, &idempotency)
+                .await?;
+            let replay = match *admission.observation() {
+                ObservePublicOperationIdempotency::Missing => None,
+                ObservePublicOperationIdempotency::Existing(operation_id) => {
+                    Some(CreatePublicOperationResult::Existing(operation_id))
+                }
+                ObservePublicOperationIdempotency::Conflict {
+                    operation_id,
+                    ref expected_fingerprint,
+                } => Some(CreatePublicOperationResult::IdempotencyConflict {
+                    operation_id,
+                    expected_fingerprint: expected_fingerprint.clone(),
+                }),
+            };
+            admission.finish().await?;
+            Some(replay.ok_or(refusal)?)
+        }
     };
     let cold_inline = inline;
     let inline = pool_claims
