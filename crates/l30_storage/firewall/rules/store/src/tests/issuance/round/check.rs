@@ -5,7 +5,7 @@
 use pplx_space_cluster_trigger_queue::wakeup_held_tx;
 
 use super::*;
-use crate::check::SETTLING_RECHECK_MAX;
+use crate::check::{SETTLING_RECHECK_FIRST, SETTLING_RECHECK_MAX};
 use crate::test_support::make_checks_due;
 
 mod outcome;
@@ -288,11 +288,12 @@ async fn a_saved_due_check_asks_once_then_waits() -> TestResult {
 
 /// Drives generation 12 from round 7 through Applying answers. Catches a
 /// settling answer asked again off its doubling backoff from 10 s (the cap
-/// included), or charged before the deadline; a wait due later than its
-/// re-ask; a round asked before the deadline paced by the 300 s window, or one
-/// asked past it paced by the backoff; a settling item leased before it's due,
-/// or a wait that rewrites the answer; and a new round numbered or bound
-/// wrongly or overwriting the answer.
+/// included), or charged before the deadline; an ask or a wait due later than
+/// its re-ask, or an ask due before it or `revisit_in`; a round asked before
+/// the deadline paced by the 300 s window, or one asked past it paced by the
+/// backoff; a settling item leased before it's due, or a wait that rewrites
+/// the answer; and a new round numbered or bound wrongly or overwriting the
+/// answer.
 #[tokio::test(flavor = "current_thread")]
 async fn a_settling_answer_is_asked_again_on_a_doubling_backoff() -> TestResult {
     let Some(db) = try_pg_test_db().await? else {
@@ -340,6 +341,23 @@ async fn a_settling_answer_is_asked_again_on_a_doubling_backoff() -> TestResult 
         let applying = report(&db.pool, rollout, question, Census::Complete, &settling).await?;
         accepted(&db.pool, node, &applying).await?;
         assert!(lease(&db.pool, rollout, 1).await?.is_empty(), "early tick");
+
+        // As the ask scheduled it: due by the round's re-ask, or `revisit_in`
+        // if sooner, and not a second before. The round was asked a little
+        // after `asked`.
+        let (asked_in, due_in) = asked_and_due(&db.pool, rollout, node).await?;
+        let reask = (asked_in + SETTLING_RECHECK_FIRST)
+            .saturating_sub(first)
+            .clamp(SETTLING_RECHECK_FIRST, SETTLING_RECHECK_MAX);
+        let second = Duration::from_secs(1);
+        assert!(reask.abs_diff(backoff) < second, "{backoff:?}: {reask:?}");
+        assert!(due_in <= reask, "{backoff:?}: {due_in:?} > {reask:?}");
+        pass(&db.pool, node, reask.min(POLICY.revisit_in) - second).await?;
+        assert!(lease(&db.pool, rollout, 1).await?.is_empty(), "{backoff:?}");
+        pass(&db.pool, node, second).await?;
+        let leased = lease(&db.pool, rollout, 1).await?;
+        assert_eq!(nodes_of(&leased), [node], "{backoff:?}");
+        assert!(requeue(&db.pool, &leased[0], &RELEASE).await?);
 
         let early = backoff - Duration::from_secs(1);
         age_answer(&db.pool, node, first + asked + early, early).await?;
@@ -459,6 +477,49 @@ async fn age_answer(pool: &PgPool, node: NodeId, issued: Duration, answer: Durat
     .execute(pool)
     .await?;
     Ok(())
+}
+
+/// Pass `by` for `node`: move its issuance, check and accepted round back.
+async fn pass(pool: &PgPool, node: NodeId, by: Duration) -> TestResult {
+    sqlx::query(sql!(
+        "WITH item AS (
+                  UPDATE firewall_rules_rollout_items
+                  SET issued_at = issued_at - make_interval(secs => $2),
+                      next_check_at = next_check_at - make_interval(secs => $2)
+                  WHERE node_id = $1)
+         UPDATE firewall_rules_node_observations
+         SET accepted_round_issued_at = accepted_round_issued_at - make_interval(secs => $2)
+         WHERE node_id = $1"
+    ))
+    .bind(node)
+    .bind(by.as_secs_f64())
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// How long after `node`'s issuance its accepted round was asked, and how
+/// long after that its check falls due.
+async fn asked_and_due(
+    pool: &PgPool,
+    rollout: RolloutId,
+    node: NodeId,
+) -> TestResult<(Duration, Duration)> {
+    let (asked_in, due_in) = sqlx::query_as::<_, (f64, f64)>(sql!(
+        "SELECT extract(epoch FROM o.accepted_round_issued_at - i.issued_at)::float8,
+                extract(epoch FROM i.next_check_at - o.accepted_round_issued_at)::float8
+         FROM firewall_rules_rollout_items i
+         JOIN firewall_rules_node_observations o ON o.node_id = i.node_id
+         WHERE i.rollout_id = $1 AND i.node_id = $2"
+    ))
+    .bind(rollout)
+    .bind(node)
+    .fetch_one(pool)
+    .await?;
+    Ok((
+        Duration::try_from_secs_f64(asked_in)?,
+        Duration::try_from_secs_f64(due_in)?,
+    ))
 }
 
 /// How long until `node`'s check falls due.
