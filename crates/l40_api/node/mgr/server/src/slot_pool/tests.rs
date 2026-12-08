@@ -1145,14 +1145,14 @@ mod slot_pool_tests {
         NetworkPool::open_in_memory_for_test(config)
     }
 
-    /// Resets slot 0 with the real retained-cache cleanup these tests check,
-    /// refusing `teardown` and the in-place host reset.
-    async fn reset_with_real_cleanup(
+    /// Resets slot 0 skipping the host-cache cleanup, so only the ownership
+    /// check sees the test's cache, refusing `teardown` and the in-place host reset.
+    async fn reset_checking_retained_cache(
         pool: &std::sync::Arc<NetworkPool>,
         teardown: fn(&str, &NetId, Option<&str>) -> Result<(), net::NetworkTeardownError>,
     ) -> ResetAttempt {
         let (reset_in_place, _) = refusing_reset!();
-        let cleanup = neutralize_retained_cache_for_lease;
+        let cleanup = |_: &SlotInfo| Ok(());
         reset_slot_with_in_place(pool.clone(), 0, teardown, reset_in_place, cleanup).await
     }
 
@@ -3090,7 +3090,7 @@ mod slot_pool_tests {
         }
 
         let (teardown, teardowns) = refusing_teardown!();
-        reset_with_real_cleanup(&pool, teardown).await;
+        reset_checking_retained_cache(&pool, teardown).await;
         assert_eq!(teardowns.load(Ordering::SeqCst), 0);
 
         let stale = record(&pool, 0);
@@ -3137,7 +3137,7 @@ mod slot_pool_tests {
         }
 
         let (teardown, teardowns) = refusing_teardown!();
-        reset_with_real_cleanup(&pool, teardown).await;
+        reset_checking_retained_cache(&pool, teardown).await;
         assert_eq!(teardowns.load(Ordering::SeqCst), 0);
 
         let stale = record(&pool, 0);
@@ -3189,14 +3189,14 @@ mod slot_pool_tests {
 
         let (teardown, teardowns) = refusing_teardown!();
         for _ in 1..MAX_SLOT_CLEANUP_RESET_RETRIES {
-            reset_with_real_cleanup(&pool, teardown).await;
+            reset_checking_retained_cache(&pool, teardown).await;
             assert_eq!(teardowns.load(Ordering::SeqCst), 0);
             let stale = record(&pool, 0);
             assert_eq!(stale.state, SlotState::Dirty);
             assert_eq!(stale.health, SlotHealth::Degraded);
         }
 
-        reset_with_real_cleanup(&pool, teardown).await;
+        reset_checking_retained_cache(&pool, teardown).await;
         assert_eq!(teardowns.load(Ordering::SeqCst), 0);
 
         let quarantined = record(&pool, 0);
