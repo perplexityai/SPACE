@@ -161,6 +161,38 @@ def test_component_switch_change_is_refused(release: str, switch: str, value: bo
     _assert_refused(release, _with((switch, "enabled"), value), f"{switch}.enabled")
 
 
+@pytest.mark.parametrize(
+    ("release", "value"), [("space", "true"), ("space", False), ("space-builder", "true")]
+)
+def test_firewall_rules_delivery_is_refused(release: str, value: object) -> None:
+    # The subchart renders any non-empty value, false included.
+    values = _with(("space-node-ctl-local", "firewallRules", "enabled"), value)
+    _assert_refused(release, values, "space-node-ctl-local.firewallRules.enabled")
+
+
+@pytest.mark.parametrize(
+    ("path", "value"),
+    [
+        pytest.param(path, value, id=".".join(path))
+        for path, value in [
+            (("space-internal-api-local", "firewallRules", "enrollmentEnabled"), True),
+            (("space-api-local", "firewallRules", "enrollmentEnabled"), True),
+            (
+                ("space-internal-api-local", "clusterApiAuth", "firewallRulesFetchServiceAccounts"),
+                ["space-node-ctl"],
+            ),
+            (
+                ("space-internal-api-local", "clusterApiAuth", "firewallRulesReportServiceAccounts"),
+                ["space-node-ctl"],
+            ),
+        ]
+    ],
+)
+def test_firewall_rules_delivery_key_is_refused(path: tuple[str, ...], value: object) -> None:
+    # Delivery is Kind-only for now; Kind installs these subcharts directly.
+    _assert_refused("space", _with(path, value), ".".join(path))
+
+
 def test_mode_off_needs_no_telemetry_identity() -> None:
     values = copy.deepcopy(EXAMPLE)
     del values["global"]["observability"]["environment"]
@@ -168,3 +200,10 @@ def test_mode_off_needs_no_telemetry_identity() -> None:
     assert _render("space", values).returncode == 0
     values["global"]["observability"]["mode"] = "datadog"
     _assert_refused("space", values, "global.observability.environment")
+
+
+@pytest.mark.parametrize("value", ["true", False, None], ids=["true", "false", "null"])
+def test_firewall_rules_sync_switch_is_refused(value: object) -> None:
+    # False and null still render the variable, so only empty is accepted.
+    values = _with(("space-node-manager-local", "firewallRulesSyncEnabled"), value)
+    _assert_refused("space", values, "space-node-manager-local.firewallRulesSyncEnabled")

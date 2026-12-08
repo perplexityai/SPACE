@@ -1,0 +1,26 @@
+[package]
+name = "pplx-space-federated-grant-store"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[package.metadata.space.state]
+postgres = ["sandbox_federated_service_grants"]
+
+[lints]
+workspace = true
+
+[dependencies]
+sqlx = { workspace = true, features = ["postgres", "time", "uuid"] }
+thiserror = { workspace = true }
+time = { workspace = true }
+uuid = { workspace = true }
+
+# internal
+pplx-space-accounts = { workspace = true, features = ["sqlx"] }
+pplx-space-postgres-pool = { workspace = true }
+pplx-space-sandbox-model = { workspace = true, features = ["sqlx"] }
+pplx-space-sql-locator = { workspace = true }

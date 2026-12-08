@@ -31,8 +31,7 @@
 # as this bring-up's is ever signalled.
 #
 # Public entry points: `bootstrap_kind_stack`, `kind_stack_prepare_cluster`,
-# `kind_stack_recheck_for_scenario` for each scenario of a suite whose runner
-# already bootstrapped, plus `kind_stack_sweep_stale_node_tombstones` and
+# plus `kind_stack_sweep_stale_node_tombstones` and
 # `kind_stack_psql` for suites that have to repeat a bring-up step in their own
 # setup or cleanup.
 #
@@ -54,6 +53,11 @@
 #   SPACE_KIND_RUST_BUILD — test-hooks (default) or release
 #                       (infra/space/kind/lib/rust-build.sh); compared and
 #                       switched like the storage credentials mode
+#   SPACE_KIND_SUBSTRATE — kubernetes (default) or direct
+#                       (infra/space/kind/lib/substrate.sh); an existing
+#                       cluster running the other one is refused, not
+#                       switched, under SKIP_BOOTSTRAP=1 too, and direct
+#                       needs SPACE_KIND_STORAGE_CREDENTIALS=static
 #   BOOTSTRAP_TIMEOUT — seconds each blocking wait may take: Tilt's start, the
 #                       API, the seed Job, each rollout and node publication
 #   SPACE_KIND_RUN_DIR — the run's output directory, where the bring-up writes
@@ -94,6 +98,8 @@
 source "$(dirname "${BASH_SOURCE[0]}")/../../../infra/space/kind/lib/storage-credentials.sh"
 # shellcheck source=../../../infra/space/kind/lib/rust-build.sh
 source "$(dirname "${BASH_SOURCE[0]}")/../../../infra/space/kind/lib/rust-build.sh"
+# shellcheck source=../../../infra/space/kind/lib/substrate.sh
+source "$(dirname "${BASH_SOURCE[0]}")/../../../infra/space/kind/lib/substrate.sh"
 # shellcheck source=../../../infra/space/kind/lib/port-forward-supervisors.sh
 source "$(dirname "${BASH_SOURCE[0]}")/../../../infra/space/kind/lib/port-forward-supervisors.sh"
 
@@ -688,6 +694,34 @@ bootstrap_kind_stack__wait_for_job() {
             echo "  ...waiting for the $name Job (timeout in $(( deadline - now ))s)"
             last_log_at=$now
         fi
+        # Each probe is one cheap read; the failure checks above pace
+        # themselves (BOOTSTRAP_TILT_FAILCHECK_INTERVAL), so a short poll
+        # notices completion sooner without checking them more often.
+        sleep 1
+    done
+}
+
+# The node-publication wait signs in as root@local, which only Tilt's
+# provision-local-console makes possible, and nothing else the bring-up waits
+# for depends on that step. Wait for it to succeed first, so its failure ends
+# the bring-up with its log instead of as a node-publication timeout.
+bootstrap_kind_stack__wait_for_console() {
+    local deadline=$(( $(date +%s) + BOOTSTRAP_TIMEOUT )) status now last_log_at
+    last_log_at=$(date +%s)
+    while :; do
+        status="$(bootstrap_kind_stack__tilt_update_statuses | awk '$1 == "provision-local-console" { print $2 }')"
+        [[ "$status" == ok ]] && return 0
+        bootstrap_kind_stack__die_on_failed_builds
+        bootstrap_kind_stack__die_on_failed_migration
+        now=$(date +%s)
+        if (( now >= deadline )); then
+            echo "ERROR: provision-local-console did not succeed within ${BOOTSTRAP_TIMEOUT}s (status: ${status:-unknown})" >&2
+            exit 1
+        fi
+        if (( now - last_log_at >= 30 )); then
+            echo "  ...waiting for provision-local-console (${status:-unknown}; timeout in $(( deadline - now ))s)"
+            last_log_at=$now
+        fi
         sleep 2
     done
 }
@@ -713,7 +747,8 @@ bootstrap_kind_stack__wait_for_api() {
             echo "  ...waiting for $API_URL/healthz (timeout in $(( deadline - now ))s)"
             last_log_at=$now
         fi
-        sleep 2
+        # As in __wait_for_job: the failure checks pace themselves.
+        sleep 1
     done
     return 1
 }
@@ -1121,24 +1156,6 @@ kind_stack_start_detached() {
     KIND_STACK_DETACH=1 bootstrap_kind_stack__bring_up
 }
 
-# For each scenario the typed suite runner (`python -m space_smoke run --all`)
-# launches after its own `bootstrap_kind_stack` passed against the same live
-# stack. It repeats what can change between two scenarios: another cluster
-# taking the API port, another bring-up switching the storage credentials
-# mode, and node tombstones a scenario left. It leaves out the prerequisite,
-# mount, node vendor copy and Postgres data checks, which only provisioning
-# the box or creating the cluster changes, and the image provenance and Rust
-# build checks, which only a Tilt build changes; scenarios restart and
-# reconfigure workloads but build no image. The runner uses this only when its own bootstrap's
-# provenance check passed (KIND_STACK_PROVENANCE_PASSED_FILE), not when a busy
-# Tilt skipped it.
-# Each check added to `bootstrap_kind_stack` belongs here or in that list.
-kind_stack_recheck_for_scenario() {
-    bootstrap_kind_stack__assert_port_owner
-    bootstrap_kind_stack__refuse_storage_mode_mismatch
-    kind_stack_sweep_stale_node_tombstones
-}
-
 bootstrap_kind_stack() {
     kind_stack_assert_smoke_prereqs
     kind_stack_assert_cluster_mounts
@@ -1156,28 +1173,56 @@ bootstrap_kind_stack() {
 # anonymous registry pull. The images are read from the charts' values; an
 # image neither the mirror nor its source gives is left to the kubelet, as
 # before. Never fails the bring-up.
-bootstrap_kind_stack__load_mirrored_chart_images() {
-    [[ -n "${SPACE_CI_IMAGE_MIRROR:-}" ]] || return 0
-    local chart image images=() present=() nodes="" attempt
+#
+# The pulls need no cluster, so the bring-up starts them before `kind create`
+# and they overlap it; one at a time after it they took 16-17 s of a CI
+# shard's preparation. Each image is pulled at once; with GHCR_TOKEN set, the
+# first logs in alone, so no two `docker login`s write the Docker config at once.
+bootstrap_kind_stack__chart_images() {
+    local chart
     # Each chart's top-level `image:` block, plus the object store's
     # `bucketInitImage:` (its bucket-init Job runs the aws CLI image).
     # metrics-server is pinned to the infra node for the same reason.
     for chart in space-postgres space-redis-local space-object-store space-metrics-server; do
-        while IFS= read -r image; do
-            [[ -n "$image" ]] && images+=("$image")
-        done < <(awk '
+        awk '
             function emit() { if (in_image && repository != "" && tag != "") print repository ":" tag }
             /^(image|bucketInitImage):/ { emit(); in_image = 1; repository = ""; tag = ""; next }
             /^[^ ]/ { emit(); in_image = 0 }
             in_image && $1 == "repository:" { repository = $2 }
             in_image && $1 == "tag:" { gsub(/"/, "", $2); tag = $2 }
             END { emit() }' \
-            "$REPO_ROOT/infra/space/kind/charts/$chart/values.yaml")
+            "$REPO_ROOT/infra/space/kind/charts/$chart/values.yaml"
     done
-    bash "$REPO_ROOT/ci/scripts/mirror-images.sh" pull "${images[@]}"
+}
+
+bootstrap_kind_stack__pull_mirrored_chart_images() {
+    local image images=() dir i=0 pids=()
+    mapfile -t images < <(bootstrap_kind_stack__chart_images)
+    (( ${#images[@]} > 0 )) || return 0
+    if [[ -n "${GHCR_TOKEN:-}" ]]; then
+        bash "$REPO_ROOT/ci/scripts/mirror-images.sh" pull "${images[0]}" || true
+        images=("${images[@]:1}")
+    fi
+    dir="$(mktemp -d "${TMPDIR:-/tmp}/kind-chart-pulls.XXXXXX")"
     for image in "${images[@]}"; do
-        docker image inspect "$image" >/dev/null 2>&1 && present+=("$image")
+        env -u GHCR_TOKEN bash "$REPO_ROOT/ci/scripts/mirror-images.sh" pull "$image" >"$dir/$i" 2>&1 &
+        pids+=("$!")
+        i=$((i + 1))
     done
+    # In queue order, so the log reads as one pull after another.
+    for i in "${!pids[@]}"; do
+        wait "${pids[$i]}" || true
+        cat "$dir/$i"
+    done
+    rm -rf "$dir"
+}
+
+bootstrap_kind_stack__load_mirrored_chart_images() {
+    [[ -n "${SPACE_CI_IMAGE_MIRROR:-}" ]] || return 0
+    local image present=() nodes="" attempt
+    while IFS= read -r image; do
+        docker image inspect "$image" >/dev/null 2>&1 && present+=("$image")
+    done < <(bootstrap_kind_stack__chart_images)
     # kind labels each node as its kubelet registers.
     for ((attempt = 1; attempt <= 30 && ${#present[@]} > 0; attempt++)); do
         nodes="$(kubectl --context "kind-$KIND_CLUSTER" get nodes -l space.pplx.net/node-pool=infra \
@@ -1194,17 +1239,69 @@ bootstrap_kind_stack__load_mirrored_chart_images() {
     fi
 }
 
+# With `kind_stack_prepare_cluster --defer-chart-images`, a cluster the
+# preparation creates loads the charts' images in the background, and the
+# caller runs other cluster setup beside the load (prepare-cluster.sh
+# --observability) before it waits for it with kind_stack_finish_chart_images,
+# which prints its output.
+KIND_STACK_CHART_IMAGES_PID=""
+KIND_STACK_CHART_IMAGES_LOG=""
+kind_stack_finish_chart_images() {
+    [[ -n "$KIND_STACK_CHART_IMAGES_PID" ]] || return 0
+    wait "$KIND_STACK_CHART_IMAGES_PID" || true
+    cat "$KIND_STACK_CHART_IMAGES_LOG"
+    rm -f "$KIND_STACK_CHART_IMAGES_LOG"
+    KIND_STACK_CHART_IMAGES_PID=""
+    KIND_STACK_CHART_IMAGES_LOG=""
+}
+
 # Prepare the same cluster as the full bootstrap, without starting Tilt or
 # requiring Rust artifacts. CI can do this while its producer compiles.
-kind_stack_prepare_cluster() {
+kind_stack_prepare_cluster() { # [--defer-chart-images]
+    # As the Tiltfile refuses it, before a cluster is created for it.
+    kind_stack_assert_substrate_request
     kind_stack_assert_smoke_prereqs
     kind_stack_assert_cluster_mounts
     kind_stack_assert_postgres_data
     bootstrap_kind_stack__assert_port_owner
-    bootstrap_kind_stack__prepare_cluster
+    bootstrap_kind_stack__prepare_cluster "$@"
 }
 
-bootstrap_kind_stack__prepare_cluster() {
+# Every Kind node's systemd, containerd, kubelet, kube-proxy and Alloy, plus
+# host Tilt, allocate inotify and async-I/O capacity from root's host pools.
+# Runners that leave fs.inotify.max_user_instances at the kernel default (128)
+# exhaust it across a six-node cluster during bring-up. Raise only upward,
+# matching kind_bench_raise_limits, and stay a no-op on non-Linux or sudo-less
+# hosts.
+bootstrap_kind_stack__raise_host_limits() {
+    [[ "$(uname -s)" == Linux ]] || return 0
+    command -v sysctl >/dev/null 2>&1 || return 0
+    local entry key want have
+    local -a prefix=()
+    if (( EUID != 0 )); then
+        command -v sudo >/dev/null 2>&1 || return 0
+        sudo -n true >/dev/null 2>&1 || return 0
+        prefix=(sudo -n)
+    fi
+    for entry in \
+        "fs.inotify.max_user_instances=8192" \
+        "fs.inotify.max_user_watches=1048576" \
+        "fs.aio-max-nr=1048576"
+    do
+        key="${entry%%=*}"
+        want="${entry#*=}"
+        if ! have="$(sysctl -n "$key" 2>/dev/null)" || [[ ! "$have" =~ ^[0-9]+$ ]]; then
+            continue
+        fi
+        if (( have < want )); then
+            if ! "${prefix[@]}" sysctl -qw "$key=$want" 2>/dev/null; then
+                echo "[bootstrap] WARNING: could not raise $key to $want (have $have)" >&2
+            fi
+        fi
+    done
+}
+
+bootstrap_kind_stack__prepare_cluster() { # [--defer-chart-images]
     # `kind create` reads static YAML, so the host paths it bind-mounts are
     # resolved and stamped in here — including staging the vendor tree, because
     # `kind_prepare_host_mounts` refuses a missing one and this bring-up is
@@ -1245,6 +1342,7 @@ bootstrap_kind_stack__prepare_cluster() {
         # preflight has to check the mounts of the file `kind create` is about
         # to read, or it verifies one config and builds another.
         kind_prepare_host_mounts "$kind_stack_config"
+        bootstrap_kind_stack__raise_host_limits
         # The SPACE Kind node image the config names for sandbox workers and
         # builders: local, else GHCR, else a local build. Tested like the
         # create below, so the rendered config never leaks.
@@ -1252,21 +1350,36 @@ bootstrap_kind_stack__prepare_cluster() {
             rm -f "$kind_stack_config"
             return 1
         fi
+        # The charts' images, pulled while the nodes are seeded and created.
+        local kind_stack_pulls="" kind_stack_pull_pid=""
+        if [[ -n "${SPACE_CI_IMAGE_MIRROR:-}" ]]; then
+            kind_stack_pulls="$(mktemp "${TMPDIR:-/tmp}/kind-chart-pulls.XXXXXX")"
+            bootstrap_kind_stack__pull_mirrored_chart_images >"$kind_stack_pulls" 2>&1 &
+            kind_stack_pull_pid=$!
+        fi
         # The add-on images each node image preloads, into the empty
         # containerd directories the config mounts over them. Never fails.
         bash "$REPO_ROOT/infra/space/kind/scripts/seed-node-containerd.sh" "$kind_stack_config"
         echo "[bootstrap] kind cluster '$KIND_CLUSTER' not found; creating from $kind_stack_config"
-        # Tested in the `if`, not followed by `$?`: a caller running under
-        # `set -e` would exit on the failure before the cleanup and the
-        # rendered config would leak.
-        if kind create cluster --name "$KIND_CLUSTER" \
-            --config "$kind_stack_config"; then
-            rm -f "$kind_stack_config"
-            bootstrap_kind_stack__load_mirrored_chart_images
+        # Its status is taken with `||`, not read from `$?` after it: a caller
+        # running under `set -e` would exit on the failure before the cleanup
+        # and the rendered config would leak.
+        local kind_stack_create_rc=0
+        kind create cluster --name "$KIND_CLUSTER" \
+            --config "$kind_stack_config" || kind_stack_create_rc=$?
+        rm -f "$kind_stack_config"
+        if [[ -n "$kind_stack_pull_pid" ]]; then
+            wait "$kind_stack_pull_pid" || true
+            cat "$kind_stack_pulls"
+            rm -f "$kind_stack_pulls"
+        fi
+        (( kind_stack_create_rc == 0 )) || return "$kind_stack_create_rc"
+        if [[ "${1:-}" == --defer-chart-images ]]; then
+            KIND_STACK_CHART_IMAGES_LOG="$(mktemp "${TMPDIR:-/tmp}/kind-chart-loads.XXXXXX")"
+            bootstrap_kind_stack__load_mirrored_chart_images >"$KIND_STACK_CHART_IMAGES_LOG" 2>&1 &
+            KIND_STACK_CHART_IMAGES_PID=$!
         else
-            local kind_stack_create_rc=$?
-            rm -f "$kind_stack_config"
-            return "$kind_stack_create_rc"
+            bootstrap_kind_stack__load_mirrored_chart_images
         fi
     else
         rm -f "$kind_stack_config"
@@ -1274,6 +1387,7 @@ bootstrap_kind_stack__prepare_cluster() {
         # Mount drift was already checked by kind_stack_assert_cluster_mounts,
         # which runs in every mode rather than only this one.
         kind_stack_assert_existing_cluster
+        bootstrap_kind_stack__raise_host_limits
     fi
 }
 
@@ -1315,6 +1429,21 @@ kind_stack_assert_existing_cluster() {
     # recreated before the per-service node DaemonSets land beside it.
     bash "$REPO_ROOT/infra/space/kind/scripts/check-node-layout.sh" \
         "$KIND_CLUSTER" || exit 1
+    # Its database holds one substrate's node and sandbox rows.
+    space_kind_check_substrate "$KIND_CLUSTER" || exit 1
+}
+
+# Refuses a SPACE_KIND_SUBSTRATE the Tiltfile would refuse: an invalid one,
+# or `direct` without static storage credentials, which the Tiltfile reaches
+# only once the cluster exists. Reads nothing from the cluster.
+kind_stack_assert_substrate_request() {
+    local substrate storage
+    substrate="$(space_kind_substrate)" || exit 1
+    [[ "$substrate" == direct ]] || return 0
+    storage="$(space_kind_storage_credentials)" || exit 1
+    [[ "$storage" == static ]] && return 0
+    echo "ERROR: SPACE_KIND_SUBSTRATE=direct needs SPACE_KIND_STORAGE_CREDENTIALS=static; see \"Direct substrate lane\" in infra/space/kind/README.md" >&2
+    exit 1
 }
 
 # Prints the storage credentials mode the cluster runs when it differs from
@@ -1588,6 +1717,11 @@ bootstrap_kind_stack__bring_up() {
     # one would test what was not asked for.
     local deployed_mode gc_wiring deployed_build
     deployed_build="$(bootstrap_kind_stack__rust_build_mismatch)" || exit 1
+    # Unlike the modes above, a cluster's substrate is never switched: its
+    # database holds that substrate's node and sandbox rows. Before
+    # prepare_cluster, so a request the Tiltfile refuses creates no cluster.
+    kind_stack_assert_substrate_request
+    space_kind_check_substrate "$KIND_CLUSTER" || exit 1
     if [[ "${SKIP_BOOTSTRAP:-0}" == "1" ]]; then
         if [[ -n "$deployed_build" ]]; then
             echo "ERROR: kind cluster $KIND_CLUSTER runs the $deployed_build Rust build (read from its Rust" >&2
@@ -1740,7 +1874,8 @@ bootstrap_kind_stack__bring_up() {
         fi
         bootstrap_kind_stack__die_on_failed_builds
         bootstrap_kind_stack__die_on_failed_migration
-        sleep 3
+        # As in __wait_for_job: the failure checks pace themselves.
+        sleep 1
     done
     # Never fall through: an expired existence loop is its own diagnosis, and
     # letting it reach the completion wait is what produced the wrong one.
@@ -1771,6 +1906,8 @@ bootstrap_kind_stack__bring_up() {
 
     # Ready pods are not a registered node: each node's node-ctl publishes it
     # through ClusterApi, and only then does the API schedule onto it.
+    echo "[bootstrap] waiting for provision-local-console, which the node wait signs in through"
+    bootstrap_kind_stack__wait_for_console
     echo "[bootstrap] waiting for every SPACE node to be published and ready"
     bootstrap_kind_stack__wait_node_publication
 
@@ -1833,7 +1970,7 @@ bootstrap_kind_stack__bring_up() {
             if curl -sf -m 2 "$DATA_PLANE_URL/healthz" >/dev/null 2>&1; then
                 return 0
             fi
-            sleep 2
+            sleep 1
         done
         echo "ERROR: data plane did not become reachable within ${BOOTSTRAP_TIMEOUT}s" >&2
         exit 1

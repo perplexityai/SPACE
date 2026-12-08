@@ -96,6 +96,21 @@ if config.tilt_subcommand != "down":
 # hook into the charts. See "Release-build lane" in infra/space/kind/README.md.
 RUST_BUILD = str(local(["bash", "infra/space/kind/lib/rust-build.sh"], quiet = True)).strip()
 watch_file("infra/space/kind/lib/rust-build.sh")
+# Which substrate the control plane runs: kubernetes (the default) or direct,
+# the DirectSubstrate over nodes registered through the admin node registry.
+# A cluster keeps the substrate it was created with; refuse the other one
+# before applying a chart. See "Direct substrate lane" in
+# infra/space/kind/README.md.
+SUBSTRATE = str(local(["bash", "infra/space/kind/lib/substrate.sh"], quiet = True)).strip()
+watch_file("infra/space/kind/lib/substrate.sh")
+local(["bash", "infra/space/kind/lib/substrate.sh", "check", KIND_CLUSTER], quiet = True)
+DIRECT = SUBSTRATE == "direct"
+# The exchange mode's credential-manager authority admits a node service by its
+# pod's Kubernetes node registration (`node_k8s`; check_node_registration in
+# crates/l40_api/credmgr/server/src/k8s_identity.rs), which a Direct node
+# does not have, so every template pull would be refused.
+if DIRECT and STORAGE_CREDENTIALS != "static":
+    fail("SPACE_KIND_SUBSTRATE=direct needs SPACE_KIND_STORAGE_CREDENTIALS=static; see \"Direct substrate lane\" in infra/space/kind/README.md")
 CHART_SET = TELEMETRY_SET + [
     "storageCredentials=" + STORAGE_CREDENTIALS,
     "storageExchange.secretChecksum=" + STS_BRIDGE_SECRET_CHECKSUM,
@@ -139,6 +154,8 @@ if TELEMETRY_MODE == "otel":
         ("grafana", "space-grafana", "13000:3000", "grafana"),
     ]:
         if signal in ["metrics", "traces"] and signal not in TELEMETRY_CONFIG["local_signals"]:
+            continue
+        if signal == "grafana" and TELEMETRY_CONFIG["observability_layout"] == "ci":
             continue
         # Reuse-only mode requires logs and implicit receivers, not Grafana.
         if signal == "grafana" and not TELEMETRY_CONFIG["install_observability"]:
@@ -193,6 +210,7 @@ RUST_ARTIFACT_DEPS = ["Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo
                       "docker/Dockerfile.rust-build-kind",
                       "docker/Dockerfile.rust-artifacts-host",
                       "infra/space/kind/scripts/build-rust-artifacts.sh",
+                      "infra/space/kind/scripts/test-hook-features.sh",
                       "infra/space/kind/lib/rust-build.sh",
                       "scripts/build-runtime-supervisor.sh",
                       "infra/space/identity/node-identities.sh",
@@ -235,13 +253,17 @@ def pull_base_images(*dockerfiles):
 # change on every build, unchanged content or not, and the workload would roll.
 BUILD_INPUTS_SNAPSHOT = 'SPACE_BUILD_INPUTS="$(python3 infra/space/kind/scripts/image-provenance.py snapshot)"'
 
+def runtime_image_build(image):
+    return ("bash infra/space/kind/scripts/runtime-image-cache.sh build {} " +
+            "--provenance=false --sbom=false").format(image)
+
 def image_build(image, revision_label = False):
     return ("python3 infra/space/kind/scripts/image-provenance.py build --cluster {cluster} --image {image} " +
             '--since "$SPACE_BUILD_INPUTS"{label} -- ' +
-            "bash infra/space/kind/scripts/runtime-image-cache.sh build {image} " +
-            "--provenance=false --sbom=false").format(
+            "{build}").format(
                 cluster = KIND_CLUSTER,
                 image = image,
+                build = runtime_image_build(image),
                 label = " --revision-label" if revision_label else "",
             )
 
@@ -327,7 +349,7 @@ space_image(
         # multi-platform manifest list, which `kind load docker-image` cannot
         # ingest ("content digest ... not found").
         (image_build("space-worker") + " -t $SPACE_BUILD_REF " +
-         "--build-arg SPACE_RUST_BUILD_IMAGE={} --build-arg SPACE_GIT_SHA .").format(
+         "--build-arg SPACE_RUST_BUILD_IMAGE={} --build-arg SPACE_GIT_SHA --build-arg SPACE_BUILD_TIME .").format(
             RUST_ARTIFACT_IMAGE),
     ]),
     deps = RUST_ARTIFACT_DEPS + [
@@ -349,25 +371,42 @@ space_image(
 # unchanged, so watch-mode rebuilds are cheap unless spaced changed. One
 # directory for both steps, resolved once: build-seed.sh writes
 # SPACE_SEED_OUTPUT_DIR (default below), and the image is built from what it
-# wrote.
+# wrote. The seed-artifacts resource below runs the same SEED_BUILD, with the
+# same resolution, earlier. The docker build reads that directory under
+# build-seed.sh's lock (--read-lock). A seed build either finishes before the
+# image build reads the directory, and the image gets its output, or waits
+# until the image is built. None rewrites the directory while the image build
+# reads it.
+SEED_BUILD = " && ".join([
+    'seed_dir="${SPACE_SEED_OUTPUT_DIR:-$HOME/.space-devbox/kind/seed/build}"',
+    'SPACE_SEED_OUTPUT_DIR="$seed_dir" SPACE_RUST_BUILD_IMAGE={} bash infra/space/kind/scripts/build-seed.sh'.format(
+        RUST_ARTIFACT_IMAGE),
+])
+SEED_DEPS = RUST_ARTIFACT_DEPS + [
+    "templates/firecracker/seed",
+    "templates/firecracker/recipes/seed.toml",
+    "infra/space/kind/scripts/build-seed.sh",
+]
+SEED_IMAGE_DEPS = SEED_DEPS + [
+    "docker/Dockerfile.seed-publish",
+    "infra/space/kind/scripts/seed-publish-entry.sh",
+    "scripts/lib/manifest_execution_to_proto.py",
+]
+
+def seed_image_build(command):
+    return ('SPACE_SEED_OUTPUT_DIR="$seed_dir" bash infra/space/kind/scripts/build-seed.sh --read-lock -- ' +
+            command + ' --build-context seed="$seed_dir" .')
+
 space_image(
     ref = "space-seed-publish:local",
     command = " && ".join([
         BUILD_INPUTS_SNAPSHOT,
         pull_base_images("docker/Dockerfile.seed-publish"),
         RUST_ARTIFACT_BUILD,
-        'seed_dir="${SPACE_SEED_OUTPUT_DIR:-$HOME/.space-devbox/kind/seed/build}"',
-        'SPACE_SEED_OUTPUT_DIR="$seed_dir" SPACE_RUST_BUILD_IMAGE={} bash infra/space/kind/scripts/build-seed.sh'.format(
-            RUST_ARTIFACT_IMAGE),
-        (image_build("space-seed-publish", revision_label = True) + " -t $SPACE_BUILD_REF " +
-         '--build-context seed="$seed_dir" .'),
+        SEED_BUILD,
+        seed_image_build(image_build("space-seed-publish", revision_label = True) + " -t $SPACE_BUILD_REF"),
     ]),
-    deps = RUST_ARTIFACT_DEPS + [
-            "templates/firecracker/seed",
-            "templates/firecracker/recipes/seed.toml",
-            "docker/Dockerfile.seed-publish",
-            "infra/space/kind/scripts/build-seed.sh",
-            "infra/space/kind/scripts/seed-publish-entry.sh"],
+    deps = SEED_IMAGE_DEPS,
 )
 
 # Kind-only: the STS bridge fixture the credential-manager authority's storage
@@ -480,7 +519,9 @@ deploy_yaml("infra/space/kind/manifests/runtimeclass.yaml")
 # sandbox pod carries (the chart cites the code behind each rule). The API
 # waits for them, so no sandbox pod runs before its namespace is confined.
 # internal-rpc-tls applies the Namespace manifest first.
-deploy_yaml(helm("infra/space/kind/charts/space-sandbox-network-policy", name = "space", namespace = NAMESPACE))
+# values-kind.yaml admits Kind's data plane, which serves Native files.
+deploy_yaml(helm("infra/space/kind/charts/space-sandbox-network-policy", name = "space", namespace = NAMESPACE,
+                 values = ["infra/space/kind/charts/space-sandbox-network-policy/values-kind.yaml"]))
 k8s_resource(
     new_name = "space-sandbox-network-policy",
     objects = [
@@ -565,6 +606,10 @@ local_resource(
         TELEMETRY_MODE,
     ),
     deps = [TELEMETRY_SCRIPT, "infra/space/kind/scripts/install-shim.sh"] + ([OBSERVABILITY_CONFIG] if OBSERVABILITY_CONFIG else []),
+    # Parallel: as a serial resource it held every other resource for its
+    # 19 s (2026-11-03 Kind CI timelines). Only the first sandbox create needs
+    # it, which space-api's dependency on it still orders.
+    allow_parallel = True,
     labels = ["bootstrap"],
 )
 
@@ -577,10 +622,15 @@ local_resource(
 # cache that never comes. Every node-service release depends on it. It also
 # refuses nodes whose vendor tree, copied from the host tree on their first boot
 # and kept since, no longer matches that tree (check-node-vendor.sh).
+# allow_parallel: the check only reads the node containers, and Tilt runs a
+# serial local resource only while nothing else is building. Serial, it waited
+# out the first image builds, about 45 s, and held up the node services' image
+# build and the seed with it.
 local_resource(
     "check-kind-node-image",
     cmd = ("SPACE_KIND_CLUSTER={0} bash infra/space/kind/scripts/check-kind-node-image.sh && " +
            "SPACE_KIND_CLUSTER={0} bash infra/space/kind/scripts/check-node-vendor.sh").format(KIND_CLUSTER),
+    allow_parallel = True,
     deps = ["infra/space/kind/scripts/check-kind-node-image.sh",
             "infra/space/kind/scripts/check-node-vendor.sh",
             "infra/space/kind/scripts/kind-node-image.sh", "infra/space/kind/node",
@@ -596,9 +646,10 @@ local_resource(
 # find its lock held and wait, or find the build up to date. allow_parallel is
 # required: Tilt runs nothing else beside a serial local resource, and this one
 # runs for minutes. It waits for the serial bootstrap resources because Tilt
-# holds those while anything else is building.
+# holds those while anything else is building; install-space-shim runs in
+# parallel, so it is not one of them.
 RUST_ARTIFACTS_AFTER = ["label-kind-workers", "label-kind-infra", "sandbox-ssh-secret",
-                        "internal-rpc-tls", "check-kind-node-image", "install-space-shim"]
+                        "internal-rpc-tls", "check-kind-node-image"]
 local_resource(
     "rust-artifacts",
     cmd = RUST_ARTIFACT_BUILD,
@@ -608,10 +659,37 @@ local_resource(
     labels = ["build"],
 )
 
+# The seed's rootfs, built as soon as the guest binaries it bakes in are,
+# alongside the space-api deploy chain, for the same reason: the seed-publish
+# image build is held until space-internal-api is ready, which kept the
+# privileged rootfs build (about a minute cold) off until then. The
+# custom_build still runs build-seed.sh first, so its image is never built
+# from seed output older than its inputs: after waiting on the script's lock
+# when this resource holds it, it finds the seed up to date or rebuilds it,
+# and then builds the image from the directory while holding the lock shared.
+# Only the publish Job needs space-internal-api; its resource keeps that gate.
+# Export the publisher image, including compressed layers, locally while the
+# control plane starts. This tag is never loaded into
+# Kind or deployed; the custom_build checks the current inputs, certifies its
+# own final image, and reuses unchanged layers from the local build cache.
+local_resource(
+    "seed-artifacts",
+    cmd = " && ".join([
+        RUST_ARTIFACT_BUILD,
+        SEED_BUILD,
+        pull_base_images("docker/Dockerfile.seed-publish"),
+        seed_image_build(runtime_image_build("space-seed-publish") + " -t space-seed-publish:prewarm"),
+    ]),
+    deps = SEED_IMAGE_DEPS,
+    allow_parallel = True,
+    resource_deps = ["rust-artifacts"],
+    labels = ["build"],
+)
+
 # ── Helm releases (in dependency order) ───────────────────────────────────
 
-def helm_release(name, chart, values = []):
-    return helm(chart, name = name, namespace = NAMESPACE, values = values, set = CHART_SET)
+def helm_release(name, chart, values = [], set = []):
+    return helm(chart, name = name, namespace = NAMESPACE, values = values, set = CHART_SET + set)
 
 # A fresh render on every evaluation, so a backend transition never reuses the
 # other backend's values. Fake mode never consumes SaaS credentials; SaaS uses
@@ -655,7 +733,8 @@ SPACE_API_DEPS = ["space-postgres", "label-kind-workers", "label-kind-infra",
 # values-kind.yaml carries the bench's non-test-hook overrides, which the
 # caller-provided-cluster chart must not inherit.
 deploy_yaml(helm_release("space", "infra/space/kind/charts/space-api-local",
-                         values = ["infra/space/kind/charts/space-api-local/values-kind.yaml"]))
+                         values = ["infra/space/kind/charts/space-api-local/values-kind.yaml"],
+                         set = ["substrate=" + SUBSTRATE]))
 k8s_resource(
     "space-api",
     labels = ["control-plane"],
@@ -686,18 +765,23 @@ k8s_resource(
 )
 
 # The Kind user stays locked in shared migrations. Provision only after the
-# API pod finishes migrations.
+# API pod finishes migrations. It only waits for the API's rollout and execs
+# into its pod, so allow_parallel lets it run while images still build rather
+# than when Tilt has nothing else in progress.
 local_resource(
     "provision-local-console",
     cmd = "SPACE_KIND_CLUSTER={} bash infra/space/kind/scripts/provision-local-console.sh".format(KIND_CLUSTER),
     deps = ["infra/space/kind/scripts/provision-local-console.sh"],
+    allow_parallel = True,
     labels = ["bootstrap"],
     resource_deps = ["space-api"],
 )
 
 # Internal (cluster) API — node-ctl publishes node state here (this is node
 # registration), template-manager resolves releases, and the seed publish
-# registers the seed release against it.
+# registers the seed release against it. It does not wait for the console
+# login: nothing it runs, and none of its callers (the seed publish Job
+# presents a projected ServiceAccount token), signs in as root@local.
 deploy_yaml(helm(
     "infra/space/kind/charts/space-internal-api-local",
     name = "space",
@@ -707,7 +791,7 @@ deploy_yaml(helm(
 k8s_resource(
     "space-internal-api",
     labels = ["control-plane"],
-    resource_deps = ["space-api", "provision-local-console", "label-kind-infra"],
+    resource_deps = ["space-api", "label-kind-infra"],
 )
 
 # Control-plane credential-manager authority: owns the credential tables and
@@ -772,7 +856,11 @@ k8s_resource(
 
 # The cluster-controller materializes per-sandbox pods under the
 # KubernetesSubstrate and hosts the cluster-singleton reconcilers.
-deploy_yaml(helm_release("space", "infra/space/kind/charts/space-cluster-controller-local"))
+# values-kind.yaml carries the bench's shorter reconciler ticks, which the
+# caller-provided-cluster chart must not inherit.
+deploy_yaml(helm_release("space", "infra/space/kind/charts/space-cluster-controller-local",
+                         values = ["infra/space/kind/charts/space-cluster-controller-local/values-kind.yaml"],
+                         set = ["substrate=" + SUBSTRATE]))
 k8s_resource(
     "space-cluster-controller",
     labels = ["control-plane"],
@@ -853,8 +941,9 @@ k8s_resource(
 # here orders them; they wait only for the node layer and the bootstrap
 # resources their pods mount, and for label-kind-infra, so that the worker
 # image, which space-internal-api also runs on the infra node, is loaded
-# knowing which node that is. A chart's values-builder.yaml carries its
-# builder overrides.
+# knowing which node that is. A chart's values-kind.yaml carries its bench
+# overrides for both roles, which the caller-provided-cluster chart must not
+# inherit, and its values-builder.yaml, passed after it, its builder overrides.
 # SPACE_LOOP_DEVICE_TARGET sets the loop-device pool node-manager raises each
 # node to once it is up; the node image stages the library's floor of 64 before
 # that. Inherited from the environment so `SPACE_LOOP_DEVICE_TARGET=128 tilt up`
@@ -868,9 +957,11 @@ for line in NODE_RELEASES:
     release, role, service = line.split(" ")
     chart = "infra/space/kind/charts/space-{}-local".format(service)
     values = []
+    if os.path.exists(chart + "/values-kind.yaml"):
+        values.append(chart + "/values-kind.yaml")
     if role == "builder" and os.path.exists(chart + "/values-builder.yaml"):
-        values = [chart + "/values-builder.yaml"]
-    node_set = CHART_SET + ["node.role={}".format(role)]
+        values.append(chart + "/values-builder.yaml")
+    node_set = CHART_SET + ["node.role={}".format(role), "node.substrate=" + SUBSTRATE]
     if service == "node-manager" and LOOP_DEVICE_TARGET:
         node_set.append("loopDeviceTarget={}".format(LOOP_DEVICE_TARGET))
     deploy_yaml(helm(chart, name = release, namespace = NAMESPACE, values = values, set = node_set))
@@ -878,7 +969,35 @@ for line in NODE_RELEASES:
         "{}-{}".format(release, service),
         labels = ["node-" + role],
         resource_deps = ["check-kind-node-image", "label-kind-workers", "label-kind-infra",
-                         "sandbox-ssh-secret", "internal-rpc-tls"],
+                         "sandbox-ssh-secret", "internal-rpc-tls"] + (["seed-direct-node-ids"] if DIRECT else []),
+    )
+
+# The Direct substrate lane's node registration (register-direct-nodes.sh):
+# each node's UUID is seeded before its services start, since they report it,
+# and the node is registered through the admin API once the API and its
+# node-api serve. Kubernetes nodes are registered by the cluster controller's
+# node sync instead.
+if DIRECT:
+    local_resource(
+        "seed-direct-node-ids",
+        cmd = "SPACE_KIND_CLUSTER={} bash infra/space/kind/scripts/register-direct-nodes.sh seed-ids".format(KIND_CLUSTER),
+        deps = ["infra/space/kind/scripts/register-direct-nodes.sh"],
+        labels = ["bootstrap"],
+        resource_deps = ["check-kind-node-image", "label-kind-workers"],
+        # Tilt runs nothing else beside a serial local resource; this one only
+        # runs docker exec on the nodes.
+        allow_parallel = True,
+    )
+    local_resource(
+        "register-direct-nodes",
+        cmd = "SPACE_KIND_CLUSTER={} bash infra/space/kind/scripts/register-direct-nodes.sh register".format(KIND_CLUSTER),
+        deps = ["infra/space/kind/scripts/register-direct-nodes.sh"],
+        labels = ["bootstrap"],
+        resource_deps = ["space-api", "provision-local-console", "space-node-api", "space-builder-node-api"],
+        # Tilt runs nothing else beside a serial local resource, and this one's
+        # retries can last minutes; it only runs docker exec, a port-forward
+        # and curl.
+        allow_parallel = True,
     )
 
 # Kind-only operator shell on every sandbox worker and builder; the smoke

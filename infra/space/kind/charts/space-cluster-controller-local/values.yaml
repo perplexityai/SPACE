@@ -18,6 +18,23 @@ clusterId: "kind-local"
 clusterActivationAdmission:
   enabled: ""
 
+# SPACE_DRAIN_V2_ENABLED, which the controller checks against the node drain
+# its v2 loop runs in (the API admits v2 drains; see `drainV2` in
+# `charts/space-api-local/values.yaml`). Off, as in the binary: the
+# caller-provided-cluster chart (infra/space/cluster/chart) keeps this default
+# and refuses any other, and drain v2 stays off outside Kind until it is
+# ready to enable. The Kind bench turns it on in values-kind.yaml.
+drainV2:
+  enabled: "false"
+
+# SPACE_FIREWALL_RULES_CONTROLLER_ENABLED: the firewall rules rollout loop on
+# the elected replica. Empty renders no variable, which leaves it off; a
+# scenario that needs it sets it for its own run, with any timing overrides in
+# `reconcilers.<name>.env`. The caller-provided-cluster chart refuses it.
+# Quote the value.
+firewallRulesController:
+  enabled: ""
+
 # The activation limiter's store. The public-operation dispatcher
 # (`NativePublicOperationExecutor::new`) builds its limiter from
 # `ClusterSandboxAdmissionConfig::from_env`, which reads SPACE_REDIS_URL;
@@ -57,9 +74,14 @@ serviceAccount:
 # refreshes them at 80% of that.
 nodeApiTokenExpirationSeconds: 600
 
+# The substrate, as space-api-local's `substrate`: `kubernetes` or `direct`.
+# Both must name the same one.
+substrate: kubernetes
+
 # Same KubernetesSubstrate env block as the api-server. The cluster-controller
-# requires SPACE_K8S_CONTROL_PLANE=true to even start, and shares the same
-# substrate plumbing for orphan-sweep + warm-pool reconcilers.
+# builds the same substrate as the API (and starts on Direct too, without the
+# Kubernetes-only reconcilers), and shares the same substrate plumbing for
+# orphan-sweep + warm-pool reconcilers.
 k8s:
   # The API's sandbox namespace (space-api-local's k8s.sandboxNamespace).
   sandboxNamespace: sandboxes
@@ -109,7 +131,9 @@ snapshotRegion: us-east-1
 snapshotEndpoint: http://object-store:8333
 snapshotCredentialsSecretName: space-object-store
 
-# Per-reconciler env overrides. Empty defaults keep prod-equivalent intervals.
+# Per-reconciler env overrides. Empty defaults keep prod-equivalent intervals;
+# the Kind bring-up shortens some in values-kind.yaml, which the
+# caller-provided-cluster chart does not inherit.
 reconcilers:
   # publicOperationDispatcher claims `state=queued` rows in public_operations
   # and executes them — this is what materializes per-sandbox K8s pods when
@@ -118,26 +142,22 @@ reconcilers:
   # smoke deployments independent of that default; setting it to false leaves
   # CreateSandbox returning 202 with the operation `queued` forever. The tick,
   # claim limit and claim staleness are test hooks
-  # (crates/libs/cluster/controller/server/src/public_operation_dispatcher.rs)
+  # (crates/l40_api/cluster/controller/server/src/public_operation_dispatcher.rs)
   # left at their release values, so Kind picks up queued operations on the
   # deployed 25 ms tick. Execution concurrency is a deployment setting.
   publicOperationDispatcher:
     env:
       SPACE_PUBLIC_OPERATION_DISPATCHER_ENABLED: "true"
       SPACE_PUBLIC_OPERATION_DISPATCHER_EXECUTION_CONCURRENCY: "16"
-  # Both repairs ship on and live, with no dry-run mode, and deployments run
-  # them so. Each moves a sandbox row back to `suspended` only when no
+  # The repair ships on and live, with no dry-run mode, and deployments run
+  # it so. It moves a failed sandbox row back to `suspended` only when no
   # execution or pod is left and a restorable snapshot is ready, after a
-  # minimum age: 180 s for failed rows (MIN_AGE_SECS,
-  # crates/libs/cluster/controller/server/src/failed_restorable_repair/mod.rs),
-  # 300 s for started ones (DEFAULT_MIN_AGE_SECS, started_sandbox_repair/mod.rs).
+  # minimum age of 180 s (MIN_AGE_SECS,
+  # crates/l40_api/cluster/controller/server/src/failed_restorable_repair/mod.rs).
   # Rendered explicitly so the chart says what runs.
   failedRestorableRepair:
     env:
       SPACE_FAILED_RESTORABLE_REPAIR_ENABLED: "true"
-  startedSandboxRepair:
-    env:
-      SPACE_STARTED_SANDBOX_REPAIR_ENABLED: "true"
   orphanedSandboxes:
     env: {}
   warmPool:
@@ -176,7 +196,7 @@ reconcilers:
       SPACE_KUBE_NODE_SYNC_ENABLED: "true"
   # Transient-lifecycle sweeper: cluster-wide backstop for sandbox rows
   # wedged in a transient lifecycle (ReconcilerConfig::from_env,
-  # crates/libs/cluster/controller/server/src/transient_lifecycle_sweeper/mod.rs).
+  # crates/l40_api/cluster/controller/server/src/transient_lifecycle_sweeper/mod.rs).
   # The binary ships it off; deployments run it on with minutes-scale ages,
   # and so does Kind:
   # - `restoring` rows are failed after 600 s, the binary's default age, sized
@@ -191,6 +211,9 @@ reconcilers:
   #   them.
   # - Failed-sandbox cleanup (retrying the teardown of `failed` rows that
   #   still hold an active execution) ships on; rendered explicitly.
+  # - The command-ready-pending phase (heal or reap a `started` row whose
+  #   create returned before its guest answered) ships off, and its switch
+  #   (`..._COMMAND_READY_PENDING_ENABLED`) is unset here, so it stays off.
   # At these ages a row a scenario legitimately holds mid-transition is never
   # old enough to sweep; one that is swept was stuck past what a deployment
   # tolerates.
@@ -212,7 +235,7 @@ reconcilers:
       SPACE_STUCK_SNAPSHOT_REAPER_ENABLED: "true"
   # The minimum age (SPACE_SNAPSHOT_RETENTION_SWEEPER_MIN_AGE_SECS) is a test
   # hook left at its release value, which equals the API's fork-retention grace
-  # (crates/libs/common/core/src/types/snapshot.rs). The retention scenarios
+  # (crates/l20_domain/snapshot/model/src/lib.rs). The retention scenarios
   # shorten it for their own run and restore it afterwards.
   snapshotRetentionSweeper:
     env:
@@ -260,11 +283,17 @@ reconcilers:
       SPACE_GONE_NODE_QUEUE_GC_ENABLED: "true"
       SPACE_GONE_NODE_QUEUE_GC_DRY_RUN: "true"
 
+# Controller test hooks (`EnvConfig::test_*` readers, which release binaries
+# ignore), rendered only for the `test-hooks` Rust build (`rustBuild`,
+# infra/space/kind/lib/rust-build.sh); the release lane renders none. Empty
+# here; the Kind bring-up sets them in values-kind.yaml.
+testHookEnv: {}
+
 # EC2 for the reconcile-queue GC's Ec2Detector, and for every other EC2 client
 # in this process (all off on Kind): the Kind-only fake EC2 endpoint
 # (charts/space-kind-fake-ec2), reached through the SDK's service endpoint
 # setting AWS_ENDPOINT_URL_EC2 (configured_endpoint_url,
-# crates/libs/aws/client/src/query.rs), which no S3 client reads, unlike the
+# crates/l10_foundation/aws/client/src/query.rs), which no S3 client reads, unlike the
 # global AWS_ENDPOINT_URL. `fakeEndpoint.enabled` renders that setting, the
 # internal RPC CA trust (SSL_CERT_DIR) and the pod's loopback alias for the
 # public EC2 name together: on for Kind, where a bench must not call AWS; the

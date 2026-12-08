@@ -1,0 +1,544 @@
+//! Bounds cluster-wide observed-state projection tables.
+//!
+//! Node-published observed state is an operational cache: it lets API/debug
+//! paths answer "what does the node currently report?" without calling every
+//! node. It is not the durable recovery source for suspended sandboxes. Durable
+//! restore comes from `sandboxes`, `snapshots`, `snapshot_storage_locations`,
+//! and the backing object store.
+//!
+//! The projection tables are also high-churn: nodes publish full snapshots
+//! repeatedly. This reconciler bounds their cardinality by deleting cold cache
+//! rows whose source-of-truth row is either gone or old enough that local-node
+//! observation is no longer part of the wake contract.
+
+use pplx_space_accounts::NodeId;
+
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use pplx_space_durations::PositiveDuration;
+use pplx_space_postgres_pool::{Db, DbError};
+use pplx_space_sandbox_teardown::observed_gc;
+use pplx_space_sandbox_teardown::observed_status::{self, ObservedStatusKey};
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+use crate::env_config;
+
+pub(crate) const DEFAULT_TICK: Duration = Duration::from_secs(300);
+pub(crate) const DEFAULT_STALE_SUSPENDED_AGE_SECS: u64 = 7 * 24 * 60 * 60;
+pub(crate) const DEFAULT_ORPHAN_AGE_SECS: u64 = 24 * 60 * 60;
+pub(crate) const DEFAULT_MAX_PER_TICK: u32 = 5_000;
+/// Rows examined per windowed sweep query. Eligibility is mostly a per-row
+/// probe into another table (`sandboxes` by PK, or the facet existence
+/// checks), so an unwindowed pass costs one probe per candidate row per tick,
+/// even when it deletes nothing. Each windowed query examines at most this many
+/// rows of a primary-key range; as tables grow, query cost stays bounded while
+/// the lap time grows (as with warm-pool receipt backstop sweeps).
+pub(crate) const DEFAULT_SCAN_WINDOW: i64 = 10_000;
+/// Windows per table per tick. At these defaults the sweep examines up to
+/// 100k rows per five-minute tick; size the grace windows for the table's lap time.
+pub(crate) const DEFAULT_WINDOWS_PER_TICK: u32 = 10;
+
+#[derive(Debug, Clone)]
+pub struct ReconcilerConfig {
+    /// Master enable gate. Defaults on so projection tables remain bounded; the
+    /// env override is an operational kill switch.
+    pub enabled: bool,
+    pub tick: Duration,
+    /// Suspended sandboxes older than this lose their node-observed cache row.
+    /// The sandbox row, snapshots, and S3 data are untouched.
+    pub stale_suspended_age: PositiveDuration,
+    /// Observed rows whose source-of-truth row is gone are retained this long
+    /// for short-term debugging before being removed.
+    pub orphan_age: PositiveDuration,
+    /// Upper bound per candidate class in one tick.
+    pub max_per_tick: u32,
+    /// Rows examined per windowed sweep query; see [`DEFAULT_SCAN_WINDOW`].
+    pub scan_window: i64,
+    /// Windowed sweep queries per table per tick; see
+    /// [`DEFAULT_WINDOWS_PER_TICK`].
+    pub windows_per_tick: u32,
+}
+
+impl Default for ReconcilerConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            tick: DEFAULT_TICK,
+            stale_suspended_age: PositiveDuration::new_panic(Duration::from_secs(
+                DEFAULT_STALE_SUSPENDED_AGE_SECS,
+            )),
+            orphan_age: PositiveDuration::new_panic(Duration::from_secs(DEFAULT_ORPHAN_AGE_SECS)),
+            max_per_tick: DEFAULT_MAX_PER_TICK,
+            scan_window: DEFAULT_SCAN_WINDOW,
+            windows_per_tick: DEFAULT_WINDOWS_PER_TICK,
+        }
+    }
+}
+
+impl ReconcilerConfig {
+    pub fn from_env() -> Self {
+        let default = Self::default();
+        Self {
+            enabled: env_config::destructive_gate("SPACE_OBSERVED_PROJECTION_GC_ENABLED"),
+            ..default
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct PruneRequest {
+    pub stale_suspended_age: PositiveDuration,
+    pub orphan_age: PositiveDuration,
+    pub max_per_tick: u32,
+    pub scan_window: i64,
+    pub windows_per_tick: u32,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct TickReport {
+    pub stale_suspended_observed: u64,
+    pub orphaned_observed: u64,
+    pub orphaned_facet_status: u64,
+    pub orphaned_facet_conditions: u64,
+}
+
+impl TickReport {
+    fn total(self) -> u64 {
+        self.stale_suspended_observed
+            .saturating_add(self.orphaned_observed)
+            .saturating_add(self.orphaned_facet_status)
+            .saturating_add(self.orphaned_facet_conditions)
+    }
+}
+
+pub trait ProjectionGcSink: Send + Sync + 'static {
+    fn prune_observed_projections(
+        &self,
+        request: PruneRequest,
+    ) -> impl std::future::Future<Output = Result<TickReport, DbError>> + Send;
+}
+
+pub struct ObservedProjectionDbStore {
+    db: Db,
+    /// Cross-tick sweep positions; see [`DEFAULT_SCAN_WINDOW`]. Reset to the
+    /// table start on process restart, which only shortens the current lap.
+    laps: Mutex<GcLaps>,
+}
+
+#[derive(Default)]
+struct GcLaps {
+    /// Shared by the stale-suspended and orphaned-observed sweeps — both
+    /// scan `sandbox_observed_states`, so each window runs both deletes.
+    observed: Option<ObservedLap>,
+    facet: Option<FacetLap>,
+}
+
+/// One in-progress sweep lap over `sandbox_observed_states`: resume position
+/// plus the high-water id captured when the lap started. Sandbox ids are
+/// UUIDv7, so pinning the lap to the ids that existed at its start keeps lap
+/// length independent of the insert rate; rows born mid-lap wait for the next
+/// lap, which is inside every eligibility grace here. `None` in [`GcLaps`]
+/// means the next window starts a fresh lap.
+#[derive(Clone, Copy)]
+struct ObservedLap {
+    cursor: Uuid,
+    high_water: Uuid,
+}
+
+/// One in-progress sweep lap over `node_facet_observed_status`, keyed by its
+/// composite primary key `(node_id, facet, element)` via row-wise
+/// comparisons. Unlike UUIDv7 ids the key space is not time-ordered, so rows
+/// born mid-lap can land behind the cursor and wait for the next lap — which
+/// is inside the orphan-age grace, same as above.
+#[derive(Clone)]
+struct FacetLap {
+    cursor: FacetKey,
+    high_water: FacetKey,
+}
+
+type FacetKey = ObservedStatusKey;
+
+/// Sorts at or before every real key: `node_id` is a FK to `nodes`, so a
+/// live row with the nil UUID (let alone empty facet and element) cannot
+/// exist.
+fn facet_key_origin() -> FacetKey {
+    FacetKey {
+        node_id: NodeId::from_uuid(Uuid::nil()),
+        facet: String::new(),
+        element: String::new(),
+    }
+}
+
+struct WindowRange<K> {
+    last: K,
+    exhausted: bool,
+}
+
+impl ObservedProjectionDbStore {
+    pub fn new(db: impl Into<Db>) -> Self {
+        Self {
+            db: db.into(),
+            laps: Mutex::new(GcLaps::default()),
+        }
+    }
+
+    fn observed_lap(&self) -> Option<ObservedLap> {
+        self.laps.lock().expect("gc lap mutex poisoned").observed
+    }
+
+    fn store_observed_lap(&self, lap: Option<ObservedLap>) {
+        self.laps.lock().expect("gc lap mutex poisoned").observed = lap;
+    }
+
+    fn facet_lap(&self) -> Option<FacetLap> {
+        self.laps
+            .lock()
+            .expect("gc lap mutex poisoned")
+            .facet
+            .clone()
+    }
+
+    fn store_facet_lap(&self, lap: Option<FacetLap>) {
+        self.laps.lock().expect("gc lap mutex poisoned").facet = lap;
+    }
+
+    /// Measure the next sweep window over `sandbox_observed_states`: the id
+    /// closing the half-open range `(cursor, last]` containing at most
+    /// `window` rows inside `(cursor, through]`, from a primary-key range
+    /// scan (the one place ordering is load-bearing: the cursor is a resume
+    /// position, not a fairness policy). `None` means the lap reached
+    /// `through`.
+    async fn observed_window_range(
+        &self,
+        cursor: Uuid,
+        through: Uuid,
+        window: i64,
+    ) -> Result<Option<WindowRange<Uuid>>, DbError> {
+        let ids = pplx_space_sandbox_teardown::observed_states::window(
+            &self.db,
+            cursor,
+            through,
+            window.max(0),
+        )
+        .await?;
+
+        let Some(last) = ids.last().copied() else {
+            return Ok(None);
+        };
+        Ok(Some(WindowRange {
+            last,
+            exhausted: (ids.len() as i64) < window,
+        }))
+    }
+
+    /// Facet-table counterpart of [`Self::observed_window_range`], row-wise
+    /// over the composite primary key.
+    async fn facet_window_range(
+        &self,
+        cursor: &FacetKey,
+        through: &FacetKey,
+        window: i64,
+    ) -> Result<Option<WindowRange<FacetKey>>, DbError> {
+        let rows =
+            observed_status::keys_in_window(&self.db, cursor, through, window.max(0)).await?;
+
+        let exhausted = (rows.len() as i64) < window;
+        let Some(last) = rows.into_iter().last() else {
+            return Ok(None);
+        };
+        Ok(Some(WindowRange { last, exhausted }))
+    }
+}
+
+fn secs_i64(duration: PositiveDuration) -> i64 {
+    i64::try_from(duration.get().as_secs()).unwrap_or(i64::MAX)
+}
+
+fn remaining(cap: u32, spent: i64) -> i64 {
+    i64::from(cap).saturating_sub(spent).max(0)
+}
+
+type DeleteReportRow = (i64, i64, i64);
+
+impl ProjectionGcSink for ObservedProjectionDbStore {
+    async fn prune_observed_projections(
+        &self,
+        request: PruneRequest,
+    ) -> Result<TickReport, DbError> {
+        let mut stale_deleted: i64 = 0;
+        let mut orphaned_deleted: i64 = 0;
+        let mut facet_status_deleted: i64 = 0;
+        let mut facet_conditions_deleted: i64 = 0;
+
+        // Observed-table lap: both observed sweeps share each window.
+        for _ in 0..request.windows_per_tick {
+            let stale_budget = remaining(request.max_per_tick, stale_deleted);
+            let orphan_budget = remaining(request.max_per_tick, orphaned_deleted);
+            if stale_budget == 0 && orphan_budget == 0 {
+                break;
+            }
+            let lap = match self.observed_lap() {
+                Some(lap) => lap,
+                None => {
+                    match pplx_space_sandbox_teardown::observed_states::newest(&self.db).await? {
+                        Some(high_water) => {
+                            let lap = ObservedLap {
+                                cursor: Uuid::nil(),
+                                high_water,
+                            };
+                            self.store_observed_lap(Some(lap));
+                            lap
+                        }
+                        None => break,
+                    }
+                }
+            };
+            let Some(range) = self
+                .observed_window_range(lap.cursor, lap.high_water, request.scan_window)
+                .await?
+            else {
+                self.store_observed_lap(None);
+                break;
+            };
+
+            let stale = delete_stale_suspended_observed(
+                &self.db,
+                request,
+                stale_budget,
+                lap.cursor,
+                range.last,
+            )
+            .await?;
+            let orphaned =
+                delete_orphaned_observed(&self.db, request, orphan_budget, lap.cursor, range.last)
+                    .await?;
+            stale_deleted += stale.0;
+            orphaned_deleted += orphaned.0;
+            facet_status_deleted += stale.1.saturating_add(orphaned.1);
+            facet_conditions_deleted += stale.2.saturating_add(orphaned.2);
+
+            if range.exhausted {
+                self.store_observed_lap(None);
+                break;
+            }
+            self.store_observed_lap(Some(ObservedLap {
+                cursor: range.last,
+                high_water: lap.high_water,
+            }));
+        }
+
+        // Facet-table lap. Budgeted by its own deletions only: the observed
+        // sweeps above also remove facet-status rows as side effects of each
+        // stale observed row, and charging those here would zero this budget
+        // under ordinary suspend churn — the facet cursor would then never
+        // advance. `facet_status_deleted` keeps aggregating everything for
+        // the tick report.
+        let mut facet_lap_deleted: i64 = 0;
+        for _ in 0..request.windows_per_tick {
+            let facet_budget = remaining(request.max_per_tick, facet_lap_deleted);
+            if facet_budget == 0 {
+                break;
+            }
+            let lap = match self.facet_lap() {
+                Some(lap) => lap,
+                None => match observed_status::greatest_key(&self.db).await? {
+                    Some(high_water) => {
+                        let lap = FacetLap {
+                            cursor: facet_key_origin(),
+                            high_water,
+                        };
+                        self.store_facet_lap(Some(lap.clone()));
+                        lap
+                    }
+                    None => break,
+                },
+            };
+            let Some(range) = self
+                .facet_window_range(&lap.cursor, &lap.high_water, request.scan_window)
+                .await?
+            else {
+                self.store_facet_lap(None);
+                break;
+            };
+
+            let facets =
+                delete_orphaned_facets(&self.db, request, facet_budget, &lap.cursor, &range.last)
+                    .await?;
+            facet_lap_deleted += facets.1;
+            facet_status_deleted += facets.1;
+            facet_conditions_deleted += facets.2;
+
+            if range.exhausted {
+                self.store_facet_lap(None);
+                break;
+            }
+            self.store_facet_lap(Some(FacetLap {
+                cursor: range.last,
+                high_water: lap.high_water,
+            }));
+        }
+
+        Ok(TickReport {
+            stale_suspended_observed: u64::try_from(stale_deleted).unwrap_or(0),
+            orphaned_observed: u64::try_from(orphaned_deleted).unwrap_or(0),
+            orphaned_facet_status: u64::try_from(facet_status_deleted).unwrap_or(0),
+            orphaned_facet_conditions: u64::try_from(facet_conditions_deleted).unwrap_or(0),
+        })
+    }
+}
+
+/// One windowed sweep of stale-suspended observed rows over the primary-key
+/// range `(from, to]`, with their sandboxes' facet rows, through
+/// [`observed_gc::delete_stale_suspended`]. Candidate selection is
+/// deliberately unordered and window-bounded: eligibility is a per-row probe
+/// (a `sandboxes` PK join plus a facet existence check), so an unwindowed
+/// pass paid one probe per candidate row per tick even when it found nothing
+/// new; the previous ORDER BY + MATERIALIZED candidate CTE additionally
+/// forced the full eligible set to be evaluated and sorted before LIMIT
+/// applied. Pick order cannot matter for a GC: each window deletes what it
+/// selects, and the lap cursor guarantees every row is revisited within one
+/// lap.
+async fn delete_stale_suspended_observed(
+    db: &Db,
+    request: PruneRequest,
+    limit: i64,
+    from: Uuid,
+    to: Uuid,
+) -> Result<DeleteReportRow, DbError> {
+    observed_gc::delete_stale_suspended(
+        db,
+        secs_i64(request.stale_suspended_age),
+        limit,
+        secs_i64(request.orphan_age),
+        from,
+        to,
+    )
+    .await
+}
+
+/// One windowed sweep of orphaned observed rows (source-of-truth sandbox row
+/// gone) over the primary-key range `(from, to]`, with their sandboxes' facet
+/// rows, through [`observed_gc::delete_orphaned`]. Windowed and unordered for
+/// the reasons on [`delete_stale_suspended_observed`]; shares that sweep's
+/// lap windows since both scan `sandbox_observed_states`.
+async fn delete_orphaned_observed(
+    db: &Db,
+    request: PruneRequest,
+    limit: i64,
+    from: Uuid,
+    to: Uuid,
+) -> Result<DeleteReportRow, DbError> {
+    observed_gc::delete_orphaned(db, secs_i64(request.orphan_age), limit, from, to).await
+}
+
+/// One windowed sweep of orphaned facet rows over the composite-primary-key
+/// range `(from, to]` of `node_facet_observed_status`. Windowed and unordered
+/// for the reasons on [`delete_stale_suspended_observed`]; the four
+/// eligibility branches are each a per-row existence probe, which is what an
+/// unwindowed pass paid for every aged row every tick.
+async fn delete_orphaned_facets(
+    db: &Db,
+    request: PruneRequest,
+    limit: i64,
+    from: &FacetKey,
+    to: &FacetKey,
+) -> Result<DeleteReportRow, DbError> {
+    observed_status::delete_orphaned_in_window(db, secs_i64(request.orphan_age), limit, from, to)
+        .await
+}
+
+pub struct Reconciler<S: ProjectionGcSink> {
+    config: ReconcilerConfig,
+    sink: Arc<S>,
+}
+
+impl<S: ProjectionGcSink> Reconciler<S> {
+    pub fn new(config: ReconcilerConfig, sink: S) -> Self {
+        Self {
+            config,
+            sink: Arc::new(sink),
+        }
+    }
+
+    pub async fn tick(&self) -> TickReport {
+        let start = Instant::now();
+        let request = PruneRequest {
+            stale_suspended_age: self.config.stale_suspended_age,
+            orphan_age: self.config.orphan_age,
+            max_per_tick: self.config.max_per_tick,
+            scan_window: self.config.scan_window,
+            windows_per_tick: self.config.windows_per_tick,
+        };
+        let report = match self.sink.prune_observed_projections(request).await {
+            Ok(report) => report,
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "observed_projection_gc: prune failed; will retry next tick"
+                );
+                return TickReport::default();
+            }
+        };
+        if report.total() > 0 {
+            tracing::info!(
+                stale_suspended_observed = report.stale_suspended_observed,
+                orphaned_observed = report.orphaned_observed,
+                orphaned_facet_status = report.orphaned_facet_status,
+                orphaned_facet_conditions = report.orphaned_facet_conditions,
+                elapsed_ms = start.elapsed().as_millis(),
+                "observed_projection_gc: tick complete"
+            );
+        }
+        report
+    }
+}
+
+pub async fn run<S: ProjectionGcSink>(
+    config: ReconcilerConfig,
+    sink: S,
+    shutdown_token: CancellationToken,
+) {
+    if !config.enabled {
+        tracing::info!(
+            "observed-projection-gc reconciler is disabled \
+             (SPACE_OBSERVED_PROJECTION_GC_ENABLED=false)"
+        );
+        shutdown_token.cancelled().await;
+        return;
+    }
+
+    tracing::info!(
+        tick_secs = config.tick.as_secs(),
+        stale_suspended_age_secs = config.stale_suspended_age.get().as_secs(),
+        orphan_age_secs = config.orphan_age.get().as_secs(),
+        max_per_tick = config.max_per_tick,
+        "starting observed-projection-gc reconciler"
+    );
+
+    let reconciler = Reconciler::new(config.clone(), sink);
+    let mut interval = tokio::time::interval(config.tick);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    interval.tick().await;
+
+    loop {
+        tokio::select! {
+            _ = shutdown_token.cancelled() => break,
+            _ = interval.tick() => {
+                let _ = reconciler.tick().await;
+            }
+        }
+    }
+}
+
+pub fn run_with_pool(
+    config: ReconcilerConfig,
+    pool: impl Into<Db>,
+    shutdown_token: CancellationToken,
+) -> impl std::future::Future<Output = ()> {
+    run(config, ObservedProjectionDbStore::new(pool), shutdown_token)
+}
+
+#[cfg(test)]
+mod tests;

@@ -16,9 +16,12 @@ binary. The launcher requires `uv` on `PATH` and fails if it is missing; tool
 installation belongs to the CI image or developer setup.
 No running SPACE services, database, AWS resources, or VM are needed. Reserved
 DNS and domain-attribution cases require outbound TCP/853 to Cloudflare
-(`1.1.1.1`) and Google (`8.8.8.8`). Domain-attribution cases also depend on
-`sslip.io` answering synthetic names with the isolated peer's benchmark address;
-application traffic stays local. Cargo and uv may download dependencies.
+(`1.1.1.1`) and Google (`8.8.8.8`); their direct health check retries only
+a timed-out DNS-over-TLS exchange, within a fixed budget, as described under
+[Evidence and isolation](#evidence-and-isolation). Domain-attribution cases
+also depend on `sslip.io` answering synthetic names with the isolated peer's
+benchmark address; application traffic stays local. Cargo and uv may download
+dependencies.
 Peer libraries are isolated in `target/gateway-traffic/venv`. `requirements.txt`
 pins the complete dependency set; regenerate it from `requirements.in` with the
 `uv pip compile` command recorded at the top of that file.
@@ -155,7 +158,7 @@ probes accept `ECONNREFUSED` or a timeout when the ICMP reply is rate-limited.
 Every sent datagram must increment the guardrail counter and none may reach
 upstream. The reply-boundary regression separately requires an isolated attempt
 to receive an explicit refusal and checks a 20-attempt burst.
-The [established-connection bypass](../../../crates/libs/node/mgr/server/src/firewall.rs)
+The [established-connection bypass](../../../crates/l40_api/node/mgr/server/src/firewall.rs)
 is restricted to reply-direction traffic so later outbound datagrams still
 reach the gateway proxy.
 
@@ -317,19 +320,44 @@ The default suite uses the production trust settings; the TLS authority suite
 uses the explicitly scoped private-origin CA configuration described above.
 
 Each probe first checks the same peer directly; reserved DNS health checks use
-verified DNS-over-TLS through the relay. Allowed probes must receive
-their unique echo and show its receipt at the correct peer; TCP receipts are
-reassembled by connection. Denied probes must show no new peer connection or
+verified DNS-over-TLS through the relay. A single handshake to a public
+resolver occasionally stalls while fresh connections succeed, so only this
+DNS-over-TLS health check is retried, and only when an attempt times out: at
+most 3 attempts, each on a new connection with at most 3 s for its whole
+exchange, all within one 9 s deadline. Any answer ends the retries, and so does
+any failure other than a timeout: a reset, a refused connection, a short reply
+or a TLS error fails the case at once. A reply that takes 3 to 9 s used to
+pass this health check and now fails all three attempts; 3 s per exchange is
+still far above a normal DNS-over-TLS exchange. The gateway probe itself and
+local-peer health checks are never retried, and no probe result, including an
+expected deny or refusal, is reinterpreted. A retried health check prints a `RETRIED`
+line, adds a GitHub warning annotation when `GITHUB_ACTIONS=true`, and records
+`baseline_attempts` and each unanswered attempt's error and duration in
+`baseline_failures` on the probe's `results.json` row. An attempt that raises
+is counted in `baseline_attempts` and fails the case with its own error; its
+duration is not stored. The final summary line and `results.json` also
+count the run's baseline retries. Allowed probes must receive their unique echo
+and show its receipt at the correct peer; TCP receipts are reassembled by
+connection. Denied probes must show no new peer connection or
 payload, even when the client times out. QUIC receipts include every incoming
 datagram before handshake parsing, so a leaked Initial cannot pass a deny probe.
 DNS refusals must not forward the denied question or send bytes/connect to a
 DNS-over-TLS upstream. Missing cases and fatal setup failures always fail the
-suite. Per-probe failures, including unavailable resolvers, broken peers,
-malformed responses, and bad certificates, fail unless the probe is marked
-`flaky = true`. Marked probes still run and retain their failure details, but
+suite. Per-probe failures, including unavailable resolvers (`fixture
+connectivity failed after N DNS-over-TLS attempts`, or `after 1 DNS-over-TLS
+attempt` when the first attempt fails without timing out),
+broken peers, malformed responses, and bad certificates, fail unless the probe
+is marked `flaky = true`. Marked probes still run and retain their failure details, but
 any per-probe failure is reported as `FLAKY` and a JUnit skip instead of
 failing the suite. Remove the two current markers once their external health
 check is reliable.
+
+In GitHub Actions CI, the run directory, including `results.json`, is uploaded
+only when the job fails. On a passing run, the evidence of a retried health
+check is its `RETRIED` line, its warning annotation and the summary count.
+GitHub caps the number of warning annotations shown per step, so in a run where
+many health checks retry, some annotations may not show; the summary count is
+the total.
 
 Results go to a unique `target/gateway-traffic/run.*` directory: `results.json`,
 `junit.xml`, gateway/fixture logs, and `events.jsonl`. `manifest.json` records the

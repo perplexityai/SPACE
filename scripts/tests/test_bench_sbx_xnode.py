@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import importlib.util
 import json
 import random
@@ -87,14 +88,15 @@ class HelperTests(unittest.TestCase):
         self.assertIsNone(xnode.parse_activation("runtime_activated but not json", "w1"))
 
     def test_classify(self):
-        def act(node, boot="snapshot", prov="remote_only"):
-            return xnode.Activation("s", node, boot, prov, True, "1", 0)
+        def act(node, boot="snapshot", prov="remote_only", uri=True):
+            return xnode.Activation("s", node, boot, prov, uri, "1", 0)
 
         self.assertEqual(xnode.classify("w1", act("w2"), NODES), "cross_node_download")
         self.assertEqual(xnode.classify("w1", act("w1"), NODES), "same_node")
         self.assertEqual(xnode.classify("w1", act("w9"), NODES), "outside_pool")
-        self.assertEqual(xnode.classify("w1", act("w2", prov="remote_matches_local"), NODES),
-                         "cross_node_local_copy")
+        for prov in ("remote_matches_local", "remote_local_mismatch"):
+            self.assertEqual(xnode.classify("w1", act("w2", prov=prov), NODES), "cross_node_download")
+        self.assertEqual(xnode.classify("w1", act("w2", uri=False), NODES), "cross_node_no_remote")
         self.assertEqual(xnode.classify("w1", act("w2", prov="local"), NODES), "cross_node_no_remote")
         self.assertEqual(xnode.classify("w1", act("w2", boot="cold"), NODES), "not_snapshot")
         self.assertEqual(xnode.classify("w1", None, NODES), "unclassified")
@@ -110,6 +112,15 @@ class HelperTests(unittest.TestCase):
         self.assertEqual(joined["a"].node, "w2")
         self.assertEqual(joined["b"].node, "w3")
         self.assertIsNone(joined["c"])
+
+    def test_merge_activations_drops_repeats_from_overlapping_polls(self):
+        a = xnode.Activation("s", "w2", "snapshot", "remote_only", True, "2", 1_000)
+        b = xnode.Activation("s", "w3", "snapshot", "remote_only", True, "3", 50_000)
+        c = xnode.Activation("t", "w1", "snapshot", "local", False, "1", 50_000)
+        seen = {}
+        self.assertEqual(xnode.merge_activations(seen, [a, b]), 2)
+        self.assertEqual(xnode.merge_activations(seen, [dataclasses.replace(b), c, c]), 1)
+        self.assertEqual(list(seen), [a, b, c])
 
 
 class FakeKube:
@@ -226,6 +237,34 @@ class FakeEcw:
             self.kube.pods.pop(xnode.canonical_id(sid), None)
 
 
+class ConnectError(Exception):
+    """Stands in for httpx/httpcore.ConnectError, which the harness matches by name."""
+
+
+class FlakyEcw(FakeEcw):
+    """Refuses the first connection of each kind, then behaves."""
+
+    def __init__(self, kube, *, create_error=None, setup_error=None):
+        super().__init__(kube)
+        self.create_errors = [create_error or ConnectError("connection refused")]
+        self.setup_errors = [setup_error or ConnectError("connection reset")]
+
+    def create(self, template, metadata):
+        with self.lock:
+            error = self.create_errors.pop() if self.create_errors else None
+        if error:
+            raise error
+        return super().create(template, metadata)
+
+    def run(self, handle, command, timeout):
+        if "mem_mb=$1" in command:
+            with self.lock:
+                error = self.setup_errors.pop() if self.setup_errors else None
+            if error:
+                raise error
+        return super().run(handle, command, timeout)
+
+
 def fake_args(tmp, **overrides):
     argv = ["--nodes", ",".join(NODES), "--variant", "baseline=t-base", "--variant", "reporting=t-rep",
             "--blocks-per-variant", "1", "--block-minutes", "0.05", "--warmup-minutes", "0",
@@ -264,7 +303,7 @@ class FakeRunTests(unittest.TestCase):
                 self.assertTrue(wake["correctness_ok"])
                 place = placements[wake["wake_id"]]
                 self.assertNotEqual(place["landed_node"], wake["source_node"])
-                self.assertIn(place["classification"], {"cross_node_download", "cross_node_local_copy"})
+                self.assertEqual(place["classification"], "cross_node_download")
             self.assertTrue(any(r["kind"] == "probe" for r in rows))
             self.assertTrue(any(r["kind"] == "suspend" and r["phase"] == "paired" for r in rows))
             self.assertEqual([r["variant"] for r in rows if r["kind"] == "block"], ["baseline", "reporting"])
@@ -281,6 +320,48 @@ class FakeRunTests(unittest.TestCase):
             self.assertTrue(wakes)
             self.assertTrue(all(w["inflight_at_dispatch"] == 0 for w in wakes))
             self.assertFalse(any(r["kind"] == "probe" for r in rows))
+
+    def test_activations_polled_before_log_rotation_are_classified(self):
+        def activated(sid, node):
+            return node, json.dumps({"timestamp": xnode.now_ms() / 1000, "event_type": "runtime_activated",
+                                     "sandbox_id": sid, "boot_type": "snapshot",
+                                     "restore_provenance": "remote_only", "restore_storage_uri_present": True})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            kube = FakeKube(NODES)
+            bench = xnode.XnodeBenchmark(fake_args(tmp), kube=kube, ecw=FakeEcw(kube))
+            block = xnode.Block(0, "baseline", "t-base")
+            block.start_ms = xnode.now_ms()
+            sids = [str(uuid.uuid4()), str(uuid.uuid4())]
+            block.wakes = [{"wake_id": f"w{i}", "sandbox_id": sid, "wake_start_ms": block.start_ms,
+                            "source_node": "w1"} for i, sid in enumerate(sids)]
+            kube.lines = [activated(sids[0], "w2")]
+            bench.collect_activations(block)
+            kube.lines = [activated(sids[1], "w3")]  # the log rotated and lost the first event
+            self.assertEqual(bench.classify_block(block), {"cross_node_download": 2})
+
+    def test_create_retries_connection_errors_but_not_api_errors(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            kube = FakeKube(NODES)
+            bench = xnode.XnodeBenchmark(fake_args(tmp, create_concurrency=1), kube=kube, ecw=FlakyEcw(kube),
+                                         sleep=lambda _: None)
+            block = xnode.Block(0, "baseline", "t-base")
+            created = bench.create_sandboxes(block, 2, 1, seed=1)
+            self.assertEqual(len(created), 3)
+            self.assertTrue(all(s.state == "running" and (s.expected or s.role == "bystander") for s in created))
+            self.assertEqual(block.counters, {"connect_retries": 2})
+
+            bench.ecw = FlakyEcw(kube, create_error=RuntimeError("400: bad template"))
+            block = xnode.Block(1, "baseline", "t-base")
+            self.assertEqual(len(bench.create_sandboxes(block, 0, 2, seed=1)), 1)
+            self.assertEqual(block.counters, {"create_failures": 1})
+
+            # Any other setup error fails that sandbox instead of ending the run.
+            bench.ecw = FlakyEcw(kube, create_error=ConnectError("refused"), setup_error=TimeoutError("guest timed out"))
+            block = xnode.Block(2, "baseline", "t-base")
+            created = bench.create_sandboxes(block, 2, 0, seed=1)
+            self.assertEqual(sorted(s.state for s in created), ["failed", "running"])
+            self.assertEqual(block.counters, {"connect_retries": 1, "setup_failures": 1})
 
     def test_preflight_refuses_already_cordoned_pool_node(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -324,6 +405,19 @@ def decision(rows):
 
 
 class SummaryTests(unittest.TestCase):
+    def test_legacy_local_copy_label_counts_as_a_download(self):
+        rows = [{"kind": "block", "run_id": "r", "block": 1, "variant": "baseline", "load": "quiet",
+                 "start_ms": 0, "end_ms": 10_000, "warmup_ms": 0}]
+        for wid, outcome in (("ok", "ok"), ("bad", "timeout")):
+            rows.append({"kind": "wake", "run_id": "r", "block": 1, "variant": "baseline", "wake_id": wid,
+                         "sandbox_id": wid, "wake_start_ms": 5_000, "reconnect_ms": 1_000, "outcome": outcome})
+            rows.append({"kind": "wake_placement", "run_id": "r", "block": 1, "wake_id": wid,
+                         "classification": "cross_node_local_copy"})
+        g = summary.collect(rows, wake_timeout_ms=120_000)["groups"][("quiet", "baseline")]
+        self.assertEqual(g["successes"], 1)
+        self.assertEqual(g["failures"], 1)
+        self.assertEqual(g["latency"], [1_000])
+
     def test_percentile_matches_linear_interpolation(self):
         self.assertEqual(summary.percentile([1, 2, 3, 4], 50), 2.5)
         self.assertEqual(summary.percentile([10], 95), 10.0)

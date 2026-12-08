@@ -200,7 +200,7 @@ output "cluster_controller_asg_terminate_policy_name" {
 }
 
 output "cluster_controller_asg_describe_policy_name" {
-  description = "Inline policy on the cluster-controller Pod Identity role granting autoscaling:DescribeAutoScalingGroups (Resource=* per AWS, which does not support resource-level scoping for this action)."
+  description = "Inline policy on the cluster-controller Pod Identity role granting autoscaling:DescribeAutoScalingInstances (Resource=* per AWS, which does not support resource-level scoping for this action)."
   value       = aws_iam_role_policy.cluster_controller_asg_describe.name
 }
 

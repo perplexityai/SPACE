@@ -1,0 +1,142 @@
+//! Observed-state reads behind the runtime environment admin routes: which
+//! environment each sandbox and template release is bound to. What each node
+//! reports enforcing comes from the admin node listing in `node_store`. The
+//! policy itself is read and written only through
+//! `pplx_space_runtime_environment_policy_store`.
+//!
+//! Every read here is observational. Nothing takes a lock, and a count can be
+//! stale by the time the caller acts on it.
+
+use pplx_space_postgres_pool::DbError;
+
+/// Sandboxes grouped by their environment binding and lifecycle.
+#[derive(Debug)]
+pub(super) struct SandboxPopulationRow {
+    /// The `environment` field of the binding record, unparsed. `None` when
+    /// the record carries no binding, or when there's no record.
+    pub(super) environment_ref: Option<String>,
+    /// Whether a binding record exists: the node's observation for a sandbox
+    /// that isn't suspended or restoring, the snapshot a restore would pick for
+    /// one that is.
+    pub(super) recorded: bool,
+    /// Raw `sandboxes.lifecycle`, so a value this build doesn't know is still
+    /// counted rather than failing the read.
+    pub(super) lifecycle: String,
+    /// Whether these sandboxes can run again, by the repo's live-work rule:
+    /// not `deleting`, and not `failed` unless it looks live (an
+    /// observation or Kubernetes execution the repair loop reads as live) or
+    /// the repair loop can revert it to `suspended`
+    /// (`failed_repair_revert_eligibility`).
+    pub(super) runnable: bool,
+    /// The binding record exists but isn't execution metadata this build can
+    /// read: not an object, or an `environment` that's neither a string nor
+    /// null (which, like an absent one, means unbound).
+    pub(super) malformed: bool,
+    pub(super) sandboxes: i64,
+}
+
+/// Count every sandbox that isn't a deletion tombstone by environment binding
+/// and lifecycle, as [`pplx_space_sandbox_store::runtime_population::sandbox_population`]
+/// reads them.
+pub(super) async fn sandbox_population(
+    executor: impl pplx_space_postgres_pool::Executor<'_>,
+) -> Result<Vec<SandboxPopulationRow>, DbError> {
+    Ok(
+        pplx_space_sandbox_store::runtime_population::sandbox_population(executor)
+            .await?
+            .into_iter()
+            .map(SandboxPopulationRow::from)
+            .collect(),
+    )
+}
+
+impl From<pplx_space_sandbox_store::runtime_population::SandboxPopulationRow>
+    for SandboxPopulationRow
+{
+    fn from(row: pplx_space_sandbox_store::runtime_population::SandboxPopulationRow) -> Self {
+        let pplx_space_sandbox_store::runtime_population::SandboxPopulationRow {
+            environment_ref,
+            recorded,
+            lifecycle,
+            runnable,
+            malformed,
+            sandboxes,
+        } = row;
+        Self {
+            environment_ref,
+            recorded,
+            lifecycle,
+            runnable,
+            malformed,
+            sandboxes,
+        }
+    }
+}
+
+/// Template releases grouped by environment binding and whether anything
+/// still creates sandboxes from them.
+#[derive(Debug)]
+pub(super) struct TemplateReleasePopulationRow {
+    /// Unparsed, like [`SandboxPopulationRow::environment_ref`]. `None` for
+    /// a release built before environments were recorded.
+    pub(super) environment_ref: Option<String>,
+    /// Whether creates by tag run these releases, or an enabled pool config
+    /// pins them, which keeps creating warm slots. Any other release is
+    /// reachable only by pinning its exact hash. A create by tag runs the
+    /// tagged digest's original
+    /// (`pplx_space_template_release_original::digest_original`), whichever
+    /// spelling the tag sits on, or, where creates boot the twin they resolve
+    /// to, the build's resolved release
+    /// (`pplx_space_template_release_store::resolved_release_sql`), which may
+    /// be a twin; the original when no release of the build qualifies.
+    /// Where that falls back to the original, the tagged release itself
+    /// counts too, because an API image that predates the shared
+    /// original-release rule falls back to it; drop that once no such image
+    /// can serve or be rolled back to. Such an image's own resolved twin
+    /// isn't counted: its resolver can break a spelling tie the other way,
+    /// but both exclude the same blocked environments, so a block moves its
+    /// creates rather than refusing them.
+    pub(super) in_use: bool,
+    /// As [`SandboxPopulationRow::malformed`].
+    pub(super) malformed: bool,
+    pub(super) template_releases: i64,
+}
+
+/// Count every template release by the environment it was built for and
+/// whether it's in use. Resolution counts an unbound release as the initial
+/// environment's; the rows still report it as unbound.
+pub(super) async fn template_release_population(
+    executor: impl pplx_space_postgres_pool::Executor<'_>,
+    boots_template_twins: bool,
+) -> Result<Vec<TemplateReleasePopulationRow>, DbError> {
+    Ok(
+        pplx_space_template_release_store::lookup::release_population(
+            executor,
+            boots_template_twins,
+            pplx_space_execution_catalog::catalog::initial_environment_reference(),
+        )
+        .await?
+        .into_iter()
+        .map(TemplateReleasePopulationRow::from)
+        .collect(),
+    )
+}
+
+impl From<pplx_space_template_release_store::lookup::ReleasePopulationRow>
+    for TemplateReleasePopulationRow
+{
+    fn from(row: pplx_space_template_release_store::lookup::ReleasePopulationRow) -> Self {
+        let pplx_space_template_release_store::lookup::ReleasePopulationRow {
+            environment_ref,
+            in_use,
+            malformed,
+            template_releases,
+        } = row;
+        Self {
+            environment_ref,
+            in_use,
+            malformed,
+            template_releases,
+        }
+    }
+}

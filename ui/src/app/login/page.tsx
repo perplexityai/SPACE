@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
+import { takeSignInNotice } from '@/lib/sign-in-notice';
 import { useAuth } from '@/lib/auth';
 import { ConsoleAccessProblem, SIGN_IN_AGAIN_PATH } from '@/lib/console-auth';
 import { useCuriosityTheme } from '@/lib/theme';
@@ -30,6 +31,14 @@ const ACCESS_PROBLEM_TEXT: Record<ConsoleAccessProblem, { message: string; descr
 
 export default function LoginPage() {
   const [error, setError] = useState('');
+  // Set by a flow that ended this browser's session, such as a password change.
+  const [notice, setNotice] = useState<string | null>(null);
+  // Taking the notice clears it, so under React Strict Mode the effect's
+  // second run finds none; keep what the first run took.
+  useEffect(() => {
+    const taken = takeSignInNotice();
+    if (taken) setNotice(taken);
+  }, []);
   const [submitting, setSubmitting] = useState(false);
   const { user, loading, authMode, authModeError, accessProblem, login, logout, retry } = useAuth();
   const { surfaces } = useCuriosityTheme();
@@ -37,11 +46,12 @@ export default function LoginPage() {
 
   const external = authMode?.mode === 'external';
 
+  // Someone already signed in (either mode) has nothing to do here.
   useEffect(() => {
-    if (!loading && user && external) {
+    if (!loading && user && !submitting) {
       router.replace('/dashboard');
     }
-  }, [loading, user, external, router]);
+  }, [loading, user, submitting, router]);
 
   const handleSubmit = async (values: { email: string; password: string }) => {
     setError('');
@@ -69,7 +79,7 @@ export default function LoginPage() {
         <Alert
           type="error"
           showIcon
-          message="Could not load sign-in settings"
+          title="Could not load sign-in settings"
           description="The console could not reach the SPACE API."
           style={{ marginBottom: 16 }}
         />
@@ -95,7 +105,7 @@ export default function LoginPage() {
           <Alert
             type={accessProblem === 'forbidden' ? 'warning' : 'error'}
             showIcon
-            message={problem.message}
+            title={problem.message}
             description={problem.description}
             style={{ marginBottom: 16 }}
             data-testid={`access-problem-${accessProblem}`}
@@ -124,8 +134,11 @@ export default function LoginPage() {
   } else {
     body = (
       <>
+        {notice && (
+          <Alert title={notice} type="info" showIcon closable style={{ marginBottom: 16 }} onClose={() => setNotice(null)} />
+        )}
         {error && (
-          <Alert message={error} type="error" showIcon closable style={{ marginBottom: 16 }} onClose={() => setError('')} />
+          <Alert title={error} type="error" showIcon closable style={{ marginBottom: 16 }} onClose={() => setError('')} />
         )}
         <Form layout="vertical" onFinish={handleSubmit} autoComplete="off">
           <Form.Item label="Email" name="email" rules={[{ required: true }]}>

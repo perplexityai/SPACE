@@ -11,7 +11,7 @@ use std::{
     path::Path,
 };
 
-use globset::{GlobBuilder, GlobMatcher, GlobSet, GlobSetBuilder};
+use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use regex::RegexSet;
 use serde::Deserialize;
 use thiserror::Error;
@@ -20,6 +20,15 @@ use toml::Spanned;
 use crate::{
     baseline::{UnusableBase, line_of},
     context::{LoadError, read},
+};
+
+mod layers;
+
+pub use layers::{
+    CoWriters, CodecFacade, DomainFences, DomainFencesError, Drivers, DriversError,
+    DuplicateGrantError, DuplicatePackageError, EdgeBehaviours, Entries, Layer, LayersConfig,
+    LayersPolicy, PackageSet, StateConfig, StorageConfig, StoragePolicy, UnknownLayerError,
+    Unmoved, UnmovedError,
 };
 
 pub const CONFIG_FILE: &str = "ARCHITECTURE.toml";
@@ -34,26 +43,16 @@ pub struct ArchitectureConfig {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RulesConfig {
-    pub file_size: FileSizeConfig,
     /// `[rules.pattern_ratchet.<instance>]` tables; none when absent.
     #[serde(default)]
     pub pattern_ratchet: BTreeMap<InstanceName, PatternRatchetConfig>,
     pub crate_names: CrateNamesConfig,
-    /// `[rules.dependency_fence.<instance>]` tables; none when absent.
+    /// `[rules.layers]`; the rule checks nothing when absent.
     #[serde(default)]
-    pub dependency_fence: BTreeMap<InstanceName, DependencyFenceConfig>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct FileSizeConfig {
-    /// Code lines allowed per production Rust file.
-    pub limit: usize,
-    pub no_crossing: BehaviourConfig,
-    pub no_new_entries: BehaviourConfig,
-    pub no_raised_caps: BehaviourConfig,
-    pub listed_no_growth: BehaviourConfig,
-    pub stale_entries: BehaviourConfig,
+    pub layers: Option<LayersConfig>,
+    /// `[rules.test_features]`; the rule checks nothing when absent.
+    #[serde(default)]
+    pub test_features: Option<TestFeaturesConfig>,
 }
 
 /// One named instance of `pattern_ratchet`.
@@ -73,119 +72,6 @@ pub struct PatternRatchetConfig {
     pub no_raised_caps: BehaviourConfig,
     pub listed_no_growth: BehaviourConfig,
     pub stale_entries: BehaviourConfig,
-}
-
-/// One named instance of `dependency_fence`.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct DependencyFenceConfig {
-    /// Cargo package names the fenced members may not depend on.
-    pub packages: Packages,
-    /// Globs over workspace member directories, repository-relative: the
-    /// members the instance checks.
-    pub members: MemberGlobs,
-    /// Globs over member directories that may depend on the packages.
-    pub allow: MemberGlobList,
-    pub no_crossing: BehaviourConfig,
-}
-
-/// Package names, at least one.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(try_from = "Vec<String>")]
-pub struct Packages(BTreeSet<String>);
-
-#[derive(Debug, Error)]
-#[error("packages must list at least one package name")]
-pub struct PackagesError;
-
-impl Packages {
-    pub fn contains(&self, package: &str) -> bool {
-        self.0.contains(package)
-    }
-}
-
-impl TryFrom<Vec<String>> for Packages {
-    type Error = PackagesError;
-
-    fn try_from(packages: Vec<String>) -> Result<Self, Self::Error> {
-        if packages.is_empty() {
-            return Err(PackagesError);
-        }
-        Ok(Self(packages.into_iter().collect()))
-    }
-}
-
-/// Globs over workspace member directories, each kept with its text so that
-/// one matching no member can be named.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(try_from = "Vec<String>")]
-pub struct MemberGlobList(Vec<(String, GlobMatcher)>);
-
-impl MemberGlobList {
-    pub fn is_match(&self, member: &str) -> bool {
-        self.0.iter().any(|(_, glob)| glob.is_match(member))
-    }
-
-    /// The first glob that matches none of `members`.
-    pub fn unmatched<'a>(&self, members: impl Iterator<Item = &'a str> + Clone) -> Option<&str> {
-        self.0
-            .iter()
-            .find(|(_, glob)| !members.clone().any(|member| glob.is_match(member)))
-            .map(|(text, _)| text.as_str())
-    }
-}
-
-impl TryFrom<Vec<String>> for MemberGlobList {
-    type Error = globset::Error;
-
-    fn try_from(globs: Vec<String>) -> Result<Self, Self::Error> {
-        globs
-            .into_iter()
-            .map(|text| {
-                let glob = GlobBuilder::new(&text)
-                    .literal_separator(true)
-                    .build()?
-                    .compile_matcher();
-                Ok((text, glob))
-            })
-            .collect::<Result<_, _>>()
-            .map(Self)
-    }
-}
-
-/// A `dependency_fence` instance's `members`: a [`MemberGlobList`] with at
-/// least one glob, since an empty list would check nothing.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(try_from = "Vec<String>")]
-pub struct MemberGlobs(MemberGlobList);
-
-#[derive(Debug, Error)]
-pub enum MemberGlobsError {
-    #[error("members must list at least one glob")]
-    Empty,
-    #[error(transparent)]
-    Glob(#[from] globset::Error),
-}
-
-impl MemberGlobs {
-    pub fn is_match(&self, member: &str) -> bool {
-        self.0.is_match(member)
-    }
-
-    pub fn globs(&self) -> &MemberGlobList {
-        &self.0
-    }
-}
-
-impl TryFrom<Vec<String>> for MemberGlobs {
-    type Error = MemberGlobsError;
-
-    fn try_from(globs: Vec<String>) -> Result<Self, Self::Error> {
-        if globs.is_empty() {
-            return Err(MemberGlobsError::Empty);
-        }
-        Ok(Self(MemberGlobList::try_from(globs)?))
-    }
 }
 
 /// The name of a rule instance, as it appears in finding codes and baseline
@@ -411,6 +297,14 @@ impl AllowedNames {
     }
 }
 
+/// `[rules.test_features]`. A feature of a workspace crate whose name starts
+/// with `test-` is test-only.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TestFeaturesConfig {
+    pub normal_edges: BehaviourConfig,
+}
+
 /// `[rules.crate_names]` as `crate_names.policy_changed` compares it: each
 /// part, and the 1-based line it is written on. Read leniently, so that the
 /// base branch's copy can have another schema.
@@ -437,15 +331,66 @@ struct PolicyRules {
     crate_names: Option<PolicyTable>,
 }
 
-/// The base branch's `[rules.crate_names]`, given with `--base-architecture`.
+/// The base branch's `ARCHITECTURE.toml`, given with `--base-architecture`.
 #[derive(Debug, Default)]
 pub enum BaseArchitecture {
     #[default]
     NotGiven,
-    /// Not TOML, or a `[rules.crate_names]` of another shape.
-    Unusable(UnusableBase),
-    /// `None` when the copy has no `[rules.crate_names]`.
-    Loaded(Option<CrateNamesPolicy>),
+    Loaded(Box<BasePolicies>),
+}
+
+/// The tables of the base branch's `ARCHITECTURE.toml` that rules compare
+/// with, each read on its own, so that one of another shape skips only its
+/// own rule's comparisons.
+#[derive(Debug)]
+pub struct BasePolicies {
+    pub crate_names: BasePolicy<CrateNamesPolicy>,
+    pub layers: BasePolicy<LayersPolicy>,
+    /// The instances `[rules.pattern_ratchet]` configures, by name.
+    pub pattern_ratchet: BasePolicy<BTreeSet<String>>,
+}
+
+/// One rule's table of the base branch's copy: `Ok(None)` when the copy has
+/// none, `Err` when the copy is not TOML or the table has another shape.
+pub type BasePolicy<T> = Result<Option<T>, Box<UnusableBase>>;
+
+impl BaseArchitecture {
+    /// The base branch's `ARCHITECTURE.toml` at `path`. Only an unreadable
+    /// file is an error; a table that does not parse is unusable on its own.
+    pub fn load(path: &Path) -> Result<Self, LoadError> {
+        let text = read(path)?;
+        let unusable = |error: toml::de::Error| {
+            Box::new(UnusableBase {
+                path: path.to_path_buf(),
+                line: error.span().map(|span| line_of(&text, span.start)),
+                error,
+            })
+        };
+        Ok(Self::Loaded(Box::new(BasePolicies {
+            crate_names: CrateNamesPolicy::parse(&text).map_err(unusable),
+            layers: LayersPolicy::parse(&text).map_err(unusable),
+            pattern_ratchet: pattern_ratchet_instances(&text).map_err(unusable),
+        })))
+    }
+}
+
+/// The instances `[rules.pattern_ratchet]` of `text` configures, or `None`
+/// without one. Only their names are read.
+fn pattern_ratchet_instances(text: &str) -> Result<Option<BTreeSet<String>>, toml::de::Error> {
+    #[derive(Deserialize)]
+    struct File {
+        #[serde(default)]
+        rules: Rules,
+    }
+    #[derive(Default, Deserialize)]
+    struct Rules {
+        pattern_ratchet: Option<BTreeMap<String, toml::Table>>,
+    }
+    let file: File = toml::from_str(text)?;
+    Ok(file
+        .rules
+        .pattern_ratchet
+        .map(|instances| instances.into_keys().collect()))
 }
 
 /// `flatten` and `untagged` would lose the spans, so each behaviour is a
@@ -506,21 +451,6 @@ impl CrateNamesPolicy {
             allow,
             modes,
         }))
-    }
-
-    /// The base branch's `ARCHITECTURE.toml` at `path`, given with
-    /// `--base-architecture`. Only an unreadable file is an error; one that
-    /// does not parse is [`BaseArchitecture::Unusable`].
-    pub fn load_base(path: &Path) -> Result<BaseArchitecture, LoadError> {
-        let text = read(path)?;
-        Ok(match Self::parse(&text) {
-            Ok(policy) => BaseArchitecture::Loaded(policy),
-            Err(error) => BaseArchitecture::Unusable(UnusableBase {
-                path: path.to_path_buf(),
-                line: error.span().map(|span| line_of(&text, span.start)),
-                error,
-            }),
-        })
     }
 }
 

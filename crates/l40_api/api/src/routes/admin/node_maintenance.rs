@@ -1,0 +1,527 @@
+use std::{collections::HashSet, time::Duration};
+
+use axum::{
+    Extension, Json,
+    extract::{Path, Query, State},
+    http::StatusCode,
+    response::IntoResponse,
+};
+use futures_util::{StreamExt, stream};
+use pplx_space_accounts::NodeId;
+use pplx_space_bearer_token::SpaceBearerToken;
+use pplx_space_cluster_trigger_queue::enqueue_triggers;
+use pplx_space_direct_coordinator::{DirectNode, DirectNodeRegistration, DirectNodeUpdate};
+use pplx_space_node_api_client::proto::{
+    GetNodeInfoRequest, NodeRole as ProtoNodeRole, NodeSource, PullTemplateRequest, TransferSource,
+    node_info_client::NodeInfoClient, transfer_source::Source,
+};
+use pplx_space_node_api_client::{BuilderApiClient, NodeApiClient, WorkerApiClient};
+use pplx_space_node_model::{NodeManagedBy, NodeRole, SubstrateKind};
+use pplx_space_node_registration_store::direct::registry as direct_registry;
+use pplx_space_postgres_pool::{Db, DbError, DbErrorKind};
+use pplx_space_state_reconciliation::{FACET_NETWORK_POLICY, ReconcileFacet, ReconcileReason};
+use pplx_space_template_mgr_client::proto::{
+    DeleteTemplateBuildRequest, DeleteTemplateRequest, TemplateRef,
+};
+use pplx_space_template_model::TemplateName;
+use serde::{Deserialize, Deserializer, Serialize, de};
+use time::OffsetDateTime;
+use tonic::transport::Endpoint;
+
+use crate::{
+    middleware::auth::AuthUser,
+    reconcile_queue::{
+        ReconcileRef, enqueue_node_reconcile_refs_and_trigger,
+        enqueue_node_reconcile_refs_for_nodes,
+    },
+    routes::{AppState, admin::support::require_managing_org_admin},
+};
+
+mod node_api;
+mod node_status;
+mod node_templates;
+
+use node_api::*;
+pub use node_status::*;
+pub use node_templates::*;
+
+#[derive(Debug, Clone)]
+struct NodeRow {
+    id: NodeId,
+    name: Option<String>,
+    address: Option<String>,
+    node_api_endpoint: Option<String>,
+    role: NodeRole,
+    managed_by: NodeManagedBy,
+    state: Option<String>,
+    metadata: Option<serde_json::Value>,
+    last_heartbeat: Option<OffsetDateTime>,
+    created_at: OffsetDateTime,
+    updated_at: Option<OffsetDateTime>,
+    deleted_at: Option<OffsetDateTime>,
+    node_name: Option<String>,
+}
+
+impl From<direct_registry::RegistryNodeRow> for NodeRow {
+    fn from(row: direct_registry::RegistryNodeRow) -> Self {
+        Self {
+            id: row.id,
+            name: row.name,
+            address: row.address,
+            node_api_endpoint: row.node_api_endpoint,
+            role: row.role,
+            managed_by: row.managed_by,
+            state: row.state,
+            metadata: row.metadata,
+            last_heartbeat: row.last_heartbeat,
+            created_at: row.created_at,
+            updated_at: row.updated_at,
+            deleted_at: row.deleted_at,
+            node_name: row.node_name,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct NodeResponse {
+    id: NodeId,
+    name: Option<String>,
+    address: Option<String>,
+    node_api_endpoint: Option<String>,
+    role: String,
+    managed_by: String,
+    state: Option<String>,
+    metadata: serde_json::Value,
+    last_heartbeat: Option<String>,
+    created_at: String,
+    updated_at: Option<String>,
+    deleted_at: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateNodeRequest {
+    id: Option<NodeId>,
+    name: Option<String>,
+    address: Option<String>,
+    node_api_endpoint: String,
+    role: NodeRole,
+    state: Option<String>,
+    #[serde(default = "empty_metadata")]
+    metadata: serde_json::Value,
+    #[serde(default)]
+    verify: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateNodeRequest {
+    name: Option<String>,
+    address: Option<String>,
+    node_api_endpoint: Option<String>,
+    role: Option<NodeRole>,
+    state: Option<String>,
+    metadata: Option<serde_json::Value>,
+    #[serde(default)]
+    verify: bool,
+}
+
+fn empty_metadata() -> serde_json::Value {
+    serde_json::json!({})
+}
+
+fn format_time(value: OffsetDateTime) -> String {
+    value
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap_or_default()
+}
+
+fn format_optional_time(value: Option<OffsetDateTime>) -> Option<String> {
+    value.map(format_time)
+}
+
+fn api_error(
+    status: StatusCode,
+    message: impl Into<String>,
+) -> (StatusCode, Json<serde_json::Value>) {
+    (status, Json(serde_json::json!({"error": message.into()})))
+}
+
+/// This surface's constraint-specific shapes, falling through to the shared
+/// admin classifier.
+///
+/// The special cases below are more specific than anything generic — a unique
+/// violation on `nodes` means the node already exists, and each check
+/// constraint names the field the operator got wrong — so they stay ahead of
+/// it. Everything else, contention included, is the same question the rest of
+/// `/admin/v1` answers, and answering it twice is how the two answers diverge.
+pub(super) fn db_error(err: DbError) -> (StatusCode, Json<serde_json::Value>) {
+    if err.kind() == DbErrorKind::UniqueViolation {
+        return api_error(StatusCode::CONFLICT, "Node already exists");
+    }
+    if err.kind() == DbErrorKind::CheckViolation {
+        return match err.constraint() {
+            Some("nodes_role_check") => api_error(
+                StatusCode::BAD_REQUEST,
+                "role must be one of: worker, builder, cluster",
+            ),
+            Some("node_direct_metadata_is_object") => {
+                api_error(StatusCode::BAD_REQUEST, "metadata must be an object")
+            }
+            _ => {
+                tracing::warn!(
+                    error = %err,
+                    constraint = err.constraint().unwrap_or("unknown"),
+                    "admin node maintenance check constraint failed"
+                );
+                api_error(StatusCode::INTERNAL_SERVER_ERROR, "Internal server error")
+            }
+        };
+    }
+    if err.sqlstate() == Some("22P02") {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "address must be a valid IP address",
+        );
+    }
+    crate::routes::admin::support::db_error(err)
+}
+
+/// The admin row of a node the registry just wrote, which has no Kubernetes
+/// registration.
+fn registered_row(node: DirectNode) -> NodeRow {
+    NodeRow {
+        id: node.id,
+        name: node.name,
+        address: node.address,
+        node_api_endpoint: Some(node.node_api_endpoint),
+        role: node.role,
+        managed_by: node.managed_by,
+        state: node.state,
+        metadata: Some(node.metadata),
+        last_heartbeat: node.last_heartbeat,
+        created_at: node.created_at,
+        updated_at: Some(node.updated_at),
+        deleted_at: node.deleted_at,
+        node_name: None,
+    }
+}
+
+fn node_response(row: NodeRow) -> NodeResponse {
+    NodeResponse {
+        id: row.id,
+        name: row.name.clone().or(row.node_name),
+        address: row.address,
+        node_api_endpoint: row.node_api_endpoint,
+        role: row.role.to_string(),
+        managed_by: row.managed_by.to_string(),
+        state: row.state,
+        metadata: row.metadata.unwrap_or_else(|| serde_json::json!({})),
+        last_heartbeat: format_optional_time(row.last_heartbeat),
+        created_at: format_time(row.created_at),
+        updated_at: format_optional_time(row.updated_at),
+        deleted_at: format_optional_time(row.deleted_at),
+    }
+}
+
+/// The substrate whose nodes this registry owns. Every registry write to
+/// `nodes`/`node_direct` binds it, and an update's `verify` proceeds only for
+/// a live node of it, so registration never changes a node another substrate
+/// manages. Its reads (`fetch_node`, `fetch_nodes`) return nodes of every
+/// substrate, and the template pull and delete routes (`node_templates.rs`)
+/// act on any node `fetch_node` returns.
+const REGISTRY_SUBSTRATE: SubstrateKind = SubstrateKind::Space;
+
+fn require_admin_node_registry(
+    state: &AppState,
+) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
+    if !state
+        .sandbox_controller
+        .substrate_capabilities()
+        .registers_nodes_via_admin_api
+    {
+        return Err(api_error(
+            StatusCode::NOT_IMPLEMENTED,
+            "direct node registry is only available for the direct/self-managed substrate",
+        ));
+    }
+    Ok(())
+}
+
+fn inventory_entry_to_row(
+    entry: crate::controllers::substrate::NodeInventoryEntry,
+) -> Option<NodeRow> {
+    Some(NodeRow {
+        id: entry.id,
+        name: entry.name,
+        address: entry.address.map(Into::into),
+        node_api_endpoint: None,
+        role: entry.role,
+        managed_by: entry.managed_by,
+        state: entry.state,
+        metadata: None,
+        last_heartbeat: entry.last_heartbeat,
+        created_at: entry.created_at,
+        updated_at: None,
+        deleted_at: None,
+        node_name: entry.substrate_node_id,
+    })
+}
+
+async fn fetch_node(db: &Db, id: NodeId) -> Result<Option<NodeRow>, DbError> {
+    Ok(direct_registry::registry_node(db, id)
+        .await?
+        .map(NodeRow::from))
+}
+
+async fn fetch_nodes(
+    db: &Db,
+    role: Option<NodeRole>,
+    include_deleted: bool,
+) -> Result<Vec<NodeRow>, DbError> {
+    Ok(direct_registry::registry_nodes(db, role, include_deleted)
+        .await?
+        .into_iter()
+        .map(NodeRow::from)
+        .collect())
+}
+
+async fn fetch_inventory_nodes(
+    state: &AppState,
+    role_filter: Option<NodeRole>,
+) -> Result<Vec<NodeRow>, (StatusCode, Json<serde_json::Value>)> {
+    if let Some(entries) = state
+        .sandbox_controller
+        .list_inventory_nodes(role_filter.map(NodeRole::as_str))
+        .await
+        .map_err(|err| {
+            api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("substrate inventory error: {err}"),
+            )
+        })?
+    {
+        return Ok(entries
+            .into_iter()
+            .filter_map(inventory_entry_to_row)
+            .collect());
+    }
+    fetch_nodes(&state.pool, role_filter, false)
+        .await
+        .map_err(db_error)
+}
+
+async fn enqueue_default_node_publish(db: &Db, node: &NodeRow, reason: ReconcileReason) {
+    if !node_supports_state_reconciliation(node.role) {
+        return;
+    }
+    if let Err(error) =
+        enqueue_node_reconcile_refs_and_trigger(db, node.id, &default_node_publish_refs(), reason)
+            .await
+    {
+        tracing::warn!(
+            node_id = %node.id,
+            %error,
+            "failed to enqueue node state reconciliation"
+        );
+    }
+}
+
+pub async fn create_node(
+    State(state): State<AppState>,
+    Extension(AuthUser(actor)): Extension<AuthUser>,
+    Json(req): Json<CreateNodeRequest>,
+) -> impl IntoResponse {
+    if let Err(err) = require_managing_org_admin(&state.pool, &actor).await {
+        return err.into_response();
+    }
+    if let Err(err) = require_admin_node_registry(&state) {
+        return err.into_response();
+    }
+    let role = req.role;
+    if !req.metadata.is_object() {
+        return api_error(StatusCode::BAD_REQUEST, "metadata must be an object").into_response();
+    }
+    let endpoint = match normalize_node_api_endpoint(&req.node_api_endpoint) {
+        Ok(endpoint) => endpoint,
+        Err(err) => return err.into_response(),
+    };
+
+    let mut node_id = req.id.unwrap_or_else(NodeId::new);
+    if req.verify {
+        let verified_id = match verify_node_endpoint(&endpoint, role).await {
+            Ok(id) => id,
+            Err(err) => return err.into_response(),
+        };
+        if let Some(requested_id) = req.id
+            && requested_id != verified_id
+        {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                format!("node id mismatch: expected {requested_id}, got {verified_id}"),
+            )
+            .into_response();
+        }
+        node_id = verified_id;
+    }
+
+    let reuse_deleted_by_endpoint = !req.verify && req.id.is_none();
+    let registration = DirectNodeRegistration {
+        node_id,
+        name: req.name.as_deref(),
+        address: req.address.as_deref(),
+        node_api_endpoint: &endpoint,
+        role,
+        managed_by: REGISTRY_SUBSTRATE,
+        state: req.state.as_deref(),
+        metadata: &req.metadata,
+        stamp_heartbeat: req.verify,
+    };
+    let reactivated = pplx_space_direct_coordinator::reactivate_node(
+        &state.pool,
+        &registration,
+        reuse_deleted_by_endpoint,
+    )
+    .await
+    .map(|node| node.map(registered_row));
+
+    match reactivated {
+        Ok(Some(row)) => {
+            enqueue_default_node_publish(&state.pool, &row, ReconcileReason::NodeRegistered).await;
+            return (StatusCode::CREATED, Json(node_response(row))).into_response();
+        }
+        Ok(None) => {}
+        Err(err) => return db_error(err).into_response(),
+    }
+
+    let result = pplx_space_direct_coordinator::create_node(&state.pool, &registration)
+        .await
+        .map(registered_row);
+
+    match result {
+        Ok(row) => {
+            enqueue_default_node_publish(&state.pool, &row, ReconcileReason::NodeRegistered).await;
+            (StatusCode::CREATED, Json(node_response(row))).into_response()
+        }
+        Err(err) => db_error(err).into_response(),
+    }
+}
+
+pub async fn update_node(
+    State(state): State<AppState>,
+    Extension(AuthUser(actor)): Extension<AuthUser>,
+    Path(id): Path<NodeId>,
+    Json(req): Json<UpdateNodeRequest>,
+) -> impl IntoResponse {
+    if let Err(err) = require_managing_org_admin(&state.pool, &actor).await {
+        return err.into_response();
+    }
+    if let Err(err) = require_admin_node_registry(&state) {
+        return err.into_response();
+    }
+    if let Some(metadata) = req.metadata.as_ref()
+        && !metadata.is_object()
+    {
+        return api_error(StatusCode::BAD_REQUEST, "metadata must be an object").into_response();
+    }
+    let endpoint = match req.node_api_endpoint.as_deref() {
+        Some(endpoint) => match normalize_node_api_endpoint(endpoint) {
+            Ok(endpoint) => Some(endpoint),
+            Err(err) => return err.into_response(),
+        },
+        None => None,
+    };
+    let existing = if req.verify {
+        match fetch_node(&state.pool, id).await {
+            Ok(Some(node))
+                if node.deleted_at.is_none() && node.managed_by == REGISTRY_SUBSTRATE =>
+            {
+                Some(node)
+            }
+            Ok(_) => return api_error(StatusCode::NOT_FOUND, "Node not found").into_response(),
+            Err(err) => return db_error(err).into_response(),
+        }
+    } else {
+        None
+    };
+    if req.verify {
+        let existing = existing.as_ref().expect("existing node loaded for verify");
+        let desired_endpoint = match endpoint
+            .as_deref()
+            .or(existing.node_api_endpoint.as_deref())
+        {
+            Some(endpoint) => endpoint,
+            None => {
+                return api_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "node has no node_api_endpoint",
+                )
+                .into_response();
+            }
+        };
+        let desired_role = req.role.unwrap_or(existing.role);
+        match verify_node_endpoint(desired_endpoint, desired_role).await {
+            Ok(verified_id) if verified_id == id => {}
+            Ok(verified_id) => {
+                return api_error(
+                    StatusCode::BAD_REQUEST,
+                    format!("node id mismatch: expected {id}, got {verified_id}"),
+                )
+                .into_response();
+            }
+            Err(err) => return err.into_response(),
+        }
+    }
+    let update = DirectNodeUpdate {
+        node_id: id,
+        managed_by: REGISTRY_SUBSTRATE,
+        name: req.name.as_deref(),
+        address: req.address.as_deref(),
+        node_api_endpoint: endpoint.as_deref(),
+        role: req.role,
+        state: req.state.as_deref(),
+        metadata: req.metadata.as_ref(),
+        stamp_heartbeat: req.verify,
+    };
+    let result = pplx_space_direct_coordinator::update_node(&state.pool, &update)
+        .await
+        .map(|node| node.map(registered_row));
+
+    match result {
+        Ok(Some(row)) => {
+            enqueue_default_node_publish(&state.pool, &row, ReconcileReason::NodeUpdated).await;
+            Json(node_response(row)).into_response()
+        }
+        Ok(None) => api_error(StatusCode::NOT_FOUND, "Node not found").into_response(),
+        Err(err) => db_error(err).into_response(),
+    }
+}
+
+pub async fn delete_node(
+    State(state): State<AppState>,
+    Extension(AuthUser(actor)): Extension<AuthUser>,
+    Path(id): Path<NodeId>,
+) -> impl IntoResponse {
+    if let Err(err) = require_managing_org_admin(&state.pool, &actor).await {
+        return err.into_response();
+    }
+    if let Err(err) = require_admin_node_registry(&state) {
+        return err.into_response();
+    }
+
+    let result = pplx_space_node_registration_store::direct::delete_direct_node(
+        &state.pool,
+        id,
+        REGISTRY_SUBSTRATE,
+    )
+    .await;
+
+    match result {
+        Ok(count) if count > 0 => StatusCode::NO_CONTENT.into_response(),
+        Ok(_) => api_error(StatusCode::NOT_FOUND, "Node not found").into_response(),
+        Err(err) => db_error(err).into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests;

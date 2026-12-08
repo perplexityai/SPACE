@@ -1,6 +1,6 @@
 //! Compile the same contract module as EnvKey/EnvValue/EnvMap, without Cargo.
 
-#[path = "../crates/libs/guest-process/src/env/contract.rs"]
+#[path = "../crates/l10_foundation/env/map/src/contract.rs"]
 mod contract;
 
 use contract::*;

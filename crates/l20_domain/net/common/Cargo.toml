@@ -1,0 +1,44 @@
+[package]
+name = "pplx-space-net-common"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+serde = [
+    "dep:hex",
+    "dep:serde",
+    "dep:serde_json",
+    "dep:sha2",
+    "pplx-space-domain-name/serde",
+    "pplx-space-ip-cidr/serde",
+    "uuid/serde",
+]
+
+[dependencies]
+http = { workspace = true }
+hex = { workspace = true, optional = true }
+pplx-space-domain-name = { workspace = true }
+pplx-space-ip-cidr = { workspace = true }
+prost = { workspace = true }
+serde = { workspace = true, features = ["derive"], optional = true }
+serde_json = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }
+thiserror = { workspace = true }
+uuid = { workspace = true }
+
+[build-dependencies]
+anyhow = { workspace = true }
+pplx-space-common-proto-build = { workspace = true }
+tonic-prost-build = { workspace = true }
+
+[dev-dependencies]
+rstest = { workspace = true }
+serde_json = { workspace = true }

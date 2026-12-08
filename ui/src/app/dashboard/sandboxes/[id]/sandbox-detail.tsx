@@ -4,10 +4,10 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import Link from 'next/link';
 import { useParams, useRouter } from 'next/navigation';
 import {
+  Alert,
   Button,
   Card,
   Descriptions,
-  Form,
   Input,
   App,
   Popconfirm,
@@ -19,6 +19,9 @@ import {
   theme,
 } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
+import type { Terminal as XtermTerminal } from '@xterm/xterm';
+import type { FitAddon } from '@xterm/addon-fit';
+import '@xterm/xterm/css/xterm.css';
 import {
   ArrowLeftOutlined,
   CameraOutlined,
@@ -35,11 +38,10 @@ import {
   RightOutlined,
   RollbackOutlined,
   SaveOutlined,
-  SendOutlined,
   StopOutlined,
   ThunderboltOutlined,
 } from '@ant-design/icons';
-import { sandboxLabelOrId, sandboxUuidPart } from '@/lib/sandbox-id';
+import { parseSandboxRef, safeDecodeURIComponent, sandboxLabelOrId, sandboxUuidPart } from '@/lib/sandbox-id';
 import { runSandboxCommand, type ProcessRunResult } from '@/lib/data-plane-process';
 import {
   openSandboxTerminal,
@@ -47,34 +49,60 @@ import {
   type TerminalSessionEvent,
 } from '@/lib/data-plane-terminal';
 import {
-  ROLLBACK_NOT_ENABLED,
-  SNAPSHOTS_NOT_ENABLED,
-  isHiddenOperationError,
-} from '@/lib/hidden-operations';
+  binaryStringToBytes,
+  debounce,
+  isMacPlatform,
+  keepCurrentConnection,
+  shouldEndSessionOnDisable,
+  TERMINAL_ENV,
+  TERMINAL_RESIZE_DEBOUNCE_MS,
+  TERMINAL_SHELL_COMMAND,
+  TerminalInputGate,
+  terminalEventText,
+  terminalKeyAction,
+  terminalLinkUrl,
+  terminalNotice,
+  type TerminalInput,
+} from '@/lib/terminal-pane';
+import { terminalColors } from '@/lib/curiosity-theme';
+import { isHiddenOperationError } from '@/lib/hidden-operations';
 import {
   forceConsoleSandboxAction,
   forceDeleteConsoleSandbox,
   getConsoleSandbox,
+  getConsoleSnapshots,
   getPublicPage,
-  publicSnapshotToConsoleSnapshot,
+  getSandboxDebug,
+  getSandboxOperations,
+  type AdminOperationRecord,
   publicTemplateToConsoleTemplate,
-  postPublicOperation,
+  SANDBOX_READ_TIMEOUT_MS,
   updateConsoleSandbox,
   waitForAdminOperation,
 } from '@/lib/public-api';
 import type {
   NetworkPolicyV1,
-  PublicSnapshot,
   PublicTemplate,
   Sandbox,
   SnapshotInfo,
   Template,
 } from '@/lib/types';
 import { tablePagination } from '@/lib/table-pagination';
+import { useAuth } from '@/lib/auth';
+import { isOwnOrg } from '@/lib/own-org';
+import { serialReads, withTimeout } from '@/lib/serial-reads';
+import { listsSnapshotsOn } from '@/lib/admin-fallback';
+import { RollbackButton, RollbackRefusalNote, useSnapshotRollback, type SnapshotRollback } from '@/components/snapshot-rollback';
+import { rollbackRoute, rollbackTargets, snapshotTimeMs, type RollbackTarget } from '@/lib/rollback-targets';
+import { formatAge, formatBytes, sectionData, sectionError, snapshotKey, snapshotStorageById, snapshotStorageLabel, type DebugSnapshot } from '@/lib/sandbox-debug';
+import {
+  CATALOG_NOTE, CATALOG_TITLE, NODE_NOTE, RECORDS_NOTE, catalogEmptyText, currentInventory, nodeEmptyText, nodeListing, observePeriodic,
+  type InventoryGeneration, type NodeListing,
+} from '@/lib/snapshot-catalog';
+import { OperationsCard, OrgLink, PlacementCard, QuarantineCard, ResourcesCard, TimelineCard, UserLink, type DebugView } from './sandbox-insight';
 import NetworkPolicyDesigner, {
   compactNetworkPolicyLabel,
   NetworkPolicyDetails,
-  networkPoliciesEqual,
   summarizeNetworkPolicy,
 } from '@/components/network-policy-designer';
 import NetworkPolicyGenerationTag from '@/components/network-policy-generation-tag';
@@ -124,7 +152,9 @@ function datadogTimeWindowParams(createdAt: string | null): DatadogTimeWindowPar
   };
 }
 
-function datadogLogsUrl(sandbox: Sandbox, timeWindowParams: DatadogTimeWindowParams): string {
+// The configured Datadog Logs explorer URL with the sandbox's query and time
+// window; the configured URL's other parameters are kept.
+function datadogLogsUrl(sandbox: Sandbox, timeWindowParams: DatadogTimeWindowParams, logsUrl: string): string {
   const sandboxUuid = sandboxUuidPart(sandbox.id);
   const sandboxPodName = `space-sbx-${sandboxIdWithoutDashes(sandbox.id)}-*`;
   const params = new URLSearchParams({
@@ -142,7 +172,9 @@ function datadogLogsUrl(sandbox: Sandbox, timeWindowParams: DatadogTimeWindowPar
     ...timeWindowParams,
   });
 
-  return `https://app.datadoghq.com/logs?${params.toString()}`;
+  const url = new URL(logsUrl);
+  params.forEach((value, key) => url.searchParams.set(key, value));
+  return url.toString();
 }
 
 function datadogDebugDashboardUrl(
@@ -182,14 +214,6 @@ function statusTag(status: string | null, failureReason?: string | null) {
     return <Tooltip title={failureReason}>{tag}</Tooltip>;
   }
   return tag;
-}
-
-function formatBytes(n: number | null | undefined) {
-  if (n === null || n === undefined) return '—';
-  if (n >= 1e9) return `${(n / 1e9).toFixed(1)} GB`;
-  if (n >= 1e6) return `${(n / 1e6).toFixed(1)} MB`;
-  if (n >= 1e3) return `${(n / 1e3).toFixed(1)} KB`;
-  return `${n} B`;
 }
 
 type SemVer = {
@@ -325,7 +349,7 @@ function templateDisplay(sandbox: Sandbox) {
   if (!sandbox.template) return '—';
   const contentHash = sandboxTemplateHash(sandbox);
   return (
-    <Space direction="vertical" size={0} style={{ maxWidth: '100%' }}>
+    <Space orientation="vertical" size={0} style={{ maxWidth: '100%' }}>
       <span>{sandbox.template}</span>
       {contentHash ? (
         <Text
@@ -350,11 +374,14 @@ function CollapsibleCard({
   extra,
   children,
   defaultOpen = true,
+  keepMounted = false,
 }: {
   title: React.ReactNode;
   extra?: React.ReactNode;
   children: React.ReactNode;
   defaultOpen?: boolean;
+  // Hide the collapsed body instead of unmounting it.
+  keepMounted?: boolean;
 }) {
   const [open, setOpen] = useState(defaultOpen);
   return (
@@ -373,7 +400,7 @@ function CollapsibleCard({
       )}
       extra={extra}
     >
-      {open ? children : null}
+      {keepMounted ? <div hidden={!open}>{children}</div> : (open ? children : null)}
     </Card>
   );
 }
@@ -387,46 +414,285 @@ function snapshotCodec(type: string): { label: string; color: string } {
   return { label: type || '—', color: 'default' };
 }
 
-function SnapshotsCard({ sandboxId }: { sandboxId: string }) {
-  const { message } = App.useApp();
+// When no snapshot API serves the sandbox (snapshot operations not enabled for
+// the operator's organization, or another organization's sandbox on a release
+// without the admin snapshot list), list every snapshot record the admin
+// debug route reports, which the snapshot lists filter (`RECORDS_NOTE`).
+function AdminSnapshotsTable({
+  snapshots,
+  error,
+  pending,
+  nodeListing,
+  nowMs,
+}: {
+  snapshots: DebugSnapshot[];
+  error: string | null;
+  pending: boolean;
+  nodeListing: NodeListing;
+  nowMs: number;
+}) {
+  const { token } = theme.useToken();
+  const totalBytes = snapshots.reduce((acc, s) => acc + (s.size_bytes || 0), 0);
+  const columns: ColumnsType<DebugSnapshot> = [
+    { title: 'ID', dataIndex: 'id', ellipsis: true, render: (v: string, snap) => <Text code copyable={{ text: v }}>{snap.label || v}</Text> },
+    {
+      title: 'Codec', dataIndex: 'type', width: 110,
+      render: (v: string) => {
+        const codec = snapshotCodec(v);
+        return <Tag color={codec.color}>{codec.label}</Tag>;
+      },
+    },
+    { title: 'State', dataIndex: 'state', width: 100, render: (v: string) => <Tag color={v === 'ready' ? 'green' : v === 'failed' ? 'red' : 'default'}>{v}</Tag> },
+    { title: 'Age', dataIndex: 'timestamp', width: 90, render: (v: string) => <Tooltip title={v}>{formatAge(v, nowMs)}</Tooltip> },
+    { title: 'Size', dataIndex: 'size_bytes', width: 100, render: (v: number | null) => formatBytes(v) },
+    { title: 'Tier', dataIndex: 'retention_tier', width: 90, render: (v: string | null) => v || '—' },
+    { title: 'Storage', dataIndex: 'storage', width: 200, render: (v: DebugSnapshot['storage']) => snapshotStorageLabel(v) ?? '' },
+    { title: 'Failure', dataIndex: 'failure_reason', render: (v: string | null) => (v ? <Text type="danger">{v}</Text> : '—') },
+  ];
+  return (
+    <Table
+      columns={columns}
+      dataSource={snapshots}
+      rowKey="id"
+      size="small"
+      pagination={tablePagination('snapshots', 10)}
+      loading={pending}
+      locale={{ emptyText: catalogEmptyText(!!error, nodeListing, 'records') }}
+      footer={() =>
+        snapshots.length === 0 ? null : (
+          <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12, color: token.colorTextSecondary }}>
+            <span>{snapshots.length} snapshot{snapshots.length === 1 ? '' : 's'}</span>
+            <span>total {formatBytes(totalBytes)}</span>
+          </div>
+        )
+      }
+    />
+  );
+}
+
+// The snapshots the sandbox's node reports keeping, from the debug view the page
+// already reads on its cadence (no read of its own, and no audit event), with
+// Rollback: the node rolls back only to one of these names
+// (`rollbackTargets`). Each catalog row above is a `snap_` ID the node does
+// not know.
+function NodeSnapshotsTable({
+  debugView,
+  targets,
+  listing,
+  route,
+  rollback,
+  nowMs,
+}: {
+  debugView: DebugView;
+  targets: RollbackTarget[];
+  listing: NodeListing;
+  route: ReturnType<typeof rollbackRoute>;
+  rollback: SnapshotRollback;
+  nowMs: number;
+}) {
+  const debug = debugView.debug;
+  const error = debugView.error ?? (debug ? sectionError(debug.snapshots) : null);
+  const columns: ColumnsType<RollbackTarget> = [
+    { title: 'Name', key: 'name', ellipsis: true, render: (_, target) => <Text code copyable={{ text: target.snapshotName }}>{target.snapshotName}</Text> },
+    {
+      title: 'Codec', key: 'type', width: 110,
+      render: (_, target) => {
+        const codec = snapshotCodec(target.row.type);
+        return <Tag color={codec.color}>{codec.label}</Tag>;
+      },
+    },
+    { title: 'State', key: 'state', width: 100, render: (_, target) => <Tag color={target.row.state === 'ready' ? 'green' : 'default'}>{target.row.state}</Tag> },
+    {
+      title: 'Age', key: 'age', width: 90,
+      render: (_, target) => {
+        const at = snapshotTimeMs(target.row.timestamp);
+        return <Tooltip title={target.row.timestamp}>{at === null ? '—' : formatAge(new Date(at).toISOString(), nowMs)}</Tooltip>;
+      },
+    },
+    { title: 'Size', key: 'size', width: 100, render: (_, target) => formatBytes(target.row.size_bytes) },
+    {
+      title: 'Action', key: 'action', width: 130,
+      render: (_, target) => (
+        <RollbackButton snapshotName={target.snapshotName} unavailable={route.reason ?? target.unavailable} state={rollback} />
+      ),
+    },
+  ];
+  return (
+    <div style={{ marginTop: 16 }}>
+      <Space size={8} wrap style={{ marginBottom: 8 }}>
+        <Text strong>On the node</Text>
+        <Text type="secondary" style={{ fontSize: 12 }}>
+          {NODE_NOTE}
+        </Text>
+        <RollbackRefusalNote state={rollback} />
+      </Space>
+      {error ? (
+        <Alert type="warning" showIcon style={{ marginBottom: 8 }} title={`Could not load the node's snapshots: ${error}`} />
+      ) : null}
+      <Table
+        columns={columns}
+        dataSource={targets}
+        rowKey="snapshotName"
+        size="small"
+        pagination={tablePagination('node-snapshots', 10)}
+        loading={!debug && !debugView.error}
+        locale={{ emptyText: nodeEmptyText(!!error, listing) }}
+      />
+    </div>
+  );
+}
+
+function SnapshotsCard({
+  sandboxId,
+  orgId,
+  sandboxStatus,
+  periodicSnapshots,
+  inventoryGeneration,
+  ownOrg,
+  debugView,
+  onRollbackSettled,
+  reloadKey,
+  nowMs,
+}: {
+  sandboxId: string;
+  orgId: string | null;
+  sandboxStatus: string | null;
+  // Whether the node runs the sandbox with periodic snapshots on (its
+  // observed `snapshots_enabled`), or null when the API does not say.
+  periodicSnapshots: boolean | null;
+  // The inventory generation `periodicSnapshots` was observed in: a debug
+  // view read in an older one shows no node rows (`currentInventory`).
+  inventoryGeneration: number;
+  // `isOwnOrg`: the operator's own organization lists through the public
+  // routes; another lists through the admin list (see `listSnapshots`).
+  ownOrg: boolean;
+  debugView: DebugView;
+  // Runs once a rollback's outcome is known: the page reloads, as after any
+  // action.
+  onRollbackSettled: () => void;
+  // Changes on every insight load (the page's Refresh, each action, and every
+  // 20 s). The own organization's card lists its snapshots again each time;
+  // another organization's does not, because each admin list read writes an
+  // admin audit event: it lists when it opens and on its Refresh button. A
+  // failed listing after a good one keeps the last good one, with a warning;
+  // a card whose first listing failed recovers at the next listing that
+  // succeeds.
+  reloadKey: number;
+  nowMs: number;
+}) {
+  const debug = debugView.debug;
   const { token } = theme.useToken();
   const [snapshots, setSnapshots] = useState<SnapshotInfo[]>([]);
+  // The admin page held `ADMIN_SNAPSHOT_PAGE_LIMIT` rows and older ones exist.
+  const [more, setMore] = useState(false);
   const [loading, setLoading] = useState(true);
   const [snapshotsOff, setSnapshotsOff] = useState(false);
-  const [rollbackOff, setRollbackOff] = useState(false);
+  // What the admin list last answered for this sandbox, which decides
+  // whether another organization's rollback is offered (`rollbackRoute`).
+  const [adminList, setAdminList] = useState<'listed' | 'none' | 'unknown'>('unknown');
+  const [listingError, setListingError] = useState<string | null>(null);
+  // When the shown listing loaded, while a later listing has failed.
+  const [staleSince, setStaleSince] = useState<number | null>(null);
 
-  const refresh = () => {
-    setLoading(true);
-    getPublicPage<PublicSnapshot>(`/sandboxes/${sandboxId}/snapshots`)
-      .then((items) => setSnapshots(items.map(publicSnapshotToConsoleSnapshot)))
-      .catch((err: any) => {
-        if (isHiddenOperationError(err)) {
+  // Retries and Refresh can overlap; only the newest listing may write.
+  const listingRequest = useRef(0);
+  // When the last good listing of this sandbox loaded, if one has.
+  const listedAt = useRef<number | null>(null);
+  const refresh = (background = false) => {
+    const request = ++listingRequest.current;
+    if (!background) setLoading(true);
+    getConsoleSnapshots(sandboxId, { ownOrg })
+      .then((listing) => {
+        if (request !== listingRequest.current) return;
+        // Another organization's sandbox on a release without the admin
+        // list: the admin view below lists its snapshots.
+        if (listing.via === 'none') {
+          listedAt.current = null;
+          setAdminList('none');
           setSnapshotsOff(true);
+          setListingError(null);
+          setStaleSince(null);
           return;
         }
-        message.error(err.message || 'failed to load snapshots');
+        listedAt.current = Date.now();
+        setSnapshotsOff(false);
+        setListingError(null);
+        setStaleSince(null);
+        if (listing.via === 'admin') setAdminList('listed');
+        setSnapshots(listing.rows);
+        setMore(listing.via === 'admin' && listing.more);
       })
-      .finally(() => setLoading(false));
-  };
-
-  useEffect(refresh, [sandboxId]);
-
-  const handleRollback = async (snapshotName: string) => {
-    try {
-      await postPublicOperation(`/sandboxes/${sandboxId}:rollback`, {
-        snapshot_name: snapshotName,
-        auto_restart: true,
+      .catch((err: any) => {
+        if (request !== listingRequest.current) return;
+        // A hidden operation means snapshots are not enabled: the admin view
+        // below lists them.
+        if (ownOrg && isHiddenOperationError(err)) {
+          listedAt.current = null;
+          setSnapshotsOff(true);
+          setListingError(null);
+          setStaleSince(null);
+          return;
+        }
+        setListingError(err.message || 'failed to load snapshots');
+        // Any other failure after a good listing keeps that listing; without
+        // one, the admin view lists the snapshots.
+        if (listedAt.current === null) {
+          setSnapshotsOff(true);
+        } else {
+          setStaleSince(listedAt.current);
+        }
+      })
+      .finally(() => {
+        if (request === listingRequest.current) setLoading(false);
       });
-      message.success('Snapshot rollback queued');
-    } catch (err: any) {
-      if (isHiddenOperationError(err)) {
-        setRollbackOff(true);
-        message.info(ROLLBACK_NOT_ENABLED);
-        return;
-      }
-      message.error(err.message || 'failed to queue rollback');
-    }
   };
+
+  useEffect(() => {
+    listedAt.current = null;
+    setStaleSince(null);
+    setAdminList('unknown');
+    refresh();
+  }, [sandboxId, ownOrg]);
+  const firstReload = useRef(true);
+  useEffect(() => {
+    if (firstReload.current) {
+      firstReload.current = false;
+      return;
+    }
+    if (listsSnapshotsOn('page-reload', ownOrg)) refresh(true);
+  }, [reloadKey]);
+
+  // Rollback goes to the node's snapshots (`NodeSnapshotsTable`); the catalog
+  // listing is display-only.
+  const route = rollbackRoute(ownOrg, adminList);
+  const rollback = useSnapshotRollback({ sandboxId, orgId, via: route.via, onSettled: onRollbackSettled });
+  // The node's list, which the empty catalog points at. An inventory the
+  // debug view does not carry is unknown, not empty, and so is one read in an
+  // older generation than the periodic state shown; the page reads it again
+  // as soon as that state changes. An unknown inventory shows no rows, so it
+  // offers no Rollback either.
+  const inventory = currentInventory(sectionData(debug?.snapshots), debugView.generation, inventoryGeneration);
+  const targets = inventory ? rollbackTargets(inventory, sandboxStatus) : [];
+  const listing = nodeListing(inventory ? targets.length : null, periodicSnapshots);
+  const nodeSnapshots = (
+    <NodeSnapshotsTable debugView={debugView} targets={targets} listing={listing} route={route} rollback={rollback} nowMs={nowMs} />
+  );
+  const catalogHeader = (note: string) => (
+    <Space size={8} wrap style={{ marginBottom: 8 }}>
+      <Text strong>{CATALOG_TITLE}</Text>
+      <Text type="secondary" style={{ fontSize: 12 }}>{note}</Text>
+    </Space>
+  );
+  // Refresh and Retry. In a view that showed the control plane's records
+  // instead (no listing yet, or a release without the admin list), the
+  // snapshot API is asked again from the start: an API rolled out since
+  // can answer it.
+  const relist = () => {
+    setSnapshotsOff(false);
+    refresh();
+  };
+
+  const storageById = snapshotStorageById(sectionData(debug?.snapshots)?.snapshots ?? []);
 
   const totalBytes = snapshots.reduce((acc, s) => acc + (s.size_bytes || 0), 0);
 
@@ -439,29 +705,51 @@ function SnapshotsCard({ sandboxId }: { sandboxId: string }) {
         return <Tag color={codec.color}>{codec.label}</Tag>;
       },
     },
+    { title: 'State', dataIndex: 'state', width: 100, render: (v: string) => <Tag color={v === 'ready' ? 'green' : v === 'failed' ? 'red' : 'default'}>{v}</Tag> },
     { title: 'Timestamp', dataIndex: 'timestamp', width: 200, render: (v: string | null) => v ?? '—' },
     { title: 'Size', dataIndex: 'size_bytes', width: 100, render: (v: number) => formatBytes(v) },
-  ];
-  const rollbackColumns: ColumnsType<SnapshotInfo> = rollbackOff ? [] : [
     {
-      title: 'Action', width: 130,
-      render: (_, record) => (
-        <Tooltip title="Roll back sandbox to this snapshot">
-          <Popconfirm
-            title={`Roll back to ${record.id}?`}
-            onConfirm={() => handleRollback(record.id)}
-          >
-            <Button type="link" size="small" icon={<RollbackOutlined />}>Rollback</Button>
-          </Popconfirm>
-        </Tooltip>
-      ),
+      title: 'Storage', width: 220,
+      render: (_, record) => snapshotStorageLabel(storageById.get(snapshotKey(record.id))) ?? '',
     },
   ];
-
   if (snapshotsOff) {
+    const adminSnapshots = sectionData(debug?.snapshots)?.snapshots ?? [];
+    const adminError = debugView.error ?? (debug ? sectionError(debug.snapshots) : null);
     return (
-      <Card size="small" title={<Space><CameraOutlined /> Snapshots</Space>}>
-        <Text type="secondary">{SNAPSHOTS_NOT_ENABLED}</Text>
+      <Card
+        size="small"
+        title={<Space><CameraOutlined /> Snapshots</Space>}
+        extra={
+          listingError ? null : (
+            <Space size={8} wrap>
+              <Text type="secondary" style={{ fontSize: 12 }}>
+                {!ownOrg
+                  ? "This API release lists only your organization's snapshots; showing the control plane's records"
+                  : "Snapshot operations are not enabled for this organization; showing the control plane's records"}
+              </Text>
+              {!ownOrg ? (
+                <Button size="small" icon={<ReloadOutlined />} loading={loading} onClick={relist}>Refresh</Button>
+              ) : null}
+            </Space>
+          )
+        }
+      >
+        {listingError ? (
+          <Alert
+            type="warning"
+            showIcon
+            style={{ marginBottom: 8 }}
+            title={`Could not load snapshots from the snapshot API: ${listingError}. Showing the snapshots the control plane records.`}
+            action={<Button size="small" loading={loading} onClick={relist}>Retry</Button>}
+          />
+        ) : null}
+        {adminError ? (
+          <Alert type="warning" showIcon style={{ marginBottom: 8 }} title={`Could not load the control plane's snapshot records: ${adminError}`} />
+        ) : null}
+        {catalogHeader(RECORDS_NOTE)}
+        <AdminSnapshotsTable snapshots={adminSnapshots} error={adminError} pending={!debug && !debugView.error} nodeListing={listing} nowMs={nowMs} />
+        {nodeSnapshots}
       </Card>
     );
   }
@@ -470,25 +758,49 @@ function SnapshotsCard({ sandboxId }: { sandboxId: string }) {
     <Card
       size="small"
       title={<Space><CameraOutlined /> Snapshots</Space>}
-      extra={<Button size="small" icon={<ReloadOutlined />} onClick={refresh}>Refresh</Button>}
+      extra={(
+        <Space size={8} wrap>
+          {!ownOrg && listedAt.current !== null ? (
+            <Tooltip title="Another organization's snapshots are read through the admin API, and each read is recorded in the admin audit log, so this card does not re-read them on its own.">
+              <Text type="secondary" style={{ fontSize: 12 }}>Listed {new Date(listedAt.current).toLocaleTimeString()}</Text>
+            </Tooltip>
+          ) : null}
+          <Button size="small" icon={<ReloadOutlined />} onClick={relist}>Refresh</Button>
+        </Space>
+      )}
     >
+      {listingError && staleSince !== null ? (
+        <Alert
+          type="warning"
+          showIcon
+          style={{ marginBottom: 8 }}
+          title={`Could not refresh snapshots from the snapshot API: ${listingError}. Showing the listing loaded at ${new Date(staleSince).toLocaleTimeString()}; ${ownOrg ? 'the card retries every 20 s' : 'Retry to read them again'}.`}
+          action={<Button size="small" onClick={relist}>Retry</Button>}
+        />
+      ) : null}
+      {catalogHeader(CATALOG_NOTE)}
       <Table
-        columns={[...columns, ...rollbackColumns]}
+        columns={columns}
         dataSource={snapshots}
         rowKey="id"
         loading={loading}
         size="small"
         pagination={tablePagination('snapshots', 10)}
-        locale={{ emptyText: 'No snapshots' }}
+        locale={{ emptyText: catalogEmptyText(false, listing) }}
         footer={() =>
           snapshots.length === 0 ? null : (
             <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12, color: token.colorTextSecondary }}>
-              <span>{snapshots.length} snapshot{snapshots.length === 1 ? '' : 's'}</span>
-              <span>total {formatBytes(totalBytes)}</span>
+              <span>
+                {more
+                  ? `The newest ${snapshots.length} snapshots; older ones are not listed`
+                  : `${snapshots.length} snapshot${snapshots.length === 1 ? '' : 's'}`}
+              </span>
+              <span>total {formatBytes(totalBytes)}{more ? ' of those listed' : ''}</span>
             </div>
           )
         }
       />
+      {nodeSnapshots}
     </Card>
   );
 }
@@ -529,7 +841,7 @@ function ExecCard({ sandbox }: { sandbox: Sandbox }) {
         </Text>
       )}
     >
-      <Space direction="vertical" style={{ width: '100%' }} size={8}>
+      <Space orientation="vertical" style={{ width: '100%' }} size={8}>
         <Input.TextArea
           value={command}
           onChange={(e) => setCommand(e.target.value)}
@@ -602,110 +914,227 @@ function ExecCard({ sandbox }: { sandbox: Sandbox }) {
 
 type TerminalStatus = 'disconnected' | 'connecting' | 'attached' | 'closed' | 'error';
 
-type TerminalLine = {
-  id: number;
-  stream: 'stdout' | 'stderr' | 'system';
-  text: string;
+type TerminalView = {
+  term: XtermTerminal;
+  fit: FitAddon;
 };
 
-function TerminalCard({ sandbox }: { sandbox: Sandbox }) {
+// Fits the terminal to its pane. A collapsed card's pane has no size, so the
+// terminal keeps its last one.
+function fitTerminal(view: TerminalView) {
+  const proposed = view.fit.proposeDimensions();
+  if (!proposed || !Number.isFinite(proposed.cols) || !Number.isFinite(proposed.rows)) return;
+  if (proposed.cols < 2 || proposed.rows < 1) return;
+  if (proposed.cols === view.term.cols && proposed.rows === view.term.rows) return;
+  view.term.resize(proposed.cols, proposed.rows);
+}
+
+// Without the async clipboard (an insecure origin, or a refusal), a copy
+// command carries the text instead.
+function copyText(text: string) {
+  const legacy = () => {
+    const onCopy = (event: ClipboardEvent) => {
+      event.clipboardData?.setData('text/plain', text);
+      event.preventDefault();
+    };
+    document.addEventListener('copy', onCopy, { capture: true, once: true });
+    try {
+      document.execCommand('copy');
+    } finally {
+      document.removeEventListener('copy', onCopy, { capture: true });
+    }
+  };
+  if (window.isSecureContext && navigator.clipboard) {
+    navigator.clipboard.writeText(text).catch(legacy);
+  } else {
+    legacy();
+  }
+}
+
+// Sandbox output is untrusted: only an http(s) link opens, in a new tab that
+// gets neither this page as its opener nor its URL as the referrer.
+function openTerminalLink(text: string) {
+  const url = terminalLinkUrl(text);
+  if (url) window.open(url, '_blank', 'noopener,noreferrer');
+}
+
+function TerminalCard({ sandbox, ownOrg }: { sandbox: Sandbox; ownOrg: boolean }) {
   const { token } = theme.useToken();
   const [status, setStatus] = useState<TerminalStatus>('disconnected');
-  const [input, setInput] = useState('');
-  const [lines, setLines] = useState<TerminalLine[]>([]);
   const [sessionId, setSessionId] = useState<string | null>(null);
+  const [view, setView] = useState<TerminalView | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [loadAttempt, setLoadAttempt] = useState(0);
   const connectionRef = useRef<TerminalConnection | null>(null);
-  const lineIdRef = useRef(0);
-  const outputRef = useRef<HTMLPreElement | null>(null);
+  // The data plane takes input and resizes once the shell has started; what
+  // is typed before then is held and sent in order.
+  const gateRef = useRef(new TerminalInputGate());
+  // Each Connect starts a generation; a superseded session's late events and
+  // connection are dropped.
+  const generationRef = useRef(0);
+  const paneRef = useRef<HTMLDivElement | null>(null);
   const enabled = sandbox.status === 'started' || sandbox.status === 'running';
   const versionStatus = terminalVersionStatus(sandbox);
   const terminalEnabled = enabled && versionStatus.supported;
   const connecting = status === 'connecting';
-  const attached = status === 'attached';
-  const active = connecting || attached;
+  const active = connecting || status === 'attached';
 
-  const appendLine = (stream: TerminalLine['stream'], text: string) => {
-    if (!text) return;
-    lineIdRef.current += 1;
-    const line = { id: lineIdRef.current, stream, text };
-    setLines((current) => [...current.slice(-400), line]);
+  const endSession = () => {
+    generationRef.current += 1;
+    gateRef.current.close();
+    connectionRef.current?.close();
+    connectionRef.current = null;
   };
 
-  const handleTerminalEvent = (event: TerminalSessionEvent) => {
+  useEffect(() => {
+    const pane = paneRef.current;
+    if (!pane) return;
+    let disposed = false;
+    const disposers: Array<() => void> = [];
+    const disposeAll = () => {
+      for (const dispose of disposers.splice(0).reverse()) dispose();
+    };
+    void (async () => {
+      try {
+        // xterm touches the DOM as it loads, so it is imported in the browser only.
+        const [{ Terminal }, { FitAddon }, { WebLinksAddon }] = await Promise.all([
+          import('@xterm/xterm'),
+          import('@xterm/addon-fit'),
+          import('@xterm/addon-web-links'),
+        ]);
+        if (disposed) return;
+        const term = new Terminal({
+          cursorBlink: true,
+          fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace',
+          fontSize: 13,
+          scrollback: 5000,
+          theme: terminalColors,
+          // OSC 8 hyperlinks open as the addon's plain-text links do.
+          linkHandler: { activate: (_event, text) => openTerminalLink(text) },
+        });
+        disposers.push(() => term.dispose());
+        const fit = new FitAddon();
+        term.loadAddon(fit);
+        term.loadAddon(new WebLinksAddon((_event, uri) => openTerminalLink(uri)));
+        const mac = isMacPlatform(navigator.platform || navigator.userAgent);
+        term.attachCustomKeyEventHandler((event) => {
+          const action = terminalKeyAction(event, term.hasSelection(), mac);
+          if (action === 'terminal') return true;
+          if (event.type === 'keydown' && action !== 'paste') {
+            // A copy chord with nothing selected still must not reach the
+            // browser, where Ctrl+Shift+C opens the DevTools picker.
+            event.preventDefault();
+            if (action === 'copy') {
+              copyText(term.getSelection());
+              term.clearSelection();
+            }
+          }
+          return false;
+        });
+        term.open(pane);
+        const next = { term, fit };
+        fitTerminal(next);
+        term.write('\x1b[2mConnect to open an interactive shell.\x1b[22m\r\n');
+        const send = (input: TerminalInput) => {
+          const now = gateRef.current.write(input);
+          if (now === 'discarded') term.write(terminalNotice('input typed before the shell started was discarded'));
+          else if (now) connectionRef.current?.sendInput(now.data);
+        };
+        term.onData((data) => send({ kind: 'text', data }));
+        term.onBinary((data) => send({ kind: 'bytes', data: binaryStringToBytes(data) }));
+        term.onResize(({ cols, rows }) => {
+          if (gateRef.current.started) connectionRef.current?.resize(cols, rows);
+        });
+        const refit = debounce(() => fitTerminal(next), TERMINAL_RESIZE_DEBOUNCE_MS);
+        const observer = new ResizeObserver(() => refit.schedule());
+        observer.observe(pane);
+        disposers.push(() => refit.cancel(), () => observer.disconnect());
+        setView(next);
+      } catch (err: any) {
+        disposeAll();
+        pane.replaceChildren();
+        if (!disposed) setLoadError(err?.message || String(err));
+      }
+    })();
+    return () => {
+      disposed = true;
+      endSession();
+      disposeAll();
+    };
+  }, [loadAttempt]);
+
+  useEffect(() => {
+    if (shouldEndSessionOnDisable(terminalEnabled, connectionRef.current !== null, connecting)) {
+      endSession();
+      setStatus('closed');
+    }
+  }, [terminalEnabled]);
+
+  const handleTerminalEvent = (generation: number, event: TerminalSessionEvent) => {
+    if (generation !== generationRef.current || !view) return;
+    const text = terminalEventText(event);
+    if (text) view.term.write(text);
     switch (event.type) {
       case 'status':
-        setStatus(event.status === 'closed' ? 'closed' : event.status);
-        if (event.message) appendLine('system', `\n[${event.message}]\n`);
+        setStatus(event.status);
+        if (event.status === 'attached') view.term.focus();
+        if (event.status === 'closed') endSession();
         break;
       case 'started':
-        appendLine('system', `[process ${event.processId}${event.pid ? ` pid ${event.pid}` : ''}]\n`);
-        break;
-      case 'output':
-        appendLine(event.stream, event.text);
-        break;
-      case 'accepted':
+        // The pane may have changed size while the session opened.
+        fitTerminal(view);
+        connectionRef.current?.resize(view.term.cols, view.term.rows);
+        for (const input of gateRef.current.start()) connectionRef.current?.sendInput(input.data);
         break;
       case 'exited':
-        appendLine('system', `\n[process exited: ${event.status} ${event.exitCode}]\n`);
+        endSession();
         setStatus('closed');
-        connectionRef.current = null;
-        break;
-      case 'reconnecting':
-        appendLine('system', `\n[${event.message}]\n`);
         break;
       case 'error':
-        appendLine('system', `\n[error: ${event.message}]\n`);
         setStatus('error');
         break;
     }
   };
 
-  useEffect(() => {
-    outputRef.current?.scrollTo({ top: outputRef.current.scrollHeight });
-  }, [lines]);
-
-  useEffect(() => {
-    if (!terminalEnabled && connectionRef.current) {
-      connectionRef.current.close();
-      connectionRef.current = null;
-      setStatus('closed');
-    }
-  }, [terminalEnabled]);
-
-  useEffect(() => () => {
-    connectionRef.current?.close();
-    connectionRef.current = null;
-  }, []);
-
   const connect = async () => {
-    if (!terminalEnabled || active) return;
+    if (!terminalEnabled || active || !view) return;
+    // A session left open by a retryable error is replaced, not leaked.
+    endSession();
+    const generation = generationRef.current;
+    gateRef.current.open();
     setStatus('connecting');
-    setLines([]);
     setSessionId(null);
+    view.term.reset();
+    fitTerminal(view);
+    view.term.focus();
     try {
-      const connection = await openSandboxTerminal(sandbox.id, handleTerminalEvent, {
-        cols: 100,
-        rows: 30,
-      });
-      connectionRef.current = connection;
-      setSessionId(connection.sessionId);
+      const connection = await openSandboxTerminal(
+        sandbox.id,
+        (event) => handleTerminalEvent(generation, event),
+        {
+          cols: view.term.cols,
+          rows: view.term.rows,
+          command: TERMINAL_SHELL_COMMAND,
+          env: TERMINAL_ENV,
+          ownOrg,
+        },
+      );
+      const current = keepCurrentConnection(connection, generation, generationRef.current);
+      if (!current) return;
+      connectionRef.current = current;
+      setSessionId(current.sessionId);
     } catch (err: any) {
+      if (generation !== generationRef.current) return;
+      endSession();
       setStatus('error');
-      appendLine('system', `[error: ${err.message || 'failed to open terminal'}]\n`);
+      view.term.write(terminalNotice(`error: ${err.message || 'failed to open terminal'}`));
     }
   };
 
   const disconnect = () => {
-    connectionRef.current?.close();
-    connectionRef.current = null;
+    endSession();
     setStatus('closed');
-  };
-
-  const sendInput = () => {
-    const connection = connectionRef.current;
-    if (!connection || !input) return;
-    connection.sendInput(`${input}\n`);
-    setInput('');
+    view?.term.write(terminalNotice('disconnected'));
   };
 
   const shortSessionId = sessionId && sessionId.length > 24
@@ -719,6 +1148,8 @@ function TerminalCard({ sandbox }: { sandbox: Sandbox }) {
 
   return (
     <CollapsibleCard
+      // The emulator and its session survive a collapse.
+      keepMounted
       title={<Space><DesktopOutlined /> Terminal</Space>}
       extra={(
         <Space>
@@ -726,8 +1157,11 @@ function TerminalCard({ sandbox }: { sandbox: Sandbox }) {
           <Button
             size="small"
             icon={<ClearOutlined />}
-            onClick={() => setLines([])}
-            disabled={lines.length === 0}
+            onClick={() => {
+              view?.term.clear();
+              view?.term.focus();
+            }}
+            disabled={!view}
           >
             Clear
           </Button>
@@ -746,7 +1180,7 @@ function TerminalCard({ sandbox }: { sandbox: Sandbox }) {
               type="primary"
               icon={<PlayCircleOutlined />}
               onClick={connect}
-              disabled={!terminalEnabled}
+              disabled={!terminalEnabled || !view}
             >
               Connect
             </Button>
@@ -755,60 +1189,48 @@ function TerminalCard({ sandbox }: { sandbox: Sandbox }) {
       )}
     >
       <div style={{ position: 'relative' }}>
-        <Space direction="vertical" style={{ width: '100%' }} size={8}>
-          <pre
-            ref={outputRef}
+        <Space orientation="vertical" style={{ width: '100%' }} size={8}>
+          {!ownOrg ? (
+            <Alert
+              type="info"
+              showIcon
+              title={(
+                <span>
+                  This sandbox belongs to another organization (<OrgLink orgId={sandbox.org_id ?? null} />). The terminal opens
+                  through the admin terminal route, in that organization; the session is attributed to you and recorded in the
+                  admin audit log.
+                </span>
+              )}
+            />
+          ) : null}
+          {loadError ? (
+            <Alert
+              type="error"
+              showIcon
+              title={`The terminal could not load: ${loadError}`}
+              action={(
+                <Button
+                  size="small"
+                  onClick={() => {
+                    setLoadError(null);
+                    setLoadAttempt((attempt) => attempt + 1);
+                  }}
+                >
+                  Retry
+                </Button>
+              )}
+            />
+          ) : null}
+          <div
             style={{
-              background: '#101418',
-              color: '#e6edf3',
-              border: '1px solid rgba(255,255,255,0.08)',
-              borderRadius: 4,
-              fontSize: 12,
-              lineHeight: 1.5,
-              minHeight: 260,
-              maxHeight: 420,
-              overflow: 'auto',
-              padding: 12,
-              whiteSpace: 'pre-wrap',
-              wordBreak: 'break-word',
+              background: terminalColors.background,
+              border: `1px solid ${token.colorBorder}`,
+              borderRadius: token.borderRadiusSM,
+              padding: 8,
             }}
           >
-            {lines.length === 0 ? 'Connect to open an interactive shell.\n' : lines.map((line) => (
-              <span
-                key={line.id}
-                style={{
-                  color: line.stream === 'stderr'
-                    ? '#ffb4a8'
-                    : line.stream === 'system'
-                      ? '#8ab4f8'
-                      : '#e6edf3',
-                }}
-              >
-                {line.text}
-              </span>
-            ))}
-          </pre>
-          <Input
-            value={input}
-            onChange={(event) => setInput(event.target.value)}
-            onPressEnter={(event) => {
-              event.preventDefault();
-              sendInput();
-            }}
-            disabled={!attached || !terminalEnabled}
-            placeholder="Type shell input and press Enter"
-            addonBefore="$"
-            suffix={(
-              <Button
-                type="text"
-                size="small"
-                icon={<SendOutlined />}
-                disabled={!attached || !terminalEnabled || !input}
-                onClick={sendInput}
-                aria-label="Send terminal input"
-              />
-            )}
-          />
+            <div ref={paneRef} style={{ height: 420 }} />
+          </div>
         </Space>
         {!versionStatus.supported ? (
           <div
@@ -937,10 +1359,11 @@ function ControlButtons({ sandbox, onAction, busy }: {
   );
 }
 
-export default function SandboxDetailPage({ dashboardUrl }: { dashboardUrl: string | null }) {
+export default function SandboxDetailPage({ dashboardUrl, logsUrl }: { dashboardUrl: string | null; logsUrl: string | null }) {
   const { message } = App.useApp();
   const params = useParams<{ id: string }>();
   const router = useRouter();
+  const { org: authOrg } = useAuth();
   const id = params.id;
   const [sandbox, setSandbox] = useState<Sandbox | null>(null);
   const [templates, setTemplates] = useState<Template[]>([]);
@@ -949,6 +1372,57 @@ export default function SandboxDetailPage({ dashboardUrl }: { dashboardUrl: stri
   const [error, setError] = useState<string | null>(null);
   const [editingNetwork, setEditingNetwork] = useState(false);
   const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const [errorStatus, setErrorStatus] = useState<number | null>(null);
+  const [debugView, setDebugView] = useState<DebugView>({ debug: null, error: null, generation: null });
+  // The periodic state last observed and the node inventory's generation,
+  // which each change of that state bumps. The ref is what a debug read starts
+  // in; the state is what renders.
+  const periodicRef = useRef<InventoryGeneration | null>(null);
+  const [periodic, setPeriodic] = useState<InventoryGeneration | null>(null);
+  const debug = debugView.debug;
+  const [operations, setOperations] = useState<AdminOperationRecord[]>([]);
+  const [operationsMore, setOperationsMore] = useState(false);
+  const [operationsLoaded, setOperationsLoaded] = useState(false);
+  const [operationsError, setOperationsError] = useState<string | null>(null);
+  // Bumped on every insight load, so the snapshot card lists again with it.
+  const [insightGeneration, setInsightGeneration] = useState(0);
+  // Only the newest insight request may write its answers.
+  const insightRequest = useRef(0);
+  // Sandbox reads run one at a time, so an older answer never lands after a
+  // newer one.
+  const sandboxReads = useRef(serialReads()).current;
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const sandboxRef = useRef<Sandbox | null>(null);
+  sandboxRef.current = sandbox;
+
+  // The debug and operations reads are heavier than the sandbox row, so they
+  // refresh on load, on Refresh, after an action, and every 20 s.
+  // `withDebug` is false when the sandbox row is gone: the debug route has
+  // nothing for it, while its operations are still recorded.
+  const loadInsight = async (withDebug = true) => {
+    const request = ++insightRequest.current;
+    const current = () => request === insightRequest.current;
+    const target = safeDecodeURIComponent(id);
+    setNowMs(Date.now());
+    setInsightGeneration((n) => n + 1);
+    const generation = periodicRef.current?.generation ?? 0;
+    await Promise.all([
+      withDebug
+        ? getSandboxDebug(target)
+            .then((loaded) => { if (current()) setDebugView({ debug: loaded, error: null, generation }); })
+            .catch((err: any) => { if (current()) setDebugView({ debug: null, error: err.message || 'failed to load debug data', generation }); })
+        : null,
+      getSandboxOperations(target, { orgId: sandboxRef.current?.org_id ?? null })
+        .then(({ operations: ops, more }) => {
+          if (!current()) return;
+          setOperations(ops);
+          setOperationsMore(more);
+          setOperationsLoaded(true);
+          setOperationsError(null);
+        })
+        .catch((err: any) => { if (current()) setOperationsError(err.message || 'failed to load operations'); }),
+    ]);
+  };
 
   const copyToClipboard = (value: string) => {
     if (typeof navigator !== 'undefined' && navigator.clipboard) {
@@ -957,28 +1431,77 @@ export default function SandboxDetailPage({ dashboardUrl }: { dashboardUrl: stri
     }
   };
 
-  const refresh = async (showSpinner = false) => {
-    if (showSpinner) setLoading(true);
+  // Reads the sandbox row and writes what it found; true when it found it.
+  const readSandbox = async (showSpinner: boolean): Promise<boolean> => {
     try {
-      setSandbox(await getConsoleSandbox(id));
+      // A read with no answer fails, so it cannot hold the serialized reads.
+      const target = safeDecodeURIComponent(id);
+      const loaded = await withTimeout(SANDBOX_READ_TIMEOUT_MS, (signal) => getConsoleSandbox(target, signal));
+      // The insight reads that follow use the org before the next render.
+      sandboxRef.current = loaded;
+      setSandbox(loaded);
       setError(null);
+      setErrorStatus(null);
+      // A change of the periodic state makes the node inventory unknown until
+      // a debug read started after it lands, so start one now.
+      const prev = periodicRef.current;
+      const next = observePeriodic(prev, loaded.snapshots_enabled ?? null);
+      periodicRef.current = next;
+      setPeriodic(next);
+      if (prev && next !== prev) void loadInsight(true);
+      return true;
     } catch (err: any) {
+      const status = typeof err?.status === 'number' ? err.status : null;
       setError(err.message || 'Failed to load sandbox');
+      setErrorStatus(status);
+      // Deleted while the page is open: show the not-found view a page
+      // opened after the delete shows, stop the debug reads, and load the
+      // operations now so the delete is listed without waiting a tick.
+      if (status === 404 && sandboxRef.current) {
+        sandboxRef.current = null;
+        setSandbox(null);
+        void loadInsight(false);
+      }
+      return false;
     } finally {
       if (showSpinner) setLoading(false);
     }
   };
 
+  // Refresh, and the read after an action: once a pending read finishes, so
+  // it still sees what the action changed.
+  const refresh = (showSpinner = false): Promise<boolean> => {
+    if (showSpinner) setLoading(true);
+    return sandboxReads.next(() => readSandbox(showSpinner));
+  };
+
   useEffect(() => {
     if (!id) return;
+    // Any accepted identifier (bare UUID, pod name) moves to the canonical
+    // URL before anything loads; the effect then runs again for that URL.
+    const ref = parseSandboxRef(safeDecodeURIComponent(id));
+    if (ref && ref.publicId !== id) {
+      router.replace(`/dashboard/sandboxes/${ref.publicId}`);
+      return;
+    }
     setLoading(true);
-    void refresh(true);
+    void refresh(true).then((found) => loadInsight(found));
     getPublicPage<PublicTemplate>('/templates?limit=1000')
       .then((items) => setTemplates(items.map(publicTemplateToConsoleTemplate)))
       .catch(() => {});
+    let ticks = 0;
     pollRef.current = setInterval(() => {
       if (typeof document !== 'undefined' && document.hidden) return;
-      void refresh(false);
+      // A sandbox that was missing (still being created) loads its debug and
+      // operations as soon as it appears, not at the next insight tick.
+      // A tick whose read would overlap a pending one skips it.
+      const wasMissing = !sandboxRef.current;
+      void sandboxReads.poll(() => readSandbox(false))?.then((found) => {
+        if (found && wasMissing) void loadInsight(true);
+      });
+      ticks += 1;
+      // A deleted sandbox has no debug record, but its operations still change.
+      if (ticks % 5 === 0) void loadInsight(!!sandboxRef.current);
     }, 4000);
     return () => {
       if (pollRef.current) clearInterval(pollRef.current);
@@ -1021,7 +1544,7 @@ export default function SandboxDetailPage({ dashboardUrl }: { dashboardUrl: stri
       message.success(`${action} queued`);
       await waitForAdminOperation(operation.operation_id);
       message.success(`Sandbox ${action} completed`);
-      await refresh(false);
+      await Promise.all([refresh(false), loadInsight()]);
     } catch (err: any) {
       message.error(err.message || `${action} failed`);
     } finally {
@@ -1069,12 +1592,63 @@ export default function SandboxDetailPage({ dashboardUrl }: { dashboardUrl: stri
   }
 
   if (error && !sandbox) {
+    // A 404 while the sandbox's create operation is still queued or running
+    // means it does not exist yet: the 4 s poll keeps reading it and the page
+    // shows it as soon as it appears.
+    const pendingCreate = errorStatus === 404
+      ? operations.find((op) => op.kind === 'create_sandbox' && (op.state === 'queued' || op.state === 'running'))
+      : undefined;
+    if (pendingCreate) {
+      return (
+        <div>
+          <Link href="/dashboard/sandboxes"><ArrowLeftOutlined /> Sandboxes</Link>
+          <Title level={3} style={{ marginTop: 8 }}>Sandbox is being created</Title>
+          <Paragraph>
+            Its create operation is {pendingCreate.state}. This page keeps checking and shows the sandbox when it appears.
+          </Paragraph>
+          <Paragraph><code>{safeDecodeURIComponent(id)}</code></Paragraph>
+          <OperationsCard
+            operations={operations}
+            more={operationsMore}
+            error={operationsError}
+            loaded={operationsLoaded}
+            nowMs={nowMs}
+          />
+        </div>
+      );
+    }
+    const gone = errorStatus === 404;
     return (
       <div>
         <Link href="/dashboard/sandboxes"><ArrowLeftOutlined /> Sandboxes</Link>
-        <Title level={3} style={{ marginTop: 8 }}>Sandbox not found</Title>
+        <Title level={3} style={{ marginTop: 8 }}>{gone ? 'Sandbox not found' : 'Could not load the sandbox'}</Title>
         <Paragraph type="danger">{error}</Paragraph>
-        <Paragraph><code>{sandboxLabelOrId(id)}</code></Paragraph>
+        <Paragraph><code>{safeDecodeURIComponent(id)}</code></Paragraph>
+        {!gone ? (
+          <Button
+            icon={<ReloadOutlined />}
+            onClick={() => { void refresh(true).then((found) => loadInsight(found)); }}
+            style={{ marginBottom: 16 }}
+          >
+            Retry
+          </Button>
+        ) : null}
+        {operations.length || operationsError ? (
+          <>
+            {gone && operations.length ? (
+              <Paragraph type="secondary">
+                The sandbox row is gone, but its lifecycle operations are still recorded:
+              </Paragraph>
+            ) : null}
+            <OperationsCard
+              operations={operations}
+              more={operationsMore}
+              error={operationsError}
+              loaded={operationsLoaded}
+              nowMs={nowMs}
+            />
+          </>
+        ) : null}
       </div>
     );
   }
@@ -1082,7 +1656,7 @@ export default function SandboxDetailPage({ dashboardUrl }: { dashboardUrl: stri
   if (!sandbox) return null;
 
   const datadogTimeWindow = datadogTimeWindowParams(sandbox.created_at);
-  const datadogLogsHref = datadogLogsUrl(sandbox, datadogTimeWindow);
+  const datadogLogsHref = logsUrl ? datadogLogsUrl(sandbox, datadogTimeWindow, logsUrl) : null;
   const datadogDashboardHref = dashboardUrl
     ? datadogDebugDashboardUrl(sandbox, datadogTimeWindow, dashboardUrl)
     : null;
@@ -1091,15 +1665,17 @@ export default function SandboxDetailPage({ dashboardUrl }: { dashboardUrl: stri
   // accumulate even when `snapshots_enabled` is false, and operators need
   // to see those rows in the DB without dropping to the CLI.
   const showSnapshots = sandbox.resource_type !== 'pool_slot';
+  const ownOrg = isOwnOrg(authOrg?.id, sandbox.org_id);
 
   return (
     <div>
-      <Space direction="vertical" size={16} style={{ width: '100%' }}>
+      <Space orientation="vertical" size={16} style={{ width: '100%' }}>
         <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
           <Link href="/dashboard/sandboxes"><ArrowLeftOutlined /> Sandboxes</Link>
           <Title level={3} style={{ margin: 0 }}>
-            <code>{sandboxLabelOrId(sandbox.id)}</code>
+            {sandbox.name || <code>{sandboxLabelOrId(sandbox.id)}</code>}
           </Title>
+          <Text code copyable={{ text: sandbox.id }}>{sandbox.id}</Text>
           {statusTag(sandbox.status, sandbox.failure_reason)}
           {sandbox.resource_type === 'pool_slot' ? <Tag color="cyan">Pool slot</Tag> : null}
           {sandbox.resource_type === 'observed_local' ? <Tag>Observed local</Tag> : null}
@@ -1110,9 +1686,11 @@ export default function SandboxDetailPage({ dashboardUrl }: { dashboardUrl: stri
           ) : null}
           <div style={{ marginLeft: 'auto' }}>
             <Space>
-              <Button size="small" href={datadogLogsHref} target="_blank" rel="noreferrer">
-                Datadog logs
-              </Button>
+              {datadogLogsHref && (
+                <Button size="small" href={datadogLogsHref} target="_blank" rel="noreferrer">
+                  Datadog logs
+                </Button>
+              )}
               {datadogDashboardHref && (
                 <Button size="small" href={datadogDashboardHref} target="_blank" rel="noreferrer">
                   Debug Dashboard
@@ -1121,7 +1699,9 @@ export default function SandboxDetailPage({ dashboardUrl }: { dashboardUrl: stri
               <Button
                 size="small"
                 icon={<ReloadOutlined />}
-                onClick={() => refresh(true)}
+                onClick={() => {
+                  void refresh(true).then((found) => loadInsight(found));
+                }}
                 loading={loading}
               >
                 Refresh
@@ -1160,10 +1740,10 @@ export default function SandboxDetailPage({ dashboardUrl }: { dashboardUrl: stri
             <Descriptions.Item label="User">{sandbox.user || '—'}</Descriptions.Item>
             <Descriptions.Item label="Created at">{sandbox.created_at || '—'}</Descriptions.Item>
             <Descriptions.Item label="Org">
-              {sandbox.org_id ? <code>{sandbox.org_id}</code> : '—'}
+              <OrgLink orgId={sandbox.org_id} />
             </Descriptions.Item>
             <Descriptions.Item label="Owner">
-              {sandbox.user_id ? <code>{sandbox.user_id}</code> : '—'}
+              <UserLink userId={sandbox.user_id} />
             </Descriptions.Item>
             {sandbox.pool_template ? (
               <Descriptions.Item label="Pool template">{sandbox.pool_template}</Descriptions.Item>
@@ -1179,6 +1759,37 @@ export default function SandboxDetailPage({ dashboardUrl }: { dashboardUrl: stri
         <Card size="small" title="Controls">
           <ControlButtons sandbox={sandbox} onAction={handleAction} busy={busy} />
         </Card>
+
+        <PlacementCard view={debugView} nowMs={nowMs} />
+
+        <QuarantineCard view={debugView} nowMs={nowMs} />
+
+        <TimelineCard view={debugView} nowMs={nowMs} />
+
+        <OperationsCard
+          operations={operations}
+          more={operationsMore}
+          error={operationsError}
+          loaded={operationsLoaded}
+          nowMs={nowMs}
+        />
+
+        {showSnapshots ? (
+          <SnapshotsCard
+            sandboxId={sandbox.id}
+            orgId={sandbox.org_id ?? null}
+            sandboxStatus={sandbox.status}
+            periodicSnapshots={periodic?.periodic ?? null}
+            inventoryGeneration={periodic?.generation ?? 0}
+            ownOrg={ownOrg}
+            debugView={debugView}
+            onRollbackSettled={() => { void Promise.all([refresh(false), loadInsight()]); }}
+            reloadKey={insightGeneration}
+            nowMs={nowMs}
+          />
+        ) : null}
+
+        <ResourcesCard view={debugView} nowMs={nowMs} />
 
         <CollapsibleCard
           title="Network policy"
@@ -1245,9 +1856,8 @@ export default function SandboxDetailPage({ dashboardUrl }: { dashboardUrl: stri
 
         <ExecCard sandbox={sandbox} />
 
-        <TerminalCard sandbox={sandbox} />
+        <TerminalCard sandbox={sandbox} ownOrg={ownOrg} />
 
-        {showSnapshots ? <SnapshotsCard sandboxId={sandbox.id} /> : null}
       </Space>
 
       {editingNetwork ? (

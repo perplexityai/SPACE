@@ -12,16 +12,16 @@
 #   more JSON arrays of files (gh may merge pages).
 #
 # GitHub shows the first 10 warning annotations of a step, and archcheck
-# reports every file_size finding before the pattern_ratchet ones, so without
-# this a pull request's own findings can be pushed out by the tree's.
+# reports findings rule by rule, not by pull request, so without this a pull
+# request's own findings can be pushed out by the tree's.
 #
 # The pull request's own findings, in this order, each in report order:
 # - Findings that compare with the base branch: no_new_entries and
 #   no_raised_caps, which archcheck reports only for entries that differ from
 #   the base's copy of architecture-baseline.toml, by table and key, so they
 #   include the entries of a renamed or split table; and
-#   crate_names.policy_changed, which it reports only for differences from the
-#   base's ARCHITECTURE.toml.
+#   crate_names.policy_changed and layers.policy_changed, which it reports
+#   only for differences from the base's ARCHITECTURE.toml.
 # - Findings in a file the pull request changes, under its old or new name.
 #   archcheck's other findings in architecture-baseline.toml are stale
 #   entries, and crate_names.no_new findings on [crate_names] entries. One
@@ -79,7 +79,7 @@ jq --arg baseline "${baseline}" --arg own "${own}" --arg q "'" \
           | .number | tostring]
         | INDEX(.)) as $named_lines
     | def compares_with_base:
-        (.code.value // "") | test("\\.(no_new_entries|no_raised_caps)$|^crate_names\\.policy_changed$");
+        (.code.value // "") | test("\\.(no_new_entries|no_raised_caps)$|^(crate_names|layers)\\.policy_changed$");
       def own:
         compares_with_base
         or if .location.path == $baseline then $named_lines[.location.range.start.line // 0 | tostring] != null

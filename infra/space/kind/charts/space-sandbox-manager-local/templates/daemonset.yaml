@@ -1,7 +1,7 @@
 {{- $ctx := dict "ctx" . "component" "sandbox-manager" -}}
 {{- /*
 sandbox-manager forwards its OTLP endpoints to the net-gateway and spaced-host
-sidecars it launches (crates/libs/sbx/mgr/server/src/sidecar_env.rs), and those
+sidecars it launches (crates/l40_api/sbx/mgr/server/src/sidecar_env.rs), and those
 run on the Kind node in a sandbox network namespace, where cluster DNS does not
 resolve. Give it the node-reachable Collector addresses the shim and the
 runtime-supervisor use, the fixed ClusterIPs bring-up passes as
@@ -28,7 +28,7 @@ spec:
       {{- include "space-node-service.selectorLabels" $ctx | nindent 6 }}
   # Surge: sandbox-manager holds /space/run/sandbox-manager/service.mutex; the
   # successor waits passively and the predecessor hands over its sockets after
-  # its pre-handoff drain (crates/libs/sbx/mgr/server/src/run.rs). Sandboxes
+  # its pre-handoff drain (crates/l40_api/sbx/mgr/server/src/run.rs). Sandboxes
   # keep running throughout: their VMs belong to the host runtime-supervisor.
   {{- include "space-node-service.updateStrategy" (dict "strategy" "surge") | nindent 2 }}
   template:
@@ -58,7 +58,7 @@ spec:
       hostPID: true
       terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds | int }}
       # space-sbxmgr with SPACE_SANDBOX_MANAGER_GROUPS; btrfs work goes
-      # through node-manager (crates/libs/sbx/mgr/server/src/btrfs_via_nodemgr.rs).
+      # through node-manager (crates/l40_api/sbx/mgr/server/src/btrfs_via_nodemgr.rs).
       securityContext:
         {{- include "space-node-service.runAs" (dict "ctx" . "user" "SPACE_SBXMGR" "groups" "SPACE_SANDBOX_MANAGER_GROUPS") | nindent 8 }}
       containers:
@@ -77,7 +77,7 @@ spec:
             # unless SPACE_INTERNAL_TOKEN is set beside the endpoint, although
             # its ClusterApi client authenticates with the projected token
             # (reupload_precondition_for_cluster_api_env,
-            # crates/libs/sbx/mgr/server/src/service/grpc_lifecycle/artifact_backup.rs).
+            # crates/l40_api/sbx/mgr/server/src/service/grpc_lifecycle/artifact_backup.rs).
             {{- include "space-node-service.env.internalToken" . | nindent 12 }}
             {{- include "space-node-service.env.routeVerification" . | nindent 12 }}
             {{- include "space-node-service.env.diskAdmission" . | nindent 12 }}
@@ -105,37 +105,68 @@ spec:
             - name: SPACE_SBX_CLUSTER_DELETED_QUIESCENCE_SECS
               value: {{ . | quote }}
             {{- end }}
+            {{- if eq (include "space-node-service.rustBuild" $) "test-hooks" }}
+            {{- with .Values.discardAttemptWindowSecs }}
+            - name: SPACE_SBX_DISCARD_ATTEMPT_WINDOW_SECS
+              value: {{ . | quote }}
+            {{- end }}
+            {{- end }}
             {{- with .Values.sandboxEviction }}
             {{- if .enabled }}
             - name: SPACE_SBX_EVICT_ENABLED
               value: "1"
+            {{- /* A key left out or null keeps the binary default
+                   (`EvictionConfig::from_env`). Not `with`, which would
+                   also drop a numeric 0. */}}
+            {{- if not (kindIs "invalid" .engageFraction) }}
             - name: SPACE_SBX_EVICT_ENGAGE_FRACTION
               value: {{ .engageFraction | quote }}
+            {{- end }}
+            {{- if not (kindIs "invalid" .targetFraction) }}
             - name: SPACE_SBX_EVICT_TARGET_FRACTION
               value: {{ .targetFraction | quote }}
+            {{- end }}
+            {{- if not (kindIs "invalid" .minIdleSecs) }}
             - name: SPACE_SBX_EVICT_MIN_IDLE_SECS
               value: {{ .minIdleSecs | quote }}
+            {{- end }}
+            {{- if not (kindIs "invalid" .intervalSecs) }}
             - name: SPACE_SBX_EVICT_INTERVAL_SECS
               value: {{ .intervalSecs | quote }}
+            {{- end }}
+            {{- if not (kindIs "invalid" .reuploadMaxPerTick) }}
             - name: SPACE_SBX_EVICT_REUPLOAD_MAX_PER_TICK
               value: {{ .reuploadMaxPerTick | quote }}
+            {{- end }}
             {{- end }}
             {{- end }}
             {{- with .Values.snapshotReaper }}
             {{- if .enabled }}
             - name: SPACE_SBX_GC_ENABLED
               value: "1"
+            {{- /* A key left out or null keeps the binary default
+                   (`GcConfig::from_env`), as for eviction above. */}}
+            {{- if not (kindIs "invalid" .engageFraction) }}
             - name: SPACE_SBX_GC_ENGAGE_FRACTION
               value: {{ .engageFraction | quote }}
+            {{- end }}
             {{- if eq (include "space-node-service.rustBuild" $) "test-hooks" }}
+            {{- if not (kindIs "invalid" .targetFraction) }}
             - name: SPACE_SBX_GC_TARGET_FRACTION
               value: {{ .targetFraction | quote }}
+            {{- end }}
+            {{- if not (kindIs "invalid" .intervalSecs) }}
             - name: SPACE_SBX_GC_INTERVAL_SECS
               value: {{ .intervalSecs | quote }}
+            {{- end }}
+            {{- if not (kindIs "invalid" .graceSecs) }}
             - name: SPACE_SBX_GC_GRACE_SECS
               value: {{ .graceSecs | quote }}
+            {{- end }}
+            {{- if not (kindIs "invalid" .idleSecs) }}
             - name: SPACE_SBX_GC_IDLE_SECS
               value: {{ .idleSecs | quote }}
+            {{- end }}
             {{- end }}
             {{- end }}
             {{- end }}
@@ -176,6 +207,15 @@ spec:
             - name: space-etc
               mountPath: /space/etc
               readOnly: true
+            # The node's sandbox cgroup parent, whose per-VM jailer cgroups the
+            # watchdog samples for a health transition's evidence
+            # (SANDBOX_CGROUP_PARENT in
+            # crates/l40_api/sbx/mgr/server/src/watchdog/diagnostics.rs). The
+            # container's own /sys/fs/cgroup is its private cgroup namespace,
+            # which holds only this pod's cgroup.
+            - name: sandbox-cgroups
+              mountPath: /space/cgroup
+              readOnly: true
             {{- include "space-node-service.mount.routeVerification" . | nindent 12 }}
             {{- include "space-node-service.mount.clusterApiToken" . | nindent 12 }}
             {{- include "space-node-service.mount.rpcCa" . | nindent 12 }}
@@ -191,6 +231,13 @@ spec:
           hostPath:
             path: /space/etc
             type: DirectoryOrCreate
+        # Created at boot by space-cgroup.service (the Kind node image orders
+        # it before kubelet); node-manager also requires it. Until it exists,
+        # kubelet retries the mount and the pod waits in ContainerCreating.
+        - name: sandbox-cgroups
+          hostPath:
+            path: /sys/fs/cgroup/space
+            type: Directory
         {{- include "space-node-service.volume.routeVerification" . | nindent 8 }}
         {{- include "space-node-service.volume.clusterApiToken" . | nindent 8 }}
         {{- include "space-node-service.volume.rpcCa" . | nindent 8 }}

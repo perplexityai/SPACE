@@ -81,6 +81,23 @@ local installation.
 
 ## Configure a client
 
+### Read authoritative sandbox ownership
+
+`GET /sandboxes/{sandboxID}` includes an `ownership` object derived from the
+stored sandbox row, not from its editable `metadata`:
+
+```json
+{"source":"federated_identity","issuer":"example-issuer","orgID":"tenant-org"}
+```
+
+Local-owned sandboxes return `{"source":"local"}`. Clients using trusted
+federated owner assertions can check the upstream organization before selecting
+a prepared source or accepting a fork. A missing field on an older deployment
+does not establish tenant ownership. Forks preserve source organization;
+presenting another owner does not transfer a local-owned source to that tenant.
+
+### Connect with the SDK
+
 Set the base domain and the raw key, then pass the same values to the SDK:
 
 ```bash
@@ -108,12 +125,62 @@ The selected template must already be published. `seed` is the compatibility
 default when a create request omits `templateID`; a production deployment will
 usually publish and select a purpose-built runtime template instead.
 
+### Client attribution
+
+A client can identify itself with an `X-Client-ID` header. Create, fork and
+connect each take a slot under the per-client concurrency limit
+(`SPACE_API_CLIENT_CONCURRENCY_*` in [Configuration](configuration.md)), which
+gives each allowlisted id its own bucket and has every other request share
+one. Resume takes one too when `SPACE_ACTIVATION_CLIENT_ATTRIBUTION_ENABLED` is
+on.
+
+With `SPACE_ACTIVATION_CLIENT_ATTRIBUTION_ENABLED` on (it's off by default; see
+[Configuration](configuration.md)), the id is also recorded as the client whose
+activation created the sandbox's runtime. A value that is a Kubernetes label value is used as sent, after
+trimming. A missing or invalid value, or one of the reserved ids `unknown`,
+`native` and `overflow` in any case, becomes `unknown`. A native `/v1` create
+records `native`. On Direct, the record is written only when the sandbox is
+created.
+
+On Kubernetes, the pod an activation creates carries the id as its
+`space.pplx.net/client-id` label, and tracking that pod records it on the
+sandbox:
+
+- A create, fork, connect or resume labels its pod with the calling client,
+  and a native lifecycle operation that starts a runtime labels its pod
+  `native`.
+- An activation with no client of its own (an implicit wake from a command or
+  ingress, a reconciler, an evacuation) labels its pod with the recorded id,
+  and leaves it unlabeled when nothing is recorded.
+- A wake that reuses the resident runtime keeps its pod and label.
+- A warm-pool pod is labeled when it's adopted, before the create commits,
+  and no pod waiting in the pool carries one. If the label patch fails
+  transiently (throttling, a 408 or 5xx, a dropped connection, no answer
+  within 5 seconds), the pod isn't adopted and the create gets a retryable
+  503. A throttled patch never ran, so its slot goes back to the pool; after
+  any other failure the patch may still land, so the slot is taken out of the
+  pool and its label removal is attempted, and a label that can't be removed
+  stays until the pool deletes the pod. If the apiserver refuses the patch for
+  good, the pod isn't adopted and the create builds a cold pod instead.
+
+Ids are unbounded, since a client can send any value. Anything that needs a
+bounded set, such as a metric tag, has to map the id to one first.
+
+An operator can cap how many sandboxes with a live runtime each client holds
+(`SPACE_API_CLIENT_LIVE_CAP_*` in [Configuration](configuration.md)). A
+create, fork, connect or resume that would go over the cap gets a `429` with
+a `Retry-After`, and succeeds once the client pauses or kills one of
+its sandboxes. A connect to a sandbox that's already running is never refused.
+On the Direct substrate the cap always admits, since Direct keeps no
+per-client inventory.
+
 ## Sizing at create
 
 SPACE extends ECW create with the reserved metadata key `space.resources`. Its
-value is a JSON object with optional `vcpu` (CPU count) and `memory_mib` (MiB)
-fields. This lets an unmodified E2B SDK request resources for each new sandbox,
-independently of the template's build defaults:
+value is a JSON object with optional `vcpu` (CPU count), `memory_mib` (MiB),
+and `disk_mib` (writable rootfs MiB) fields. This lets an unmodified E2B SDK
+request resources for each new sandbox, independently of the template's build
+defaults:
 
 ```python
 import json
@@ -128,23 +195,84 @@ sandbox = Sandbox.create(
 Use the SPACE domain and API key configured above. This is a SPACE extension,
 not an upstream E2B create option. ECW already uses reserved metadata for
 [full network policies](ecw-network-policy.md). The current upstream E2B create
-schema and Python SDK 2.62.0 do not expose CPU or memory overrides.
+schema and Python SDK 2.62.0 do not expose CPU, memory, or disk overrides.
 
-Provided values must be positive integers no larger than 2,147,483,647; actual
-allocation remains subject to runtime and available capacity. Malformed JSON,
-unknown fields, and invalid values return HTTP 400. Omitted fields retain the
-normal create defaults. ECW consumes `space.resources`, so it does not appear in
-the sandbox's stored metadata; other metadata is preserved.
+`vcpu` must be 1 to 32, `memory_mib` 512 to 65,536 and `disk_mib` 1 to
+131,072; a value outside them returns HTTP 400 before anything is created. These
+are admission bounds, the same as the native API's. A node gives the guest at
+most its own configured guest maximum, and allocation remains subject to
+available capacity. `disk_mib` overrides the template's disk size; it must be
+at least the template rootfs size. A smaller value fails the
+create with HTTP 400 naming the rootfs size once the node refuses to start it,
+usually within seconds. Malformed JSON, unknown
+fields, and invalid values return HTTP 400. Omitted fields retain the normal
+create defaults. ECW consumes `space.resources`, so it does not appear in the
+sandbox's stored metadata; other metadata is preserved.
 
-An explicit CPU or memory override selects a cold boot, bypassing warm-pool
-and base-snapshot creation. The extension does not resize an existing sandbox,
-change a template, or alter fork, connect, or resume behavior. Requests without
-the extension retain their existing behavior.
+An explicit CPU, memory, or disk override selects a cold boot, bypassing
+warm-pool and base-snapshot creation. The extension does not resize an existing
+sandbox, change a template, or alter fork, connect, or resume behavior. Requests
+without the extension retain their existing behavior.
 
 Deploy an API version supporting this extension before enabling callers. Older
-versions accept the key as ordinary metadata and do not apply its sizing.
-Callers should verify the allocation returned by `get_info()` and reject an
-undersized sandbox.
+versions accept the key as ordinary metadata and do not apply its sizing;
+`get_info()` then reports the default sizing instead of the requested values.
+`get_info()` reports the requested `memory_mb`, not the memory the node gave the
+guest, so it cannot show that a request above the node's guest maximum was
+capped. To check a guest's memory, read it inside the sandbox, for example
+`MemTotal` in `/proc/meminfo`, which sits slightly below the allocation.
+
+## Delete window at create and fork
+
+The reserved metadata key `space.delete_after` adds a delete window to a
+sandbox that suspends on timeout. Its value is a duration such as `30d` (one
+number followed by `s`, `m`, `h` or `d`). After the sandbox has had no access
+for that long, it is due for deletion. The window must be longer than `timeout`
+and requires `autoPause`; otherwise create returns HTTP 400. ECW consumes the
+key, so it does not appear in the sandbox's stored metadata.
+
+The window is an idle deadline of its own and does not wait for the suspend to
+have completed. A sandbox whose suspend has not happened by then, for example
+because it kept failing, can be deleted without having been suspended. The
+cluster's idle-delete reconciler (`SPACE_IDLE_DELETE_DRY_RUN` in
+[Configuration](configuration.md)) counts the window from the suspend instead,
+so a deletion it makes comes later than the idle deadline by however long the
+sandbox ran before it was suspended.
+
+Later timeout, connect and refresh calls, and resumes that keep `autoPause`,
+change only the suspend timeout and keep the delete window. A timeout at or
+past the window makes the window one second longer than that timeout, so
+deletion never comes earlier than the window. A resume with `autoPause=false`
+deletes on timeout instead and drops the window.
+
+Deploy an API version supporting this key to every replica before callers send
+it. An older version stores the key as ordinary metadata and creates the
+sandbox with no delete window, so a sandbox whose metadata still shows
+`space.delete_after` was created that way. ECW has no call that adds the window
+afterwards; such a sandbox keeps the policy the older version gave it, which
+suspends on timeout with `autoPause` and deletes on timeout without it. After a
+rollback, new creates behave as on the older version, and a sandbox already
+created with a window keeps it in its stored policy. A version that also
+predates keeping the window across timeout changes replaces that policy, and so
+drops the window, at the sandbox's next timeout, connect or refresh call.
+
+A fork sets the window on its new sandbox with a top-level `space.delete_after`
+field in the fork body, in the same format, for example
+`{"timeout": 900, "space.delete_after": "30d"}`. It is checked as on create,
+with the source's suspend on timeout standing in for `autoPause`: the source
+must suspend on timeout, and the window must be longer than the fork's
+`timeout`. Without the field, the fork keeps the source's window, if it has
+one; if the fork's `timeout` is at or past that window, the new sandbox's
+window is one second longer than its timeout instead. The source's policy is
+unchanged. If the source stops suspending on timeout before a fork that set
+the field runs, that fork fails rather than create a sandbox without the
+window; a fork without the field is not checked. An older API or cluster
+controller ignores the field and forks without the window, so send
+it only once every replica that serves or runs forks supports it. Before
+rolling back, stop sending it, let requests already accepted finish admission,
+and then wait for queued and running forks to finish. An older API refuses a
+retry of a fork that set the window with a 409 rather than replay it, so
+collect those results before rolling back.
 
 ## Compatibility contract
 
@@ -168,6 +296,8 @@ Lifecycle names differ across the two APIs:
 | `resume` | `restore`: recreate the sandbox from the persisted state |
 
 ECW does not expose the SPACE API's resident-memory pause/resume operations.
+
+When a cluster runs drain v2 (`SPACE_DRAIN_V2_ENABLED`), a sandbox can also be paused for you when an operator drains its node: the drain pauses a running sandbox the way an idle auto-pause does. Reconnect with `connect`, which restores it: on another node while its node is still draining, drained or terminating, and possibly on the same node after an undrain, which makes the node schedulable again. While the drain is still making the sandbox durable, the connect is refused with a `503`; retry it. In the short window after the node paused it and before its snapshot is durable, the sandbox still reads running: a connect answers as if it were, and a command stays pending until the row catches up.
 
 Forks cold-boot a new sandbox from a durable disk artifact, without copying
 memory or changing the source lifecycle. Both live and suspended encrypted
@@ -256,6 +386,63 @@ On the envd-compatible data plane, `/metrics`, `/envs`, and `/files/compose`
 return an explicit E2B-shaped `501`; unsupported methods on implemented envd
 routes return `405`. Service-port traffic is intercepted before envd routing,
 so these paths remain available to applications on user sandbox ports.
+
+When a process or file call's backend request times out or is cancelled
+before the sandbox answers, the data plane asks the control plane for the
+sandbox's state before answering. A call whose route lookup runs out of time
+instead gets `502` `Sandbox service route is not ready` with `Retry-After`,
+without that check. If the control plane reports no blocker (the sandbox is
+running, created, creating, stopping, deleting or checkpointing), the answer is
+`502` `Sandbox runtime did not respond` with `Retry-After`. A sandbox that is
+starting, pausing, paused, suspending, suspended, resuming or restoring, or
+that became running less than 150 seconds ago, gets `502`
+`Sandbox is waking; retry` with `Retry-After`. A stopped, failed or quarantined
+sandbox, or one whose state the control plane cannot report (an error, an
+unknown state, or no answer within 2 seconds), gets `502`
+`Sandbox is not running`, so that message alone does not prove the sandbox
+stopped. A `Process.Start` stream that was already running and has to reconnect
+reports the failure as an error at the end of the stream, not as a `502` and
+without `Retry-After`. When the control plane reports the sandbox stopped,
+failed, quarantined or waking, that error is `unavailable` with the matching
+message above. Otherwise it is the status the backend call failed with, or
+`unavailable` with the matching message above when the data plane's own time
+limit ran out first. All three are `502` because the pinned E2B SDK raises the
+same `TimeoutException` for a `502` from a process or file call, while a `503`
+from the `/files` upload and download routes would become a generic
+`SandboxException`. The SDK ignores `Retry-After` and appends its own hint to
+the message, so match the start of the message. A call that timed out or was
+cancelled may still have taken effect. File reads, listings, stats, directory
+creation and whole-file uploads can be resent. A resent remove or move whose
+first attempt took effect fails, or acts on whatever is at that path by then,
+and a resent watcher-events poll can miss events that the unanswered poll had
+already taken. Resend a command start only with the same `Idempotency-Key`,
+described in
+[Retrying an ambiguous command start](#retrying-an-ambiguous-command-start), and
+within its limits; the pinned SDK's `commands.run` cannot set one per call.
+Stdin input and signals have no such protection, and resending them can
+deliver them twice. A sandbox at capacity still refuses before starting
+anything with `429` and `Retry-After`.
+
+`GET /files` starts its `200` once the guest sends the file's first bytes, or
+ends the read of an empty file, so a read that fails before then answers with
+that failure instead of an aborted body. It waits up to 120 seconds for the
+sandbox to open the read, then up to another 120 seconds for those first bytes
+or that end, so a response can take up to about four minutes. A directory
+answers `400` with the guest's reason, as envd answers it, except on a Windows
+guest, which cannot open a directory as a file and answers `403`. A FIFO and a
+socket also answer `400` with the guest's reason. On a Windows guest, a file
+that another process opened without sharing read access, or locked, answers
+`409` with the guest's reason; a file another process holds open but shares for
+reading is read as usual. Other failures keep their own status, such as `403`
+for a file the user may not read.
+
+While a release rolls out, a sandbox from an older template answers a FIFO or
+a socket with another error, and an older Windows template answers a file in
+use `400`. An older data plane answers a newer guest's FIFO or socket refusal
+`502` "Sandbox is not running". When the guest reports the failure on the
+read's stream rather than refusing the read, as it does for a directory and
+for a Windows file in use, an older data plane answers `200` and then aborts
+the body.
 
 `POST /files` accepts `multipart/form-data` and `application/octet-stream`
 uploads of up to 256 MiB per request, which the data plane streams to a spool

@@ -20,6 +20,7 @@ import tomllib
 import xml.etree.ElementTree as ET
 from collections import defaultdict
 from contextlib import ExitStack
+from functools import partial
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -67,11 +68,139 @@ TLS_TEST_ALPNS = {"h2", "http/1.1", "space-unsupported"}
 # Per startup stage, sized for a runner still loaded by the harness's builds.
 # Waits return as soon as their files exist, so a healthy run never spends it.
 STARTUP_SECONDS = 30
+# The reserved DNS baseline is a real DNS-over-TLS query to a public resolver,
+# and an occasional handshake stalls while fresh connections succeed. Retrying
+# a timed-out attempt on a fresh connection keeps one stall from failing the
+# run; the total stays within the single 9 s budget the baseline always had, so
+# a resolver that is really down still fails the case. Any other failure, such
+# as a reset, a refusal or a short reply, is not a stall and is not retried.
+DOT_BASELINE_ATTEMPTS = 3
+DOT_BASELINE_SECONDS = 9
+DOT_BASELINE_ATTEMPT_SECONDS = 3
+# The peer's deadline starts when it reads a request, so the deadline also
+# reserves time for the prober's request and reply.
+DOT_BASELINE_ROUND_TRIP_SECONDS = 0.05
+# No attempt starts with a smaller budget: it could not finish a handshake.
+# A zero timeout would make the socket non-blocking, so connect would fail at
+# once, and a negative one makes the shared prober raise ValueError and exit.
+DOT_BASELINE_MIN_ATTEMPT_SECONDS = 0.5
 
 
 def require(condition, message):
     if not condition:
         raise ValueError(message)
+
+
+def run_baseline(send_baseline, baseline, attempts, clock=time.monotonic):
+    """Send a direct baseline; retry only a DNS-over-TLS attempt that timed out.
+
+    Returns the last result, or a failed one if no attempt fit in the deadline.
+    Each DNS-over-TLS attempt is appended to the
+    caller's `attempts` as {"seconds", "result"} before it can raise, so an
+    attempt that raises is still counted, without a "result". Each attempt's
+    timeout is the peer's budget for its whole exchange, capped by the time
+    left on one overall deadline. Only a timeout is retried: an answer or any
+    other failed attempt (a reset, a refusal, a short frame, a TLS error) ends
+    the loop, and exceptions (a dead prober, a malformed reply, broken trust)
+    propagate.
+    """
+    if not baseline.get("dns_over_tls"):
+        return send_baseline(baseline)
+    # The deadline bounds the resolver exchange. A prober that stops answering
+    # altogether is caught by send()'s own 10 s wait, which fails the case;
+    # shortening that wait would pair the prober's late reply with a later
+    # request.
+    deadline = clock() + DOT_BASELINE_SECONDS
+    result = None
+    while len(attempts) < DOT_BASELINE_ATTEMPTS:
+        started = clock()
+        timeout = min(
+            DOT_BASELINE_ATTEMPT_SECONDS,
+            deadline - started - DOT_BASELINE_ROUND_TRIP_SECONDS,
+        )
+        if timeout < DOT_BASELINE_MIN_ATTEMPT_SECONDS:
+            break
+        attempt = {}
+        attempts.append(attempt)
+        try:
+            result = send_baseline(dict(baseline, timeout=timeout))
+        finally:
+            attempt["seconds"] = clock() - started
+        attempt["result"] = result
+        # The peer reports a stalled connect, handshake or read, and an
+        # exhausted exchange deadline, as TimeoutError.
+        if result.get("error_type") != "TimeoutError":
+            break
+    if result is None:
+        return {
+            "received": False,
+            "error": "no DNS-over-TLS attempt fit in the remaining deadline",
+        }
+    return result
+
+
+def check_baseline(name, row, send_baseline, baseline, clock=time.monotonic):
+    """Require a baseline answer; record DNS-over-TLS attempts even if one raises."""
+    attempts = []
+    try:
+        health = run_baseline(send_baseline, baseline, attempts, clock)
+    finally:
+        if attempts:
+            report_baseline_retries(name, row, attempts)
+    require(
+        health.get("received") is True,
+        "fixture connectivity failed"
+        + (
+            f" after {len(attempts)} DNS-over-TLS attempt"
+            f"{'' if len(attempts) == 1 else 's'}"
+            if attempts
+            else ""
+        )
+        + f": {health}",
+    )
+
+
+def workflow_escape(value, in_property=False):
+    """Escape a GitHub workflow command's message, or a property value."""
+    value = value.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+    return value.replace(":", "%3A").replace(",", "%2C") if in_property else value
+
+
+def report_baseline_retries(name, row, attempts):
+    """Record a DNS-over-TLS baseline's attempts; announce any retry."""
+    row["baseline_attempts"] = len(attempts)
+    # An attempt that raised has no result; its error fails the case itself.
+    row["baseline_failures"] = [
+        dict(attempt=index, seconds=round(attempt["seconds"], 3), **attempt["result"])
+        for index, attempt in enumerate(attempts, 1)
+        if "result" in attempt and attempt["result"].get("received") is not True
+    ]
+    if len(attempts) < 2:
+        return
+    last = attempts[-1].get("result")
+    if last is None:
+        outcome = "raised an error"
+    elif last.get("received") is True:
+        outcome = "answered"
+    else:
+        outcome = "never answered"
+    errors = "; ".join(
+        f"attempt {failure['attempt']} ({failure['seconds']:.3f}s): "
+        f"{failure.get('error', failure)}"
+        for failure in row["baseline_failures"]
+    )
+    message = (
+        f"{name}: DNS-over-TLS baseline {outcome} after {len(attempts)} attempts; "
+        f"{errors}"
+    )
+    print(f"RETRIED {message}", flush=True)
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        title = workflow_escape("Gateway traffic DNS-over-TLS baseline retried", True)
+        print(f"::warning title={title}::{workflow_escape(message)}", flush=True)
+
+
+def baseline_retries(results):
+    return sum(max(0, row.get("baseline_attempts", 1) - 1) for row in results)
 
 
 def mark_flaky(spec, row):
@@ -742,7 +871,13 @@ def suite_failed(results, fatal):
 def write_reports(output, results, elapsed, fatal):
     (output / "results.json").write_text(
         json.dumps(
-            {"elapsed_seconds": elapsed, "fatal": fatal, "results": results}, indent=2
+            {
+                "elapsed_seconds": elapsed,
+                "fatal": fatal,
+                "baseline_retries": baseline_retries(results),
+                "results": results,
+            },
+            indent=2,
         )
         + "\n"
     )
@@ -1176,14 +1311,9 @@ def run(args, cases):
                             "1.1.1.1",
                             "8.8.8.8",
                         ):
-                            baseline.update(dns_over_tls=True, timeout=9)
-                        health = send(
-                            client if spec["kind"] == "ingress" else direct, baseline
-                        )
-                        require(
-                            health.get("received") is True,
-                            f"fixture connectivity failed: {health}",
-                        )
+                            baseline["dns_over_tls"] = True
+                        prober = client if spec["kind"] == "ingress" else direct
+                        check_baseline(name, row, partial(send, prober), baseline)
                         if step["policy"]["tls_interception"] == "on":
                             spec["certificate"] = str(guest_ca)
                         offset = events_path.stat().st_size
@@ -1249,7 +1379,7 @@ def run(args, cases):
     failures = sum(row["status"] == "fail" for row in results)
     print(
         f"{outcome}: {passed} passed, {flaky} flaky, {failures} failed "
-        f"of {len(results)} probes "
+        f"of {len(results)} probes, {baseline_retries(results)} baseline retries "
         f"in {elapsed:.2f}s; artifacts: {output}"
     )
     return int(failed)

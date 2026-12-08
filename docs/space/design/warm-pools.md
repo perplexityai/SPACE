@@ -65,6 +65,19 @@ Manual configs are created through the UI, `space-admin-cli warm-pool` or
 `PUT /admin/api/v1/warm-pools`. Re-submitting the same release and shape
 updates the existing row.
 
+A template delete is refused while an enabled config, an enabled policy or a
+slot still uses the template. The delete operation checks again inside the
+transaction that deletes the releases, where the release keys and the config
+lock catch a config or slot added after the earlier checks. Nothing
+serializes policy writes with that transaction, so a policy enabled while it
+runs survives the delete and applies to a template later created with the
+same name. Disabling the configs and policies drains the
+open slots. A `claimed` slot settles within minutes, when its create finishes
+or the stale claim is swept. A `bound` slot stays until its sandbox's pod is
+retired, for example when the sandbox is deleted or suspended. The delete
+operation deletes the template's disabled configs that have no slots, and its
+disabled policies, before deleting the releases.
+
 ### Slots
 
 A slot is a pre-created Kubernetes pod backed by a node-local paused VM. The
@@ -129,6 +142,7 @@ sequenceDiagram
         alt no ready slot
             API->>K8S: cold create
         else hit
+            API->>K8S: with attribution on, patch the adopter's<br/>client-id label, fenced by the pod UID
             API->>PG: bind: sandbox rows on the reserved ID,<br/>slot bound
             API->>K8S: patch pod annotations
             API->>Node: adopt: apply env, owner and lifecycle,<br/>wake the paused VM
@@ -142,7 +156,9 @@ sequenceDiagram
 A create can use a slot only when all of the following hold. Otherwise it is
 ineligible and cold-boots.
 
-- The backend is Firecracker and the boot mode allows a pool.
+- The backend is Firecracker and the boot mode allows a pool. A create that
+  leaves the boot mode unset and names both `vcpu` and `memory_mib` tries the
+  pool at exactly that shape; on a miss it boots cold at the requested shape.
 - The create does not request a custom `disk_mib` or file-change tracking.
 - The create waits until the sandbox is ready, or its effective auto-lifecycle
   policy wakes on access or on command. A slot's VM is paused; the public
@@ -167,6 +183,44 @@ generation-1 `sandbox_k8s_executions` row on the slot's reserved sandbox ID,
 and marks the slot `bound` in the same transaction. A `claimed` row older than
 the claim timeout is therefore a handoff that died before bind.
 
+With `SPACE_ACTIVATION_CLIENT_ATTRIBUTION_ENABLED` on, before bind, the API
+patches the adopter's `space.pplx.net/client-id` label onto the claimed pod,
+retrying while the apiserver throttles, all within 5 seconds
+(`ADOPTION_LABEL_TIMEOUT`). The patch carries the claimed pod UID, so a pod
+recreated under the same name is rejected rather than labeled. No `ready`
+slot's pod carries the label.
+
+A transient failure (throttling that outlasts those retries, a 408 or 5xx, a
+dropped connection, no answer within the bound) says nothing about the pod, so
+the create fails with a retryable 503 rather than building cold. Under
+throttling, a cold build would add apiserver writes while the apiserver
+struggles; after a 5xx or a lost answer a plain create's slot is spent instead,
+and the pool replaces its pod. What happens to the slot depends
+on whether the patch could have landed. A throttled request is rejected before
+it runs, so after throttling the slot goes back to `ready` unlabeled. A 408 or
+5xx (the apiserver may still commit a write it timed out), a dropped connection,
+or a request abandoned at the bound may land, even after a later write, and the
+UID can't fence that because it stays the same across claims. So that slot is
+invalidated, never released, and the create removes the label best-effort,
+under the same UID fence and bound. A create whose slot was claimed at admission
+keeps its claim, and the label if it landed, and gets a retryable 503; its retry
+adopts the same slot, and an abandoned claim's pod is deleted by the stale-claim
+sweep.
+
+When the bind fails after the label is written, the create invalidates the slot
+and removes the label. A label whose removal fails stays on the pod until the
+stale-claim sweep deletes it.
+
+A permanent refusal (a replaced pod, a missing `patch` permission, a missing
+pod UID) means the pod can't be labeled, so it isn't adopted: its slot
+is invalidated for cleanup, never returned to `ready`, and the create falls
+back as after a pool miss: a cold build, or a 503 for a pool-only create. A
+create whose slot was claimed at admission gets a retryable 503 and builds cold
+under the same ID once the pool collects the slot. Returning a permanently
+failed slot would put it first in claim order for every later create, so one
+refusal that repeats would take every claim. The API needs `patch` on pods in
+the sandbox namespace for this.
+
 After bind, the API patches the pod's annotations and calls node-local
 adoption. Adoption applies the owner, environment and final auto-lifecycle
 policy, then wakes the VM. Node-local services do not query Kubernetes.
@@ -177,8 +231,9 @@ back to cold. A boot failure after the claim parks the slot in
 
 ### E2B-compatible and native creates
 
-E2B-compatible creates through ECW let the executor choose the sandbox ID,
-send no shape and always wait for readiness. They claim during execution.
+E2B-compatible creates through ECW let the executor choose the sandbox ID
+and always wait for readiness. They claim during execution, at the shape in
+their `space.resources` metadata when it names both vCPU and memory.
 
 Native `POST /v1/sandboxes` creates publish their sandbox ID when the request
 is admitted, before execution. With admission-time claiming enabled
@@ -209,18 +264,27 @@ stops its reconcilers before another replica takes over.
 Each config passes through these stages on every tick:
 
 1. Delete open slots whose pod no longer matches the config.
-2. Observe ready slots, then observe warming slots. A warming slot is promoted
+2. Evict unclaimed slots on cordoned or unhealthy nodes, exposing the freed
+   deficit for same-tick refill subject to the refill gates.
+3. Observe ready slots, then observe warming slots. A warming slot is promoted
    to `ready` only after the controller connects to its reserved sandbox and
    it reports ready. Warming slots that exceed their timeout, 10 minutes by
-   default, are deleted.
-3. Evict unclaimed slots on cordoned nodes, so the freed deficit refills on
-   schedulable nodes in the same tick.
+   default, are deleted; when `SPACE_WARM_POOL_UNSCHEDULED_WARMING_TIMEOUT_SECS`
+   is set to a valid positive value (clamped to `10..=600`), unscheduled pods
+   marked `PodScheduled=False` (`reason=Unschedulable`) are reaped once both the
+   warming row and the observed pod reach that effective timeout, with
+   per-config exponential refill backoff.
 4. Delete open slots above the target.
 5. Refill:
-   `min(target_ready_slots - open, refill_per_tick, max_warming_slots - warming)`.
-   Creates within one tick run concurrently, and one failed create neither
-   aborts the tick nor blocks the others. When the authoritative slot count is
-   unavailable, refill stays closed.
+   `min(target_ready_slots - open, refill_per_tick, max_warming_slots - warming)`,
+   capped in rotated config order against remaining worker
+   `space.pplx.net/network-slots` headroom when base-matching workers advertise
+   a parseable `network-slots` quantity (known zero headroom grants no creates,
+   while unknown headroom when no base-matching node advertises the resource
+   doesn't cap requested creates). Observation or peer-config failures still
+   reserve surviving warming slots conservatively so healthy configs keep
+   refilling; creates within one tick run concurrently, and refill stays closed
+   when the pod cache isn't warm or the authoritative slot count can't be read.
 
 Cluster-wide stages collect:
 
@@ -284,6 +348,13 @@ For each enabled policy, on each tick:
    drain, and the empty config is deleted later. Claimed slots keep their
    parent config until sandbox cleanup removes the slot row.
 
+A policy or demand row that does not decode is skipped and logged, and the
+stale configs of the release it names stay enabled, since the row may have
+selected that release. A candidate whose config write fails is logged, the
+stale configs of its release stay enabled whatever their shape, and the others
+are still written. If the step itself fails, for example on a query
+timeout, the pass logs it and still reconciles the stored configs.
+
 Changing a policy's shape selects new keys. Configs at the old shape drain
 while configs at the new shape fill. Reconciliation is convergent rather than
 transactional: if the controller stops partway through, the next tick
@@ -294,11 +365,13 @@ caller-controlled series of content hashes from creating unbounded floors.
 The lookback, the threshold and the ratio of one ready slot per 10 sandboxes
 are fixed in the controller.
 
-The controller never adopts, changes or retires `manual` configs. To keep one
-policy-owned release warm beyond retention, detach its config, which sets
-`managed_by='manual'` with an explicit target. The UI's **Detach and Save**
-action does this. Returning a detached config to `autoscaler` must be
-deliberate, because the next tick can drain it straight away.
+The warm-pool reconciler never adopts, changes or retires `manual` configs.
+Only a template delete removes one, once it is disabled and has no slots (see
+[Pool configs](#pool-configs)). To keep one policy-owned release warm beyond
+retention, detach its config, which sets `managed_by='manual'` with an explicit
+target. The UI's **Detach and Save** action does this. Returning a detached
+config to `autoscaler` must be deliberate, because the next tick can drain it
+straight away.
 
 ### Release workflow
 
@@ -317,8 +390,12 @@ readiness have no warm-latency guarantee.
 
 There is no global slot quota. Slot counts at different shapes are not
 comparable, and a quota that counted draining releases could block a new
-release from preparing. Operators approve each policy's floor and ceiling, and
-Kubernetes scheduling supplies the physical backpressure.
+release from preparing. Operators approve each policy's floor and ceiling; when
+base-matching workers advertise a parseable `space.pplx.net/network-slots`
+quantity, the controller caps per-tick creates to remaining worker headroom
+across rotated configs (granting none at known zero headroom, and leaving
+requested creates uncapped when no base-matching node advertises the resource),
+and Kubernetes scheduling supplies the physical backpressure for CPU and memory.
 
 Before enabling policies, compute the zero-demand floor in vCPU and memory per
 shape:
@@ -342,14 +419,15 @@ are draining during a rollover.
 | Condition | Result |
 | --- | --- |
 | No ready slot, or no matching config | Cold create. |
-| Request ineligible (shape, disk, file changes, lifecycle, env, pinned ID) | Cold create. |
+| Request ineligible (partial shape, disk, file changes, lifecycle, env, pinned ID) | Cold create. |
 | Two creates race for one slot | `SKIP LOCKED` gives each a different slot or a miss. |
 | Claimed pod fails validation before bind | Claim released or invalidated; cold create. |
 | Claim handoff dies before bind | Stale-claim sweep deletes the slot and pod after the claim timeout. |
 | Boot fails after claim | Slot parked in `cleanup_pending`, then collected; never returned to inventory. |
 | Unclaimed pod missing, mismatched or on a cordoned node | Slot deleted, refilled later. |
-| Warming slot never becomes ready | Deleted after the warming timeout. |
-| Pool pods cannot be scheduled | Refill stays bounded; creates fall back to cold. |
+| Warming slot never becomes ready | Deleted after the warming timeout (or earlier when `SPACE_WARM_POOL_UNSCHEDULED_WARMING_TIMEOUT_SECS` is set to a valid positive value and both the warming row and its observed `Unschedulable` pod reach that effective timeout). |
+| Pool pods can't be scheduled | Refill caps to advertised worker `network-slots` headroom (zero when full, uncapped when no base-matching node advertises the resource) and backs off repeated `Unschedulable` reaps when enabled; creates fall back to cold. |
+| Autoscale step fails | The pass still reconciles the stored configs. Config writes the step made before it failed stay; the rest of the step waits for the next pass. |
 
 ## Limits
 

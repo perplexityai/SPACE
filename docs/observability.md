@@ -138,12 +138,15 @@ that logical dimension must use `service.role`. Native DogStatsD retains its
 existing wire tags, including both `service` values; its queries do not change.
 
 Per-measurement `version` tags similarly export as `version.requested` on
-OTLP, while the process version stays in resource `service.version`.
-`template.fetch.error` uses this dimension for the requested content hash
-(`"<unset>"` when absent), so failures for distinct hashes remain separate.
-The hash has unbounded cardinality; it shares the existing 2,000-attribute-set
-limit per instrument, with excess combinations going to the SDK overflow
-series. Native DogStatsD keeps the original `version` wire tags.
+OTLP, while the process version stays in resource `service.version`. Native
+DogStatsD keeps the original `version` wire tags.
+
+`template.fetch.error` tags the requested content hash as `hash` (`"<unset>"`
+when absent), so failures for distinct hashes remain separate. Older builds
+tag it `version` (`version.requested` on OTLP), so while both run, during a
+rollout or rollback, a query by hash reads both keys. The hash has unbounded
+cardinality; it shares the existing 2,000-attribute-set limit per instrument,
+with excess combinations going to the SDK overflow series.
 
 ### Mixed identity on the DogStatsD path
 
@@ -352,8 +355,30 @@ on that one call with `ExpectedGrpcStatus`. A marked call records the code in
 pulls PERMISSION_DENIED until sandbox-manager has registered it: a pull sent
 before the owner's first control call, within ten seconds of launch, and short
 of the last pending attempt. A marked pull's refusal is always retried; the
-refusal that ends the wait is still an ERROR span. Platform codes such as
-UNAVAILABLE and INTERNAL stay errors even when marked.
+refusal that ends the wait is still an ERROR span. sandbox-manager marks its
+route identity and verification-key pushes UNIMPLEMENTED, the answer of a
+net-gateway launched from a binary older than those RPCs, and counts that
+answer as the push's `unsupported` outcome. Platform codes such as UNAVAILABLE
+and INTERNAL stay errors even when marked.
+
+## gRPC client balancing
+
+A client that balances over a Service's discovered pods, and a client that
+rotates aged connections, report:
+
+| Metric | Type | Tags |
+| --- | --- | --- |
+| `grpc.client.lb.endpoints` | gauge, ready pods the client balances over; sent on each change and every 10 seconds | `service` (the peer), `pod_name` |
+| `grpc.client.lb.fallback` | gauge, 1 while the client serves through the Service address; sent on each change and every 10 seconds | `service`, `pod_name` |
+| `grpc.client.connection_rotation` | counter | `service`, `outcome` (`rotated`, `dial_failed`), `pod_name` |
+
+`pod_name` is the reporting pod, from `SPACE_K8S_POD_NAME`, else `HOSTNAME`
+inside Kubernetes, and is omitted otherwise. It matches the Datadog
+Agent's key, so these series join `kubernetes.*` metrics and pods that share
+a node stay separate. The 10-second re-send matches the Agent's flush, so a
+steady client has a sample in every window. It stops with the balancer, and
+pauses while the balancer is not taking endpoint changes, so a gap means no
+balanced client, a stuck balancer, or a dead process.
 
 ## S3 client spans
 
@@ -428,7 +453,10 @@ unknown outcome, or a deadline before any `PENDING`. The
 `step:prepare_teardown_suspend`, so it counts every retried release. Watch a
 prolonged suspend through how long one sandbox's teardown spans keep recording
 `teardown.release=pending`, or through pods stuck `Terminating`, rather than
-through span errors.
+through span errors. A pod held because its sandbox was quarantined after an
+interrupted suspend doesn't recover by waiting; see
+[A sandbox quarantined after an interrupted suspend](troubleshooting.md#a-sandbox-quarantined-after-an-interrupted-suspend)
+for the alert and the operator's discard delete.
 
 A root that links to the context that caused it records that context's trace
 id as `origin_trace_id`, since a link is not searchable, and whether it was
@@ -462,16 +490,52 @@ gets no root, unless it fails: whether it fails is known only once it has run,
 so a childless `node_ctl.pass` reports the failure afterward. A tick that
 claims nothing emits nothing.
 
+When a full publish of the node's state (sandbox inventory, template
+inventory or node status) never reaches internal-api or loses its transport
+(a refused or failed connect or TLS handshake, no endpoints, or a lost
+connection, as node-ctl's client reports it), node-ctl retries the facets
+that failed within seconds rather than at the next tick, with jittered
+backoff from 1 s to a 16 s cap. Every status internal-api answered waits for
+the next tick, whatever its code or message, `Unavailable`, `Unknown` and a
+database error included, and so does a stream internal-api reset, a handler
+panic included, so a struggling dependency behind internal-api does not draw
+retries from every node. A client deadline, a bearer token that failed to
+attach, or a node-local collection failure also waits for the next tick. A
+retried dial that fails costs internal-api nothing, and a retried TLS
+handshake that fails costs it at most the handshake, since internal-api
+terminates TLS itself.
+While publishes cannot reach internal-api, retries add up to 10 retry passes
+in a node's first minute of failure and at most 8 a minute once the backoff
+reaches its 16 s cap. Each pass sends one `PublishNodeState` per failing
+facet, up to three. Ticks and dirty-driven publishes run on top of that.
+Each failed attempt still logs `outbound facet sync failed`, now with `pass`
+(`scheduled` or `retry`). Scheduling a retry logs `outbound publish failed;
+retry scheduled` (`failed_passes`, `retry_in_ms`, `facets`). The pass that
+leaves nothing to retry logs `outbound publish recovered; back to the tick
+cadence` when every retried facet has since settled (published in full, or
+skipped because its outbound sync is disabled or no cluster is configured),
+or `outbound publish failed in a way a retry cannot fix; back to the tick
+cadence` (`facets`) when some retried facet then failed in a way a retry
+cannot fix and has not settled since. Every `reconcile.run` and `reconcile.run.duration_ms` point
+from a retry pass carries `trigger:node_ctl_retry` instead of
+`trigger:node_ctl`, including the due dirty refs that pass also publishes, so
+`trigger:node_ctl` no longer counts those; `reconcile.run.items` has no
+`trigger` tag and counts both. The pass's `node_ctl.reconcile` spans record
+`pass:retry`.
+
 The cluster-controller's warm-pool reconciler runs each pass, every five
 seconds on the leader, under a `warm_pool.pass` root. No request causes a pass,
 so it links to nothing and the configured sampler decides it. That is one
 root trace per pass, 720 an hour, which under native Datadog counts against
 the Agent's sampling budget with the node's other traces. The root parents the
 pass's Postgres, Kubernetes and sandbox-manager calls and every line it logs,
-records `configs` and `failed_configs`, and is an error when the pass fails or
-any config does not reconcile. The pass logs one summary, `warm pool reconcile
-completed` (`warm pool reconcile failed` at WARN when the pass fails), with
-`reconciled_configs`, `failed_configs` and each per-config stage's
+records `configs` and `failed_configs`, and is an error when the pass fails,
+its autoscale step fails, or any config does not reconcile. A failed autoscale
+step does not fail the pass: it logs a WARN, `warm_pool.reconcile.autoscale`
+counts it as `failed`, and the pass still reconciles the stored configs. The
+pass logs one summary, `warm pool reconcile completed` (`warm pool reconcile
+failed` at WARN when the pass fails), with `autoscale_result` (`ok`, `partial`
+or `failed`), `reconciled_configs`, `failed_configs` and each per-config stage's
 `<stage>_result`, longest `<stage>_duration_ms` and `<stage>_failed_configs`. The per-stage `warm pool: stage start` and `warm
 pool: stage done` lines are DEBUG; a failed stage still logs `warm pool: stage
 done` at WARN with its config and error.
@@ -532,10 +596,14 @@ A Datadog organization can limit which tags it keeps or makes queryable for a
 metric, for example with an explicit per-metric tag configuration. A tag that
 configuration does not list is still sent but cannot be grouped or filtered
 on. That applies to tags added after the configuration was written, including
-the `reason` on `template.gc.tick` and `template.gc.tick_duration_ms` errors
-and the `error_kind` on `template.build.latency_ms`,
-`template.build.step.latency_ms` and `snapshot.restore.failed`, and the
-`fault` on `gateway.tcp.connection`. Add them to the
+the `reason` on `template.gc.tick` and `template.gc.tick_duration_ms` errors,
+the `hash` on `template.fetch.error`, and the `error_kind` on
+`template.build.latency_ms`, `template.build.step.latency_ms` and
+`snapshot.restore.failed`, the `fault` on `gateway.tcp.connection`, the
+`io_kind` on `gateway.tls.connection_error` and `gateway.tls.handshake`, the
+`certificate` on `gateway.tls.handshake`, and the `pod_name` on
+`grpc.client.lb.endpoints`, `grpc.client.lb.fallback` and
+`grpc.client.connection_rotation`. Add them to the
 metric's tag configuration before relying on them; series without them are
 unaffected.
 
@@ -686,7 +754,8 @@ node-wide metrics carry no sandbox id:
 | `sandbox.firecracker.telemetry_dropped` | counter, flushes or log lines Firecracker could not write | `stream` (`metrics`, `log`) |
 | `sandbox.vm.diagnostics` | counter, forwarded Firecracker ERROR lines and guest WARN and ERROR diagnostics | `source` (`firecracker`, `guest`), `level` (`warn`, `error`), `outcome` (`logged`, `rate_limited`, `dropped_in_guest`) |
 
-The `error` values are listed in `crates/libs/metrics/src/sandbox/vm.rs`.
+The `error` values are listed in
+`crates/l40_api/sbx/mgr/vm/diagnostics/src/metrics/sandbox/vm.rs`.
 Firecracker's flow-control counters (`block` `no_avail_buffer`, `net`
 `no_rx_avail_buffer` and `no_tx_avail_buffer`) are not among them: they count
 times the guest had not yet posted a buffer, which the device retries, not
@@ -703,6 +772,9 @@ are replaced. WARN, INFO and DEBUG lines are not forwarded; Firecracker warns
 on every snapshot restore. `sandbox.vm.diagnostics` is therefore not emitted
 with `source:firecracker` and `level:warn`. The watchdog's failure-time
 evidence still includes the tail of Firecracker's log, WARN lines included.
+The ERROR Firecracker logs when `GET /balloon` finds no balloon device is
+expected, because node-manager reads the balloon before every snapshot pause,
+so it is logged at DEBUG and not counted.
 
 spaced records its own WARN and ERROR callsites (level, target, source file and
 line, and a count), never message text or field values, which can carry a
@@ -717,6 +789,31 @@ sandbox its snapshot came from: the guest discards it on a snapshot-restore
 resume notice, and since a restore that ends paused sends none, sandbox-manager
 also drops the first drain after every restore. A guest that predates the
 field sends none.
+
+## VM host memory
+
+Sandbox-manager samples populated VM jailer cgroups every 30 seconds, including
+paused VMs. These are host charges, not guest memory readings. The jailer
+cgroup excludes sidecars. Missing or unreadable usage is not reported as zero.
+
+| Metric | Type | Source |
+| --- | --- | --- |
+| `sandbox.cgroup.memory.current_bytes` | distribution | `memory.current`, total bytes charged to the VM cgroup |
+| `sandbox.cgroup.memory.anon_bytes` | distribution | the `anon` field of `memory.stat`, when available |
+| `sandbox.cgroup.memory.sweep_truncated` | counter | one increment when the sampling sweep hits its deadline before visiting every candidate |
+
+Both distributions have only two sandbox-specific dimensions:
+
+- `cgroup_limit_bucket` describes the configured host cgroup limit
+  (`memory.max`), not requested guest RAM. The upper-inclusive thresholds
+  are 1, 2, 4, 8, and 16 GiB plus the standard jailer memory headroom. For
+  example, a 2 GiB VM with standard headroom has `1_to_2gib_plus_headroom`.
+  Limits above the last threshold are `gt_16gib_plus_headroom`; uncapped
+  and unreadable limits are `unlimited` and `unknown`, respectively.
+- `age_bucket` is time since the sandbox row was created on the node, not
+  time since the last VM start. The upper-exclusive buckets are `lt_1m`,
+  `1_to_5m`, `5_to_15m`, and `15_to_60m`, followed by `ge_60m`.
+  Unavailable ages use `unknown`.
 
 ## Sandbox identity
 
@@ -745,9 +842,10 @@ prefix:
 | Native API ids, public operations' `target_id` | `sbx_<uuid>` | drop `sbx_` |
 | Volume-manager `subject_id`, `job.subject_id` | `sandbox:<uuid>` | drop `sandbox:` |
 
-A fork operation's `target_id` is already the source sandbox's bare UUID. The
-reverse conversion prefixes `sbx_`; in a shell, `${id#sbx_}` gives the
-canonical value.
+A fork operation's `target_id` names the source sandbox by its bare UUID, or
+by `sbx_<uuid>` once `SPACE_FORK_PUBLIC_TARGET_ID_ENABLED` is on; dropping a
+leading `sbx_` gives the canonical value either way. The reverse conversion
+prefixes `sbx_`; in a shell, `${id#sbx_}` gives the canonical value.
 
 ## Request identity
 
@@ -998,10 +1096,10 @@ Service-level initialization adds its own prefix, such as
 The endpoint rule itself lives in one Rust module, `otlp_endpoint`, and in
 `validateOTLPEndpoint` in [the shim's OTLP setup](../shim/otlp.go). The
 settings around it are read in
-[Rust metrics validation](../crates/libs/observability/src/sink/otlp.rs) and
-[Rust trace validation](../crates/libs/observability/src/traces.rs), and the
+[Rust metrics validation](../crates/l10_foundation/observability/src/sink/otlp.rs) and
+[Rust trace validation](../crates/l10_foundation/observability/src/traces.rs), and the
 selector errors are declared in
-[the observability crate root](../crates/libs/observability/src/lib.rs).
+[the observability crate root](../crates/l10_foundation/observability/src/lib.rs).
 
 ### Operator requirements
 
@@ -1083,8 +1181,32 @@ A process names at most 64 override-only callers over its lifetime; past that,
 a new override-only caller keeps its own limiter bucket but reports
 `client_id:overflow`. Which callers fit is first-come per process, so replicas
 can disagree once the cap fills. While the limiter is off it resolves against
-the static list only. Reconnects through the data-plane entrypoint aren't
-attributed and report `unknown`.
+the static list only.
+
+Every other `sandbox.api.*` metric built from an API metric identity also
+carries `client_id`: route latency and errors (`sandbox.api.latency_ms`,
+`sandbox.api.request_error`), step latency and errors
+(`sandbox.api.step.latency_ms`, `sandbox.api.error`), restore-claim laps,
+wake-coalescer outcomes, template selection and dormant activation, plus
+`sandbox.api.created` and the requested-size distributions. The sandbox route
+middleware resolves the request's `X-Client-ID` against the static list only
+(never the runtime overrides, so an override-only caller reads `unknown` there)
+and scopes it over the handler, so these metrics need no per-call-site
+stamping. A value the handler stamps itself, such as connect's limiter-resolved
+ID, wins. While `SPACE_NATIVE_CREATE_CLIENT_ATTRIBUTION_ENABLED` is on (off by
+default; see [configuration](configuration.md)), native create admission
+persists this identity as the operation's `metric_client_id`, and the shared
+create executor restores the scope for inline execution, dispatcher retries and
+warm-pool adoption. The field holds an
+ID admission already resolved, so the executing process interns it under the
+same runtime cap as override keys instead of consulting the allowlist. An
+operation without attribution reports `unknown`. Attribution is not part of the
+idempotency fingerprint, so a replay keeps the original operation's identity.
+
+Other work a request hands to another task leaves the scope and reports
+`unknown`, as do the gRPC server metrics and the background reconciler,
+wake-completion and limiter-gauge metrics. Native lifecycle operations other than
+create do not yet persist client attribution.
 Deployments that filter tags by key must keep `client_id` on these metrics.
 
 Two independent signals describe a restore:
@@ -1124,6 +1246,480 @@ or `default`. A partial request reports the fallback that filled the gap. The
 fell back to the platform default shape; those events omit `vcpu` and
 `memory_mib`. Direct creates and forks omit `shape_source`.
 
+## Requested sandbox size
+
+The API records the vCPU and guest memory each sandbox will run with, after
+template and warm-pool defaults are applied, and its configured disk size, as
+distributions with shared call-context tags. Only vCPU and memory samples on
+creates carry the additional `defaulted` tag:
+
+| Metric | Value |
+| --- | --- |
+| `sandbox.api.requested.vcpu` | vCPUs |
+| `sandbox.api.requested.memory_bytes` | Guest memory in bytes (`memory_mib * 1048576`) |
+| `sandbox.api.requested.disk_bytes` | Configured rootfs size in bytes (`disk_mib * 1048576`) |
+
+| Tag | Values |
+| --- | --- |
+| `kind` | `create` for a cold or warm-pool create; `activate` for a lifecycle action that activates a dormant sandbox: a start from `created`, `stopped` or `suspended`, a wake from `created` or `suspended`, or a restore from `suspended`; `resume` for a resume or wake of a `paused` sandbox, including an ECW connect |
+| `surface` | `native` or `ecw`, the API the call arrived on |
+| `admission` | `accepted`, or `rejected` when cluster activation admission refused the call, whether at request entry or when the substrate charged a restore claim |
+| `template` | The resolved template for a create; otherwise the sandbox's template (`unknown` if the row names none) |
+| `defaulted` | vCPU and memory samples on creates only. `false` when the request set both vCPU and memory; `true` when a build shape, the platform default, a warm-pool config or a warm-pool policy supplied either. Warm-pool claims are always `true` |
+| `client_id` | The request's bounded caller, as described above |
+
+Each eligible recorded create, activation or resume contributes one sample to
+the vCPU and memory distributions when both values are known and positive,
+and independently to the disk distribution when its value is known and positive.
+Retries that reach a recording point add another sample; the distribution
+count is not the total number of incoming calls.
+
+Native creates (`/v1` and admin) are re-queued by the dispatcher when cluster
+admission refuses them, and each retry that reaches admission adds another
+`admission:rejected` sample, so `surface:native` rejected counts overstate how
+many requests were refused.
+
+A cold create is recorded at its cluster admission decision, so an admitted
+create that fails later still counts and one that fails before admission does
+not. A warm-pool create is recorded when its claim is adopted. An activation
+or resume is recorded only when the action succeeds or admission refuses it; a
+caller that joins another caller's in-flight activation adds none.
+
+Resident resumes need no admission; recovering a missing runtime can require
+admission and be rejected. Eligible implicit wakes routed through the lifecycle
+action controller are included; data-plane paths that bypass it are not.
+
+Nothing is recorded for a fork; a wake of a running sandbox; a lifecycle action
+on a `restoring` sandbox, including a restore-lease takeover the substrate
+charges; or a create for which neither compute nor disk size is known.
+Direct cold creates omit compute samples because the API does not resolve their
+compute shape, but record a disk sample when `disk_mib` is known and positive.
+
+The disk size is the sandbox's `disk_mib`: the request's, or one a warm-pool
+config or policy supplied. It is the size the rootfs is configured to, not disk
+usage or host allocation. A sandbox that leaves `disk_mib` unset runs on its
+template's own rootfs size, which the API does not resolve, so it records no
+disk sample and the disk distribution can count fewer calls than the vCPU and
+memory ones. A known disk size is recorded even when the vCPU and memory are
+not.
+
+## Sandbox cgroup OOM kills
+
+Node-manager samples Linux cgroup v2 `memory.events` in the sandbox VM and
+sidecar cgroups every 15 seconds, without waiting for cgroup teardown.
+`node_memory.cgroup.oom_kills` counts the kernel's `oom_kill` increments;
+`node_memory.cgroup.oom_group_kills` separately counts `oom_group_kill`
+increments on kernels that expose that field. Do not add the two metrics:
+a group kill also contributes to the kernel's process kill counter.
+
+The only metric-specific tag is `cgroup`, with values `vm` and `sidecar`.
+The first poll baselines existing counts, so restarts do not replay old
+kills. The breakdown can miss kills in cgroups removed before the next poll.
+Use the sandbox parent's hierarchical `memory.events` for the tree-wide
+total; it retains those events and is not additive with the breakdown.
+`node_memory.space_cgroup.events_cumulative`, tagged `event`, is that
+cumulative count on every reading. The per-process
+`node_memory.space_cgroup.events` counter misses events between the old
+process's last reading and the new one's first; a reset-aware delta of the
+gauge counts them. Aggregate it with `max` to one series per node and `event`,
+dropping `version` and the pod or process identity that a restart changes,
+then take a reset-aware delta (Datadog `monotonic_diff()` or Prometheus
+`increase()` over a `max by` subquery) so a node reboot or cgroup recreation
+resetting the count to 0 does not produce a negative delta. A sum across nodes
+before the delta counts a node's whole history when its series first appears.
+An event the kernel does not expose, such as `oom_group_kill` on older
+kernels, reads 0.
+
+The counters describe where the killed processes were, not which memory
+limit triggered the kill. Use the host kernel's `oom-kill:` log for an
+individual kill. In its [cgroup fields][kernel-oom-cgroup-fields], `oom_memcg`
+identifies the limiting cgroup, `task_memcg` identifies the victim's cgroup,
+and `global_oom` means the event was not limited to a memory cgroup. The
+counters give a node-level signal while sandboxes are still present,
+without requiring kernel log collection.
+
+[kernel-oom-cgroup-fields]: https://github.com/torvalds/linux/blob/v6.18/mm/memcontrol.c
+
+## Guest memory in use
+
+Sandbox-manager records the memory each running sandbox's guest is using as
+the distribution `sandbox.guest.mem_used_bytes`: the guest's
+`MemTotal - MemAvailable` from one `/proc/meminfo` read, in bytes. The guest
+reports it on the bridge `Ping` the health probe already sends about every 25
+to 40 seconds, including scheduler rounding, so there is no separate schedule.
+
+Each sample carries the sandbox's `template` name, cached when the watchdog
+loads the sandbox's metadata from its database row. Recording the sample
+performs no additional database read or template lookup. Deployment dimensions
+such as `cluster_id` and `env` come from the metrics sink; no sandbox ID, host
+or `client_id` is attached explicitly.
+
+A sample is recorded once per probe whose result sandbox-manager accepts: a
+probe that crossed a lifecycle edge, or whose sandbox was removed, is
+discarded. Only `started` sandboxes contribute. Unclaimed, ready warm-pool
+members are normally paused and therefore excluded, as are other paused,
+quarantined and non-started sandboxes. This is a lifecycle filter, not a
+pool-membership filter: a pool-marked sandbox that is actually `started` can
+contribute, without a separate pool tag. A guest that predates the field,
+the Windows guest, a guest that cannot read or make sense of `/proc/meminfo`,
+and a failed `Ping` report nothing, and nothing is recorded for that probe;
+zero is a valid sample. A reading is never kept or repeated.
+
+Only diagnostic-draining Pings read memory; readiness and connection checks
+do not. The guest waits up to 100 ms for memory and skips it if another read
+is still outstanding. A timeout omits the sample without accumulating blocked
+readers. The value is telemetry, not health: a missing reading leaves the `Ping`
+successful, and high usage changes no health status. The guest is
+tenant-controlled, so the value is whatever it reports. The count of samples
+grows with running sandboxes and time, not with distinct sandboxes.
+
+## Worker-local lifecycle populations
+
+Sandbox-manager emits `sandbox.worker.lifecycle.status_count` every 60 seconds
+from its durable SQLite rows, grouped by `state`, `cleanup_state`, `runtime`,
+and `runtime_version`. `state` is always a lifecycle state. `cleanup_state` is
+`required` or `failed` for rows a node-local cleanup owns, whose `state` is
+`stopping`, `deleting` or `suspending`, and `none` otherwise. It replaces
+`sandbox.worker.lifecycle.count`, which folded those rows into
+`state:cleanup_required` and `state:cleanup_failed`. Renaming the metric alone
+doesn't translate a query: `status_count{state:stopping}` also counts stops a
+cleanup owns. `lifecycle.count{state:stopping}` becomes
+`status_count{state:stopping,cleanup_state:none}`, and
+`lifecycle.count{state:cleanup_failed}` becomes
+`status_count{cleanup_state:failed}`. Runtime identity comes from the sandbox's
+recorded execution metadata, not the node's default, installed-binary inventory,
+or a mutable template tag. Runtime aliases are normalized to full names such as
+`firecracker` and `cloud-hypervisor`. Legacy rows without a valid recorded
+identity keep their known runtime kind and use `runtime_version:unknown`; an
+unrecognized kind is also `unknown`, never an assumed legacy version.
+
+With the default metric namespace, the running-state population by version is:
+
+```text
+sum:space.sandbox.worker.lifecycle.status_count{state:started} by {runtime,runtime_version}
+```
+
+A worker on a release that still emits `sandbox.worker.lifecycle.count` emits
+`status_count` with only `state` and `cleanup_state`, so its `runtime` and
+`runtime_version` breakdown is only on the old metric. During a rollout to the
+release that retired it, keep the old per-version query beside the new one
+until every worker has upgraded, then remove it:
+
+```text
+sum:space.sandbox.worker.lifecycle.count{state:started} by {runtime,runtime_version}
+```
+
+Placement identity comes from telemetry context. No sandbox, template, or
+execution identifier is a metric dimension. Summing the version buckets
+preserves the existing per-state total. The sampler emits zero once when a
+previously reported state/cleanup/runtime/version bucket disappears, including
+when only the version changes. Database read failures skip the sample rather than
+reporting a false zero.
+
+These are locally recorded lifecycle populations, not an independent
+process-liveness census. `started`, `paused`, and `suspended` are distinct
+states; a suspended row describes retained state, not a resident VM. A
+missing or stale sample does not establish that a node has zero sandboxes.
+Metric backends with explicit tag-retention allowlists must retain
+`cleanup_state`, `runtime` and `runtime_version` alongside `state` to support
+the cleanup and version breakdowns.
+
+## Auto-lifecycle delete completions
+
+A node reports the sandboxes its idle policy deleted as delete receipts in
+`PublishNodeState`. internal-api decides each receipt in the publication
+transaction and, once that commits, counts each `disposition` and `reason`
+pair in `sandbox.auto_lifecycle.delete_completion`. A publication whose
+transaction rolls back counts nothing.
+
+| `disposition` | Meaning |
+| --- | --- |
+| `applied` | The receipt deleted the sandbox row |
+| `acknowledged_noop` | Settled without deleting; the node may prune the receipt |
+| `deferred` | Not decided; the node sends the receipt again in a later publication |
+| `unacknowledgeable` | The receipt id does not parse, so it cannot be acknowledged |
+
+`reason` names the check that decided the receipt. Its values are
+`AutoLifecycleDeleteCompletionReason` in
+`crates/l40_api/sandbox/metrics/src/publication.rs`:
+
+| `reason` | `disposition` | Meaning |
+| --- | --- | --- |
+| `applied` | `applied` | Every check passed and the delete committed |
+| `lock_contended` | `deferred` | An evidence read on the sandbox, its latest execution or its quarantine state hit a `NOWAIT` row-lock conflict or `lock_timeout` |
+| `finalize_contended` | `deferred` | The delete hit a lock timeout, deadlock or serialization failure |
+| `transient_lifecycle` | `deferred` | The sandbox is in a transient lifecycle |
+| `awaiting_ownership_evidence` | `deferred` | A `started` or `paused` sandbox has no active node, within the ownership grace period |
+| `creating_snapshot` | `deferred` | One of the sandbox's snapshots is still `creating` |
+| `policy_unreadable` | `deferred` | The stored auto-lifecycle policy does not parse |
+| `unsupported_fingerprint_version` | `deferred` | The receipt's policy fingerprint names a version this build does not read (for example, a newer format) |
+| `duplicate_sandbox_receipt` | `deferred` | A second receipt for a sandbox already selected in this publication |
+| `batch_limit` | `deferred` | A parsed receipt past the per-publication batch of `AUTO_LIFECYCLE_DELETE_COMPLETION_BATCH_SIZE` sandboxes |
+| `request_limit` | `deferred` | An entry past the request's `AUTO_LIFECYCLE_DELETE_COMPLETION_REQUEST_LIMIT` cap, never parsed |
+| `sandbox_absent` | `acknowledged_noop` | The sandbox row is gone, as on a retry of an applied receipt |
+| `deleted_tombstone` | `acknowledged_noop` | The sandbox row is already `deleted` |
+| `unknown_lifecycle` | `acknowledged_noop` | The stored lifecycle is not one this build knows |
+| `missing_lineage` | `acknowledged_noop` | The sandbox has no execution row |
+| `stale_generation` | `acknowledged_noop` | A newer execution generation exists |
+| `ahead_of_lineage` | `acknowledged_noop` | The receipt's generation is newer than the latest execution's |
+| `missing_route_identity` | `acknowledged_noop` | The latest execution has no route activation id |
+| `route_incarnation_mismatch` | `acknowledged_noop` | The route activation id differs from the receipt's |
+| `different_execution_node` | `acknowledged_noop` | Another node owns the latest execution |
+| `policy_mismatch` | `acknowledged_noop` | The stored policy's fingerprint differs from the receipt's |
+| `policy_does_not_authorize_delete` | `acknowledged_noop` | The stored policy has no delete action |
+| `quarantine_hold` | `acknowledged_noop` | The sandbox is quarantined, and not by a matching orphan quarantine for this node |
+| `different_active_node` | `acknowledged_noop` | The sandbox is active on another node |
+| `ownership_evidence_expired` | `acknowledged_noop` | A `started` or `paused` sandbox has had no active node past the grace period |
+| `ownership_absent` | `acknowledged_noop` | The sandbox has no active node and no placement left to prove |
+| `malformed_receipt` | `acknowledged_noop` or `unacknowledgeable` | A field does not parse; `unacknowledgeable` when it is the receipt id |
+
+Every `acknowledged_noop` other than `sandbox_absent` also logs a warning.
+
+Contended receipts can only be told apart from applied ones by `disposition`
+and `reason`, and clusters and releases only by the constant identity tags. On
+the DogStatsD path those are `cluster_id` and `version`, and a per-metric tag
+configuration (see
+[Restricted tag configurations](#restricted-tag-configurations)) must list
+them with `disposition` and `reason`. On OTLP the cluster is the `cluster_id`
+point attribute or resource `space.cluster.id`, and the release is resource
+`service.version`.
+
+## Admin node terminate guard
+
+A `:terminate` call (`POST /admin/api/v1/nodes/{node_id}:terminate`) under the
+v1 drain engine counts the occupancy guard's decision in
+`admin.node_terminate.guard`, tagged `node` and `outcome`, before
+`update_drain_phase` and `tx.commit()`. A v2 drain-engine node's `:terminate`
+doesn't reach the guard and counts nothing.
+
+| `outcome` | Meaning |
+| --- | --- |
+| `allowed` | No resident sandbox and no drain-gate blocker was counted, so the call went on to `update_drain_phase` (counted before the write and `tx.commit()`) |
+| `refused_active` | A resident sandbox was counted, whatever the drain blockers; the call answered 409 |
+| `refused_drain_blockers` | Only drain-gate blockers were counted; the call answered 409 |
+
+The 409 body carries the same counts in `sandboxes_active` and
+`sandboxes_drain_blockers`, and a refusal's `admin_audit` log entry (target
+`space.admin.audit`) carries them in `outcome_counts`, as
+`active=N drain_blockers=M`.
+
+`allowed` is counted before `update_drain_phase` and `tx.commit()`: it means the
+call passed the occupancy guard, not that the phase write committed or that the
+instance was terminated. `node_drain` recounts the blocking residents just
+before the provider terminate call, and returns the node to `drained` with a
+warning if one attached after the write.
+
+The counter covers only the admin `:terminate` path. Where the cluster
+controller's `drained_node_terminator` is enabled
+(`SPACE_DRAINED_NODE_TERMINATOR_ENABLED`), it also moves drained nodes to
+`terminating`, through its own local-snapshot hold and guarded phase update.
+It counts the move in `node_drain.transitions` with `from:drained` and
+`to:terminating`, without a node tag, and logs a warning when its
+local-snapshot hold keeps a node. On such a deployment a node this guard
+refused may still leave `drained`, and a node with no `allowed` count may still
+have been terminated.
+
+Automation calls `:terminate` on drained nodes. Where nothing else moves them,
+a node refused on every call stays `drained`. Alert on a `refused_*` outcome
+that persists for one `node` across repeated calls. `allowed` comes from
+the same counts as the decision, so it cannot show a blocker the count missed.
+
+OTLP caps each instrument at 2,000 attribute sets. Under the default delta OTLP
+export, stale per-node series evict between intervals; under cumulative OTLP
+export, retired node IDs persist until restart and overflow into
+`otel.metric.overflow=true` with tags stripped. Use `space.admin.audit` for
+per-node alerting on cumulative OTLP deployments.
+
+## Sandboxes in a transient lifecycle
+
+The cluster controller's elected leader counts the `sandboxes` rows in each
+transient lifecycle (`creating`, `starting`, `restoring`, `pausing`,
+`resuming`, `suspending`, `stopping`, `deleting` and `checkpointing`) once a
+minute and emits two gauges:
+
+| Metric | Tags | Value |
+| --- | --- | --- |
+| `sandbox.transient_lifecycle.rows` | `lifecycle`, `age` | Rows in that lifecycle whose lifecycle changed within that age bucket |
+| `sandbox.transient_lifecycle.oldest_age_seconds` | `lifecycle` | Age of the oldest such row; 0 when there is none |
+
+`age` is one of `lt_1m`, `1m_10m`, `10m_1h`, `1h_6h`, `6h_1d` or `ge_1d`; a
+row aged exactly a bound is in the bucket that bound starts. The age is
+`NOW() - lifecycle_changed_at` on the database clock. The lifecycle trigger
+stamps that column only when the lifecycle changes, so a retry within a
+lifecycle (`restoring -> restoring`) or any other write to the row leaves the
+age alone. Only rows whose lifecycle is exactly the canonical lowercase value
+are counted.
+
+The age restarts on every lifecycle change, so a sandbox that keeps leaving
+and re-entering a transient lifecycle, such as a restore rolled back to
+`suspended` and then retried, reads as young on every attempt. A wake that
+fails before it changes the row, and a sandbox wedged in a settled lifecycle
+such as `started`, are not counted at all. The gauges show rows that stay in
+one transient lifecycle, not every sandbox that cannot make progress.
+
+Every `(lifecycle, age)` pair is emitted on every tick, zeros included, so a
+series without a point in a tick means the census did not report, not that
+no rows matched; evaluate monitors over more than one minute. A failed read
+logs `transient-lifecycle census read failed` at `warn` and emits neither
+gauge for that tick rather than zeros: with the default delta OTLP export the
+series has a gap, and with cumulative export it keeps its last value.
+`sandbox.transient_lifecycle.loop_latency_ms` times every tick, failed ones
+included. No sandbox, node or org is a tag.
+
+Only the lease holder runs the census, and a new leader reports on its first
+tick. With leader election off, the controller assumes a single replica and
+runs the census there. Each controller process still reports under its own
+identity, so after a leader change the previous leader's last values can be
+read beside the new leader's: a Prometheus query keeps a gauge that stopped
+reporting for its lookback window (five minutes by default), and one Datadog
+rollup interval can hold a point from each pod. Combine replicas with `max`,
+not `sum`; `max` reads one leader's value for each series, never the total
+of two.
+
+The census is independent of the loops that act on such rows. It runs on
+both substrates whether or not the transient-lifecycle sweeper or node-drain
+is enabled, and it counts `deleting`, which the sweeper never ages out.
+
+## Public operations backlog
+
+The cluster controller's elected leader counts the `public_operations` rows
+that are queued or running every 15 seconds and emits:
+
+| Metric | Tags | Value |
+| --- | --- | --- |
+| `operations.backlog.queued` | `api_product`, `kind` | Operations waiting for a claim, a retry included |
+| `operations.backlog.running` | `api_product`, `kind` | Operations claimed by the dispatcher or an API process |
+| `operations.backlog.oldest_queued_age_seconds` | `api_product`, `kind` | How long ago the oldest queued one was requested; 0 when none is queued |
+| `operations.backlog.total.queued`, `operations.backlog.total.running`, `operations.backlog.total.oldest_queued_age_seconds` | none | The same over every product and kind |
+
+The age is `NOW() - requested_at` on the database clock, so an operation
+requeued for a retry keeps the age of its first request. Every known
+`(api_product, kind)` pair is emitted on every tick, zeros included. A kind
+or product this release does not know, such as one a newer release recorded
+during a rollout, counts in the totals only. No org, sandbox or operation is
+a tag. A failed read logs `public-operation backlog census read failed` at
+`warn` and emits nothing for that tick.
+
+The census runs whether or not the dispatcher is enabled, so a backlog that
+only grows with the dispatcher off still shows. Only the lease holder runs
+it; as with the transient-lifecycle census above, combine replicas with
+`max`, not `sum`. Note that during a leader handoff, `max` over a rollup
+window containing both the old and new leader can retain the old leader's
+higher backlog until its samples age out, so filter to the current leader
+where possible. Use the `total` gauges rather than summing the tagged ones
+for the same reason.
+
+## Public operations duration
+
+Every process that terminalizes a public operation (the cluster-controller
+dispatcher or an API process running an operation inline, plus expiry sweeps
+and enqueue-time cancellations) emits one sample to `operations.duration_ms`
+when the operation reaches a terminal state:
+
+| Metric | Tags | Value |
+| --- | --- | --- |
+| `operations.duration_ms` | `api_product`, `kind`, `state`, optional `executor` | End-to-end distribution in milliseconds from `created_at` to `completed_at` on the database clock, covering queue wait, retries, and execution |
+
+Because every executor emits samples for the operations it terminalizes,
+aggregate `operations.duration_ms` as a distribution (percentiles or count)
+across replicas rather than combining replicas with `max`. For Native
+`wake_sandbox` with `state:succeeded`, this measures time-to-ready. For Native
+`create_sandbox`, fresh creates wait for readiness before succeeding, while a
+retry that finds an existing row can record `state:succeeded` before readiness
+is confirmed.
+
+## Firewall rules rollout progress
+
+While `SPACE_FIREWALL_RULES_CONTROLLER_ENABLED` is on, the cluster
+controller's elected leader reads the unfinished firewall rules rollout every
+rollout tick period, apart from the ticks, and emits:
+
+| Metric | Tags | Value |
+| --- | --- | --- |
+| `firewall_rules.rollout.items` | `phase` | Its items in `unissued`, `awaiting_proof`, `in_flight`, `done` or `failed` |
+| `firewall_rules.rollout.progress_age_seconds` | `phase` | Under the rollout's `canary`, `rolling` or `paused`: seconds since it started or changed phase, or any item was issued or reached done or failed; 0 under the other two |
+
+The age is on the database clock. A lease, a wait, a charged attempt or an
+answered round isn't progress until the item it belongs to is done or failed.
+With no unfinished rollout every series reports 0. A failed read logs
+`reading the firewall rules rollout's progress failed` at `warn` and emits
+nothing, and a read that never returns stops the reports; a tick that never
+returns doesn't. No rollout or node is a tag.
+As with the censuses above, combine replicas with `max`; under cumulative
+OTLP export a former leader's last value can linger. A target whose node is
+offline is listed with the `node_offline` blocker
+(`GET /firewall-rollouts/{rollout_id}/items`).
+
+## Environment placement shadow
+
+While `SPACE_ENVIRONMENT_PLACEMENT_GATE` is `shadow`, each substrate reports
+what `on` would refuse (see "Placing work by environment" in
+[execution-environments.md](execution-environments.md)). Nothing is emitted
+while it's `off`.
+
+| Metric | Tags | Value |
+| --- | --- | --- |
+| `environment_placement.would_refuse` | `path`, `reason` | Counter, Direct: one per candidate node a placement statement returned that `on` would leave out |
+| `environment_placement.running_pods` | `placement` | Gauge, Kubernetes: bound sandbox pods on a node, by how the node's labels compare with the environment they record |
+| `environment_placement.pending_pods` | `reason` | Gauge, Kubernetes: bound sandbox pods the gate, `on`, holds back, unschedulable because no node carries the environment label they require |
+
+On Direct, `path` names the statement (`cached_create`, `last_known_create`,
+`pull_create`, `pool_adoption`, `restore_source` or `restore_remote`) and
+`reason` is `no_evidence`, `incomplete`, `stale` or
+`environment_not_usable`, except that a restore candidate whose evidence
+doesn't list the checkpoint's environment counts as
+`restore_not_cold_bootable`: a node lists an environment as usable when it
+can cold boot it, which a restore doesn't need, so that count is the restores
+`on` would hold back that the node might have loaded. Each statement adds the
+number of candidates the gate would refuse for each reason, so the counter
+measures refused candidates, not refused requests. Each statement also logs
+`environment placement gate would refuse these candidates` at `info`, once
+per reason, with the count and the nodes.
+
+The counter covers only the candidates `on` would take away, not the ones it
+would add: those the environment match admits in place of a legacy check, and
+the last-known and pull-on-create candidates a create reaches once `on`
+refuses every ready holder. When shadow
+can't read a build's environment binding it logs `environment placement gate
+couldn't read the build's environment` at `warn` and places the work as
+unbound, as `off` does, so that work counts nothing.
+
+On Kubernetes the scheduler picks the node, so the cluster controller's
+elected leader compares, once a minute, the recorded environment of every
+bound pod on a node, running or still starting, with that node's environment
+labels, from its pod and Node
+reflectors. `placement` is `admitted`, `no_evidence` (the node has no
+environment label at all) or `environment_not_usable` (the node is labeled
+with other environments). Labels carry no receipt time, so a stale or
+incomplete node reads as whatever node-ctl last wrote. Every `placement` is
+emitted on every tick, zeros included, and a tick whose reflectors aren't
+ready emits nothing. The census also runs while the gate is `on`, which
+Kubernetes doesn't support yet (see "Not covered" in
+[execution-environments.md](execution-environments.md)); there, a non-zero
+value is a pod placed before the switch, or one whose node lost the
+label after it was placed: node affinity isn't checked once a pod runs.
+The census counts only pods that record an environment, so it leaves out
+pods created while the gate was `off`, which carry no annotation, pods whose
+node isn't in the controller's Node cache, and pods whose annotation doesn't
+parse, which it logs at `warn`. A zero during a shadow rollout therefore says
+nothing about pods created before the switch to `shadow`. Combine replicas with
+`max`, as for the transient-lifecycle census.
+
+The same tick counts `environment_placement.pending_pods`: bound pods built
+with the gate `on` that have no node, that the scheduler has ruled
+unschedulable, and whose environment label no node carries. `reason` is
+`no_evidence` when no node carries any environment label, as on a new cluster
+or after a fleet-wide node-manager rollout whose observation node-ctl can't
+decode, and `environment_not_usable` when nodes carry only other
+environments' labels. A pod whose label some node carries isn't counted, since
+something other than its environment keeps it off that node. Shadow pods
+require no label, so the gauge stays at zero until the gate is `on`. A
+non-zero `no_evidence` means `on` is holding back all bound work. Switching
+the gate to `shadow` lets new pods place without the label; a held pod keeps
+the requirement it was built with. A restore pinned to its source node that
+kubelet refuses fails, and the census counts no failed pod, so neither gauge
+shows it.
+
 ## Reserved DNS upstream connections
 
 The net-gateway resolves guest queries to the reserved resolver addresses over
@@ -1149,9 +1745,14 @@ These still warn and count as before:
 
 - `reserved DNS upstream connection failed` for any failed connection,
   including a failed reconnect;
-- `reserved DNS upstream request failed` for every error Hickory receives,
-  including a failed reconnect and `Busy` from an open connection at its
-  request limit;
+- `reserved DNS upstream request failed` for each error Hickory receives,
+  including `Busy` from an open connection at its request limit, with two
+  exceptions logged at debug instead: a send whose shared reconnect failed or
+  stopped (a failed connect has already logged
+  `reserved DNS upstream connection failed` once for all of its sends), and an
+  `UnexpectedEof` on a connection that had already answered a request, which
+  Hickory may retry on another connection. The lookup logs such a close again
+  at WARN if the lookup fails, including at its deadline;
 - `reserved DNS resolver replaced after NoConnections`, now reached by real
   connection failures rather than idle closes;
 - the guest-facing `reserved DNS request failed` warning and

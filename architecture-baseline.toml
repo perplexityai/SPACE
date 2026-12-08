@@ -2,206 +2,98 @@
 # Updated by `cargo arch --write-baseline[=<table>]`, which never adds an entry
 # or a [pattern_ratchet.*] table; see crates/tools/archcheck/README.md.
 #
-# [file_size] maps each production Rust file over the code-line limit to its cap,
-# the code-line count it had when listed. [pattern_ratchet.<instance>] maps each
-# production Rust file outside the instance's allowed paths to its cap on code
-# lines matching its patterns. Only remove entries or lower caps: a pull request
-# that adds an entry or raises a cap is reported.
-
-[file_size]
-"crates/libs/api/src/controllers/sandbox/lifecycle.rs" = 1825
-"crates/libs/api/src/controllers/sandbox/mod.rs" = 1193
-"crates/libs/api/src/controllers/sandbox/queries.rs" = 2571
-"crates/libs/api/src/controllers/sandbox/spaced.rs" = 1113
-"crates/libs/api/src/controllers/sandbox/updates.rs" = 1008
-"crates/libs/api/src/controllers/substrate/direct.rs" = 3907
-"crates/libs/api/src/controllers/substrate/kubernetes/adapter/substrate_adapter.rs" = 2467
-"crates/libs/api/src/controllers/substrate/kubernetes/execution.rs" = 1670
-"crates/libs/api/src/controllers/substrate/kubernetes/pod_ops/ensure_pod.rs" = 1111
-"crates/libs/api/src/controllers/substrate/kubernetes/support.rs" = 1018
-"crates/libs/api/src/controllers/substrate/mod.rs" = 2771
-"crates/libs/api/src/fork_operation_executor.rs" = 1755
-"crates/libs/api/src/public_operations.rs" = 1787
-"crates/libs/api/src/public_sandbox_operations.rs" = 1023
-"crates/libs/api/src/routes/admin/node_maintenance.rs" = 1783
-"crates/libs/api/src/routes/admin/sandboxes.rs" = 1011
-"crates/libs/api/src/routes/admin/templates.rs" = 2262
-"crates/libs/api/src/routes/e2b/lifecycle.rs" = 1236
-"crates/libs/api/src/routes/public/sandboxes.rs" = 1245
-"crates/libs/build/mgr/src/lib.rs" = 2063
-"crates/libs/build/mgr/src/oci/containerd.rs" = 1084
-"crates/libs/build/mgr/src/recipe.rs" = 1037
-"crates/libs/cluster/controller/server/src/node_drain/mod.rs" = 1686
-"crates/libs/cluster/controller/server/src/node_drain/store.rs" = 1893
-"crates/libs/cluster/controller/server/src/orphaned_sandboxes.rs" = 1581
-"crates/libs/cluster/controller/server/src/transient_lifecycle_sweeper/mod.rs" = 1843
-"crates/libs/cluster/controller/server/src/warm_pool.rs" = 2385
-"crates/libs/cluster/pool/src/store.rs" = 1700
-"crates/libs/common/core/src/k8s.rs" = 1147
-"crates/libs/common/core/src/types/sandbox.rs" = 1953
-"crates/libs/common/jobs/src/worker.rs" = 1621
-"crates/libs/common/svc/src/bootstrap.rs" = 1063
-"crates/libs/credential/mgr/server/src/run.rs" = 1130
-"crates/libs/credential/mgr/server/src/service.rs" = 1052
-"crates/libs/data/plane/server/src/ecw_files.rs" = 1521
-"crates/libs/data/plane/server/src/ecw_process.rs" = 1615
-"crates/libs/data/plane/server/src/lib.rs" = 1550
-"crates/libs/data/plane/server/src/native.rs" = 3046
-"crates/libs/data/plane/server/src/state.rs" = 1830
-"crates/libs/db/migrator/src/bootstrap_roles.rs" = 1202
-"crates/libs/internal/api/server/src/adapter.rs" = 1514
-"crates/libs/internal/api/server/src/data_plane_sessions.rs" = 1780
-"crates/libs/internal/api/server/src/lib.rs" = 1222
-"crates/libs/internal/api/server/src/metadata.rs" = 1078
-"crates/libs/internal/api/server/src/published_state.rs" = 3750
-"crates/libs/metrics/src/sandbox/api.rs" = 1036
-"crates/libs/metrics/src/sandbox/worker.rs" = 1397
-"crates/libs/net/common/src/lib.rs" = 1508
-"crates/libs/net/gateway/server/src/state.rs" = 1086
-"crates/libs/net/gateway/server/src/udp_proxy.rs" = 1345
-"crates/libs/node/api/server/src/worker.rs" = 1222
-"crates/libs/node/api/sim/src/worker.rs" = 1881
-"crates/libs/node/ctl/server/src/facets.rs" = 2765
-"crates/libs/node/ctl/server/src/lib.rs" = 1918
-"crates/libs/node/mgr/server/src/firewall.rs" = 1497
-"crates/libs/node/mgr/server/src/service/cleanup_helpers.rs" = 1279
-"crates/libs/node/mgr/server/src/service/runtime.rs" = 1124
-"crates/libs/node/mgr/server/src/service/snapshots.rs" = 1063
-"crates/libs/node/mgr/server/src/slot_pool.rs" = 1822
-"crates/libs/node/mgr/server/src/slot_pool/worker.rs" = 1404
-"crates/libs/node/runtime/core/src/runtime_inventory.rs" = 1054
-"crates/libs/node/runtime/core/src/runtime_inventory/diagnostic.rs" = 1207
-"crates/libs/node/runtime/supervisor/src/service.rs" = 1002
-"crates/libs/object-store/src/lib.rs" = 1810
-"crates/libs/observability/src/lib.rs" = 1063
-"crates/libs/public/api/src/lib.rs" = 1793
-"crates/libs/sbx/mgr/server/src/run.rs" = 1091
-"crates/libs/sbx/mgr/server/src/sandbox_eviction.rs" = 1253
-"crates/libs/sbx/mgr/server/src/service/activation_support.rs" = 1574
-"crates/libs/sbx/mgr/server/src/service/auth_lookup.rs" = 1221
-"crates/libs/sbx/mgr/server/src/service/cache_cleanup.rs" = 1452
-"crates/libs/sbx/mgr/server/src/service/cleanup.rs" = 2704
-"crates/libs/sbx/mgr/server/src/service/create.rs" = 1195
-"crates/libs/sbx/mgr/server/src/service/grpc_core.rs" = 1087
-"crates/libs/sbx/mgr/server/src/service/grpc_lifecycle/suspend_snapshot.rs" = 1016
-"crates/libs/sbx/mgr/server/src/service/grpc_spaced_process_snapshots.rs" = 1620
-"crates/libs/sbx/mgr/server/src/service/grpc_state_snapshot.rs" = 1831
-"crates/libs/sbx/mgr/server/src/service/mod.rs" = 1757
-"crates/libs/sbx/mgr/server/src/service/network_runtime.rs" = 1112
-"crates/libs/sbx/mgr/server/src/service/recovery.rs" = 2017
-"crates/libs/sbx/mgr/server/src/service/recovery_cross_node.rs" = 1946
-"crates/libs/sbx/mgr/server/src/service/spaced_bridge.rs" = 1024
-"crates/libs/sbx/mgr/server/src/service/start.rs" = 2302
-"crates/libs/sbx/mgr/server/src/service/suspend_snapshot_publication.rs" = 1006
-"crates/libs/sbx/mgr/server/src/snapshot_restore.rs" = 2150
-"crates/libs/sbx/mgr/server/src/snapshot_upload_jobs.rs" = 1210
-"crates/libs/sbx/mgr/server/src/watchdog.rs" = 2767
-"crates/libs/sbx/mgr/store/src/db/auto_lifecycle_delete_receipts.rs" = 1147
-"crates/libs/sbx/mgr/store/src/db/cleanup_episodes.rs" = 1815
-"crates/libs/sbx/mgr/store/src/db/quarantine_recovery.rs" = 1042
-"crates/libs/sbx/mgr/store/src/db/sandboxes.rs" = 1516
-"crates/libs/spaced/host/client/src/lib.rs" = 1040
-"crates/libs/spaced/host/server/src/bridge.rs" = 1249
-"crates/libs/template/mgr/src/db.rs" = 1276
-"crates/libs/template/mgr/src/service.rs" = 1871
-"crates/libs/template/mgr/src/volume.rs" = 2294
-"crates/libs/vol/mgr/server/src/executor.rs" = 4820
-"crates/libs/vol/mgr/server/src/service.rs" = 1696
+# [pattern_ratchet.<instance>] maps each production Rust file outside the
+# instance's allowed paths to its cap on code lines matching its patterns. Only
+# remove entries or lower caps: a pull request that adds an entry or raises a
+# cap is reported.
 
 [pattern_ratchet.direct_tables]
-"crates/libs/api/src/controllers/sandbox/responses.rs" = 4
-"crates/libs/api/src/controllers/sandbox/spaced.rs" = 1
-"crates/libs/api/src/public_template_operations.rs" = 1
-"crates/libs/api/src/routes/admin/node_maintenance.rs" = 7
-"crates/libs/api/src/routes/admin/node_store.rs" = 1
-"crates/libs/api/src/routes/admin/templates.rs" = 1
-"crates/libs/api/src/routes/public/sandboxes.rs" = 1
-"crates/libs/cluster/controller/server/src/node_drain/store.rs" = 1
-"crates/libs/cluster/controller/server/src/tombstone_retention.rs" = 2
-"crates/libs/cluster/trigger-queue/src/lib.rs" = 1
-"crates/libs/internal/api/server/src/data_plane_sessions/route_rows.rs" = 7
-"crates/libs/internal/api/server/src/lib.rs" = 1
-"crates/libs/internal/api/server/src/published_state.rs" = 4
-"crates/libs/sandbox/store/src/lib.rs" = 2
+"crates/l30_storage/cluster/trigger/queue/src/lib.rs" = 1
+"crates/l30_storage/sandbox/store/src/lib.rs" = 2
+"crates/l40_api/api/src/routes/admin/node_maintenance.rs" = 4
+"crates/l40_api/internal/api/server/src/data_plane_sessions/route_rows.rs" = 1
 
 [pattern_ratchet.kubernetes_access]
 # Spawns the Kubernetes-only reconcilers from the bound `KubernetesSubstrate`.
-"crates/libs/cluster/controller/server/src/reconcilers.rs" = 1
+"crates/l40_api/cluster/controller/server/src/reconcilers.rs" = 1
 [pattern_ratchet.rootfs_copy]
 # Privileged builder copies are deferred; builders stay CoW.
-"crates/libs/build/mgr/src/lib.rs" = 1
+"crates/l40_api/build/mgr/engine/src/lib.rs" = 1
+# Non-Linux fallbacks; Linux paths use pplx-space-reflink.
+"crates/l40_api/node/runtime/core/src/lib.rs" = 2
+"crates/l40_api/template/mgr/server/src/service.rs" = 3
+"crates/l40_api/volmgr/server/src/staging.rs" = 2
 # Network configuration and process-snapshot payloads are not rootfs images.
-"crates/libs/sbx/mgr/server/src/service/grpc_spaced_process_snapshots.rs" = 1
-# Non-Linux fallbacks; Linux paths use common-io's reflink helper.
-"crates/libs/node/runtime/core/src/lib.rs" = 2
-"crates/libs/template/mgr/src/service.rs" = 3
-"crates/libs/vol/mgr/server/src/staging.rs" = 2
+"crates/l40_api/sbx/mgr/server/src/service/grpc_spaced_process_snapshots.rs" = 1
 
 [pattern_ratchet.node_manager_commands]
 # The namespace runner's std::Command parameter is the bounded fork exception.
-"crates/libs/node/mgr/server/src/host_command.rs" = 1
-"crates/libs/node/mgr/server/src/host_command/spawn.rs" = 2
-"crates/libs/node/mgr/server/src/service/artifact_fs/receive.rs" = 4
-"crates/libs/node/mgr/server/src/net/fallback.rs" = 1
+"crates/l10_foundation/host/command/src/lib.rs" = 1
+"crates/l10_foundation/host/command/src/spawn.rs" = 2
+"crates/l40_api/node/mgr/server/src/net/fallback.rs" = 1
+"crates/l40_api/node/mgr/server/src/service/artifact_fs/receive.rs" = 4
 
-# Writers of the control-plane Postgres `sandboxes` row outside sandbox-store,
-# and their calls to sandbox-portability's assignment renderers. They move into
-# the store; lower each cap as they go.
+# Writers of the control-plane Postgres `sandboxes` row outside sandbox-store.
+# They move into the store; lower each cap as they go.
 [pattern_ratchet.sandbox_writes]
-"crates/libs/api/src/controllers/sandbox/lifecycle.rs" = 4
-"crates/libs/api/src/controllers/sandbox/queries.rs" = 4
-"crates/libs/api/src/controllers/sandbox/responses.rs" = 3
-"crates/libs/api/src/controllers/sandbox/updates.rs" = 4
-"crates/libs/api/src/controllers/sandbox/wake_completion.rs" = 1
-"crates/libs/api/src/controllers/substrate/direct.rs" = 5
-"crates/libs/api/src/controllers/substrate/kubernetes/store/activation_fence.rs" = 1
-"crates/libs/api/src/controllers/substrate/kubernetes/store/execution_rows.rs" = 1
-"crates/libs/api/src/controllers/substrate/kubernetes/store/pod_placement.rs" = 1
-"crates/libs/api/src/controllers/substrate/kubernetes/store/pod_tracking.rs" = 5
-"crates/libs/api/src/controllers/substrate/kubernetes/store/restore_lease.rs" = 8
-"crates/libs/api/src/controllers/substrate/kubernetes/store/suspend.rs" = 8
-"crates/libs/api/src/controllers/substrate/mod.rs" = 1
-"crates/libs/cluster/controller/server/src/drained_node_terminator/store.rs" = 1
-"crates/libs/cluster/controller/server/src/failed_restorable_repair/store.rs" = 3
-"crates/libs/cluster/controller/server/src/node_drain/store.rs" = 15
-"crates/libs/cluster/controller/server/src/orphaned_sandboxes.rs" = 5
-"crates/libs/cluster/controller/server/src/orphaned_sandboxes/quarantine_recovery/store.rs" = 1
-"crates/libs/cluster/controller/server/src/started_sandbox_repair/store.rs" = 3
-"crates/libs/cluster/controller/server/src/suspended_execution_reaper/store.rs" = 1
-"crates/libs/cluster/controller/server/src/tombstone_retention.rs" = 1
-"crates/libs/cluster/controller/server/src/transient_lifecycle_sweeper/store.rs" = 12
-"crates/libs/internal/api/server/src/data_plane_sessions/service_route.rs" = 1
-"crates/libs/internal/api/server/src/published_state.rs" = 9
-"crates/libs/internal/api/server/src/sandbox_quarantine_store.rs" = 3
-"crates/libs/internal/api/server/src/status.rs" = 1
-"crates/libs/placement/machine/src/postgres.rs" = 1
-"crates/libs/sandbox/teardown/src/lib.rs" = 1
-
-# sbx-mgr code outside its SQLite store uses only the store's own handle,
-# transaction and error types, so no file is listed.
-[pattern_ratchet.sbxmgr_sqlite]
 
 # No code outside the store names sbx-mgr's migrations or database path; the
 # database migrator takes them from the store.
 [pattern_ratchet.sbxmgr_sqlite_schema]
 
+# [layers.<check>] maps each workspace package to what it depends on against
+# the layers rule's <check>: workspace packages, drivers, storage helpers and
+# packages Domain may not depend on, or, for codec_features, the
+# <package>/<feature> it enables; [layers.unowned] maps each database
+# namespace to its live tables that no store declares. Only remove entries:
+# a pull request that adds one is reported.
+[layers.codec_features]
+
+[layers.dev_direction]
+
+[layers.direction]
+
+[layers.domain_dependencies]
+
+[layers.model_protocol]
+
+[layers.storage_access]
+pplx-space-build-mgr = [
+  "pplx-space-object-store",
+]
+pplx-space-cluster-controller-server = [
+  "sqlx",
+]
+pplx-space-node-runtime-manager = [
+  "aws-sdk-s3",
+  "pplx-space-s3-http-client",
+]
+pplx-space-template-publisher = [
+  "pplx-space-object-store",
+]
+pplx-space-volmgr = [
+  "pplx-space-object-store",
+]
+
+[layers.unowned]
+postgres = [
+  "sandbox_archives",
+]
+
 # [crate_names] maps each workspace package with a catch-all name (a part such
 # as `common`, `utils` or `core`) to its member path. Only remove entries: a pull
 # request that adds one is reported, and fails the check.
 [crate_names]
-pplx-space-common-cli = "crates/libs/common/cli"
-pplx-space-common-connection-admission = "crates/libs/common/connection/admission"
-pplx-space-common-core = "crates/libs/common/core"
-pplx-space-common-grpc = "crates/libs/common/grpc"
-pplx-space-common-grpc-lb = "crates/libs/common/grpc-lb"
-pplx-space-common-io = "crates/libs/common/io"
-pplx-space-common-jobs = "crates/libs/common/jobs"
-pplx-space-common-lru-reaper = "crates/libs/common/lru-reaper"
-pplx-space-common-proto-build = "crates/libs/common/proto-build"
-pplx-space-common-svc = "crates/libs/common/svc"
-pplx-space-common-work-coalescer = "crates/libs/common/work-coalescer"
-pplx-space-credential-injection-core = "crates/libs/credential/injection/core"
-pplx-space-execution-common = "crates/libs/execution/common"
-pplx-space-net-common = "crates/libs/net/common"
-pplx-space-node-runtime-core = "crates/libs/node/runtime/core"
-pplx-space-spaced-common = "crates/libs/spaced/common"
+pplx-space-common-cli = "crates/l10_foundation/common/cli"
+pplx-space-common-grpc = "crates/l10_foundation/common/grpc/transport"
+pplx-space-common-jobs = "crates/l10_foundation/common/jobs"
+pplx-space-common-proto-build = "crates/l10_foundation/common/proto/build"
+pplx-space-execution-common = "crates/l20_domain/execution/common"
+pplx-space-net-common = "crates/l20_domain/net/common"
+pplx-space-node-runtime-core = "crates/l40_api/node/runtime/core"
+
+[pattern_ratchet.sql_wrapped_column_predicate]
+# Major-version match on a state format, a residual filter after the
+# primary-key lookup by node and runtime.
+"crates/l30_storage/node/registration/store/src/direct/placement_candidates.rs" = 2
+"crates/l30_storage/sandbox/store/src/direct/restore_candidates.rs" = 4

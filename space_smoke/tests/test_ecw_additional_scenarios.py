@@ -33,11 +33,6 @@ from space_smoke.scenarios.ecw_background_process_control import (
     PROCESS_READY_PREFIX,
     background_process_control,
 )
-from space_smoke.scenarios.ecw_binary_file_round_trip import (
-    CONTENT as BINARY_CONTENT,
-    PATH as BINARY_PATH,
-    binary_file_round_trip,
-)
 from space_smoke.scenarios.ecw_filesystem_mutations import (
     ORIGINAL_PATH,
     RENAMED_PATH,
@@ -52,6 +47,10 @@ from space_smoke.scenarios.ecw_filesystem_ownership import (
     filesystem_ownership,
 )
 from space_smoke.scenarios.ecw_immediate_egress import PROBE_URL, immediate_egress
+from space_smoke.scenarios.ecw_large_multipart_upload_round_trip import (
+    FILES as LARGE_UPLOAD_FILES,
+    large_multipart_upload_round_trip,
+)
 from space_smoke.scenarios.ecw_large_stdout_integrity import (
     PATH as LARGE_STDOUT_PATH,
     PAYLOAD_BYTES,
@@ -88,13 +87,25 @@ class _Filesystem:
             f"files.write:{path}:{len(content)}:{request_timeout}:user={user}"
         )
         self.files[path] = content
-        uid = 2000 if user == "user" else 0
+        uid = 0 if user == "root" else 2000
         self.owners[path] = uid
         parent = PurePosixPath(path).parent
         while str(parent) not in {".", "/"}:
             self.directories.add(str(parent))
             self.owners.setdefault(str(parent), uid)
             parent = parent.parent
+
+    def write_files(
+        self,
+        files: list[tuple[str, bytes]] | tuple[tuple[str, bytes], ...],
+        *,
+        request_timeout: float = 60,
+    ) -> None:
+        self.trace.append(
+            f"files.write-files:{[path for path, _ in files]}:{request_timeout}"
+        )
+        for path, content in files:
+            self.files[path] = content
 
     def read(self, path: str, *, request_timeout: float = 60) -> str:
         self.trace.append(f"files.read:{path}:{request_timeout}")
@@ -455,16 +466,6 @@ class EcwAdditionalScenarioTests(unittest.TestCase):
         )
         self.assertEqual(len(sandbox.trace), 2)
 
-    def test_binary_file_round_trip_preserves_every_byte(self) -> None:
-        sandbox = _Sandbox()
-
-        binary_file_round_trip.verify(_fixture(sandbox))
-
-        self.assertEqual(sandbox.files.files[BINARY_PATH], BINARY_CONTENT)
-        self.assertEqual(
-            sandbox.trace[-1],
-            f"files.read-bytes:{BINARY_PATH}:60",
-        )
 
     def test_filesystem_mutations_make_the_rename_visible(self) -> None:
         sandbox = _Sandbox()
@@ -591,6 +592,40 @@ class EcwAdditionalScenarioTests(unittest.TestCase):
         ):
             filesystem_ownership.verify(_fixture(sandbox))
 
+    def test_large_multipart_upload_writes_both_files_in_one_request(self) -> None:
+        sandbox = _Sandbox()
+
+        large_multipart_upload_round_trip.verify(_fixture(sandbox))
+
+        paths = [path for path, _ in LARGE_UPLOAD_FILES]
+        self.assertEqual(
+            sandbox.trace,
+            [f"files.write-files:{paths}:120"]
+            + [f"files.read-bytes:{path}:120" for path in paths],
+        )
+        sizes = [len(sandbox.files.files[path]) for path in paths]
+        self.assertEqual(sizes, [size for _, size in LARGE_UPLOAD_FILES])
+        # Each is larger than one 3 MiB write message.
+        self.assertTrue(all(size > 3 * 1024 * 1024 for size in sizes))
+        first, second = (sandbox.files.files[path] for path in paths)
+        self.assertNotEqual(first[: len(second)], second)
+
+    def test_large_multipart_upload_fails_when_a_file_changes(self) -> None:
+        sandbox = _Sandbox()
+        write_files = sandbox.files.write_files
+
+        def truncating_write_files(files, *, request_timeout: float = 60) -> None:
+            write_files(files, request_timeout=request_timeout)
+            path, _ = LARGE_UPLOAD_FILES[1]
+            sandbox.files.files[path] = sandbox.files.files[path][:-1]
+
+        sandbox.files.write_files = truncating_write_files  # type: ignore[method-assign]
+
+        with self.assertRaisesRegex(
+            InvariantViolation, "changed on its way to the guest"
+        ):
+            large_multipart_upload_round_trip.verify(_fixture(sandbox))
+
     def test_large_stdout_is_verified_at_the_legacy_payload_size(self) -> None:
         sandbox = _Sandbox()
 
@@ -650,13 +685,14 @@ class EcwAdditionalScenarioTests(unittest.TestCase):
         process_reattach.verify(_fixture(sandbox))
 
         process = next(iter(sandbox.processes.values()))
-        self.assertIn("sleep 10", sandbox.trace[0])
+        self.assertIn("while ! test -f", sandbox.trace[0])
         self.assertTrue(sandbox.trace[0].endswith(":20"))
         self.assertEqual(
-            sandbox.trace[-3:],
+            sandbox.trace[-4:],
             [
                 f"process.disconnect:{process.pid}",
                 f"process.connect:{process.pid}:20",
+                "files.write:/tmp/space-smoke-process-reattach-release:7:60:user=None",
                 f"process.wait:{process.pid}",
             ],
         )

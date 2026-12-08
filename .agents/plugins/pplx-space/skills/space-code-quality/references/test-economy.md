@@ -126,14 +126,14 @@ Variant sweeps belong in **one** test, and the gold shape is the one the
 compiler enforces: an exhaustive `match` over the enum, so adding a variant
 fails the build until the test covers it. A hand-written cases table
 (`decision_table_covers_every_verdict` in
-`crates/libs/cluster/controller/server/src/transient_lifecycle_sweeper/classify/tests.rs`
+`crates/l40_api/cluster/controller/server/src/transient_lifecycle_sweeper/classify/tests.rs`
 is the in-tree shape) gets the one-test structure right but cannot falsify
 its own name — pair it with an exhaustive `match` or iterator over the
 variant set, or its coverage claim is aspirational. Either way, enumerate
 **all** of the enum — a hand-picked subset reads as coverage and isn't.
 Live example of the failure mode:
 `requested_create_reuses_only_stable_sandbox_states`
-(`crates/libs/sbx/mgr/server/src/service/tests.rs`), which as of 2026-08
+(`crates/l40_api/sbx/mgr/server/src/service/tests.rs`), which as of 2026-08
 covered 17 of 18 `SandboxState` variants; the missing `Quarantined` arm
 sat invisible for weeks precisely because the test looked exhaustive.
 
@@ -167,7 +167,7 @@ about *ownership of claims*, not file locations.
 | **Smoke** (`space_smoke` scenarios and legacy suites on Kind or a live deployment) | cross-service outcomes on a real substrate: does the *platform* do it | re-assert translation/validation logic the unit layers pin; smokes are for substrate truth |
 
 Where a lower layer owns a shape (the golden pod-spec snapshots in
-`crates/libs/common/core/src/fixtures/`), higher-layer tests assert only
+`crates/l40_api/sandbox/pod/fixtures/`), higher-layer tests assert only
 their *own*
 delta and leave the one-line delegating comment — `cluster-controller`'s
 pod tests write "golden snapshots, so it is not re-asserted here." Copy
@@ -186,7 +186,9 @@ evidence each one obliges the author to put in the PR:
   row to an existing table/matrix/snapshot beats a new test fn; if a new fn
   was chosen anyway, the PR body says why.
 - **Arrange sections lean on the shared machinery** — `pplx-space-test-env`,
-  `pplx-space-db-test-fixtures` (fixtures, seed constants, node inserts),
+  `pplx-space-db-test-fixtures` (fixtures, seed constants),
+  `pplx-space-node-test-fixtures` (Kubernetes worker nodes with their
+  `node_k8s` identity),
   `SimWorkerHarness` (`node-api-sim`), the observability/metrics capture
   layers, and the crate-local helpers where they exist (`test_conn()` in
   sandbox-manager and template-manager, request builders, scenario

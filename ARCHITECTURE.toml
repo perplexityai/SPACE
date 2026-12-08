@@ -1,70 +1,68 @@
 # Repository structure rules, checked by `cargo arch` (crates/tools/archcheck).
 
-[rules.file_size]
-limit = 1000                          # code lines per production Rust file
-
-[rules.file_size.no_crossing]         # no file outside the baseline may exceed the limit
-mode = "advisory"
-
-[rules.file_size.no_new_entries]      # a pull request may not add entries to the baseline
-mode = "advisory"
-
-[rules.file_size.no_raised_caps]      # a pull request may not raise a cap in the baseline
-mode = "advisory"
-
-[rules.file_size.listed_no_growth]    # files in the baseline may not gain code lines
-mode = "advisory"
-
-[rules.file_size.stale_entries]       # entries whose file shrank, fell under the limit, or is gone
-mode = "advisory"
-
-# Direct-only control-plane Postgres tables belong to the Direct substrate;
-# existing users outside it are baselined until moved behind it. Postgres folds
-# unquoted identifiers, so the names match in any case.
+# Direct-only control-plane Postgres tables belong to the Direct substrate and
+# its store, pplx-space-direct-store; existing users outside them are baselined
+# until moved behind them. Postgres folds unquoted identifiers, so the names
+# match in any case. Naming the store's crate, or `pplx-space-direct-coordinator`'s,
+# counts as a use, so the store's verbs stay behind the Direct substrate and the
+# coordinator, and the coordinator's callers outside the Direct substrate stay
+# baselined. A store's `direct` module may also name these tables: a statement
+# whose main table that store owns, but which joins a Direct table, moves there
+# verbatim.
 [rules.pattern_ratchet.direct_tables]
 patterns = [
   '(?i)\bnode_direct\b',
   '(?i)\bsandbox_direct_route_identities\b',
   '(?i)\bsandbox_direct_route_provenance\b',
+  '\bpplx_space_direct_store\b',
+  '\bpplx_space_direct_coordinator\b',
 ]
 allow = [
-  "crates/libs/api/src/controllers/substrate/direct.rs",
-  "crates/libs/api/src/controllers/substrate/direct/**",
+  "crates/l40_api/substrate/direct/src/**",
+  "crates/l30_storage/direct/coordinator/**",
+  "crates/l30_storage/direct/store/**",
+  "crates/l30_storage/**/src/direct.rs",
+  "crates/l30_storage/**/src/direct/**",
 ]
 
 [rules.pattern_ratchet.direct_tables.no_crossing]       # only allowed and listed files may match
-mode = "advisory"
+mode = "required"
 
 [rules.pattern_ratchet.direct_tables.no_new_entries]    # a pull request may not add entries to the baseline
-mode = "advisory"
+mode = "required"
 
 [rules.pattern_ratchet.direct_tables.no_raised_caps]    # a pull request may not raise a cap in the baseline
-mode = "advisory"
+mode = "required"
 
 [rules.pattern_ratchet.direct_tables.listed_no_growth]  # listed files may not gain matching lines
-mode = "advisory"
+mode = "required"
 
 [rules.pattern_ratchet.direct_tables.stale_entries]     # entries with fewer matches, none, or gone
-mode = "advisory"
+mode = "required"
 
 # Shared code reaches Kubernetes-only state through `Substrate::as_kubernetes()`,
 # binding and using the payload. A presence test on it, in any form, only asks
 # which substrate is running, which belongs in a `SubstrateCapabilities` field
-# (crates/libs/api/src/controllers/substrate/AGENTS.md). A line matcher cannot
-# tell the two apart, so every call outside the substrate module counts, and a
-# new caller needs a reviewed baseline entry.
+# (crates/l40_api/api/src/controllers/substrate/AGENTS.md). A line matcher cannot
+# tell the two apart, so every call outside the substrate module counts; the
+# baseline lists today's callers, and a new one fails.
 [rules.pattern_ratchet.kubernetes_access]
 patterns = ['\bas_kubernetes\s*\(']
-allow = ["crates/libs/api/src/controllers/substrate/**"]
+allow = [
+  "crates/l40_api/api/src/controllers/substrate.rs",
+  "crates/l40_api/api/src/controllers/substrate/**",
+  "crates/l40_api/sandbox/lifecycle/src/substrate.rs",
+  "crates/l40_api/sandbox/lifecycle/src/substrate/**",
+]
 
 [rules.pattern_ratchet.kubernetes_access.no_crossing]
 mode = "required"
 
 [rules.pattern_ratchet.kubernetes_access.no_new_entries]
-mode = "advisory"
+mode = "required"
 
 [rules.pattern_ratchet.kubernetes_access.no_raised_caps]
-mode = "advisory"
+mode = "required"
 
 [rules.pattern_ratchet.kubernetes_access.listed_no_growth]
 mode = "required"
@@ -79,18 +77,18 @@ mode = "required"
 [rules.pattern_ratchet.capability_identity]
 patterns = ['\bSubstrateCapabilities\s*::\s*(?:DIRECT|KUBERNETES)\b']
 allow = [
-  "crates/libs/api/src/controllers/substrate/direct.rs",
-  "crates/libs/api/src/controllers/substrate/kubernetes/adapter/substrate_adapter.rs",
+  "crates/l40_api/substrate/direct/src/lib.rs",
+  "crates/l40_api/substrate/kubernetes/src/adapter/substrate_adapter.rs",
 ]
 
 [rules.pattern_ratchet.capability_identity.no_crossing]
 mode = "required"
 
 [rules.pattern_ratchet.capability_identity.no_new_entries]
-mode = "advisory"
+mode = "required"
 
 [rules.pattern_ratchet.capability_identity.no_raised_caps]
-mode = "advisory"
+mode = "required"
 
 [rules.pattern_ratchet.capability_identity.listed_no_growth]
 mode = "required"
@@ -132,8 +130,8 @@ mode = "required"
 # `Option<SubstrateKind>`/`Option<NodeManagedBy>` named `substrate_kind` or
 # `*managed_by`. Test files are filename-based, so `allow` adds the
 # `#[cfg(test)]` support modules and fixtures, which may write literal rows.
-# Production code has no matches, so there is no baseline table; a deliberate
-# exception is a reviewed baseline entry, which `no_new_entries` reports.
+# Production code has no matches, so there is no baseline table, and an entry
+# added to one fails `no_new_entries`.
 [rules.pattern_ratchet.substrate_literals]
 patterns = [
   # SQL
@@ -158,22 +156,23 @@ patterns = [
 allow = [
   "**/*_tests/**",
   "**/test_support.rs",
-  "**/test_support/**",
+  # a crate's test-support modules, not the whole test_support layer
+  "crates/*/**/test_support/**",
   "**/*_test_support.rs",
   "**/test_fixtures.rs",
   "**/*_test_fixture.rs",
   "**/scripted_test_doubles.rs",
-  "crates/libs/db-test-fixtures/**",
+  "crates/test_support/db/test/fixtures/**",
 ]
 
 [rules.pattern_ratchet.substrate_literals.no_crossing]       # only allowed files may match
 mode = "required"
 
 [rules.pattern_ratchet.substrate_literals.no_new_entries]    # a pull request may not add entries to the baseline
-mode = "advisory"
+mode = "required"
 
 [rules.pattern_ratchet.substrate_literals.no_raised_caps]    # a pull request may not raise a cap in the baseline
-mode = "advisory"
+mode = "required"
 
 [rules.pattern_ratchet.substrate_literals.listed_no_growth]  # listed files may not gain matching lines
 mode = "required"
@@ -181,80 +180,127 @@ mode = "required"
 [rules.pattern_ratchet.substrate_literals.stale_entries]     # entries with fewer matches, none, or gone
 mode = "required"
 
+# A string function wrapped around a table's column in a predicate, such as
+# `AND replace(o.hash, 'sha256:', '') = replace(r.hash, 'sha256:', '')`, can't
+# use the column's index. On the probed side of a join or a correlated subquery
+# that means every outer row rescans the inner table's candidates, a cost that
+# grows with the square of their count and that tests on small tables never
+# show. Compare the bare column with each spelling instead,
+# `o.hash IN (replace(r.hash, 'sha256:', ''), 'sha256:' || replace(r.hash,
+# 'sha256:', ''))`: the function wraps only the outer value, and the index
+# serves the lookup. Don't fold the spellings into an `OR` with the exact match
+# either (`o.hash = r.hash OR replace(o.hash, ...) = ...`): only a custom plan
+# can drop the second branch, and a cached statement runs its generic plan. A
+# line matcher counts a function from the list below applied to an
+# alias-qualified column, with no parentheses among its arguments, when it is
+# compared (by =, <>, !=, IN) and either
+# - follows AND, OR, WHERE or ON, optionally with NOT and then opening
+#   parentheses between; the comparison may start the next line, so a call
+#   that ends its line counts there too; or
+# - starts its line, the form of a predicate whose AND ends the line before.
+# A call that neither ends its line nor is compared isn't in a predicate
+# (`DISTINCT ON (lower(t.x))`, an ORDER BY or select-list expression), and
+# doesn't count.
+# Not caught: an unqualified column, a call split across lines before its
+# column, a schema-qualified or nested call (`pg_catalog.lower(o.x)`,
+# `lower(trim(o.name))`), a call with a parenthesized argument
+# (`substr(o.x, length($1))`), a call followed by a closing parenthesis or an
+# operator before its comparison (`(lower(o.x)) = $1`, `lower(o.x) || 'a' =`),
+# a call that starts its line after a quote or ends it before a `\` or `",`,
+# a predicate after WHEN, NOT after a parenthesis
+# or with no space before one (`NOT(lower(o.x) = $1)`), a keyword with no space
+# after it (`AND(lower(o.x)`), a call that starts its line with NOT, a call
+# compared other than by =, <>, != or IN or cast first (`LIKE`, `::int =`),
+# COALESCE (mostly over unindexed state columns, and too common to count), a
+# wrapped column on the right of the comparison, and SQL outside production
+# `.rs` files, such as the `.sql` fragments that
+# pplx-space-template-release-original reads with `include_str!`.
+# False positives: a wrapped column that is a residual filter after an index
+# lookup, or that belongs to the outer row; such lines are baselined. The
+# plan-cost tests of `pplx_space_db_test_fixtures::plan` catch what this misses.
+[rules.pattern_ratchet.sql_wrapped_column_predicate]
+patterns = [
+  '''(?i)\b(?:AND|OR|WHERE|ON)\s+(?:NOT\s+)?\(*\s*(?:replace|regexp_replace|translate|lower|upper|initcap|substring|substr|left|right|trim|btrim|ltrim|rtrim|split_part|concat|md5)\s*\(\s*"?[a-z_][a-z0-9_]*"?\s*\.\s*"?[a-z_][a-z0-9_]*[^()]*\)\s*(?:=|<>|!=|\bIN\b|"?\s*$)''',
+  '''(?i)^\s*\(*\s*(?:replace|regexp_replace|translate|lower|upper|initcap|substring|substr|left|right|trim|btrim|ltrim|rtrim|split_part|concat|md5)\s*\(\s*"?[a-z_][a-z0-9_]*"?\s*\.\s*"?[a-z_][a-z0-9_]*[^()]*\)\s*(?:=|<>|!=|\bIN\b)''',
+]
+allow = []
+
+[rules.pattern_ratchet.sql_wrapped_column_predicate.no_crossing]
+mode = "required"
+
+[rules.pattern_ratchet.sql_wrapped_column_predicate.no_new_entries]
+mode = "required"
+
+[rules.pattern_ratchet.sql_wrapped_column_predicate.no_raised_caps]
+mode = "required"
+
+[rules.pattern_ratchet.sql_wrapped_column_predicate.listed_no_growth]
+mode = "required"
+
+[rules.pattern_ratchet.sql_wrapped_column_predicate.stale_entries]
+mode = "required"
+
 # Writes of the control-plane Postgres `public.sandboxes` row move into its
 # store, `pplx-space-sandbox-store`; this ratchet only shrinks. It counts each
 # production line that opens a statement writing the row (`UPDATE`,
 # `INSERT INTO`, `DELETE FROM`, `MERGE INTO` or `TRUNCATE` naming `sandboxes`,
 # in any case, schema-qualified or quoted, before any alias, including right
-# after a `\n`, `\r` or `\t` escape in a one-line string), and each call to
-# the sandbox-portability renderers that compose part of its SET list
-# (`sandbox_assignments()`, as a method or a path call, and the
-# `*_current_local_artifact_marker_assignments` functions, after punctuation,
-# a line start or `return`, `match`, `if`, `in`, `else` or `while`), so a file
-# with a composed `UPDATE sandboxes s SET {...}` counts the head and each
-# renderer call.
+# after a `\n`, `\r` or `\t` escape in a one-line string).
 # Not caught: a statement head split across lines (`UPDATE` and `sandboxes` on
 # different lines) or built at run time (`format!("UPDATE {table} ...")`); a
-# `COPY sandboxes FROM ...`; a statement in a non-`.rs` file, such as the
-# placement state machine's `include_str!` claim statements under
-# `postgres/sql/`; a head right after an escape other than `\n`, `\r` or
-# `\t` (`\0`, `\x0a`); a renderer called through an alias or a `use ... as`
-# rename, passed as a function value
-# (`.map(SuspendedK8sFinalizationSql::sandbox_assignments)`), or called
-# right after `break` or `yield`; database triggers; scripts and smoke
-# harnesses outside workspace members' `src/`.
+# `COPY sandboxes FROM ...`; a statement in a non-`.rs` file, such as one
+# loaded with `include_str!`; a head right after an escape other than `\n`,
+# `\r` or `\t` (`\0`, `\x0a`); database triggers; scripts and smoke harnesses
+# outside workspace members' `src/`.
 # False positives: the same text in a trailing `//` or `/* */` comment, in
 # `#[doc = "..."]`, in a SQL `--` comment or in an ordinary string such as an
 # error message ("failed to update sandboxes"); a statement on another
 # database's table of the same name.
 # sbx-mgr's node-local SQLite database also has a `sandboxes` table, a
-# different database on a different machine with its own store and fences
-# (`sbxmgr_sqlite` and `dependency_fence.sbxmgr_*` below), so its crates are
-# allowed whole: those rules guard `crates/libs/sbx/mgr/**` and
-# `crates/apps/sbx/**`, which today are all of `crates/libs/sbx` and
-# `crates/apps/sbx`, and a narrower glob would make this required rule fire
-# on moves within sbx-mgr. Test files are
+# different database on a different machine with its own stores
+# (`pplx-space-sbx-mgr-store` and `pplx-space-sbx-mgr-migrations`;
+# `layers.storage_access` keeps database drivers out of sbx-mgr's other
+# crates), so its crates are allowed whole: `crates/l*/sbx/**` matches every
+# directory named `sbx` directly below an `l*` layer directory, and any
+# other glob in the list adds sbx crates that are
+# elsewhere. A narrower glob would make this required rule fire on moves
+# within sbx-mgr. Test files are
 # filename-based, so `allow` adds the `#[cfg(test)]` support modules and
 # fixtures, which write rows to set up their cases; `#[cfg(test)]` code inline
 # in a production file counts, so test-only writes go in a `*_tests` file.
-# Exception paths, each a reviewed baseline edit: a new writer outside the
-# store is a new entry (`no_new_entries`); another write in a listed file is a
-# raised cap (`no_raised_caps`); splitting a listed file into modules needs
-# entries for the new files and a lower cap on the old one, since `--renames`
-# pairs only whole-file renames. Portability calls its private
-# `sandbox_assignments` helper bare; a path-qualified call to it there
-# (`Self::...`, `super::...`) matches and needs a reviewed entry.
+# A new writer outside the store fails, as does another write in a listed
+# file; so does splitting a listed file into modules, since `--renames` pairs
+# only whole-file renames and the new files' entries are new.
 [rules.pattern_ratchet.sandbox_writes]
 patterns = [
   # A statement head on the row's table
   '''(?i)(?:\\[nrt]|\b)(?:UPDATE|DELETE\s+FROM|INSERT\s+INTO|MERGE\s+INTO|TRUNCATE(?:\s+TABLE)?)\s+(?:ONLY\s+)?(?:\\?"?public\\?"?\s*\.\s*)?\\?"?sandboxes\b''',
-  # Calls to the portability renderers of the row's assignments
-  '''(?:\.|::)\s*sandbox_assignments\s*\(''',
-  '''(?:^|[^\w\s]|\b(?:return|match|if|in|else|while)\s)\s*(?:\w+\s*::\s*)*(?:clear|write|publish_clear_or_preserve)_current_local_artifact_marker_assignments\s*\(''',
 ]
 allow = [
-  "crates/libs/sandbox/store/**",
+  "crates/l30_storage/sandbox/store/**",
   # node-local sbx-mgr SQLite `sandboxes`: a different database
-  "crates/libs/sbx/**",
-  "crates/apps/sbx/**",
+  "crates/l*/sbx/**",
   "**/*_tests/**",
   "**/test_support.rs",
-  "**/test_support/**",
+  # a crate's test-support modules, not the whole test_support layer
+  "crates/*/**/test_support/**",
   "**/*_test_support.rs",
   "**/test_fixtures.rs",
   "**/*_test_fixture.rs",
   "**/scripted_test_doubles.rs",
-  "crates/libs/db-test-fixtures/**",
+  "crates/test_support/db/test/fixtures/**",
+  # the test-fixtures crate for sandbox seeds no store verb can write
+  "crates/l30_storage/sandbox/test/fixtures/**",
 ]
 
 [rules.pattern_ratchet.sandbox_writes.no_crossing]       # only allowed and listed files may match
 mode = "required"
 
 [rules.pattern_ratchet.sandbox_writes.no_new_entries]    # a pull request may not add entries to the baseline
-mode = "advisory"
+mode = "required"
 
 [rules.pattern_ratchet.sandbox_writes.no_raised_caps]    # a pull request may not raise a cap in the baseline
-mode = "advisory"
+mode = "required"
 
 [rules.pattern_ratchet.sandbox_writes.listed_no_growth]  # listed files may not gain matching lines
 mode = "required"
@@ -262,8 +308,8 @@ mode = "required"
 [rules.pattern_ratchet.sandbox_writes.stale_entries]     # entries with fewer matches, none, or gone
 mode = "required"
 
-# Rootfs copies must preserve NoCoW and sparse extents through common-io's
-# reflink helper. A line matcher cannot infer a path variable's contents, so
+# Rootfs copies must preserve NoCoW and sparse extents through
+# pplx-space-reflink. A line matcher cannot infer a path variable's contents, so
 # conservatively fence all new plain filesystem copies and cp launches.
 # Existing non-rootfs, non-Linux and deferred builder paths are counted
 # in the baseline, not freely allowed; their counts may only decrease.
@@ -274,15 +320,13 @@ patterns = [
   '\bfs\s*::\s*copy\s*\(',
   '\buse\s+(?:std|tokio)\s*::\s*fs\s*::[^;]*\bcopy\b',
 ]
-allow = ["crates/libs/common/io/src/reflink.rs"]
+allow = ["crates/l10_foundation/reflink/src/lib.rs"]
 
 [rules.pattern_ratchet.rootfs_copy.no_crossing]
 mode = "required"
 
-# Seeding a new ratchet reports these initial exceptions against the base.
-# Subsequent additions remain explicit review findings; ordinary new uses fail.
 [rules.pattern_ratchet.rootfs_copy.no_new_entries]
-mode = "advisory"
+mode = "required"
 
 [rules.pattern_ratchet.rootfs_copy.no_raised_caps]
 mode = "required"
@@ -293,13 +337,20 @@ mode = "required"
 [rules.pattern_ratchet.rootfs_copy.stale_entries]
 mode = "required"
 
-# Node-manager host tools need the runner's child signal policy and ownership.
+# Node-manager host tools, and the namespace operations it runs through
+# `pplx-space-netns`, need the runner's child signal policy and ownership.
+# So does the `btrfs` call in `pplx-space-block-device`, which node-manager
+# runs to find the block devices under a btrfs path.
+# The runner lives in `pplx-space-host-command`, whose files stay in this rule.
 # Tests are excluded by the production-file inventory. Namespace setup, the
 # spawn owner and the existing non-Linux fallback are capped in the baseline.
 [rules.pattern_ratchet.node_manager_commands]
 include = [
-  "crates/libs/node/mgr/server/src/**",
-  "crates/apps/node/mgr/svc/src/**",
+  "crates/l10_foundation/block/device/src/**",
+  "crates/l10_foundation/host/command/src/**",
+  "crates/l10_foundation/netns/src/**",
+  "crates/l40_api/node/mgr/server/src/**",
+  "crates/l50_app/node/mgr/svc/src/**",
 ]
 patterns = [
   '\b(?:std\s*::\s*)?process\s*::\s*(?:Command\b|\{[^}]*\bCommand\b)',
@@ -312,9 +363,8 @@ allow = []
 [rules.pattern_ratchet.node_manager_commands.no_crossing]
 mode = "required"
 
-# Seeded exceptions are review findings; new matches and cap growth fail.
 [rules.pattern_ratchet.node_manager_commands.no_new_entries]
-mode = "advisory"
+mode = "required"
 
 [rules.pattern_ratchet.node_manager_commands.no_raised_caps]
 mode = "required"
@@ -326,79 +376,32 @@ mode = "required"
 mode = "required"
 
 # sbx-mgr's node-local SQLite database (`sandboxes` and every other sbx-mgr
-# table) is opened, migrated and queried only by its store, the
-# `pplx-space-sbx-mgr-store` crate. The guarantee is that crate's boundary:
-# `dependency_fence.sbxmgr_rusqlite` below keeps rusqlite and
-# `pplx-space-sqlite` (the shared helpers that open, migrate and delete a
-# SQLite database by path) out of every other sbx-mgr crate; CI's
-# `run_sbxmgr_production_checks` (ci/scripts/run-rust-checks.sh) asserts that
-# nothing else in the server's production graph brings either in; and
-# outside its `test-support` feature the store's API hands
-# out no rusqlite connection, transaction, statement or row. (Its `FromSql`
-# impl for a column type can return rusqlite's `FromSqlError`, an error type
-# rather than a database capability, to a caller holding a rusqlite value.)
-# This ratchet is a line-based tripwire on top of it, within sbx-mgr's
-# crates: naming rusqlite, opening a connection or transaction, using the
-# shared job store's SQL functions, binding parameters, executing a
-# statement, or writing an SQL statement literal outside the store is a
-# crossing. Aliases, wrapped imports and calls through names imported
-# earlier escape it. Its `sql::sqlite` pattern predates the shared helpers'
-# move into `pplx-space-sqlite` and matches nothing now; the fence and the
-# graph assertion cover them. Other services' crates use rusqlite for their own databases, so
-# `include` limits the rule to sbx-mgr's.
-[rules.pattern_ratchet.sbxmgr_sqlite]
-include = ["crates/libs/sbx/mgr/**", "crates/apps/sbx/**"]
-patterns = [
-  '\brusqlite\s*::',
-  '\buse\s+(?:::\s*)?rusqlite\b',
-  '\bextern\s+crate\s+rusqlite\b',
-  '\b(?:Connection|Transaction)\s*::\s*(?:open\w*|new\w*)\s*\(',
-  '\bsql\s*::\s*sqlite\b',
-  '\bpplx_space_common_jobs\s*::\s*(?:db\b|\{[^}]*\bdb\b)',
-  '\b(?:named_)?params\s*!',
-  '\.\s*(?:execute|execute_batch|prepare|prepare_cached|query_row|query_row_and_then|query_one|query_map|query_and_then|transaction|unchecked_transaction|transaction_with_behavior|savepoint|pragma_update|pragma_query|pragma_query_value)\s*\(',
-  '\.\s*(?:query|exists)\s*\(\s*[^)\s]',
-  '\bimmediate_transaction\s*\(',
-  '"\s*(?:SELECT\b|INSERT\s+(?:OR\s+[A-Z]+\s+)?INTO\b|REPLACE\s+INTO\b|UPDATE\s+(?:OR\s+[A-Z]+\s+)?\w+(?:\s+SET\b|\s*$)|DELETE\s+FROM\b|(?:CREATE|DROP|ALTER)\s+(?:TEMP\s+|TEMPORARY\s+|UNIQUE\s+)?(?:TABLE|INDEX|TRIGGER|VIEW)\b|PRAGMA\s+\w|WITH\s+(?:RECURSIVE\s+)?\w+\s+AS\b|(?:BEGIN|COMMIT|ROLLBACK|SAVEPOINT|RELEASE|VACUUM)\b[\w\s]*;?\s*")',
-  '^\s*(?:SELECT\s|INSERT\s+(?:OR\s+[A-Z]+\s+)?INTO\s|UPDATE\s+(?:OR\s+[A-Z]+\s+)?\w+(?:\s+SET\s|\s*$)|DELETE\s+FROM\s|WITH\s+(?:RECURSIVE\s+)?\w+\s+AS\b)',
-]
-allow = ["crates/libs/sbx/mgr/store/src/**"]
-
-[rules.pattern_ratchet.sbxmgr_sqlite.no_crossing]
-mode = "required"
-
-# The baseline is empty: no file outside the store may be added to it.
-[rules.pattern_ratchet.sbxmgr_sqlite.no_new_entries]
-mode = "required"
-
-[rules.pattern_ratchet.sbxmgr_sqlite.no_raised_caps]
-mode = "required"
-
-[rules.pattern_ratchet.sbxmgr_sqlite.listed_no_growth]
-mode = "required"
-
-[rules.pattern_ratchet.sbxmgr_sqlite.stale_entries]
-mode = "required"
-
-# The same database's schema and location, in any crate: its migrations, its
-# path and file name, and a default-path helper for it belong to the store,
-# which opens and migrates it; the database migrator takes them from the
-# store's `db::migration::target()`. The migrations crate defines the
-# migrators and common-core the path. These names are
-# specific enough to check workspace-wide, unlike `sbxmgr_sqlite`'s patterns,
-# which other services' crates match for their own databases.
+# table) is opened, migrated and queried only by its store,
+# `pplx-space-sbx-mgr-store`, and, to run its migrations, by the database
+# migrator. Its schema and location, in any crate: its
+# migrations, its path and file name, and a default-path helper for it belong
+# to the store; the database migrator takes them from the store's
+# `db::migration::target()`. The migrations crate defines the migrators and
+# host-layout the path. These names are specific enough to check
+# workspace-wide. The layers rule does not see these uses: its storage checks
+# read only dependency edges, skip stores and helpers, and tolerate baselined
+# edges, and `state.writes` scans only stores' and helpers' write statements.
+# Without this ratchet, pplx-space-db-migrate, a store that depends on sqlx
+# and rusqlite, could name sbx-mgr's migrator or a default-path helper for its
+# database again, and a node service with a baselined `rusqlite` edge could open
+# `SANDBOX_MANAGER_DB`.
 [rules.pattern_ratchet.sbxmgr_sqlite_schema]
 patterns = [
-  '\bpplx_space_sbxmgr_migrations\b',
+  '\bpplx_space_sbx_mgr_migrations\b',
   '\bSANDBOX_MANAGER_(?:DB|MIGRATOR)\b',
   '\bsqlite_sandbox_manager\b',
   '\bsbx-manager\.db\b',
   '\bdb/sandbox-manager\b',
 ]
 allow = [
-  "crates/libs/sbx/mgr/store/src/**",
-  "crates/libs/sbx/mgr/migrations/src/**",
-  "crates/libs/common/core/src/host/linux.rs",
+  "crates/l30_storage/sbx/mgr/store/src/**",
+  "crates/l30_storage/sbx/mgr/migrations/src/**",
+  "crates/l20_domain/host/layout/src/lib.rs",
 ]
 
 [rules.pattern_ratchet.sbxmgr_sqlite_schema.no_crossing]
@@ -417,29 +420,6 @@ mode = "required"
 [rules.pattern_ratchet.sbxmgr_sqlite_schema.stale_entries]
 mode = "required"
 
-# Only the store may depend on the SQLite drivers that can open sbx-mgr's
-# database, or on the shared helpers that open, migrate and delete one by
-# path, so no other sbx-mgr crate can name them: no normal, dev or build
-# dependency, for any target, under any name.
-[rules.dependency_fence.sbxmgr_rusqlite]
-packages = ["libsqlite3-sys", "pplx-space-sqlite", "rusqlite"]
-members = ["crates/libs/sbx/mgr/**", "crates/apps/sbx/**"]
-allow = ["crates/libs/sbx/mgr/store"]
-
-[rules.dependency_fence.sbxmgr_rusqlite.no_crossing]
-mode = "required"
-
-# sqlx opens SQLite too, directly or through its core and SQLite driver
-# crates. The migrations crate embeds the migrations with it, and the store
-# names their `Migrator` type.
-[rules.dependency_fence.sbxmgr_sqlx]
-packages = ["sqlx", "sqlx-core", "sqlx-sqlite"]
-members = ["crates/libs/sbx/mgr/**", "crates/apps/sbx/**"]
-allow = ["crates/libs/sbx/mgr/store", "crates/libs/sbx/mgr/migrations"]
-
-[rules.dependency_fence.sbxmgr_sqlx.no_crossing]
-mode = "required"
-
 [rules.crate_names]
 # A crate matches if a part of its package or library name, lowercased and
 # split on `-` and `_`, is one of these.
@@ -450,7 +430,651 @@ allow = []                            # exact package names exempt from the rule
 mode = "required"
 
 [rules.crate_names.stale_entries]     # entries and allow names that no longer apply
-mode = "advisory"
+mode = "required"
 
 [rules.crate_names.policy_changed]    # changes to this table, compared with the base branch
 mode = "advisory"
+
+# Every workspace crate belongs to a layer: l10_foundation, l20_domain,
+# l30_storage, l40_api and l50_app, bottom-up, or test_support and tools beside
+# them. A crate in crates/<layer>/ takes its layer from the directory; one
+# named *-test-fixtures in a stack directory is checked as test_support, but its
+# own edges to the stack follow its directory's layer. Every crate is in a
+# layer directory now, so there is no `[rules.layers.unmoved]` table; a new
+# crate goes in a layer directory. What belongs in each layer, the dependency
+# matrix and how to fix a finding: crates/tools/archcheck/README.md (Layers).
+
+# Each store's users: the l40_api and l30_storage crates that own its state
+# and use the store today, and the coordinators that call it. An l30_storage
+# crate needs no entry for a crate in `[rules.layers] storage_handles`.
+[rules.layers.store_users]
+pplx-space-accounts-store = [
+  "pplx-space-accounts-auth",
+  "pplx-space-api",
+  "pplx-space-credmgr",
+  "pplx-space-db-migrate",
+  "pplx-space-federated-identity-resolver",
+  "pplx-space-internal-api-server",
+  "pplx-space-public-operation-engine",
+]
+pplx-space-admin-audit-store = [
+  "pplx-space-api",
+  "pplx-space-cluster-controller-server",
+]
+pplx-space-cluster-pool = [
+  "pplx-space-api",
+  "pplx-space-cluster-controller-server",
+  "pplx-space-internal-api-server",
+  "pplx-space-sandbox-store",
+  "pplx-space-substrate",
+  "pplx-space-substrate-kubernetes",
+]
+pplx-space-cluster-trigger-queue = [
+  "pplx-space-api",
+  "pplx-space-cluster-controller-server",
+  "pplx-space-cluster-reconciler",
+  "pplx-space-internal-api-server",
+  "pplx-space-sandbox-lifecycle",
+]
+pplx-space-build-mgr-store = ["pplx-space-build-mgr-server"]
+pplx-space-byok-store = ["pplx-space-api", "pplx-space-credmgr"]
+pplx-space-credential-injection-store = ["pplx-space-credential-references", "pplx-space-credmgr"]
+pplx-space-data-plane-session-store = [
+  "pplx-space-cluster-controller-server",
+  "pplx-space-data-plane-sessions",
+  "pplx-space-internal-api-server",
+]
+pplx-space-direct-store = [
+  "pplx-space-direct-coordinator",
+  "pplx-space-substrate-direct",
+]
+pplx-space-federated-grant-store = [
+  "pplx-space-credmgr",
+  "pplx-space-federated-identity-resolver",
+]
+pplx-space-firewall-rules-store = [
+  "pplx-space-api",
+  "pplx-space-cluster-controller-server",
+  "pplx-space-internal-api-server",
+]
+pplx-space-node-ctl-store = ["pplx-space-node-ctl-server"]
+pplx-space-node-execution-inventory-store = [
+  "pplx-space-api",
+  "pplx-space-internal-api-server",
+]
+pplx-space-node-group-store = [
+  "pplx-space-api",
+  "pplx-space-cluster-controller-server",
+  "pplx-space-substrate-placement",
+]
+pplx-space-node-registration-store = [
+  "pplx-space-api",
+  "pplx-space-cluster-controller-server",
+  "pplx-space-credmgr",
+  "pplx-space-direct-coordinator",
+  "pplx-space-firewall-rules-store",
+  "pplx-space-internal-api-server",
+  "pplx-space-sandbox-lifecycle",
+  "pplx-space-substrate-direct",
+  "pplx-space-substrate-kubernetes",
+]
+pplx-space-node-mgr-store = ["pplx-space-node-mgr"]
+pplx-space-node-runtime-manager-store = [
+  "pplx-space-db-migrate",
+  "pplx-space-node-runtime-manager",
+]
+pplx-space-node-status-store = [
+  "pplx-space-api",
+  "pplx-space-cluster-controller-server",
+  "pplx-space-internal-api-server",
+  "pplx-space-node-registration-store",
+  "pplx-space-runtime-upgrade-campaign-store",
+  "pplx-space-sandbox-store",
+  "pplx-space-substrate-direct",
+  "pplx-space-substrate-placement",
+]
+pplx-space-node-template-inventory-store = [
+  "pplx-space-api",
+  "pplx-space-internal-api-server",
+  "pplx-space-substrate-placement",
+]
+pplx-space-postgres-pool = [
+  "pplx-space-accounts-auth",
+  "pplx-space-api",
+  "pplx-space-cluster-controller-server",
+  "pplx-space-cluster-reconciler",
+  "pplx-space-credential-references",
+  "pplx-space-credmgr",
+  "pplx-space-data-plane-sessions",
+  "pplx-space-federated-identity-resolver",
+  "pplx-space-internal-api-server",
+  "pplx-space-public-operation-engine",
+  "pplx-space-sandbox-lifecycle",
+  "pplx-space-snapshot-retention",
+  "pplx-space-substrate",
+  "pplx-space-substrate-direct",
+  "pplx-space-substrate-kubernetes",
+  "pplx-space-substrate-placement",
+  "pplx-space-template-builds",
+]
+pplx-space-public-operation-store = [
+  "pplx-space-api",
+  "pplx-space-credential-references",
+  "pplx-space-data-plane-sessions",
+  "pplx-space-public-operation-engine",
+]
+pplx-space-runtime-environment-catalog-store = [
+  "pplx-space-api",
+  "pplx-space-cluster-controller-server",
+  "pplx-space-internal-api-server",
+  "pplx-space-substrate",
+  "pplx-space-substrate-kubernetes",
+]
+pplx-space-runtime-environment-policy-store = [
+  "pplx-space-api",
+  "pplx-space-cluster-controller-server",
+  "pplx-space-internal-api-server",
+  "pplx-space-substrate",
+  "pplx-space-substrate-kubernetes",
+]
+pplx-space-runtime-upgrade-campaign-store = [
+  "pplx-space-api",
+  "pplx-space-cluster-controller-server",
+]
+pplx-space-sandbox-admission-store = [
+  "pplx-space-sandbox-admission",
+]
+pplx-space-sandbox-portability = [
+  "pplx-space-cluster-controller-server",
+  "pplx-space-internal-api-server",
+  "pplx-space-node-registration-store",
+  "pplx-space-sandbox-store",
+  "pplx-space-snapshot-store",
+  "pplx-space-substrate-kubernetes",
+]
+pplx-space-sandbox-quarantine-store = [
+  "pplx-space-api",
+  "pplx-space-cluster-controller-server",
+  "pplx-space-internal-api-server",
+]
+pplx-space-sandbox-residency = [
+  "pplx-space-api",
+  "pplx-space-cluster-controller-server",
+  "pplx-space-node-registration-store",
+  "pplx-space-node-status-store",
+  "pplx-space-sandbox-store",
+]
+pplx-space-sandbox-routability = [
+  "pplx-space-sandbox-store",
+]
+pplx-space-sandbox-store = [
+  "pplx-space-api",
+  "pplx-space-cluster-controller-server",
+  "pplx-space-credmgr",
+  "pplx-space-internal-api-server",
+  "pplx-space-public-operation-engine",
+  "pplx-space-sandbox-lifecycle",
+  "pplx-space-snapshot-retention",
+  "pplx-space-substrate",
+  "pplx-space-substrate-direct",
+  "pplx-space-substrate-kubernetes",
+]
+pplx-space-sandbox-teardown = [
+  "pplx-space-api",
+  "pplx-space-cluster-controller-server",
+  "pplx-space-internal-api-server",
+  "pplx-space-runtime-upgrade-campaign-store",
+  "pplx-space-sandbox-store",
+  "pplx-space-substrate-kubernetes",
+]
+pplx-space-sbx-mgr-migrations = ["pplx-space-sbx-mgr-store"]
+pplx-space-sbx-mgr-store = ["pplx-space-db-migrate", "pplx-space-sbx-mgr"]
+pplx-space-snapshot-storage = [
+  "pplx-space-cluster-controller-server",
+  "pplx-space-snapshot-retention",
+]
+pplx-space-snapshot-store = [
+  "pplx-space-api",
+  "pplx-space-cluster-controller-server",
+  "pplx-space-credmgr",
+  "pplx-space-internal-api-server",
+  "pplx-space-public-operation-engine",
+  "pplx-space-sandbox-lifecycle",
+  "pplx-space-snapshot-retention",
+  "pplx-space-substrate",
+  "pplx-space-substrate-kubernetes",
+]
+pplx-space-storage-vend-store = ["pplx-space-credmgr"]
+pplx-space-template-mgr-store = ["pplx-space-template-mgr"]
+pplx-space-template-release-original = [
+  "pplx-space-cluster-pool",
+  "pplx-space-template-release-store",
+]
+# The API resolves creates, placement and pool claims to a release's twin
+# through the store, reads releases for its lookups and admin routes,
+# deletes them with their template or one at a time, and checks a
+# template's encryption sidecars before a visibility widen; the cluster
+# pool's autoscaler embeds its resolution SQL so demand follows the release
+# creates run; the cluster controller's template campaign driver pages a
+# campaign's source releases, writes twins' metadata.json through its
+# objects, and inserts the twins; and the internal API's release
+# registration reads, inserts and fills releases and their storage
+# locations, and its template catalog reads releases and their storage
+# locations for the nodes that pull them. The credential manager checks
+# whether a release is published
+# before it vends write credentials for its storage.
+pplx-space-template-release-store = [
+  "pplx-space-api",
+  "pplx-space-cluster-controller-server",
+  "pplx-space-cluster-pool",
+  "pplx-space-credmgr",
+  "pplx-space-internal-api-server",
+  "pplx-space-substrate",
+  "pplx-space-substrate-kubernetes",
+  "pplx-space-substrate-placement",
+  "pplx-space-template-builds",
+]
+pplx-space-template-store = [
+  "pplx-space-api",
+  "pplx-space-cluster-controller-server",
+  "pplx-space-credmgr",
+  "pplx-space-internal-api-server",
+  "pplx-space-substrate-kubernetes",
+  "pplx-space-template-builds",
+]
+pplx-space-volmgr-store = ["pplx-space-volmgr"]
+
+# Each coordinator's users: the l40_api crates that run its transaction
+# today. A coordinator (l30_storage, named *-coordinator) runs one transaction
+# across the stores that list it in store_users, owns no tables and holds no
+# SQL.
+[rules.layers.coordinator_users]
+# The admin node registry registers, reactivates and updates Direct nodes.
+pplx-space-direct-coordinator = ["pplx-space-api"]
+
+# Edges the dependency matrix forbids, allowed by name.
+[rules.layers.allowed_edges]
+# The database migrator applies every store's migrations.
+pplx-space-db-migrator = ["pplx-space-db-migrate"]
+
+# Nothing above l30_storage reaches a database or object storage directly,
+# l10_foundation does only in a storage helper, which names nothing
+# SPACE-specific, and l20_domain and other l10_foundation crates hold at most
+# a codec, behind an optional dependency on a codec facade (`codec_facades`).
+# `helpers` lists every helper: an
+# l10_foundation crate with a required dependency on a driver that the list
+# lacks is a storage_access finding until it is added. The sqlx and SQLite
+# sub-crates are listed so that depending on one instead of the umbrella crate
+# is no way around the checks.
+[rules.layers.storage]
+drivers = [
+  "aws-sdk-s3",
+  "deadpool-redis",
+  "libsqlite3-sys",
+  "redis",
+  "rusqlite",
+  "sqlx",
+  "sqlx-core",
+  "sqlx-macros",
+  "sqlx-macros-core",
+  "sqlx-mysql",
+  "sqlx-postgres",
+  "sqlx-sqlite",
+]
+helpers = [
+  "pplx-space-common-jobs",
+  "pplx-space-migration-checksums",
+  "pplx-space-object-store",
+  "pplx-space-postgres-contention",
+  "pplx-space-redis-limiter",
+  # The HTTP connector and per-operation tracing that plug into an
+  # aws-sdk-s3 client's configuration, without depending on aws-sdk-s3: the
+  # one helper derivation can't see.
+  "pplx-space-s3-http-client",
+  "pplx-space-sqlite",
+]
+
+# The codec facades: l10_foundation crates that re-export only a driver's
+# codec items, the traits and types that encode a value and decode it back,
+# behind features. Storage helpers aside, an l10_foundation or l20_domain
+# crate may reach a driver only through an optional normal dependency on one,
+# under [dependencies] or a [target.'cfg(…)'.dependencies] table, with
+# today's exceptions baselined, so a facade's exports are what every
+# codec may use. Each facade's `exports` lists, by driver, the
+# paths below the driver's root that its `pub use` items may name, each
+# exactly; storage_access reads the facade's source with syn, a Rust parser,
+# and reports anything else in it, with no baseline entry to tolerate it. A listed path no file
+# re-exports, an empty list and a key for no driver the facade depends on are
+# stale_entries findings, so the lists only shrink. `policy_changed` reports a
+# facade or an export added or removed: list only what encoding and decoding
+# a value needs, never a query, pool, connection, executor, transaction or
+# row.
+[rules.layers.storage.codec_facades."pplx-space-sql-codec".exports]
+rusqlite = [
+  "Result",
+  "types::FromSql",
+  "types::FromSqlError",
+  "types::FromSqlResult",
+  "types::ToSql",
+  "types::ToSqlOutput",
+  "types::ValueRef",
+]
+sqlx = [
+  "Decode",
+  "Encode",
+  "Postgres",
+  "Type",
+  "encode::IsNull",
+  "error::BoxDynError",
+  "postgres::PgArgumentBuffer",
+  "postgres::PgHasArrayType",
+  "postgres::PgTypeInfo",
+  "postgres::PgValueRef",
+]
+
+[rules.layers]
+# An l20_domain crate is a protocol (wire schemas and the conversions between
+# them and the models) if its name ends in -protocol or -proto, or `protocols`
+# lists it; every other one but a *-test-fixtures crate is a model, which never
+# depends on a protocol.
+# These five are protocols without such a name. The mixed crates, which hold
+# model and wire code until they are split, count as models: api-route,
+# credential-injection and net-common.
+protocols = [
+  "pplx-space-auto-lifecycle-receipt",
+  "pplx-space-events",
+  "pplx-space-execution-common",
+  "pplx-space-public-api",
+  "pplx-space-rpc-contracts",
+]
+
+# The l30_storage crates that provide the database handle types Postgres
+# stores use (Db, Tx, Executor, DbError). Any l30_storage crate, store or
+# coordinator, may depend on one without a store_users entry; an l40_api crate
+# still needs one, which says the service holds a database handle.
+storage_handles = ["pplx-space-postgres-pool"]
+
+# l20_domain crates do no I/O, so none depends on a package that does it:
+# normal and build dependencies, optional ones included. Each family is an
+# exact list, so a new package, such as a new aws-sdk-*, is added by hand;
+# some are not in Cargo.lock today. tonic and prost are allowed. An
+# l20_domain dependency on a database driver, aws-sdk-s3 or a storage helper
+# is storage_access's ([rules.layers.storage]), so no family lists them.
+# aws-lc-rs and aws-lc-sys are cryptography, not cloud SDKs. The workspace's
+# own I/O crates need no entry: an l10_foundation crate with a required
+# dependency on a fenced package is fenced under that package's family,
+# such as common-grpc (hyper-util) or tokio-runtime (tokio). Only
+# declared dependencies are seen: tonic's transport brings tokio and hyper
+# into every tonic user's build regardless. Features are not followed, so observability, which brings
+# tokio in only behind its otel feature, is listed; feature-flags, whose
+# openfeature feature does too, is fenced already by its required dependency
+# on metrics-emit.
+[rules.layers.domain_fences]
+runtime = [
+  "async-std",
+  "pplx-space-observability",
+  "smol",
+  "tokio",
+  "tokio-rustls",
+  "tokio-stream",
+  "tokio-tungstenite",
+  "tokio-util",
+  "tokio-vsock",
+]
+http = [
+  "attohttpc",
+  "axum",
+  "curl",
+  "h2",
+  "h3",
+  "hyper",
+  "hyper-named-pipe",
+  "hyper-rustls",
+  "hyper-timeout",
+  "hyper-util",
+  "hyperlocal",
+  "isahc",
+  "reqwest",
+  "surf",
+  "ureq",
+]
+cloud = [
+  "aws-config",
+  "aws-credential-types",
+  "aws-runtime",
+  "aws-sdk-acmpca",
+  "aws-sdk-ecr",
+  "aws-sdk-secretsmanager",
+  "aws-sdk-sso",
+  "aws-sdk-ssooidc",
+  "aws-sdk-sts",
+  "aws-sigv4",
+  "aws-smithy-async",
+  "aws-smithy-checksums",
+  "aws-smithy-eventstream",
+  "aws-smithy-http",
+  "aws-smithy-http-client",
+  "aws-smithy-json",
+  "aws-smithy-observability",
+  "aws-smithy-query",
+  "aws-smithy-runtime",
+  "aws-smithy-runtime-api",
+  "aws-smithy-runtime-api-macros",
+  "aws-smithy-schema",
+  "aws-smithy-types",
+  "aws-smithy-xml",
+  "aws-types",
+]
+kube = [
+  "k8s-openapi",
+  "kube",
+  "kube-client",
+  "kube-core",
+  "kube-runtime",
+]
+
+[rules.layers.placement]          # every crate has a layer; no new or changed unmoved entries
+mode = "required"
+
+[rules.layers.layout]             # paths below a layer directory follow the package name
+mode = "required"
+
+# Normal and build edges follow the dependency matrix; today's exceptions are
+# baselined in [layers.direction], most of them from Foundation crates that
+# still name SPACE types.
+[rules.layers.direction.no_crossing]
+mode = "required"
+
+[rules.layers.direction.no_new_entries]
+mode = "required"
+
+[rules.layers.direction.stale_entries]
+mode = "required"
+
+# Dev edges point at the crate's own or a lower layer, or at test_support.
+[rules.layers.dev_direction.no_crossing]
+mode = "required"
+
+[rules.layers.dev_direction.no_new_entries]
+mode = "required"
+
+[rules.layers.dev_direction.stale_entries]
+mode = "required"
+
+# Only stores and storage helpers depend on a driver, a helper or a codec
+# facade; an optional dependency counts too, with two exceptions, each an
+# optional normal dependency (under [dependencies] or a
+# [target.'cfg(…)'.dependencies] table): an l10_foundation or l20_domain
+# crate's on a facade, and a facade's own on a driver. Today's exceptions are baselined in
+# [layers.storage_access]; what a facade's source holds beyond its exports
+# gets no entry.
+[rules.layers.storage_access.no_crossing]
+mode = "required"
+
+[rules.layers.storage_access.no_new_entries]
+mode = "required"
+
+[rules.layers.storage_access.stale_entries]
+mode = "required"
+
+# Only stores and storage helpers turn on another crate's driver feature, one
+# that enables its optional dependency on a driver or helper, such as a codec
+# for its types, and l10_foundation and l20_domain crates only behind a
+# feature of their own, itself a driver feature. Today's exceptions are
+# baselined in [layers.codec_features].
+[rules.layers.codec_features.no_crossing]
+mode = "required"
+
+[rules.layers.codec_features.no_new_entries]
+mode = "required"
+
+[rules.layers.codec_features.stale_entries]
+mode = "required"
+
+# No l20_domain crate depends on a package [rules.layers.domain_fences] lists,
+# or on an l10_foundation crate that a required dependency on one fences.
+# Today's exceptions are baselined in [layers.domain_dependencies].
+[rules.layers.domain_dependencies.no_crossing]
+mode = "required"
+
+[rules.layers.domain_dependencies.no_new_entries]
+mode = "required"
+
+[rules.layers.domain_dependencies.stale_entries]
+mode = "required"
+
+# No model depends on a protocol.
+[rules.layers.model_protocol.no_crossing]
+mode = "required"
+
+[rules.layers.model_protocol.no_new_entries]
+mode = "required"
+
+[rules.layers.model_protocol.stale_entries]
+mode = "required"
+
+[rules.layers.test_only]          # test_support only through dev-dependencies; nothing depends on tools;
+# and a *-test-fixtures crate builds only a library, no binary or loadable library
+mode = "required"
+
+[rules.layers.clients]            # *-client crates depend only on l20_domain, l10_foundation and clients
+mode = "required"
+
+[rules.layers.store_edges]        # API and Storage crates use only the stores that list them
+mode = "required"
+
+[rules.layers.coordinators]       # a coordinator declares no state and uses no other coordinator
+mode = "required"
+
+[rules.layers.coordinator_edges]  # API crates use only the coordinators that list them; stores none
+mode = "required"
+
+[rules.layers.driver_reexports]   # no l30_storage crate's library root re-exports a driver
+mode = "required"
+
+[rules.layers.stale_entries]      # [rules.layers] entries that no longer apply
+mode = "required"
+
+[rules.layers.policy_changed]     # changes to [rules.layers], compared with the base branch
+mode = "advisory"
+
+# State ownership: each store declares the tables it owns, by database, in
+# its Cargo.toml's [package.metadata.space.state]. db/common is not a database
+# of its own: the migrator applies it to these databases before their own
+# catalog.
+[rules.layers.state.shared_catalogs]
+common = [
+  "build-manager",
+  "runtime-manager",
+  "sandbox-manager",
+  "template-manager",
+  "volume-manager",
+]
+
+# Co-writers: the stores that may write a table another store owns, by
+# database namespace, until those writes fold into the owner. Adding one is a
+# policy change that review approves. Each grant's comment says why the store
+# writes the table and whether that is permanent or temporary; a temporary
+# grant names the work that removes it.
+[rules.layers.state.co_writers.postgres]
+# Pruning a node's absent sandboxes deletes their facet rows in one statement.
+# Temporary: the prune calls sandbox-teardown for those rows.
+node_facet_conditions = ["pplx-space-sandbox-store"]
+# Pruning a node's absent sandboxes deletes their facet rows in one statement.
+# Temporary: the prune calls sandbox-teardown for those rows.
+# node-template-inventory-store: the absent-template prune deletes the
+# network-policy rows of the templates whose builds it deletes and which the
+# publication doesn't list with a network-policy generation, in the same
+# statement as their inventory rows. Temporary: it goes when the statement
+# splits into one verb per store, once a split is proven equivalent or a
+# per-node publication lock orders the prune against node-ctl's concurrent
+# publications.
+node_facet_observed_status = [
+  "pplx-space-node-template-inventory-store",
+  "pplx-space-sandbox-store",
+]
+# Teardown deletes an element's queued refs in the caller's transaction.
+# Temporary: the delete moves into cluster-trigger-queue and teardown calls it.
+node_reconcile_queue = ["pplx-space-sandbox-teardown"]
+# Pause-failed recovery and the census prune write sandboxes in the same
+# statement as the observed rows.
+# Temporary: it goes once neither statement writes the table, after a
+# pause-failed recovery coordinator and the census prune's own split.
+sandbox_observed_states = ["pplx-space-sandbox-store"]
+# Pause-failed recovery retires the quarantine in its sandboxes update.
+# Temporary: the recovery calls sandbox-quarantine-store for the quarantine.
+sandbox_quarantine_history = ["pplx-space-sandbox-store"]
+# Pause-failed recovery retires the quarantine in its sandboxes update.
+# Temporary: the recovery calls sandbox-quarantine-store for the quarantine.
+sandbox_quarantine_state = ["pplx-space-sandbox-store"]
+# Deleting a sandbox orphans its snapshots' storage locations for cleanup.
+# Temporary: the write folds into snapshot-store.
+snapshot_storage_locations = ["pplx-space-sandbox-store"]
+# The tag verbs in template-store's release_tags.rs set first_mutable_tag_at
+# on the release a mutable tag lands on, in the statement that writes the tag,
+# so no caller can tag a release without the mark. Permanent: the tag and the
+# mark have to be one statement. A mark verb in template-release-store, or a
+# coordinator running both, would make the mark a second statement that every
+# tag writer has to remember. The grant covers the whole table; template-store
+# writes only that column.
+template_releases = ["pplx-space-template-store"]
+
+[rules.layers.state.declarations]  # every store declares its databases; only stores declare state
+mode = "required"
+
+[rules.layers.state.owners]        # no table has two owners
+mode = "required"
+
+# Among the stores, only a table's owner and co-writers write it; a storage
+# helper writes a declared table only where a shared catalog creates it.
+[rules.layers.state.writes]
+mode = "required"
+
+[rules.layers.state.pending]       # a declared table no migration creates yet
+mode = "advisory"
+
+# Every live table has an owner; today's tables without one are baselined in
+# [layers.unowned].
+[rules.layers.unowned.no_crossing]
+mode = "required"
+
+[rules.layers.unowned.no_new_entries]
+mode = "required"
+
+[rules.layers.unowned.stale_entries]
+mode = "required"
+
+# Most release image builds run from the workspace root without `-p`,
+# which selects every member, and Cargo unifies a crate's features across
+# the members a build selects: a test-only feature that one member enables
+# on a normal dependency of a workspace crate is built into every binary
+# those builds link with that crate, and one on a build dependency into the
+# copy build scripts use. A feature is test-only when its name starts with
+# `test-`. Only a [dev-dependencies] edge may enable these.
+# A crate's own feature that forwards one, such as
+# `test-hooks = ["pplx-space-test-hooks/test-hooks"]`, is not an edge and is
+# not checked. ci/scripts/check-release-build-features.sh checks the
+# features the release builds resolve. See crates/tools/archcheck/README.md
+# (Test features).
+[rules.test_features.normal_edges]    # no test-only feature on a normal or build dependency
+mode = "required"

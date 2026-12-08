@@ -1,0 +1,24 @@
+[package]
+name = "pplx-space-guest-process"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+pplx-space-guest-status = { workspace = true }
+pplx-space-durations = { workspace = true }
+pplx-space-env-map = { workspace = true }
+pplx-space-idempotency-key = { workspace = true }
+serde = { workspace = true, features = ["derive"], optional = true }
+thiserror = { workspace = true }
+uuid = { workspace = true, features = ["v7"] }
+
+[features]
+default = []
+serde = ["dep:serde", "pplx-space-env-map/serde", "pplx-space-idempotency-key/serde"]

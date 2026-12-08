@@ -1,0 +1,426 @@
+//! The orphaned-nodes sweep against Postgres: which rows the scans list, and
+//! that both guarded writes (`delete_if_orphan` and `start_forced_drain_if_gone`)
+//! refuse every row whose preconditions do not hold, writing nothing.
+
+use std::time::Duration;
+
+use pplx_space_db_test_fixtures::{SEED_ORG_ID, SEED_USER_ID, TestDbResult, pg_test_db};
+use sqlx::PgPool;
+use uuid::Uuid;
+
+use super::*;
+
+const SYNTHETIC_INSTANCE_ID: &str = "i-0123456789abcdef0";
+
+/// Wait (well within the 4s test budget) until a session on this database is
+/// blocked by `holder_pid` (`pg_blocking_pids`).
+async fn wait_until_blocked_by_pid(pool: &PgPool, holder_pid: i32) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let blocked: bool = sqlx::query_scalar(sql!(
+            "SELECT EXISTS (
+                 SELECT 1 FROM pg_stat_activity
+                  WHERE datname = current_database()
+                    AND $1 = ANY(pg_blocking_pids(pid))
+             )"
+        ))
+        .bind(holder_pid)
+        .fetch_one(pool)
+        .await
+        .expect("pg_blocking_pids query must succeed");
+        if blocked {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for a session to block on holder pid {holder_pid}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// A Kubernetes node row registered under uid `uid`, instance
+/// [`SYNTHETIC_INSTANCE_ID`], and `engine` with no phase.
+async fn node(pool: &PgPool, engine: Option<&str>) -> TestDbResult<NodeId> {
+    node_with_role_and_substrate(pool, engine, NodeRole::Worker, SubstrateKind::Kubernetes).await
+}
+
+/// A node row under `managed_by` registered under uid `uid`, under `engine`
+/// with no phase.
+async fn node_managed_by(
+    pool: &PgPool,
+    engine: Option<&str>,
+    managed_by: SubstrateKind,
+) -> TestDbResult<NodeId> {
+    node_with_role_and_substrate(pool, engine, NodeRole::Worker, managed_by).await
+}
+
+async fn node_with_role_and_substrate(
+    pool: &PgPool,
+    engine: Option<&str>,
+    role: NodeRole,
+    managed_by: SubstrateKind,
+) -> TestDbResult<NodeId> {
+    let node_id = NodeId::new();
+    sqlx::query(sql!(
+        "INSERT INTO nodes (id, address, role, managed_by, state, drain_engine, drain_status)
+         VALUES ($1, '10.0.0.83', $4, $3, 'ready', $2,
+                 CASE WHEN $2::TEXT IS NOT NULL
+                      THEN '{\"generation\": 1, \"deadline_at\": 0}'::JSONB END)"
+    ))
+    .bind(node_id)
+    .bind(engine)
+    .bind(managed_by)
+    .bind(role.as_str())
+    .execute(pool)
+    .await?;
+    sqlx::query(sql!(
+        "INSERT INTO node_k8s (node_id, k8s_node_name, k8s_node_uid, instance_id)
+         VALUES ($1, $2, 'uid', $3)"
+    ))
+    .bind(node_id)
+    .bind(format!(
+        "worker-{}.synthetic.internal",
+        node_id.as_uuid().simple()
+    ))
+    .bind(SYNTHETIC_INSTANCE_ID)
+    .execute(pool)
+    .await?;
+    Ok(node_id)
+}
+
+/// A sandbox row in `lifecycle` naming `node_id` through `active_node_id`
+/// (`active`) or `target_node_id`.
+async fn sandbox(
+    pool: &PgPool,
+    node_id: NodeId,
+    lifecycle: &str,
+    active: bool,
+) -> TestDbResult<Uuid> {
+    let sandbox_id = Uuid::now_v7();
+    sqlx::query(sql!(
+        "INSERT INTO sandboxes (
+             id, user_id, org_id, lifecycle, placement, managed_by,
+             active_node_id, target_node_id, network_policy_generation
+         )
+         VALUES ($1, $2, $3, $4, 'on_node', 'k8s',
+                 CASE WHEN $6 THEN $5::UUID END,
+                 CASE WHEN $6 THEN NULL ELSE $5::UUID END, 1)"
+    ))
+    .bind(sandbox_id)
+    .bind(SEED_USER_ID)
+    .bind(SEED_ORG_ID)
+    .bind(lifecycle)
+    .bind(node_id)
+    .bind(active)
+    .execute(pool)
+    .await?;
+    Ok(sandbox_id)
+}
+
+async fn exists(pool: &PgPool, node_id: NodeId) -> TestDbResult<bool> {
+    Ok(
+        sqlx::query_scalar(sql!("SELECT EXISTS (SELECT 1 FROM nodes WHERE id = $1)"))
+            .bind(node_id)
+            .fetch_one(pool)
+            .await?,
+    )
+}
+
+async fn listed(pool: &PgPool) -> TestDbResult<Vec<NodeId>> {
+    Ok(candidates(pool, None, 100)
+        .await?
+        .into_iter()
+        .map(|c| c.node_id)
+        .collect())
+}
+
+async fn listed_pinned_page(
+    pool: &PgPool,
+    after: Option<NodeId>,
+    limit: i64,
+    live_names: &[String],
+) -> TestDbResult<Vec<NodeId>> {
+    let rows = pinned_candidates(pool, after, limit, live_names).await?;
+    Ok(rows.into_iter().map(|c| c.node_id).collect())
+}
+
+async fn listed_pinned(pool: &PgPool, live_names: &[String]) -> TestDbResult<Vec<NodeId>> {
+    listed_pinned_page(pool, None, 100, live_names).await
+}
+
+async fn reap(pool: &PgPool, node_id: NodeId, uid: Option<&str>) -> TestDbResult<bool> {
+    Ok(delete_if_orphan(pool, node_id, uid).await?)
+}
+
+/// A row under an engine is never an orphan candidate and its DELETE
+/// refuses it, with no phase: a v2 drain's cancel pending, or a drain under
+/// an engine this build doesn't know. A row with no drain is both.
+#[tokio::test]
+async fn a_row_under_an_engine_is_never_an_orphan() -> TestDbResult<()> {
+    let db = pg_test_db().await?;
+    for (engine, orphan) in [(None, true), (Some("v2"), false), (Some("v9"), false)] {
+        let node_id = node(&db.pool, engine).await?;
+        let candidates = listed(&db.pool).await?;
+        assert_eq!(
+            candidates.contains(&node_id),
+            orphan,
+            "{engine:?}: {candidates:?}"
+        );
+        assert_eq!(
+            reap(&db.pool, node_id, Some("uid")).await?,
+            orphan,
+            "{engine:?}"
+        );
+        assert_eq!(exists(&db.pool, node_id).await?, !orphan, "{engine:?}");
+    }
+    Ok(())
+}
+
+/// A non-terminal sandbox naming the node, through either column, keeps it off
+/// the list and refuses its delete; a `failed` or `deleted` one doesn't. A
+/// moved uid refuses too, and so do a v1 drain's row in a phase and a Direct
+/// row, neither of which the scan lists. A refused delete leaves the row.
+#[tokio::test]
+async fn the_delete_refuses_a_referenced_node_or_a_moved_uid() -> TestDbResult<()> {
+    let db = pg_test_db().await?;
+    let pool = &db.pool;
+    for active in [true, false] {
+        let held = node(pool, None).await?;
+        sandbox(pool, held, "suspended", active).await?;
+        assert!(!listed(pool).await?.contains(&held), "active={active}");
+        assert!(!reap(pool, held, Some("uid")).await?, "active={active}");
+        assert!(exists(pool, held).await?, "active={active}");
+    }
+
+    let moved = node(pool, None).await?;
+    assert!(!reap(pool, moved, Some("uid-replaced")).await?);
+    assert!(!reap(pool, moved, None).await?);
+    assert!(exists(pool, moved).await?);
+
+    let draining = node(pool, None).await?;
+    sqlx::query(sql!(
+        "UPDATE nodes SET drain_phase = 'draining', drain_started_at = NOW() WHERE id = $1"
+    ))
+    .bind(draining)
+    .execute(pool)
+    .await?;
+    assert!(!listed(pool).await?.contains(&draining));
+    assert!(!reap(pool, draining, Some("uid")).await?);
+    assert!(exists(pool, draining).await?);
+
+    let direct = node_managed_by(pool, None, SubstrateKind::Space).await?;
+    assert!(!listed(pool).await?.contains(&direct));
+    assert!(!reap(pool, direct, Some("uid")).await?);
+    assert!(exists(pool, direct).await?);
+
+    let terminal = node(pool, None).await?;
+    sandbox(pool, terminal, "failed", true).await?;
+    sandbox(pool, terminal, "deleted", false).await?;
+    assert!(listed(pool).await?.contains(&terminal));
+    assert!(reap(pool, terminal, Some("uid")).await?);
+    assert!(!exists(pool, terminal).await?);
+    Ok(())
+}
+
+/// `candidates` / `delete_if_orphan` and `pinned_candidates` partition releasable
+/// undrained workers from empty orphans while parking workers held by sandboxes v1
+/// spares or can't release (`quarantined`, `stopped`, or recoverable marked `suspending`).
+#[tokio::test]
+async fn candidates_and_pinned_candidates_partition_empty_from_held_workers() -> TestDbResult<()> {
+    let db = pg_test_db().await?;
+    let pool = &db.pool;
+
+    let empty = node(pool, None).await?;
+    let suspended_target = node(pool, None).await?;
+    sandbox(pool, suspended_target, "suspended", false).await?;
+    let active_worker = node(pool, None).await?;
+    sandbox(pool, active_worker, "started", true).await?;
+    let paused_worker = node(pool, None).await?;
+    sandbox(pool, paused_worker, "paused", true).await?;
+    let quarantined_target = node(pool, None).await?;
+    sandbox(pool, quarantined_target, "quarantined", false).await?;
+    let quarantined_active = node(pool, None).await?;
+    sandbox(pool, quarantined_active, "quarantined", true).await?;
+    let stopped_active = node(pool, None).await?;
+    sandbox(pool, stopped_active, "stopped", true).await?;
+    let spared_suspending = node(pool, None).await?;
+    spared_evac_suspending(pool, spared_suspending).await?;
+    let live_worker = node(pool, None).await?;
+    sandbox(pool, live_worker, "started", true).await?;
+
+    let live_name = crate::lookup::k8s_node_name(pool, live_worker)
+        .await?
+        .expect("live_worker has k8s_node_name");
+    let live = std::slice::from_ref(&live_name);
+    let unheld = listed(pool).await?;
+    let pinned = listed_pinned(pool, live).await?;
+    assert!(unheld.contains(&empty));
+    assert!(!pinned.contains(&empty));
+    assert!(!pinned.contains(&live_worker));
+    let mut expected = [suspended_target, active_worker, paused_worker];
+    expected.sort_by_key(|id| id.as_uuid());
+    assert_eq!(pinned, expected);
+    for releasable in expected {
+        assert!(!unheld.contains(&releasable));
+        assert!(!reap(pool, releasable, Some("uid")).await?);
+    }
+    for parked in [
+        quarantined_target,
+        quarantined_active,
+        stopped_active,
+        spared_suspending,
+    ] {
+        assert!(!unheld.contains(&parked));
+        assert!(!reap(pool, parked, Some("uid")).await?);
+        assert!(!pinned.contains(&parked));
+        assert!(!handoff(pool, parked, Some("uid"), SYNTHETIC_INSTANCE_ID).await?);
+    }
+
+    let p1 = listed_pinned_page(pool, None, 2, live).await?;
+    assert_eq!(p1, expected[..2]);
+    let p2 = listed_pinned_page(pool, Some(p1[1]), 2, live).await?;
+    assert_eq!(p2, expected[2..]);
+    assert!(handoff(pool, active_worker, Some("uid"), SYNTHETIC_INSTANCE_ID).await?);
+    Ok(())
+}
+
+async fn spared_evac_suspending(pool: &PgPool, node_id: NodeId) -> TestDbResult<()> {
+    let sb = Uuid::now_v7();
+    let ins_sb = sqlx::query(sql!(
+        "INSERT INTO sandboxes (id, user_id, org_id, lifecycle, placement, managed_by, active_node_id, target_node_id, evacuation_restore_target, network_policy_generation)
+         VALUES ($1, $2, $3, 'suspending', 'on_node', 'k8s', $4, $4, 'started', 1)"
+    ));
+    ins_sb
+        .bind(sb)
+        .bind(SEED_USER_ID)
+        .bind(SEED_ORG_ID)
+        .bind(node_id)
+        .execute(pool)
+        .await?;
+    let ins_sn = sqlx::query(sql!(
+        "INSERT INTO snapshots (sandbox_id, org_id, type, state, source_node_id) VALUES ($1, $2, 'full', 'ready', $3)"
+    ));
+    ins_sn
+        .bind(sb)
+        .bind(SEED_ORG_ID)
+        .bind(node_id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+async fn handoff(
+    pool: &PgPool,
+    node_id: NodeId,
+    uid: Option<&str>,
+    instance_id: &str,
+) -> TestDbResult<bool> {
+    let mut tx = pool.begin().await?;
+    let started = start_forced_drain_if_gone(&mut *tx, node_id, uid, instance_id).await?;
+    if started {
+        tx.commit().await?;
+    }
+    Ok(started)
+}
+
+/// `start_forced_drain_if_gone` transitions a pinned undrained v1 worker into
+/// `forced` `draining` (`drain_last_error` cleared, `terminate_decrement_capacity = false`)
+/// and refuses every losing guard (including `instance_id` NULL/mismatch and a
+/// concurrent replacement UID or `instance_id` bump).
+#[tokio::test]
+async fn start_forced_drain_if_gone_guards_uid_instance_id_phase_engine_role_substrate_and_occupancy()
+-> TestDbResult<()> {
+    let db = pplx_space_db_test_fixtures::pg_test_db_with_max_connections(3).await?;
+    let pool = &db.pool;
+
+    let winner = node(pool, None).await?;
+    sandbox(pool, winner, "started", true).await?;
+    sqlx::query(sql!(
+        "UPDATE nodes SET drain_last_error = 'err' WHERE id = $1"
+    ))
+    .bind(winner)
+    .execute(pool)
+    .await?;
+
+    assert!(!handoff(pool, winner, Some("uid-new"), SYNTHETIC_INSTANCE_ID).await?);
+    assert!(!handoff(pool, winner, None, SYNTHETIC_INSTANCE_ID).await?);
+    assert!(!handoff(pool, winner, Some("uid"), "i-99999999999999999").await?);
+    assert!(!handoff(pool, winner, Some("uid"), "").await?);
+    assert!(handoff(pool, winner, Some("uid"), SYNTHETIC_INSTANCE_ID).await?);
+    let rq = sqlx::query_as(sql!(
+        "SELECT drain_phase, drain_mode, drain_started_at IS NOT NULL, drain_last_error, terminate_decrement_capacity FROM nodes WHERE id = $1"
+    ));
+    let r: (Option<String>, Option<String>, bool, Option<String>, bool) =
+        rq.bind(winner).fetch_one(pool).await?;
+    let obs = (r.0.as_deref(), r.1.as_deref(), r.2, r.3, r.4);
+    assert_eq!(obs, (Some("draining"), Some("forced"), true, None, false));
+    assert!(!handoff(pool, winner, Some("uid"), SYNTHETIC_INSTANCE_ID).await?);
+
+    let null_instance = node(pool, None).await?;
+    sandbox(pool, null_instance, "started", true).await?;
+    sqlx::query(sql!(
+        "UPDATE node_k8s SET instance_id = NULL WHERE node_id = $1"
+    ))
+    .bind(null_instance)
+    .execute(pool)
+    .await?;
+    assert!(!handoff(pool, null_instance, Some("uid"), SYNTHETIC_INSTANCE_ID).await?);
+
+    let v2 = node(pool, Some("v2")).await?;
+    let unknown_engine = node(pool, Some("v9")).await?;
+    let k8s = SubstrateKind::Kubernetes;
+    let builder = node_with_role_and_substrate(pool, None, NodeRole::Builder, k8s).await?;
+    let direct = node_managed_by(pool, None, SubstrateKind::Space).await?;
+    for ineligible in [v2, unknown_engine, builder, direct] {
+        sandbox(pool, ineligible, "started", true).await?;
+        assert!(!listed_pinned(pool, &[]).await?.contains(&ineligible));
+        assert!(!handoff(pool, ineligible, Some("uid"), SYNTHETIC_INSTANCE_ID).await?);
+    }
+
+    let mut mk = Vec::with_capacity(5);
+    for _ in 0..5 {
+        mk.push(node(pool, None).await?);
+    }
+    let [empty, terminal, q_mixed, spared_mixed, target_held] = mk.try_into().unwrap();
+    sandbox(pool, terminal, "failed", true).await?;
+    sandbox(pool, terminal, "deleted", false).await?;
+    sandbox(pool, q_mixed, "started", true).await?;
+    sandbox(pool, q_mixed, "quarantined", true).await?;
+    sandbox(pool, spared_mixed, "started", true).await?;
+    spared_evac_suspending(pool, spared_mixed).await?;
+    sandbox(pool, target_held, "suspended", false).await?;
+    for refused in [empty, terminal, q_mixed, spared_mixed] {
+        assert!(!handoff(pool, refused, Some("uid"), SYNTHETIC_INSTANCE_ID).await?);
+    }
+    assert!(handoff(pool, target_held, Some("uid"), SYNTHETIC_INSTANCE_ID).await?);
+
+    let replaced = node(pool, None).await?;
+    sandbox(pool, replaced, "started", true).await?;
+    let mut tx_reg = pool.begin().await?;
+    let holder_pid: i32 = sqlx::query_scalar(sql!("SELECT pg_backend_pid()"))
+        .fetch_one(&mut *tx_reg)
+        .await?;
+    assert!(crate::locks::lock_node_for_no_key_update(&mut *tx_reg, replaced).await?);
+    sqlx::query(sql!(
+        "UPDATE node_k8s
+            SET k8s_node_uid = 'uid-replacement',
+                instance_id = 'i-fedcba98765432100'
+          WHERE node_id = $1"
+    ))
+    .bind(replaced)
+    .execute(&mut *tx_reg)
+    .await?;
+    let p = pool.clone();
+    let task =
+        tokio::spawn(
+            async move { handoff(&p, replaced, Some("uid"), SYNTHETIC_INSTANCE_ID).await },
+        );
+    wait_until_blocked_by_pid(pool, holder_pid).await;
+    tx_reg.commit().await?;
+    assert!(!task.await.unwrap()?);
+    let pq = sqlx::query_scalar(sql!("SELECT drain_phase FROM nodes WHERE id = $1"));
+    let phase: Option<Option<String>> = pq.bind(replaced).fetch_optional(pool).await?;
+    assert_eq!(phase, Some(None));
+    Ok(())
+}

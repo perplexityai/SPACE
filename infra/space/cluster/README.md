@@ -88,6 +88,10 @@ The render fails, listing every gap, unless the file supplies:
 - `space-cluster-controller-local.snapshotEndpoint`,
   `space-sandbox-manager-local.snapshots.endpoint` and every node chart's
   `node.objectStore.endpoint`, none of them the Kind object store.
+- The Kubernetes substrate: `substrate` on `space-api-local` and
+  `space-cluster-controller-local`, and every enabled node chart's
+  `node.substrate`, left at `kubernetes`. The Direct substrate lane is
+  Kind-only ([Kind README](../kind/README.md#direct-substrate-lane)).
 
 `chart/values.yaml` switches the Kind-only parts off:
 
@@ -113,11 +117,109 @@ The render fails, listing every gap, unless the file supplies:
   public EC2 name. `templates/validate.yaml` refuses it on. The
   reconcile-queue GC (`SPACE_RECONCILE_QUEUE_GC_ENABLED`), which Kind runs
   against that fake, stays off as it ships.
+- `space-cluster-controller-local.firewallRulesController.enabled` stays
+  empty, so the firewall rules rollout controller
+  (`SPACE_FIREWALL_RULES_CONTROLLER_ENABLED`) stays off: no production pacing
+  is approved, and its wakeup reason needs every queue reader to decode it.
+  `templates/validate.yaml` refuses any other value, `false` included, and the
+  variable in that chart's `reconcilers.*.env` or `testHookEnv`.
 
 The Kind bring-up also passes `space-api-local`'s `values-kind.yaml`, which
 holds bench-only settings that are not test hooks, such as a 45 s
-`SPACE_CREATE_DATA_PLANE_READY_TIMEOUT_SECS`. This chart does not read that
-file, so those settings keep their binary defaults here.
+`SPACE_CREATE_DATA_PLANE_READY_TIMEOUT_SECS` and drain v2 on the API
+(`drainV2.enabled`, `SPACE_DRAIN_V2_ENABLED`); `space-cluster-controller-local`'s
+turns drain v2 on for the controller the same way. `templates/validate.yaml`
+refuses either switch here until drain v2 is ready to enable. The bring-up
+passes `space-sandbox-manager-local`'s `values-kind.yaml` too, which turns on
+cold-sandbox eviction at a two-minute idle, shortens the cluster-deleted
+eviction quiescence to 10 s, and turns on the on-node snapshot reaper, always
+engaged. This chart reads none of these files, so those settings keep their
+binary defaults here: eviction off, 600 s, and the reaper off. Firewall
+rules delivery is Kind-only for now: `templates/validate.yaml` refuses
+`firewallRules.enrollmentEnabled` on `space-api-local` or
+`space-internal-api-local` unless it is empty or `"false"`, and a non-empty
+`space-internal-api-local.clusterApiAuth.firewallRulesFetchServiceAccounts` or
+`clusterApiAuth.firewallRulesReportServiceAccounts`. Kind's data
+plane serves Native files, so `space-api-local`'s file and `space-sandbox-network-policy`'s
+`values-kind.yaml` admit it to the activation listener and to sandbox pods'
+TCP 9800. This chart sets `space-data-plane-local.nativeFiles.enabled`,
+`space-sandbox-network-policy.allowDataPlane` and
+`space-api-local.ingressActivation.allowedServiceAccounts` so it admits the
+data plane to neither.
+
+With cold-sandbox eviction off, nothing reclaims a suspended sandbox's local
+copy for being idle: the copy stays in the node's cache until another path
+removes it, such as the sandbox's delete, a runtime upgrade that replaces the
+copy, or the node's replacement, so idle suspended sandboxes accumulate on the
+node's disk. To reclaim them, set
+`space-sandbox-manager-local.sandboxEviction.enabled: true` in your values file,
+and any of `engageFraction`, `targetFraction`, `minIdleSecs`, `intervalSecs` and
+`reuploadMaxPerTick` you want to differ from the binary's defaults. The chart's
+`templates/daemonset.yaml` renders each one you set as its `SPACE_SBX_EVICT_*`
+variable; one you leave out keeps its default. The target can still move:
+sandbox-manager clamps both fractions to 0–1, and when the target, yours or
+the 0.70 default, is not below a positive `engageFraction`, it logs a warning
+and uses `engageFraction` minus 0.10, never below 0, as the target
+(`validate_fraction_pair` in `crates/l40_api/sbx/mgr/server/src/disk_usage.rs`).
+So with `engageFraction: "0.5"` and no `targetFraction`, a tick that starts
+with the cache at least 50 % full stops evicting eligible copies only once
+the cache is below 40 % full, not 70 %. With `engageFraction` 0 every tick
+runs, and the target is used as set. `EvictionConfig` in
+`crates/l40_api/sbx/mgr/server/src/sandbox_eviction.rs` documents each one and
+its default, and the comments in the chart's `values-kind.yaml` explain the
+bench's choices. `install.sh` passes your file to the `space-builder` release
+after `chart/values-builder.yaml`, so your `sandboxEviction` replaces that
+file's null and turns eviction on in the builder release's sandbox-manager too.
+
+With the reaper off, nothing deletes a backed-up local snapshot artifact (a
+named snapshot, a stopped disk, a retired suspend snapshot) for being idle and
+unpinned, so they stay in the node's cache until another path removes them. To
+reclaim them, set `space-sandbox-manager-local.snapshotReaper.enabled: true`,
+and `engageFraction` if the binary's 0.50 of `/space/cache` doesn't suit you;
+the chart renders them as `SPACE_SBX_GC_ENABLED` and
+`SPACE_SBX_GC_ENGAGE_FRACTION`. The loop's target fraction, interval, grace and
+idle are test hooks (`GcConfig::from_env` in
+`crates/l40_api/sbx/mgr/server/src/snapshot_gc.rs`): whatever the chart says, a
+release binary keeps its own target of 0.40 and its 300 s interval, 1800 s
+grace and 24 h idle. When that 0.40 is not below a positive `engageFraction`,
+sandbox-manager logs a warning and uses `engageFraction` minus 0.10, never
+below 0, as the target. A tick runs only when `/space/cache` usage is at or
+above `engageFraction` as it starts. It then examines one bounded page of local
+artifacts and deletes the eligible ones (backed up, unpinned, idle and past
+grace) toward the target, so it can stop above the target when the page holds
+too few. Later ticks continue the sweep while usage stays at or above
+`engageFraction`; once usage falls below it, ticks do nothing, even though
+usage is still above the target. With `engageFraction` 0, every tick runs.
+The target is an aim, not a bound: don't rely on the reaper to keep a node's
+disk from filling. The chart renders the four only when `rustBuild` is
+`test-hooks`, its default. As with eviction, your
+`snapshotReaper` replaces `chart/values-builder.yaml`'s null in the builder
+release.
+
+Earlier versions of this chart inherited the bench's settings for these
+loops: eviction always engaged at a two-minute idle, until the eviction values
+moved to `values-kind.yaml`; and the reaper always engaged, with the bench's
+test-hook timers under a `test-hooks` build, until its values moved too.
+Upgrading from such a version turns off whichever of the two loops it had on.
+To keep one running across the upgrade, set its `enabled: true` in your values
+file before you upgrade, with `engageFraction: "0"` if you want the
+always-engaged gate it had. Any other key you leave out takes the binary's
+default, not the bench's.
+
+node-ctl's firewall rule delivery is Kind-only for now.
+`templates/validate.yaml` refuses `space-node-ctl-local.firewallRules.enabled`
+(`SPACE_NODECTL_FIREWALL_RULES_ENABLED`) with any value but empty, `false`
+included, so node-ctl renders without the variable and delivery stays off. A
+delivery task that keeps panicking would restart node-ctl in a loop and
+interrupt its node-status publishing.
+
+`space-node-manager-local.firewallRulesSyncEnabled`
+(`SPACE_NODEMGR_FIREWALL_RULES_SYNC_ENABLED`) stays empty, as the subchart
+ships it, so worker node-managers run without firewall rule sync. On, a worker
+launches sandboxes unchecked until it accepts a firewall assignment, then
+checks every launch against it.
+`templates/validate.yaml` refuses any other value here, `false` and `null`
+included, until firewall rule sync is ready to enable outside Kind.
 
 Telemetry follows `global.observability` through the space-kind-telemetry
 helper. A chart's `telemetry.traceExporter: "off"` still vetoes its traces,

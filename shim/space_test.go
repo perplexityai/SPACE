@@ -21,10 +21,13 @@ import (
 	taskAPI "github.com/containerd/containerd/api/runtime/task/v3"
 	tasktypes "github.com/containerd/containerd/api/types/task"
 	"github.com/containerd/containerd/v2/core/events"
+	"github.com/containerd/errdefs"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/anypb"
 
 	gatewaypb "github.com/perplexityai/SPACE/shim/proto/net/gateway/v1"
 	netpb "github.com/perplexityai/SPACE/shim/proto/net/policy/v1"
@@ -2317,6 +2320,13 @@ func TestLegacyPodTeardownPreservesUserStoppedRootfs(t *testing.T) {
 		state sandboxStateResult
 	}{
 		{"stopped", sandboxStateResult{resp: &pb.StateResponse{Sandboxes: []*pb.SandboxInfo{{Lifecycle: pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_STOPPED.Enum()}}}}},
+		// The guest can exit, and containerd tear its task down, before
+		// sbx-manager finishes the user's stop.
+		{"stopping", sandboxStateResult{resp: &pb.StateResponse{Sandboxes: []*pb.SandboxInfo{{Lifecycle: pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_STOPPING.Enum()}}}}},
+		// A stop or suspend whose cleanup failed keeps its completion.
+		{"stop cleanup required", ownedCleanup(pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_STOPPING, pb.SandboxCleanupState_SANDBOX_CLEANUP_STATE_REQUIRED, pb.SandboxCleanupCompletion_SANDBOX_CLEANUP_COMPLETION_MARK_STOPPED)},
+		{"stop cleanup failed", ownedCleanup(pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_STOPPING, pb.SandboxCleanupState_SANDBOX_CLEANUP_STATE_FAILED, pb.SandboxCleanupCompletion_SANDBOX_CLEANUP_COMPLETION_MARK_STOPPED)},
+		{"suspend cleanup failed", ownedCleanup(pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_SUSPENDING, pb.SandboxCleanupState_SANDBOX_CLEANUP_STATE_FAILED, pb.SandboxCleanupCompletion_SANDBOX_CLEANUP_COMPLETION_MARK_SUSPENDED)},
 		{"missing", sandboxStateResult{err: status.Error(codes.NotFound, "sandbox absent")}},
 		{"empty", sandboxStateResult{resp: &pb.StateResponse{}}},
 	} {
@@ -2325,7 +2335,7 @@ func TestLegacyPodTeardownPreservesUserStoppedRootfs(t *testing.T) {
 				client := &fakeSandboxManagerClient{results: []sandboxStateResult{tc.state}}
 				identity := taskTeardownIdentity{sandboxID: "sbx", executionGeneration: 7}
 
-				detached, err := releaseLegacyTaskTeardown(context.Background(), client, operation, identity)
+				detached, err := releaseLegacyTaskTeardown(context.Background(), client, operation, identity, nil)
 				if err != nil {
 					t.Fatalf("releaseLegacyTaskTeardown() error = %v", err)
 				}
@@ -2343,42 +2353,486 @@ func TestLegacyPodTeardownPreservesUserStoppedRootfs(t *testing.T) {
 	}
 }
 
+func cleanupState(lifecycle pb.SandboxLifecycleState, completion *pb.SandboxCleanupCompletion) sandboxStateResult {
+	sandbox := &pb.SandboxInfo{Lifecycle: lifecycle.Enum()}
+	if completion != nil {
+		sandbox.Cleanup = &pb.SandboxCleanup{Completion: *completion}
+	}
+	return sandboxStateResult{resp: &pb.StateResponse{Sandboxes: []*pb.SandboxInfo{sandbox}}}
+}
+
+// ownedCleanup is a row the cleanup in state owns, published under the
+// teardown transition it is over.
+func ownedCleanup(lifecycle pb.SandboxLifecycleState, state pb.SandboxCleanupState, completion pb.SandboxCleanupCompletion) sandboxStateResult {
+	sandbox := &pb.SandboxInfo{Lifecycle: lifecycle.Enum(), Cleanup: &pb.SandboxCleanup{Completion: completion, State: state}}
+	return sandboxStateResult{resp: &pb.StateResponse{Sandboxes: []*pb.SandboxInfo{sandbox}}}
+}
+
+// Without a cleanup state, a published completion can be an armed activation's
+// rollback target while the start runs. These are the shapes sbx-manager
+// publishes today, each with its lifecycle's answer spelled out.
+func TestLegacyTeardownKeepsTheLifecycleAnswerForArmedActivations(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		lifecycle  pb.SandboxLifecycleState
+		completion pb.SandboxCleanupCompletion
+		stopIssued bool
+		release    bool
+	}{
+		{"cold start from stopped", pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_STARTING, pb.SandboxCleanupCompletion_SANDBOX_CLEANUP_COMPLETION_MARK_STOPPED, false, false},
+		{"cold start from suspended", pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_STARTING, pb.SandboxCleanupCompletion_SANDBOX_CLEANUP_COMPLETION_MARK_SUSPENDED, false, false},
+		{"first start", pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_STARTING, pb.SandboxCleanupCompletion_SANDBOX_CLEANUP_COMPLETION_MARK_CREATED, false, false},
+		{"create", pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_CREATING, pb.SandboxCleanupCompletion_SANDBOX_CLEANUP_COMPLETION_DELETE_ROW, false, false},
+		{"create guard", pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_CREATED, pb.SandboxCleanupCompletion_SANDBOX_CLEANUP_COMPLETION_DELETE_ROW, false, false},
+		{"restore", pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_RESTORING, pb.SandboxCleanupCompletion_SANDBOX_CLEANUP_COMPLETION_MARK_SUSPENDED, false, true},
+		{"restore after own stop", pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_RESTORING, pb.SandboxCleanupCompletion_SANDBOX_CLEANUP_COMPLETION_MARK_SUSPENDED, true, true},
+		{"stopping with suspend target", pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_STOPPING, pb.SandboxCleanupCompletion_SANDBOX_CLEANUP_COMPLETION_MARK_SUSPENDED, false, true},
+		{"stopping after own stop", pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_STOPPING, pb.SandboxCleanupCompletion_SANDBOX_CLEANUP_COMPLETION_MARK_SUSPENDED, true, false},
+	} {
+		for _, operation := range []string{"kill", "delete"} {
+			t.Run(tc.name+"/"+operation, func(t *testing.T) {
+				client := &fakeSandboxManagerClient{results: []sandboxStateResult{cleanupState(tc.lifecycle, tc.completion.Enum())}}
+				identity := taskTeardownIdentity{sandboxID: "sbx", executionGeneration: 1, legacyStopIssued: tc.stopIssued}
+				detached, err := releaseLegacyTaskTeardown(context.Background(), client, operation, identity, nil)
+				if err != nil {
+					t.Fatalf("releaseLegacyTaskTeardown() error = %v", err)
+				}
+				wantStop, wantDelete := 0, 0
+				if !tc.release && operation == "kill" {
+					wantStop = 1
+				}
+				if !tc.release && operation == "delete" {
+					wantDelete = 1
+				}
+				if detached != tc.release || client.stopCalls != wantStop || client.deleteCalls != wantDelete {
+					t.Fatalf("detached=%t stop:%d delete:%d, want detached=%t stop:%d delete:%d",
+						detached, client.stopCalls, client.deleteCalls, tc.release, wantStop, wantDelete)
+				}
+			})
+		}
+	}
+}
+
+// Without a cleanup state, every lifecycle gets the same answer with any
+// completion as with none, so a lifecycle or completion added later is covered
+// too.
+func TestLegacyTeardownIgnoresACompletionOutsideFailedCleanup(t *testing.T) {
+	type outcome struct {
+		detached         bool
+		code             codes.Code
+		stops, deletions int
+	}
+	run := func(lifecycle pb.SandboxLifecycleState, completion *pb.SandboxCleanupCompletion, operation string, stopIssued bool) outcome {
+		client := &fakeSandboxManagerClient{results: []sandboxStateResult{cleanupState(lifecycle, completion)}}
+		identity := taskTeardownIdentity{sandboxID: "sbx", executionGeneration: 1, legacyStopIssued: stopIssued}
+		detached, err := releaseLegacyTaskTeardown(context.Background(), client, operation, identity, nil)
+		return outcome{detached, status.Code(err), client.stopCalls, client.deleteCalls}
+	}
+	for lifecycleValue := range pb.SandboxLifecycleState_name {
+		lifecycle := pb.SandboxLifecycleState(lifecycleValue)
+		for completionValue := range pb.SandboxCleanupCompletion_name {
+			completion := pb.SandboxCleanupCompletion(completionValue)
+			for _, operation := range []string{"kill", "delete"} {
+				for _, stopIssued := range []bool{false, true} {
+					got := run(lifecycle, completion.Enum(), operation, stopIssued)
+					want := run(lifecycle, nil, operation, stopIssued)
+					if got != want {
+						t.Errorf("%s with %s, %s, stop_issued=%t: got %+v, want the no-cleanup answer %+v",
+							lifecycle, completion, operation, stopIssued, got, want)
+					}
+				}
+			}
+		}
+	}
+}
+
+// A cleanup-owned row gets the same teardown answer whichever teardown
+// transition it is published under.
+func TestLegacyTeardownDecidesAnOwnedCleanupByItsCleanupStateNotItsLifecycle(t *testing.T) {
+	type outcome struct {
+		detached         bool
+		code             codes.Code
+		stops, deletions int
+	}
+	run := func(lifecycle pb.SandboxLifecycleState, cleanup *pb.SandboxCleanup, operation string, stopIssued bool) outcome {
+		sandbox := &pb.SandboxInfo{Lifecycle: lifecycle.Enum(), Cleanup: cleanup}
+		client := &fakeSandboxManagerClient{results: []sandboxStateResult{
+			{resp: &pb.StateResponse{Sandboxes: []*pb.SandboxInfo{sandbox}}},
+		}}
+		identity := taskTeardownIdentity{sandboxID: "sbx", executionGeneration: 1, legacyStopIssued: stopIssued}
+		detached, err := releaseLegacyTaskTeardown(context.Background(), client, operation, identity, nil)
+		return outcome{detached, status.Code(err), client.stopCalls, client.deleteCalls}
+	}
+	for _, owner := range []pb.SandboxCleanupState{pb.SandboxCleanupState_SANDBOX_CLEANUP_STATE_REQUIRED, pb.SandboxCleanupState_SANDBOX_CLEANUP_STATE_FAILED} {
+		for completionValue := range pb.SandboxCleanupCompletion_name {
+			cleanup := &pb.SandboxCleanup{Completion: pb.SandboxCleanupCompletion(completionValue), State: owner}
+			for _, operation := range []string{"kill", "delete"} {
+				for _, stopIssued := range []bool{false, true} {
+					want := run(pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_STOPPING, cleanup, operation, stopIssued)
+					for _, lifecycle := range []pb.SandboxLifecycleState{
+						pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_DELETING,
+						pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_SUSPENDING,
+					} {
+						if got := run(lifecycle, cleanup, operation, stopIssued); got != want {
+							t.Errorf("%s with %s %s, %s, stop_issued=%t: got %+v, want the STOPPING answer %+v",
+								lifecycle, owner, cleanup.Completion, operation, stopIssued, got, want)
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// The one row the cleanup state flips from today's STOPPING answer: a
+	// handed-off suspend after this task's own stop is released, not torn down.
+	handedOff := &pb.SandboxCleanup{
+		Completion: pb.SandboxCleanupCompletion_SANDBOX_CLEANUP_COMPLETION_MARK_SUSPENDED,
+		State:      pb.SandboxCleanupState_SANDBOX_CLEANUP_STATE_REQUIRED,
+	}
+	if got := run(pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_STOPPING, handedOff, "kill", true); got != (outcome{detached: true}) {
+		t.Errorf("handed-off suspend after own stop: got %+v, want a release", got)
+	}
+
+	// A cleanup over a lifecycle no cleanup can be over authorizes nothing.
+	for _, lifecycle := range []pb.SandboxLifecycleState{
+		pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_STARTED,
+		pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_STOPPED,
+		pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_SUSPENDED,
+	} {
+		misplaced := &pb.SandboxCleanup{
+			Completion: pb.SandboxCleanupCompletion_SANDBOX_CLEANUP_COMPLETION_MARK_SUSPENDED,
+			State:      pb.SandboxCleanupState_SANDBOX_CLEANUP_STATE_FAILED,
+		}
+		for _, operation := range []string{"kill", "delete"} {
+			if got := run(lifecycle, misplaced, operation, false); got != (outcome{code: codes.FailedPrecondition}) {
+				t.Errorf("%s with a cleanup, %s: got %+v, want FailedPrecondition", lifecycle, operation, got)
+			}
+		}
+	}
+
+	// A cleanup state this shim doesn't know authorizes nothing.
+	unknown := &pb.SandboxCleanup{State: pb.SandboxCleanupState(99)}
+	for _, lifecycle := range []pb.SandboxLifecycleState{
+		pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_STOPPING,
+		pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_DELETING,
+	} {
+		for _, operation := range []string{"kill", "delete"} {
+			if got := run(lifecycle, unknown, operation, false); got != (outcome{code: codes.FailedPrecondition}) {
+				t.Errorf("%s with an unknown cleanup state, %s: got %+v, want FailedPrecondition", lifecycle, operation, got)
+			}
+		}
+	}
+}
+
+func TestStoppedRestartRefusesACleanupOwnedRowWhateverItsLifecycle(t *testing.T) {
+	for _, state := range []pb.SandboxCleanupState{
+		pb.SandboxCleanupState_SANDBOX_CLEANUP_STATE_REQUIRED,
+		pb.SandboxCleanupState_SANDBOX_CLEANUP_STATE_FAILED,
+		pb.SandboxCleanupState(99),
+	} {
+		for _, lifecycle := range []pb.SandboxLifecycleState{
+			pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_STOPPING,
+			pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_DELETING,
+			pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_SUSPENDING,
+		} {
+			sandbox := &pb.SandboxInfo{Lifecycle: lifecycle.Enum(), Cleanup: &pb.SandboxCleanup{State: state}}
+			client := &fakeSandboxManagerClient{results: []sandboxStateResult{
+				{resp: &pb.StateResponse{Sandboxes: []*pb.SandboxInfo{sandbox}}},
+			}}
+			// A refusal answers at once; a missed one waits out this deadline.
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			checkpoint, err := stoppedRestartCheckpoint(ctx, client, "sandbox", nil)
+			cancel()
+			if checkpoint != nil || status.Code(err) != codes.FailedPrecondition {
+				t.Errorf("%s with %s: stoppedRestartCheckpoint() = %v, %v; want FailedPrecondition without waiting", lifecycle, state, checkpoint, err)
+			}
+		}
+	}
+}
+
+// A failed cleanup that doesn't end in a stopped or suspended sandbox, or
+// whose completion this shim doesn't know, keeps the destructive teardown it
+// had before completions were reported.
+func TestLegacyTeardownStillTearsDownOtherFailedCleanups(t *testing.T) {
+	for _, completion := range []pb.SandboxCleanupCompletion{
+		pb.SandboxCleanupCompletion_SANDBOX_CLEANUP_COMPLETION_DELETE_ROW,
+		pb.SandboxCleanupCompletion_SANDBOX_CLEANUP_COMPLETION_DELETE_POOL_CLONE,
+		pb.SandboxCleanupCompletion_SANDBOX_CLEANUP_COMPLETION_MARK_CREATED,
+		pb.SandboxCleanupCompletion_SANDBOX_CLEANUP_COMPLETION_QUARANTINE,
+		pb.SandboxCleanupCompletion_SANDBOX_CLEANUP_COMPLETION_UNSPECIFIED,
+		pb.SandboxCleanupCompletion(99),
+	} {
+		for _, owner := range []pb.SandboxCleanupState{pb.SandboxCleanupState_SANDBOX_CLEANUP_STATE_REQUIRED, pb.SandboxCleanupState_SANDBOX_CLEANUP_STATE_FAILED} {
+			for _, operation := range []string{"kill", "delete"} {
+				t.Run(fmt.Sprintf("%v/%s/%s", completion, owner, operation), func(t *testing.T) {
+					client := &fakeSandboxManagerClient{results: []sandboxStateResult{ownedCleanup(pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_STOPPING, owner, completion)}}
+					identity := taskTeardownIdentity{sandboxID: "sbx", executionGeneration: 1}
+					detached, err := releaseLegacyTaskTeardown(context.Background(), client, operation, identity, nil)
+					if err != nil || detached {
+						t.Fatalf("releaseLegacyTaskTeardown() = %v, %v; want the destructive call", detached, err)
+					}
+					if client.stopCalls+client.deleteCalls != 1 {
+						t.Fatalf("calls = stop:%d delete:%d, want one destructive call", client.stopCalls, client.deleteCalls)
+					}
+				})
+			}
+		}
+	}
+}
+
+// A Stop that sbx-manager admits can still fail on the way back. The retried
+// Kill then sees its own stop as STOPPING and must not mistake it for a
+// user's, or the pod deletion leaves the sandbox behind. A Stop sbx-manager
+// refuses was never this task's, so a user STOP that follows stays kept,
+// including a refusal sbx-manager sends as Unavailable while shutting down
+// or draining for a restart.
+func TestLegacyKillOwnsOnlyAStopThatMayHaveBeenAdmitted(t *testing.T) {
+	notAdmitted := metadata.Pairs(stopNotAdmittedTrailer, "true")
+	for _, tc := range []struct {
+		name        string
+		stopError   error
+		stopTrailer metadata.MD
+		wantStops   int
+		wantDelete  int
+	}{
+		{"reply lost", status.Error(codes.DeadlineExceeded, "reply lost"), nil, 2, 1},
+		{"connection dropped", status.Error(codes.Unavailable, "transport is closing"), nil, 2, 1},
+		{"refused", status.Error(codes.FailedPrecondition, "stop refused"), nil, 1, 0},
+		{"refused while shutting down", status.Error(codes.Unavailable, "cleanup admission closed"), notAdmitted, 1, 0},
+		{"refused by the restart drain", status.Error(codes.Unavailable, "retry on successor"), metadata.Pairs(retryOnSuccessorTrailer, "true"), 1, 0},
+		// Only the value sbx-manager sends counts; any other is unmarked.
+		{"marked false", status.Error(codes.Unavailable, "transport is closing"), metadata.Pairs(stopNotAdmittedTrailer, "false"), 2, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			podTask := &task{id: "task", sandboxID: "sbx", status: tasktypes.Status_RUNNING}
+			client := &fakeSandboxManagerClient{
+				results: []sandboxStateResult{
+					cleanupState(pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_STARTED, nil),
+					cleanupState(pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_STOPPING, nil),
+					cleanupState(pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_STOPPING, nil),
+				},
+				stopErrors:   []error{tc.stopError},
+				stopTrailers: []metadata.MD{tc.stopTrailer},
+			}
+			service := &spaceTaskService{
+				tasks: map[string]*task{"task": podTask},
+				sandboxManagerClientFactory: func() (pb.SandboxManagerClient, io.Closer, error) {
+					return client, fakeConn{}, nil
+				},
+			}
+
+			if _, err := service.Kill(context.Background(), &taskAPI.KillRequest{ID: "task"}); status.Code(err) != status.Code(tc.stopError) {
+				t.Fatalf("first Kill() error = %v, want %v", err, status.Code(tc.stopError))
+			}
+			if _, err := service.Kill(context.Background(), &taskAPI.KillRequest{ID: "task"}); err != nil {
+				t.Fatalf("retried Kill() error = %v", err)
+			}
+			if _, err := service.Delete(context.Background(), &taskAPI.DeleteRequest{ID: "task"}); err != nil {
+				t.Fatalf("Delete() error = %v", err)
+			}
+			if client.stopCalls != tc.wantStops || client.deleteCalls != tc.wantDelete {
+				t.Fatalf("legacy teardown calls = stop:%d delete:%d, want stop:%d delete:%d", client.stopCalls, client.deleteCalls, tc.wantStops, tc.wantDelete)
+			}
+		})
+	}
+}
+
 func TestLegacyKillThenDeleteStillCallsManagerDelete(t *testing.T) {
-	podTask := &task{
-		id:        "task",
-		sandboxID: "sbx",
-		status:    tasktypes.Status_RUNNING,
+	// Kill's Stop does not block, so Delete can see the row still STOPPING,
+	// or its cleanup failed.
+	for _, tc := range []struct {
+		name      string
+		afterKill sandboxStateResult
+	}{
+		{"stopped", cleanupState(pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_STOPPED, nil)},
+		{"stopping", cleanupState(pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_STOPPING, nil)},
+		{"stop cleanup failed", ownedCleanup(pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_STOPPING, pb.SandboxCleanupState_SANDBOX_CLEANUP_STATE_FAILED, pb.SandboxCleanupCompletion_SANDBOX_CLEANUP_COMPLETION_MARK_STOPPED)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			podTask := &task{
+				id:        "task",
+				sandboxID: "sbx",
+				status:    tasktypes.Status_RUNNING,
+			}
+			client := &fakeSandboxManagerClient{
+				results: []sandboxStateResult{
+					{resp: &pb.StateResponse{Sandboxes: []*pb.SandboxInfo{{Lifecycle: pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_STARTED.Enum()}}}},
+					tc.afterKill,
+				},
+			}
+			managerCalls := 0
+			service := &spaceTaskService{
+				tasks: map[string]*task{"task": podTask},
+				sandboxManagerClientFactory: func() (pb.SandboxManagerClient, io.Closer, error) {
+					managerCalls++
+					return client, fakeConn{}, nil
+				},
+			}
+
+			if _, err := service.Kill(context.Background(), &taskAPI.KillRequest{ID: "task"}); err != nil {
+				t.Fatalf("Kill() error = %v", err)
+			}
+			if _, err := service.Delete(context.Background(), &taskAPI.DeleteRequest{ID: "task"}); err != nil {
+				t.Fatalf("Delete() error = %v", err)
+			}
+
+			if managerCalls != 2 {
+				t.Fatalf("sandbox manager connections = %d, want 2", managerCalls)
+			}
+			if client.stopCalls != 1 || client.deleteCalls != 1 {
+				t.Fatalf("legacy teardown calls = stop:%d delete:%d, want stop:1 delete:1", client.stopCalls, client.deleteCalls)
+			}
+			if _, ok := service.tasks["task"]; ok {
+				t.Fatal("Delete() left the legacy task in the task map")
+			}
+		})
 	}
+}
+
+// A legacy task whose VM exited while sbx-manager held its sandbox (a
+// quarantined only copy) had its exit-path Delete refused, and containerd
+// v2.1 doesn't retry it. StopPodSandbox's Kill retries that Delete's release:
+// while the row is held it is still refused and the task is kept; once an
+// operator discarded the row, the task is released and its exit re-announced,
+// so containerd finishes stopping the pod.
+func TestLegacyKillOfExitedTaskRetriesItsDeleteRelease(t *testing.T) {
+	quarantined := sandboxStateResult{resp: &pb.StateResponse{Sandboxes: []*pb.SandboxInfo{{Lifecycle: pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_QUARANTINED.Enum()}}}}
+	discarded := sandboxStateResult{resp: &pb.StateResponse{}}
+	// containerd v2.1 doesn't retry the refused Delete; StopPodSandbox's Kill
+	// arrives instead.
 	client := &fakeSandboxManagerClient{
-		results: []sandboxStateResult{
-			{resp: &pb.StateResponse{Sandboxes: []*pb.SandboxInfo{{Lifecycle: pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_STARTED.Enum()}}}},
-			{resp: &pb.StateResponse{Sandboxes: []*pb.SandboxInfo{{Lifecycle: pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_STOPPED.Enum()}}}},
-		},
+		results:     []sandboxStateResult{quarantined, discarded},
+		deleteError: status.Error(codes.FailedPrecondition, "retained filesystem may be the only copy"),
 	}
-	managerCalls := 0
+	publisher := &fakePublisher{}
 	service := &spaceTaskService{
-		tasks: map[string]*task{"task": podTask},
+		tasks: map[string]*task{"task": {id: "task", sandboxID: "sbx", status: tasktypes.Status_STOPPED, pid: 42}},
 		sandboxManagerClientFactory: func() (pb.SandboxManagerClient, io.Closer, error) {
-			managerCalls++
 			return client, fakeConn{}, nil
 		},
+		publisher: publisher,
+	}
+
+	// containerd's exit-path Delete, refused while the row is held.
+	if _, err := service.Delete(context.Background(), &taskAPI.DeleteRequest{ID: "task"}); err == nil {
+		t.Fatal("Delete() released a task whose sandbox sbx-manager still holds")
+	}
+	if client.deleteCalls != 1 || client.stopCalls != 0 || len(publisher.events) != 0 {
+		t.Fatalf("held row: delete:%d stop:%d events:%d, want 1, 0, 0", client.deleteCalls, client.stopCalls, len(publisher.events))
+	}
+	if _, ok := service.tasks["task"]; !ok {
+		t.Fatal("Delete() dropped a task sbx-manager refused to release")
 	}
 
 	if _, err := service.Kill(context.Background(), &taskAPI.KillRequest{ID: "task"}); err != nil {
-		t.Fatalf("Kill() error = %v", err)
+		t.Fatalf("Kill() after the discard error = %v", err)
 	}
-	if _, err := service.Delete(context.Background(), &taskAPI.DeleteRequest{ID: "task"}); err != nil {
-		t.Fatalf("Delete() error = %v", err)
+	if client.deleteCalls != 1 || client.stopCalls != 0 {
+		t.Fatalf("discarded row: delete:%d stop:%d, want no further destructive call", client.deleteCalls, client.stopCalls)
+	}
+	if len(publisher.events) != 1 || publisher.topics[0] != "/tasks/exit" {
+		t.Fatalf("published %v %v, want the released task's exit", publisher.topics, publisher.events)
+	}
+	if exit, ok := publisher.events[0].(*eventstypes.TaskExit); !ok || exit.ID != "task" || exit.Pid != 42 {
+		t.Fatalf("published exit = %+v, want the task's exit", publisher.events[0])
+	}
+	if !service.tasks["task"].sandboxDetached {
+		t.Fatal("Kill() did not record the release")
+	}
+}
+
+// An exit-path Delete that can't reach sbx-manager leaves the release
+// unasked, just as a refused one does: the next Kill, with sbx-manager back
+// and the row gone, releases the task and re-announces its exit.
+func TestLegacyKillRetriesAnExitDeleteThatCouldNotReachTheManager(t *testing.T) {
+	client := &fakeSandboxManagerClient{results: []sandboxStateResult{{resp: &pb.StateResponse{}}}}
+	publisher := &fakePublisher{}
+	connections := 0
+	service := &spaceTaskService{
+		tasks: map[string]*task{"task": {id: "task", sandboxID: "sbx", status: tasktypes.Status_STOPPED, pid: 7}},
+		sandboxManagerClientFactory: func() (pb.SandboxManagerClient, io.Closer, error) {
+			connections++
+			if connections == 1 {
+				return nil, nil, status.Error(codes.Unavailable, "sbx-manager restarting")
+			}
+			return client, fakeConn{}, nil
+		},
+		publisher: publisher,
 	}
 
-	if managerCalls != 2 {
-		t.Fatalf("sandbox manager connections = %d, want 2", managerCalls)
+	if _, err := service.Delete(context.Background(), &taskAPI.DeleteRequest{ID: "task"}); err == nil {
+		t.Fatal("Delete() released a task without reaching sbx-manager")
 	}
-	if client.stopCalls != 1 || client.deleteCalls != 1 {
-		t.Fatalf("legacy teardown calls = stop:%d delete:%d, want stop:1 delete:1", client.stopCalls, client.deleteCalls)
+	if _, err := service.Kill(context.Background(), &taskAPI.KillRequest{ID: "task"}); err != nil {
+		t.Fatalf("Kill() error = %v", err)
 	}
-	if _, ok := service.tasks["task"]; ok {
-		t.Fatal("Delete() left the legacy task in the task map")
+	if connections != 2 || client.deleteCalls != 0 || client.stopCalls != 0 {
+		t.Fatalf("connections:%d delete:%d stop:%d, want 2, 0, 0", connections, client.deleteCalls, client.stopCalls)
+	}
+	if len(publisher.events) != 1 || !service.tasks["task"].sandboxDetached {
+		t.Fatalf("events:%d detached:%v, want the released task's exit", len(publisher.events), service.tasks["task"].sandboxDetached)
+	}
+}
+
+// A retried release never resends the id-only Delete. By the retry the row
+// may belong to a successor execution started in another pod, and the Delete
+// can't tell it from the one that exited, so the task stays until the row is
+// gone or handed off.
+func TestLegacyKillRetryNeverDeletesALiveRow(t *testing.T) {
+	quarantined := sandboxStateResult{resp: &pb.StateResponse{Sandboxes: []*pb.SandboxInfo{{Lifecycle: pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_QUARANTINED.Enum()}}}}
+	successor := sandboxStateResult{resp: &pb.StateResponse{Sandboxes: []*pb.SandboxInfo{{Lifecycle: pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_STARTED.Enum()}}}}
+	client := &fakeSandboxManagerClient{
+		results:     []sandboxStateResult{quarantined, successor},
+		deleteError: status.Error(codes.FailedPrecondition, "retained filesystem may be the only copy"),
+	}
+	publisher := &fakePublisher{}
+	service := &spaceTaskService{
+		tasks: map[string]*task{"task": {id: "task", sandboxID: "sbx", status: tasktypes.Status_STOPPED, pid: 42}},
+		sandboxManagerClientFactory: func() (pb.SandboxManagerClient, io.Closer, error) {
+			return client, fakeConn{}, nil
+		},
+		publisher: publisher,
+	}
+
+	if _, err := service.Delete(context.Background(), &taskAPI.DeleteRequest{ID: "task"}); err == nil {
+		t.Fatal("Delete() released a task whose sandbox sbx-manager still holds")
+	}
+	if _, err := service.Kill(context.Background(), &taskAPI.KillRequest{ID: "task"}); err == nil {
+		t.Fatal("Kill() released a task whose row is live")
+	}
+	if client.deleteCalls != 1 || client.stopCalls != 0 {
+		t.Fatalf("live row: delete:%d stop:%d, want only the exit-path delete", client.deleteCalls, client.stopCalls)
+	}
+	if task, ok := service.tasks["task"]; !ok || task.sandboxDetached || len(publisher.events) != 0 {
+		t.Fatalf("retained:%v events:%d, want the task kept and no exit", ok, len(publisher.events))
+	}
+}
+
+// Durable deletion can remove the row while Kill's Stop runs. The Stop then
+// answers NotFound, which releases the task as Delete's NotFound does; any
+// other failure keeps it for containerd's retry.
+func TestLegacyKillAfterLiveStateReleasesADeletedSandbox(t *testing.T) {
+	for _, code := range []codes.Code{codes.NotFound, codes.Unavailable} {
+		t.Run(code.String(), func(t *testing.T) {
+			client := &fakeSandboxManagerClient{
+				results: []sandboxStateResult{
+					{resp: &pb.StateResponse{Sandboxes: []*pb.SandboxInfo{{Lifecycle: pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_STARTED.Enum()}}}},
+				},
+				stopErrors: []error{status.Error(code, "stop raced with deletion")},
+			}
+			identity := taskTeardownIdentity{sandboxID: "sbx", executionGeneration: 1}
+			detached, err := releaseLegacyTaskTeardown(context.Background(), client, "kill", identity, func(bool) {})
+			if code == codes.NotFound {
+				if err != nil || !detached {
+					t.Fatalf("deleted sandbox was not released: detached=%v err=%v", detached, err)
+				}
+			} else if err == nil || detached {
+				t.Fatalf("unavailable manager must keep the task: detached=%v err=%v", detached, err)
+			}
+			if client.calls != 1 || client.stopCalls != 1 || client.deleteCalls != 0 {
+				t.Fatalf("manager calls = state:%d stop:%d delete:%d, want state:1 stop:1 delete:0", client.calls, client.stopCalls, client.deleteCalls)
+			}
+		})
 	}
 }
 
@@ -2643,6 +3097,8 @@ type fakeSandboxManagerClient struct {
 	teardownRequests []*pb.PrepareTeardownSuspendRequest
 	onTeardownCall   func()
 	stopCalls        int
+	stopErrors       []error
+	stopTrailers     []metadata.MD
 	deleteCalls      int
 	deleteError      error
 }
@@ -2783,6 +3239,102 @@ func TestStoppedCheckpointContinuation(t *testing.T) {
 	}
 }
 
+type activationClient struct {
+	pb.SandboxManagerClient
+	answer func() error
+}
+
+func (f activationClient) Start(context.Context, *pb.StartRequest, ...grpc.CallOption) (*pb.StartResponse, error) {
+	if err := f.answer(); err != nil {
+		return nil, err
+	}
+	return &pb.StartResponse{Pid: 123}, nil
+}
+
+func (f activationClient) Wake(context.Context, *pb.WakeRequest, ...grpc.CallOption) (*pb.WakeResponse, error) {
+	if err := f.answer(); err != nil {
+		return nil, err
+	}
+	return &pb.WakeResponse{}, nil
+}
+
+// A Start or a Wake refused because sandbox-manager can't read its
+// activation seal is made again with the same request, backing off, until
+// the seal reads; after 30 s, or at the caller's deadline if that comes
+// first, the refusal is answered. Any other refusal, a sealed node's or
+// another Unavailable, is answered after the first call.
+func TestCallPastUnreadableSeal(t *testing.T) {
+	unreadable := status.Error(codes.Unavailable, "activation seal unreadable; retrying; refusing the cold activation of sandbox sandbox")
+	for _, tc := range []struct {
+		name     string
+		deadline time.Duration
+		refuse   func(call int) error
+		code     codes.Code
+		calls    int
+		elapsed  time.Duration
+	}{
+		{"unreadable then readable", 0, func(call int) error {
+			if call < 4 {
+				return unreadable
+			}
+			return nil
+		}, codes.OK, 4, 700 * time.Millisecond},
+		{"unreadable throughout", 0, func(int) error { return unreadable }, codes.Unavailable, 19, activationSealUnreadableWait},
+		{"unreadable past the caller's deadline", 5 * time.Second, func(int) error { return unreadable }, codes.Unavailable, 6, 5 * time.Second},
+		{"sealed", 0, func(int) error {
+			return status.Error(codes.FailedPrecondition, "node activations are sealed (generation 3); refusing the cold activation of sandbox sandbox")
+		}, codes.FailedPrecondition, 1, 0},
+		{"another unavailable", 0, func(int) error {
+			return status.Error(codes.Unavailable, "sandbox sandbox activation admission is busy; retry")
+		}, codes.Unavailable, 1, 0},
+	} {
+		for _, rpc := range []string{"Start", "Wake"} {
+			t.Run(rpc+"/"+tc.name, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					ctx := context.Background()
+					if tc.deadline > 0 {
+						var cancel context.CancelFunc
+						ctx, cancel = context.WithTimeout(ctx, tc.deadline)
+						defer cancel()
+					}
+					calls := 0
+					client := activationClient{answer: func() error {
+						calls++
+						return tc.refuse(calls)
+					}}
+					began := time.Now()
+					var err error
+					switch rpc {
+					case "Start":
+						request := &pb.StartRequest{SandboxId: "sandbox"}
+						var response *pb.StartResponse
+						response, err = callPastUnreadableSeal(ctx, func(ctx context.Context) (*pb.StartResponse, error) {
+							return client.Start(ctx, request)
+						})
+						if err == nil && response.GetPid() != 123 {
+							t.Fatal("lost admitted runtime")
+						}
+					case "Wake":
+						request := &pb.WakeRequest{SandboxId: "sandbox"}
+						_, err = callPastUnreadableSeal(ctx, func(ctx context.Context) (*pb.WakeResponse, error) {
+							return client.Wake(ctx, request)
+						})
+					}
+					if status.Code(err) != tc.code {
+						t.Fatalf("code=%s want=%s err=%v", status.Code(err), tc.code, err)
+					}
+					if calls != tc.calls {
+						t.Fatalf("calls=%d want=%d", calls, tc.calls)
+					}
+					if waited := time.Since(began); waited != tc.elapsed {
+						t.Fatalf("waited %s want %s", waited, tc.elapsed)
+					}
+				})
+			})
+		}
+	}
+}
+
 type blockingLegacyTeardownClient struct {
 	pb.SandboxManagerClient
 
@@ -2853,6 +3405,20 @@ func (f *fakeSandboxManagerClient) PrepareTeardownSuspend(ctx context.Context, i
 
 func (f *fakeSandboxManagerClient) Stop(ctx context.Context, in *pb.StopRequest, opts ...grpc.CallOption) (*pb.StopResponse, error) {
 	f.stopCalls++
+	if len(f.stopTrailers) > 0 {
+		trailer := f.stopTrailers[0]
+		f.stopTrailers = f.stopTrailers[1:]
+		for _, opt := range opts {
+			if option, ok := opt.(grpc.TrailerCallOption); ok {
+				*option.TrailerAddr = trailer
+			}
+		}
+	}
+	if len(f.stopErrors) > 0 {
+		err := f.stopErrors[0]
+		f.stopErrors = f.stopErrors[1:]
+		return nil, err
+	}
 	return &pb.StopResponse{}, nil
 }
 
@@ -3000,5 +3566,167 @@ func TestSandboxResourceDefaultsAreDelegated(t *testing.T) {
 	memory, err = spec.sandboxMemoryMiB()
 	if err != nil || memory == nil || *memory != 2 {
 		t.Fatalf("OCI memory = %v, %v", memory, err)
+	}
+}
+
+// A stopped re-placement pod's Start asks sbx-manager to materialize exactly
+// the named disk artifact and leave the sandbox stopped. Each field is one
+// sbx-manager requires together for that target, or refuses alongside it.
+func TestStoppedMaterializationRequest(t *testing.T) {
+	newRequest := func() *pb.StartRequest {
+		return &pb.StartRequest{
+			SandboxId:                "sbx",
+			Checkpoint:               ptr(stoppedMaterializationCheckpoint),
+			NetnsPath:                ptr("/var/run/netns/cni-1"),
+			SuspendRestoreStorageUri: ptr("s3://example/disk"),
+			SuspendRestoreSourceNode: ptr("drained-node"),
+		}
+	}
+
+	request := newRequest()
+	if err := stoppedMaterializationRequest(request, "019f8000-0000-7000-8000-000000000001"); err != nil {
+		t.Fatalf("stoppedMaterializationRequest() error = %v", err)
+	}
+	if request.GetCheckpoint() != "suspend" {
+		t.Fatalf("checkpoint = %q, want suspend", request.GetCheckpoint())
+	}
+	if request.GetTargetState() != pb.WakeTargetState_WAKE_TARGET_STATE_STOPPED {
+		t.Fatalf("target state = %s, want STOPPED", request.GetTargetState())
+	}
+	if request.GetExpectedLocalArtifactId() != "019f8000-0000-7000-8000-000000000001" {
+		t.Fatalf("expected artifact = %q", request.GetExpectedLocalArtifactId())
+	}
+	if request.NetnsPath != nil || request.SuspendRestoreSourceNode != nil {
+		t.Fatal("a materialization launches nothing and has no source node")
+	}
+	if request.GetSuspendRestoreStorageUri() != "s3://example/disk" {
+		t.Fatal("the exact artifact URI must reach sbx-manager")
+	}
+
+	for _, tc := range []struct {
+		name       string
+		artifactID string
+		clearURI   bool
+	}{
+		{"no artifact id", "", false},
+		{"no storage URI", "019f8000-0000-7000-8000-000000000001", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			request := newRequest()
+			if tc.clearURI {
+				request.SuspendRestoreStorageUri = nil
+			}
+			err := stoppedMaterializationRequest(request, tc.artifactID)
+			if status.Code(err) != codes.InvalidArgument {
+				t.Fatalf("code = %s, want InvalidArgument (err=%v)", status.Code(err), err)
+			}
+			if request.GetTargetState() == pb.WakeTargetState_WAKE_TARGET_STATE_STOPPED {
+				t.Fatal("a refused request must not be turned into a materialization")
+			}
+		})
+	}
+}
+
+// The pod of a sandbox materialized stopped owns no runtime: killing and
+// deleting it, as the next start's pod replacement does, must not reach
+// sbx-manager, which would otherwise be asked to release or delete the stopped
+// row the next start boots from. A legacy pod task beside it still reaches the
+// manager, so the fake below is one that would record the calls.
+func TestMaterializedStoppedTaskIsTornDownWithoutTheManager(t *testing.T) {
+	client := &fakeSandboxManagerClient{
+		results: []sandboxStateResult{
+			{resp: &pb.StateResponse{Sandboxes: []*pb.SandboxInfo{{Lifecycle: pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_STARTED.Enum()}}}},
+			{resp: &pb.StateResponse{Sandboxes: []*pb.SandboxInfo{{Lifecycle: pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_STOPPED.Enum()}}}},
+		},
+	}
+	managerCalls := 0
+	materialized := &task{id: "materialized", status: tasktypes.Status_RUNNING}
+	markMaterializedStopped(materialized, "sbx", "", "")
+	if materialized.pid != os.Getpid() {
+		t.Fatalf("pid = %d, want the shim's own pid", materialized.pid)
+	}
+	service := &spaceTaskService{
+		tasks: map[string]*task{"materialized": materialized},
+		sandboxManagerClientFactory: func() (pb.SandboxManagerClient, io.Closer, error) {
+			managerCalls++
+			return client, fakeConn{}, nil
+		},
+	}
+
+	if _, err := service.Kill(context.Background(), &taskAPI.KillRequest{ID: "materialized"}); err != nil {
+		t.Fatalf("Kill() error = %v", err)
+	}
+	if _, err := service.Delete(context.Background(), &taskAPI.DeleteRequest{ID: "materialized"}); err != nil {
+		t.Fatalf("Delete() error = %v", err)
+	}
+	if managerCalls != 0 || client.stopCalls != 0 || client.deleteCalls != 0 || len(client.teardownRequests) != 0 {
+		t.Fatalf("materialized task reached sbx-manager: connections:%d stop:%d delete:%d teardown:%d",
+			managerCalls, client.stopCalls, client.deleteCalls, len(client.teardownRequests))
+	}
+	if _, ok := service.tasks["materialized"]; ok {
+		t.Fatal("Delete() left the materialized task in the task map")
+	}
+
+	// The same service with a legacy pod task does reach the manager, so the
+	// zero counts above are not a fake that records nothing.
+	service.tasks["legacy"] = &task{id: "legacy", sandboxID: "sbx", status: tasktypes.Status_RUNNING}
+	if _, err := service.Kill(context.Background(), &taskAPI.KillRequest{ID: "legacy"}); err != nil {
+		t.Fatalf("legacy Kill() error = %v", err)
+	}
+	if managerCalls == 0 {
+		t.Fatal("a legacy pod task must reach sbx-manager on Kill")
+	}
+}
+
+// A materialized stopped pod's task is still running, unlike an ordinarily
+// stopped sandbox's, so containerd lets an exec into it through to the shim.
+// The shim must turn it away: forwarded, the exec is guest activity to
+// sbx-manager, and a wake-on-access policy cold-starts the sandbox on it. The
+// same holds for pause, resume and checkpoint. The same exec into a pod with no
+// materialized task is accepted, so the refusal is the marker's.
+func TestMaterializedStoppedPodRefusesWhatWouldWakeIt(t *testing.T) {
+	spec := &anypb.Any{Value: []byte(`{"args":["true"]}`)}
+	newService := func(materialized bool) *spaceTaskService {
+		pod := &task{id: "pod", status: tasktypes.Status_RUNNING}
+		if materialized {
+			markMaterializedStopped(pod, "sbx", "", "")
+		} else {
+			pod.sandboxID = "sbx"
+		}
+		return &spaceTaskService{tasks: map[string]*task{
+			"pod": pod,
+			"app": {id: "app", status: tasktypes.Status_RUNNING},
+		}}
+	}
+
+	service := newService(true)
+	_, err := service.Exec(context.Background(), &taskAPI.ExecProcessRequest{ID: "app", ExecID: "e1", Spec: spec})
+	if !errors.Is(err, errdefs.ErrFailedPrecondition) {
+		t.Fatalf("Exec() error = %v, want a failed precondition", err)
+	}
+	if len(service.tasks["app"].execs) != 0 {
+		t.Fatal("a refused exec must not be recorded")
+	}
+	// An exec recorded before the pod was marked still can't start.
+	service.tasks["app"].execs = map[string]*execProcess{"e0": {id: "e0", args: []string{"true"}, done: make(chan struct{})}}
+	if _, err := service.Start(context.Background(), &taskAPI.StartRequest{ID: "app", ExecID: "e0"}); !errors.Is(err, errdefs.ErrFailedPrecondition) {
+		t.Fatalf("Start(exec) error = %v, want a failed precondition", err)
+	}
+	if _, err := service.Pause(context.Background(), &taskAPI.PauseRequest{ID: "pod"}); !errors.Is(err, errdefs.ErrFailedPrecondition) {
+		t.Fatalf("Pause() error = %v, want a failed precondition", err)
+	}
+	if _, err := service.Resume(context.Background(), &taskAPI.ResumeRequest{ID: "pod"}); !errors.Is(err, errdefs.ErrFailedPrecondition) {
+		t.Fatalf("Resume() error = %v, want a failed precondition", err)
+	}
+	if _, err := service.Checkpoint(context.Background(), &taskAPI.CheckpointTaskRequest{ID: "pod"}); !errors.Is(err, errdefs.ErrFailedPrecondition) {
+		t.Fatalf("Checkpoint() error = %v, want a failed precondition", err)
+	}
+
+	ordinary := newService(false)
+	if _, err := ordinary.Exec(context.Background(), &taskAPI.ExecProcessRequest{ID: "app", ExecID: "e1", Spec: spec}); err != nil {
+		t.Fatalf("Exec() into a pod with no materialized task error = %v", err)
+	}
+	if _, ok := ordinary.tasks["app"].execs["e1"]; !ok {
+		t.Fatal("an exec into a pod with no materialized task must be recorded")
 	}
 }

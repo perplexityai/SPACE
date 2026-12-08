@@ -1,0 +1,105 @@
+use pplx_space_public_api::routes::{RENAME_FILE, WRITE_FILE, WRITE_FILE_BATCH};
+
+use super::*;
+
+/// The sandbox replays a keyed operation by key alone, and can remember a key
+/// after its binding has expired. The key it sees therefore changes with the
+/// request, so a reused key's different request never reaches the first
+/// request's record, while a retry of the same request keeps its key.
+#[test]
+fn the_sandbox_key_changes_with_the_request() {
+    let fingerprint = |data: &[u8]| {
+        let mut digest = RequestDigest::default();
+        digest.field(b"/workspace/a").field(data);
+        digest.finish().unwrap()
+    };
+    let key = IdempotencyKey::parse("client-key").unwrap();
+    let first = guest_key(WRITE_FILE, &key, &fingerprint(b"first")).unwrap();
+    assert_eq!(
+        guest_key(WRITE_FILE, &key, &fingerprint(b"first")).unwrap(),
+        first
+    );
+    assert_ne!(first, key);
+    for other in [
+        guest_key(WRITE_FILE, &key, &fingerprint(b"other")).unwrap(),
+        guest_key(WRITE_FILE_BATCH, &key, &fingerprint(b"first")).unwrap(),
+        guest_key(RENAME_FILE, &key, &fingerprint(b"first")).unwrap(),
+        guest_key(
+            WRITE_FILE,
+            &IdempotencyKey::parse("other-key").unwrap(),
+            &fingerprint(b"first"),
+        )
+        .unwrap(),
+    ] {
+        assert_ne!(other, first);
+    }
+}
+
+/// Each Native `files:` route is exactly one [`FileOperation`], named by its
+/// action.
+#[test]
+fn every_files_route_is_one_operation() {
+    let mut routes: Vec<&str> = pplx_space_public_api::routes::NATIVE_V1_OPERATIONS
+        .iter()
+        .map(|route| route.path())
+        .filter(|path| path.contains("/files:"))
+        .collect();
+    routes.sort_unstable();
+    let mut operations: Vec<&str> = FileOperation::ALL
+        .iter()
+        .map(|operation| {
+            let path = operation.route().path();
+            assert!(
+                path.ends_with(&format!("/files:{operation}")),
+                "{operation} is {path}"
+            );
+            path
+        })
+        .collect();
+    operations.sort_unstable();
+    assert_eq!(operations, routes);
+}
+
+/// A status the client made because its connection failed, with `error` as
+/// its source, as tonic makes one.
+fn client_transport_status(
+    mut status: tonic::Status,
+    error: impl std::error::Error + Send + Sync + 'static,
+) -> tonic::Status {
+    status.set_source(std::sync::Arc::new(error));
+    status
+}
+
+#[test]
+fn a_runtime_the_connection_to_failed_is_answered_as_unreachable_and_retryable() {
+    use http::StatusCode;
+
+    // The connection failed with the call on it: the runtime may have
+    // received it.
+    let broke = WorkerFailure::from_status(&client_transport_status(
+        tonic::Status::unknown("transport error"),
+        std::io::Error::from(std::io::ErrorKind::ConnectionReset),
+    ));
+    assert_eq!(broke.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(broke.retry_after(), Some(std::time::Duration::from_secs(1)));
+    assert!(!broke.is_refused_before_start());
+    assert!(matches!(
+        file_call_error(&broke).kind,
+        FileCallErrorKind::Unavailable { .. }
+    ));
+    // Not unprotected-mutation retryable: it may have taken effect.
+    assert!(unprotected_mutation_error(&broke).not_retryable);
+
+    // No connection was opened, so the call was never sent.
+    let not_sent = WorkerFailure::from_status(&client_transport_status(
+        tonic::Status::unavailable("tcp connect error"),
+        std::io::Error::from(std::io::ErrorKind::ConnectionRefused),
+    ));
+    assert_eq!(not_sent.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(not_sent.is_refused_before_start());
+    assert!(!unprotected_mutation_error(&not_sent).not_retryable);
+
+    // The same code and words from the runtime itself are its own answer.
+    let answered = WorkerFailure::from_status(&tonic::Status::unknown("transport error"));
+    assert_eq!(answered.status(), StatusCode::INTERNAL_SERVER_ERROR);
+}

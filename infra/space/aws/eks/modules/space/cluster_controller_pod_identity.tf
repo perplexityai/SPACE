@@ -9,10 +9,9 @@
 #     can pause `ReplaceUnhealthy` / `Launch` during a node drain and let
 #     the targeted termination through without the ASG racing to replace
 #     it with a fresh instance the operator doesn't want yet.
-#   * `autoscaling:DescribeAutoScalingGroups` (no resource-level scope
-#     supported by AWS — `Resource = "*"`). Read-only state read used to
-#     verify suspended-process state and instance lifecycle before issuing
-#     the terminate.
+#   * `autoscaling:DescribeAutoScalingInstances` (no resource-level scope,
+#     so `Resource = "*"`). The v2 drain controller reads the lifecycle of
+#     its exact fenced instance before an unrecorded termination attempt.
 #   * `eks:DescribeNodegroup` and `eks:UpdateNodegroupConfig` on the
 #     worker EKS nodegroup(s). The reconciler uses these to read live
 #     scaling state and (during a multi-node rollout) shrink/expand the
@@ -37,9 +36,9 @@
 locals {
   # Every pool-keyed node group: the core module's and the legacy
   # rollout-managed one. A pool lands in exactly one of them, so keys don't
-  # collide across the merge. Rollout MNGs (e.g. `module.workers_1`) aren't
-  # pool-keyed and are handled separately below via the module's
-  # `asg_names` output.
+  # collide across the merge. Rollout MNGs (`module.workers_1` and
+  # `module.workers_rollout_cohort`) aren't pool-keyed and are handled
+  # separately below via the module's outputs.
   cluster_controller_all_node_groups = merge(
     module.eks.node_groups,
     aws_eks_node_group.rollout_managed,
@@ -59,10 +58,10 @@ locals {
   #      retirement the set is empty.
   #   2. `module.workers_1[*].asg_names` — the rollout-mng module
   #      publishes its own ASG names because module-created MNGs aren't
-  #      reachable from the parent's top-level resource addresses.
-  #      Future rollouts to `workers-2`, `workers-3`, ... each add a
-  #      separate `module "workers_N"` block in `rollout.tf` and an
-  #      additional entry below.
+  #      reachable from the parent's top-level resource addresses. The
+  #      `workers_rollout_cohorts` targets aren't listed here: like the
+  #      capacity groups, they tag their ASGs by cohort name (`rollout.tf`)
+  #      and join `cluster_controller_worker_asg_arns` below directly.
   #   3. `var.additional_worker_asg_names` — worker MNGs the root declares
   #      beside this module (the rollout smoke-test pools) whose nodes the
   #      same `node_drain_reconciler` terminator path must be able to
@@ -110,13 +109,21 @@ locals {
       "${local.autoscaling_group_arn_prefix}${name}"
     ],
     local.worker_capacity_asg_arns,
+    # Rollout cohort ASGs. Without them, the drain reconciler's terminate of a
+    # target's nodes fails with AccessDenied. (Resizes go through the
+    # node-group ARNs below.)
+    [
+      for name in values(local.workers_rollout_cohort_asg_names) :
+      "${local.autoscaling_group_arn_prefix}${name}"
+    ],
   )
 
   # EKS nodegroup ARNs for the same worker pools: top-level
   # `aws_eks_node_group` resources whose pool entry carries the
   # `space.pplx.net/node-pool=workers` label, then each rollout-mng module's
-  # `node_group_arn` output (`workers_1`), the ARNs of worker MNGs the calling
-  # root declares itself (`additional_worker_node_group_arns`), and the
+  # `node_group_arn` output (`workers_1`, `workers_rollout_cohort`), the ARNs
+  # of worker MNGs the calling root declares itself
+  # (`additional_worker_node_group_arns`), and the
   # `workers-N` capacity groups. Unlike the ASG-names list, the root's MNGs
   # are safe to include directly here because this local feeds only IAM policy
   # `resources` (no for_each), so an unknown-until-apply ARN is fine. AWS EKS
@@ -130,6 +137,7 @@ locals {
       if try(local.node_pools[key].labels["space.pplx.net/node-pool"], null) == "workers"
     ],
     module.workers_1[*].node_group_arn,
+    [for cohort in module.workers_rollout_cohort : cohort.node_group_arn],
     var.additional_worker_node_group_arns,
     local.worker_capacity_nodegroup_arns,
   )
@@ -153,16 +161,15 @@ data "aws_iam_policy_document" "cluster_controller_asg_terminate" {
   }
 }
 
-# Read-only ASG state for the drain reconciler. AWS does not support
-# resource-level permissions on `autoscaling:DescribeAutoScalingGroups`,
-# so the policy must use `Resource = "*"` (the AWS-documented shape for
-# this action).
+# The v2 drain controller reads `autoscaling:DescribeAutoScalingInstances`
+# for the instance it fenced. The action supports no resource-level
+# permissions, so the policy uses `Resource = "*"`.
 data "aws_iam_policy_document" "cluster_controller_asg_describe" {
   statement {
-    sid = "NodeDrainReconcilerDescribeAutoScalingGroups"
+    sid = "NodeDrainReconcilerDescribeAutoScalingInstances"
 
     actions = [
-      "autoscaling:DescribeAutoScalingGroups",
+      "autoscaling:DescribeAutoScalingInstances",
     ]
 
     resources = ["*"]
@@ -273,4 +280,77 @@ resource "aws_iam_role_policy" "cluster_controller_snapshots_reap" {
   name   = "${local.name}-cluster-controller-snapshots-reap"
   role   = aws_iam_role.db_client_pod_identity["cluster-controller"].name
   policy = data.aws_iam_policy_document.cluster_controller_snapshots_reap.json
+}
+
+# S3 object permissions for offline suspended-sandbox memory drops. The cluster
+# controller probes and reads the pinned full suspend snapshot's metadata
+# (`HeadObject`, `GetObject`), copies its disk artifact server-side into a new
+# disk-snapshot prefix within `snapshots_bucket` (`CopyObject`, or
+# `CreateMultipartUpload` + `UploadPartCopy` + `CompleteMultipartUpload` with
+# `AbortMultipartUpload` cleanup above 4 GiB), and writes the disk snapshot's
+# `metadata.json` (`PutObject`). `cluster_controller_snapshots_reap` on the
+# same role already grants bucket-scoped `s3:ListBucket` on
+# `local.snapshots_bucket_arn`.
+data "aws_iam_policy_document" "cluster_controller_snapshots_copy" {
+  statement {
+    sid = "SandboxMemoryDropSnapshotObjects"
+
+    actions = [
+      "s3:AbortMultipartUpload",
+      "s3:GetObject",
+      "s3:PutObject",
+    ]
+
+    resources = [
+      local.snapshots_bucket_objects,
+    ]
+  }
+}
+
+resource "aws_iam_role_policy" "cluster_controller_snapshots_copy" {
+  name   = "${local.name}-cluster-controller-snapshots-copy"
+  role   = aws_iam_role.db_client_pod_identity["cluster-controller"].name
+  policy = data.aws_iam_policy_document.cluster_controller_snapshots_copy.json
+}
+
+// Template twin metadata for the `runtime_upgrade` loop's template campaigns.
+// A campaign gives a release a twin bound to another execution environment:
+// the controller reads the build's shared `metadata.json` (and, for a build
+// that records no execution metadata, its `manifest.json`, for the image's
+// architecture) and writes the twin's own `metadata.json` beside it, under
+// `environments/<environment>/`. It never writes the shared document or any
+// artifact, so the write grant names only the twins' keys. No `ListBucket`:
+// a missing document then reads as AccessDenied rather than NotFound, which
+// the loop retries either way.
+data "aws_iam_policy_document" "cluster_controller_template_twin_metadata" {
+  statement {
+    sid = "TemplateCampaignReadBuildMetadata"
+
+    actions = [
+      "s3:GetObject",
+    ]
+
+    resources = [
+      "${local.template_artifacts_bucket_arn}/templates/*/metadata.json",
+      "${local.template_artifacts_bucket_arn}/templates/*/manifest.json",
+    ]
+  }
+
+  statement {
+    sid = "TemplateCampaignWriteTwinMetadata"
+
+    actions = [
+      "s3:PutObject",
+    ]
+
+    resources = [
+      "${local.template_artifacts_bucket_arn}/templates/*/environments/*/metadata.json",
+    ]
+  }
+}
+
+resource "aws_iam_role_policy" "cluster_controller_template_twin_metadata" {
+  name   = "${local.name}-cluster-controller-template-twin-metadata"
+  role   = aws_iam_role.db_client_pod_identity["cluster-controller"].name
+  policy = data.aws_iam_policy_document.cluster_controller_template_twin_metadata.json
 }

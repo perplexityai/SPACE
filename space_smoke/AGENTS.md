@@ -24,3 +24,116 @@ Decide pass/fail from state the system exposes, not from what it logs.
 - Logs are evidence: attach them to the failure output.
 - Exception: scenarios whose subject is telemetry delivery itself (for
   example `local.telemetry_reaches_local_backends`) assert on the telemetry.
+- The admin console scenarios (`space_smoke/console.py`) fail on browser
+  console errors outside an allowlisted baseline. The browser's console is
+  the console's own client-side output, read directly from the page, not a
+  service log.
+
+## Authoring a scenario
+
+Authoring rules beyond this file are in the `space-validation` skill's
+smoke-testing reference
+(`.agents/plugins/pplx-space/skills/space-validation/references/smoke-testing.md`);
+its "Scenario-scoped cluster knobs (kind)" section covers deployment
+environment overrides.
+
+The release-build lane (`SPACE_KIND_RUST_BUILD=release`) renders no test hook,
+the disk-admission reservation hook
+(`SPACE_NODE_DISK_ADMISSION_ALLOCATION_RESERVATION_BYTES`) included; mark a
+scenario that needs one `test_hooks=`.
+
+## Direct state manipulation
+
+Direct state manipulation is limited to faults or state with no public setup
+path. Keep these exceptions inside their existing helpers or suites. A new
+case of a kind this list covers lives in a named helper and is added to the
+list in the same change that adds it.
+
+The list covers writes that go around the public and admin APIs to the
+control-plane Postgres, to a node service's database files, and to
+Kubernetes Nodes, pods in the sandbox namespace and that namespace's quota.
+An entry also covers the helper's own cleanup of what it wrote. The names in
+parentheses are operations in `space_smoke/capabilities.py`. Faults on other
+state (object-store objects, files under `/space/cache`, node processes and
+netfilter rules, Deployments and control-plane pods, Leases, the Kind-only
+fixtures) fall under the rule above and are not listed here.
+
+Postgres rows:
+
+- `snapshots.state` moved from `ready` to `deleting`
+  (`mark_snapshot_deleting`): the claim a pruner leaves when it dies before
+  the reap. No API stops a prune between its two writes.
+- A suspended sandbox's `sandboxes.current_local_artifact_id`, `_kind` and
+  `_origin` pointed at its oldest ready snapshot (`pin_current_artifact`):
+  the marker follows what the node last published, and no API points it at
+  an older snapshot.
+- The scenario template's `template_release_storage_locations` rows deleted,
+  then put back whole (`withhold_template_release_storage`): a cluster with
+  no pointer to a template's bytes. The admin delete routes remove the
+  release as well and cannot put it back.
+- Two synthetic `nodes` and `node_k8s` rows, with `node_reconcile_queue` rows
+  dated 25 hours and 1 hour back (`seed_reconcile_queue_gc_nodes`): no API
+  ages a queue row.
+- `node_k8s.instance_id` set to an instance the Node does not name
+  (`set_node_recorded_instance`): only an older registration writer leaves
+  one.
+- `node_k8s_tombstones` rows deleted for nodes Kubernetes still lists (the
+  tombstone sweep in `scripts/tests/lib/bootstrap-kind-stack.sh`): a
+  restarted Kind worker's Node returns under a tombstoned row, and no API
+  clears a tombstone.
+- Workers' `firewall_rules_node_assignments` rows held `FOR SHARE` by a
+  session that ends itself within 300 s (`hold_firewall_rules_assignments`):
+  stalls the cluster-controller inside an issuance, so a kill lands while it
+  holds the item's lease. It changes no value, but the lock marks the rows.
+  No API pauses an issuance.
+
+Node database files:
+
+- sandbox-manager's database files removed from a stopped worker as it starts
+  again as a same-name replacement (`start_kind_worker`): a replacement
+  machine starts with an empty disk.
+
+Kubernetes objects:
+
+- Node writes made with node-ctl's own token, and the admin Node writes that
+  set them up and revert them (`patch_node_as`): the admission policy over
+  Node writes is what the scenario tests. The admin writes are `apply_as`,
+  the `admin_*_node` operations, `admin_remove_capacity` and
+  `revert_node_from_snapshot`.
+- A worker's node-group boundary label and dedicated-org taint
+  (`set_worker_boundary_label`, `set_worker_dedicated_taint`): the admin
+  node-group routes write no Node; an operator's Node patch and the node
+  pool's provisioning do.
+- The `space.pplx.net/drain-keep` Node annotation (`set_drain_keep`): the
+  annotation is the operator override.
+- The `space.pplx.net/node-services-ready` Node label cleared when a scenario
+  restores `SPACE_NODE_SERVICE_READINESS_ENABLED` to disabled
+  (`restore_warm_pool_worker_readiness_env`): the disabled reconciler stops
+  updating `Nodes`, and no API removes the label.
+- A worker cordoned and uncordoned with `kubectl` (`cordon_kube_node`): steers
+  placement onto the other worker. The admin `:uncordon` refuses a node that
+  has a drain phase, and cleanup must not be refused.
+- A stopped worker's Node deleted (`stop_kind_worker`, `delete_kube_node`),
+  its kubelet re-registered under another providerID
+  (`set_kind_worker_provider_id`, or `start_kind_worker` with a providerID),
+  and the Node labels the bring-up set put back on the new Node: stands for
+  the cloud's instance and Node lifecycle.
+- Pods cloned from a real restore pod, with a nodeSelector no node carries
+  (`plant_orphaned_restore_pod`): the orphan a superseded restore leaves
+  before it binds.
+- A pause pod in the sandbox namespace that no allow rule selects
+  (`start_unselected_pod`): the namespace's default-deny network policy is
+  what the scenario tests.
+- One sandbox pod deleted, and a ResourceQuota pinned to the sandbox
+  namespace's pod count (`delete_sandbox_pod`, `pin_namespace_pod_count`):
+  faults under concurrent restores.
+- A smoke-only annotation on one pending sandbox pod
+  (`fence_managed_sandbox_pod_watch`): a marker that bounds the harness's own
+  pod watch. No API writes one.
+
+Legacy untyped scripts, maintained in place:
+`scripts/tests/run-local-smokes.sh` inserts a persistent `local-dev-smoke`
+API key that its caller chooses, where the admin API only mints one;
+`scripts/tests/test-snapshot-s3-restore.py`, which drives one node's
+`space-sbxmgr` without the API, inserts a `sandboxes` row and deletes that
+sandbox's rows from Postgres and from sandbox-manager's database.

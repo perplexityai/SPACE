@@ -1,0 +1,41 @@
+[package]
+name = "pplx-space-sandbox-admission-store"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[package.metadata.space.state]
+# Redis, no database.
+
+[lints]
+workspace = true
+
+[features]
+# `clear` on both limiters and `LivePendingSet::isolated`, for other crates'
+# tests; enable it only from [dev-dependencies].
+test-support = ["pplx-space-redis-limiter/test-support"]
+
+[dependencies]
+deadpool-redis = { workspace = true }
+redis = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["time"] }
+tracing = { workspace = true }
+
+# internal
+pplx-space-accounts = { workspace = true }
+pplx-space-redis-limiter = { workspace = true }
+pplx-space-sandbox-admission-model = { workspace = true }
+pplx-space-sandbox-model = { workspace = true }
+
+[dev-dependencies]
+futures-util = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt"] }
+uuid = { workspace = true, features = ["v7"] }
+
+# internal
+pplx-space-db-test-fixtures = { workspace = true }
+pplx-space-test-env = { workspace = true }

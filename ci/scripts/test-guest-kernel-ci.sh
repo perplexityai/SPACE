@@ -7,9 +7,10 @@
 # else its source, else Docker's own builder; a build that fails fetching from
 # the mirror or the cache, or stalls importing the cache, runs once more without
 # them, as does the rest of the run, on a new builder, or within a deadline on
-# Docker's own builder; a command's own exit 137 is not an overrun; the run
-# removes the builder it started, never a caller's; and the input hash covers
-# each file's executable bit.
+# Docker's own builder; a command's own exit 137 is not an overrun; a first
+# attempt's output reaches the log to its last line, and a log follower that
+# does not finish cannot hold it; the run removes the builder it started, never
+# a caller's; and the input hash covers each file's executable bit.
 set -euo pipefail
 
 KERNEL_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../templates/firecracker/kernel" && pwd)"
@@ -138,6 +139,15 @@ printf '%s %s %s\n%s %s %s\n' \
     "${BASE}" "${MIRROR#*@}" ghcr.io/example/mirror:ubuntu-24.04 \
     "${BUILDKIT}" "${BUILDKIT_MIRROR#*@}" ghcr.io/example/mirror:buildkit >"${WORK_DIR}/list"
 
+# A tail that passes ci.sh's check for --pid but, following, never exits.
+mkdir -p "${WORK_DIR}/held-tail"
+cat >"${WORK_DIR}/held-tail/tail" <<SH
+#!/usr/bin/env bash
+case " \$* " in *" -f "*) exec sleep 60 ;; esac
+exec $(command -v tail) "\$@"
+SH
+chmod +x "${WORK_DIR}/held-tail/tail"
+
 # A PATH without GNU timeout, as on macOS: every other command it had.
 mkdir -p "${WORK_DIR}/no-timeout"
 IFS=: read -r -a path_dirs <<<"${WORK_DIR}/bin:${PATH}"
@@ -159,7 +169,10 @@ fail() {
 
 # run <registry references> <args>...: runs the script with no builder yet, or
 # with the caller's when PRESET_BUILDER is set, leaving its output in
-# ${WORK_DIR}/out and its docker calls in ${WORK_DIR}/calls.
+# ${WORK_DIR}/out and its docker calls in ${WORK_DIR}/calls. Each deadline is
+# 20 s, so that a loaded runner cannot make a fake command that is meant to
+# finish overrun; a case that tests a stall sets the one it waits for in
+# REGISTRY_DEADLINE, WRITE_DEADLINE or BUILD_DEADLINE.
 run() {
     local registry="$1"
     shift
@@ -171,8 +184,9 @@ run() {
         FAKE_REGISTRY="${WORK_DIR}/registry" FAKE_BUILDERS="${WORK_DIR}/builders" \
         SPACE_GUEST_KERNEL_CI_REPOSITORY="${REPOSITORY}" SPACE_MIRRORED_IMAGES="${WORK_DIR}/list" \
         SPACE_CI_IMAGE_MIRROR="${SPACE_CI_IMAGE_MIRROR-ghcr}" GITHUB_SHA=0123abcd GHCR_TOKEN=token \
-        SPACE_GUEST_KERNEL_REGISTRY_TIMEOUT_SECONDS=1 SPACE_GUEST_KERNEL_WRITE_TIMEOUT_SECONDS=1 \
-        SPACE_GUEST_KERNEL_BUILD_TIMEOUT_SECONDS=2 \
+        SPACE_GUEST_KERNEL_REGISTRY_TIMEOUT_SECONDS="${REGISTRY_DEADLINE:-20}" \
+        SPACE_GUEST_KERNEL_WRITE_TIMEOUT_SECONDS="${WRITE_DEADLINE:-20}" \
+        SPACE_GUEST_KERNEL_BUILD_TIMEOUT_SECONDS="${BUILD_DEADLINE:-20}" \
         bash "${SCRIPT}" "$@" >"${WORK_DIR}/out" 2>&1
 }
 calls() { grep -c -e "$1" "${WORK_DIR}/calls" || true; }
@@ -280,7 +294,7 @@ FAKE_LOOKUP_ERROR="docker-credential-ghcr: executable file not found" run "" che
 said "::warning::No passing build of these kernel inputs is recorded; could not look up" ||
     fail "an error that merely says 'not found' was taken for a missing marker"
 
-FAKE_STALL="lookup export push" run "" publish ||
+REGISTRY_DEADLINE=1 WRITE_DEADLINE=1 FAKE_STALL="lookup export push" run "" publish ||
     fail "a registry that accepts and then stalls failed the check: $(cat "${WORK_DIR}/out")"
 said "::warning::No passing build of these kernel inputs is recorded; ${MARKER} gave no answer within 1 s" ||
     fail "a stalled lookup was not reported"
@@ -298,7 +312,7 @@ retry_on_new_builder || fail "the retry after a failed fetch did not run on a ne
     fail "the retry still used the mirror or the cache"
 recorded || fail "a build retried without the mirror was not recorded"
 
-FAKE_STALL=external-build run "${MIRRORS}"$'\n'"${CACHES}" publish ||
+BUILD_DEADLINE=2 FAKE_STALL=external-build run "${MIRRORS}"$'\n'"${CACHES}" publish ||
     fail "a stalled mirror and cache failed the check: $(cat "${WORK_DIR}/out")"
 [ "$(calls '--target export')" = 2 ] || fail "a stalled kernel build was not retried without the mirror and cache"
 [ "$(calls '^buildx rm space-guest-kernel$')" = 1 ] || fail "the builder that held the stalled build was not removed"
@@ -312,7 +326,7 @@ without_external_after 'cache-to' || fail "the exports after the fallback used t
 said "Saved the smoke layers" || fail "the run did not finish its exports after the fallback"
 recorded || fail "a run that fell back was not recorded"
 
-PRESET_BUILDER=1 FAKE_STALL=external-build run "${MIRRORS}"$'\n'"${CACHES}" publish ||
+PRESET_BUILDER=1 BUILD_DEADLINE=2 FAKE_STALL=external-build run "${MIRRORS}"$'\n'"${CACHES}" publish ||
     fail "a stall on the caller's builder failed the check: $(cat "${WORK_DIR}/out")"
 [ "$(calls '^buildx rm space-guest-kernel$')" = 0 ] || fail "the caller's builder was removed"
 retry_on_new_builder || fail "the retry stayed on the caller's builder that held the stalled build"
@@ -322,44 +336,52 @@ recorded || fail "a run that left the caller's builder was not recorded"
 
 # The removal fails, and the stalled builder keeps its name: the retry must not
 # take it back by that name.
-FAKE_RM_FAILS=1 FAKE_STALL=external-build run "${MIRRORS}"$'\n'"${CACHES}" publish ||
+FAKE_RM_FAILS=1 BUILD_DEADLINE=2 FAKE_STALL=external-build run "${MIRRORS}"$'\n'"${CACHES}" publish ||
     fail "a stall whose builder could not be removed failed the check: $(cat "${WORK_DIR}/out")"
 said "::warning::Could not remove the space-guest-kernel builder" || fail "a failed builder removal was not reported"
 retry_on_new_builder || fail "the retry reused the builder that held the stalled build after its removal failed"
 
-FAKE_BAD_BUILDER=space-guest-kernel-retry FAKE_STALL=external-build run "${MIRRORS}"$'\n'"${CACHES}" publish ||
-    fail "a stall whose new builder did not start failed the check: $(cat "${WORK_DIR}/out")"
+# The fetch fails only with the mirror or the cache, so the retry on Docker's
+# own builder succeeds.
+FAKE_FETCH_FAILS=1 FAKE_BAD_BUILDER=space-guest-kernel-retry run "${MIRRORS}"$'\n'"${CACHES}" publish ||
+    fail "a fallback whose new builder did not start failed the check: $(cat "${WORK_DIR}/out")"
 [ "$(grep -e '--target export' "${WORK_DIR}/calls" | tail -n 1 | grep -c -e '--builder=')" = 0 ] ||
     fail "the retry did not fall back to Docker's own builder when the new one did not start"
 [ "$(calls 'cache-to')" = 0 ] || fail "Docker's own builder tried to export the cache after the fallback"
 recorded || fail "a retry on Docker's own builder was not recorded"
 
 # Docker's own builder may still hold the stalled download, so the retry on it
-# has a deadline too.
+# has a deadline too. Without it the run takes over 32 s: the first attempt's 2
+# and the retry's whole 30 s stall. The bound, below that, leaves the rest of
+# the run room on a loaded runner.
 started="${SECONDS}"
-FAKE_BAD_BUILDKIT="${BUILDKIT_MIRROR} ${BUILDKIT}" FAKE_STALL=own-builder-build \
+FAKE_BAD_BUILDKIT="${BUILDKIT_MIRROR} ${BUILDKIT}" BUILD_DEADLINE=2 FAKE_STALL=own-builder-build \
     run "${MIRRORS}"$'\n'"${CACHES}" publish && fail "a retry that stalled on Docker's own builder passed the check"
 said "::error::The cold retry on Docker's own builder overran its 2 s deadline, probably waiting on the stalled download" ||
     fail "a stalled retry on Docker's own builder was not reported: $(cat "${WORK_DIR}/out")"
-[ "$((SECONDS - started))" -lt 20 ] || fail "the retry on Docker's own builder had no deadline"
+[ "$((SECONDS - started))" -lt 30 ] || fail "the retry on Docker's own builder had no deadline"
 [ "$(calls '--target export')" = 2 ] || fail "the stalled build on Docker's own builder was not retried once"
 recorded && fail "a retry that overran recorded a pass"
 
-FAKE_STALL=external-build run "${MIRRORS}" publish ||
+BUILD_DEADLINE=2 FAKE_STALL=external-build run "${MIRRORS}" publish ||
     fail "a stalled mirror without a cache failed the check: $(cat "${WORK_DIR}/out")"
 [ "$(calls '--target export')" = 2 ] || fail "a build with only the mirror had no deadline"
 without_external_after '^build .*--target smoke' || fail "the smoke build after a mirror-only fallback used the mirror"
 
 # attempt_with <command> [<deadline>]: runs the script's attempt on the
-# command with the cache and the deadline (one second by default), in a
-# subshell, leaving its output in ${WORK_DIR}/out and the seconds it took in
-# ${WORK_DIR}/took.
+# command with the cache and the deadline (two seconds by default: the retry
+# without the cache runs within the same deadline, as on Docker's own builder),
+# in a subshell, leaving its output in ${WORK_DIR}/out and the seconds it took in
+# ${WORK_DIR}/took. The command can record each run in the file named by RAN,
+# ${WORK_DIR}/ran, to count its runs apart from its output.
 attempt_with() {
     local started="${SECONDS}" status=0
+    : >"${WORK_DIR}/ran"
     (
         # shellcheck disable=SC1090,SC1091 # the script under test
         source "${SCRIPT}"
-        attempt "${2:-1}" "--cache-from=type=registry,ref=${REPOSITORY}:toolchain-cache" bash -c "$1"
+        export RAN="${WORK_DIR}/ran"
+        attempt "${2:-2}" "--cache-from=type=registry,ref=${REPOSITORY}:toolchain-cache" bash -c "$1"
     ) >"${WORK_DIR}/out" 2>&1 || status=$?
     echo "$((SECONDS - started))" >"${WORK_DIR}/took"
     return "${status}"
@@ -368,24 +390,46 @@ attempt_with() {
 # shellcheck disable=SC2016 # expanded by the command's own shell
 CACHED_ONLY='[[ "${KERNEL_DOCKER_BUILD_OPTIONS}" != *--cache-from=* ]] ||'
 
-# A build that ignores SIGTERM is killed 10 s later, and timeout exits 137.
+# A build that ignores SIGTERM is killed 10 s after its deadline, and timeout
+# exits 137.
 attempt_with "${CACHED_ONLY} { trap '' TERM; sleep 30; }; echo built" ||
     fail "a build killed after its deadline failed: $(cat "${WORK_DIR}/out")"
 said "built" || fail "a build killed after its deadline (exit 137) was not retried"
 
 # A command that exits 137 itself well before its deadline, as smoke-boot.sh
-# does when QEMU is killed, fails as it is, without the fallback.
-attempt_with 'echo attempted; exit 137' 30 && fail "a command that exited 137 passed"
-[ "$(grep -c attempted "${WORK_DIR}/out")" = 1 ] ||
+# does when QEMU is killed, fails as it is, without the fallback, and its
+# output, an error that someone needs, reaches the log.
+# shellcheck disable=SC2016 # expanded by the command's own shell
+attempt_with 'echo attempted; echo attempted >>"${RAN}"; exit 137' 30 && fail "a command that exited 137 passed"
+[ "$(grep -c attempted "${WORK_DIR}/ran")" = 1 ] ||
     fail "a command that exited 137 before its deadline was taken for an overrun and rebuilt"
+said attempted || fail "the first attempt's output did not reach the log"
 said "::warning::The build failed or stalled" && fail "a command that exited 137 before its deadline fell back"
 
-# A docker client that outlives its shell must not hold the attempt.
+# A command that prints and exits at once, maybe before the follower has
+# started, still has its line printed.
+attempt_with 'echo the last line' 30 || fail "a command that printed a line failed: $(cat "${WORK_DIR}/out")"
+said "the last line" || fail "the line of a command that exited at once did not reach the log"
+
+# A docker client that outlives its shell must not hold the attempt: held, it
+# would take the client's whole 30 s.
 attempt_with "${CACHED_ONLY} { (trap '' TERM; exec sleep 30) & sleep 30; }; echo built" ||
     fail "a build whose client outlived it failed: $(cat "${WORK_DIR}/out")"
 said "built" || fail "a build whose client outlived it was not retried"
-[ "$(cat "${WORK_DIR}/took")" -lt 10 ] ||
+[ "$(cat "${WORK_DIR}/took")" -lt 20 ] ||
     fail "a client that outlived its build held the attempt for $(cat "${WORK_DIR}/took") s"
+
+# A follower still running at the end of its grace, 1 s here, is stopped, with
+# a warning, and the command's status stands: held, the attempt would take the
+# follower's whole 60 s.
+status=0
+PATH="${WORK_DIR}/held-tail:${PATH}" SPACE_GUEST_KERNEL_FOLLOWER_GRACE_SECONDS=1 attempt_with 'exit 3' 30 ||
+    status=$?
+[ "${status}" = 3 ] || fail "a held follower changed the command's status 3 to ${status}: $(cat "${WORK_DIR}/out")"
+said "::warning::The build log follower did not finish within 1 s of the command" ||
+    fail "a held follower was not reported: $(cat "${WORK_DIR}/out")"
+[ "$(cat "${WORK_DIR}/took")" -lt 20 ] ||
+    fail "a follower that did not finish held the attempt for $(cat "${WORK_DIR}/took") s"
 
 FAKE_EXPORT_FAILS=1 run "${MIRRORS}"$'\n'"${CACHES}" publish || fail "a failing cache export failed the check"
 said "::warning::Could not save the toolchain layers to ${REPOSITORY}:toolchain-cache" ||

@@ -29,10 +29,11 @@ How one block works (one variant, one template, ``--block-minutes`` long):
 4. Each wake-up is timed on this machine's clock, from the ECW connect request
    to the first ``true`` command returning, then (untimed) the guest pattern
    is re-hashed to prove the restore is correct.
-5. At the end of the block every worker is schedulable again. The harness
-   reads the workers' sandbox-manager ``runtime_activated`` events to record
-   where each restore landed and whether it downloaded its snapshot, then
-   deletes the block's sandboxes.
+5. Throughout the block the harness polls the workers' sandbox-manager logs
+   for ``runtime_activated`` events, so log rotation cannot drop them. At the
+   end of the block every worker is schedulable again; a final poll records
+   where each restore landed and whether it downloaded its snapshot, then the
+   block's sandboxes are deleted.
 
 Cordoning is limited to the nodes named in ``--nodes``. The harness refuses to
 start if one of them is already cordoned, records the node it cordons in
@@ -70,6 +71,10 @@ SCHEMA_VERSION = 1
 SANDBOX_ID_LABEL = "space.pplx.net/sandbox-id"
 DEFAULT_SBXMGR_SELECTOR = "app.kubernetes.io/component=sandbox-manager"
 DEFAULT_SBXMGR_CONTAINER = "sandbox-manager"
+# Each activation poll re-reads this much of the previous window, to cover
+# kubectl's whole-second --since-time and clock skew; merge_activations drops
+# the repeats.
+ACTIVATION_POLL_OVERLAP_MS = 60_000
 UUID_SEARCH = re.compile(r"[0-9a-fA-F]{8}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{12}")
 
 # The API's own restore-selection predicate (see space_smoke/adapters.py
@@ -118,6 +123,15 @@ stage1 = _load_stage1()
 
 def now_ms() -> int:
     return int(time.time() * 1000)
+
+
+def is_connect_error(exc: BaseException) -> bool:
+    """A connection refused or reset while connecting, so the request was never sent.
+
+    httpx (the API client) and httpcore (the envd command transport) both raise
+    a class named ``ConnectError``; matching by name keeps the SDK import lazy.
+    """
+    return any(c.__name__ == "ConnectError" for c in type(exc).__mro__)
 
 
 def canonical_id(value: str) -> str:
@@ -246,12 +260,25 @@ def parse_activation(line: str, node: str) -> Activation | None:
     )
 
 
+def merge_activations(seen: dict[Activation, None], new: Iterable[Activation]) -> int:
+    """Add the activations in ``new`` that ``seen`` lacks, keeping first-seen order; return how many.
+
+    Overlapping log polls return the same line more than once, and the same
+    line always parses to an equal ``Activation``.
+    """
+    added = 0
+    for activation in new:
+        if activation not in seen:
+            seen[activation] = None
+            added += 1
+    return added
+
+
 # Only `cross_node_download` samples count toward the primary metric: the
-# restore landed off the source worker and had no local copy, so it downloaded
-# its snapshot (sandbox.restore.placement with local_snapshot_present:false).
+# restore landed off the source worker and restored its snapshot from object
+# storage (a `remote_*` provenance with the storage URI present).
 CLASSIFICATIONS = (
     "cross_node_download",
-    "cross_node_local_copy",
     "cross_node_no_remote",
     "same_node",
     "outside_pool",
@@ -270,10 +297,8 @@ def classify(source_node: str | None, activation: Activation | None,
         return "same_node"
     if pool is not None and activation.node not in pool:
         return "outside_pool"
-    if activation.provenance == "remote_only":
+    if activation.provenance.startswith("remote_") and activation.storage_uri_present:
         return "cross_node_download"
-    if activation.provenance.startswith("remote_"):
-        return "cross_node_local_copy"
     return "cross_node_no_remote"
 
 
@@ -537,6 +562,8 @@ class Block:
         self.wakes: list[dict[str, Any]] = []
         self.inflight: dict[str, tuple[str, int]] = {}  # wake_id -> (sandbox_id, start_ms)
         self.start_ms = 0
+        self.activations: dict[Activation, None] = {}
+        self.activations_since_ms = 0
         self.counters: dict[str, int] = {}
 
     def bump(self, key: str, by: int = 1) -> None:
@@ -706,6 +733,19 @@ class XnodeBenchmark:
 
     # -- Block phases
 
+    def retry_connect(self, block: Block, call: Callable[[], Any], attempts: int = 3) -> Any:
+        """Retry ``call`` on a connection error with a short backoff; anything else raises at once."""
+        for attempt in range(1, attempts):
+            try:
+                return call()
+            except Exception as exc:
+                if not is_connect_error(exc):
+                    raise
+                block.bump("connect_retries")
+                self.log(f"WARNING: connection error, retry {attempt}/{attempts - 1}: {exc}")
+                self.sleep(attempt)
+        return call()
+
     def create_sandboxes(self, block: Block, load_count: int, bystander_count: int, seed: int) -> list[Sbx]:
         a = self.args
         created: list[Sbx] = []
@@ -715,7 +755,7 @@ class XnodeBenchmark:
 
         def create(role: str, profile: str) -> None:
             try:
-                handle = self.ecw.create(block.template, metadata)
+                handle = self.retry_connect(block, lambda: self.ecw.create(block.template, metadata))
             except Exception as exc:
                 block.bump("create_failures")
                 self.log(f"WARNING: create failed: {exc}")
@@ -727,9 +767,17 @@ class XnodeBenchmark:
             with self.emit_lock, (self.output_dir / f"sandboxes-block-{block.index}.txt").open("a") as ids:
                 ids.write(sbx.sandbox_id + "\n")
             if role == "load":
-                out = self.ecw.run(handle, guest_command(stage1.GUEST_SETUP, a.pattern_mem_mb, a.pattern_file_mb,
-                                                         a.anon_check_mb, stage1.GUEST_ANON_HOLDER),
-                                   timeout=a.guest_timeout_s)
+                setup = guest_command(stage1.GUEST_SETUP, a.pattern_mem_mb, a.pattern_file_mb, a.anon_check_mb,
+                                      stage1.GUEST_ANON_HOLDER)
+                try:
+                    out = self.retry_connect(block, lambda: self.ecw.run(handle, setup, timeout=a.guest_timeout_s))
+                except Exception as exc:
+                    # One sandbox's setup failing must not end the run; block cleanup
+                    # deletes it, as for a failed create.
+                    block.bump("setup_failures")
+                    sbx.state = "failed"
+                    self.log(f"WARNING: setup failed: {exc}")
+                    return
                 kv = stage1.parse_kv(out.stdout)
                 if out.exit_code != 0 or "mem_sha" not in kv:
                     block.bump("setup_failures")
@@ -971,9 +1019,31 @@ class XnodeBenchmark:
             except Exception as exc:
                 self.log(f"WARNING: wake task failed: {exc}")
 
+    def collect_activations(self, block: Block) -> None:
+        """Merge the activations logged since the last successful poll into ``block``."""
+        polled_ms = now_ms()
+        with block.lock:
+            since_ms = block.activations_since_ms
+        lines = self.kube.sbxmgr_log_lines(self.nodes, since_ms)
+        parsed = [act for node, line in lines if (act := parse_activation(line, node)) is not None]
+        with block.lock:
+            merge_activations(block.activations, parsed)
+            block.activations_since_ms = max(block.activations_since_ms, polled_ms - ACTIVATION_POLL_OVERLAP_MS)
+
+    def activation_loop(self, block: Block) -> None:
+        while not block.stop.wait(self.args.activation_interval_s):
+            try:
+                self.collect_activations(block)
+            except KubeError as exc:
+                self.log(f"WARNING: activation poll failed: {exc}")
+
     def classify_block(self, block: Block) -> dict[str, int]:
-        lines = self.kube.sbxmgr_log_lines(self.nodes, block.start_ms - 60_000)
-        activations = [act for node, line in lines if (act := parse_activation(line, node)) is not None]
+        try:
+            self.collect_activations(block)
+        except KubeError as exc:
+            self.log(f"WARNING: final activation poll failed: {exc}")
+        with block.lock:
+            activations = list(block.activations)
         with (self.output_dir / f"activations-block-{block.index}.jsonl").open("w") as f:
             for act in activations:
                 f.write(json.dumps(dataclasses.asdict(act), sort_keys=True) + "\n")
@@ -1027,7 +1097,9 @@ class XnodeBenchmark:
             if outside:
                 block.bump("sandboxes_outside_pool", outside)
             block.start_ms = now_ms()
+            block.activations_since_ms = block.start_ms - ACTIVATION_POLL_OVERLAP_MS
             threading.Thread(target=self.placement_loop, args=(block,), daemon=True).start()
+            threading.Thread(target=self.activation_loop, args=(block,), daemon=True).start()
             for s in list(block.sandboxes.values()):
                 if s.role == "bystander" and s.state == "running":
                     self.pool.submit(self.probe_loop, block, s)
@@ -1041,11 +1113,7 @@ class XnodeBenchmark:
             failed = self.guard.release_all()
             if failed:
                 self.log(f"ERROR: could not uncordon {failed}; run with --repair")
-        try:
-            counts = self.classify_block(block)
-        except KubeError as exc:
-            self.log(f"WARNING: could not read restore placement: {exc}")
-            counts = {"unclassified": len(block.wakes)}
+        counts = self.classify_block(block)
         self.emit({"kind": "block", "block": index, "variant": label, "template": block.template, "load": a.load,
                    "rate_per_min": a.rate if a.load == "loaded" else None,
                    "quiet_interval_s": a.quiet_interval_s if a.load == "quiet" else None,
@@ -1130,6 +1198,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="Optional API database URL; when set, also require the API's restore-portability predicate.")
     p.add_argument("--bind-timeout-s", type=float, default=60)
     p.add_argument("--placement-interval-s", type=float, default=5)
+    p.add_argument("--activation-interval-s", type=float, default=60,
+                   help="How often to poll sandbox-manager logs for activations; keep it well under log rotation.")
     p.add_argument("--profiles", default=",".join(stage1.PROFILES))
     p.add_argument("--seed", type=int, default=1)
     p.add_argument("--pattern-mem-mb", type=int, default=256)

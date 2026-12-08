@@ -1,0 +1,554 @@
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use pplx_space_node_api_client::proto::{
+    FacetDirection, FacetQueueItem, FacetRef as ProtoFacetRef, FacetSyncOverride,
+    NetworkPolicyTargetRef, ReconcileFacet as ProtoReconcileFacet, facet_ref,
+    network_policy_target_ref,
+};
+use pplx_space_node_ctl_store::database::{self, Connection, SharedConnection, Transaction};
+use pplx_space_node_ctl_store::{dirty_facets, facet_sync_overrides};
+pub use pplx_space_state_reconciliation::{
+    FACET_NETWORK_POLICY, FACET_NODE_STATUS, FACET_RUNTIME_PROVISIONING,
+    FACET_SANDBOX_DESIRED_STATE, FACET_SANDBOX_INVENTORY, FACET_TEMPLATE_BASE_SNAPSHOT_POLICY,
+    FACET_TEMPLATE_DESIRED_STATE, FACET_TEMPLATE_INVENTORY, NetworkPolicyTarget, ReconcileFacet,
+};
+
+pub const ELEMENT_ALL: &str = "";
+pub const DIRECTION_INBOUND: &str = "inbound";
+pub const DIRECTION_OUTBOUND: &str = "outbound";
+const CLAIM_STALE_AFTER_SECS: i64 = 120;
+const MAX_ATTEMPTS: i64 = 16;
+const MAX_RETRY_DELAY_SECS: i64 = 300;
+static CLAIM_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub struct FacetRef {
+    pub facet: String,
+    pub element: Option<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct DirtyFacetBatch {
+    claim_token: String,
+    facets: BTreeMap<String, Option<BTreeMap<String, i64>>>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SyncDirection {
+    Inbound,
+    Outbound,
+}
+
+impl SyncDirection {
+    pub fn as_db(self) -> &'static str {
+        match self {
+            Self::Inbound => DIRECTION_INBOUND,
+            Self::Outbound => DIRECTION_OUTBOUND,
+        }
+    }
+}
+
+impl TryFrom<FacetDirection> for SyncDirection {
+    type Error = &'static str;
+
+    fn try_from(value: FacetDirection) -> Result<Self, Self::Error> {
+        match value {
+            FacetDirection::Inbound => Ok(Self::Inbound),
+            FacetDirection::Outbound => Ok(Self::Outbound),
+            FacetDirection::Unspecified => Err("direction must be inbound or outbound"),
+        }
+    }
+}
+
+impl From<SyncDirection> for FacetDirection {
+    fn from(value: SyncDirection) -> Self {
+        match value {
+            SyncDirection::Inbound => Self::Inbound,
+            SyncDirection::Outbound => Self::Outbound,
+        }
+    }
+}
+
+impl FacetRef {
+    pub fn new(facet: impl Into<String>, element: Option<impl Into<String>>) -> Self {
+        Self {
+            facet: facet.into(),
+            element: element.map(Into::into),
+        }
+    }
+
+    pub fn from_proto(value: ProtoFacetRef) -> Result<Self, String> {
+        let facet = proto_facet_name(
+            ProtoReconcileFacet::try_from(value.facet).unwrap_or(ProtoReconcileFacet::Unspecified),
+        )?;
+        let element = proto_facet_element(facet, value.element)?;
+        Ok(Self {
+            facet: facet.to_string(),
+            element,
+        })
+    }
+
+    pub fn to_proto(&self) -> Result<ProtoFacetRef, String> {
+        let facet = ReconcileFacet::parse(&self.facet)
+            .ok_or_else(|| format!("unknown facet {:?}", self.facet))?;
+        Ok(ProtoFacetRef {
+            facet: proto_facet(facet) as i32,
+            element: self
+                .element
+                .as_deref()
+                .map(|element| element_to_proto(facet, element))
+                .transpose()?,
+        })
+    }
+}
+
+fn proto_facet(value: ReconcileFacet) -> ProtoReconcileFacet {
+    match value {
+        ReconcileFacet::NetworkPolicy => ProtoReconcileFacet::NetworkPolicy,
+        ReconcileFacet::SandboxInventory => ProtoReconcileFacet::SandboxInventory,
+        ReconcileFacet::TemplateInventory => ProtoReconcileFacet::TemplateInventory,
+        ReconcileFacet::TemplateBaseSnapshotPolicy => {
+            ProtoReconcileFacet::TemplateBaseSnapshotPolicy
+        }
+        ReconcileFacet::SandboxDesiredState => ProtoReconcileFacet::SandboxDesiredState,
+        ReconcileFacet::TemplateDesiredState => ProtoReconcileFacet::TemplateDesiredState,
+        ReconcileFacet::NodeStatus => ProtoReconcileFacet::NodeStatus,
+        ReconcileFacet::RuntimeProvisioning => ProtoReconcileFacet::RuntimeProvisioning,
+    }
+}
+
+fn proto_facet_name(value: ProtoReconcileFacet) -> Result<&'static str, String> {
+    match value {
+        ProtoReconcileFacet::NetworkPolicy => Ok(FACET_NETWORK_POLICY),
+        ProtoReconcileFacet::SandboxInventory => Ok(FACET_SANDBOX_INVENTORY),
+        ProtoReconcileFacet::TemplateInventory => Ok(FACET_TEMPLATE_INVENTORY),
+        ProtoReconcileFacet::TemplateBaseSnapshotPolicy => Ok(FACET_TEMPLATE_BASE_SNAPSHOT_POLICY),
+        ProtoReconcileFacet::SandboxDesiredState => Ok(FACET_SANDBOX_DESIRED_STATE),
+        ProtoReconcileFacet::TemplateDesiredState => Ok(FACET_TEMPLATE_DESIRED_STATE),
+        ProtoReconcileFacet::NodeStatus => Ok(FACET_NODE_STATUS),
+        ProtoReconcileFacet::RuntimeProvisioning => Ok(FACET_RUNTIME_PROVISIONING),
+        ProtoReconcileFacet::Unspecified => Err("facet must be specified".to_string()),
+    }
+}
+
+fn proto_facet_element(
+    facet: &str,
+    element: Option<facet_ref::Element>,
+) -> Result<Option<String>, String> {
+    match (facet, element) {
+        (_, None) => Ok(None),
+        (FACET_NETWORK_POLICY, Some(facet_ref::Element::NetworkPolicyTarget(target))) => {
+            network_policy_target_from_proto(target).map(Some)
+        }
+        (
+            FACET_SANDBOX_INVENTORY | FACET_SANDBOX_DESIRED_STATE,
+            Some(facet_ref::Element::SandboxId(sandbox_id)),
+        ) => Ok(Some(sandbox_id)),
+        (
+            FACET_TEMPLATE_INVENTORY
+            | FACET_TEMPLATE_BASE_SNAPSHOT_POLICY
+            | FACET_TEMPLATE_DESIRED_STATE,
+            Some(facet_ref::Element::Template(template)),
+        ) => Ok(Some(template)),
+        (FACET_NODE_STATUS | FACET_RUNTIME_PROVISIONING, Some(_)) => {
+            Err("whole-node facet does not accept an element".into())
+        }
+        (facet, Some(_)) => Err(format!("element type does not match facet {facet:?}")),
+    }
+}
+
+fn network_policy_target_from_proto(target: NetworkPolicyTargetRef) -> Result<String, String> {
+    match target.target {
+        Some(network_policy_target_ref::Target::Template(template)) => {
+            let template = pplx_space_template_model::TemplateName::parse(template)
+                .map_err(|error| error.to_string())?;
+            Ok(NetworkPolicyTarget::template(template).as_element_string())
+        }
+        Some(network_policy_target_ref::Target::SandboxId(sandbox_id)) => {
+            let sandbox_id = sandbox_id
+                .parse::<pplx_space_sandbox_model::SandboxId>()
+                .map_err(|error| error.to_string())?;
+            Ok(NetworkPolicyTarget::sandbox(sandbox_id).as_element_string())
+        }
+        None => Err("network policy target is required".to_string()),
+    }
+}
+
+fn element_to_proto(facet: ReconcileFacet, element: &str) -> Result<facet_ref::Element, String> {
+    match facet {
+        ReconcileFacet::NetworkPolicy => {
+            let target = element
+                .parse::<NetworkPolicyTarget>()
+                .map_err(|error| error.to_string())?;
+            let target = match target {
+                NetworkPolicyTarget::Template(template) => NetworkPolicyTargetRef {
+                    target: Some(network_policy_target_ref::Target::Template(
+                        template.to_string(),
+                    )),
+                },
+                NetworkPolicyTarget::Sandbox(sandbox_id) => NetworkPolicyTargetRef {
+                    target: Some(network_policy_target_ref::Target::SandboxId(
+                        sandbox_id.to_string(),
+                    )),
+                },
+            };
+            Ok(facet_ref::Element::NetworkPolicyTarget(target))
+        }
+        ReconcileFacet::SandboxInventory | ReconcileFacet::SandboxDesiredState => {
+            Ok(facet_ref::Element::SandboxId(element.to_string()))
+        }
+        ReconcileFacet::TemplateInventory
+        | ReconcileFacet::TemplateBaseSnapshotPolicy
+        | ReconcileFacet::TemplateDesiredState => {
+            Ok(facet_ref::Element::Template(element.to_string()))
+        }
+        ReconcileFacet::NodeStatus | ReconcileFacet::RuntimeProvisioning => {
+            Err("whole-node facet does not accept an element".into())
+        }
+    }
+}
+
+impl DirtyFacetBatch {
+    fn claimed(claim_token: String) -> Self {
+        Self {
+            claim_token,
+            facets: BTreeMap::new(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.facets.is_empty()
+    }
+
+    pub fn empty_with_claim(&self) -> Self {
+        Self {
+            claim_token: self.claim_token.clone(),
+            facets: BTreeMap::new(),
+        }
+    }
+
+    pub fn copy_scope_from(&mut self, source: &Self, facet: &str) {
+        if let Some(elements) = source.facets.get(facet) {
+            self.facets.insert(facet.to_string(), elements.clone());
+        }
+    }
+
+    pub fn facets(&self) -> impl Iterator<Item = (&str, Option<Vec<String>>)> + '_ {
+        self.facets.iter().map(|(facet, elements)| {
+            let scope = elements.as_ref().and_then(|values| {
+                if values.contains_key(ELEMENT_ALL) {
+                    None
+                } else {
+                    Some(values.keys().cloned().collect::<Vec<_>>())
+                }
+            });
+            (facet.as_str(), scope)
+        })
+    }
+
+    pub fn push_ref(&mut self, reference: FacetRef) {
+        match reference.element {
+            Some(element) => self.insert(reference.facet, Some(element)),
+            None => self.insert(reference.facet, None),
+        }
+    }
+
+    fn insert(&mut self, facet: String, element: Option<String>) {
+        self.insert_generation(facet, element, 0);
+    }
+
+    fn insert_generation(&mut self, facet: String, element: Option<String>, generation: i64) {
+        match element {
+            Some(element) => {
+                if let Some(Some(elements)) = self.facets.get_mut(&facet) {
+                    elements.insert(element, generation);
+                } else {
+                    self.facets.entry(facet).or_insert_with(|| {
+                        let mut elements = BTreeMap::new();
+                        elements.insert(element, generation);
+                        Some(elements)
+                    });
+                }
+            }
+            None => {
+                if let Some(Some(elements)) = self.facets.get_mut(&facet) {
+                    elements.insert(ELEMENT_ALL.to_string(), generation);
+                } else {
+                    self.facets.entry(facet).or_insert_with(|| {
+                        let mut elements = BTreeMap::new();
+                        elements.insert(ELEMENT_ALL.to_string(), generation);
+                        Some(elements)
+                    });
+                }
+            }
+        }
+    }
+}
+
+pub fn mark_refs(conn: &Connection, refs: &[FacetRef]) -> database::Result<()> {
+    let now = crate::now_secs();
+    let tx = Transaction::deferred(conn)?;
+    for reference in refs {
+        let element = reference.element.as_deref().unwrap_or(ELEMENT_ALL);
+        if element == ELEMENT_ALL {
+            dirty_facets::delete_element_rows(&tx, &reference.facet)?;
+        } else {
+            let whole_facet_dirty = dirty_facets::whole_facet_dirty(&tx, &reference.facet)?;
+            if whole_facet_dirty.is_some_and(|dirty| dirty != 0) {
+                continue;
+            }
+        }
+        dirty_facets::mark_dirty(&tx, &reference.facet, element, now)?;
+    }
+    tx.commit()
+}
+
+pub fn read(db: &SharedConnection) -> database::Result<DirtyFacetBatch> {
+    let now = crate::now_secs();
+    let claim_token = next_claim_token(now);
+    let db = db
+        .lock()
+        .map_err(|_poisoned| database::Error::invalid_query())?;
+    dirty_facets::claim_due(
+        &db,
+        &claim_token,
+        now,
+        now.saturating_sub(CLAIM_STALE_AFTER_SECS),
+    )?;
+    let rows = dirty_facets::claimed(&db, &claim_token)?;
+    let mut batch = DirtyFacetBatch::claimed(claim_token);
+    for row in rows {
+        let dirty_facets::ClaimedDirtyFacetRow {
+            facet,
+            element,
+            dirty_generation: generation,
+        } = row;
+        batch.insert_generation(
+            facet,
+            if element.is_empty() {
+                None
+            } else {
+                Some(element)
+            },
+            generation,
+        );
+    }
+    Ok(batch)
+}
+
+pub fn clear(db: &SharedConnection, batch: &DirtyFacetBatch) -> database::Result<()> {
+    let db = db
+        .lock()
+        .map_err(|_poisoned| database::Error::invalid_query())?;
+    let tx = Transaction::deferred(&db)?;
+    for (facet, elements) in &batch.facets {
+        if let Some(elements) = elements {
+            for (element, generation) in elements {
+                dirty_facets::delete_synced(&tx, facet, element, *generation, &batch.claim_token)?;
+                dirty_facets::release_claim(&tx, facet, element, &batch.claim_token)?;
+            }
+        }
+    }
+    tx.commit()
+}
+
+pub fn mark_error(
+    db: &SharedConnection,
+    batch: &DirtyFacetBatch,
+    error: &str,
+) -> database::Result<()> {
+    let now = crate::now_secs();
+    let db = db
+        .lock()
+        .map_err(|_poisoned| database::Error::invalid_query())?;
+    let tx = Transaction::deferred(&db)?;
+    for (facet, elements) in &batch.facets {
+        if let Some(elements) = elements {
+            for (element, generation) in elements {
+                mark_error_row(
+                    &tx,
+                    facet,
+                    element,
+                    *generation,
+                    &batch.claim_token,
+                    error,
+                    now,
+                )?;
+            }
+        }
+    }
+    tx.commit()
+}
+
+fn mark_error_row(
+    tx: &Transaction<'_>,
+    facet: &str,
+    element: &str,
+    generation: i64,
+    claim_token: &str,
+    error: &str,
+    now: i64,
+) -> database::Result<()> {
+    let attempts_before_failure = current_attempts(tx, facet, element)?;
+    let attempts_after_failure = attempts_before_failure.saturating_add(1);
+    let attempt = dirty_facets::FailedAttempt {
+        facet,
+        element,
+        dirty_generation: generation,
+        claim_token,
+        error,
+        failed_at: now,
+    };
+    if attempts_after_failure >= MAX_ATTEMPTS {
+        if dirty_facets::dead_letter_failed_attempt(tx, &attempt)? {
+            pplx_space_reconcile_metrics::queue_dead_letter(facet);
+        } else {
+            release_refreshed_claim(tx, facet, element, claim_token, now)?;
+        }
+        return Ok(());
+    }
+
+    let recorded = dirty_facets::back_off_failed_attempt(
+        tx,
+        &attempt,
+        next_attempt_at(now, attempts_before_failure),
+    )?;
+    if !recorded {
+        release_refreshed_claim(tx, facet, element, claim_token, now)?;
+    }
+    Ok(())
+}
+
+fn release_refreshed_claim(
+    tx: &Transaction<'_>,
+    facet: &str,
+    element: &str,
+    claim_token: &str,
+    now: i64,
+) -> database::Result<()> {
+    dirty_facets::release_claim_due_now(tx, facet, element, claim_token, now)?;
+    Ok(())
+}
+
+pub fn set_disabled(
+    db: &SharedConnection,
+    facet: &str,
+    direction: SyncDirection,
+    disabled_until: Option<i64>,
+    reason: &str,
+) -> database::Result<()> {
+    let now = crate::now_secs();
+    let db = db
+        .lock()
+        .map_err(|_poisoned| database::Error::invalid_query())?;
+    facet_sync_overrides::upsert(&db, facet, direction.as_db(), disabled_until, reason, now)
+}
+
+pub fn clear_disabled(
+    db: &SharedConnection,
+    facet: &str,
+    direction: SyncDirection,
+) -> database::Result<()> {
+    let db = db
+        .lock()
+        .map_err(|_poisoned| database::Error::invalid_query())?;
+    facet_sync_overrides::delete(&db, facet, direction.as_db())
+}
+
+pub fn is_disabled(
+    db: &SharedConnection,
+    facet: &str,
+    direction: SyncDirection,
+) -> database::Result<bool> {
+    let now = crate::now_secs();
+    let db = db
+        .lock()
+        .map_err(|_poisoned| database::Error::invalid_query())?;
+    let row = facet_sync_overrides::disabled_until(&db, facet, direction.as_db())?;
+    Ok(match row {
+        Some(Some(disabled_until)) => disabled_until > now,
+        Some(None) => true,
+        None => false,
+    })
+}
+
+pub fn list_overrides(db: &SharedConnection) -> database::Result<Vec<FacetSyncOverride>> {
+    let now = crate::now_secs();
+    let db = db
+        .lock()
+        .map_err(|_poisoned| database::Error::invalid_query())?;
+    let rows = facet_sync_overrides::active(&db, now)?;
+    Ok(rows
+        .into_iter()
+        .map(|row| {
+            let direction = match row.direction.as_str() {
+                DIRECTION_INBOUND => FacetDirection::Inbound,
+                DIRECTION_OUTBOUND => FacetDirection::Outbound,
+                _ => FacetDirection::Unspecified,
+            };
+            FacetSyncOverride {
+                facet: row.facet,
+                direction: direction.into(),
+                disabled_until_unix_secs: row
+                    .disabled_until
+                    .filter(|value| *value > now)
+                    .and_then(|value| u64::try_from(value).ok()),
+                reason: row.reason,
+                updated_at_unix_secs: i64_to_u64(row.updated_at),
+            }
+        })
+        .collect())
+}
+
+pub fn list_queue(
+    db: &SharedConnection,
+    facet_filter: Option<&str>,
+) -> database::Result<Vec<FacetQueueItem>> {
+    let db = db
+        .lock()
+        .map_err(|_poisoned| database::Error::invalid_query())?;
+    let rows = if let Some(facet) = facet_filter {
+        dirty_facets::facet_queue(&db, facet)?
+    } else {
+        dirty_facets::queue(&db)?
+    };
+    Ok(rows.into_iter().map(queue_item_from_row).collect())
+}
+
+fn queue_item_from_row(row: dirty_facets::DirtyFacetQueueRow) -> FacetQueueItem {
+    FacetQueueItem {
+        facet: row.facet,
+        element: if row.element.is_empty() {
+            None
+        } else {
+            Some(row.element)
+        },
+        attempts: i64_to_u64(row.attempts),
+        last_error: row.last_error,
+        updated_at_unix_secs: i64_to_u64(row.updated_at),
+        last_attempt_at_unix_secs: i64_to_u64(row.last_attempt_at),
+    }
+}
+
+fn next_claim_token(now: i64) -> String {
+    let seq = CLAIM_COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("{}-{now}-{seq}", std::process::id())
+}
+
+fn current_attempts(db: &Connection, facet: &str, element: &str) -> database::Result<i64> {
+    dirty_facets::attempts(db, facet, element).map(|value| value.unwrap_or(0))
+}
+
+fn next_attempt_at(now: i64, attempts_before_failure: i64) -> i64 {
+    let attempts = attempts_before_failure.saturating_add(1).clamp(1, 16);
+    let delay = (1_i64 << (attempts - 1)).min(MAX_RETRY_DELAY_SECS);
+    now.saturating_add(delay)
+}
+
+fn i64_to_u64(value: i64) -> u64 {
+    u64::try_from(value).unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests;

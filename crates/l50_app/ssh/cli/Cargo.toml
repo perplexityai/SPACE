@@ -1,0 +1,27 @@
+[package]
+name = "pplx-space-ssh-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "space-ssh"
+path = "src/main.rs"
+
+[dependencies]
+pplx-space-net-common = { workspace = true }
+clap = { workspace = true, features = ["derive"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+
+# internal
+pplx-space-common-cli = { workspace = true }
+pplx-space-sandbox-model = { workspace = true }
+pplx-space-execution-spec = { workspace = true }
+pplx-space-guest-process = { workspace = true }
+pplx-space-sbx-mgr-client = { workspace = true }

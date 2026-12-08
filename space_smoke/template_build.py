@@ -12,9 +12,10 @@ The scenario verifies three cross-service contracts:
    submit, the file upload); status polls are routed to the builder that
    accepted the job — `find_builder_node(job_id)` then
    `builder_client_for_node`, which resolves the accepting builder's own
-   node-api directly (`controllers/template.rs`,
-   `substrate/kubernetes/adapter/substrate_adapter.rs`). The scenario submits
-   with the Service pinned to one builder, then, once the API has recorded
+   node-api directly (`crates/l40_api/template/builds/src/lib.rs`,
+   `crates/l40_api/substrate/kubernetes/src/adapter/substrate_adapter.rs`).
+   The scenario submits with the Service pinned to one builder, then, once
+   the API has recorded
    the accepting builder on the build's `template_build_jobs` row and that
    builder has committed the prepared rootfs, moves the Service to the *other*
    builder for the rest of the build. A build that still completes
@@ -62,7 +63,7 @@ from space_smoke.capabilities import (
 from space_smoke.runtime import BackgroundWork, Compensation, ResourceScope, background
 
 if TYPE_CHECKING:
-    from space_smoke.fixtures import KindEcw
+    from space_smoke.fixtures import KindAdmin
 
 # Pinned to the tag's linux/amd64 image manifest, the platform of the x86_64
 # Kind builders, so a rebuild of the tag cannot change an unchanged run. The
@@ -308,7 +309,7 @@ class TemplateBuildAssertions:
 
     def __init__(
         self,
-        fixture: KindEcw,
+        fixture: KindAdmin,
         control: TemplateBuildControl,
         builder: TemplateBuilder,
         scope: ResourceScope,

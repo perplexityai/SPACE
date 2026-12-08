@@ -47,6 +47,12 @@ class ColdCreatePod:
     rejected_markers: tuple[str, ...]
 
 
+class NetworkPolicyObserver(Protocol):
+    def network_policy_state(self, sandbox_id: str) -> Mapping[str, str]:
+        """Read the resident gateway's installed policy through its node CLI."""
+        ...
+
+
 class ColdCreateObserver(Protocol):
     def cold_create_pod(self, sandbox_id: str) -> ColdCreatePod: ...
 
@@ -90,6 +96,10 @@ class EcwSandboxDeleteRetryable(RuntimeError):
 
 class EcwSandboxBusy(EcwSandboxDeleteRetryable):
     """A sandbox delete conflicts with an in-flight lifecycle transition."""
+
+
+class EcwSandboxReconcileUnmatched(RuntimeError):
+    """Run-metadata reconciliation found no sandbox matching an uncertain create."""
 
 
 class EcwSandboxState(StrEnum):
@@ -208,6 +218,51 @@ class StoppableLifecycleSandbox(CommandSandbox, Protocol):
     def stop(self) -> None: ...
 
     def start(self) -> None: ...
+
+
+class OperationLifecycleSandbox(CommandSandbox, Protocol):
+    """Command sandbox whose lifecycle calls are recorded operations a caller can follow."""
+
+    def request_lifecycle(self, verb: str) -> str:
+        """Ask for `verb` (`wake`, `resume`, ...) without waiting; the operation's id."""
+        ...
+
+    def operation(self, operation_id: str) -> dict[str, object]:
+        """The operation as `GET /v1/operations/{id}` answers it."""
+        ...
+
+    def state(self) -> str:
+        """The sandbox's state as the public API reports it."""
+        ...
+
+
+@dataclass(frozen=True)
+class CallAnswer:
+    """One HTTP answer, as a caller that judges it itself reads it: the
+    status, its `Retry-After` header and its JSON body (`{}` when it had
+    none or wasn't JSON)."""
+
+    status: int
+    retry_after: str | None
+    body: dict[str, Any]
+
+
+class RawCallSandbox(OperationLifecycleSandbox, Protocol):
+    """Command sandbox whose calls a scenario can make without the client's
+    own handling, to judge a refusal's status and `Retry-After` itself."""
+
+    def lifecycle_answer(self, verb: str) -> CallAnswer:
+        """`POST /v1/sandboxes/{id}:<verb>`, answered as it came."""
+        ...
+
+    def command_answer(self, command: str) -> CallAnswer:
+        """`POST /v1/sandboxes/{id}/commands` for `sh -c command`, answered
+        as it came; the command's output is not attached."""
+        ...
+
+    def stats_answer(self) -> CallAnswer:
+        """`GET /v1/sandboxes/{id}/stats`, answered as it came."""
+        ...
 
 
 class ProcessHandle(Protocol):
@@ -333,6 +388,15 @@ class EcwFilesystem(Protocol):
         user: str | None = None,
         request_timeout: float = 60,
     ) -> None: ...
+
+    def write_files(
+        self,
+        files: Sequence[tuple[str, bytes]],
+        *,
+        request_timeout: float = 60,
+    ) -> None:
+        """Write every `(path, data)` pair in one multipart `POST /files`."""
+        ...
 
     def read(
         self,
@@ -472,12 +536,41 @@ class LimiterProbeOutcome:
     finished_at: float
 
 
+@dataclass(frozen=True)
+class SandboxNodeSlots:
+    """One sandbox-pool node's advertised network slots and bound sandbox pods.
+
+    `capacity` reads `status.capacity["space.pplx.net/network-slots"]` and
+    `allocatable` reads `status.allocatable["space.pplx.net/network-slots"]`
+    without falling back to `capacity`. `used` counts non-terminating sandbox
+    pods bound to the node; `terminating` counts deleting ones whose slot
+    request kube-scheduler still charges until the pod is gone.
+    """
+
+    capacity: int
+    allocatable: int
+    used: int
+    terminating: int
+
+
+@dataclass(frozen=True)
+class OccupiedNetworkSlot:
+    """One worker `network_slots` row that would block shrinking `max_slots` below it."""
+
+    slot_id: int
+    state: str
+    health: str
+    sandbox_id: str | None
+    owned: bool
+
+
 class RateLimitProbe(Protocol):
     """Raw ECW control-plane requests for one client id, plus their cleanup.
 
     The limiter scenario judges statuses and headers the SDK hides, so it
-    goes to the route directly; every create it admits carries the metadata
-    `kill_matching` later deletes by.
+    goes to the route directly; admitted creates are deleted by id through
+    `kill_sandbox`, and every create carries run metadata so an unanswered one
+    can still be reconciled by `kill_matching`.
     """
 
     def race_ecw_request(
@@ -489,13 +582,34 @@ class RateLimitProbe(Protocol):
         client_id: str,
         timeout: float,
         gate: Callable[[], None] | None = None,
+        api_url: str | None = None,
     ) -> LimiterProbeOutcome: ...
 
-    def kill_matching(self, metadata: Mapping[str, str]) -> None: ...
+    def kill_matching(
+        self,
+        metadata: Mapping[str, str],
+        *,
+        scan_whole_window: bool = False,
+        deadline: float | None = None,
+    ) -> None:
+        """Kill the run's matching sandboxes; `scan_whole_window` keeps polling
+        after a match, for several creates of unknown outcome. `deadline` (a
+        `time.monotonic()` value) bounds every list and DELETE by the time
+        left and stops at the first match, so it can't be combined with
+        `scan_whole_window`."""
+        ...
 
     def kill_sandbox(self, sandbox_id: str) -> None:
         """ECW kill of one bare sandbox uuid, not-found counting as done."""
         ...
+
+    def list_pages(
+        self,
+        metadata: Mapping[str, str],
+        *,
+        limit: int,
+        max_pages: int,
+    ) -> EcwSandboxPages: ...
 
 
 class RateLimiterControl(Protocol):
@@ -512,11 +626,103 @@ class RateLimiterControl(Protocol):
 
     def public_api_env(self, keys: Sequence[str]) -> dict[str, str | None]: ...
 
+    def public_api_has_env_from(self) -> bool:
+        """Whether the public API container takes env from `envFrom` sources."""
+        ...
+
     def set_public_api_env(self, overrides: Mapping[str, str]) -> None: ...
 
-    def restore_public_api_env(self, standing: Mapping[str, str | None]) -> None: ...
+    def restore_public_api_env(
+        self,
+        standing: Mapping[str, str | None],
+        *,
+        rollout_timeout: float = 240,
+        shared_deadline: bool = False,
+    ) -> None: ...
 
     def wait_public_api_ready(self, *, timeout: float) -> None: ...
+
+    def activation_attribution_available(self) -> bool:
+        """Whether the sandbox row can hold an activating client at all.
+
+        A cross-check for the attribution phase, never its probe: the column
+        ships as a migration, and migrations land ahead of the code that
+        writes them, so its presence says nothing about whether a writer
+        exists. The phase runs unconditionally; this read turns a missing
+        column into a precondition failure instead of an attribution red.
+        """
+        ...
+
+    def sandbox_activating_client(self, sandbox_id: str) -> str | None:
+        """The activating client recorded on the sandbox row, empty when unset
+        and `None` when there's no row."""
+        ...
+
+    def sandbox_lifecycle(self, sandbox_id: str) -> str | None:
+        """The lifecycle stored on the sandbox row, `None` when there's no row."""
+        ...
+
+    def sandbox_pod_client_ids(self, sandbox_id: str) -> list[str]:
+        """The activating-client label of each of the sandbox's live pods (as the
+        live cap counts them), empty when a pod carries none."""
+        ...
+
+    def sandbox_live_pod_phases(self, sandbox_id: str) -> list[str]:
+        """The phase of each of the sandbox's live pods, as the live cap
+        counts them: terminal, deleting and stopped-materialization pods are
+        dropped, so a prior generation's pod can't speak for this one."""
+        ...
+
+    def live_client_sandboxes(self, client_id: str) -> list[str]:
+        """The client's live sandboxes, counted the way the live cap counts them."""
+        ...
+
+    def sandbox_node_slots(self) -> dict[str, SandboxNodeSlots]:
+        """Per sandbox-pool node: advertised and allocatable network slots and bound sandbox pods."""
+        ...
+
+    def acquire_worker_network_slots_mutation(self) -> Callable[[], None]: ...
+
+    def worker_network_pool_max_slots_env(self) -> str | None:
+        """The standing `SPACE_NODEMGR_NETWORK_POOL_MAX_SLOTS` literal on worker `node-manager`."""
+        ...
+
+    def set_worker_network_pool_max_slots_env(
+        self,
+        value: str | None,
+        *,
+        record: tuple[str | None, Mapping[str, int]] | None = None,
+        rollout_timeout: float = 300,
+        shared_deadline: bool = False,
+    ) -> None:
+        """Set or unset worker `SPACE_NODEMGR_NETWORK_POOL_MAX_SLOTS` under the held Leases."""
+        ...
+
+    def restore_worker_network_pool_max_slots_env(
+        self,
+        standing_env: str | None,
+        standing_capacities: Mapping[str, int],
+        *,
+        rollout_timeout: float = 300,
+        settle_timeout: float = 120,
+        shared_deadline: bool = False,
+    ) -> None:
+        """Restore `SPACE_NODEMGR_NETWORK_POOL_MAX_SLOTS`, await standing node capacities, and clear record."""
+        ...
+
+    def publish_node_ctl_facet(self, node_name: str, facet: str) -> str | None:
+        """Have node-ctl on `node_name` publish an outbound facet now; None on success."""
+        ...
+
+    def occupied_worker_network_slots_at_or_above(
+        self, min_slot_id: int
+    ) -> dict[str, tuple[OccupiedNetworkSlot, ...]]:
+        """Per sandbox worker node: `network_slots` rows at or above `min_slot_id` that block a shrink."""
+        ...
+
+    def unbound_sandbox_pods(self) -> list[str]:
+        """User sandbox pods no node has been bound to yet."""
+        ...
 
     def redis_replicas(self) -> int:
         """The Redis Deployment's current `.spec.replicas`, read without writing."""
@@ -526,7 +732,129 @@ class RateLimiterControl(Protocol):
 
     def wait_redis_unreachable(self, *, timeout: float) -> None: ...
 
-    def wait_redis_rollout(self, *, timeout: float) -> None: ...
+    def admin_force_delete_sandbox(self, sandbox_id: str) -> bool:
+        """Force-delete one sandbox through the admin API, not the run's ECW key;
+        whether the delete is confirmed done (`False` while it is still queued)."""
+        ...
+
+    def admin_force_delete_matching(self, metadata: Mapping[str, str]) -> list[str]:
+        """Force-delete every live sandbox whose metadata holds each pair; the ids
+        whose delete is queued but not yet confirmed done."""
+        ...
+
+    def wait_redis_rollout(self, *, timeout: float, shared_deadline: bool = False) -> None:
+        """`shared_deadline=True`: `timeout` bounds the rollout and its record clear together."""
+        ...
+
+
+class UnscheduledPodBacklogControl(Protocol):
+    """Kind-only operations for the unscheduled-pod backlog circuit-breaker scenario.
+
+    The public API's admission env and paused control-plane scheduler nodes
+    share the public-API mutation Lease so an interrupted run repairs both
+    before the next Kind scenario starts.
+    """
+
+    def acquire_public_api_mutation(self) -> Callable[[], None]: ...
+
+    def public_api_env(self, keys: Sequence[str]) -> dict[str, str | None]: ...
+
+    def set_public_api_env(self, overrides: Mapping[str, str]) -> None: ...
+
+    def restore_public_api_env(
+        self,
+        standing: Mapping[str, str | None],
+        *,
+        rollout_timeout: float = 240,
+        shared_deadline: bool = False,
+    ) -> None: ...
+
+    def wait_public_api_ready(self, *, timeout: float) -> None: ...
+
+    def control_plane_nodes(self) -> list[str]:
+        """Control-plane nodes hosting `kube-scheduler` (`node-role.kubernetes.io/control-plane`)."""
+        ...
+
+    def public_api_pod_names(self) -> list[str]:
+        """Ready, non-deleting `space-api` pod names serving the public API Deployment."""
+        ...
+
+    def open_public_api_pod_forward(
+        self, pod_name: str
+    ) -> tuple[str, Callable[[], None]]:
+        """Forward an ephemeral loopback port to `pod_name:8080`, returning `(api_url, close)`."""
+        ...
+
+    def pause_kube_scheduler(self, nodes: Sequence[str]) -> None:
+        """SIGSTOP `kube-scheduler` on `nodes` after recording all paused nodes on the Lease."""
+        ...
+
+    def resume_kube_scheduler(self, nodes: Sequence[str]) -> None:
+        """SIGCONT `kube-scheduler` on `nodes` and remove resumed nodes from the Lease record."""
+        ...
+
+    def unscheduled_sandbox_pods(self) -> dict[str, str]:
+        """`pod_name -> sandbox_id` for `space-api`-managed pods counted as unscheduled backlog."""
+        ...
+
+    def watch_managed_sandbox_pods(self) -> SandboxPodWatch:
+        """Watch `space-api`-managed pods in `sandboxes` from a baseline list's `resourceVersion`."""
+        ...
+
+    def fence_managed_sandbox_pod_watch(self, pod_name: str) -> int:
+        """Stamp a smoke-only annotation on `pod_name` and return its committed `resourceVersion`."""
+        ...
+
+    def sandbox_pods(self, sandbox_id: str) -> list[SandboxPodView]: ...
+
+    def admin_force_delete_sandbox(
+        self, sandbox_id: str, *, timeout: float | None = None
+    ) -> bool:
+        """Force-delete one sandbox through the admin API, not the run's ECW key;
+        whether the delete is confirmed done (`False` while it is still queued)."""
+        ...
+
+    def admin_force_delete_matching(
+        self, metadata: Mapping[str, str], *, timeout: float | None = None
+    ) -> list[str]:
+        """Force-delete every live sandbox whose metadata holds each pair; the ids
+        whose delete is queued but not yet confirmed done."""
+        ...
+
+    def record_orphaned_run_metadata(self, metadata: Mapping[str, str]) -> None:
+        """Record run-identifying sandbox metadata on the public API Lease so an
+        interrupted run's sandboxes are reaped by the next Kind preflight."""
+        ...
+
+    def clear_orphaned_run_metadata(self, metadata: Mapping[str, str]) -> None:
+        """Remove `metadata` from the public API Lease's orphaned-run metadata
+        record once every run-owned sandbox is confirmed deleted."""
+        ...
+
+
+DEDICATED_NODE_TAINT_KEY = "space.pplx.net/dedicated-org"
+
+
+@dataclass(frozen=True)
+class DedicatedOrgToleration:
+    """One `space.pplx.net/dedicated-org` toleration on a sandbox pod."""
+
+    operator: str | None
+    value: str | None
+    effect: str | None
+
+
+@dataclass(frozen=True)
+class SandboxPodBoundaryRender:
+    """Boundary affinity, dedicated-org tolerations, and schedule state of a sandbox's live pod."""
+
+    pod_name: str
+    phase: str | None
+    node_name: str | None
+    required_node_group_sets: tuple[tuple[str, ...], ...]
+    any_node_group_terms: tuple[str, ...]
+    dedicated_org_tolerations: tuple[DedicatedOrgToleration, ...]
+    has_restore_storage_uri: bool = False
 
 
 @dataclass(frozen=True)
@@ -543,19 +871,20 @@ class AdminNodeGroupView:
 class NodeGroupControl(Protocol):
     """Kind-only operations for the node-group placement scenario.
 
-    The gate (`SPACE_SANDBOX_NODE_GROUP_PLACEMENT`, api + cluster-controller)
-    and the labeler (`SPACE_NODE_GROUP_LABELER_ENABLED`, cluster-controller)
-    are literal Deployment env captured before they are written and restored
-    to the captured values; the admin node-group routes are the product
-    surface; the worker boundary labels are snapshotted and restored because
-    the labeler writes the whole fleet.
+    The gate (`SPACE_SANDBOX_NODE_GROUP_PLACEMENT`, api + cluster-controller),
+    the labeler (`SPACE_NODE_GROUP_LABELER_ENABLED`, cluster-controller), and
+    the membership mirror (`SPACE_NODE_GROUP_MIRROR_ENABLED`, cluster-controller)
+    are literal Deployment env captured before they are written and restored to
+    the captured values; the admin node-group routes are the product surface;
+    worker boundary labels are snapshotted and restored, and any run-applied
+    dedicated-org worker taint is cleared on teardown.
     """
 
     def acquire_public_api_mutation(self) -> Callable[[], None]: ...
 
     def node_group_env(self) -> dict[str, str | None]: ...
 
-    def set_node_group_env(self, *, gate: bool, labeler: bool) -> None: ...
+    def set_node_group_env(self, *, gate: bool, labeler: bool, mirror: bool) -> None: ...
 
     def restore_node_group_env(self, standing: Mapping[str, str | None]) -> None: ...
 
@@ -563,19 +892,33 @@ class NodeGroupControl(Protocol):
 
     def node_groups(self) -> list[AdminNodeGroupView]: ...
 
+    def admin_nodes(self) -> list[AdminNodeView]: ...
+
     def try_create_node_group(self, *, name: str, org_id: str | None) -> tuple[int, str]:
         """`POST /admin/api/v1/node-groups`; returns (status, body) so a refusal is judged, not raised."""
         ...
 
+    def try_delete_node_group(self, node_group_id: str) -> tuple[int, str]:
+        """`DELETE /admin/api/v1/node-groups/{id}`; returns (status, body) so 409 mirror lag can be retried."""
+        ...
+
     def worker_boundary_labels(self) -> dict[str, str | None]: ...
+
+    def set_worker_boundary_label(self, node_name: str, group_name: str | None) -> None: ...
 
     def restore_worker_boundary_labels(self, snapshot: Mapping[str, str | None]) -> None: ...
 
-    def sandbox_pod_node_group_terms(self, sandbox_id: str) -> list[str]:
-        """Every value of the boundary key across the pod's required nodeSelectorTerms."""
+    def worker_dedicated_taints(self) -> dict[str, str | None]: ...
+
+    def set_worker_dedicated_taint(self, node_name: str, org_id: str | None) -> None: ...
+
+    def live_sandbox_pods(self) -> tuple[str, ...]:
+        """Non-pool, non-terminating sandbox pod identities (`name:uid`)."""
         ...
 
-    def sandbox_pod_phase_and_node(self, sandbox_id: str) -> tuple[str | None, str | None]: ...
+    def sandbox_pod_boundary(self, sandbox_id: str) -> SandboxPodBoundaryRender | None: ...
+
+    def ready_full_snapshots(self, sandbox_id: str) -> list[SnapshotRecord]: ...
 
     def admin_org_id(self) -> str:
         """The kind admin's org id, for admin routes that scope a resource to an org."""
@@ -668,6 +1011,82 @@ class TeardownRestartControl(PendingBackupControl, Protocol):
         ...
 
 
+class RetainedOnlyCopyControl(Protocol):
+    """Kind-only operations for an interrupted suspend that leaves the only copy.
+
+    The fault is a process fault, the one direct manipulation the scenario
+    needs: node-manager is held while the suspend sits in `suspending`, the
+    sandbox's Firecracker is killed, and node-manager is released, so the
+    suspend fails with its runtime gone and no capture kept. Everything else
+    goes through the public API and the product's `space-sbxmgr` on the node.
+    """
+
+    def sandbox_node_name(self, sandbox_id: str) -> str | None:
+        """The node the sandbox is placed on, from the admin API."""
+        ...
+
+    def pause_in_memory(self, sandbox_id: str) -> None:
+        """Native `:pause`; returns once accepted."""
+        ...
+
+    def suspend_without_waiting(self, sandbox_id: str) -> str:
+        """Native `:suspend`; returns its operation id without waiting."""
+        ...
+
+    def node_sandbox_state(self, node_name: str, sandbox_id: str) -> str | None:
+        """The sandbox's row state in that node's sandbox-manager, or None without a row."""
+        ...
+
+    def native_sandbox_state(self, sandbox_id: str) -> str:
+        """The sandbox's control-plane state from the native API."""
+        ...
+
+    def hold_node_manager(self, node_name: str) -> None:
+        """Stop node-manager on the node, so its RPCs wait."""
+        ...
+
+    def release_node_manager(self, node_name: str) -> None:
+        """Continue node-manager on the node."""
+        ...
+
+    def kill_sandbox_runtime(self, node_name: str, sandbox_id: str) -> str:
+        """SIGKILL the sandbox's Firecracker and wait until it is reaped; returns a report."""
+        ...
+
+    def node_sandbox_delete(
+        self, node_name: str, sandbox_id: str, *, discard_reason: str | None
+    ) -> Any:
+        """`space-sbxmgr delete --blocking` on the node; a discard when a reason is given.
+
+        Returns the command result (`returncode`, `detail()`).
+        """
+        ...
+
+    def api_delete(self, sandbox_id: str) -> str:
+        """The public delete; returns its operation id."""
+        ...
+
+    def operation(self, operation_id: str) -> dict[str, Any]:
+        """The public operation's record."""
+        ...
+
+    def native_sandbox_present(self, sandbox_id: str) -> bool:
+        """Whether the native API still finds the sandbox."""
+        ...
+
+    def sandbox_pods(self, sandbox_id: str) -> list[SandboxPodView]:
+        """The sandbox's execution pods as the apiserver shows them."""
+        ...
+
+    def sandbox_cache_dir_present(self, node_name: str, sandbox_id: str) -> bool:
+        """Whether the sandbox's cache directory, its retained filesystem, is on the node."""
+        ...
+
+    def discard_attempt_window_seconds(self, node_name: str) -> int:
+        """The window the node's discard refuses within, from the suspend attempt's start."""
+        ...
+
+
 @dataclass(frozen=True)
 class ReconcileQueueRef:
     """One `node_reconcile_queue` row: its node, facet and whether it is a dead letter."""
@@ -706,11 +1125,13 @@ class ReconcileQueueGcControl(Protocol):
         live: tuple[str, str],
         gone: tuple[str, str],
         marker: str,
-    ) -> None:
+    ) -> list[ReconcileQueueRef]:
         """Insert two (node id, Kubernetes name) rows, non-ready, with their backdated refs.
 
         Each gets a 25 h-old live `node-status` ref; the live node also gets a
-        25 h-old and a 1 h-old dead letter. One transaction.
+        25 h-old and a 1 h-old dead letter. One transaction, which returns both
+        nodes' queue rows as it leaves them, read before it commits: a GC tick
+        after the commit may already prune some.
         """
         ...
 
@@ -792,11 +1213,105 @@ class OrphanedRestorePodGcControl(Protocol):
 
 
 @dataclass(frozen=True)
+class NodeHolds:
+    """Which of the three references the node terminate check reads
+    (`node_unreferenced` in crates/l30_storage/sandbox/residency) name a node
+    for one sandbox: its `active_node_id` or `target_node_id` outside `failed`
+    and `deleted`, and an active execution on the node's Kubernetes name."""
+
+    active: bool
+    target: bool
+    execution: bool
+
+
+class OrphanedSandboxLostControl(Protocol):
+    """Kind-only operations for the orphaned-sandbox reconciler's lost outcome.
+
+    The reconciler runs dry-run on kind and reads its config once at startup,
+    so the scenario overrides the cluster-controller Deployment's reconciler
+    env (closed key list, closed value vocabulary) under the
+    controller-mutation Lease the retention scenarios share, and puts the
+    captured standing values back. The orphan comes from replacing the
+    sandbox's worker under the same name by a machine with an empty disk.
+    The observables are the sandbox row, its executions and pods, the node's
+    observed-state row and its terminate-check references, the native `/v1`
+    read and the controller's structured sandbox events.
+    """
+
+    def acquire_controller_mutation(self) -> Callable[[], None]:
+        """Take the cluster-visible controller-deployment Lease; returns its release."""
+        ...
+
+    def orphaned_sandbox_reconciler_env(self) -> dict[str, str | None]:
+        """The literal value of every reconciler env key on the controller Deployment, None if unset."""
+        ...
+
+    def set_orphaned_sandbox_reconciler_env(self, overrides: Mapping[str, str]) -> None:
+        """Apply smoke overrides and await the controller rollout; refuses keys or values off the lists."""
+        ...
+
+    def restore_orphaned_sandbox_reconciler_env(self, standing: Mapping[str, str | None]) -> None:
+        """Put the captured literals back (None unsets) and await the controller rollout."""
+        ...
+
+    def sandbox_residency(self, sandbox_id: str) -> SandboxResidency: ...
+
+    def sandbox_lifecycle(self, sandbox_id: str) -> str | None: ...
+
+    def native_sandbox_state(self, sandbox_id: str) -> str: ...
+
+    def sandbox_node_name(self, sandbox_id: str) -> str | None: ...
+
+    def sandbox_executions(self, sandbox_id: str) -> list[ExecutionRow]: ...
+
+    def sandbox_pods(self, sandbox_id: str) -> list[SandboxPodView]: ...
+
+    def sandbox_observed_by(self, sandbox_id: str) -> str | None:
+        """The node whose observed-state row reports the sandbox, None when no node does."""
+        ...
+
+    def sandbox_idle_age_seconds(self, sandbox_id: str) -> float:
+        """Seconds since the newest of the clocks the lost outcome's idle test reads.
+
+        The sandbox's last command, access and use, its last lifecycle change
+        and its active execution's last update, on the database clock.
+        """
+        ...
+
+    def sandbox_node_holds(self, sandbox_id: str, node_id: str, k8s_node_name: str) -> NodeHolds:
+        """Which terminate-check references name the node for the sandbox."""
+        ...
+
+    def controller_sandbox_events(
+        self, sandbox_id: str, event_type: str, *, since_time: str
+    ) -> list[dict[str, Any]]:
+        """The cluster-controller pods' structured sandbox events of one type for the sandbox."""
+        ...
+
+    def kind_node_labels(self, node_name: str) -> dict[str, str]: ...
+
+    def stop_kind_worker(self, node_name: str, *, keep_node: bool = False) -> None: ...
+
+    def start_kind_worker(
+        self,
+        node_name: str,
+        labels: Mapping[str, str],
+        *,
+        timeout: float,
+        provider_id: str | None = None,
+    ) -> None: ...
+
+
+@dataclass(frozen=True)
 class NodeTemplatePresence:
     """The `space.pplx.net/template-build-*` metadata on one Node.
 
-    node-ctl keeps one label per ready local template build and a same-key
-    annotation carrying the build's full content hash.
+    node-ctl keeps, per ready local template build, a partition-less label
+    (shared with the build's twins) annotated with the full content hash and,
+    when its partition key parses, its cache partition's label annotated
+    `<content_hash>@<partition key>` (an empty key for the legacy partition).
+    Each of a template's build directories on the node is named by exactly
+    one of that template's annotations.
     """
 
     labels: frozenset[str]
@@ -810,7 +1325,8 @@ class NodeCtlFacetRun:
     Times are unix seconds, 0 before the first run. node-ctl runs one work
     item at a time, so `running` false with `last_completed_at` no earlier
     than `last_started_at` means the latest started run has finished, and
-    `last_success_at` equal to `last_completed_at` that it succeeded.
+    `last_success_at` equal to `last_completed_at` with an empty `last_error`
+    that it succeeded (node-ctl clears the error on success, sets it on failure).
     """
 
     last_started_at: int
@@ -820,7 +1336,29 @@ class NodeCtlFacetRun:
     last_error: str
 
 
-class UnansweredTemplateEvictionControl(Protocol):
+class NodeCtlFacetControl(Protocol):
+    """Run a worker node-ctl inbound facet on demand and read its latest run.
+
+    Both go through the production `space-nodectl` CLI on the node; see
+    `space_smoke.node_ctl_facets.sync_node_ctl_facet`.
+    """
+
+    def reconcile_node_ctl_facet(self, node_name: str, facet: str) -> None:
+        """Have that node's node-ctl run inbound `facet` at full scope now (`space-nodectl reconcile`).
+
+        node-ctl's `RefreshFacetState` with no element: the run a poll makes
+        for that facet, followed by an outbound sync. It only enqueues the
+        run; read `node_ctl_facet_run` to see it finish. Raises if node-ctl
+        did not take the request.
+        """
+        ...
+
+    def node_ctl_facet_run(self, node_name: str, facet: str) -> NodeCtlFacetRun:
+        """That node's node-ctl status for inbound `facet`'s latest run."""
+        ...
+
+
+class UnansweredTemplateEvictionControl(NodeCtlFacetControl, Protocol):
     """Kind-only operations for node-ctl's unanswered-template cleanup scenario.
 
     A worker's node-ctl waits an hour before deleting a local template the
@@ -869,20 +1407,6 @@ class UnansweredTemplateEvictionControl(Protocol):
         ...
 
     def node_template_presence(self, node_name: str) -> NodeTemplatePresence: ...
-
-    def reconcile_node_ctl_facet(self, node_name: str, facet: str) -> None:
-        """Have that node's node-ctl run inbound `facet` at full scope now (`space-nodectl reconcile`).
-
-        node-ctl's `RefreshFacetState` with no element: the run a poll makes
-        for that facet, followed by an outbound sync. It only enqueues the
-        run; read `node_ctl_facet_run` to see it finish. Raises if node-ctl
-        did not take the request.
-        """
-        ...
-
-    def node_ctl_facet_run(self, node_name: str, facet: str) -> NodeCtlFacetRun:
-        """That node's node-ctl status for inbound `facet`'s latest run."""
-        ...
 
     def node_ctl_log(self, node_name: str, *, since_time: str) -> str:
         """That worker's node-ctl log since `since_time`. Failure evidence only."""
@@ -1029,6 +1553,9 @@ class SandboxPodRender:
     phase: str | None
     node_name: str | None
     pool_role: str | None
+    annotations: Mapping[str, str] = field(default_factory=dict)
+    required_node_terms: tuple[tuple[Mapping[str, Any], ...], ...] = ()
+    """The required node affinity's terms (ORed), each its `matchExpressions` (ANDed)."""
 
 
 class NodeSelectorExtrasControl(Protocol):
@@ -1276,6 +1803,8 @@ class EcwSandboxes(Protocol):
         *,
         attempts: int = 10,
         interval_seconds: float = 1.0,
+        scan_whole_window: bool = False,
+        deadline: float | None = None,
     ) -> None: ...
 
     def list_pages(
@@ -1299,7 +1828,14 @@ class EcwScenarioSandboxes(Protocol):
     @property
     def items(self) -> tuple[EcwSandbox, ...]: ...
 
-    def create(self, metadata: Mapping[str, str] | None = None) -> EcwSandbox: ...
+    def create(
+        self,
+        metadata: Mapping[str, str] | None = None,
+        *,
+        network: NetworkConfig | None = None,
+        allow_internet_access: bool | None = None,
+        template: str | None = None,
+    ) -> EcwSandbox: ...
 
     def fork(
         self,
@@ -1314,6 +1850,8 @@ class EcwScenarioSandboxes(Protocol):
         *,
         allow_internet_access: bool | None = None,
         network: NetworkConfig | None = None,
+        template: str | None = None,
+        refused_statuses: Collection[int] = (),
     ) -> EcwCreateAttempt: ...
 
     def delete(self, sandbox: CommandSandbox) -> int: ...
@@ -1336,18 +1874,25 @@ class KindEnvironment(Protocol):
 
     def rust_build(self) -> str: ...
 
+    def drain_v2_enabled(self) -> bool: ...
+
+    def substrate(self) -> str: ...
+
     def admin_request(
         self, method: str, resource: str, body: dict[str, object] | None = None,
         *, expected: tuple[int, ...] = (200, 201, 202, 204),
+        idempotency_key: str | None = None,
     ) -> Any: ...
 
-    def seed_api_key(
-        self, api_key: str, *,
+    def mint_api_key(
+        self, name: str, *,
         org_id: str = "00000000-0000-0000-0000-000000000001",
         user_id: str = "00000000-0000-0000-0000-000000000010",
-    ) -> None: ...
+    ) -> str: ...
 
-    def delete_api_key(self, api_key: str) -> None: ...
+    def revoke_api_key(
+        self, name: str, *, org_id: str = "00000000-0000-0000-0000-000000000001",
+    ) -> None: ...
 
     def reclaim_local_sandbox_everywhere(self, sandbox_id: str) -> None: ...
 
@@ -1477,7 +2022,7 @@ class SandboxPodPlacement:
 @dataclass(frozen=True)
 class RestoreActivation:
     """One `runtime_activated` sandbox event: a documented contract
-    (`crates/libs/events/README.md`).
+    (`crates/l20_domain/events/README.md`).
 
     `restore_provenance` is sbx-manager's own classification of where the
     restored bytes came from (`local_only`, `remote_matches_local`,
@@ -1540,6 +2085,10 @@ class AdminNodeView:
     drain_phase: str | None
     drain_mode: str | None
     sandboxes_active: int | None
+    drain_last_error: str | None = None
+    # `v2` while a v2 drain, or its undrain's cancel, is recorded.
+    drain_engine: str | None = None
+    node_group_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -1588,6 +2137,476 @@ class NodeDrainControl(NodeFaultControl, Protocol):
     def ready_full_snapshots(self, sandbox_id: str) -> list[SnapshotRecord]: ...
 
 
+@dataclass(frozen=True)
+class SandboxRowState:
+    """The `sandboxes` columns a node cleanup would change, and `updated_at`.
+
+    `updated_at` is trigger-maintained: an update that changes any column
+    other than `last_used_at`, `last_access_at` and `last_command_at` moves it.
+    """
+
+    sandbox_id: str
+    lifecycle: str
+    placement: str
+    active_node_id: str | None
+    target_node_id: str | None
+    updated_at: str
+
+
+class KindWorkerControl(NodeDrainControl, Protocol):
+    """Kind-only operations on a worker's instance and on the controller's env.
+
+    A scenario overrides cluster-controller Deployment env (closed key list,
+    closed value vocabulary) under the controller-mutation Lease, and puts
+    the captured standing values back. A Kind worker gets a fake AWS
+    providerID by re-registering its Node with the kubelet's `--provider-id`
+    rewritten, so its EC2 instance is recorded and Kind's fake EC2 can answer
+    for it. The node fault is named: stop one Kind worker's container, delete
+    its Kubernetes Node or keep it, and mark its instance terminated in the
+    fake EC2; then start the container again, under a new providerID for a
+    same-name replacement.
+    """
+
+    def acquire_controller_mutation(self) -> Callable[[], None]:
+        """Take the cluster-visible controller-deployment Lease; returns its release."""
+        ...
+
+    def drain_v2_switches(self) -> dict[str, str | None]:
+        """`SPACE_DRAIN_V2_ENABLED` as the bench's values rendered it, by
+        Deployment role (`api`, the public API that answers `:drain`, and
+        `controller`); None where unset."""
+        ...
+
+    def drain_v2_test_hooks(self) -> dict[str, str | None]:
+        """The literal value of each `SPACE_DRAIN_V2_TEST_*` hook on the
+        controller Deployment, None if unset."""
+        ...
+
+    def drain_v2_env(self) -> dict[str, str | None]:
+        """The literal value of every drain v2 env key on the controller Deployment."""
+        ...
+
+    def set_drain_v2_env(self, overrides: Mapping[str, str]) -> None:
+        """Apply smoke overrides and await the controller rollout; refuses keys or values off the lists."""
+        ...
+
+    def restore_drain_v2_env(self, standing: Mapping[str, str | None]) -> None:
+        """Put the captured literals back (None unsets), await the controller
+        rollout, and refuse unless the Deployment reads them back exactly."""
+        ...
+
+    def acquire_public_api_mutation(self) -> Callable[[], None]:
+        """Take the cluster-visible public-API-deployment Lease; returns its release."""
+        ...
+
+    def drain_v2_api_env(self) -> dict[str, str | None]:
+        """The literal value of every drain v2 env key on the public API Deployment."""
+        ...
+
+    def set_drain_v2_api_env(self, overrides: Mapping[str, str]) -> None:
+        """Apply the evacuation cap override and await the public API rollout,
+        under the caller's live public-API Lease; refuses keys or values off the list."""
+        ...
+
+    def restore_drain_v2_api_env(self, standing: Mapping[str, str | None]) -> None:
+        """Put the captured literals back (None unsets), await the rollout, and
+        refuse unless the Deployment reads them back exactly."""
+        ...
+
+    def kind_node_provider_id(self, node_name: str) -> str:
+        """The Kind worker's Node `spec.providerID`."""
+        ...
+
+    def set_kind_worker_provider_id(
+        self, node_name: str, provider_id: str, labels: Mapping[str, str], *, timeout: float
+    ) -> None:
+        """Re-register the running Kind worker's Node under `provider_id`, a
+        fake AWS providerID: rewrite the kubelet's `--provider-id`, delete the
+        Node, restart the kubelet, put back `labels`, and wait for the Node
+        and its node services to be Ready."""
+        ...
+
+    def fake_ec2_terminate(self, instance_id: str) -> None:
+        """Mark the instance terminated in Kind's fake EC2, through its loopback test control."""
+        ...
+
+    def set_fake_ec2_terminate_delay(self, seconds: int) -> None:
+        """How long each instance Kind's fake EC2 marks terminated from now on
+        reads `shutting-down` first (0 to 3600), through its loopback test
+        control; 0 puts the default back."""
+        ...
+
+    def release_fake_ec2_instance(self, instance_id: str) -> None:
+        """End the `shutting-down` delay of an instance Kind's fake EC2 already
+        marked terminated, so it reads `terminated` from now on, through its
+        loopback test control."""
+        ...
+
+    def fake_ec2_instance_state(self, instance_id: str) -> str:
+        """What Kind's fake EC2 lists for the instance ID, as DescribeInstances
+        answers it: its states, comma-separated, or `no instance`."""
+        ...
+
+    def set_fake_asg_groups(self, model: Mapping[str, Any]) -> dict[str, Any]:
+        """Replace Kind's fake EC2's group model (`groups set`), through its
+        loopback test control; its `boot_id`, `last_seq` and `groups`."""
+        ...
+
+    def reset_fake_asg_groups(self) -> dict[str, Any]:
+        """Empty Kind's fake EC2's group model, which puts its stock answers
+        back (`groups reset`); its `boot_id`, `last_seq` and `groups`."""
+        ...
+
+    def fake_asg_groups(self) -> dict[str, Any]:
+        """Kind's fake EC2's group model as it holds it now (`groups show`):
+        its `boot_id`, `last_seq` and `groups`."""
+        ...
+
+    def fake_ec2_requests(self, after: int) -> dict[str, Any]:
+        """Kind's fake EC2's request log after sequence number `after`
+        (`requests`): its `boot_id` and `requests`."""
+        ...
+
+    def node_recorded_instance(self, node_id: str) -> str | None:
+        """`node_k8s.instance_id` of the node, None when it records none or has no row."""
+        ...
+
+    def set_node_recorded_instance(self, node_id: str, instance_id: str | None) -> None:
+        """Write the node's `node_k8s.instance_id` directly: the stale instance
+        an older registration writer leaves across a Node UID change, which no
+        public path sets up. A fake instance id, or None."""
+        ...
+
+    def restore_kind_worker_provider_id(
+        self, node_name: str, labels: Mapping[str, str], *, timeout: float
+    ) -> None:
+        """Re-register the worker under Kind's own providerID, which names no
+        EC2 instance; as `set_kind_worker_provider_id`, it deletes the pods on
+        the worker."""
+        ...
+
+    def node_row_exists(self, node_id: str) -> bool: ...
+
+    def creating_snapshots_from_node(self, node_id: str) -> list[str]:
+        """The ids of the snapshots still `creating` whose `source_node_id`
+        is the node, sorted."""
+        ...
+
+    def node_created_at(self, node_id: str) -> str | None:
+        """`nodes.created_at` of the node, as text; None without a row."""
+        ...
+
+    def kind_node_labels(self, node_name: str) -> dict[str, str]:
+        """The Kind worker's Node labels, which deleting the Node discards."""
+        ...
+
+    def stop_kind_worker(self, node_name: str, *, keep_node: bool = False) -> None:
+        """Stop the Kind worker's container, then delete its Kubernetes Node
+        unless `keep_node`, which leaves the Node behind its machine as a
+        cloud controller that lags would."""
+        ...
+
+    def kube_node_uid(self, node_name: str) -> str | None:
+        """The uid of the Kubernetes Node of that name, None when there is none."""
+        ...
+
+    def delete_kube_node(self, node_name: str, *, uid: str) -> None:
+        """Delete the Kubernetes Node of that name with a uid precondition, so
+        a replacement under the same name is never the one deleted."""
+        ...
+
+    def start_kind_worker(
+        self,
+        node_name: str,
+        labels: Mapping[str, str],
+        *,
+        timeout: float,
+        provider_id: str | None = None,
+    ) -> None:
+        """Start the Kind worker's container, under `provider_id` when given
+        (the kubelet's `--provider-id` rewritten while it is stopped), put
+        back the `labels` its re-registered Node lacks as soon as it exists,
+        then wait, each with the whole `timeout`, for the Node and the node
+        services on it to be Ready."""
+        ...
+
+    def sandbox_row_states(self, sandbox_ids: Sequence[str]) -> list[SandboxRowState]: ...
+
+
+@dataclass(frozen=True)
+class NodeCliOutcome:
+    """A `space-sbxmgr` call on a node, as it ended."""
+
+    exit_code: int
+    stdout: str
+    stderr: str
+
+
+class DrainPreviewRefused(RuntimeError):
+    """A drain preview the API answered with an error status: the status,
+    and the body's `reason` (None when it has none)."""
+
+    def __init__(self, status: int, reason: str | None, detail: str) -> None:
+        super().__init__(f"admin drain preview returned HTTP {status}: {detail}")
+        self.status = status
+        self.reason = reason
+
+
+@dataclass(frozen=True)
+class DrainV2Status:
+    """`nodes.drain_engine` and `nodes.drain_status` of one node; `status` is the JSON object."""
+
+    engine: str | None
+    status: dict[str, Any] | None
+
+
+class DrainV2Control(KindWorkerControl, WarmPoolObserver, Protocol):
+    """Kind-only operations for the drain v2 scenarios, with the controller's
+    drain env and the Kind worker's instance, stop and replacement."""
+
+    def drain_node_v2(self, node_id: str, *, hold_seconds: int) -> None:
+        """`POST :drain` with `engine: v2` and the hold, in seconds (0: due
+        now); refused unless the API accepts it."""
+        ...
+
+    def sandbox_pods(self, sandbox_id: str) -> list[SandboxPodView]:
+        """Every execution pod of the sandbox, bound or not, as the apiserver shows it."""
+        ...
+
+    def drain_node_answer(self, node_id: str, body: Mapping[str, object]) -> CallAnswer:
+        """`POST :drain` with `body`, answered as it came."""
+        ...
+
+    def force_upload_answer(self, node_id: str) -> CallAnswer:
+        """`POST :force-upload-local-snapshots`, answered as it came."""
+        ...
+
+    def admin_node_drain(self, node_id: str) -> dict[str, Any] | None:
+        """The admin node response's `drain` view of a v2 drain; None when
+        the node has no v2 drain."""
+        ...
+
+    def restore_source_pin_env(self) -> dict[str, str | None]:
+        """`SPACE_SANDBOX_RESTORE_SOURCE_NODE_HARD_PIN` on each Deployment
+        whose processes render restore pods, by role (`api`, `admin-api` on a
+        bench that runs the dedicated admin API, and `controller`); None
+        where unset."""
+        ...
+
+    def set_restore_source_pin_env(self, values: Mapping[str, str | None]) -> None:
+        """Write the pin by role (`true`, `false`, None unsets), await each
+        rollout, and refuse unless the Deployments read it back exactly; the
+        API roles under the caller's live public-API mutation Lease, the
+        controller under its live controller-mutation Lease."""
+        ...
+
+    def put_back_restore_source_pin_env(self, standing: Mapping[str, str | None]) -> None:
+        """Write back what `restore_source_pin_env` read, by role: each raw
+        string as it was, unchecked, None unsetting; otherwise as
+        `set_restore_source_pin_env`."""
+        ...
+
+    def sandbox_executions(self, sandbox_id: str) -> list[ExecutionRow]:
+        """The sandbox's `sandbox_k8s_executions` rows, oldest generation first."""
+        ...
+
+    def restore_source_pin_in_processes(self) -> dict[str, dict[str, dict[str, str | None]]]:
+        """The pin each running process started with, by role and pod: read
+        from `/proc/1/environ` of every Ready, not-terminating pod of those
+        Deployments, PID 1 checked to be the role's binary (`pin`, None where
+        unset), with the pod's `uid`, `node`, and its container's `image` and
+        `image_id`. Only that variable leaves the pod."""
+        ...
+
+    def sandbox_pod_node_affinity(self, sandbox_id: str) -> list[dict[str, Any]]:
+        """Each execution pod of the sandbox as the apiserver holds it, by
+        name: `pod_name`, `uid`, `deleting`, `phase`, `node_name`, and its
+        node affinity's `required_terms` (`nodeSelectorTerms`) and
+        `preferred_terms`, as written."""
+        ...
+
+    def drain_started_at(self, node_id: str) -> int | None:
+        """`nodes.drain_started_at` in whole Unix seconds; None when unset."""
+        ...
+
+    def drain_v2_status(self, node_id: str) -> DrainV2Status | None:
+        """The node's v2 drain columns; `None` once its row is gone."""
+        ...
+
+    def terminate_node(self, node_id: str) -> int:
+        """`POST :terminate`; the HTTP status it answered."""
+        ...
+
+    def drain_v2_preview(self, node_id: str) -> dict[str, Any]:
+        """`GET /nodes/{node_id}/drain-v2-preview`: what a v2 drain would find
+        on the node, which the node answers without changing anything; its
+        `verdict` is `unknown` when the evidence, the node's receipt or the
+        control-plane snapshot, can't establish readiness. An error status
+        raises `DrainPreviewRefused`."""
+        ...
+
+    def acquire_cold_create_setup(self) -> Callable[[], None]: ...
+
+    def prepare_warm_pool(
+        self, template: str, config: KindWarmPoolConfig
+    ) -> WarmPoolSelection: ...
+
+    def plant_orphan_cache_dir(self, node_name: str, sandbox_id: str) -> str:
+        """Make an empty sandbox cache directory named `sandbox_id` on the
+        Kind worker, as a sandbox the node lost track of leaves; its path."""
+        ...
+
+    def remove_orphan_cache_dir(self, node_name: str, sandbox_id: str) -> None:
+        """Remove what `plant_orphan_cache_dir` left: the quarantined row
+        sandbox-manager's inventory made of the directory, if it made one,
+        and the directory, if it is still there and empty."""
+        ...
+
+    def disk_snapshot_ids(self, sandbox_id: str) -> list[str]:
+        """The sandbox's disk snapshot ids."""
+        ...
+
+    def admin_sandbox_action_answer(self, sandbox_id: str, action: str) -> CallAnswer:
+        """An operator's `POST /admin/api/v1/sandboxes/{id}:force-<action>`
+        (`stop` or `kill`), answered as it came."""
+        ...
+
+    def admin_operation(self, operation_id: str) -> dict[str, Any]:
+        """The operation as `GET /admin/api/v1/operations/{id}` answers it."""
+        ...
+
+    def node_tombstoned(self, node_id: str) -> bool:
+        """Whether `node_k8s_tombstones` holds a tombstone for the node id."""
+        ...
+
+    def node_sandbox_state(self, node_name: str, sandbox_id: str) -> str | None:
+        """The sandbox's row state in that node's sandbox-manager, or None without a row."""
+        ...
+
+    def restart_node_service(self, node_name: str, component: str, *, timeout: float) -> str:
+        """Delete that node service's pod and wait for its Ready replacement on the same node."""
+        ...
+
+    def block_node_traffic(self, node_name: str, path: str) -> None:
+        """Cut one node-local path on the Kind node (`object-store`: its pods'
+        and host processes' connections to the object store are reset;
+        `node-api`: connections to its node-api go unanswered)."""
+        ...
+
+    def unblock_node_traffic(self, node_name: str, path: str) -> None:
+        """Remove exactly the rules `block_node_traffic` added for `path`."""
+        ...
+
+    def restart_controller(self, *, timeout: float) -> list[str]:
+        """Kill every cluster-controller pod at once and await Ready
+        replacements; the killed pods' names."""
+        ...
+
+    def scale_controller(self, replicas: int, *, timeout: float) -> int:
+        """Scale the cluster-controller Deployment (0..2) under the caller's
+        controller-mutation Lease and await it; the replicas it had."""
+        ...
+
+    def controller_replicas(self) -> int:
+        """The cluster-controller Deployment's desired replica count."""
+        ...
+
+    def sandbox_placements(self, sandbox_ids: Sequence[str]) -> dict[str, tuple[str, str | None]]:
+        """Each sandbox's lifecycle and active node id, by bare id, in one read."""
+        ...
+
+    def node_disk_snapshot(self, node_name: str, sandbox_id: str) -> str:
+        """`space-sbxmgr snapshot` (disk) of the sandbox on that node; the
+        snapshot's name."""
+        ...
+
+    def node_rollback(self, node_name: str, sandbox_id: str, snapshot: str) -> NodeCliOutcome:
+        """`space-sbxmgr rollback` of the sandbox to `snapshot` on that node,
+        as it ended."""
+        ...
+
+
+@dataclass(frozen=True)
+class StoppedResidency:
+    """The `sandboxes` columns a stopped-resident evacuation moves.
+
+    `placement` is `sandboxes.placement` (`on_node` / `unplaced`), and
+    `evacuation_restore_target` is the drain's claim marker, None once the
+    re-placement finalized or before any claim.
+    """
+
+    lifecycle: str
+    active_node_id: str | None
+    placement: str
+    evacuation_restore_target: str | None
+
+
+class StoppedReplacementControl(NodeDrainControl, Protocol):
+    """Kind-only operations for re-placing an evacuated stopped sandbox.
+
+    The node-drain operations from [`NodeDrainControl`], plus a scoped
+    override of the three cluster-controller env flags the stopped-resident
+    evacuation needs (closed key list, closed value vocabulary, under the
+    controller-mutation Lease the retention and GC scenarios share), the
+    sandbox row's placement columns, the sandbox's pods, and sandbox-manager's
+    own lifecycle for the sandbox on one worker.
+    """
+
+    def acquire_controller_mutation(self) -> Callable[[], None]:
+        """Take the cluster-visible controller-deployment Lease; returns its release."""
+        ...
+
+    def stopped_replacement_env(self) -> dict[str, str | None]:
+        """The literal value of every flag on the controller Deployment, None if unset."""
+        ...
+
+    def running_controller_stopped_replacement_envs(self) -> list[dict[str, str | None]]:
+        """The same literals on every running, not-terminating controller pod."""
+        ...
+
+    def set_stopped_replacement_env(self, overrides: Mapping[str, str]) -> None:
+        """Apply smoke overrides and await the controller rollout; refuses keys or values off the lists."""
+        ...
+
+    def restore_stopped_replacement_env(self, standing: Mapping[str, str | None]) -> None:
+        """Put the captured literals back (None unsets) and await the controller rollout."""
+        ...
+
+    def stopped_residency(self, sandbox_id: str) -> StoppedResidency: ...
+
+    def disk_snapshot_ids(self, sandbox_id: str) -> list[str]:
+        """Every `disk` snapshot row of the sandbox, in any state, by id."""
+        ...
+
+    def sandbox_pods(self, sandbox_id: str) -> list[SandboxPodView]: ...
+
+    def restore_pod_document(self, pod_name: str) -> dict[str, Any] | None:
+        """The apiserver's JSON for one sandbox pod, None when it does not exist."""
+        ...
+
+    def watch_sandbox_pods(self, sandbox_id: str) -> SandboxPodWatch:
+        """Start recording every version of the sandbox's pods the apiserver delivers."""
+        ...
+
+    def sandbox_manager_lifecycle(self, node_name: str, sandbox_id: str) -> str:
+        """sandbox-manager's lifecycle label for the sandbox on that worker (`space-sbxmgr doctor`)."""
+        ...
+
+    def reclaim_local_sandbox_everywhere(self, sandbox_id: str) -> None:
+        """Once the sandbox is gone from the cluster, delete its local rows on every worker."""
+        ...
+
+    def sandbox_manager_log(
+        self,
+        sandbox_id: str,
+        *,
+        node_names: Collection[str] | None = None,
+        since_time: str,
+    ) -> list[str]:
+        """The worker sandbox-managers' recent lines naming the sandbox. Failure evidence only."""
+        ...
+
+
 class RestoreStateRead(Protocol):
     """Control-plane reads about where and whether a sandbox can restore."""
 
@@ -1625,10 +2644,6 @@ class EncryptedResuspendControl(RestoreStateRead, Protocol):
         self, sandbox_id: str, node_name: str
     ) -> EncryptedSnapshotObservation:
         """Read LUKS identity and sparse allocation from the sealed backing file."""
-        ...
-
-    def clear_completed_sandbox_pods(self, sandbox_id: str) -> tuple[str, ...]:
-        """Force-clear only deleting pods whose containers all exited successfully."""
         ...
 
     def sandbox_pods(self, sandbox_id: str) -> list[SandboxPodView]:
@@ -1706,6 +2721,33 @@ class SandboxPodView:
     deleting: bool
 
 
+class SandboxPodWatch(Protocol):
+    """A watch of one sandbox's pods, keeping every version it was sent.
+
+    It starts from a listing taken when it was created and receives every
+    change after that listing, so a pod that is created, bound and deleted
+    between two polls still shows up here, its deletion included.
+    """
+
+    def versions(self) -> list[tuple[SandboxPodView, Mapping[str, Any]]]:
+        """The listing's pods, then every version delivered since, oldest first."""
+        ...
+
+    def listed_uids(self) -> frozenset[str]:
+        """The UIDs of the pods in the listing the watch started from."""
+        ...
+
+    def latest_resource_version(self) -> int:
+        """Highest integer `metadata.resourceVersion` observed from the initial list or watch stream."""
+        ...
+
+    def failure(self) -> str | None:
+        """Why the watch lost events or ended before `stop`; None otherwise."""
+        ...
+
+    def stop(self) -> None: ...
+
+
 class ConcurrentRestoreControl(Protocol):
     """Privileged operations for the concurrent-restore contention scenario.
 
@@ -1724,6 +2766,10 @@ class ConcurrentRestoreControl(Protocol):
     portability and event reads come from the cross-node control the
     scenario obtains separately.
     """
+
+    def public_api_replicas(self) -> int:
+        """The kind public API Deployment's replica count, as its spec holds it."""
+        ...
 
     def scale_public_api(self, replicas: int) -> int:
         """Set the kind public API Deployment's replica count; returns the previous count.
@@ -1818,6 +2864,12 @@ class TemplateCacheControl(RestoreStateRead, Protocol):
         once at daemon start, and mid-rollout the spec describes a pod that
         does not exist yet on this node.
         """
+        ...
+
+    def template_rootfs_allocated_bytes(
+        self, node_name: str, template: str, content_hash: str
+    ) -> int:
+        """Allocated rootfs bytes, without resolving or touching the LRU clock."""
         ...
 
     def register_unpinned_template(
@@ -1988,7 +3040,7 @@ class TransferJobView:
 @dataclass(frozen=True)
 class RestoreFailure:
     """One `snapshot_restore_failed` sandbox event: a documented contract
-    (`crates/libs/events/README.md`).
+    (`crates/l20_domain/events/README.md`).
 
     `reason` is the stage that failed (`ensure_template`, `pull_rootfs`, ...),
     `error_kind` the bounded name sbx-manager gives the failure
@@ -2232,6 +3284,20 @@ class ColdEvictionControl(RestoreStateRead, RestorePodRead, Protocol):
         """Execution pods, including terminal predecessors retained by Kubernetes."""
         ...
 
+    def substrate(self) -> str:
+        """The control-plane substrate (`kubernetes` or `direct`) the Kind bench runs."""
+        ...
+
+    def sandbox_node_name(self, sandbox_id: str) -> str | None:
+        """The name of the node the API places the sandbox on, None without one.
+
+        `active_node.name` of the admin sandbox read. The Direct lane registers
+        each Kind node under its Kubernetes node name
+        (infra/space/kind/scripts/register-direct-nodes.sh), so on that lane
+        the name is the Kind node the node reads take.
+        """
+        ...
+
     def cold_eviction_config(self, node_name: str) -> ColdEvictionConfig:
         """The eviction knobs of the sandbox-manager pod on the sandbox's worker."""
         ...
@@ -2340,6 +3406,56 @@ class TcpTarget:
 
 
 @dataclass(frozen=True)
+class NodeServiceContainer:
+    """A node service's pod and container as the kubelet reports them.
+
+    `container_id` drops the runtime scheme; the `last_*` fields are the
+    container's previous run, and `liveness_*` its probe, if any.
+    """
+
+    pod: str
+    pod_uid: str
+    container_id: str
+    restart_count: int
+    ready: bool
+    last_container_id: str | None
+    last_exit_code: int | None
+    last_reason: str | None
+    liveness_period_seconds: int | None
+    liveness_failure_threshold: int | None
+
+    @property
+    def identity(self) -> tuple[str, str, int]:
+        return self.pod_uid, self.container_id, self.restart_count
+
+
+@dataclass(frozen=True)
+class HeldProcesses:
+    """Processes a hold SIGSTOPped on a Kind node, `main` among `pids`, at the node clock's `stopped_at`."""
+
+    node_name: str
+    main: int
+    pids: tuple[int, ...]
+    stopped_at: float
+    detail: Mapping[str, object]
+
+
+@dataclass(frozen=True)
+class FirewallRulesReadback:
+    """One `nft -j list table ip space_firewall_rules` in a slot's network namespace.
+
+    `netns` is the name the node's lookup found; `exit_code`, `stdout` and
+    `stderr` are nft's own.
+    """
+
+    node_name: str
+    netns: str
+    exit_code: int
+    stdout: str
+    stderr: str
+
+
+@dataclass(frozen=True)
 class TcpProbe:
     """Whether a TCP connect from one network namespace completed.
 
@@ -2424,6 +3540,7 @@ class ControllerLease:
 class ControllerPod:
     """One cluster-controller pod and its controller container's status.
 
+    `ready_changed_at` is when the pod's Ready condition last changed status;
     `started_at` is when the current container started; `last_exit_code` and
     `last_finished_at` describe the previous container, the one kubelet last
     restarted. Times are epoch seconds.
@@ -2433,6 +3550,7 @@ class ControllerPod:
     uid: str
     node: str
     ready: bool
+    ready_changed_at: float | None
     deleting: bool
     restart_count: int
     started_at: float | None
@@ -2456,18 +3574,6 @@ class NodeContainer:
     exit_code: int | None
 
 
-class ControllerLeaseWatch(Protocol):
-    """A running watch of the leadership Lease."""
-
-    def latest(self) -> ControllerLease | None:
-        """The delivered Lease with the newest `renewTime`, or None before the first."""
-        ...
-
-    def stop(self) -> None:
-        """End the watch; idempotent."""
-        ...
-
-
 class NodeExitWatch(Protocol):
     """A running watch of one node's container exits, read from its containerd."""
 
@@ -2488,11 +3594,12 @@ class LeaderElectionControl(TelemetryBackendControl, Protocol):
     """Kind-only operations for the cluster-controller leader-election scenario.
 
     The faults are a third contender Pod that runs the controller's own
-    pod template under a ServiceAccount with no `leases` grant, and the
-    control-plane apiserver's static-pod manifest moved out of kubelet's
-    manifest directory. Everything asserted is read from Kubernetes objects,
-    the node's container runtime, the readiness marker file the controller's
-    probe reads, or Prometheus.
+    pod template under a ServiceAccount with no `leases` grant, a budget
+    control that runs it against an unreachable API endpoint, and the healthy
+    replicas cut off from the apiserver in their own network namespaces.
+    Everything asserted is read from Kubernetes objects, the node's container
+    runtime, the readiness marker file the controller's probe reads, or
+    Prometheus.
     """
 
     def acquire_retention_sweeper_mutation(self) -> Callable[[], None]:
@@ -2507,6 +3614,22 @@ class LeaderElectionControl(TelemetryBackendControl, Protocol):
         """The Deployment's leader-election kill switch is on."""
         ...
 
+    def controller_reconciler_tick_env(self) -> dict[str, str | None]:
+        """The literals of the settings that tick the histogram-recording reconcilers.
+
+        Keyed by `leader_election.RECONCILER_TICK_ENV`; None when unset.
+        """
+        ...
+
+    def controller_metric_export_interval_seconds(self) -> float:
+        """The controller Deployment's OTLP metric export interval, as the binary reads it.
+
+        `OTEL_METRIC_EXPORT_INTERVAL` in milliseconds; unset or blank, the
+        SDKs' 10 s. Anything else is refused: such a controller exports no
+        metrics.
+        """
+        ...
+
     def controller_liveness_budget_env(self, *, refused_contender: bool = False) -> str | None:
         """The liveness-budget test hook's literal on the healthy Deployment or the contender's.
 
@@ -2514,37 +3637,58 @@ class LeaderElectionControl(TelemetryBackendControl, Protocol):
         """
         ...
 
-    def set_controller_liveness_budget_env(self, seconds: str) -> None:
-        """Set the hook to whole seconds under the caller's mutation Lease and await the rollout."""
+    def set_controller_liveness_budget_env(self, seconds: str, *, lease_ttl: str) -> None:
+        """Set the budget and lease-TTL hooks to whole seconds in one write.
+
+        Written under the caller's mutation Lease, then awaits the rollout.
+        Refuses a Deployment that already sets the TTL hook.
+        """
         ...
 
     def restore_controller_liveness_budget_env(
         self, standing: str | None, *, wait: bool = True
     ) -> None:
-        """Put a captured literal back verbatim, removing the key for None.
+        """Put a captured budget literal back verbatim, removing the key for None.
+
+        Always removes the lease-TTL hook.
 
         Awaits the rollout unless `wait` is False, which cleanup uses so the
         write fits its budget.
         """
         ...
 
-    def controller_lease(self) -> ControllerLease | None:
-        """The leadership Lease, or None when it does not exist yet."""
+    def await_controller_rollout(self, *, timeout: float = 180) -> None:
+        """Wait for the controller Deployment's rollout to complete."""
         ...
 
-    def watch_controller_lease(self) -> ControllerLeaseWatch:
-        """Start watching the leadership Lease; every change it delivers is kept."""
+    def controller_lease(self, *, timeout: float = 15) -> ControllerLease | None:
+        """The leadership Lease, or None when it does not exist yet; one read bounded by `timeout`."""
         ...
 
-    def controller_pods(self, *, refused_contender: bool = False) -> list[ControllerPod]:
+    def controller_pods(
+        self, *, refused_contender: bool = False, budget_contender: bool = False
+    ) -> list[ControllerPod]:
         """The healthy Deployment's pods, or the refused contender's."""
         ...
 
-    def place_refused_contender(self) -> None:
+    def place_budget_contender(self, *, liveness_budget: str, lease_ttl: str) -> None:
+        """Run the controller template with an unreachable pod-local API endpoint.
+
+        Placed with the given budget and lease-TTL hooks rather than the
+        Deployment's, so it can start before the healthy replicas roll.
+        """
+        ...
+
+    def remove_budget_contender(self, *, wait: bool = False) -> None:
+        """Delete this run's budget control without waiting for its teardown."""
+        ...
+
+    def place_refused_contender(self, *, liveness_budget: str, lease_ttl: str) -> None:
         """Place one more pod of the controller's pod template without `leases` RBAC.
 
-        Returns once its gate container runs, holding the controller container
-        back until `release_refused_contender`. Refuses when the substitute
+        Placed with the given budget and lease-TTL hooks. Returns once its
+        gate container runs, holding the controller container back until
+        `release_refused_contender`. Refuses when the substitute
         ServiceAccount can read Leases, since every lease call then succeeds
         and nothing would be refused.
         """
@@ -2565,22 +3709,39 @@ class LeaderElectionControl(TelemetryBackendControl, Protocol):
         """Start recording the node's container exits as containerd reports them."""
         ...
 
-    def control_plane_node(self) -> str:
-        """The Kind node container that runs the apiserver's static pod."""
+    def apiserver_cut_targets(self) -> list[str]:
+        """The `ip:port` targets a cut REJECTs: the `kubernetes` Service's ClusterIPs and endpoints.
+
+        Refused as a configuration the cut cannot cover unless every
+        ClusterIP and endpoint is IPv4 and every EndpointSlice's
+        `addressType` is `IPv4`, or unless there is a ClusterIP and an
+        endpoint.
+        """
         ...
 
-    def apiserver_answers(self) -> bool:
-        """`/readyz` answers through the kube context within a few seconds."""
+    def cut_controllers_off_from_apiserver(
+        self, pod_names: Sequence[str], targets: Sequence[str], *, timeout: float
+    ) -> dict[str, tuple[float, float]]:
+        """REJECT each pod's connections to `targets`, in its own network namespace.
+
+        With `apiserver_cut_targets`, the pod's calls are refused as through
+        a ClusterIP with no apiserver behind it, while every other client
+        keeps the apiserver. The rule lives in the pod sandbox's namespace,
+        so it outlasts a container restart. Refuses a pod on its node's
+        network. Every lookup is made first; the pods are then cut in order,
+        each by one node exec bounded by `timeout` that applies its rules in
+        one transaction. Returns each pod's exec start and end, epoch
+        seconds: its cut took hold between them.
+        """
         ...
 
-    def park_apiserver(self, node_name: str) -> None:
-        """Move the apiserver's static-pod manifest out of kubelet's directory."""
-        ...
+    def reconnect_controller_to_apiserver(
+        self, node_name: str, pod_name: str, *, timeout: float | None = None
+    ) -> None:
+        """Remove the pod's cut, if any, in one node exec; idempotent.
 
-    def restore_apiserver(self, node_name: str, *, timeout: float = 30) -> None:
-        """Put a parked apiserver manifest back; a no-op when none is parked.
-
-        The node exec is bounded by `timeout`.
+        The exec is bounded by `timeout`, or by default by the bound cleanup
+        gives each of its requests.
         """
         ...
 
@@ -2696,61 +3857,116 @@ class StorageExchangeControl(Protocol):
 
 
 @dataclass(frozen=True)
-class TerminateAttempt:
-    """What admin `:terminate` answered, verbatim.
+class ConsoleApiResponse:
+    """One answer of the API the admin console reads, as its operator sees it."""
 
-    A refusal is the expected outcome, so the status is data rather than an
-    exception — and the body is carried whole because which 409 this is can
-    only be told apart by the keys it contains.
+    status: int
+    body: Any
+
+
+class ConsoleControl(Protocol):
+    """Operations behind the admin console scenarios (`space_smoke/console.py`).
+
+    Kind-only. The console under test is the bench's own (`space-ui` on its
+    port-forward), and every read and write here goes to the API that console
+    proxies, as the seeded operator: the scenarios' oracle is what that API
+    answers, not what the page shows.
     """
 
-    status_code: int
-    body: Mapping[str, object]
+    def console_url(self) -> str:
+        """The console's origin on this bench."""
+        ...
+
+    def console_sandbox(self, sandbox_id: str) -> DurableLifecycleSandbox:
+        """Attach to an operator-owned sandbox without taking cleanup ownership."""
+        ...
+
+    def console_runtime_version(self, sandbox_id: str) -> str:
+        """Read the version of the running sandbox's actual runtime executable."""
+        ...
+
+    def console_operator_login(self) -> tuple[str, str]:
+        """Email and password of the bench's seeded console operator."""
+        ...
+
+    def console_api(
+        self,
+        method: str,
+        path: str,
+        body: Mapping[str, object] | None = None,
+        *,
+        idempotency_key: str | None = None,
+        if_match: int | None = None,
+    ) -> ConsoleApiResponse:
+        """One request to `/admin/api/v1/...` or `/auth/v1/...` as the operator.
+
+        An HTTP error status is returned, not raised, so a scenario judges a
+        404 itself; a transport failure raises without the credential. The
+        admin sandbox writes require an `Idempotency-Key`; replaying one
+        answers the operation it first created. `if_match` sends a generation
+        as `If-Match`, for the generation-checked admin writes.
+        """
+        ...
+
+    def sandbox_pods(self, sandbox_id: str) -> list[SandboxPodView]:
+        """The sandbox's execution pods, by its sandbox-id label."""
+        ...
+
+    def reclaim_local_sandbox_everywhere(self, sandbox_id: str) -> None:
+        """Remove a deleted sandbox's node-local rows, which SPACE would reclaim later."""
+        ...
 
 
 @dataclass(frozen=True)
-class DrainGateBlocker:
-    """The seeded row that must make `:terminate` refuse, and its node."""
+class ScenarioWarmPoolRow:
+    """One row from `GET /admin/api/v1/warm-pools`."""
 
-    node_id: str
-    sandbox_id: str
+    id: str
+    template_name: str
+    enabled: bool
+    target_ready_slots: int
+    warming_slots: int
+    ready_slots: int
+    claimed_slots: int
 
 
-class DrainGateControl(Protocol):
-    """Privileged operations behind the admin `:terminate` occupancy guard.
+class WarmPoolWorkerReadinessControl(Protocol):
+    """Kind-only operations behind [`WarmPoolWorkerReadinessAssertions`]."""
 
-    Kind-only, and every write is fenced on a cluster-visible mutation Lease:
-    the scenario moves a real `nodes` row to `drained` and seeds a real
-    `sandboxes` row, so two concurrent smokes must not interleave. The Lease
-    records both so an expired holder's residue is repaired on takeover.
-    """
-
-    def acquire_drain_gate_mutation(self) -> Callable[[], None]:
-        """Take the drain-gate mutation Lease; the returned callable releases it."""
-        ...
-
-    def seed_drain_gate_blocker(self) -> DrainGateBlocker:
-        """Pin one `suspending` sandbox to an idle node and move it to `drained`.
-
-        The node is registered, carries no drain phase, and holds no sandbox
-        by `active_node_id`; the seeded row sets `target_node_id` only. That
-        pairing is what makes a refusal attributable: the resident half of the
-        guard cannot see this row, so only the drain-gate half can produce it.
-        Raises rather than improvising when no such node exists.
-        """
-        ...
-
-    def clear_drain_gate_residue(self) -> None:
-        """Undo whatever this holder's Lease records, in repair order.
-
-        Takes no argument on purpose. The Lease is the record of what was
-        written, updated before each write, so this is callable the moment
-        the Lease is held — before any seeding — and a caller that dies
-        between two of the seeding's writes still has its compensation
-        armed. Idempotent: nothing recorded is nothing to undo.
-        """
-        ...
-
-    def attempt_terminate(self, node_id: str) -> TerminateAttempt:
-        """POST `:terminate` for that node as an administrator."""
-        ...
+    def acquire_warm_pool_readiness_mutation(self) -> Callable[[], None]: ...
+    def node_group_env(self) -> Mapping[str, str | None]: ...
+    def warm_pool_worker_readiness_env(self) -> dict[str, str | None]: ...
+    def set_warm_pool_worker_readiness_env(
+        self, overrides: Mapping[str, str], *, standing: Mapping[str, str | None]
+    ) -> None: ...
+    def restore_warm_pool_worker_readiness_env(
+        self,
+        standing: Mapping[str, str | None],
+        *,
+        workers: Collection[str],
+        rollout_timeout: float = 180.0,
+        release_held_workers: bool = True,
+        shared_deadline: bool = False,
+    ) -> None: ...
+    def node_manager_nodes(self, roles: Collection[str] = ("worker", "builder")) -> tuple[str, ...]: ...
+    def kube_node_unschedulable(self, node_name: str) -> bool: ...
+    def kind_node_labels(self, node_name: str) -> dict[str, str]: ...
+    def worker_service_readiness_labels(self) -> dict[str, str | None]: ...
+    def hold_template_manager(self, node_name: str) -> None: ...
+    def release_template_manager(self, node_name: str) -> None: ...
+    def upsert_scenario_warm_pool(
+        self, template_name: str, *, vcpu: int, memory_mib: int, target_ready_slots: int, enabled: bool
+    ) -> ScenarioWarmPoolRow: ...
+    def scenario_warm_pool_row(self, pool_id: str) -> ScenarioWarmPoolRow | None: ...
+    def drain_scenario_warm_pool(self, pool_id: str, *, timeout_seconds: float = 90.0) -> None: ...
+    def warm_pool_candidate(self, config_id: str) -> WarmPoolCandidate: ...
+    def warm_pool_claim_pod(self, sandbox_id: str) -> WarmPoolCandidate: ...
+    def warm_pool_pod_renders(self, config_id: str) -> dict[str, SandboxPodRender]: ...
+    def warm_pool_pod_uids(self, config_id: str) -> tuple[str, ...]: ...
+    def sandbox_pod_render(self, sandbox_id: str) -> SandboxPodRender | None: ...
+    def controller_lease(self, *, timeout: float = 15) -> ControllerLease | None: ...
+    def controller_pods(
+        self, *, refused_contender: bool = False, budget_contender: bool = False
+    ) -> list[ControllerPod]: ...
+    def terminate_controller_pod(self, pod_name: str) -> float: ...
+    def await_controller_rollout(self, *, timeout: float = 180) -> None: ...

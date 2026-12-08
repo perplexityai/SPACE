@@ -127,7 +127,7 @@ class Registration(unittest.TestCase):
 
 
 class Choreography(unittest.TestCase):
-    def test_goes_live_before_planting_and_reaps_the_own_row_orphan_before_restoring(self) -> None:
+    def test_goes_live_before_planting_then_restores_under_the_live_gc(self) -> None:
         fixture = mock.Mock()
         fixture.sandbox.sandbox_id = SANDBOX
         fixture.phase.side_effect = lambda _name: nullcontext()
@@ -142,16 +142,14 @@ class Choreography(unittest.TestCase):
         gc.scoped_live_gc.return_value = nullcontext()
         gc.capture_restore_pod.return_value = LivePod("space-sbx-a-g2", "uid-2", 2)
         suspended_rows = [
-            [ExecutionRow(1, "replaced", False, "g1"), ExecutionRow(2, "replaced", False, "g2")],
-            [ExecutionRow(g, "replaced", False, f"g{g}") for g in (1, 2, 3)],
-            [ExecutionRow(g, "replaced", False, f"g{g}") for g in (1, 2, 3, 4)],
+            [ExecutionRow(1, "suspended", False, "g1"), ExecutionRow(2, "suspended", False, "g2")],
+            [ExecutionRow(g, "suspended", False, f"g{g}") for g in (1, 2, 3)],
         ]
         gc.wait_until_suspended.side_effect = suspended_rows
         gc.plant.side_effect = lambda **kw: SimpleNamespace(**kw)
         gc.expect_one_live_execution.side_effect = [
             LivePod("space-sbx-a-g2", "uid-2", 2),
             LivePod("space-sbx-a-g4", "uid-4", 4),
-            LivePod("space-sbx-a-g5", "uid-5", 5),
         ]
 
         scenario.verify(cast(Any, fixture))
@@ -173,7 +171,6 @@ class Choreography(unittest.TestCase):
             [
                 mock.call.orphaned_restore_pod_gc.plant(sandbox_id=SANDBOX, generation=1),
                 mock.call.orphaned_restore_pod_gc.plant(generation=1),
-                mock.call.orphaned_restore_pod_gc.plant(sandbox_id=SANDBOX, generation=4),
             ],
         )
         # The restored phase restores with the GC live, then watches the one
@@ -189,18 +186,15 @@ class Choreography(unittest.TestCase):
         self.assertEqual(calls[lives[1]].kwargs["above"], 3)
         self.assertEqual(calls[undisturbed].args[0], LivePod("space-sbx-a-g4", "uid-4", 4))
         self.assertNotIn("concurrent_restore", {n.split(".")[0] for n in names})
-        # The own-row orphan is reaped before the final restore is attempted.
         reaps = [i for i, n in enumerate(names) if n == "orphaned_restore_pod_gc.expect_reaped"]
         # The two superseded plants are watched in one call, from their own creates.
-        self.assertEqual(len(reaps), 2)
+        self.assertEqual(len(reaps), 1)
         self.assertEqual(len(calls[reaps[0]].args), 2)
         self.assertLess(plants[1], reaps[0])
-        self.assertLess(plants[2], reaps[1])
-        self.assertLess(reaps[1], reconnects[-1])
         # The standing config comes back in the body's last phase, after the
-        # final restore was checked, not only as the scope unwinds.
+        # last restore was checked, not only as the scope unwinds.
         restored = names.index("orphaned_restore_pod_gc.restore_standing")
-        self.assertLess(lives[-1], restored)
+        self.assertLess(undisturbed, restored)
         gc.scoped_live_gc.assert_called_once_with()
 
 

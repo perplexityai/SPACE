@@ -1,0 +1,56 @@
+[package]
+name = "pplx-space-snapshot-store"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[package.metadata.space.state]
+# snapshot_storage_location_encrypted_fields is a storage location's
+# credential-fenced encryption sidecar, one row (and DEK) per replica. No
+# production code writes it. Contract for a future writer (not enforced by
+# the schema): while a sidecar row exists, the parent location's
+# `storage_connection_string` holds its default and the sidecar is the source
+# of truth. Locations whose `org_id` is still NULL can't have one.
+postgres = [
+  "snapshot_artifact_digests",
+  "snapshot_storage_location_encrypted_fields",
+  "snapshot_storage_locations",
+  "snapshots",
+]
+
+[lints]
+workspace = true
+
+[dependencies]
+jiff = { workspace = true }
+pplx-space-artifact-model = { workspace = true }
+pplx-space-snapshot-model = { workspace = true, features = ["sqlx"] }
+pplx-space-template-model = { workspace = true }
+serde_json = { workspace = true }
+sqlx = { workspace = true, features = ["derive", "json", "postgres", "runtime-tokio", "time", "tls-rustls-aws-lc-rs", "uuid"] }
+thiserror = { workspace = true }
+time = { workspace = true }
+uuid = { workspace = true }
+zstd = { workspace = true }
+
+# internal
+pplx-space-accounts = { workspace = true, features = ["serde", "sqlx"] }
+pplx-space-sandbox-model = { workspace = true, features = ["sqlx"] }
+pplx-space-content-digest = { workspace = true, features = ["serde"] }
+pplx-space-execution-spec = { workspace = true, features = ["serde"] }
+pplx-space-object-store = { workspace = true }
+pplx-space-sandbox-portability = { workspace = true }
+pplx-space-postgres-pool = { workspace = true }
+pplx-space-sql-locator = { workspace = true }
+
+[dev-dependencies]
+async-trait = { workspace = true }
+bytes = { workspace = true }
+pplx-space-cpu-arch = { workspace = true, features = ["serde"] }
+pplx-space-db-test-fixtures = { workspace = true }
+pplx-space-node-test-fixtures = { workspace = true }
+pplx-space-test-env = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt"] }

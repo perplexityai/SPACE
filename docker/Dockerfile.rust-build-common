@@ -31,7 +31,9 @@ ARG WILD_X86_64_SHA256=deb6ee0e5caec798053ec4aafaba042e20a8edf91f08cb4d36268571c
 
 RUN set -eux; \
     package="sccache-v${SCCACHE_VERSION}-x86_64-unknown-linux-musl"; \
-    curl -fsSL \
+    curl --proto '=https' --tlsv1.2 -fsSL \
+      --connect-timeout 20 --max-time 120 \
+      --retry 5 --retry-delay 5 --retry-max-time 270 --retry-all-errors \
       "https://github.com/mozilla/sccache/releases/download/v${SCCACHE_VERSION}/${package}.tar.gz" \
       -o /tmp/sccache.tar.gz; \
     printf '%s  %s\n' "${SCCACHE_X86_64_SHA256}" /tmp/sccache.tar.gz | sha256sum -c -; \
@@ -41,7 +43,9 @@ RUN set -eux; \
 
 RUN set -eux; \
     package="wild-linker-${WILD_VERSION}-x86_64-unknown-linux-gnu"; \
-    curl -fsSL \
+    curl --proto '=https' --tlsv1.2 -fsSL \
+      --connect-timeout 20 --max-time 120 \
+      --retry 5 --retry-delay 5 --retry-max-time 270 --retry-all-errors \
       "https://github.com/wild-linker/wild/releases/download/${WILD_VERSION}/${package}.tar.gz" \
       -o /tmp/wild.tar.gz; \
     printf '%s  %s\n' "${WILD_X86_64_SHA256}" /tmp/wild.tar.gz | sha256sum -c -; \
@@ -113,7 +117,7 @@ RUN --mount=type=secret,id=aws_web_identity_token \
       case "${SPACE_RUST_ARTIFACT_SET}" in \
         worker) \
           run-cargo-with-sccache cargo chef cook --locked --release --recipe-path recipe.json \
-            --features "pplx-space-node-api-svc/otel,pplx-space-node-api-svc/datadog,pplx-space-node-api-svc/k8s,pplx-space-internal-api-svc/otel,pplx-space-internal-api-svc/datadog,pplx-space-internal-api-svc/k8s,pplx-space-node-ctl-svc/otel,pplx-space-node-ctl-svc/datadog,pplx-space-node-ctl-svc/kubernetes,pplx-space-node-mgr-svc/otel,pplx-space-node-mgr-svc/datadog,pplx-space-build-mgr-svc/otel,pplx-space-build-mgr-svc/datadog,pplx-space-build-mgr-svc/k8s,pplx-space-runtime-supervisor-svc/otel,pplx-space-runtime-supervisor-svc/datadog,pplx-space-runtime-manager-svc/otel,pplx-space-runtime-manager-svc/datadog,pplx-space-sbxmgr-svc/otel,pplx-space-sbxmgr-svc/datadog,pplx-space-spaced-host-svc/otel,pplx-space-spaced-host-svc/datadog,pplx-space-net-gateway-svc/otel,pplx-space-net-gateway-svc/datadog,pplx-space-tmplmgr-svc/otel,pplx-space-tmplmgr-svc/datadog,pplx-space-volmgr-svc/otel,pplx-space-volmgr-svc/datadog" \
+            --features "pplx-space-node-api-svc/otel,pplx-space-node-api-svc/datadog,pplx-space-node-api-svc/k8s,pplx-space-internal-api-svc/otel,pplx-space-internal-api-svc/datadog,pplx-space-internal-api-svc/k8s,pplx-space-node-ctl-svc/otel,pplx-space-node-ctl-svc/datadog,pplx-space-node-ctl-svc/kubernetes,pplx-space-node-mgr-svc/otel,pplx-space-node-mgr-svc/datadog,pplx-space-build-mgr-svc/otel,pplx-space-build-mgr-svc/datadog,pplx-space-build-mgr-svc/k8s,pplx-space-node-runtime-supervisor-svc/otel,pplx-space-node-runtime-supervisor-svc/datadog,pplx-space-node-runtime-manager-svc/otel,pplx-space-node-runtime-manager-svc/datadog,pplx-space-sbx-mgr-svc/otel,pplx-space-sbx-mgr-svc/datadog,pplx-space-spaced-host-svc/otel,pplx-space-spaced-host-svc/datadog,pplx-space-net-gateway-svc/otel,pplx-space-net-gateway-svc/datadog,pplx-space-template-mgr-svc/otel,pplx-space-template-mgr-svc/datadog,pplx-space-volmgr-svc/otel,pplx-space-volmgr-svc/datadog" \
             --bin space-buildmgr \
             --bin space-buildmgr-svc \
             --bin space-tmplmgr \
@@ -158,7 +162,7 @@ RUN --mount=type=secret,id=aws_web_identity_token \
           ;; \
         cluster-controller) \
           run-cargo-with-sccache cargo chef cook --locked --release --recipe-path recipe.json \
-            --features "pplx-space-cluster-controller/otel,pplx-space-cluster-controller/datadog" \
+            --features "pplx-space-cluster-controller-svc/otel,pplx-space-cluster-controller-svc/datadog" \
             --bin space-cluster-controller \
           ;; \
         workspace) \
@@ -199,11 +203,11 @@ RUN --mount=type=secret,id=aws_web_identity_token \
       -F pplx-space-node-mgr-svc/otel,pplx-space-node-mgr-svc/datadog \
       -F pplx-space-build-mgr-svc/otel,pplx-space-build-mgr-svc/datadog \
       -F pplx-space-build-mgr-svc/k8s \
-      -F pplx-space-runtime-manager-svc/otel,pplx-space-runtime-manager-svc/datadog \
-      -F pplx-space-sbxmgr-svc/otel,pplx-space-sbxmgr-svc/datadog \
+      -F pplx-space-node-runtime-manager-svc/otel,pplx-space-node-runtime-manager-svc/datadog \
+      -F pplx-space-sbx-mgr-svc/otel,pplx-space-sbx-mgr-svc/datadog \
       -F pplx-space-spaced-host-svc/otel,pplx-space-spaced-host-svc/datadog \
       -F pplx-space-net-gateway-svc/otel,pplx-space-net-gateway-svc/datadog \
-      -F pplx-space-tmplmgr-svc/otel,pplx-space-tmplmgr-svc/datadog \
+      -F pplx-space-template-mgr-svc/otel,pplx-space-template-mgr-svc/datadog \
       -F pplx-space-volmgr-svc/otel,pplx-space-volmgr-svc/datadog \
       --bin space-buildmgr \
       --bin space-buildmgr-svc \
@@ -243,7 +247,7 @@ RUN --mount=type=secret,id=aws_web_identity_token \
       target/release/space-runtime-supervisor-svc \
       target/release/space-runtime-supervisor-compatibility \
       run-cargo-with-sccache cargo build --locked --release \
-        -F pplx-space-runtime-supervisor-svc/otel,pplx-space-runtime-supervisor-svc/datadog \
+        -F pplx-space-node-runtime-supervisor-svc/otel,pplx-space-node-runtime-supervisor-svc/datadog \
         --bin space-runtime-supervisor-svc
 
 FROM build-context AS build-builder
@@ -277,7 +281,7 @@ FROM build-context AS build-cluster-controller
 
 RUN --mount=type=secret,id=aws_web_identity_token \
     run-cargo-with-sccache cargo build --locked --release \
-      -F pplx-space-cluster-controller/otel,pplx-space-cluster-controller/datadog \
+      -F pplx-space-cluster-controller-svc/otel,pplx-space-cluster-controller-svc/datadog \
       --bin space-cluster-controller
 
 FROM public.ecr.aws/docker/library/debian:bookworm-slim AS binary-downloader-base
@@ -298,7 +302,9 @@ RUN set -eux; \
         arm64) asset=grpc_health_probe-linux-arm64; sha256=98792fd8c3356991735df46c8d1fe415d7825ff7a988ac2ba18159ed801097a4 ;; \
         *) echo "unsupported TARGETARCH=${TARGETARCH}"; exit 1 ;; \
       esac; \
-      curl -fsSL \
+      curl --proto '=https' --tlsv1.2 -fsSL \
+        --connect-timeout 20 --max-time 120 \
+        --retry 5 --retry-delay 5 --retry-max-time 270 --retry-all-errors \
         "https://github.com/grpc-ecosystem/grpc-health-probe/releases/download/${GRPC_HEALTH_PROBE_VERSION}/${asset}" \
         -o /grpc_health_probe; \
       printf '%s  %s\n' "${sha256}" /grpc_health_probe | sha256sum -c -; \

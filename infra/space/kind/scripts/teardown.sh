@@ -27,7 +27,9 @@
 #   bash infra/space/kind/scripts/teardown.sh --keep-cluster   # remove workloads, keep kind cluster
 set -euo pipefail
 
-KIND_CLUSTER="${SPACE_KIND_CLUSTER:-space-local}"
+# shellcheck source=../lib/cluster-name.sh
+source "$(dirname "${BASH_SOURCE[0]}")/../lib/cluster-name.sh"
+space_kind_resolve_cluster_name
 NAMESPACE=space
 SANDBOX_NAMESPACE=sandboxes
 PF_PIDFILE="${SPACE_PORT_FORWARD_PIDFILE:-/tmp/space-local-pf.pids}"

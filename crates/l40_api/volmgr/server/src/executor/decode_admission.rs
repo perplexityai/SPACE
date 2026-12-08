@@ -1,0 +1,188 @@
+//! Codec-admission bypass for decodes of small snapshot artifact classes.
+//!
+//! Frame-header admission (`acquire_codec_permit_for_decode`) can only skip
+//! a permit when the zstd header pledges a small content size, and the push
+//! path's streaming encoders never write that field. Without this bypass,
+//! every `metadata` and `vmstate` pull queued behind gigabyte decodes even
+//! though their decode costs microseconds, and `metadata` sits on the serial
+//! part of every cross-node restore.
+//!
+//! The artifact class does not prove a pass is small: a corrupt or hostile
+//! object can be large on the wire or inflate. A pass bypasses only when its
+//! input fits [`CLASS_BYPASS_MAX_INPUT_BYTES`], which bounds the decrypt and
+//! frame-parsing work, and then runs with its decoded output capped at
+//! [`CLASS_BYPASS_MAX_DECODED_BYTES`]; on overflow the caller discards the
+//! output and restarts the pass under a codec permit instead of failing the
+//! pull.
+
+use std::future::Future;
+use std::io::{Read, Write};
+use std::path::Path;
+use std::time::Instant;
+
+use crate::materialization::MaterializationMode;
+use pplx_space_artifact_model::SnapshotArtifact;
+use pplx_space_volmgr_store::jobs::{Job, JobError, JobFailureReason};
+
+use crate::codec_admission::CodecPermit;
+
+use super::{
+    TransferExecutor, TransferPayload, TransferPhase, emit_transfer_phase_duration,
+    transfer_artifact_tag,
+};
+
+pub(super) use pplx_space_zstd_stream::{
+    CappedDecode, DecodedOutputCap, is_output_cap_exceeded, over_cap_or,
+};
+
+// Legitimate `metadata` and `vmstate` objects are tens of KiB on the wire and
+// decoded, so both bounds leave well over an order of magnitude of growth
+// headroom.
+
+/// Largest input a class-bypassed pass reads. Decode work is not bounded by
+/// output alone: a stream of empty zstd frames parses at roughly 7 ms per MiB
+/// while writing nothing, so this keeps even a pathological input to about
+/// ten milliseconds of unadmitted decrypt and decode CPU.
+pub(super) const CLASS_BYPASS_MAX_INPUT_BYTES: u64 = 1024 * 1024;
+
+/// Largest decoded output a class-bypassed pass writes before it is
+/// abandoned and restarted under a permit.
+pub(super) const CLASS_BYPASS_MAX_DECODED_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Whether decodes of `artifact` skip codec admission under the output cap.
+pub(super) fn bypasses_decode_admission(artifact: Option<SnapshotArtifact>) -> bool {
+    match artifact {
+        Some(SnapshotArtifact::Metadata | SnapshotArtifact::VmState) => true,
+        Some(
+            SnapshotArtifact::Memory
+            | SnapshotArtifact::Rootfs
+            | SnapshotArtifact::RootfsBtrfsSend
+            | SnapshotArtifact::EncryptedSnapshotVolume
+            | SnapshotArtifact::EncryptedRootfsCow,
+        )
+        | None => false,
+    }
+}
+
+/// How one decode pass was admitted.
+pub(super) enum DecodeGate {
+    /// Holds a codec permit, or needs none (`None`: the frame header proved
+    /// the decode small, or the pass decodes nothing): run to completion.
+    Permit(Option<CodecPermit>),
+    /// Skipped admission by artifact class: abandon the pass once it
+    /// writes more than [`CLASS_BYPASS_MAX_DECODED_BYTES`].
+    Capped,
+}
+
+impl DecodeGate {
+    pub(super) fn holds_permit(&self) -> bool {
+        matches!(self, Self::Permit(Some(_)))
+    }
+
+    /// Split into the permit the blocking pass must hold and its output cap.
+    pub(super) fn into_parts(self) -> (Option<CodecPermit>, Option<u64>) {
+        match self {
+            Self::Permit(permit) => (permit, None),
+            Self::Capped => (None, Some(CLASS_BYPASS_MAX_DECODED_BYTES)),
+        }
+    }
+}
+
+/// `zstd::stream::copy_decode` under an optional output cap.
+pub(super) fn copy_decode_capped(
+    reader: impl Read,
+    writer: impl Write,
+    max_bytes: Option<u64>,
+) -> Result<CappedDecode<()>, JobError> {
+    over_cap_or(zstd::stream::copy_decode(
+        reader,
+        DecodedOutputCap::new(writer, max_bytes),
+    ))
+    .map_err(|e| JobError::Permanent(format!("zstd decompress: {e}")))
+}
+
+impl TransferExecutor {
+    /// Run one pull's decode `pass` of `path` under codec admission.
+    ///
+    /// `wait_phase` names the metric for time spent waiting on a permit;
+    /// `None` means the pass decodes nothing and runs unadmitted. Classes
+    /// that [`bypasses_decode_admission`] first run under
+    /// [`DecodeGate::Capped`] when their input fits
+    /// [`CLASS_BYPASS_MAX_INPUT_BYTES`],
+    /// and a pass that overflows is restarted once under a codec permit,
+    /// taken even if the frame header pledges a small size; the restart is
+    /// uncapped and cannot overflow again.
+    /// Returns when the completed pass started, for its duration metric.
+    pub(super) async fn run_admitted_decode<T, E, Fut>(
+        &self,
+        job: &Job,
+        p: &TransferPayload,
+        mode: MaterializationMode,
+        wait_phase: Option<TransferPhase>,
+        path: &Path,
+        pass: impl Fn(DecodeGate) -> Fut,
+    ) -> Result<(Instant, Result<T, E>), JobError>
+    where
+        Fut: Future<Output = Result<CappedDecode<T>, E>>,
+    {
+        let snapshot_artifact = p.effective_snapshot_artifact();
+        let artifact = transfer_artifact_tag(snapshot_artifact);
+        let emit_wait = |gate: &DecodeGate, waited_since: Instant| {
+            if let Some(phase) = wait_phase
+                && gate.holds_permit()
+            {
+                emit_transfer_phase_duration(&job.kind, artifact, phase, mode, waited_since);
+            }
+        };
+        let waited_since = Instant::now();
+        let gate = match wait_phase {
+            None => DecodeGate::Permit(None),
+            Some(_)
+                if bypasses_decode_admission(snapshot_artifact)
+                    && tokio::fs::metadata(path)
+                        .await
+                        .is_ok_and(|meta| meta.len() <= CLASS_BYPASS_MAX_INPUT_BYTES) =>
+            {
+                DecodeGate::Capped
+            }
+            Some(_) => DecodeGate::Permit(
+                self.acquire_codec_permit_for_decode(path, job.priority)
+                    .await?,
+            ),
+        };
+        emit_wait(&gate, waited_since);
+        let started_at = Instant::now();
+        match pass(gate).await {
+            Ok(CappedDecode::Complete(value)) => return Ok((started_at, Ok(value))),
+            Ok(CappedDecode::OverCap) => {}
+            Err(error) => return Ok((started_at, Err(error))),
+        }
+
+        tracing::warn!(
+            job_id = %job.job_id,
+            subject_id = %p.subject_id,
+            artifact,
+            max_decoded_bytes = CLASS_BYPASS_MAX_DECODED_BYTES,
+            "unadmitted decode exceeded its output cap; restarting under codec admission"
+        );
+        crate::metrics::transfer_decode_bypass_overflow(&job.kind, artifact);
+        // The overflow proved this object is not the small artifact its
+        // class implies, so the restart takes a permit unconditionally,
+        // whatever size the frame header pledges.
+        let waited_since = Instant::now();
+        let gate = DecodeGate::Permit(Some(self.acquire_codec_permit(job.priority).await?));
+        emit_wait(&gate, waited_since);
+        let started_at = Instant::now();
+        match pass(gate).await {
+            Ok(CappedDecode::Complete(value)) => Ok((started_at, Ok(value))),
+            Ok(CappedDecode::OverCap) => Err(JobError::permanent_with_reason(
+                JobFailureReason::Internal,
+                "an uncapped decode reported an output-cap overflow",
+            )),
+            Err(error) => Ok((started_at, Err(error))),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

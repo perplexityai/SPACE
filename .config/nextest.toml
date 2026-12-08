@@ -1,7 +1,28 @@
 experimental = ["setup-scripts"]
 
+# Each test's time, which ci/scripts/check-test-durations.py holds to
+# ci/test-duration-budget.toml in CI. nextest writes it under its store, in
+# the workspace's target/ whatever CARGO_TARGET_DIR says:
+# target/nextest/default/junit.xml.
+[store]
+dir = "target/nextest"
+
+[profile.default.junit]
+path = "junit.xml"
+
+# The Rust tests job's side checks run their own nextest beside the workspace
+# run (run_side_checks in ci/scripts/lib/rust-side-checks.sh). Under this
+# profile they write under target/nextest/side-checks, so a side run ending
+# after the workspace run cannot replace the report the duration check reads.
+# It inherits everything else from the default profile.
+[profile.side-checks]
+
 [scripts.setup.postgres]
 command = "bash ci/scripts/setup-nextest-postgres.sh"
+slow-timeout = { period = "30s", terminate-after = 4 }
+
+[scripts.setup.bare-postgres]
+command = "bash ci/scripts/setup-nextest-postgres.sh --bare"
 slow-timeout = { period = "30s", terminate-after = 4 }
 
 [scripts.setup.redis]
@@ -21,25 +42,32 @@ slow-timeout = { period = "30s", terminate-after = 4 }
 # only cost them their own container and their own copy of the template. Its
 # postgres_baseline_tests take the raw fixture too, and without the shared
 # server they would need a Docker socket the default CI job does not have.
-# Spaced host tests use only local sockets; common-svc's dev dependency
-# otherwise pulls them into this transitive fixture selection.
 filter = '''
 (rdeps(pplx-space-db-test-fixtures)
- and not package(pplx-space-db-migrate)
- and not package(pplx-space-spaced-host-server))
+ and not package(pplx-space-db-migrate))
 or test(postgres_collision_repair_tests)
 or test(postgres_lock_retry_tests)
+or test(postgres_invalid_index_tests)
 or (package(pplx-space-db-migrate) and test(user_password::))
 or (package(pplx-space-db-migrate) and test(postgres_baseline_tests::))
 '''
 setup = "postgres"
 
 [[profile.default.scripts]]
-# Publishes SPACE_TEST_REDIS_URL, which client_concurrency's and
-# cluster_admission's Redis-backed tests already prefer over starting their
-# own per-test container (see try_redis_url in both modules). Scoped to the
-# api package only; nothing else in the workspace reads that env var.
-filter = "package(pplx-space-api)"
+# The migrator's execution-record view pins provision the same cluster-global
+# roles as its bootstrap-role tests, but share one bare server: the first
+# bootstraps and migrates a template database on it, and each clones that.
+# Sharing is safe because every pin works in its own database and any pin
+# that converges the shared roles converges them to the same values.
+filter = "package(pplx-space-db-migrate) and test(/^bootstrap_roles::tests::execution_record_view_tests::/)"
+setup = "bare-postgres"
+
+[[profile.default.scripts]]
+# Publishes SPACE_TEST_REDIS_URL, which the Redis-backed tests prefer over
+# starting their own per-test container (see try_redis_url in
+# pplx-space-db-test-fixtures, the one helper they all call).
+# Scoped to the packages whose tests read that env var.
+filter = "package(pplx-space-api) or package(pplx-space-redis-limiter) or package(pplx-space-sandbox-admission) or package(pplx-space-sandbox-admission-store)"
 setup = "redis"
 
 [[profile.default.overrides]]
@@ -53,6 +81,20 @@ or binary_id(pplx-space-spaced-guest-server::it)
 or package(pplx-space-volmgr)
 '''
 priority = 10
+
+[[profile.default.overrides]]
+# Each bootstrap-role test starts its own Postgres container and prints two
+# stderr lines (pg_test_support.rs): one timing the fixture's setup steps, and
+# one timing the container's removal when the test ends. Shown for passing runs
+# too, so a test that runs slow says whether setup or removal took the time;
+# the rest of its duration is its body plus the harness's overhead. nextest
+# shows a test's whole output, its stdout included, about 18 lines a test.
+# `final` prints them in one block after the run's summary, each under a repeat
+# of the test's PASS line and duration, rather than between the run's progress
+# lines. The execution-record view pins are left out: on the bare server they
+# start no container and print no timing lines.
+filter = "package(pplx-space-db-migrate) and test(/^bootstrap_roles::tests::postgres_bootstrap_tests::/)"
+success-output = "final"
 
 # Tests that need more than an ordinary user, and tests whose root path differs
 # from their unprivileged one. GitHub CI runs `not group(privileged)` as an
@@ -72,22 +114,44 @@ priority = 10
 [test-groups.privileged]
 max-threads = 8
 
+# The state-render shards each write and read a few hundred rows through
+# every API surface on the run's shared Postgres server. Run together they
+# slowed each other to 2.5-4 s in CI, so at most two run at once.
+[test-groups.state-render]
+max-threads = 2
+
+[[profile.default.overrides]]
+filter = 'package(pplx-space-api) and test(/^routes::e2b::state_render_tests::each_surface_renders_stored_lifecycle_and_observed_status::/)'
+test-group = "state-render"
+
 [[profile.default.overrides]]
 # Shared btrfs tests receive a disposable filesystem from the privileged CI
 # wrapper. Other opt-in tests keep their separate activation requirements.
 #
-# Root alone: clone_tree, transfer_directory, the credmgr volume-socket tests
-# and the spaced worker binaries switch between real service uids. The
-# router's descriptor reads use pidfd_getfd,
-# which Docker's default seccomp profile allows only with CAP_SYS_PTRACE. The
-# bootstrap-role tests each start a virgin Postgres container.
+# Root alone: clone_tree, transfer_directory, snapshot_upload's deferred
+# metadata test, snapshot_restore's staging test, the credmgr volume-socket
+# tests and the spaced worker binaries switch between real service uids. The
+# router's descriptor reads and the runtime supervisor's net-gateway socket
+# handover use pidfd_getfd, which Docker's default seccomp profile allows only
+# with CAP_SYS_PTRACE; the handover's namespace check also needs CAP_NET_ADMIN.
+# The bootstrap-role tests each start a virgin Postgres container, and the
+# execution-record view pins share one.
 #
 # Root halves of split tests, whose unprivileged halves run outside the group:
 # encrypted_volumes reads the published copy as uid 65534; permission_tree
-# rewrites ownership between distinct uids and covers the private shelter.
+# rewrites ownership between distinct uids and covers the private shelter;
+# netns enters its own network namespace, which only root may.
 # gateway_isolation and the net-gateway-client test (which mounts a private
 # root over the node's fixed paths) skip when not root, and fail instead when
 # CI sets SPACE_CI_REQUIRE_TEST_PRIVILEGE, as the root halves do.
+#
+# Root to create network namespaces and nftables tables: the node-mgr firewall
+# installation tests and the external address read.
+#
+# Root to mount a private root over the node's fixed paths, as the
+# net-gateway-client test does: sbx-mgr's guest-update driver tests serve a
+# sandbox's spaced-host socket and the root-owned update authority there. They
+# skip when not root, and fail when CI sets SPACE_CI_REQUIRE_TEST_PRIVILEGE.
 #
 # Root only for an incidental step, until the test loses it: the net-gateway
 # exemption test's relay sets SO_MARK (CAP_NET_RAW).
@@ -100,17 +164,18 @@ max-threads = 8
 filter = '''
 (package(pplx-space-node-runtime-supervisor) and test(/^contained_launcher::linux::tests::/))
 or (package(pplx-space-node-runtime-core) and test(/^control::cloud_hypervisor::tests::/))
-or (package(pplx-space-common-io) and test(=reflink::tests::nocow_preparation_clones_shared_extents_and_rejects_aliases))
-or (package(pplx-space-node-mgr) and test(=btrfs::tests::signal_during_backpressured_send_does_not_replay_the_ioctl))
+or (package(pplx-space-node-runtime-supervisor) and test(/^service::tests::replaced_gateway_/))
+or (package(pplx-space-reflink) and test(=tests::nocow_preparation_clones_shared_extents_and_rejects_aliases))
+or (package(pplx-space-btrfs) and test(=fd::tests::signal_during_backpressured_send_does_not_replay_the_ioctl))
 or (package(pplx-space-node-runtime-core) and test(=tests::restored_nocow_file_remains_reflink_compatible))
 or (package(pplx-space-node-mgr) and test(=service::cleanup_helpers::tests::teardown_preserves_backing_files_below_stacked_directory_binds))
-or (package(pplx-space-node-runtime-core) and test(=verity::tests::sealing_preserves_links_and_checks_the_actual_inode))
+or (package(pplx-space-fs-verity) and test(=tests::sealing_preserves_links_and_checks_the_actual_inode))
 or (package(pplx-space-node-runtime-core) and test(=artifact_store::execution_cache::tests::sealed_cache_reuses_authenticated_inodes_without_its_source))
 or (package(pplx-space-node-runtime-core) and test(=artifact_store::execution_cache::tests::baked_kernel_sources_and_empty_targets_recover_without_weakening_store_protection))
 or (package(pplx-space-volmgr) and test(=staging::tests::nocow_upload_and_shadow_staging_keep_reflinks))
 or (package(pplx-space-template-mgr) and test(=service::tests::template_refresh_preserves_nocow_and_timestamps))
 or (package(pplx-space-template-mgr) and test(=rootfs_backing::tests::materialization_preserves_bytes_sparsity_and_clone_isolation))
-or (package(pplx-space-node-mgr) and test(=contained_copy::tests::staging_preserves_nocow_sparse_files_and_clone_isolation))
+or (package(pplx-space-nofollow-fs) and test(=contained_copy::tests::staging_preserves_nocow_sparse_files_and_clone_isolation))
 or (package(pplx-space-node-mgr) and test(=service::node_disk_metrics::rootfs_backing::tests::backing_inspection_reads_actual_btrfs_inode_policy))
 or (package(pplx-space-node-mgr) and test(=clone_tree::tests::private_clone_blocks_foreign_uid_grafts_and_shared_clone_is_held))
 or (package(pplx-space-node-mgr) and test(=loop_devices::tests::ensure_capacity_creates_attachable_devices_past_max_loop))
@@ -124,6 +189,8 @@ or (package(pplx-space-node-mgr) and test(=service::snapshots::capture_tests::en
 or (package(pplx-space-node-mgr) and test(=encrypted_volume::tests::busy_close_reports_its_holders_and_recovers))
 or (package(pplx-space-node-mgr) and test(=service::artifact_fs::tests::btrfs_pinned_operations_survive_path_replacement_and_nested_cleanup))
 or (package(pplx-space-node-mgr) and test(=service::artifact_fs::receive::tests::receive_keeps_destination_identity_through_scrub_and_publication))
+or (package(pplx-space-node-mgr) and test(=service::artifact_fs::receive::tests::validation_pins_bytes_and_rejects_before_scrubbing))
+or (package(pplx-space-node-mgr) and test(=service::artifact_fs::receive::tests::a_restarted_send_restores_from_its_complete_stream))
 or (package(pplx-space-node-mgr) and test(=service::artifact_fs::receive::tests::receiver_namespace_follows_host_unmounts_and_stays_contained))
 or (package(pplx-space-node-mgr) and test(=service::btrfs_send_source::tests::retained_source_regenerates_after_producer_deletion_and_receives_on_same_filesystem))
 or (package(pplx-space-node-mgr) and test(=service::btrfs_send_source::tests::retained_sources_keep_the_template_receivable_past_the_uuid_item_search_limit))
@@ -131,19 +198,41 @@ or (package(pplx-space-node-mgr) and test(=service::btrfs_send_source::tests::st
 or (package(pplx-space-node-mgr) and test(=service::btrfs_send_transport::tests::durable_lease_survives_producer_removal_and_cancelled_grpc_reader))
 or (package(pplx-space-node-mgr) and test(=service::prepared_rootfs::tests::prepared_instance_and_clone_use_real_btrfs_subvolumes))
 or (package(pplx-space-node-mgr) and test(/::startup_containment::tests::linux::linux_containment_benchmark$/))
+or (package(pplx-space-node-mgr) and test(=firewall::tests::linux::reinstall_over_a_leftover_sandbox_table_fails_whole))
+or (package(pplx-space-node-mgr) and test(=firewall::tests::linux::scrub_removes_every_owned_table_including_firewall_rules))
+or (package(pplx-space-node-mgr) and test(=firewall::rules::install::tests::install_creates_and_replaces_only_the_owned_table))
+or (package(pplx-space-node-mgr) and test(=firewall::rules::install::tests::late_kernel_refusal_leaves_the_previous_table))
+or (package(pplx-space-node-mgr) and test(=firewall::rules::install::tests::timeout_after_dispatch_is_unknown_and_reaps_the_child))
+or (package(pplx-space-node-mgr) and test(=firewall::rules::verify::tests::linux::live_tables_match_only_their_revision))
+or (package(pplx-space-node-mgr) and test(=firewall::rules::verify::tests::linux::guardless_rule_installed_by_the_installer_is_a_mismatch))
+or (package(pplx-space-node-mgr) and test(=firewall::rules::verify::tests::linux::verified_table_drops_denied_and_established_traffic_only))
+or (package(pplx-space-node-mgr) and test(=slot_pool::firewall_rules::tests::linux::applies_the_accepted_revision_only_to_the_slot_namespace))
+or (package(pplx-space-node-mgr) and test(=service::firewall_sync::fixture::tests::linux::a_delivery_applies_only_to_the_bound_namespace))
+or (package(pplx-space-node-mgr) and test(=service::firewall_sync::fixture::tests::linux::a_delivery_applies_to_every_eligible_namespace))
+or (package(pplx-space-node-mgr) and test(=slot_pool::firewall_rules::observe::tests::linux::reads_real_tables_and_leaves_drift_alone))
+or (package(pplx-space-node-mgr) and test(=net::tests::external_address_is_the_shim_redirect_address))
+or (package(pplx-space-netns) and test(=tests::entering_its_own_namespace_as_root_succeeds))
+or (package(pplx-space-node-mgr) and test(=service::firewall_sync::fixture::tests::linux::a_start_s_first_guest_traffic_meets_the_accepted_assignment))
+or (package(pplx-space-node-mgr) and test(=service::firewall_sync::fixture::tests::linux::a_ruleset_nft_or_the_kernel_refuses_never_reaches_a_slot))
 or (package(pplx-space-sbx-mgr) and test(=transfer_directory::tests::distinct_service_uids_can_exchange_downloads))
+or (package(pplx-space-sbx-mgr) and test(=snapshot_upload::tests::volume_manager_reads_deferred_metadata_through_the_shared_cache_group))
+or (package(pplx-space-sbx-mgr) and test(=snapshot_restore::tests::volume_manager_downloads_into_scoped_restore_staging_through_the_shared_cache_group))
+or (package(pplx-space-sbx-mgr) and test(/^service::guest_update::tests::driver::/))
 or (package(pplx-space-credmgr) and test(=run::tests::volume_socket::real_peers_obey_volume_listener_policy))
 or (package(pplx-space-credmgr) and test(=run::volume_socket::tests::preflight_checks_real_permissions_without_replacing_live_socket))
 or binary_id(pplx-space-spaced-guest-server::worker_subprocess)
+or (package(pplx-space-spaced-guest-update) and test(streaming_stage_enforces_two_slots_and_does_not_unlink_an_open_previous_release))
+or (package(pplx-space-spaced-guest-server) and test(=platform::unix::update::tests::transfer_error_after_complete_payload_does_not_publish_staged_authority))
 or binary_id(pplx-space-spaced-guest-worker::embedding)
 or binary_id(pplx-space-spaced-guest-server::worker_telemetry)
 or (package(pplx-space-spaced-guest-execution) and test(=filesystem::router::tests::a_read_streams_from_the_workers_descriptor_without_relaying_through_it))
 or (package(pplx-space-spaced-guest-execution) and test(=filesystem::router::tests::a_read_through_a_workers_descriptor_ends_with_the_worker))
 or (package(pplx-space-build-mgr) and test(=oci::assembly::tests::real_oci_image_assembles_with_the_space_guest_bundle))
 or (package(pplx-space-build-mgr) and test(=oci::assembly::tests::inline_data::inline_rootfs_stays_clean_through_shrink_and_expansion))
-or (package(pplx-space-build-mgr) and test(/^oci::containerd::tests::real_containerd_exposes_a_flattened_read_only_rootfs::/))
+or (package(pplx-space-oci-image-mount) and test(/^tests::real_containerd_exposes_a_flattened_read_only_rootfs::/))
 or (package(pplx-space-net-gateway) and test(=tcp_proxy::tests::tls_interception::interception_exemptions_relay_original_tls_only_after_admission))
 or (package(pplx-space-net-gateway-client) and test(=tests::sandbox_connections_ignore_replaced_alias_and_reject_legacy_only_gateway))
 or (package(pplx-space-db-migrate) and test(/^bootstrap_roles::tests::postgres_bootstrap_tests::/))
+or (package(pplx-space-db-migrate) and test(/^bootstrap_roles::tests::execution_record_view_tests::/))
 '''
 test-group = "privileged"

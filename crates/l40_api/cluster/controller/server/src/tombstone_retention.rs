@@ -1,0 +1,254 @@
+use pplx_space_node_model::SubstrateKind;
+use pplx_space_node_registration_store::direct::registry as direct_registry;
+use pplx_space_sandbox_model::SandboxId;
+use std::time::{Duration, Instant};
+
+use pplx_space_node_registration_store::direct;
+use pplx_space_postgres_pool::{Db, DbError};
+use pplx_space_sandbox_store::tombstone;
+use tokio::time::MissedTickBehavior;
+use tokio_util::sync::CancellationToken;
+
+const DEFAULT_TICK: Duration = Duration::from_secs(300);
+// One retention for every tombstone kind. The sandbox store owns the value
+// because the API's user delete reports when a deleted sandbox's row leaves;
+// its organization delete reports when a deleted template's does from the
+// same value.
+const DEFAULT_RETENTION: Duration = pplx_space_sandbox_store::DELETED_SANDBOX_RETENTION;
+const DEFAULT_MAX_RECORDS_PER_TICK: u32 = 1_000;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReconcilerConfig {
+    pub tick: Duration,
+    pub retention: Duration,
+    pub max_records_per_tick: u32,
+}
+
+impl Default for ReconcilerConfig {
+    fn default() -> Self {
+        Self {
+            tick: DEFAULT_TICK,
+            retention: DEFAULT_RETENTION,
+            max_records_per_tick: DEFAULT_MAX_RECORDS_PER_TICK,
+        }
+    }
+}
+
+impl ReconcilerConfig {
+    pub fn from_env() -> Self {
+        Self::default()
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct TickReport {
+    pub direct_nodes_deleted: u64,
+    pub templates_deleted: u64,
+    pub deleted_sandboxes_deleted: u64,
+    /// Snapshot storage locations the sandbox prune detached for the
+    /// snapshot-storage sweeper, which can delete their objects.
+    pub storage_locations_detached: u64,
+    pub direct_node_tombstones: u64,
+    pub template_tombstones: u64,
+    pub deleted_sandbox_rows: u64,
+}
+
+impl TickReport {
+    fn total(self) -> u64 {
+        self.direct_nodes_deleted
+            .saturating_add(self.templates_deleted)
+            .saturating_add(self.deleted_sandboxes_deleted)
+    }
+}
+
+pub trait RetentionSink: Send + Sync + 'static {
+    fn prune_tombstones(
+        &self,
+        retention: Duration,
+        max_records: u32,
+    ) -> impl std::future::Future<Output = Result<TickReport, DbError>> + Send;
+}
+
+#[derive(Clone)]
+pub struct TombstoneRetentionStore {
+    db: Db,
+}
+
+impl TombstoneRetentionStore {
+    pub fn new(db: impl Into<Db>) -> Self {
+        Self { db: db.into() }
+    }
+}
+
+impl RetentionSink for TombstoneRetentionStore {
+    async fn prune_tombstones(
+        &self,
+        retention: Duration,
+        max_records: u32,
+    ) -> Result<TickReport, DbError> {
+        let retention_secs = i64::try_from(retention.as_secs()).unwrap_or(i64::MAX);
+        let max_records = i64::from(max_records);
+        let mut tx = self.db.begin().await?;
+
+        let direct_nodes_deleted = direct::prune_expired_direct_node_tombstones(
+            &mut tx,
+            retention_secs,
+            max_records,
+            SubstrateKind::Space,
+        )
+        .await?;
+
+        let templates_deleted = pplx_space_template_store::templates::prune_deleted(
+            &mut tx,
+            retention_secs,
+            max_records,
+        )
+        .await?;
+
+        let pruned_sandboxes =
+            tombstone::prune_deleted_sandboxes(&mut tx, retention_secs, max_records).await?;
+        // Same rationale as the sandbox store's delete_with_dependents (this
+        // reaper predates it): receipts are not foreign-keyed to `sandboxes`,
+        // and an orphaned receipt is unreachable by the suspended-fossil drain.
+        let deleted_reservations = pruned_sandboxes
+            .sandbox_ids
+            .iter()
+            .map(|id| SandboxId::from_uuid(*id))
+            .collect::<Vec<_>>();
+        pplx_space_cluster_pool::WarmPoolStore::delete_claimed_slots_for_retired_executions(
+            &mut tx,
+            &deleted_reservations,
+        )
+        .await?;
+        let deleted_sandboxes_deleted = pruned_sandboxes.sandbox_ids.len() as u64;
+        let storage_locations_detached = pruned_sandboxes.storage_locations_detached;
+
+        let direct_node_tombstones_count =
+            direct_registry::count_tombstones(&mut tx, SubstrateKind::Space).await?;
+        let direct_node_tombstones = count_to_u64(direct_node_tombstones_count);
+        let template_tombstones_count =
+            pplx_space_template_store::templates::count_deleted(&mut tx).await?;
+        let template_tombstones = count_to_u64(template_tombstones_count);
+        let deleted_sandbox_rows_count = pplx_space_sandbox_store::deleted_rows::count(&mut tx)
+            .await
+            .map_err(|pplx_space_sandbox_store::SandboxStoreError::Database(error)| error)?;
+        let deleted_sandbox_rows = count_to_u64(deleted_sandbox_rows_count);
+
+        tx.commit().await?;
+
+        Ok(TickReport {
+            direct_nodes_deleted,
+            templates_deleted,
+            deleted_sandboxes_deleted,
+            storage_locations_detached,
+            direct_node_tombstones,
+            template_tombstones,
+            deleted_sandbox_rows,
+        })
+    }
+}
+
+pub struct Reconciler<S> {
+    config: ReconcilerConfig,
+    sink: S,
+}
+
+impl<S> Reconciler<S>
+where
+    S: RetentionSink,
+{
+    pub fn new(config: ReconcilerConfig, sink: S) -> Self {
+        Self { config, sink }
+    }
+
+    pub async fn tick(&self) -> Result<TickReport, DbError> {
+        let report = self
+            .sink
+            .prune_tombstones(self.config.retention, self.config.max_records_per_tick)
+            .await?;
+        crate::metrics::tombstone::retained_rows("direct_node", report.direct_node_tombstones);
+        crate::metrics::tombstone::retained_rows("template", report.template_tombstones);
+        crate::metrics::tombstone::retained_rows("sandbox", report.deleted_sandbox_rows);
+        if report.total() > 0 {
+            crate::metrics::tombstone::retention_deleted(
+                "direct_node",
+                report.direct_nodes_deleted,
+            );
+            crate::metrics::tombstone::retention_deleted("template", report.templates_deleted);
+            crate::metrics::tombstone::retention_deleted(
+                "sandbox",
+                report.deleted_sandboxes_deleted,
+            );
+            crate::metrics::tombstone::retention_storage_locations_detached(
+                report.storage_locations_detached,
+            );
+            tracing::info!(
+                direct_nodes_deleted = report.direct_nodes_deleted,
+                templates_deleted = report.templates_deleted,
+                deleted_sandboxes_deleted = report.deleted_sandboxes_deleted,
+                storage_locations_detached = report.storage_locations_detached,
+                "tombstone retention pruned expired rows"
+            );
+        }
+        Ok(report)
+    }
+}
+
+pub async fn run<S>(config: ReconcilerConfig, sink: S, shutdown_token: CancellationToken)
+where
+    S: RetentionSink,
+{
+    tracing::info!(
+        tick_secs = config.tick.as_secs(),
+        retention_secs = config.retention.as_secs(),
+        max_records_per_tick = config.max_records_per_tick,
+        "starting tombstone-retention reconciler"
+    );
+
+    let reconciler = Reconciler::new(config.clone(), sink);
+    let mut interval = tokio::time::interval(config.tick);
+    interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    interval.tick().await;
+
+    loop {
+        tokio::select! {
+            _ = shutdown_token.cancelled() => break,
+            _ = interval.tick() => {
+                let started = Instant::now();
+                match reconciler.tick().await {
+                    Ok(report) => {
+                        tracing::debug!(
+                            direct_nodes_deleted = report.direct_nodes_deleted,
+                            templates_deleted = report.templates_deleted,
+                            deleted_sandboxes_deleted = report.deleted_sandboxes_deleted,
+                            storage_locations_detached = report.storage_locations_detached,
+                            direct_node_tombstones = report.direct_node_tombstones,
+                            template_tombstones = report.template_tombstones,
+                            deleted_sandbox_rows = report.deleted_sandbox_rows,
+                            elapsed_ms = started.elapsed().as_millis(),
+                            "tombstone-retention tick completed"
+                        );
+                    }
+                    Err(error) => {
+                        tracing::warn!(error = %error, "tombstone-retention tick failed");
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn run_with_pool(
+    config: ReconcilerConfig,
+    db: impl Into<Db>,
+    shutdown_token: CancellationToken,
+) -> impl std::future::Future<Output = ()> {
+    run(config, TombstoneRetentionStore::new(db), shutdown_token)
+}
+
+fn count_to_u64(value: i64) -> u64 {
+    u64::try_from(value).unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests;

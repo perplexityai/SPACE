@@ -1,7 +1,8 @@
 # SPACE data store development
 
-This README is human-facing documentation. Agent instructions are limited to
-`SKILL.md`; this file is not part of the skill's agent context.
+This README is human-facing documentation. Agent instructions are in
+`SKILL.md` and `references/`; this file is not part of the skill's agent
+context.
 
 ## Inspect Postgres in EKS
 

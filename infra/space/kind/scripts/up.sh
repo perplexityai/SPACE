@@ -17,10 +17,13 @@
 # below, since Tilt reads those once, at start. Before a running Tilt is
 # stopped, this run's own refusals are checked: the timeout, storage mode,
 # Rust build and profile, and parallelism, and the cluster's mounts, node
-# image, layout, data and the nodes' vendor copies, against the vendor tree
-# this run stages (assert_restartable); the Tiltfile's load-time refusals are
-# not, and would leave no watcher. Tilt keeps running afterwards and redeploys
-# whatever changes in the checkout; teardown.sh stops it.
+# image, layout, data, substrate and the nodes' vendor copies, against the
+# vendor tree this run stages (assert_restartable), and the telemetry
+# configuration and substrate request that the Tiltfile also refuses at
+# load (the preflight below, kind_stack_assert_substrate_request). A
+# load-time refusal not checked here would leave no watcher.
+# Tilt keeps running afterwards and redeploys whatever changes in the
+# checkout; teardown.sh stops it.
 #
 # Usage:
 #   bash infra/space/kind/scripts/up.sh
@@ -34,7 +37,7 @@
 #                            included) and node publication (default: 1800)
 #   SPACE_KIND_DATADOG_MODE, SPACE_KIND_TELEMETRY_MODE, SPACE_KIND_OBSERVABILITY,
 #   SPACE_KIND_OBSERVABILITY_CONFIG, SPACE_KIND_STORAGE_CREDENTIALS,
-#   SPACE_KIND_RUST_BUILD, SPACE_LOOP_DEVICE_TARGET,
+#   SPACE_KIND_RUST_BUILD, SPACE_KIND_SUBSTRATE, SPACE_LOOP_DEVICE_TARGET,
 #   SPACE_KIND_PRUNE_SUPERSEDED_IMAGES,
 #   SPACE_TILT_PRUNE_HOST_IMAGES, SPACE_TILT_MAX_PARALLEL_UPDATES,
 #   SPACE_SEED_OUTPUT_DIR    see infra/space/kind/README.md
@@ -45,7 +48,8 @@
 #                            the credential-manager authority's AWS integrations
 #                            (sandbox account only)
 #   SPACE_KIND_MIN_FREE_GIB  warn before bring-up when the Docker data root or
-#                            SPACE_KIND_DATA_ROOT has less free (default: 30)
+#                            SPACE_KIND_DATA_ROOT has less free (default: 30,
+#                            plus 10 per SPACE node for the Docker data root)
 #   SPACE_VENDOR_ROOT, SPACE_KIND_DATA_ROOT
 #                            host paths the cluster bind-mounts; see
 #                            infra/space/kind/scripts/lib/kind-host-paths.sh
@@ -66,7 +70,9 @@ esac
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../.." && pwd)"
 KIND_DIR="$REPO_ROOT/infra/space/kind"
-KIND_CLUSTER="${SPACE_KIND_CLUSTER:-space-local}"
+# shellcheck source=../lib/cluster-name.sh
+source "$KIND_DIR/lib/cluster-name.sh"
+space_kind_resolve_cluster_name
 API_URL=http://localhost:8080
 DATA_PLANE_URL=http://localhost:8090
 BOOTSTRAP_TIMEOUT="${SPACE_BOOTSTRAP_TIMEOUT:-1800}"
@@ -104,6 +110,9 @@ SPACE_KIND_CLUSTER="$KIND_CLUSTER" bash "$KIND_DIR/scripts/check-disk-headroom.s
 
 # shellcheck source=../../../../scripts/tests/lib/bootstrap-kind-stack.sh
 source "$REPO_ROOT/scripts/tests/lib/bootstrap-kind-stack.sh"
+# As the Tiltfile refuses it, but before a running Tilt is stopped or a
+# cluster created for it.
+kind_stack_assert_substrate_request
 SKIP_BOOTSTRAP=0
 KIND_STACK_DETACH=0
 
@@ -117,6 +126,7 @@ KIND_STACK_DETACH=0
 TILT_SETTINGS=(
   SPACE_KIND_STORAGE_CREDENTIALS=exchange
   SPACE_KIND_RUST_BUILD=test-hooks
+  SPACE_KIND_SUBSTRATE=kubernetes
   SPACE_KIND_OBSERVABILITY_CONFIG=
   SPACE_TILT_MAX_PARALLEL_UPDATES=8
   SPACE_LOOP_DEVICE_TARGET=
@@ -125,6 +135,7 @@ TILT_SETTINGS=(
   SPACE_SEED_OUTPUT_DIR="$HOME/.space-devbox/kind/seed/build"
   SPACE_KIND_RUST_ARTIFACTS=auto
   SPACE_KIND_RUST_PROFILE=release
+  SPACE_KIND_RUST_INCREMENTAL_CODEGEN=0
   SPACE_KIND_BUILD_CACHE_REPOSITORY=
   # telemetry_config.py OPTIONS
   SPACE_KIND_DATADOG_MODE=off
@@ -189,6 +200,9 @@ assert_restartable() {
     || die "SPACE_KIND_RUST_BUILD=release builds the release profile; unset SPACE_KIND_RUST_PROFILE (got '$SPACE_KIND_RUST_PROFILE')"
   [[ "${SPACE_TILT_MAX_PARALLEL_UPDATES:-8}" =~ ^[1-9][0-9]*$ ]] \
     || die "SPACE_TILT_MAX_PARALLEL_UPDATES must be a positive integer"
+  # build-rust-artifacts.sh refuses any other value, after this Tilt stopped.
+  [[ "${SPACE_KIND_RUST_INCREMENTAL_CODEGEN:-0}" == 0 || "${SPACE_KIND_RUST_INCREMENTAL_CODEGEN:-0}" == 1 ]] \
+    || die "SPACE_KIND_RUST_INCREMENTAL_CODEGEN must be 0 or 1 (got '$SPACE_KIND_RUST_INCREMENTAL_CODEGEN')"
   kind_stack_assert_cluster_mounts
   kind_stack_assert_postgres_data
   # As the bring-up does, so the nodes' vendor copies are compared with the
@@ -228,6 +242,7 @@ cat <<MSG
   Datadog:    $DATADOG_MODE
   Telemetry:  $TELEMETRY_MODE
   Rust build: $(space_kind_rust_build)
+  Substrate:  $(space_kind_substrate)
   Login:      root@local
 
   Smoke:      bash scripts/tests/smoke-kind-e2e.sh

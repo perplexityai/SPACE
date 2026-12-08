@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -41,6 +42,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/anypb"
 	"google.golang.org/protobuf/types/known/durationpb"
@@ -78,14 +80,23 @@ const (
 	sandboxSuspendRestoreStorageURIAnnotation    = "space.pplx.net/suspend-restore-storage-uri"
 	sandboxSuspendRestoreSourceNodeAnnotation    = "space.pplx.net/suspend-restore-source-node"
 	sandboxArtifactRestoreAsNewAnnotation        = "space.pplx.net/fork-disk-restore"
+	sandboxStoppedMaterializationArtifactID      = "space.pplx.net/stopped-materialization-artifact-id"
 	sandboxDiskMibAnnotation                     = "space.pplx.net/disk-mib"
 	sandboxDiskIOMaxOperationsPerSecAnnotation   = "space.pplx.net/disk-io-max-operations-per-sec"
 	sandboxDiskIOMaxBandwidthMiBPerSecAnnotation = "space.pplx.net/disk-io-max-bandwidth-mib-per-sec"
 	sandboxOwnerAnnotation                       = "space.pplx.net/sandbox-owner"
 	sandboxUserAnnotation                        = "space.pplx.net/sandbox-user"
 	sandboxVolumeEncryptionAnnotation            = "space.pplx.net/volume-encryption"
-	kubernetesPodUIDAnnotation                   = "io.kubernetes.pod.uid"
-	kubernetesCriSandboxUIDAnnotation            = "io.kubernetes.cri.sandbox-uid"
+	// The environment a bound pod's work runs under, and whether the
+	// environment placement gate requires it. They mirror
+	// SANDBOX_ENVIRONMENT_ANNOTATION and
+	// SANDBOX_ENVIRONMENT_REQUIRED_ANNOTATION in
+	// crates/l40_api/sandbox/pod/src/environment_labels.rs, which renders
+	// them. The shim reads the environment only when it's required.
+	sandboxEnvironmentAnnotation         = "space.pplx.net/environment"
+	sandboxEnvironmentRequiredAnnotation = "space.pplx.net/environment-required"
+	kubernetesPodUIDAnnotation           = "io.kubernetes.pod.uid"
+	kubernetesCriSandboxUIDAnnotation    = "io.kubernetes.cri.sandbox-uid"
 
 	sandboxStateMaxAttempts       = 3
 	sandboxStateRetryDelay        = 100 * time.Millisecond
@@ -292,19 +303,24 @@ type task struct {
 	traceparent         string // create's serialized trace context, which teardown spans link to
 	generationTeardown  bool   // final durable-teardown policy captured from the pod contract
 	sandboxDetached     bool   // sbx-manager released this execution; teardown never polls it again
+	materializedStopped bool   // the sandbox was staged stopped with no VM; nothing may wake it through this pod
 	legacyStopIssued    bool   // this task initiated the stop preceding legacy deletion
-	releasedAfterExit   bool   // release proof arrived after the VM exited; Kill re-announces the exit
-	containerID         string // OCI container type
-	pid                 int
-	podIP               string
-	netnsPath           string
-	status              tasktypes.Status
-	exitCode            uint32
-	exitedAt            time.Time
-	bundle              string
-	stdout              *os.File
-	stderr              *os.File
-	execs               map[string]*execProcess
+	// exitDeleteRefused records that a Delete of this stopped task ended
+	// without sbx-manager's release, refused or unreachable. containerd v2.1
+	// doesn't retry that exit-path Delete, so Kill retries its release instead.
+	exitDeleteRefused bool
+	releasedAfterExit bool   // release proof arrived after the VM exited; Kill re-announces the exit
+	containerID       string // OCI container type
+	pid               int
+	podIP             string
+	netnsPath         string
+	status            tasktypes.Status
+	exitCode          uint32
+	exitedAt          time.Time
+	bundle            string
+	stdout            *os.File
+	stderr            *os.File
+	execs             map[string]*execProcess
 }
 
 type execProcess struct {
@@ -491,6 +507,10 @@ func (s *spaceTaskService) Create(ctx context.Context, r *taskAPI.CreateTaskRequ
 	if parseErr != nil {
 		return nil, status.Errorf(codes.InvalidArgument, "invalid sandbox start annotations: %v", parseErr)
 	}
+	runtimeUpgrade, parseErr := spec.sandboxRuntimeUpgrade()
+	if parseErr != nil {
+		return nil, status.Errorf(codes.InvalidArgument, "invalid sandbox runtime upgrade annotations: %v", parseErr)
+	}
 	if artifactRestore != nil {
 		artifactRestore.DiskIoMaxOperationsPerSec = sandboxDiskIOMaxOperationsPerSec
 		artifactRestore.DiskIoMaxBandwidthMibPerSec = sandboxDiskIOMaxBandwidthMiBPerSec
@@ -533,6 +553,19 @@ func (s *spaceTaskService) Create(ctx context.Context, r *taskAPI.CreateTaskRequ
 				sandboxActivationAttemptID,
 			),
 		}
+		materializeStopped := sandboxCheckpoint != nil && *sandboxCheckpoint == stoppedMaterializationCheckpoint
+		if materializeStopped {
+			err = stoppedMaterializationRequest(startRequest, spec.sandboxStoppedMaterializationArtifactID())
+			if err != nil {
+				startSpanSbxmgr.End(err)
+				emitShimStepError("create", "stopped_materialization", "stopped_materialization", err)
+				redirect := <-redirectCh
+				if redirect.podIP != "" {
+					removeDataPlaneRedirect(netnsPath, sbxID)
+				}
+				return nil, err
+			}
+		}
 		if sandboxCheckpoint != nil && *sandboxCheckpoint == "stopped" {
 			startRequest.Checkpoint, err = stoppedRestartCheckpoint(startCtx, client, sbxID, startRequest.SuspendRestoreStorageUri)
 			if err != nil {
@@ -546,15 +579,28 @@ func (s *spaceTaskService) Create(ctx context.Context, r *taskAPI.CreateTaskRequ
 			}
 		}
 		var startResp *pb.StartResponse
+		upgradedStopped := runtimeUpgrade != nil && runtimeUpgrade.stopped()
+		startStep, startLabel := "sbxmgr_start", "sbx-manager Start"
+		if runtimeUpgrade != nil {
+			startStep, startLabel = "sbxmgr_upgrade_runtime", "sbx-manager UpgradeRuntime"
+		}
 		if sandboxAutoLifecycle != nil && sandboxAutoLifecycleAuthority == netpb.PolicyAuthority_POLICY_AUTHORITY_CLUSTER {
 			startRequest.ActivationAutoLifecycle = sandboxAutoLifecycle
 			err = requireActivationPolicySupport(startCtx, conn)
 		}
 		if err == nil {
-			if sandboxCheckpoint != nil && *sandboxCheckpoint == "stopped" && startRequest.Checkpoint != nil {
+			switch {
+			case runtimeUpgrade != nil:
+				// The upgrade is the whole of this create: any refusal or
+				// failure fails it, and nothing here falls back to a Start,
+				// which would boot the environment the upgrade moves off.
+				startResp, err = upgradeRuntime(startCtx, client, startRequest, runtimeUpgrade)
+			case materializeStopped || (sandboxCheckpoint != nil && *sandboxCheckpoint == "stopped" && startRequest.Checkpoint != nil):
 				startResp, err = startStoppedCheckpoint(startCtx, client, startRequest)
-			} else {
-				startResp, err = client.Start(startCtx, startRequest)
+			default:
+				startResp, err = callPastUnreadableSeal(startCtx, func(ctx context.Context) (*pb.StartResponse, error) {
+					return client.Start(ctx, startRequest)
+				})
 			}
 		}
 		startSpanSbxmgr.End(err)
@@ -563,8 +609,8 @@ func (s *spaceTaskService) Create(ctx context.Context, r *taskAPI.CreateTaskRequ
 			if redirect.podIP != "" {
 				removeDataPlaneRedirect(netnsPath, sbxID)
 			}
-			emitShimStepError("create", "sbxmgr_start", "sbxmgr_start", err, metricTag("template", sandboxTemplate))
-			return nil, annotateStatus("sbx-manager Start", err)
+			emitShimStepError("create", startStep, startStep, err, metricTag("template", sandboxTemplate))
+			return nil, annotateStatus(startLabel, err)
 		}
 		if redirect.err != nil {
 			if redirect.podIP != "" {
@@ -573,7 +619,18 @@ func (s *spaceTaskService) Create(ctx context.Context, r *taskAPI.CreateTaskRequ
 			emitShimStepError("create", "dataplane_redirect", "dataplane_redirect", redirect.err, metricTag("template", sandboxTemplate))
 			return nil, status.Errorf(codes.Unavailable, "prepare data-plane redirect: %v", redirect.err)
 		}
-		emitShimStepLatency("create", "sbxmgr_start", startRPCStartedAt, shimMetricResultSuccess, metricTag("template", sandboxTemplate))
+		emitShimStepLatency("create", startStep, startRPCStartedAt, shimMetricResultSuccess, metricTag("template", sandboxTemplate))
+		if materializeStopped || upgradedStopped {
+			// sbx-manager staged the disk, or upgraded it and stopped it
+			// again, and left the sandbox stopped. The data-plane redirect
+			// stays, so the control plane can confirm the outcome through it.
+			markMaterializedStopped(t, sbxID, redirect.podIP, netnsPath)
+			s.tasks[r.ID] = t
+			createSucceeded = true
+			logShim("Create: left sandbox %s stopped without a VM (template=%s restore_mode=%s)", sbxID, sandboxTemplate, restoreMode)
+			emitShimOperationLatency("create", createStartedAt, shimMetricResultSuccess, metricTag("template", sandboxTemplate))
+			return &taskAPI.CreateTaskResponse{Pid: uint32(t.pid)}, nil
+		}
 		if startResp.GetPid() == 0 {
 			if redirect.podIP != "" {
 				removeDataPlaneRedirect(netnsPath, sbxID)
@@ -617,6 +674,11 @@ func (s *spaceTaskService) Create(ctx context.Context, r *taskAPI.CreateTaskRequ
 		emitShimStepError("create", "parse_volume_encryption", "parse_volume_encryption", err)
 		return nil, status.Errorf(codes.InvalidArgument, "parse sandbox volume encryption: %v", err)
 	}
+	requiredEnvironment, err := spec.sandboxRequiredEnvironment()
+	if err != nil {
+		emitShimStepError("create", "parse_required_environment", "parse_required_environment", err)
+		return nil, status.Errorf(codes.InvalidArgument, "parse sandbox required environment: %v", err)
+	}
 	// Only a cold create seeds the manager's policy; restores keep the stored one.
 	sandboxNetworkPolicy, err := spec.sandboxNetworkPolicy()
 	if err != nil {
@@ -648,6 +710,19 @@ func (s *spaceTaskService) Create(ctx context.Context, r *taskAPI.CreateTaskRequ
 	}
 	if requestedSandboxID != nil {
 		createReq.SandboxId = ptr(requestedSandboxID.String())
+	}
+	if requiredEnvironment != nil {
+		if err := requireCreateRequiredEnvironmentSupport(ctx, conn); err != nil {
+			emitShimStepError("create", "required_environment_support", "required_environment_support", err)
+			return nil, err
+		}
+		createReq.RequiredEnvironment = requiredEnvironment
+		// The required build's binding names the runtime, so the create
+		// names none. A sandbox-manager that predates required_environment
+		// drops it and then refuses a create without a runtime, rather than
+		// boot whichever build it prefers. That closes the window between the
+		// probe above and this create, if a rollback swaps the manager.
+		createReq.Runtime = ""
 	}
 	createRPCStartedAt := time.Now()
 	createSpan, createCtx := startSpan(ctx, "shim.sbxmgr.create", attribute.String("template", sandboxTemplate))
@@ -690,7 +765,7 @@ func (s *spaceTaskService) Create(ctx context.Context, r *taskAPI.CreateTaskRequ
 		attribute.String("template", sandboxTemplate),
 		attribute.String("sandbox_id", sbxID),
 	)
-	_, err = client.Wake(wakeCtx, &pb.WakeRequest{
+	wakeRequest := &pb.WakeRequest{
 		SandboxId: sbxID,
 		Blocking:  false,
 		StartContext: &pb.WakeStartContext{
@@ -705,6 +780,9 @@ func (s *spaceTaskService) Create(ctx context.Context, r *taskAPI.CreateTaskRequ
 				sandboxActivationAttemptID,
 			),
 		},
+	}
+	_, err = callPastUnreadableSeal(wakeCtx, func(ctx context.Context) (*pb.WakeResponse, error) {
+		return client.Wake(ctx, wakeRequest)
 	})
 	wakeSpanSbxmgr.End(err)
 	redirect := <-redirectCh
@@ -785,6 +863,9 @@ func (s *spaceTaskService) Start(ctx context.Context, r *taskAPI.StartRequest) (
 		if !ok {
 			return nil, errdefs.ErrNotFound
 		}
+		if err := s.refuseMaterializedStoppedLocked("exec"); err != nil {
+			return nil, err
+		}
 		ep.status = tasktypes.Status_RUNNING
 		sandboxID := s.findSandboxIDLocked()
 		if sandboxID == "" {
@@ -806,6 +887,7 @@ type taskTeardownIdentity struct {
 	generationTeardown  bool
 	sandboxDetached     bool
 	legacyStopIssued    bool
+	exitDeleteRefused   bool
 }
 
 func (task *task) teardownIdentity() taskTeardownIdentity {
@@ -815,6 +897,7 @@ func (task *task) teardownIdentity() taskTeardownIdentity {
 		generationTeardown:  task.generationTeardown,
 		sandboxDetached:     task.sandboxDetached,
 		legacyStopIssued:    task.legacyStopIssued,
+		exitDeleteRefused:   task.exitDeleteRefused,
 	}
 }
 
@@ -890,6 +973,32 @@ func releaseTaskAfterGenerationTeardown(ctx context.Context, client pb.SandboxMa
 			)
 		}
 	}
+}
+
+// sbx-manager's markers for a Stop it answered before admitting it
+// (crates/l20_domain/sbx/mgr/protocol/src/lib.rs): STOP_NOT_ADMITTED_METADATA
+// from the Stop handler, and RESTART_RETRY_ON_SUCCESSOR_METADATA from the
+// restart drain, which refuses before any handler runs.
+const (
+	stopNotAdmittedTrailer  = "x-space-stop-not-admitted"
+	retryOnSuccessorTrailer = "x-space-retry-on-successor"
+)
+
+// stopRefused reports whether a failed Stop was certainly not admitted. A
+// Stop sbx-manager marks as not admitted was refused, whatever its code. An
+// unmarked call that ended on this side, or that failed with Unavailable,
+// may have been admitted unseen: a transport drop after admission reports
+// Unavailable too, as do refusals from an sbx-manager that predates the mark.
+// Any other answer is sbx-manager refusing the stop.
+func stopRefused(err error, trailer metadata.MD) bool {
+	if err == nil {
+		return false
+	}
+	if slices.Contains(trailer.Get(stopNotAdmittedTrailer), "true") ||
+		slices.Contains(trailer.Get(retryOnSuccessorTrailer), "true") {
+		return true
+	}
+	return !endedByContext(err) && status.Code(err) != codes.Unavailable
 }
 
 // endedByContext reports whether an RPC failed because its context ended
@@ -975,9 +1084,13 @@ func sandboxStateWithRetry(ctx context.Context, client pb.SandboxManagerClient, 
 // the durable-teardown marker was rolled out. Their controller first
 // stops and backs up retirements, so the shim must not invoke the new suspend
 // protocol against an already-stopped row. It returns true when the observed
-// lifecycle proves the sandbox is gone or this task belongs to a suspend/restore
-// handoff and must not issue a later destructive teardown against the sandbox.
-func releaseLegacyTaskTeardown(ctx context.Context, client pb.SandboxManagerClient, operation string, identity taskTeardownIdentity) (bool, error) {
+// row shows the sandbox is gone, belongs to a stop this task didn't issue, or
+// belongs to a suspend/restore handoff, so the task must not issue a later
+// destructive teardown against the sandbox. recordStopIssued, when set,
+// records on the task whether this task's Kill owns a stop: true just before
+// Kill sends Stop, so a lost reply keeps the ownership, and the prior value
+// again when sbx-manager answers with a refusal.
+func releaseLegacyTaskTeardown(ctx context.Context, client pb.SandboxManagerClient, operation string, identity taskTeardownIdentity, recordStopIssued func(bool)) (bool, error) {
 	if identity.sandboxDetached {
 		return true, nil
 	}
@@ -996,24 +1109,68 @@ func releaseLegacyTaskTeardown(ctx context.Context, client pb.SandboxManagerClie
 	if err != nil {
 		return false, err
 	}
-	switch lifecycle {
-	case pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_STOPPED:
-		// A user STOP parks the rootfs for a later START. Releasing its pod
-		// must not turn that intent into DELETE. A stop issued by this task's
-		// own Kill remains part of intentional legacy pod deletion.
-		if !identity.legacyStopIssued {
+	owned, err := cleanupOwned(sandbox, lifecycle)
+	if err != nil {
+		return false, err
+	}
+	stop := false
+	switch {
+	case owned:
+		// The recorded completion says what the cleanup returns the row to.
+		// MARK_SUSPENDED releases the task, and MARK_STOPPED does unless this
+		// task's own Kill issued the stop. Any other completion, or none,
+		// still falls through to the destructive call.
+		// Only cleanup-owned rows read it: on other rows a completion can be
+		// an armed activation's rollback target, published while the start
+		// runs.
+		switch sandbox.GetCleanup().GetCompletion() {
+		case pb.SandboxCleanupCompletion_SANDBOX_CLEANUP_COMPLETION_MARK_STOPPED:
+			stop = true
+		case pb.SandboxCleanupCompletion_SANDBOX_CLEANUP_COMPLETION_MARK_SUSPENDED:
 			return true, nil
 		}
-	case pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_SUSPENDING,
-		pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_SUSPENDED,
-		pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_RESTORING:
+	case lifecycle == pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_STOPPED,
+		lifecycle == pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_STOPPING:
+		stop = true
+	case lifecycle == pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_SUSPENDING,
+		lifecycle == pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_SUSPENDED,
+		lifecycle == pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_RESTORING:
+		return true, nil
+	}
+	// Any cleanup that returns the row to STOPPED (a user's STOP, an
+	// sbx-manager stop, a failed start of a stopped sandbox, or a recovery)
+	// keeps the rootfs for a later START. Releasing the pod must not turn that
+	// into DELETE, including when the guest exits before sbx-manager finishes
+	// the stop or when the stop's cleanup fails. A stop issued by this task's
+	// own Kill remains part of intentional legacy pod deletion.
+	if stop && !identity.legacyStopIssued {
 		return true, nil
 	}
 
 	switch operation {
 	case "kill":
-		_, err = client.Stop(ctx, &pb.StopRequest{SandboxId: identity.sandboxID})
+		if recordStopIssued != nil {
+			recordStopIssued(true)
+		}
+		var trailer metadata.MD
+		_, err = client.Stop(ctx, &pb.StopRequest{SandboxId: identity.sandboxID}, grpc.Trailer(&trailer))
+		// A Stop that may have been admitted keeps the ownership. Treating a
+		// refused Stop as this task's would turn a later user STOP into DELETE.
+		if stopRefused(err, trailer) && recordStopIssued != nil {
+			recordStopIssued(identity.legacyStopIssued)
+		}
+		// Durable deletion may finish while the Stop runs, as for Delete.
+		if status.Code(err) == codes.NotFound {
+			return true, nil
+		}
 	case "delete":
+		// A retried release only observes. The id-only Delete carries no
+		// execution, and by the retry the row may belong to a successor
+		// execution started in another pod, so the task waits for the row to
+		// go or be handed off instead.
+		if identity.exitDeleteRefused {
+			return false, status.Error(codes.FailedPrecondition, "sbx-manager still holds the sandbox; a retried exit release doesn't resend its delete")
+		}
 		_, err = client.Delete(ctx, &pb.DeleteRequest{SandboxId: identity.sandboxID})
 		// Durable deletion may finish after State observed the live sandbox.
 		if status.Code(err) == codes.NotFound {
@@ -1026,6 +1183,28 @@ func releaseLegacyTaskTeardown(ctx context.Context, client pb.SandboxManagerClie
 		return false, annotateStatus("sbx-manager legacy teardown", err)
 	}
 	return false, nil
+}
+
+// cleanupOwned reports whether a node-local cleanup owns the row, whatever
+// teardown transition its lifecycle names. A cleanup state this build doesn't
+// know, or a cleanup over a lifecycle no cleanup can be over, can't authorize
+// teardown, as an unknown lifecycle can't (observedSandboxLifecycle), so each
+// is an error.
+func cleanupOwned(sandbox *pb.SandboxInfo, lifecycle pb.SandboxLifecycleState) (bool, error) {
+	state := sandbox.GetCleanup().GetState()
+	if _, known := pb.SandboxCleanupState_name[int32(state)]; !known {
+		return false, status.Errorf(codes.FailedPrecondition, "unknown sandbox cleanup state value %d", state)
+	}
+	if state == pb.SandboxCleanupState_SANDBOX_CLEANUP_STATE_UNSPECIFIED {
+		return false, nil
+	}
+	switch lifecycle {
+	case pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_STOPPING,
+		pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_DELETING,
+		pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_SUSPENDING:
+		return true, nil
+	}
+	return false, status.Errorf(codes.FailedPrecondition, "sandbox cleanup %s over lifecycle %s, which no cleanup can be over", state, lifecycle)
 }
 
 func firstSandboxState(resp *pb.StateResponse) *pb.SandboxInfo {
@@ -1060,6 +1239,14 @@ func stoppedRestartCheckpoint(ctx context.Context, client pb.SandboxManagerClien
 		lifecycle, err := observedSandboxLifecycle(sandbox)
 		if err != nil {
 			return nil, err
+		}
+		owned, err := cleanupOwned(sandbox, lifecycle)
+		if err != nil {
+			return nil, err
+		}
+		if owned {
+			// A cleanup owns the row whatever transition it reports.
+			return nil, status.Errorf(codes.FailedPrecondition, "stopped restart cannot use local lifecycle %s under cleanup %s", lifecycle, sandbox.GetCleanup().GetState())
 		}
 		switch lifecycle {
 		case pb.SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_STOPPED:
@@ -1106,6 +1293,43 @@ func startStoppedCheckpoint(ctx context.Context, client pb.SandboxManagerClient,
 		if err := sleepContext(waitCtx, sandboxStateRetryDelay); err != nil {
 			return nil, status.FromContextError(err).Err()
 		}
+	}
+}
+
+// sandbox-manager refuses every VM activation with this marker, as
+// Unavailable, while it can't read its activation seal, and reads the seal
+// again within seconds.
+const activationSealUnreadableMarker = "activation seal unreadable; retrying"
+
+const (
+	// The longest a call waits for sandbox-manager to read its activation
+	// seal again before it answers the refusal.
+	activationSealUnreadableWait = 30 * time.Second
+	// The first and the longest wait between two calls.
+	activationSealRetryInitial = 100 * time.Millisecond
+	activationSealRetryMax     = 2 * time.Second
+)
+
+// callPastUnreadableSeal makes call, and makes it again, with the same
+// request, while sandbox-manager refuses the activation because it can't
+// read its activation seal: after 100 ms, then twice as long each time up to
+// 2 s, for at most activationSealUnreadableWait and never past ctx's
+// deadline. Each call keeps ctx's own deadline. Any other answer, a sealed
+// node's FailedPrecondition or another Unavailable included, is returned at
+// once.
+func callPastUnreadableSeal[T any](ctx context.Context, call func(context.Context) (T, error)) (T, error) {
+	waitCtx, cancel := context.WithTimeout(ctx, activationSealUnreadableWait)
+	defer cancel()
+	delay := activationSealRetryInitial
+	for {
+		response, err := call(ctx)
+		if status.Code(err) != codes.Unavailable || !strings.Contains(status.Convert(err).Message(), activationSealUnreadableMarker) {
+			return response, err
+		}
+		if sleepContext(waitCtx, delay) != nil {
+			return response, err
+		}
+		delay = min(2*delay, activationSealRetryMax)
 	}
 }
 
@@ -1161,34 +1385,67 @@ func (s *spaceTaskService) waitForTaskTeardownRelease(
 		err = releaseTaskAfterGenerationTeardown(ctx, client, identity)
 		detach = err == nil
 	} else {
-		detach, err = releaseLegacyTaskTeardown(ctx, client, operation, identity)
+		// A Stop whose reply is lost may still have been admitted, so the
+		// marker is recorded before the call rather than after it succeeds.
+		recordStopIssued := func(issued bool) {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			if current, ok := s.tasks[taskID]; ok && current == expected {
+				current.legacyStopIssued = issued
+			}
+		}
+		detach, err = releaseLegacyTaskTeardown(ctx, client, operation, identity, recordStopIssued)
 	}
 	// The task stays running until sbx-manager releases it, and each retry
 	// otherwise leaves only a metric; this line is what names the refusal
 	// when a pod sits in Terminating.
 	if err != nil {
 		logShim("%s: task %s keeps running because sbx-manager has not released it (%s); containerd will retry: %v", operation, taskID, identity.logContext(), err)
+		s.markExitDeleteUnreleased(operation, taskID, expected)
 	}
 	return detach, err
 }
 
+// The health services naming sandbox-manager capabilities the shim probes
+// for. They mirror ACTIVATION_POLICY_HEALTH_SERVICE and
+// CREATE_REQUIRED_ENVIRONMENT_HEALTH_SERVICE in
+// crates/l20_domain/sbx/mgr/protocol/src/lib.rs.
+const (
+	activationPolicyCapability          = "space.sandbox-manager.capability.activation-policy.v1"
+	createRequiredEnvironmentCapability = "space.sandbox-manager.capability.create-required-environment.v1"
+)
+
 // Probe the same connection used by Start, without caching across reconnects.
 // An old worker would otherwise accept Start and silently discard its policy.
 func requireActivationPolicySupport(ctx context.Context, connection io.Closer) error {
+	return requireSandboxManagerCapability(ctx, connection, activationPolicyCapability, "activation policy")
+}
+
+// Probe the connection Create uses. An old worker would otherwise accept the
+// create, ignore its required environment and boot whichever build of the
+// digest it prefers.
+func requireCreateRequiredEnvironmentSupport(ctx context.Context, connection io.Closer) error {
+	return requireSandboxManagerCapability(ctx, connection, createRequiredEnvironmentCapability, "a create's required environment")
+}
+
+// requireSandboxManagerCapability fails with Unavailable unless the
+// sandbox-manager on connection serves the health service that names a
+// capability. what names the capability in the error.
+func requireSandboxManagerCapability(ctx context.Context, connection io.Closer, service, what string) error {
 	channel, ok := connection.(grpc.ClientConnInterface)
 	if !ok {
-		return status.Error(codes.Internal, "sandbox-manager connection cannot check activation policy support")
+		return status.Errorf(codes.Internal, "sandbox-manager connection cannot check support for %s", what)
 	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	response, err := healthpb.NewHealthClient(channel).Check(ctx, &healthpb.HealthCheckRequest{
-		Service: "space.sandbox-manager.capability.activation-policy.v1",
+		Service: service,
 	})
 	if err != nil {
-		return status.Errorf(codes.Unavailable, "sandbox-manager activation policy support: %v", err)
+		return status.Errorf(codes.Unavailable, "sandbox-manager support for %s: %v", what, err)
 	}
 	if response.GetStatus() != healthpb.HealthCheckResponse_SERVING {
-		return status.Error(codes.Unavailable, "sandbox-manager does not support activation policy")
+		return status.Errorf(codes.Unavailable, "sandbox-manager does not support %s", what)
 	}
 	return nil
 }
@@ -1202,6 +1459,20 @@ func (s *spaceTaskService) sandboxManagerClient() (pb.SandboxManagerClient, io.C
 		return nil, nil, err
 	}
 	return pb.NewSandboxManagerClient(conn), conn, nil
+}
+
+// markExitDeleteUnreleased records that a Delete of a stopped task ended
+// without sbx-manager's release, refused or unreachable, so a later Kill
+// retries the release that containerd won't.
+func (s *spaceTaskService) markExitDeleteUnreleased(operation, taskID string, expected *task) {
+	if operation != "delete" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if current, ok := s.tasks[taskID]; ok && current == expected && current.status == tasktypes.Status_STOPPED {
+		current.exitDeleteRefused = true
+	}
 }
 
 func (s *spaceTaskService) mutateTaskAfterTeardownRelease(
@@ -1224,6 +1495,7 @@ func (s *spaceTaskService) mutateTaskAfterTeardownRelease(
 			identity := expected.teardownIdentity()
 			s.mu.Unlock()
 			logShim("%s: task %s keeps running because sbx-manager is unreachable (%s); containerd will retry: %v", operation, taskID, identity.logContext(), err)
+			s.markExitDeleteUnreleased(operation, taskID, expected)
 			return false, status.Errorf(codes.Unavailable, "connect to sbx-manager during task %s: %v", operation, err)
 		}
 		defer func() {
@@ -1262,9 +1534,6 @@ func (s *spaceTaskService) mutateTaskAfterTeardownRelease(
 	}
 	if detachSandbox {
 		current.sandboxDetached = true
-	}
-	if needsTeardown && operation == "kill" && !detachSandbox && !current.generationTeardown {
-		current.legacyStopIssued = true
 	}
 	mutate(current)
 	return true, nil
@@ -1393,9 +1662,11 @@ func (s *spaceTaskService) Kill(ctx context.Context, r *taskAPI.KillRequest) (_ 
 	needsTeardown := t.sandboxID != "" && !t.sandboxDetached
 	// A VM that exits stops its task without release proof. containerd's
 	// exit-path Delete can time out before a slow durable suspend finishes,
-	// and its retries arrive here first, so a stopped generation task still
-	// waits for the release. Legacy and released tasks have nothing to wait for.
-	if t.status == tasktypes.Status_STOPPED && !(needsTeardown && t.generationTeardown) {
+	// or be refused while sbx-manager still holds the sandbox, and its
+	// retries arrive here first, so a stopped generation task still waits for
+	// the release, as does a legacy one whose Delete was refused. Other legacy
+	// and released tasks have nothing to wait for.
+	if t.status == tasktypes.Status_STOPPED && !(needsTeardown && (t.generationTeardown || t.exitDeleteRefused)) {
 		// Until Delete removes the task, containerd has not finished handling
 		// its exit, and an earlier announcement may have been lost.
 		var exit *eventstypes.TaskExit
@@ -1408,8 +1679,21 @@ func (s *spaceTaskService) Kill(ctx context.Context, r *taskAPI.KillRequest) (_ 
 		}
 		return &ptypes.Empty{}, nil
 	}
+	operation := "kill"
 	if t.status == tasktypes.Status_STOPPED {
-		logShim("Kill: task %s stopped before sbx-manager released it; waiting for release", r.ID)
+		if t.generationTeardown {
+			logShim("Kill: task %s stopped before sbx-manager released it; waiting for release", r.ID)
+		} else {
+			// A legacy task's exit-path Delete is refused while sbx-manager
+			// holds the sandbox, such as a quarantined only copy, and
+			// containerd v2.1 doesn't retry it, so StopPodSandbox waits on a
+			// task nothing releases. Re-check that Delete's release here: a
+			// row that's gone (an operator discarded it) or handed off
+			// releases the task and its exit is re-announced; any other row
+			// keeps it, and the Delete isn't sent again.
+			logShim("Kill: legacy task %s stopped before sbx-manager released it; retrying its delete release", r.ID)
+			operation = "delete"
+		}
 	}
 	sandboxID := t.sandboxID
 	traceparent := t.traceparent
@@ -1432,7 +1716,7 @@ func (s *spaceTaskService) Kill(ctx context.Context, r *taskAPI.KillRequest) (_ 
 	// suspend or has been superseded. Any inconclusive outcome leaves the task
 	// running so containerd can retry without destroying guest state.
 	var exit *eventstypes.TaskExit
-	_, err := s.mutateTaskAfterTeardownRelease(ctx, "kill", r.ID, t, needsTeardown, func(current *task) {
+	_, err := s.mutateTaskAfterTeardownRelease(ctx, operation, r.ID, t, needsTeardown, func(current *task) {
 		if current.status == tasktypes.Status_STOPPED {
 			// Overlapping Kills of one exited task each reach this point and
 			// each announce the exit; containerd handles a repeated exit of a
@@ -1570,7 +1854,11 @@ func (s *spaceTaskService) Shutdown(ctx context.Context, r *taskAPI.ShutdownRequ
 func (s *spaceTaskService) Pause(ctx context.Context, r *taskAPI.PauseRequest) (*ptypes.Empty, error) {
 	s.mu.Lock()
 	t := s.tasks[r.ID]
+	refused := s.refuseMaterializedStoppedLocked("pause")
 	s.mu.Unlock()
+	if refused != nil {
+		return nil, refused
+	}
 	if t == nil || t.sandboxID == "" {
 		return &ptypes.Empty{}, nil
 	}
@@ -1594,7 +1882,11 @@ func (s *spaceTaskService) Pause(ctx context.Context, r *taskAPI.PauseRequest) (
 func (s *spaceTaskService) Resume(ctx context.Context, r *taskAPI.ResumeRequest) (*ptypes.Empty, error) {
 	s.mu.Lock()
 	t := s.tasks[r.ID]
+	refused := s.refuseMaterializedStoppedLocked("resume")
 	s.mu.Unlock()
+	if refused != nil {
+		return nil, refused
+	}
 	if t == nil || t.sandboxID == "" {
 		return &ptypes.Empty{}, nil
 	}
@@ -1618,7 +1910,11 @@ func (s *spaceTaskService) Resume(ctx context.Context, r *taskAPI.ResumeRequest)
 func (s *spaceTaskService) Checkpoint(ctx context.Context, r *taskAPI.CheckpointTaskRequest) (*ptypes.Empty, error) {
 	s.mu.Lock()
 	t := s.tasks[r.ID]
+	refused := s.refuseMaterializedStoppedLocked("checkpoint")
 	s.mu.Unlock()
+	if refused != nil {
+		return nil, refused
+	}
 	if t == nil || t.sandboxID == "" {
 		return &ptypes.Empty{}, nil
 	}
@@ -1649,6 +1945,9 @@ func (s *spaceTaskService) Exec(ctx context.Context, r *taskAPI.ExecProcessReque
 	t, ok := s.tasks[r.ID]
 	if !ok {
 		return nil, errdefs.ErrNotFound
+	}
+	if err := s.refuseMaterializedStoppedLocked("exec"); err != nil {
+		return nil, err
 	}
 
 	if t.execs != nil {
@@ -1715,24 +2014,28 @@ func (s *spaceTaskService) Stats(ctx context.Context, r *taskAPI.StatsRequest) (
 	}
 	s.mu.Unlock()
 
-	// Always return a typed cgroup v2 Metrics so containerd's CRI can
-	// typeurl.UnmarshalAny it without erroring. Missing data leaves the
-	// corresponding fields zero — we'd rather report zeros than fail
-	// kubelet's /stats/summary for the entire node.
-	metrics := &cgroupsv2.Metrics{
-		CPU:    &cgroupsv2.CPUStat{},
-		Memory: &cgroupsv2.MemoryStat{},
-		Pids:   &cgroupsv2.PidsStat{},
-	}
+	// Always return a typed cgroup v2 Metrics, the payload containerd's CRI
+	// decodes. A figure sandbox-manager could not read leaves its section
+	// absent, which CRI reports as no sample, rather than zero, which reads as
+	// an idle sandbox and, for the cumulative CPU counter, as a reset.
+	metrics := &cgroupsv2.Metrics{}
 	if sandboxID != "" {
-		if resp, err := fetchSandboxStats(ctx, sandboxID); err == nil {
-			metrics.CPU.UsageUsec = resp.CpuUsageUsec
-			metrics.Memory.Usage = resp.MemoryCurrent
-			metrics.Memory.UsageLimit = resp.MemoryMax
-			metrics.Pids.Current = resp.PidsCurrent
-			metrics.Pids.Limit = resp.PidsMax
-		} else {
-			logShim("Stats: sbx-manager Stats(%s) failed: %v", sandboxID, err)
+		resp, err := s.fetchSandboxStats(ctx, sandboxID)
+		switch {
+		case err != nil:
+			statsFailures.report(time.Now(), "Stats: sbx-manager Stats(%s) failed: %v", sandboxID, err)
+		case resp.MemoryCurrent == 0:
+			// A running VM always charges memory to its cgroup. Zero means
+			// sandbox-manager answered without the cgroup figures.
+			statsFailures.report(time.Now(), "Stats: sbx-manager Stats(%s) answered without cgroup figures", sandboxID)
+		default:
+			metrics.Memory = &cgroupsv2.MemoryStat{Usage: resp.MemoryCurrent, UsageLimit: resp.MemoryMax}
+			metrics.Pids = &cgroupsv2.PidsStat{Current: resp.PidsCurrent, Limit: resp.PidsMax}
+			// A running VM has used CPU time. Zero means the cgroup's
+			// cpu.stat had no usage line, so CPU is reported as no sample.
+			if resp.CpuUsageUsec != 0 {
+				metrics.CPU = &cgroupsv2.CPUStat{UsageUsec: resp.CpuUsageUsec}
+			}
 		}
 	}
 
@@ -1748,13 +2051,44 @@ func (s *spaceTaskService) Stats(ctx context.Context, r *taskAPI.StatsRequest) (
 	}, nil
 }
 
-func fetchSandboxStats(ctx context.Context, sandboxID string) (*pb.StatsResponse, error) {
-	conn, err := dialSbxManager()
+func (s *spaceTaskService) fetchSandboxStats(ctx context.Context, sandboxID string) (*pb.StatsResponse, error) {
+	client, closer, err := s.sandboxManagerClient()
 	if err != nil {
 		return nil, err
 	}
-	defer conn.Close()
-	return pb.NewSandboxManagerClient(conn).Stats(ctx, &pb.StatsRequest{SandboxId: sandboxID})
+	defer closer.Close()
+	return client.Stats(ctx, &pb.StatsRequest{SandboxId: sandboxID})
+}
+
+// statsFailureLogInterval bounds how often one shim logs failed stats
+// samples. kubelet polls container stats every few seconds, so an outage of
+// sandbox-manager would otherwise log on every poll in every shim.
+const statsFailureLogInterval = time.Minute
+
+var statsFailures failureLog
+
+// failureLog logs at most one line per statsFailureLogInterval and counts
+// the failures it held back in the next line.
+type failureLog struct {
+	mu         sync.Mutex
+	logged     time.Time
+	suppressed int
+}
+
+func (l *failureLog) report(now time.Time, format string, args ...any) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if !l.logged.IsZero() && now.Sub(l.logged) < statsFailureLogInterval {
+		l.suppressed++
+		return
+	}
+	if l.suppressed > 0 {
+		format += " (%d more failed samples since the last log)"
+		args = append(args, l.suppressed)
+	}
+	logShim(format, args...)
+	l.logged = now
+	l.suppressed = 0
 }
 
 func (s *spaceTaskService) Pids(ctx context.Context, r *taskAPI.PidsRequest) (*taskAPI.PidsResponse, error) {
@@ -1915,6 +2249,19 @@ func closeExecFIFOs(ep *execProcess) {
 		ep.stderr.Close()
 		ep.stderr = nil
 	}
+}
+
+// refuseMaterializedStoppedLocked refuses an operation that would reach the
+// sandbox through a pod whose sandbox was materialized stopped (see
+// markMaterializedStopped). Must be called with s.mu held.
+func (s *spaceTaskService) refuseMaterializedStoppedLocked(op string) error {
+	for _, t := range s.tasks {
+		if t.materializedStopped {
+			return fmt.Errorf("%w: %s refused: sandbox %s was materialized stopped and runs no VM in this pod",
+				errdefs.ErrFailedPrecondition, op, t.sandboxID)
+		}
+	}
+	return nil
 }
 
 // findSandboxIDLocked returns the sandbox ID from the pod sandbox task.
@@ -2177,6 +2524,53 @@ func (s *ociSpec) sandboxSuspendRestoreStorageURI() *string {
 	return ptr(value)
 }
 
+func (s *ociSpec) sandboxStoppedMaterializationArtifactID() string {
+	return strings.TrimSpace(s.Annotations[sandboxStoppedMaterializationArtifactID])
+}
+
+// stoppedMaterializationCheckpoint is the checkpoint annotation of a pod that
+// re-places an evacuated stopped sandbox. A shim that predates it forwards the
+// value to sbx-manager unchanged, and sbx-manager neither restores from nor
+// boots on a checkpoint it doesn't know, so an old shim fails closed.
+const stoppedMaterializationCheckpoint = "stopped-materialization"
+
+// markMaterializedStopped makes t the task of a pod whose sandbox was
+// materialized stopped, or upgraded to a stopped target: no VM, so the task
+// stands in on the shim's own pid,
+// and detached, so Kill and Delete never ask sbx-manager to release, suspend or
+// delete the sandbox the next start boots from. Unlike an ordinarily stopped
+// sandbox's task, this one is still running, so containerd would let an exec
+// through; refuseMaterializedStoppedLocked turns those away before they reach
+// sbx-manager, where an exec counts as guest activity and a wake-on-access
+// policy would cold-start the sandbox.
+func markMaterializedStopped(t *task, sandboxID, podIP, netnsPath string) {
+	t.sandboxID = sandboxID
+	t.sandboxDetached = true
+	t.materializedStopped = true
+	t.pid = os.Getpid()
+	t.podIP = podIP
+	t.netnsPath = netnsPath
+}
+
+// stoppedMaterializationRequest turns a stopped re-placement pod's Start into
+// the materialization sbx-manager expects: the exact disk artifact by URI and
+// id, the suspend checkpoint, the stopped target, and no network namespace,
+// since nothing launches.
+func stoppedMaterializationRequest(request *pb.StartRequest, artifactID string) error {
+	if request.SuspendRestoreStorageUri == nil {
+		return status.Errorf(codes.InvalidArgument, "%s requires %s", stoppedMaterializationCheckpoint, sandboxSuspendRestoreStorageURIAnnotation)
+	}
+	if artifactID == "" {
+		return status.Errorf(codes.InvalidArgument, "%s requires %s", stoppedMaterializationCheckpoint, sandboxStoppedMaterializationArtifactID)
+	}
+	request.Checkpoint = ptr("suspend")
+	request.TargetState = pb.WakeTargetState_WAKE_TARGET_STATE_STOPPED
+	request.ExpectedLocalArtifactId = ptr(artifactID)
+	request.NetnsPath = nil
+	request.SuspendRestoreSourceNode = nil
+	return nil
+}
+
 func (s *ociSpec) sandboxSuspendRestoreSourceNode() *string {
 	value := strings.TrimSpace(s.Annotations[sandboxSuspendRestoreSourceNodeAnnotation])
 	if value == "" {
@@ -2337,6 +2731,26 @@ func (s *ociSpec) sandboxPodUID() *string {
 	return nil
 }
 
+// kubeletPodUID is the UID kubelet gave the pod, or nil outside Kubernetes.
+// Unlike sandboxPodUID it never reads space.pplx.net/pod-uid: the control
+// plane writes that annotation, so a replacement pod could carry an earlier
+// pod's value, while kubelet's UID is the pod's own and new for every pod.
+// The pod UID and CRI sandbox UID annotations both carry it; a pod whose two
+// disagree names no pod for certain, and is refused.
+func (s *ociSpec) kubeletPodUID() (*string, error) {
+	pod := strings.TrimSpace(s.Annotations[kubernetesPodUIDAnnotation])
+	cri := strings.TrimSpace(s.Annotations[kubernetesCriSandboxUIDAnnotation])
+	switch {
+	case pod != "" && cri != "" && pod != cri:
+		return nil, fmt.Errorf("%s %q and %s %q name different pods", kubernetesPodUIDAnnotation, pod, kubernetesCriSandboxUIDAnnotation, cri)
+	case pod != "":
+		return ptr(pod), nil
+	case cri != "":
+		return ptr(cri), nil
+	}
+	return nil, nil
+}
+
 func (s *ociSpec) sandboxOwner() (string, error) {
 	value := strings.TrimSpace(s.Annotations[sandboxOwnerAnnotation])
 	if value == "" {
@@ -2371,6 +2785,27 @@ func sandboxCreateBootMode(rootfsSizeMb *uint32) pb.BootMode {
 		return pb.BootMode_BOOT_MODE_COLD
 	}
 	return pb.BootMode_BOOT_MODE_UNSPECIFIED
+}
+
+// sandboxRequiredEnvironment is the environment a cold create must boot a
+// build of: the pod's environment annotation while its environment-required
+// annotation is "true", which the control plane renders only with the
+// environment placement gate on. In shadow the environment is recorded for
+// the census alone and the create names none, so the worker boots what it
+// would with the gate off. sbx-manager parses the reference.
+func (s *ociSpec) sandboxRequiredEnvironment() (*string, error) {
+	environment := strings.TrimSpace(s.Annotations[sandboxEnvironmentAnnotation])
+	switch required := strings.TrimSpace(s.Annotations[sandboxEnvironmentRequiredAnnotation]); required {
+	case "", "false":
+		return nil, nil
+	case "true":
+		if environment == "" {
+			return nil, fmt.Errorf("%s requires %s", sandboxEnvironmentRequiredAnnotation, sandboxEnvironmentAnnotation)
+		}
+		return &environment, nil
+	default:
+		return nil, fmt.Errorf("%s must be \"true\" or \"false\", not %q", sandboxEnvironmentRequiredAnnotation, required)
+	}
 }
 
 // sandboxVolumeEncryption reads the BYOK immutable encrypted-volumes flag.

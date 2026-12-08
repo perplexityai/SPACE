@@ -4,10 +4,23 @@ package space.spaced.bridge.guest.v1;
 import "google/protobuf/duration.proto";
 import "google/protobuf/timestamp.proto";
 import "spaced/operations/v1/operations.proto";
+import "spaced/platform/v1/platform.proto";
+import "spaced/update/v1/update.proto";
 // SPACED_COMPAT_REMOVE_WHEN_MIN_GUEST_0_1_4: also requires MIN_HOST 0.1.4.
 import public "spaced/bridge/guest/v1/legacy.proto";
 
 // Host→guest bridge hosted by spaced-guest-svc.
+service GuestUpdate {
+  rpc GetStatus(space.spaced.update.v1.StatusRequest) returns (space.spaced.update.v1.Status);
+  rpc Subscribe(space.spaced.update.v1.StatusRequest) returns (stream space.spaced.update.v1.Status);
+  rpc Stage(stream space.spaced.update.v1.StageRequest) returns (space.spaced.update.v1.Status);
+  rpc Arm(space.spaced.update.v1.ArmRequest) returns (space.spaced.update.v1.Status);
+  rpc Configure(space.spaced.update.v1.ConfigureRequest) returns (space.spaced.update.v1.Status);
+  rpc Commit(space.spaced.update.v1.CommitRequest) returns (space.spaced.update.v1.Status);
+  rpc Abort(space.spaced.update.v1.AbortRequest) returns (space.spaced.update.v1.Status);
+  rpc Restart(space.spaced.update.v1.RestartRequest) returns (space.spaced.update.v1.Status);
+}
+
 service Meta {
   rpc Ping(PingRequest) returns (PingResponse);
   rpc WaitReady(WaitReadyRequest) returns (WaitReadyResponse);
@@ -61,6 +74,8 @@ message PingRequest {
   // Ask the guest to hand over, and forget, the WARN and ERROR callsites it
   // recorded since the previous draining Ping. Exactly one host caller, the
   // sandbox manager's health probe, drains; other callers leave it unset.
+  // A draining Ping also reports the guest's used memory
+  // (PingResponse.memory_used_bytes), when available.
   bool drain_diagnostics = 1;
 }
 message PingResponse {
@@ -70,6 +85,10 @@ message PingResponse {
   repeated GuestDiagnosticCallsite diagnostics = 1;
   // Events at callsites past the guest's bound, counted but not listed.
   uint64 diagnostics_dropped = 2;
+  // Guest MemTotal - MemAvailable, in bytes, read when drain_diagnostics is set.
+  // Absent on non-draining Pings, when unsupported or unavailable, and from
+  // guests that predate it.
+  optional uint64 memory_used_bytes = 3;
 }
 
 message GuestDiagnosticCallsite {
@@ -83,7 +102,13 @@ message GuestDiagnosticCallsite {
   uint64 count = 5;
 }
 
-message WaitReadyRequest { google.protobuf.Duration timeout = 1; }
+message WaitReadyRequest {
+  google.protobuf.Duration timeout = 1;
+  // Hosts that understand the platform descriptor send at least 1. Zero
+  // identifies a host that can drive only Linux guests; Windows refuses
+  // readiness. This checks readiness compatibility, not later RPC authorization.
+  uint32 host_contract_revision = 2;
+}
 message WaitReadyResponse {
   bool ready = 1;
   google.protobuf.Duration guest_uptime = 2;
@@ -91,6 +116,10 @@ message WaitReadyResponse {
   string compatibility_family = 4;
   optional uint64 mem_total_bytes = 5;
   optional uint32 vcpu_count = 6;
+  // Required from guest release 0.8.1. Omission is accepted only for Linux
+  // guests through 0.8.0 under trusted Linux policy, using their release's
+  // supported operations. An explicit empty operation list grants nothing.
+  space.spaced.platform.v1.GuestPlatformDescriptor platform = 7;
 }
 
 message ConfigureProcessEnvRequest {

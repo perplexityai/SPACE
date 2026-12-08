@@ -1,7 +1,11 @@
 # Paths whose change runs the Kind smoke in Pull CI, one git glob pathspec per
 # line (`*` stays within a directory, `**` crosses directories). When a PR
-# changes any of them, the required space-pull-ci check also requires Kind.
+# changes any of them, the required space-pull-ci check also requires Kind,
+# unless the PR is a draft that has not opted in: then the check fails until
+# the smoke runs (ci/scripts/kind-pull-needed.sh).
 # Read by ci/scripts/kind-pull-needed.sh; blank lines and comments are ignored.
+# A line starting with `!` excludes the paths it matches from every other
+# line, wherever it stands in the file.
 .github/workflows/kind-ci.yml
 .github/workflows/pull-ci.yml
 .github/workflows/main-ci.yml
@@ -9,11 +13,15 @@ ci/kind-pull-paths.txt
 ci/scripts/kind-pull-needed.sh
 infra/space/kind/**
 scripts/tests/smoke-kind-*.sh
+# Every shard runs the bring-up recorder; its steps tolerate failure, so only
+# a Kind run shows that a change to it still records.
+scripts/benchmarks/kind-bringup-timeline.py
 scripts/tests/lib/bootstrap-kind-stack.sh
 space_smoke/**
 Tiltfile
 docker/Dockerfile.rust-build-kind
 docker/Dockerfile.worker
+docker/build-btrfs-progs.sh
 # The runtime images Tilt builds, whose dependency stages
 # infra/space/kind/scripts/runtime-image-cache.sh names, and the seed
 # builder infra/space/kind/scripts/build-seed.sh runs.
@@ -27,30 +35,64 @@ docker/Dockerfile.kind-sts-bridge
 docker/Dockerfile.kind-fake-ec2
 templates/firecracker/seed/**
 templates/firecracker/recipes/seed.toml
-# The cluster-controller's binary, and its library after crates/libs/build:
+# The cluster-controller's binary and library:
 # leader election, the retention sweeper, the orphaned-restore-pod GC and
 # node groups each have Kind scenarios.
-crates/apps/cluster/controller/**
-crates/libs/api/src/controllers/template.rs
-crates/libs/api/src/controllers/template/**
-crates/libs/api/src/template_build_jobs_store.rs
-crates/libs/api/src/controllers/substrate/kubernetes/node_sync.rs
-crates/libs/api/src/controllers/substrate/kubernetes/node_sync/**
-crates/libs/api/src/controllers/substrate/kubernetes/store/node_inventory.rs
-crates/libs/build/mgr/**
-crates/libs/cluster/controller/**
-crates/libs/common/svc/src/auth/build.rs
-crates/libs/common/svc/src/auth/build/**
-crates/libs/internal/api/server/src/adapter.rs
-crates/libs/internal/api/server/src/metadata.rs
-crates/libs/internal/api/server/src/template_*.rs
-crates/libs/sbx/mgr/server/src/service/activation_support.rs
+crates/l50_app/cluster/controller/**
+crates/l40_api/template/builds/**
+crates/l40_api/substrate/kubernetes/src/node_sync.rs
+crates/l40_api/substrate/kubernetes/src/node_sync/**
+crates/l40_api/substrate/kubernetes/src/store/node_inventory.rs
+crates/l40_api/build/mgr/**
+# The disk headroom check and reservations build-manager admits blob
+# transfers and containerd image pulls against.
+crates/l10_foundation/disk/headroom/**
+crates/l40_api/oci/guest/bundle/**
+# The containerd image pull and read-only rootfs mount build-manager
+# prepares OCI base images through.
+crates/l40_api/oci/image/mount/**
+# command_as_root and effective_uid: how build-manager and the OCI guest
+# bundle decide whether a host command needs sudo.
+crates/l10_foundation/root/command/**
+# The OCI registry resolver build-manager pulls base images through.
+crates/l10_foundation/oci/registry/**
+# The tar extraction build-manager stages recipe copy payloads through.
+crates/l10_foundation/tar/extract/**
+crates/l40_api/cluster/controller/**
+# The cluster-controller's leader election, which
+# local.leader_election_brownout_keeps_one_leader drives.
+crates/l10_foundation/kube/leader/election/**
+crates/l40_api/rpc/auth/src/build.rs
+crates/l40_api/rpc/auth/src/build/**
+crates/l40_api/internal/api/server/src/adapter.rs
+crates/l40_api/internal/api/server/src/metadata.rs
+crates/l40_api/internal/api/server/src/template_*.rs
+crates/l40_api/sbx/mgr/server/src/service/activation_support.rs
+# The node side of a v2 drain, which native.v2_drain_evacuates_every_resident
+# drives in the routine tier: sandbox-manager's DrainNode engine, the
+# activation seal it holds and the write gate on sealed rows. The seal's
+# storage is under crates/l30_storage/** above.
+crates/l40_api/sbx/mgr/server/src/service/drain_node.rs
+crates/l40_api/sbx/mgr/server/src/service/drain_node/**
+crates/l40_api/sbx/mgr/server/src/activation_seal.rs
+crates/l40_api/sbx/mgr/server/src/activation_seal/**
+crates/l40_api/sbx/mgr/server/src/service/write_gate.rs
+crates/l40_api/sbx/mgr/server/src/service/write_gate/**
+# The atomic file replace the pull's write_file_atomic writes the
+# release's manifest and metadata through.
+crates/l10_foundation/atomic/file/**
 # Emit the template pull metrics that the Kind restore scenarios assert
 # on, and choose the selector and pull path behind them.
-crates/libs/template/mgr/src/volume.rs
-crates/libs/template/mgr/src/service/lookup.rs
+crates/l40_api/template/mgr/server/src/volume.rs
+crates/l40_api/template/mgr/server/src/service/lookup.rs
 infra/space/observability/**
-crates/libs/observability/**
+crates/l10_foundation/observability/**
+# Stores hold the runtime's SQL: statements moved out of the selected service
+# paths above still run on every request and node loop.
+crates/l30_storage/**
+# The release store's S3 client signs the cluster controller's twin
+# metadata reads and writes with the cached default-chain credentials here.
+crates/l10_foundation/object/store/src/cached_credentials.rs
 shim/otlp.go
 shim/identity.go
 shim/telemetry*.go
@@ -60,29 +102,81 @@ ci/mirrored-images.txt
 scripts/check-m1-sdk-generation.sh
 # The public-operation claim, driver and dispatcher decide the order and
 # concurrency of every lifecycle operation the Kind scenarios drive.
-crates/libs/api/src/public_operations.rs
-crates/libs/api/src/public_operations/**
-crates/libs/api/src/public_operation_driver.rs
-crates/libs/api/src/retry_deferral.rs
-crates/libs/api/src/retry_deferral/**
-crates/libs/cluster/controller/server/src/public_operation_dispatcher.rs
-crates/libs/cluster/controller/server/src/public_operation_dispatcher/**
+crates/l40_api/public/operation/engine/src/public_operations.rs
+crates/l40_api/public/operation/engine/src/public_operations/**
+crates/l40_api/public/operation/engine/src/public_operation_driver.rs
+crates/l40_api/substrate/core/src/retry_deferral.rs
+crates/l40_api/substrate/core/src/retry_deferral/**
+crates/l40_api/cluster/controller/server/src/public_operation_dispatcher.rs
+crates/l40_api/cluster/controller/server/src/public_operation_dispatcher/**
 # The native /v1 surface: its contract crate, route handlers, session and
 # sandbox-operation services, and the data plane. native.m1_generated_sdk_conformance
 # exercises them end to end.
-crates/libs/public/api/**
-crates/libs/api/src/routes/public*
-crates/libs/api/src/routes/public/**
-crates/libs/api/src/routes/public_docs/**
-crates/libs/api/src/public_sessions*
-crates/libs/api/src/public_sessions/**
-crates/libs/api/src/public_sandbox_operations*
-crates/libs/api/src/public_sandbox_operations/**
-crates/libs/api/src/public_sandbox_projection.rs
-crates/libs/data/plane/**
-crates/apps/data/plane/svc/**
+crates/l20_domain/public/api/**
+crates/l40_api/api/src/routes/public*
+crates/l40_api/api/src/routes/public/**
+crates/l40_api/api/src/routes/public_docs/**
+crates/l40_api/api/src/public_sandbox_operations*
+crates/l40_api/api/src/public_sandbox_operations/**
+crates/l40_api/api/src/public_sandbox_projection.rs
+crates/l40_api/data/plane/**
+crates/l50_app/data/plane/svc/**
+# The per-key lock the data plane takes each route refresh slot from.
+crates/l10_foundation/keyed/lock/**
 
-# Guest execution and shared gRPC admission run in every sandbox.
-crates/libs/spaced/**
-crates/apps/spaced/**
-crates/libs/common/grpc/**
+# Guest execution, its O_DIRECT upload writer and shared gRPC admission
+# run in every sandbox.
+crates/l10_foundation/upload/writer/**
+# The PTY crate, linked into the same guest daemon: guest execution starts,
+# resizes, reads and writes a pty-backed process through it.
+crates/l10_foundation/pty/**
+crates/l10_foundation/spaced/**
+crates/l20_domain/spaced/**
+crates/l40_api/spaced/client/**
+crates/l40_api/spaced/guest/client/**
+crates/l40_api/spaced/guest/execution/**
+crates/l40_api/spaced/guest/file/watch/**
+crates/l40_api/spaced/guest/rpc/status/**
+crates/l40_api/spaced/guest/server/**
+# The guest server's loopback port forwarder, which every exposed port that a
+# guest app binds only on loopback runs through.
+crates/l40_api/spaced/guest/port/forward/**
+crates/l40_api/spaced/host/client/**
+crates/l40_api/spaced/host/server/**
+crates/l40_api/spaced/AGENTS.md
+crates/l40_api/spaced/CLAUDE.md
+crates/l50_app/spaced/**
+crates/tools/spaced/**
+crates/l10_foundation/common/grpc/transport/**
+# spaced-host marks the guest process errors it relays with these status markers.
+crates/l20_domain/rpc/status/protocol/**
+
+# Test-only Rust files. Kind runs release images, which code compiled only
+# for tests cannot reach. `**/` matches zero or more directories, so each
+# glob matches its name at any depth below its prefix.
+# Only `.rs` files under tests/ and benches/ are excluded: a build script or
+# image could read any other file there, and dep-info would not show it.
+# Insta snapshots are matched by extension, not as snapshots/**: production
+# modules named `snapshots` hold VM snapshot code. Rust clippy runs
+# ci/scripts/check-kind-exclusions.py, which fails when a non-test target
+# compiles a file one of these matches, with every feature on; a module
+# gated on a feature being off is not covered.
+# Not excluded: `test_support.rs`, `test_support/` and every test_fixtures.rs
+# but the two `#[cfg(test)]` ones in crates/l40_api/api listed below, since
+# most sit behind a `test-support` feature, which compiles them into
+# non-test targets and can unify into a release build
+# (crates/test_support/** is not listed above, and stays unlisted);
+# space_smoke/**, the Kind suite itself; and `#[cfg(test)]` code inline in a
+# listed production file, which a path cannot tell apart, so changing it
+# still runs Kind.
+!crates/**/tests/**/*.rs
+!crates/**/tests.rs
+!crates/**/*_tests.rs
+!crates/**/*.snap
+!crates/**/benches/**/*.rs
+# Test helpers named for the tests they serve.
+!crates/**/*_test_fixture.rs
+!crates/**/*_test_fixtures.rs
+!crates/**/*_test_support.rs
+!crates/l40_api/api/src/controllers/test_fixtures.rs
+!crates/l40_api/api/src/routes/admin/test_fixtures.rs

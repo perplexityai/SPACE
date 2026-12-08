@@ -1,0 +1,48 @@
+[package]
+name = "pplx-space-admin-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "space-admin-cli"
+path = "src/main.rs"
+
+[dependencies]
+clap = { workspace = true, features = ["derive", "env"] }
+comfy-table = { workspace = true }
+jiff = { workspace = true }
+pplx-space-admin-protocol = { workspace = true, features = ["serde"] }
+pplx-space-node-model = { workspace = true, features = ["serde"] }
+pplx-space-template-model = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true, features = ["raw_value"] }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal", "time"] }
+uuid = { workspace = true, features = ["serde"] }
+
+# internal
+pplx-space-common-cli = { workspace = true }
+pplx-space-content-digest = { workspace = true, features = ["serde"] }
+pplx-space-execution-spec = { workspace = true, features = ["serde"] }
+
+[target.'cfg(unix)'.dependencies]
+nix = { workspace = true, features = ["fs", "term", "user"] }
+pplx-space-atomic-file = { workspace = true }
+
+[dev-dependencies]
+axum = { workspace = true }
+insta = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
+pplx-space-accounts = { workspace = true, features = ["serde"] }
+
+[target.'cfg(unix)'.dev-dependencies]
+nix = { workspace = true, features = ["signal"] }

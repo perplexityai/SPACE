@@ -2,6 +2,9 @@ name: Pull CI
 
 on:
   pull_request:
+    # The defaults, plus ready_for_review: a draft defers the Kind smoke (see
+    # kind_paths), and marking it ready runs it on the same head.
+    types: [opened, synchronize, reopened, ready_for_review]
 
 permissions:
   contents: read
@@ -28,6 +31,10 @@ jobs:
       contents: read
       packages: read
       pull-requests: read
+    # Each check skips when the change touches nothing it reads
+    # (ci/check-scopes/README.md).
+    with:
+      scope_base: ${{ github.event.pull_request.base.sha }}
 
   common:
     if: github.repository == 'perplexityai/SPACE'
@@ -37,11 +44,21 @@ jobs:
       packages: read
     with:
       base_sha: ${{ github.event.pull_request.base.sha }}
+      scope_base: ${{ github.event.pull_request.base.sha }}
 
-  # The Kind smoke runs only when the PR changes a path it exercises
-  # (ci/kind-pull-paths.txt). Selecting it here rather than with a workflow
-  # `paths:` filter lets the required space-pull-ci check depend on it: a
-  # filtered-out workflow reports nothing, which a required check cannot use.
+  # Without the kind-smoke label, the Kind smoke runs only when the PR changes
+  # a path it exercises (ci/kind-pull-paths.txt, ci/kind-placement-paths.txt).
+  # Selecting it here rather than with a workflow `paths:` filter lets the
+  # required space-pull-ci check depend on it: a filtered-out workflow reports
+  # nothing, which a required check cannot use.
+  #
+  # A draft defers it: most Kind runs were drafts' intermediate pushes, each
+  # taking a large runner per shard. A deferred run fails space-pull-ci, so a
+  # pull request cannot merge on a run that skipped Kind; marking it ready
+  # runs the smoke on that head. The kind-smoke label opts a draft in, and
+  # runs the smoke on any pull request whatever paths it changes, so an author
+  # can get Kind evidence for a runtime change the path list does not select;
+  # the label is read from the event, so it applies from the next push.
   kind_paths:
     if: github.repository == 'perplexityai/SPACE'
     name: Select Kind smoke
@@ -49,6 +66,9 @@ jobs:
     timeout-minutes: 5
     outputs:
       needed: ${{ steps.select.outputs.needed }}
+      console: ${{ steps.select.outputs.console }}
+      placement: ${{ steps.select.outputs.placement }}
+      record: ${{ steps.record.outputs.name }}
     steps:
       - name: Check out SPACE
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -61,10 +81,53 @@ jobs:
         id: select
         env:
           PULL_REQUEST_HEAD: ${{ github.event.pull_request.head.sha }}
+          SPACE_KIND_PULL_DRAFT: ${{ github.event.pull_request.draft }}
+          SPACE_KIND_PULL_OPT_IN: ${{ contains(github.event.pull_request.labels.*.name, 'kind-smoke') }}
+          # The admin console smoke: off until the Kind runners carry
+          # Playwright (`uv sync --group console`) and its Chromium. Off, the
+          # console paths are not read, select nothing, and run no Kind smoke;
+          # `on` requires the local.console_* scenarios when a path in
+          # ci/kind-console-paths.txt changes, and runs the Kind smoke for it:
+          # a runner without the browser then fails the smoke, never skips.
+          SPACE_KIND_CONSOLE_SMOKE: 'off'
         run: |
           set -euo pipefail
-          needed="$(bash ci/scripts/kind-pull-needed.sh "${PULL_REQUEST_HEAD}")"
-          printf 'needed=%s\n' "${needed}" >>"${GITHUB_OUTPUT}"
+          # Only the main path list honours the label's force: placement and
+          # console scenarios still run only for their own paths.
+          needed="$(SPACE_KIND_PULL_FORCE="${SPACE_KIND_PULL_OPT_IN}" \
+            bash ci/scripts/kind-pull-needed.sh "${PULL_REQUEST_HEAD}")"
+          placement="$(SPACE_KIND_PULL_PATHS=ci/kind-placement-paths.txt \
+            bash ci/scripts/kind-pull-needed.sh "${PULL_REQUEST_HEAD}")"
+          if [[ "${needed}" == false ]]; then
+            needed="${placement}"
+          fi
+          console=false
+          case "${SPACE_KIND_CONSOLE_SMOKE}" in
+            on)
+              # A console change needs the Kind smoke as any Kind path does,
+              # deferred on a draft alike.
+              console="$(SPACE_KIND_PULL_PATHS=ci/kind-console-paths.txt \
+                bash ci/scripts/kind-pull-needed.sh "${PULL_REQUEST_HEAD}")"
+              if [[ "${needed}" == false ]]; then
+                needed="${console}"
+              fi
+              ;;
+            off) ;;
+            *) echo "SPACE_KIND_CONSOLE_SMOKE must be on or off, not '${SPACE_KIND_CONSOLE_SMOKE}'." >&2; exit 1 ;;
+          esac
+          printf 'needed=%s\nconsole=%s\nplacement=%s\n' "${needed}" "${console}" "${placement}" >>"${GITHUB_OUTPUT}"
+
+      # Named here, where the synthetic merge is checked out; space-pull-ci
+      # records it once every check passed (ci/scripts/pull-ci-reuse.py).
+      - name: Name the trees this run tests
+        id: record
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          # Assigned first: a failure inside printf's arguments would not stop
+          # the step, and would record nothing without saying so.
+          name="$(python3 -I ci/scripts/pull-ci-reuse.py name)"
+          printf 'name=%s\n' "${name}" >>"${GITHUB_OUTPUT}"
 
   # Includes same-repository PRs: no package write token. The read token
   # reaches the third-party image mirror and the main-produced layer cache;
@@ -79,11 +142,17 @@ jobs:
       actions: read
       contents: read
       packages: read
+    with:
+      console_scenarios: ${{ needs.kind_paths.outputs.console == 'true' }}
+      placement_scenarios: ${{ needs.kind_paths.outputs.placement == 'true' }}
 
   space-pull-ci:
     if: always() && github.repository == 'perplexityai/SPACE'
     name: space-pull-ci
     runs-on: ubuntu-24.04
+    # actions: read lets a cancelled run look for the run that replaced it.
+    permissions:
+      actions: read
     needs:
       - rust_static
       - common
@@ -97,8 +166,30 @@ jobs:
           KIND_PATHS_RESULT: ${{ needs.kind_paths.result }}
           KIND_NEEDED: ${{ needs.kind_paths.outputs.needed }}
           KIND_SMOKE_RESULT: ${{ needs.kind_smoke.result }}
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
           set -euo pipefail
+          # Two pull_request events for one head start two runs at once, and
+          # the concurrency group cancels one. This job still runs there
+          # (always()), and its failure can post after the other run's
+          # success and turn the pull request red. When every job was
+          # cancelled, pass only if another run of this workflow for the same
+          # pull request and head has already succeeded; otherwise fail as
+          # before, so a cancelled run never stands in for the checks.
+          if [ "${RUST_STATIC_RESULT}" = cancelled ] && [ "${COMMON_RESULT}" = cancelled ] &&
+            [ "${KIND_PATHS_RESULT}" = cancelled ]; then
+            passed="$(gh api "repos/${REPO}/actions/runs?head_sha=${HEAD_SHA}&event=pull_request&status=success&per_page=100" \
+              --jq "[.workflow_runs[] | select(.id != ${RUN_ID} and .path == \".github/workflows/pull-ci.yml\"
+                and any(.pull_requests[]; .number == ${PR_NUMBER}))] | first | .id // empty")"
+            if [ -n "${passed}" ]; then
+              echo "This run was cancelled; run ${passed} for the same head passed."
+              exit 0
+            fi
+          fi
           test "${RUST_STATIC_RESULT}" = success
           test "${COMMON_RESULT}" = success
           # An unknown selection fails rather than skipping Kind.
@@ -106,5 +197,40 @@ jobs:
           case "${KIND_NEEDED}" in
             true) test "${KIND_SMOKE_RESULT}" = success ;;
             false) test "${KIND_SMOKE_RESULT}" = skipped ;;
+            # A run, or a rerun, that skipped Kind on a draft never passes.
+            deferred)
+              echo "The Kind smoke was deferred on this draft: mark the pull request ready for review, or add the kind-smoke label and push." >&2
+              exit 1 ;;
             *) echo "Kind smoke selection returned '${KIND_NEEDED}'" >&2; exit 1 ;;
           esac
+
+      # The merge queue skips its copies of rust_static and common for an
+      # entry whose base and merge trees match a record (merge-queue-ci.yml).
+      # A day covers a PR enqueued after its last push; older records expire.
+      # Only reuse depends on it, so a failed upload does not fail the check.
+      - name: Record that this run passed these trees
+        # The results the record certifies, stated here as well as implied by
+        # the gate above.
+        if: >-
+          needs.kind_paths.outputs.record != '' &&
+          needs.rust_static.result == 'success' && needs.common.result == 'success'
+        env:
+          RECORD: ${{ needs.kind_paths.outputs.record }}
+        run: printf '%s\n' "${RECORD}" >"${RUNNER_TEMP}/pull-ci-passed.txt"
+
+      - name: Publish the record
+        if: >-
+          needs.kind_paths.outputs.record != '' &&
+          needs.rust_static.result == 'success' && needs.common.result == 'success'
+        continue-on-error: true
+        # This job made no network call before; a stalled upload must not
+        # hold the required check.
+        timeout-minutes: 2
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ${{ needs.kind_paths.outputs.record }}
+          path: ${{ runner.temp }}/pull-ci-passed.txt
+          retention-days: 1
+          if-no-files-found: error
+          # A rerun of this job records the same trees again.
+          overwrite: true

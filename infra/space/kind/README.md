@@ -37,15 +37,17 @@ whose update failed. It restarts Tilt when Tilt was started with other values of
 the settings Tilt reads from its environment once, at start: the list is
 `TILT_SETTINGS` in `up.sh` (the telemetry, Datadog and storage credentials
 modes, the prune and parallel-update switches, `SPACE_LOOP_DEVICE_TARGET`,
-`SPACE_SEED_OUTPUT_DIR`, the Rust artifact mode and profile, and
-`SPACE_KIND_RUST_BUILD`), each compared with its default, plus the optional
+`SPACE_SEED_OUTPUT_DIR`, the Rust artifact mode and profile,
+`SPACE_KIND_RUST_BUILD` and `SPACE_KIND_SUBSTRATE`), each compared with its default, plus the optional
 AWS credentials when storage credentials are `static`. Nothing else restarts
 it, so a refreshed AWS session token in the default mode keeps the running
 Tilt. Before stopping it, `up.sh` checks its own refusals (the timeout, storage
-mode, Rust build and profile, and parallelism, and the cluster's mounts,
-node image, layout, Postgres data and nodes' vendor copies, after staging the
-vendor tree as the bring-up does); a refusal at Tiltfile load is not
-pre-checked. Tilt's log
+mode, Rust build and profile, substrate, and parallelism, and the cluster's
+mounts, node image, layout, Postgres data, substrate and nodes' vendor copies,
+after staging the vendor tree as the bring-up does), and the telemetry
+configuration and substrate request that the Tiltfile also refuses at load (an
+invalid `SPACE_KIND_SUBSTRATE`, or `direct` without static storage credentials).
+Tilt's log
 is `~/.space-devbox/kind/tilt-space-local.log`, its pid is in
 `~/.space-devbox/kind/tilt-space-local.pid`, and `teardown.sh` stops it.
 
@@ -77,8 +79,9 @@ forces either; `SPACE_KIND_RUST_PROFILE=dev-release` uses the incremental-codege
 profile with debug info for the fastest edit loop. Either way a Rust change
 compiles once and the affected runtime images then re-copy their binaries from
 it. Both paths take their cargo features from the build stage of
-`docker/Dockerfile.rust-build-kind`, which also enables
-`pplx-space-common-core/test-hooks`: the test-only environment overrides the
+`docker/Dockerfile.rust-build-kind`, which also enables every workspace
+member's `test-hooks` feature (`scripts/test-hook-features.sh` derives the
+list): the test-only environment overrides the
 Kind charts set (for example the sweeper timings and the `*_TOKEN_PATH` files)
 are compiled in only for these images, and release images never enable the
 feature. `SPACE_KIND_RUST_BUILD=release` builds and deploys binaries without
@@ -255,15 +258,50 @@ either (see [Service identities](#service-identities)).
 
 ## CI smoke partitions
 
-Kind CI produces one Rust artifact image per run and hands it to four isolated
+Kind CI produces one Rust artifact image per run and hands it to fourteen isolated
 runners. Main builds it from its commit; a PR reuses main's image when its Rust
 inputs are the same (see [Smoke test](#smoke-test)). Each runner boots its own Kind stack, proves the baseline,
 and runs its assigned typed scenarios serially. Cluster-wide fault injection
 must never run concurrently on a shared stack. Every shard must pass.
 
-The shards prepare their node image, vendor mounts, cluster, and chart-image
-preloads while the Rust producer compiles or pulls the image. Application startup remains behind
-the verified artifact handoff; preparation never starts Tilt or compiles Rust.
+For a standalone full-suite run, provide the durable receipt directory that CI
+creates for cold-create and warm-pool fixture recovery:
+
+```bash
+export SPACE_SMOKE_KIND_COLD_RECEIPTS="${SPACE_TILT_STATE_DIR:-$HOME/.space-devbox/kind}/smoke-cold-receipts"
+install -d -m 0700 "$SPACE_SMOKE_KIND_COLD_RECEIPTS"
+```
+
+Keep that directory across retries so an interrupted fixture can restore its
+standing configuration. A named development cluster also needs an explicit
+identity pin before running privileged scenarios, and before any ECW-surface
+run that leaves `E2B_API_KEY` unset, because the harness then mints its ECW key
+through the admin API:
+
+```bash
+export SPACE_SMOKE_KIND_CLUSTER_UID="$(kubectl --context "kind-${KIND_CLUSTER:-space-local}" \
+  get namespace kube-system -o jsonpath='{.metadata.uid}')"
+```
+
+The shards prepare their node image, vendor mounts, cluster, chart-image
+preloads and observability profile while the Rust producer compiles or pulls
+the image, and build the UI image and the seed's builder image, which need no
+Rust, so that Tilt's UI build is a cache hit
+([`prebuild-ui-image.sh`](scripts/prebuild-ui-image.sh)) and the seed build
+finds its builder and the sandbox SSH keypair (`build-seed.sh --builder-only`). Application startup remains
+behind the verified artifact handoff; preparation never starts Tilt or compiles
+Rust. Right after the handoff a shard starts the seed build in the background,
+beside the bring-up's own start: the seed's rootfs, built from the image's
+guest binaries, and the seed-publish image after it are the bring-up's longest
+chain, and Tilt's `seed-artifacts` resource reached it only after the Tiltfile
+and the bootstrap resources. That resource and the seed-publish build wait for
+the build's lock and find the seed up to date; a failed early build is built
+again by Tilt.
+Their runners are requested once the producer has one
+(`rust-artifact-handoff.py started`), or after 75 s: requested together, the
+shards took the large runners already up, and the producer waited for a new
+one. The shards run whatever that job's result; the `SPACE_KIND_PRODUCER_GATE`
+repository variable set to `off` skips it.
 The manifest identifies the repository, source commit, run, producer attempt,
 archive digest, and Docker image ID, plus the commit the image was built from
 and its Rust input key. Failed-jobs-only reruns may use the nearest
@@ -271,44 +309,237 @@ successful producer from the same run, with the same source verification. A
 failed producer, expired artifact, or mismatched identity fails closed instead
 of compiling separately on each shard.
 
-Overlap needs runner capacity for the producer and four prepared shards. This
+Overlap needs runner capacity for the producer and fourteen prepared shards:
+fifteen concurrent 16-core runners per run, and a sixteenth on a main push for Main CI's
+`kind_rust_state` (below). This
 does not add shard jobs or enlarge the cross-run cache, but runners start
 earlier. Verify both producer queue time and main CI completion time after a
 workflow change; shorter setup steps alone do not prove a faster critical path.
 
 `scripts/tests/smoke-kind-typed.sh all INDEX/COUNT` partitions the eligible ECW
-and native inventories independently, after the normal backend, template, and
-quarantine filters. The telemetry and storage credentials mode filters read the
+and native inventories together, after the normal backend, template, and
+quarantine filters: a shard runs its ECW share and then its native share, so
+the two are balanced as one load, and each pass computes the same partition.
+A long scenario can fill one shard's load by itself, so a pass can find its
+share empty while the shard's other pass has work; it says so and exits 0
+without a bootstrap. A shard with nothing on either surface fails. The
+telemetry and storage credentials mode filters read the
 bench and run after partitioning, so on a bench in another mode a shard can be
 left with nothing to run; it prints its skips, says so and exits 0. A runner
 that names a mode the bench doesn't run (CI names `otel`) filters nothing, so
 any shard holding a scenario that declares a mode of that kind fails instead.
 `space_smoke/sharding.py` assigns longest scenarios first to the
-least-loaded partition, with stable ID/index tie-breaking, then executes each
+least-loaded partition (equal hints by surface, then ID; equal loads to the
+lower index), then executes each
 partition in ID order. Unsharded runs keep their existing order.
 
-The duration hints are rounded scenario wall times (including fixture setup and
-cleanup) from [a successful Kind run](https://github.com/perplexityai/SPACE/actions/runs/36102493553),
+The duration hints are median scenario wall times (including fixture setup and
+cleanup) over the successful Kind runs that `space_smoke/sharding.py` names,
 except where a hint's own comment names another source.
 To refresh them, measure matching `=== RUN` / `=== END` timestamps separately
-for each API surface across all shards of a successful run. They are scheduling
+for each API surface across all shards of several successful runs, and take
+each scenario's median. They are scheduling
 hints only: new or renamed scenarios receive a 30-second estimate and still run;
 obsolete hints do not add scenarios. No assertion, timeout, or scenario is removed.
-Four shards shorten the serial critical path but duplicate cluster startup and
-consume four concurrent runners; queue time remains a separate constraint.
+Fourteen shards shorten the serial critical path but duplicate cluster startup and
+consume fourteen concurrent runners; queue time remains a separate constraint.
+At fourteen, the longest scenario by hint (`space_smoke/sharding.py`) bounds
+the slowest shard, so more shards would not shorten the run below it.
+
+## The whole suite on one host
+
+`scripts/tests/smoke-kind-parallel.sh` runs every CI smoke shard's work on one
+Linux/KVM host at once, as N isolated benches side by side. It is the default
+way to run the whole typed suite **on a dedicated Linux KVM development host
+whose owner has agreed to the host-wide changes listed below**. It has been run
+on two host shapes so far, 32 CPUs with 123 GiB of memory and 48 CPUs with
+185 GiB, each with the bench data on one network block volume of about
+330 MB/s and the host's Docker in a sidecar container. On any other machine,
+bring up one stack and run `scripts/tests/smoke-kind-typed.sh all` (see
+[CI smoke partitions](#ci-smoke-partitions)).
+
+```bash
+scripts/tests/smoke-kind-parallel.sh --benches 4            # one command, one summary
+scripts/tests/smoke-kind-parallel.sh --benches 4 --keep     # leave the benches up
+scripts/tests/smoke-kind-parallel.sh teardown               # remove what a run left
+```
+
+To run chosen scenarios instead of the tier selection, manual ones
+included, name them with `--scenario` (repeat the flag for more) and give
+`--repeat N` to run each N times. The run checks the names before anything
+is built: an ID that doesn't exist, or one the run would withhold (its
+templates, backend or browser), fails it at once. The runs are spread across
+the benches by the same duration-balanced partition, and each bench runs its
+share in the order the scenarios were named within each API surface, each
+occurrence apart (`A, B, A` runs in that order). The bench's ECW pass runs
+before its native one, so a native scenario named before an ECW one still
+runs after it. The coverage check expects each named occurrence as
+often as it was named, and run: one a bench's mode skipped did not run, so
+the run is incomplete (exit 2). Each bench still runs the baseline first: it
+is the bench's bring-up and a health check, and the typed pass assumes the
+stack it leaves. Nothing outside the tier selection runs unless named:
+
+```bash
+scripts/tests/smoke-kind-parallel.sh --benches 4 \
+  --scenario native.v2_drain_holds_running_until_its_deadline --repeat 3
+```
+
+Bench `i` of `N` is one CI shard runner: it runs the baseline
+(`smoke-kind-e2e.sh`) and then `smoke-kind-typed.sh all i/N`, so the benches
+together run both API surfaces' inventory once each. The summary
+(`summary.md`, `summary.json` and `timeline.txt` in the run's output directory,
+printed at the end) lists each bench's phase times and SUITE counts, every
+scenario that did not pass with its log, and checks that the benches cover the
+inventory exactly once: each (surface, scenario) pair has one `=== RUN`, or was
+skipped by a bench's mode after the partition, which counts as covered (a
+named run instead expects each occurrence as often as named, and run). The
+script exits as the typed suite ranks a suite: 1 when a scenario failed that
+the known-failures list (`SPACE_SMOKE_KNOWN_FAILURES`) did not excuse; else 2
+when a bench did not come up, a scenario was inconclusive or did not finish, a
+pass exited 2 outside any scenario, the coverage check failed, the checkout
+changed during the run, or the run's teardown left benches on the host; else
+42 when a scenario warned; else 0. A failure that list excused is listed as
+`known failure` and does not fail the run.
+
+The checkout must not change during a run: no edits, checkouts or commits
+until it ends. Each bench copies it, with its uncommitted changes, when it
+starts, and the host builds Rust, the images and the seed from it. The
+summary names the commit and a fingerprint of the uncommitted changes
+recorded at the start. Each bench checks its copy against that record, and
+the checkout is checked again after each host step. Any mismatch makes the
+run incomplete (exit 2, unless a scenario failure gives 1), and the summary
+says the checkout changed during the run.
+
+Without `--benches` it picks N
+from the host's CPUs, available memory, free disk and a short write-throughput
+probe of the bench volume, and prints each factor. One run or teardown
+holds the host at a time (a lock on `/run/space-bench.d`), and a run first
+removes the benches an interrupted or `--keep` run left; only directories
+marked as a bench's when it was created are ever deleted.
+
+It needs Linux with cgroup v2, read-write `/dev/kvm`, passwordless sudo, `curl`
+on the caller's `PATH`, `iptables`, and Docker Engine 28 or later on this host
+(the endpoint the docker CLI resolves from `DOCKER_HOST`, `DOCKER_CONTEXT` or
+the active context must be a Unix socket or a loopback address) with the
+containerd image store. It refuses a host whose `/etc/resolv.conf` names a
+loopback resolver (such as systemd-resolved's `127.0.0.53` stub) or that has a
+route in 192.168.0.0/16 other than its own benches', a bench root or
+`--out` directory inside the checkout, and a bench root whose resolved path
+holds anything but letters, digits and `._/+-`. What it changes on the host:
+
+- **Kernel and limits:** raises the inotify and aio limits (only ever upward),
+  sets `net.ipv4.ip_forward=1`, loads the device-mapper crypt and snapshot
+  modules, and stages loop-device nodes in `/dev`.
+- **Packages:** installs socat and rsync with `apt-get`, and the Kind
+  prerequisites (`install-prereqs.sh`), when they are missing.
+- **Docker:** installs Docker's static release under
+  `/opt/space-bench-docker/<version>`, and starts two registry containers on the
+  host's Docker (`--restart unless-stopped`) that keep running between runs.
+- **Network:** a dummy interface `space-be0` holding 192.168.241.1, with the
+  alias `space-bench registries` by which runs and `teardown` know it as theirs
+  (a run refuses an interface of that name without both, and `teardown` leaves
+  it), a mangle-table chain that accepts connections to that address only from
+  the host and the benches' links, and per bench a network namespace, a veth
+  and iptables rules.
+- **Per bench:** cgroups under `/sys/fs/cgroup/space-bench-<i>`, a dockerd and
+  containerd running as root with their data under the bench root, and a
+  worktree of the checkout.
+
+A run's exit removes its benches; `teardown` also stops the registries and
+removes the interface and the chain. The registries' data and the seed stay in
+`<bench root>/cache` (default `~/.space-benches/cache`); to reclaim the space,
+run `teardown` first (the registries keep running between runs with that
+directory mounted), then delete it yourself (with `sudo`: the registries write
+as root). The registries take no credentials: the layer cache is local to the
+host, and any local user can write it. The loop nodes, the raised limits, the
+modules, the installed packages, the static Docker release and the lock
+directory stay.
+
+Each bench keeps every default name and port (`space-local`, API
+`127.0.0.1:8080`, data plane `:8090`, Tilt `:10350`), so the bring-up and the
+scenarios run unchanged. What isolates it
+(`scripts/tests/lib/kind-bench.sh`):
+
+- a network namespace with a veth to the host and NAT out, so each bench has
+  its own loopback ports and its own Docker networks;
+- a dockerd and containerd of its own in that namespace (data root under
+  `~/.space-benches/<i>`, or `$SPACE_KIND_BENCH_ROOT/<i>`, containerd image
+  store; a root on another volume must be a directory the caller owns, such as
+  one made with `sudo install -d -o "$USER" /mnt/data/benches`). Its socket
+  belongs to the caller alone. The host's Docker bind-mounts `<bench root>/cache`:
+  where that daemon does not see the bench volume (a sidecar with its own
+  `/tmp`, say), make `cache` a symbolic link to a directory it does see, and the
+  runner resolves it. It, its Kind nodes and the
+  bench's commands run in the cgroup `/space-bench-<i>`, not the caller's: a
+  caller in a CPU-capped container (as on a host whose own Docker is a
+  sidecar) would otherwise throttle every bench's image unpacking;
+- a PID namespace with its own `/proc`: the bring-up finds its Tilt and
+  port-forwards by scanning processes, and with one shared process table the
+  benches stopped each other's watchers;
+- its own `HOME`, `TMPDIR`, kubeconfig and Tilt state, and its own worktree of
+  the checkout (with the uncommitted changes copied in): N bring-ups writing
+  one tree raced in Helm's chart vendoring.
+
+What is the same on every bench is done once on the host: the Rust artifact
+image is built once, or reused from main as a CI producer reuses it, and
+handed to each bench as CI hands it to its shards
+(`rust-artifact-handoff.py record`/`load`, `SPACE_KIND_RUST_ARTIFACTS=prebuilt`).
+Where the image package cannot be read directly, exporting
+`SPACE_KIND_REGISTRY_MIRROR` reuses main's image by digest through a
+pull-through mirror of ghcr.io (see [Smoke test](#smoke-test)); the
+summary's `Rust image` line says whether the image was built on the host or
+reused, and from where;
+the node images and build bases are saved once and loaded into each bench; the
+seed is built once and copied in; the host's loop-device pool and inotify
+limits are raised before any bench starts (loop devices are kernel-global, but
+a container's `/dev` holds only the nodes its host had when it was created; see
+`scripts/lib/space-loop-devices.sh`). Two registries on the host's
+Docker, kept across runs under `<bench root>/cache`, serve every bench: a
+pull-through Docker Hub mirror, so an image costs one pull from the host's
+egress rather than one per bench, and the layer cache
+([CI layer cache](#ci-layer-cache)) as a loopback registry, into which the host
+exports the runtime images' dependency stages and the whole UI build.
+
+What it costs, measured on a 32-CPU, 123 GiB host whose bench data is on one
+network block volume (about 330 MB/s of writes), with a warm Rust target
+directory, for the 118 (surface, scenario) pairs of the routine tiers:
+
+| N | wall-clock | until the last baseline passed | slowest typed shard |
+|---|---|---|---|
+| 4 | 23-25 min | 9-10.5 min | 12-13 min |
+| 5 | 23 min | 11 min | 10.5 min |
+| 6 | 25 min | 13.5 min | 10 min |
+
+The typed phase is mostly waiting and scales as the serial suite (about
+48 minutes) over N; at N=6 the scenarios took 7% longer in sum than their
+hints. The bring-ups are not: each bench writes 50-65 GB (image loads, the
+nodes' containerd stores, `kind load` of every image into every node it runs
+on) and holds about 50 GB at its peak, so N bring-ups contend for that volume's
+write throughput (I/O pressure above 60%) and for CPU, and take about two
+minutes longer per bench. On such a host the fastest N is 4 to 5; N=8 does not
+fit 393 GB. The default N is the smallest of CPUs / 8, available memory / 16 GiB, free
+disk / 60 GB and the volume's probed write MB/s / 70, at most 6; on that
+volume the probe reads 320-350 MB/s and chooses 4. The 70 MB/s per bench comes
+from these runs: a bench wrote 55.5, 55.9, 57.0 and 59.8 GB while it came up
+(at N=1, 4, 5 and 4); on a volume probed at 326 MB/s the last baseline passed
+after 4:56 at N=1, 9:13 at N=4, 11:22 at N=5 and 13:50 at N=6, and the whole
+run was shortest at N=4-5 (22:43-23:49), with N=6 no faster (25:12), or about
+326 / 4.7 MB/s per bench. Six is the most benches that have run.
 
 ## Release-build lane
 
 Every Kind binary is normally built with the `test-hooks` feature (see
 [Default workflow: Tilt](#default-workflow-tilt)), so each environment variable
-read through `pplx_space_common_core::env::test_hook` takes effect, and the
+read through `pplx_space_test_hooks::test_hook` takes effect, and the
 charts set several on every run. `SPACE_KIND_RUST_BUILD=release`
 (`lib/rust-build.sh`; the default is `test-hooks`) builds, deploys and smokes
 the Kind services with no crate's `test-hooks` feature enabled:
 
 - **Build.** `build-rust-artifacts.sh` compiles the default's bin and feature
-  lists, in either artifact mode, with both test-hook feature lists of
-  `docker/Dockerfile.rust-build-kind` empty and with thin LTO. Turning every
+  lists, in either artifact mode, with no test-hook features and with thin LTO:
+  `scripts/test-hook-features.sh`, which otherwise names every workspace
+  member's `test-hooks` feature for the host build, prints none, and the
+  guest's list in `docker/Dockerfile.rust-build-kind` is emptied. Turning every
   `test-hooks` feature off also requires leaving the test-support member
   `pplx-space-db-test-fixtures` out of the package selection: the host builds
   pass `--workspace --exclude pplx-space-db-test-fixtures`, and the Docker
@@ -322,12 +553,12 @@ the Kind services with no crate's `test-hooks` feature enabled:
 - **Charts.** The Tiltfile renders every chart with `rustBuild=release`,
   which drops each hook the charts otherwise set on every
   run: sandbox-manager's `SPACE_SBX_GC_TARGET_FRACTION`,
-  `SPACE_SBX_GC_INTERVAL_SECS`, `SPACE_SBX_GC_GRACE_SECS` and
-  `SPACE_SBX_GC_IDLE_SECS`, template-manager's `SPACE_TEMPLATE_GC_INTERVAL_SECS`,
+  `SPACE_SBX_GC_INTERVAL_SECS`, `SPACE_SBX_GC_GRACE_SECS`,
+  `SPACE_SBX_GC_IDLE_SECS` and `SPACE_SBX_DISCARD_ATTEMPT_WINDOW_SECS`, template-manager's `SPACE_TEMPLATE_GC_INTERVAL_SECS`,
   `SPACE_TEMPLATE_GC_GRACE_SECS` and `SPACE_TEMPLATE_PREFETCH_LATEST_N`, and
   `SPACE_NODE_DISK_ADMISSION_ALLOCATION_RESERVATION_BYTES` on the services that
-  admit cache allocations, as well as node-manager's `SPACE_LOOP_DEVICE_TARGET`
-  when the bring-up passes one. The release-read settings beside them stay.
+  admit cache allocations, the cluster-controller's `testHookEnv`, as well as
+  node-manager's `SPACE_LOOP_DEVICE_TARGET` when the bring-up passes one. The release-read settings beside them stay.
   Every Rust workload's pods (the API, admin API, internal API, credential
   authority, key broker, data plane, cluster controller, each node service and
   the operator shell) carry the `space.pplx.net/kind-rust-build` label of the
@@ -346,10 +577,12 @@ the Kind services with no crate's `test-hooks` feature enabled:
 
 | Skipped in the release lane | Hooks it needs | Why it cannot pass without them |
 |---|---|---|
-| `local.template_cache_lru_eviction_reclaims` | the chart's template GC interval and grace, and prefetch latest-N | release GC ticks every 300 s with an 1800 s grace, past the scenario's 900 s budget |
-| `local.snapshot_reaper_reclaims_backed_fork_snapshot` | the chart's `SPACE_SBX_GC_*` target, interval, grace and idle | a release candidate is idle for a day before the reaper takes it |
+| `local.garbage_collectors_reclaim_independent_resources` | the chart's template GC interval and grace, prefetch latest-N, and `SPACE_SBX_GC_*` target, interval, grace and idle | release template GC uses an 1800 s grace and the snapshot reaper requires a day of idle time, beyond the combined scenario's budget |
 | `local.retention_claim_finish_forward`, `local.retention_restore_source_guard` | the retention sweeper's dry-run, tick and minimum age, which they stage | a release sweeper ticks every 300 s and keeps snapshots younger than an hour |
 | `local.rate_limiters_enforce_and_fail_open` | `SPACE_CLUSTER_ACTIVATION_ADMISSION_BURST`, which it shrinks to 2 | draining the release burst of 60 would take sixty real boots |
+| `local.leader_election_brownout_keeps_one_leader` | the cluster-controller's lease TTL and liveness budget, `SPACE_CLUSTER_CONTROLLER_LEADER_ELECTION_LEASE_TTL_SECS` and `..._LEASE_FAILURE_GRACE_SECS` | at the release 60 s TTL and 600 s budget, the budget control and the refusal watch each take minutes longer |
+| `native_recovery.inline_work_survives_api_pod_kill_and_leader_failover` | `SPACE_NATIVE_INLINE_TEST_HOLD_SECS` and `SPACE_NATIVE_INLINE_TEST_RELEASE_FILE`, which hold each claimed inline operation `running`, renewing its claim, until the scenario releases it or the bounded hold expires | a wake or create the API runs inline can end before the scenario kills its API pod or fails the controller's leadership over |
+| `local.firewall_rules_rollout_proves_and_adopts` | `SPACE_NODECTL_TEST_FIREWALL_RULES_WITHHOLD_REPORT`, which names the one worker whose node-ctl drops its firewall rules reports | without it no worker installs a revision yet leaves it unreported, so the withheld-report step can't show that working rules without a report never complete |
 
 The 40 GiB cache needs no replacement for the reservation hook: release
 binaries reserve 8 GiB per pending cache allocation
@@ -359,8 +592,19 @@ those reservations bring its available space under the floor, the larger of
 setting the charts keep at 1 GiB. Every other scenario, the concurrent ones
 included, runs in the lane.
 
-Bring a cluster up in the lane and run it as CI does (with the admin token and
-cold-receipts setup of [CI smoke partitions](#ci-smoke-partitions)):
+For a full validation of the lane on one host, run the whole suite with
+[the parallel runner](#the-whole-suite-on-one-host), which builds the release
+image once and hands it to every bench. This lane has not yet been run through
+the runner; until it has, a failure there may be a gap between the runner and
+the lane's CI job rather than a lane defect, and the single-cluster run below
+settles which:
+
+```bash
+SPACE_KIND_RUST_BUILD=release bash scripts/tests/smoke-kind-parallel.sh
+```
+
+To bring one cluster up in the lane and run it as CI does (with the admin token
+and cold-receipts setup of [CI smoke partitions](#ci-smoke-partitions)):
 
 ```bash
 SPACE_KIND_RUST_BUILD=release SPACE_KIND_TELEMETRY_MODE=otel \
@@ -371,16 +615,185 @@ SPACE_KIND_RUST_BUILD=release SPACE_KIND_TELEMETRY_MODE=otel SKIP_BOOTSTRAP=1 \
 
 On demand, `Kind Release-Build CI` (`.github/workflows/kind-release-ci.yml`,
 `workflow_dispatch` only) runs `kind-ci.yml` with `rust_build: release`: its
-producer builds the release image in Docker mode, and the four shards check its
+producer builds the release image in Docker mode, and the fourteen shards check its
 label and run the baseline and their partitions. No required check depends on
 it and nothing schedules it.
+
+## Direct substrate lane
+
+The harness normally runs the Kubernetes substrate: a pod per sandbox, placed
+by kube-scheduler. `SPACE_KIND_SUBSTRATE=direct` (`lib/substrate.sh`; the
+default is `kubernetes`) runs the same cluster and images with the API and
+cluster controller on the Direct substrate
+(`crates/l40_api/substrate/direct/src/lib.rs`): they place node-local
+VMs on the nodes in the Direct node registry and create no sandbox pods. The
+selection is per cluster, for its lifetime. Its database holds one substrate's
+node and sandbox rows, so the bring-up refuses a cluster running the other one
+and names the teardown that switches it.
+
+- **Charts.** The Tiltfile renders `substrate=direct` into `space-api-local`
+  and `space-cluster-controller-local`, which set `SPACE_K8S_CONTROL_PLANE`
+  to `false`. The default `substrate: kubernetes` renders every chart
+  byte-identically to a chart without the value. The controller keeps its
+  two replicas: in a pod it contends for the Lease on either substrate, so
+  only the holder runs the reconcilers, as on the default lane. The node
+  services take `node.substrate=direct` (see below).
+- **Node identity.** A Direct node is known by a node UUID: the admin
+  registry records the id its node-api reports, and ClusterApi resolves a
+  kube node name only to a Kubernetes registration. On this lane the
+  node-service charts leave `SPACE_NODE_ID` unset
+  (`space-node-service.env.identity`). node-api and node-ctl then read
+  `/space/etc/node-id`, mounted on its own (`mount.nodeId`), as on a Direct
+  host. sandbox-manager reads it through its own `/space/etc` mount for its
+  activation identity only: its restore placement and quarantine recovery
+  read only `SPACE_NODE_ID`. The other node services get no node id. Before
+  the node services start, Tilt's
+  `seed-direct-node-ids` writes a random UUID there on each sandbox and
+  builder node that has none (`scripts/register-direct-nodes.sh seed-ids`).
+- **Node registration.** Kubernetes node sync doesn't run on Direct. Once the
+  API and every node-api serve, Tilt's `register-direct-nodes`
+  (`register-direct-nodes.sh register`) registers each sandbox and builder
+  node with `POST /admin/api/v1/nodes`: its kube name, its InternalIP as the
+  address and `<InternalIP>:9800` as the node-api endpoint, with
+  `verify: true`. The API then checks the node-api's id and role before
+  writing the `nodes` and `node_direct` rows, and enqueues the node's first
+  publish. The address must be the source address of the node's host-network
+  ClusterApi calls, which ClusterApi checks against it. The bring-up's
+  publication wait (`wait-node-publication.sh`) matches a Direct registration
+  by its name.
+- **Storage credentials.** The lane runs only with
+  `SPACE_KIND_STORAGE_CREDENTIALS=static`, and the bring-up refuses it
+  otherwise. In `exchange` mode the credential-manager authority admits a
+  node service by its pod's Kubernetes node registration (`node_k8s`,
+  `check_node_registration` in
+  `crates/l40_api/credmgr/server/src/k8s_identity.rs`). A Direct node has
+  none, so the authority refuses every template pull with
+  `node_identity_mismatch` and no worker ever holds a template. The same check
+  guards the authority's other node calls, such as volume keys and network
+  credentials, in either mode.
+- **Scenarios.** The typed suite reads the bench's substrate from the API
+  Deployment's `SPACE_K8S_CONTROL_PLANE`, runs the scenarios it serves and
+  prints the rest as `SKIPPED`; a run whose `SPACE_SMOKE_SUBSTRATE` or
+  `SPACE_KIND_SUBSTRATE` names the other substrate fails. On Direct it runs
+  the scenarios whose fixture needs no Kind-only Kubernetes wiring (`Ecw`,
+  `CommandSandboxFixture`, `NativeHardeningFixture`). A scenario narrows that
+  set with `substrates=` only for what Direct doesn't support by contract: the
+  fork scenarios, and a scenario that asserts sandbox pods, narrow to
+  `kubernetes`. Every Kind scenario serves Kubernetes, so the default lane's
+  inventory is unchanged. On the deployed backend, `SPACE_SMOKE_SUBSTRATE`
+  names the deployment's substrate; unset, it filters nothing.
+- **Defects.** A Direct-only defect is tracked by its issue and fails on the
+  Direct lane; its CI job lists it as a known failure
+  ([Direct lane in CI](#direct-lane-in-ci)). Don't quarantine it: a quarantine
+  withholds the scenario on every substrate, the required Kubernetes lane
+  included.
+
+For a full validation of the lane on one host, run the whole suite with
+[the parallel runner](#the-whole-suite-on-one-host), with CI's known-failures
+list. This lane has not yet been run through the runner, whose benches run
+`smoke-kind-e2e.sh` as their baseline where the lane's CI job runs `up.sh` and
+`examples/first_sandbox.py`; until it has, a failure there may be a gap
+between the two rather than a lane defect, and the single-cluster run below
+settles which:
+
+```bash
+SPACE_KIND_SUBSTRATE=direct SPACE_KIND_STORAGE_CREDENTIALS=static \
+  SPACE_SMOKE_SUBSTRATE=direct SPACE_SMOKE_KNOWN_FAILURES=ci/kind-direct-known-failures.txt \
+  bash scripts/tests/smoke-kind-parallel.sh
+```
+
+To bring one cluster up in the lane, run the baseline, then the typed suite:
+
+```bash
+export SPACE_KIND_SUBSTRATE=direct SPACE_KIND_STORAGE_CREDENTIALS=static
+bash infra/space/kind/scripts/up.sh
+python3 examples/first_sandbox.py
+SKIP_BOOTSTRAP=1 bash scripts/tests/smoke-kind-typed.sh all
+```
+
+The suite needs no `SPACE_SMOKE_SUBSTRATE`: it reads the substrate from the
+bench and checks the exported `SPACE_KIND_SUBSTRATE` against it, as the
+bring-up does under `SKIP_BOOTSTRAP=1`. `first_sandbox.py` needs the
+environment from [the first-sandbox guide](../../../docs/first-sandbox.md).
+
+### Direct lane in CI
+
+`Kind Direct CI` (`.github/workflows/kind-direct-ci.yml`) runs the lane
+nightly on `main`, on demand (`workflow_dispatch`), and on pull requests that
+change a path in its `paths:` filter: the `Substrate` wrapper
+(`crates/l40_api/sandbox/lifecycle/src/substrate`) and the api's substrate
+module (`controllers/substrate`, Kubernetes code included), the Direct substrate
+controller, the substrate core it runs on and the sandbox admission model the
+core re-exports, the
+node-maintenance admin routes, the two Direct storage crates under
+`crates/l30_storage/direct/` that the substrate and those routes call, the
+internal API server and the node-id file
+crate it resolves its node id from, the cluster-controller server and the
+leader-election crate it runs under, sandbox-manager and the cgroup v2 crate
+its watchdog parses with, this directory, the root `Tiltfile`,
+`scripts/tests/lib/bootstrap-kind-stack.sh`,
+`scripts/tests/smoke-kind-typed.sh`, `examples/first_sandbox.py`, the suite's
+runner and registry, the known-failures list and the two workflows; the
+nightly run covers everything else. It calls `kind-ci.yml` with
+`substrate: direct`, which runs the usual Rust producer (reusing main's image
+when one has been published for the same Rust inputs) and one `direct_smoke`
+job in place of the sharded smoke job: the shards' preparation and handoff,
+`up.sh`, `first_sandbox.py`, then the typed suite on both API surfaces,
+unsharded, in the shards' `otel` telemetry mode. A failure uploads the shards'
+evidence as `kind-node-diagnostics-direct-<attempt>`. No required check depends
+on it: `space-pull-ci` requires only the Kubernetes lane, so a red Direct run
+does not block a merge. The lane's owner is
+[zibi-pplx](https://github.com/zibi-pplx); nightly failures are not yet routed
+to the owner, as GitHub emails a failed scheduled run only to whoever last
+edited the cron line.
+
+The job sets `SPACE_SMOKE_KNOWN_FAILURES=ci/kind-direct-known-failures.txt`,
+the lane's known failures: one `<scenario id> | <phase> | <reason>` per line.
+Only a runner that sets the variable reads a list. A listed scenario is excused
+only for a fail verdict whose last recorded phase is the listed one. Phases are
+recorded as they end, so a check that runs outside any phase counts as the last
+phase that ended before it. That failure is reported under `KNOWN FAILURES` and
+as a notice, and does not fail the job, even when its cleanup also failed. Any
+other result of a listed scenario (another last phase, an infrastructure error,
+a timeout, a warning) counts as it would unlisted, so it fails the job, as any
+nonzero suite exit does, a warning's 42 included; its `NOT PASSED` entry says it
+was not excused. A listed scenario that passes is reported as an
+`UNEXPECTED PASS` warning, so remove it once its fix lands; any unlisted failure
+fails the job as usual. An entry naming an unregistered scenario, an
+entry without a phase or a reason, or a duplicate fails the run before any
+scenario runs. A unit test checks every entry against the registry on each
+pull request, so a rename, a `substrates=` narrowing or a quarantine updates
+the list in the same change. This is not a quarantine: the scenarios still run
+on every lane, and the Kubernetes lane never reads the list. List a scenario
+here, with the phase it fails in and a plain reason, when it fails only on the
+Direct lane: a Direct defect, or a check that still reads Kubernetes-only
+state. Fix it rather than narrowing the scenario with `substrates=`.
+
+To reproduce the job on a KVM Devbox, start from a cluster with no
+deployment or one already on the Direct substrate:
+
+```bash
+export SPACE_KIND_SUBSTRATE=direct SPACE_KIND_STORAGE_CREDENTIALS=static \
+  SPACE_KIND_TELEMETRY_MODE=otel
+bash infra/space/kind/scripts/up.sh
+SPACE_API_TOKEN="$(curl -fsS -X POST http://localhost:8080/auth/v1/sessions \
+    -H 'content-type: application/json' \
+    -d '{"email":"root@local","password":"password"}' | jq -r .token)" \
+  python3 examples/first_sandbox.py <<<y
+SPACE_SMOKE_SUBSTRATE=direct SKIP_BOOTSTRAP=1 \
+  SPACE_SMOKE_KNOWN_FAILURES=ci/kind-direct-known-failures.txt \
+  bash scripts/tests/smoke-kind-typed.sh all
+```
+
+Leave out `SPACE_SMOKE_KNOWN_FAILURES` to see every listed scenario fail as it
+does on its own. Each scenario that did not pass prints a `rerun:` command.
 
 ## Bring it up
 
 ### CI layer cache
 
 Kind CI produces the Rust artifact image once per run and transfers that exact
-image to all four smoke shards. The run-local handoff is the same whether the
+image to every smoke shard. The run-local handoff is the same whether the
 producer built the image or reused main's from
 `ghcr.io/perplexityai/space-kind-rust-artifacts` (see [Smoke test](#smoke-test)):
 each shard verifies its run, source and image ID before use.
@@ -394,7 +807,8 @@ its job-scoped `GITHUB_TOKEN`, and exports `mode=max` layers. No personal token 
 new secret is used. Smoke jobs retain only `contents: read`.
 
 During migration, CI also imports the existing Actions cache scopes, using the
-job's exposed Actions runtime. Neither PRs nor main export to Actions. This
+job's exposed Actions runtime. Neither PRs nor main export BuildKit layers to
+Actions; the incremental build state (below) is a separate export. This
 read-only bridge preserves available cache hits while GHCR is unseeded or still
 private, without adding to the shared quota. BuildKit can import both sources;
 an Actions cache lookup has a 60-second timeout per target. An unavailable or
@@ -418,7 +832,7 @@ Rollout:
    repository caches. Verify the three tags can be inspected without credentials.
 3. Compare cold and warm runs: prove main exports, PRs import without exports,
    and unchanged dependency layers are cache hits. Confirm retained version counts
-   and all four smoke results. Do not claim a cache speedup from a cold run.
+   and every smoke shard's result. Do not claim a cache speedup from a cold run.
 4. Only after that evidence, remove the Actions import bridge and separately
    retire obsolete Kind Actions cache entries if needed. Other compiler/image
    caches are outside this change; no shared cache is deleted by this rollout.
@@ -442,7 +856,7 @@ cache cannot change which image a seed is built from. The copies of a commit's
 binaries are never exported.
 
 Only `kind_runtime_image_cache` in `main-ci.yml` writes these tags, after
-all four Kind shards of that commit have passed; `space-ci` does not require
+every Kind shard of that commit has passed; `space-ci` does not require
 it, and a failed export leaves the previous layers. It skips the stages of a
 Dockerfile whose mirrored base it could not reach, since layers built from
 the base's source would match no reader. Runs of successive main commits are
@@ -679,7 +1093,9 @@ The loader accepts one flat JSON object of supported string-valued options.
 File entries override matching environment variables; it does not deep-merge
 multiple files. Copy a profile before customizing it. Do not put credentials in
 it. `otel` selects OTLP metrics/traces and local Alloy/Loki logs; `datadog`
-selects native metrics/traces and permits Agent collection of the managed Pods.
+selects native metrics/traces and permits Agent collection of the managed Pods;
+it exports traces only when `SPACE_KIND_DATADOG_MODE` deploys an Agent, so
+with the default `SPACE_KIND_DATADOG_MODE=off` it sends only DogStatsD metrics.
 `off` disables metrics and traces without changing application stdout logging.
 
 Tilt reconciles the profile before changing producer manifests.
@@ -698,12 +1114,24 @@ default; `SPACE_BOOTSTRAP_TIMEOUT` for `up.sh`) for that initialization, while s
 An exited Tilt process or failed evaluation ends the wait early with a log
 tail. Detached bring-up also waits for this initialization, but not application
 builds or rollouts; the timeout is per stage, not a whole-bring-up deadline.
+Kind CI installs the profile while the Rust producer builds, so Tilt's
+evaluation finds each release unchanged: its preparation step runs
+`prepare-cluster.sh --observability`, which starts the Datadog preflight and
+`install-observability.sh` as soon as the cluster exists, beside the load of
+the infra charts' images, and the `smoke-kind-parallel.sh` benches prepare the
+same way.
 
 Before installing, `install-observability.sh` loads each backend image onto
 every node at the linux/amd64 digest `ci/mirrored-images.txt` lists for the
 charts' pin, under the tag the Kind profiles name, so the pods start without a
 registry pull. GitHub CI takes these images from the GHCR mirror; elsewhere
 they come from Docker Hub. A load that fails leaves the pull to the kubelet.
+In GitHub CI the mirror pulls run in parallel; with `GHCR_TOKEN` set, the
+first one logs in alone before the rest. Elsewhere the pulls from the sources
+run in parallel too, and one that fails is retried on its own. The loads run in parallel, and the local metrics, traces and logs
+releases install at the same time, each its own chart in its own namespace;
+the Grafana release, whose datasources name them, follows them. A failed
+release fails the install; a failed pull or load only warns, as before.
 
 The `off` and `datadog` modes install no local OSS backends:
 
@@ -923,6 +1351,22 @@ own trace with a link to the request, so size each root separately.
 The three-state smoke specification, pinned inputs, measured results and
 guest/worker coverage limits are recorded with the run's evidence rather than
 in this repository.
+
+#### CI observability layout
+
+Both Kind CI lanes select `SPACE_KIND_OBSERVABILITY_LAYOUT=ci`. This keeps
+the OTLP metrics, traces and logs pipelines and their smoke scenarios, but
+omits Grafana and its port forward. Metrics and traces collectors, Prometheus,
+Tempo and Loki run on the existing `space.pplx.net/node-pool=infra` node;
+only that node receives their preloaded images. Alloy still runs on every
+node and its image is loaded everywhere. Backend ownership, reconciliation
+and readiness checks still run during setup and Tilt evaluation.
+
+The default `full` layout retains Grafana and unrestricted backend placement.
+Use the CI layout on a fresh cluster: it does not migrate or delete volumes
+already bound to another node. The layout can also be selected through the
+watched observability configuration file; it does not change the telemetry
+mode or exporter identity.
 
 ### SaaS experiments
 
@@ -1267,8 +1711,13 @@ or debug pod on that node is restarting. The next pod that needs one fails with
 
 Before it creates anything, `up.sh` warns, without refusing, when the
 Docker data root or `$SPACE_KIND_DATA_ROOT` has less than
-`SPACE_KIND_MIN_FREE_GIB` (default 30) GiB free, and names the cleanups that
-cannot remove anything a bring-up needs. To inspect a node:
+`SPACE_KIND_MIN_FREE_GIB` GiB free, and names the cleanups that cannot remove
+anything a bring-up needs. The default is 30, plus 10 per SPACE node for the
+Docker data root: it also holds each node's `/var`, with every SPACE node's
+sparse btrfs cache image (up to 40 GiB each) and the object store's data. If
+that disk fills, btrfs on every SPACE node goes read-only and sandbox creates
+fail with "Read-only file system" until that node restarts (`docker restart
+<node>` reformats its cache) or the cluster is torn down. To inspect a node:
 
 ```bash
 docker exec space-local-worker df -h /var/lib/containerd
@@ -1313,7 +1762,13 @@ the vsock-listening `spaced-svc` and boots under real Firecracker:
   image, bakes the per-host sandbox SSH public key, and authors the
   `manifest.json` next to the artifacts. Idempotent — it skips the build
   when the inputs (guest binaries, builder script, recipe, pubkey) are
-  unchanged.
+  unchanged. Tilt's `seed-artifacts` resource runs it as soon as the Rust
+  artifact image is ready. The `space-seed-publish` image build runs it
+  again, waiting on the script's lock in `SPACE_SEED_OUTPUT_DIR` while
+  another build holds it, and finds the seed up to date or rebuilds it.
+  It then builds the image from that directory while holding the lock
+  shared (`build-seed.sh --read-lock`), so no seed build rewrites it
+  meanwhile.
 - the `space-seed-publish` Job then plays the role the production builder
   plays for distribution: it uploads `metadata.json` + `manifest.json` +
   `rootfs.ext4` to the object store under `templates/seed/<content_hash>/` and
@@ -1356,14 +1811,14 @@ kind cluster: space-local (kind-cluster.yaml.tmpl — 6 nodes)
 │   ├── space-object-store-iam (Deployment; versitygw's standalone IAM service: the storage exchange's STS and sessions)
 │   ├── space-kind-sts-bridge (Deployment; Kind-only STS front for the authority's storage exchange, and the token issuer the IAM service trusts)
 │   ├── space-redis           (Deployment; the rate limiters' store, which api, admin-api and cluster-controller reach through SPACE_REDIS_URL)
-│   ├── space-api             (Deployment, 2–3 replicas by HPA; SPACE_K8S_CONTROL_PLANE=true)
+│   ├── space-api             (Deployment, 2–3 replicas by HPA; SPACE_K8S_CONTROL_PLANE=true on the default (Kubernetes) lane, see "Direct substrate lane")
 │   ├── space-admin-api       (Deployment; the same binary on the dedicated admin surface)
 │   ├── space-internal-api    (Deployment, 2 replicas; ClusterApi — node state + template releases)
 │   ├── space-credmgr-authority (Deployment, 2 replicas; credential-manager authority — credential tables + platform KEK)
 │   ├── space-kind-key-broker (Deployment; Kind-only intermediate-key broker fixture behind the platform KEK)
 │   ├── space-data-plane      (Deployment, 2–3 replicas by HPA)
-│   ├── space-cluster-controller (Deployment, 2 replicas, one leader; materializes per-sandbox pods)
-│   ├── space-kind-fake-ec2   (Deployment; Kind-only fake EC2 endpoint the reconcile-queue GC asks about non-ready nodes)
+│   ├── space-cluster-controller (Deployment, 2 replicas, one leader; materializes per-sandbox pods on the default (Kubernetes) lane)
+│   ├── space-kind-fake-ec2   (Deployment; Kind-only fake EC2 endpoint the reconcile-queue GC asks about non-ready nodes, the v2 node drain about an instance id, and the `aws` node-drain terminator, through Auto Scaling, to terminate an instance)
 │   ├── metrics-server        (Deployment in kube-system; resource metrics for the HPAs)
 │   ├── space-seed-publish    (Job; publishes the locally built seed)
 │   └── space-ui              (Deployment)
@@ -1384,6 +1839,10 @@ api-server → per-sandbox pod IP at `:9800`. Node-scoped traffic (`NodeInfo`,
 
 ## Sandbox namespace and network policy
 
+The [smoke suite's known gaps](../../../space_smoke/scenarios/README.md#known-gaps)
+describe the current limits of live IMDS guardrail precedence coverage and
+the controlled-responder evidence needed to close them.
+
 Sandbox pods run in their own namespace, `sandboxes`, and everything else in
 `space`, as in a deployment that confines sandboxes with namespace-scoped
 policy. `k8s.sandboxNamespace` in the api, cluster-controller and
@@ -1401,8 +1860,11 @@ that needs it:
 - `space-sandbox-default-deny` isolates every pod in the namespace, ingress and
   egress.
 - `space-sandbox-allow` gives sandbox pods (`app.kubernetes.io/name=space-sandbox`)
-  what they carry: ingress on TCP 9800 from the two components that dial a
-  sandbox pod IP, `space-api` and `space-cluster-controller`; egress to the IPv4
+  what they carry: ingress on TCP 9800 from the three components that dial a
+  sandbox pod IP, `space-api`, `space-cluster-controller` and `space-data-plane`
+  (whose Native files routes call the runtime the API grants, the same pod
+  address; the chart admits it only with `allowDataPlane`, which the Kind
+  bring-up sets in `values-kind.yaml`); egress to the IPv4
   internet outside `10.0.0.0/8`, `100.64.0.0/10`, `172.16.0.0/12`,
   `192.168.0.0/16` and `169.254.0.0/16`; and DNS to the cluster DNS pods only.
   There is no IPv6 egress.
@@ -1411,8 +1873,8 @@ The guest needs nothing more. Its traffic leaves the pod masqueraded to the
 pod IP, its DNS goes to public resolvers over that internet rule (the gateway
 answers the guest's reserved resolvers over DNS-over-TLS), and the shim's
 redirect of `<pod IP>:9800` to the node-local node-api is pod-to-own-node
-traffic, which NetworkPolicy always allows. internal-api and the data plane
-dial node-api at node addresses, never a sandbox pod. The policy sits beneath
+traffic, which NetworkPolicy always allows. internal-api, and the data plane's
+ECW and session routes, dial node-api at node addresses, never a sandbox pod. The policy sits beneath
 the per-sandbox net-gateway's tenant rules and holds for anything that reaches
 the pod's network namespace outside the VM.
 
@@ -1450,18 +1912,23 @@ load-balanced entry, scaled on load.
   ahead of its application releases; the replicas no longer each run them.
   The migrator asks for this: it serializes on a session advisory lock, but a
   competing runner can turn a retried lock race into a failed run
-  (`crates/libs/db/migrator/src/migration_retry.rs`). Tilt makes `space-api`
+  (`crates/l30_storage/db/migrate/src/migration_retry.rs`). Tilt makes `space-api`
   wait for the Job.
-- **cluster-controller** runs two replicas with leader election on: the Lease
-  holder runs every reconciler and the other stands by, Ready, to take over.
+- **cluster-controller** runs two replicas with leader election on, on either
+  substrate: the Lease holder runs every reconciler and the other stands by,
+  Ready, to take over.
   The typed scenario `local.leader_election_brownout_keeps_one_leader`
-  exercises the handoff. It needs `otel` mode. It lowers the controller's
-  liveness budget to its floor for its own run, through a test hook that is
-  inert unless the `test-hooks` feature is compiled in, as the Kind build
-  does, and puts the standing value back at the end; it takes about 13
-  minutes. Run it alone with
-  `uv run --frozen --python 3.11 -m space_smoke run
-  local.leader_election_brownout_keeps_one_leader`.
+  exercises outage recovery, with both replicas cut off from the apiserver
+  in their own network namespaces, and verifies alongside it that a
+  contender refused Lease access remains unready without restarting. It
+  needs `otel` mode, lowers the controller's lease TTL to its 18 s floor and
+  the liveness budget to its 72 s floor, and restores the standing settings
+  afterward. These hooks require the `test-hooks` feature used by Kind.
+  It changes the budget only while owning the mutation Lease and restores
+  it before another scenario runs. Shards start with the standing chart
+  settings, so unrelated recovery tests do not inherit the shortened budget.
+  Run it alone with `uv run --frozen --python 3.11 -m space_smoke run`
+  followed by its scenario ID.
 - **internal-api** (ClusterApi) runs two replicas behind its ClusterIP
   Service and rolls one at a time. It needs no election: its state is in
   Postgres, written under row locks and claim tokens, its RPCs are unary, and
@@ -1496,11 +1963,12 @@ too. Each chart's values cite the code behind its numbers.
   restore leader, a suspend continuation) within that grace. A 5 s preStop
   sleep keeps the pod serving while it leaves the entry Services' endpoints,
   and the 180 s termination grace covers both plus exit. The data plane renders
-  its own `--shutdown-grace-secs` at 150 s: on SIGTERM it stops accepting and
+  its own `--shutdown-grace-secs` at 175 s, sized for a Native files request
+  (its upload, a 135 s wake and its transfer): on SIGTERM it stops accepting and
   refuses new streams, keeps attached streams (native SSE and WebSockets, ECW
   process and file streams, upgraded proxies and ingress) running until they
   end, and cancels whatever is left at the deadline, giving those streams 5 s
-  to close. It gets the same preStop delay, and its 180 s grace covers the
+  to close. It gets the same preStop delay, and its 205 s grace covers the
   preStop, the drain, those 5 s and exit; the chart refuses a grace that
   doesn't exceed the first three. internal-api waits for in-flight ClusterApi calls,
   which the server does not bound and every client times out at 30 s, with a
@@ -1528,9 +1996,11 @@ too. Each chart's values cite the code behind its numbers.
 - **Backstop reconcilers.** cluster-controller runs the ones deployments run:
   the transient-lifecycle sweeper (restoring rows after 600 s, the other
   transient lifecycles effectively off, failed-sandbox cleanup on), the
-  stuck-snapshot reaper, the started-sandbox and failed-restorable repairs
-  (live), the gone-node queue GC (dry-run) and the orphaned-restore-pod GC
-  (dry-run). At these ages a row a scenario holds mid-transition is not old
+  stuck-snapshot reaper, the failed-restorable repair (live), the gone-node
+  queue GC (dry-run) and the orphaned-restore-pod GC (dry-run). The repair,
+  the sweeper and the orphaned-restore-pod GC tick every 10 s instead of 60 s (`charts/space-cluster-controller-local/values-kind.yaml`,
+  which the caller-provided-cluster chart does not inherit); their ages and
+  thresholds are the ones above. At these ages a row a scenario holds mid-transition is not old
   enough to touch; a row one of them acts on during a run was stuck past what
   a deployment tolerates. The reconcile-queue GC runs live at the binary's
   unchanged retention (24 h for dead letters and for a non-ready node's live
@@ -1538,6 +2008,9 @@ too. Each chart's values cite the code behind its numbers.
   node is gone (see the differences table).
 
 ## How the node registers itself
+
+This section describes the default (Kubernetes) lane; for the Direct one, see
+[Direct substrate lane](#direct-substrate-lane).
 
 Every node-service chart passes `SPACE_NODE_ID` as the raw kube node name
 (fieldRef `spec.nodeName`) plus its worker or builder `SPACE_NODE_ROLE`;
@@ -1566,8 +2039,9 @@ the node layer. So does this harness: each service has a chart under
 `charts/space-<service>-local`, built on the `space-node-service` library
 chart, rendered once per role — release `space` on the sandbox workers and
 release `space-builder` (`--set node.role=builder` plus the chart's
-`values-builder.yaml`) on the builders, which also run build-manager. The list
-lives in `lib/node-services.sh`, which Tilt and the bring-up's DaemonSet
+`values-builder.yaml`) on the builders, which also run build-manager. A chart's
+`values-kind.yaml`, if it has one, applies to both roles, before
+`values-builder.yaml`. The list lives in `lib/node-services.sh`, which Tilt and the bring-up's DaemonSet
 waits read. Every pod runs the production worker image
 (`docker/Dockerfile.worker`) unchanged, with its service's production launch
 path, under the identity `infra/space/identity/node-identities.sh` assigns (the
@@ -1578,16 +2052,16 @@ reflector use) and `app.kubernetes.io/part-of=space-node`.
 
 | Service | Identity | Pod shape | Why (public code) |
 |---|---|---|---|
-| node-manager | root | privileged, hostNetwork, hostPID; `/space/cache` and `/var/run/netns` Bidirectional; `/sys/fs/cgroup`, `/space/bin`, `/space/etc`, `/dev/kvm`; `/space/vendor` writable; projected token for the credential-manager authority | mounts jail rootfs and late snapshot-memory binds that must reach the host jailer, netns binds the host jailer and sidecar launcher open, loop and device-mapper devices, cgroup limits, root-namespace veth/nft/ip_forward, pidfds on host processes (`crates/libs/node/mgr/server`); creates the managed store `/space/vendor/artifacts` and publishes the runtime manager's staged releases and kernels into it (`node_artifacts.rs`); init container `node-manager-init.sh` writes the node's systemd unit via `nsenter --target 1` |
+| node-manager | root | privileged, hostNetwork, hostPID; `/space/cache` and `/var/run/netns` Bidirectional; `/sys/fs/cgroup`, `/space/bin`, `/space/etc`, `/dev/kvm`; `/space/vendor` writable; projected token for the credential-manager authority | mounts jail rootfs and late snapshot-memory binds that must reach the host jailer, netns binds the host jailer and sidecar launcher open, loop and device-mapper devices, cgroup limits, root-namespace veth/nft/ip_forward, pidfds on host processes (`crates/l40_api/node/mgr/server`); creates the managed store `/space/vendor/artifacts` and publishes the runtime manager's staged releases and kernels into it (`node_artifacts.rs`); init container `node-manager-init.sh` writes the node's systemd unit via `nsenter --target 1` |
 | runtime-supervisor | root | host systemd unit, no pod; environment from `/space/config/space.env`, which node-manager's Kind-only `kind-node-env` init container writes | `scripts/k8s/node-manager-init.sh`, `node-manager-runtime-supervisor.sh` |
-| runtime-manager | space-rtmgr + SPACE_RUNTIME_MANAGER_GROUPS | non-root, no capabilities, read-only rootfs; `/space/vendor` and `/space/bin` read-only, `/space/cache` HostToContainer | lists runtimes and kernels, and installs the catalog's: downloads them from the compiled sources over the pod network into its private `/space/cache/.rtmgr-staging`, then asks node-manager over its socket to publish them (`crates/libs/node/runtime/manager/server`); the account writes nothing else in the cache or the store |
-| volume-manager | space-volmgr + SPACE_VOLUME_MANAGER_GROUPS | non-root, no capabilities, read-only rootfs; `/space/cache` HostToContainer | file transfers only (`crates/libs/vol/mgr/server`); the account `docs/installation.md` describes: node-manager's btrfs send-lease RPCs authorize it and credential-manager serves it on the volume socket |
+| runtime-manager | space-rtmgr + SPACE_RUNTIME_MANAGER_GROUPS | non-root, no capabilities, read-only rootfs; `/space/vendor` and `/space/bin` read-only, `/space/cache` HostToContainer | lists runtimes and kernels, and installs the catalog's: downloads them from the compiled sources over the pod network into its private `/space/cache/.rtmgr-staging`, then asks node-manager over its socket to publish them (`crates/l40_api/node/runtime/manager/server`); the account writes nothing else in the cache or the store |
+| volume-manager | space-volmgr + SPACE_VOLUME_MANAGER_GROUPS | non-root, no capabilities, read-only rootfs; `/space/cache` HostToContainer | file transfers only (`crates/l40_api/volmgr/server`); the account `docs/installation.md` describes: node-manager's btrfs send-lease RPCs authorize it and credential-manager serves it on the volume socket |
 | credential-manager | space-sbxmgr + SPACE_CREDENTIAL_MANAGER_GROUPS | non-root, no capabilities, read-only rootfs; `/space/run` only; projected token for the authority | the node credential agent (`--role=agent`): sockets only, forwarding to `space-credmgr-authority`; no database, KEK or AWS credential; its peer-process check (`SPACE_UDS_PEER_PROCESS_CHECK`) is off, so no host PID namespace |
 | template-manager | space-tmplmgr + SPACE_TEMPLATE_MANAGER_GROUPS | non-root, no capabilities, read-only rootfs, pod network; `/space/cache` HostToContainer | btrfs work delegated to node-manager (`btrfs_via_nodemgr.rs`); template-release reads bind the reviewed token's node name/UID |
-| sandbox-manager | space-sbxmgr + SPACE_SANDBOX_MANAGER_GROUPS | non-root, no capabilities, read-only rootfs, hostPID, hostNetwork; `/space/cache` HostToContainer, `/space/etc` read-only | gateway callers are authorized by their host pid, and Firecracker pids go to the node's shim (`service/gateway_identity.rs`, `network_runtime.rs`); host network for its node-bound ClusterApi RPCs |
+| sandbox-manager | space-sbxmgr + SPACE_SANDBOX_MANAGER_GROUPS | non-root, no capabilities, read-only rootfs, hostPID, hostNetwork; `/space/cache` HostToContainer, `/space/etc` read-only, the node's `/sys/fs/cgroup/space` read-only at `/space/cgroup` | gateway callers are authorized by their host pid, and Firecracker pids go to the node's shim (`service/gateway_identity.rs`, `network_runtime.rs`); host network for its node-bound ClusterApi RPCs; a health transition's evidence samples the VM's jailer cgroup, which its private cgroup namespace hides from its own `/sys/fs/cgroup` (`watchdog/diagnostics.rs`) |
 | node-ctl | space-nodectl + SPACE_NODECTL_GROUPS | non-root, no capabilities, read-only rootfs, hostNetwork; its own ServiceAccount with Node RBAC, fenced by `node-fence.yaml` | the Kubernetes node-local controller; host network for its node-bound ClusterApi RPCs |
 | node-api | space-nodeapi + worker/builder groups | non-root, no capabilities, read-only rootfs, hostNetwork, port `grpc` 9800; its ServiceAccount's API credentials (TokenReview only) and projected node-api and, on builders, build-manager tokens | reviews callers' tokens; the API dials `host_ip:9800` and reads the `grpc` port; on builders it reaches build-manager through the node-local `space-builder-build-manager` Service and sleeps 5 s in preStop (below) |
-| build-manager | root | privileged, hostPID, pod network behind the node-local `space-builder-build-manager` Service (`internalTrafficPolicy: Local`); `/var/run/netns` and `/space/cache` HostToContainer, the node's containerd; its ServiceAccount's API credentials (TokenReview only) | reviews the builder node-api's token; loop and bind mounts for OCI assembly, `nsenter --net` into build VMs through netns handles node-manager mounts after it starts, `ctr` against the node's containerd (`crates/libs/build/mgr/src`); host PID to watch the build VM's host Firecracker pid exit (`vm.rs`); no host network: SSH into build VMs runs inside `nsenter --net` |
+| build-manager | root | privileged, hostPID, pod network behind the node-local `space-builder-build-manager` Service (`internalTrafficPolicy: Local`); `/var/run/netns` and `/space/cache` HostToContainer, the node's containerd; its ServiceAccount's API credentials (TokenReview only) | reviews the builder node-api's token; loop and bind mounts for OCI assembly, `nsenter --net` into build VMs through netns handles node-manager mounts after it starts, `ctr` against the node's containerd (`crates/l40_api/build/mgr/engine/src`); host PID to watch the build VM's host Firecracker pid exit (`vm.rs`); no host network: SSH into build VMs runs inside `nsenter --net` |
 | space-node-debug (Kind only) | root | privileged; `/space/run`, `/space/cache` HostToContainer, `/space/bin`, `/space/vendor`, `/run/containerd`, `/var/run/netns` HostToContainer read-only | the operator shell; see below |
 
 internal-api binds every node-bound ClusterApi RPC — `PublishNodeState`, the
@@ -1595,14 +2069,14 @@ node desired-state and reconcile calls (node-ctl), quarantine recovery plans and
 artifact backups (sandbox-manager) — to the node's registered address, the
 Kubernetes Node's InternalIP that cluster-controller's node sync writes, and
 refuses a call from any other source address
-(`validate_origin_remote_addr` in `crates/libs/internal/api/server/src/lib.rs`).
+(`validate_origin_remote_addr` in `crates/l40_api/internal/api/server/src/lib.rs`).
 The check reads neither the credential nor the transport: it applies alike to
 the static token and to TokenReview-authenticated projected tokens, and internal
 RPC TLS, being server-auth only, does not change it. So node-ctl and
 sandbox-manager run in the node's network namespace. template-manager makes no
 node-bound call. Its template-release reads use the reviewed token's node name
 and UID to match live inventory (`template_read_scope`,
-`crates/libs/internal/api/server/src/adapter.rs`), so it runs on the pod network.
+`crates/l40_api/internal/api/server/src/adapter.rs`), so it runs on the pod network.
 This makes `local.ecw_template_build_from_oci_boots` and
 `local.private_template_build_isolation` exercise private-template resolution
 when the caller's pod IP differs from the registered node IP. Missing claims
@@ -1626,15 +2100,16 @@ instance-local health socket (`--health-socket=/run/health/<service>.sock` on a
 pod-private emptyDir) are probed on it: liveness answers once the socket is bound,
 readiness is SERVING while a successor waits passively for the service mutex and
 follows the production socket once active
-(`crates/libs/common/svc/src/local_health.rs`). runtime-manager is probed on its
+(`crates/l40_api/local/health/src/lib.rs`). runtime-manager is probed on its
 service socket and build-manager on its gRPC health service.
 
 **Rollouts and termination.** Services that hold a node-wide service mutex
 (`/space/run/<service>/service.mutex`) roll with `maxSurge: 1, maxUnavailable: 0`:
 the successor starts beside the predecessor, reports ready while passive, and
 takes over, sockets replaced by rename, when the predecessor drains and releases
-the lock. That covers node-manager, credential-manager, template-manager,
-sandbox-manager and node-ctl. volume-manager, runtime-manager, node-api and
+the lock (credential-manager's agent releases it as its drain starts, so the
+successor serves while it finishes accepted RPCs). That covers node-manager,
+credential-manager, template-manager, sandbox-manager and node-ctl. volume-manager, runtime-manager, node-api and
 build-manager delete first. volume-manager runs as `space-volmgr`; clusters
 created with a different volume-manager account must be recreated rather than
 upgraded in place. runtime-manager holds no mutex, so a successor would
@@ -1776,7 +2251,7 @@ Role lists and watches the namespace's pods for this. internal-api never
 registers a node; it resolves a published name only to an existing row. The
 node inventory sync records each node, with its UID, for the sandbox-selector
 nodes and for every node running a node-api pod, builders
-included (`crates/libs/api/src/controllers/substrate/kubernetes/node_sync.rs`);
+included (`crates/l40_api/substrate/kubernetes/src/node_sync.rs`);
 a sandbox pod placed on a node records it too, and so does an admin node
 listing (node-status refresh, reconcile or template listing), which upserts
 every node-api pod's node. Until one of these records a new or replaced
@@ -1815,8 +2290,9 @@ NodeInfo, `space-node-api-internal` for WorkerApiInternal, and
 it, set in `charts/space-node-api-local/values.yaml` (workers),
 `values-builder.yaml` (builders) and `charts/space-build-manager-local/values.yaml`.
 Nothing in Kind starts a peer template transfer by itself: the admin
-template-pull route serves only the direct substrate and answers 501 here, as on
-any Kubernetes deployment. An operator starts one with `PullTemplate` on the
+template-pull route serves only the direct substrate, so on the default
+(Kubernetes) lane it answers 501, as on any Kubernetes deployment, and only the
+[Direct substrate lane](#direct-substrate-lane) serves it. An operator starts one with `PullTemplate` on the
 target node-api and a `space-api` token, and the transfer list admits that call
 and the target node-api's export request to the source:
 
@@ -1824,9 +2300,9 @@ and the target node-api's export request to the source:
 |---|---|
 | worker WorkerApi, NodeInfo | `space-api` (shared and admin api), `space-cluster-controller`, `space-data-plane` (guest bridge, guest calls only), `space-internal-api`, both node-api accounts (template transfers) |
 | worker WorkerApiInternal | `space-api`, `space-cluster-controller` |
-| worker lifecycle-probe `SpacedWaitReady`, caller-supplied policy, template and pool mutation | `space-api`, `space-cluster-controller` |
+| worker lifecycle-probe `SpacedWaitReady`, caller-supplied policy, template deletion | `space-api`, `space-cluster-controller` |
 | builder BuilderApi, NodeInfo | `space-api`, `space-cluster-controller`, both node-api accounts |
-| builder `BuildTemplate` (system and tenant), policy, template deletion | `space-api` |
+| builder `BuildTemplate` (system and tenant), template deletion | `space-api` |
 | peer template transfers (`PullTemplate`, `NodeExportTemplate`), both roles | `space-api` (starts a pull), both node-api accounts (the target asks the source for the export) |
 | build-manager (system and tenant builds) | `space-builder-node-api` |
 
@@ -1903,10 +2379,13 @@ workload if the CA itself changed, because neither reloads them while running.
 TLS here is server-authenticated: projected ServiceAccount tokens, reviewed by
 each listener, authorize callers (see node-api and build-manager authentication
 above), and internal-api's node-address check is unchanged. The api's ingress activation
-listener admits only internal-api's ServiceAccount, by TokenReview of its
-projected `space-cluster-api` token with no static fallback, as
+listener admits only internal-api's ServiceAccount and, for its Native files
+routes, the data plane's (`space-api-local`'s `values-kind.yaml`), by
+TokenReview of their projected `space-cluster-api` tokens with no static
+fallback, as
 [Ingress activation delegation](../../../docs/internal-rpc-tls.md#ingress-activation-delegation)
-asks of the hosting deployment.
+asks of the hosting deployment. The data plane may call only the two native
+file access RPCs there.
 
 ## Differences from the EKS deployment modules
 
@@ -1917,8 +2396,12 @@ asks of the hosting deployment.
 | `/space/cache` is btrfs on instance-store NVMe, reformatted on every boot | btrfs on a sparse loopback image at `/var/lib/space-cache.img` on the kind node (40 GiB, same code paths, less I/O headroom), mounted `nosuid,noatime` on the node's `/space/cache` by `space-cache.service`, which reformats it on every start of the node container, so like the NVMe it outlives pod restarts but not node restarts |
 | The node bootstrap installs a checksum-verified `containerd-shim-space-v2` before containerd starts, and registers the `space` runtime under `io.containerd.cri.v1.runtime` with a `CniConfDir` option | the node image registers the same runtime with the same options (in kind's version 2 config format, which containerd migrates to that plugin), so containerd loads it on its first start; the binary arrives after the cluster exists, copied onto each running sandbox worker by `install-shim.sh`, which checks its SHA-256 on the node. Installing it at boot would need the shim built and staged on a host path before `kind create` |
 | Every node group's bootstrap sets kubelet `eventRecordQPS: 0` and `--fail-swap-on=false` | the same settings on sandbox workers and builders, baked into the node image as a kubelet `--config-dir` drop-in (`node/kubelet/50-space.conf`); the infra node runs the unmodified base image, so its kubelet keeps kind's event rate limit (`failSwapOn` is already `false` there). No sandbox pod runs on it, so none of their events pass through that limit |
-| Release binaries read no test hooks | by default every binary is built with `test-hooks`, and the charts set these hooks on every run: sandbox-manager's on-node snapshot reaper at target fraction 0, interval 15 s, grace 60 s and idle 60 s, against release values of 0.40, 300 s, 1800 s and 86400 s (`charts/space-sandbox-manager-local/values.yaml`, `snapshot_gc.rs`); template-manager's cache GC at interval 15 s and grace 60 s, against 300 s and 1800 s, and its prefetch latest-N at 1, against 5 (`charts/space-template-manager-local/values.yaml`, `eviction.rs`, `prefetch.rs`); and the disk-admission reservation below. Scenarios shorten further hooks, such as the snapshot-retention sweeper's minimum age and the activation-admission burst, for their own run and restore them. The public-operation dispatcher's tick, claim limit and claim staleness stay at their release values. The release lane (`SPACE_KIND_RUST_BUILD=release`) builds every Kind service with no crate's `test-hooks` feature, renders none of these chart hooks, and skips the scenarios that need one ([Release-build lane](#release-build-lane)) |
+| Release binaries read no test hooks | by default every binary is built with `test-hooks`, and the charts set these hooks on every run: sandbox-manager's on-node snapshot reaper at target fraction 0, interval 15 s, grace 60 s and idle 60 s, against release values of 0.40, 300 s, 1800 s and 86400 s (`charts/space-sandbox-manager-local/values-kind.yaml`, `snapshot_gc.rs`); template-manager's cache GC at interval 15 s and grace 60 s, against 300 s and 1800 s, and its prefetch latest-N at 1, against 5 (`charts/space-template-manager-local/values.yaml`, `eviction.rs`, `prefetch.rs`); the cluster-controller's failed-restorable repair tick and its reconcile-queue GC tick at 10 s, against 60 s and 300 s (`SPACE_FAILED_RESTORABLE_REPAIR_TICK_SECS`, `SPACE_RECONCILE_QUEUE_GC_TICK_SECS`, in `testHookEnv` of `charts/space-cluster-controller-local/values-kind.yaml`); and the disk-admission reservation below. Scenarios shorten further hooks, such as the snapshot-retention sweeper's minimum age and the activation-admission burst, for their own run and restore them. The public-operation dispatcher's tick, claim limit and claim staleness stay at their release values. The release lane (`SPACE_KIND_RUST_BUILD=release`) builds every Kind service with no crate's `test-hooks` feature, renders none of these chart hooks, and skips the scenarios that need one ([Release-build lane](#release-build-lane)) |
+| The v2 node drain's bounds: 15 minutes past its deadline with nothing evacuated before a drain is stalled, 15 minutes before a sandbox a drain saw running counts as still suspended, 15 minutes after Auto Scaling accepted a termination before the loop says EC2 still lists the instance, and a fenced node's EC2 checks backing off from 10 s to 120 s | 180 s, 180 s, 120 s and a 2 s base, through the cluster controller's test hooks, in whole seconds: `SPACE_DRAIN_V2_TEST_STALL_BOUND_SECONDS`, `SPACE_DRAIN_V2_TEST_STILL_SUSPENDED_AFTER_SECONDS`, `SPACE_DRAIN_V2_TEST_TERMINATE_BOUND_SECONDS` and `SPACE_DRAIN_V2_TEST_DISPATCH_BACKOFF_BASE_SECONDS` (the base never above the 120 s cap), set by the Kind bring-up (`testHookEnv` in `charts/space-cluster-controller-local/values-kind.yaml`) and read through `pplx_space_test_hooks::test_hook` (`node_drain::v2::V2LoopConfig`); unset, zero or unreadable keeps the release value, and the release lane renders and reads none. The drain v2 scenarios read the bounds back from the controller Deployment. One scenario, `native.v2_drain_waits_out_blocked_uploads`, scopes a 30 s stall bound to the controller for its own run (`v2_controller(stall_bound=...)` in `space_smoke/drain_v2.py`, under the controller-mutation Lease) and puts the standing 180 s back after; the release lane renders no hook, so that run keeps the release bound |
 | space-api waits up to 120 s for a new sandbox pod's IP and proxy (`SPACE_CREATE_DATA_PLANE_READY_TIMEOUT_SECS`, binary default) | 45 s, set only by the Kind bring-up (`charts/space-api-local/values-kind.yaml`, which the Tiltfile passes and the caller-provided-cluster chart does not). A restore that cannot complete keeps its pod retrying, so the two btrfs-send failure scenarios wait the whole timeout; healthy creates and restores on Kind take a few seconds |
+| Drain v2 is off (`SPACE_DRAIN_V2_ENABLED` unset or `false`, the binary default) | on for space-api, space-admin-api and the cluster-controller, set only by the Kind bring-up (`drainV2.enabled` in `charts/space-api-local/values-kind.yaml` and `charts/space-cluster-controller-local/values-kind.yaml`); each chart's default is `"false"`, and the caller-provided-cluster chart refuses anything else (`templates/validate.yaml`). A drain v2 scenario checks the switches once per batch and changes no Deployment to drain; one whose drain terminates or lets go of its node turns the controller's `aws` terminator on for its own run, against the fake EC2, and puts Kind's `kube-delete` back after. The evacuation cap (`SPACE_DRAIN_V2_MAX_EVACUATING_NODES`, 4 by default) is read by the API that answers `:drain`, and the cap scenario lowers it on space-api for its own run. With drain v2 on, v1 and v2 drains never run together: the API refuses every v1 `:drain` (409, `code` `drain_v1_refused_while_v2_enabled`), so a suite run skips the v1 drain scenarios (those declaring `drain_v1`) on a Kind bench, visibly; with it on, the cluster controller starts neither v1's node-drain loop nor the drained-node terminator, so a v1 drain path needs a bench with it off. Run them on a bench whose API and controller run with `SPACE_DRAIN_V2_ENABLED` `false`, where every drain v2 scenario fails its gate, `native.v2_drain_evacuates_every_resident` (routine) included. That one is the only drain v2 scenario in the routine tier; the rest run by name |
+| sandbox-manager's cold-sandbox eviction runs only where the deployment turns it on (`SPACE_SBX_EVICT_ENABLED`; unset, the binary default, leaves it off), and its binary defaults engage it only once `/space/cache` is 75 % full, drain to 70 % and spare sandboxes idle under 25 h; a cluster-deleted sandbox's eviction waits a 600 s quiescence window (`SPACE_SBX_CLUSTER_DELETED_QUIESCENCE_SECS` unset), measured from the row's last update, or for a stranded `suspending` row from when it entered `suspending` | eviction on every sandbox worker, always engaged (engage and target fraction 0), at a 120 s minimum idle, a 15 s interval and one legacy-repair reupload per tick (`reuploadMaxPerTick: "1"`, against the binary's 5), and a 10 s quiescence on workers and builders, set only by the Kind bring-up (`charts/space-sandbox-manager-local/values-kind.yaml`, which the Tiltfile passes for both roles and the caller-provided-cluster chart does not; the builder's `values-builder.yaml` turns eviction off again). A sandbox left suspended for more than two minutes with a ready remote snapshot restores from the object store on its next wake |
+| sandbox-manager's on-node snapshot reaper runs only where the deployment turns it on (`SPACE_SBX_GC_ENABLED`; unset, the binary default, leaves it off), and then engages once `/space/cache` is 50 % full | on every sandbox worker, always engaged (`engageFraction: "0"`), set only by the Kind bring-up (`charts/space-sandbox-manager-local/values-kind.yaml`, with its test-hook timers in the "Release binaries read no test hooks" row; the builder's `values-builder.yaml` turns it off again). Under the default `test-hooks` build, a backed, unpinned local snapshot artifact becomes eligible for deletion once it has been idle for a minute; the release lane keeps the binary's timers |
 | Services export OTLP metrics every 10 s (the SDK default) | in `otel` mode the Rust services in Pods export every 2 s (`telemetry.otlpMetricExportIntervalMillis`, `scripts/telemetry_config.py`) to the bench's own Prometheus, and Tempo search withholds the newest 5 s instead of 30 s (`tempo.queryEndCutoff` in the traces chart's Kind profile); the shim and runtime-supervisor keep 10 s |
 | 8 GiB disk-admission reservation per cache allocation (release default) | 1 GiB through the `SPACE_NODE_DISK_ADMISSION_ALLOCATION_RESERVATION_BYTES` test hook, with the 1 GiB `MIN_AVAILABLE_BYTES` floor, so allocations fit the 40 GiB cache (`charts/space-node-service/values.yaml`); the release lane renders only the floor, and the cache admits its binaries' release 8 GiB reservation too ([Release-build lane](#release-build-lane)) |
 | Postgres on RDS, secrets via ExternalSecrets / AWS Secrets Manager | In-cluster `space-postgres` StatefulSet, one pod on a 1 GiB volume, static Kubernetes Secrets |
@@ -1931,7 +2414,7 @@ asks of the hosting deployment.
 | S3 for snapshots + template artifacts                     | In-cluster versitygw (real S3 protocol, sigv4, path-style)                    |
 | volume-manager gets each transfer's credentials from its node's credential-manager agent; the authority authorizes the subject and object and assumes the S3 vend role through STS with a session policy for that one object, which S3 enforces on every request | the same path on sandbox workers and builders ([Object-store credentials](#object-store-credentials)): the authority's unchanged `AssumeRole` reaches the Kind-only STS bridge (`space-kind-sts-bridge`), which exchanges it at versitygw's IAM service; that service checks the vend role's trust and maximum duration and stores the session, whose policy the gateway enforces. What stays different: the authority signs `AssumeRole` with the bridge's static vend keys (a Secret `sts-bridge-secret.sh` issues per cluster) where a deployment uses its workload identity, so those keys replace `space-aws-creds` and the authority's AWS Secrets Manager integration is off in this mode; and STS runs beside the store: the IAM service is its own Deployment, so an outage refuses every session-signed request while the gateway stays Ready and root keys keep working, but no AWS account boundary separates STS from S3. `SPACE_KIND_STORAGE_CREDENTIALS=static` opts out: volume-manager and build-manager then read static `SPACE_OBJECT_STORE_STATIC_*` creds (the documented local escape hatch) and no vend role is configured |
 | Rate limiters (cluster activation admission at the binary defaults, per-client concurrency in `observe`) on a Redis-compatible store reached over TLS (`rediss://`), its URL delivered through the `space-redis` Secret (`app_deploy.tf`) | the same limiters, modes and defaults on the in-cluster `space-redis` Deployment (one in-memory replica on the infra node), reached over plaintext `redis://space-redis:6379` rendered as a literal: the workspace's Redis clients trust only the webpki roots (`tls-rustls-webpki-roots` in `Cargo.toml`), so they would refuse a CA `internal-rpc-tls.sh` could issue, and the `#insecure` URL fragment would be an environment-only switch. `local.rate_limiters_enforce_and_fail_open` shrinks the caps and scales the store to zero for its fail-open half |
-| `SPACE_REDIS_URL` on api, admin-api, cluster-controller and internal-api | on api, admin-api and cluster-controller only: the limiters that read it live in `crates/libs/api` (api and admin-api build both, the cluster-controller's public-operation dispatcher builds the activation limiter), and nothing `space-internal-api-svc` links reads it |
+| `SPACE_REDIS_URL` on api, admin-api, cluster-controller and internal-api | on api, admin-api and cluster-controller only: the limiters that read it live in `crates/l40_api/api` (api and admin-api build both, the cluster-controller's public-operation dispatcher builds the activation limiter), and nothing `space-internal-api-svc` links reads it |
 | `space-credmgr-authority` Deployment whose platform KEK comes from an external intermediate-key broker, with TLS from its own certificate (`credmgr_authority_tls.tf`; the direct KMS backend is gone, `credmgr_authority_kms.tf`) | two replicas on the same broker path against the in-repo broker fixture (`space-kind-key-broker`), which derives keys instead of protecting them; TLS from a self-signed certificate `internal-rpc-tls.sh` issues per cluster |
 | Internal RPC CA and listener leaves issued by Terraform and synced by External Secrets (`internal_rpc_tls.tf`) | the same Secrets issued per cluster by `scripts/internal-rpc-tls.sh`; the ingress activation leaf names `space-api` rather than `space-ingress-activation` |
 | Builder volume-manager and build-manager exchange their credentials through credential-manager | the same in the default `exchange` mode, with no store keys: builder volume-manager through its node's agent, and build-manager directly with the authority over TLS, under its projected ServiceAccount token (audience `space-credential-manager`), which the authority maps to `space-build-manager` ([Object-store credentials](#object-store-credentials)). The authority admits a builder's callers once the node inventory sync has recorded the builder's Kubernetes UID ([Service identities](#service-identities)). In `static` mode both read the store's static keys, like worker volume-manager |
@@ -1944,7 +2427,7 @@ asks of the hosting deployment.
 | preStop delays on api, admin-api, data-plane and internal-api sized for the load balancer's deregistration | the same hooks at 5 s: kube-proxy removes a terminating pod from the NodePort entry and ClusterIP Services in about a second, so a deployment-sized delay would only slow every rollout |
 | Control-plane replicas spread across nodes | no anti-affinity or topology spread: every control-plane pod runs on the one infra node, where a spread constraint has nothing to spread over and a required anti-affinity would leave second replicas Pending |
 | space-admin-api under a PodDisruptionBudget like the public API | one replica (operator traffic only) under the same `maxUnavailable: 1` budget, so it never holds a drain and does not keep the admin surface up during one; it rolls by `Recreate`, so a rollout leaves the admin surface down while the old pod drains and the new one starts |
-| Reconcile-queue GC (`SPACE_RECONCILE_QUEUE_GC_*`) prunes dead letters and asks EC2 whether a non-ready node's instance is gone | the same GC, on at the binary's fixed timers (a 300 s tick; 24 h before a dead letter, or a non-ready node's live ref, can be pruned), asking the Kind-only fake EC2 endpoint (`space-kind-fake-ec2`) instead of EC2. The controller reaches it through `AWS_ENDPOINT_URL_EC2` over TLS from the internal RPC CA, and its pod resolves `ec2.<region>.amazonaws.com` to loopback, so a lost override fails closed (the GC reads the error as unknown and keeps the refs) rather than calling AWS. The fake answers `DescribeInstances` by private DNS name from the Node of that name: Ready is `running` and NotReady `stopped`, which keep the refs, and no Node is no instance, which reads as gone. It checks that a request is signed for EC2 in the region, not the signature, which the controller makes with the object store's keys rather than a workload identity. No public path makes a row 24 h old, so `local.reconcile_queue_gc_prunes_only_gone_nodes` seeds two synthetic non-ready node rows with 25 h-old refs and waits out one tick: a 25 h-old dead letter and the ref of the node no Node names are pruned, while a 1 h-old dead letter and the ref of the node named after a Ready Node are kept. Otherwise a cluster younger than 24 h holds no candidate, and the fake is not called. The gone-node queue GC runs, dry-run |
+| Reconcile-queue GC (`SPACE_RECONCILE_QUEUE_GC_*`) prunes dead letters and asks EC2 whether a non-ready node's instance is gone | the same GC, on at a 10 s tick instead of the binary's 300 s (the `SPACE_RECONCILE_QUEUE_GC_TICK_SECS` test hook, so the release lane ticks at 300 s) and at the binary's fixed retention (24 h before a dead letter, or a non-ready node's live ref, can be pruned), asking the Kind-only fake EC2 endpoint (`space-kind-fake-ec2`) instead of EC2. The controller reaches it through `AWS_ENDPOINT_URL_EC2` over TLS from the internal RPC CA, and its pod resolves `ec2.<region>.amazonaws.com` to loopback, so a lost override fails closed (the GC reads the error as unknown and keeps the refs) rather than calling AWS. The fake answers `DescribeInstances` by private DNS name from the Node of that name: Ready is `running` and NotReady `stopped`, which keep the refs, and no Node is no instance, which reads as gone. It checks that a request is signed for EC2 in the region, not the signature, which the controller makes with the object store's keys rather than a workload identity. No public path makes a row 24 h old, so `local.reconcile_queue_gc_prunes_only_gone_nodes` seeds two synthetic non-ready node rows with 25 h-old refs and waits out one tick: a 25 h-old dead letter and the ref of the node no Node names are pruned, while a 1 h-old dead letter and the ref of the node named after a Ready Node are kept. Otherwise a cluster younger than 24 h holds no candidate, and the fake is not called. The gone-node queue GC runs, dry-run |
 | The runtime manager installs releases and kernels, which node-manager publishes into the root-owned store `/space/vendor/artifacts` | the same: each sandbox worker and builder has its own root-owned `/space/vendor`, copied from the read-only host vendor tree on the node's first boot, and the runtime manager runs without `--list-only`. Until a managed E0 is installed, execution reads the baked release from `/space/bin/runtime/firecracker` (node-manager's `SPACE_FIRECRACKER_VENDOR_DIR`), the node layer's copy, rather than from `/space/vendor/firecracker`. node-manager seals execution copies with fs-verity on the execution cache `/space/cache/firecracker`, not on the store (`require_verity_api` in `stage_release_at`, `stage_sealed_kernel_at`); that cache is the node's btrfs loop image on the host's kernel, and where that kernel gives it no fs-verity node-manager logs `fs-verity unavailable` and keeps its verified legacy execution protection. No suite runs an install |
 | Operators run node-local CLIs from the node host's shell   | the same CLIs run in the Kind-only `space-node-debug` root shell DaemonSet     |
 | Release images record the CI commit as their build SHA (`ci/scripts/run-space-bundle-builds.py`) | the same from a clean worktree, as its 12-digit short form; an image the worktree's changes reach records `<commit>-dirty-<content>` instead, computed when it is built. `service.version` stays the commit read when Tilt or bootstrap started. The smoke bring-up refuses a SPACE container that does not run the latest build of its image; under `SKIP_BOOTSTRAP=1` only once Tilt has nothing pending, and it warns instead while Tilt is updating ([Build identity and provenance](#build-identity-and-provenance)) |
@@ -1988,9 +2471,11 @@ there.
 Each sandbox pod requests `space.pplx.net/network-slots: 1`. As on a deployed
 node, each sandbox worker's node-ctl advertises that extended resource on its
 Node's `status.capacity`, from its node-manager's `network_pool_max_slots`
-(`crates/libs/node/ctl/server/src/kubernetes_controller/network_slots.rs`), and
+(`crates/l40_api/node/ctl/kubernetes/src/network_slots.rs`), and
 re-advertises it on every periodic tick, including after the Node object is
-recreated. node-manager keeps no warm pool of slots, as deployed nodes do not
+recreated. That count is node-manager's own default unless the release sets
+`networkPoolMaxSlots` in `charts/space-node-manager-local`: a smoke can set a
+small count, such as 2, to fill each worker's slots with a few sandboxes. node-manager keeps no warm pool of slots, as deployed nodes do not
 (`SPACE_NODEMGR_NETWORK_POOL_TARGET`, `_RETAIN_READY` and `_MIN_READY` are `0`
 in `charts/space-node-manager-local`): each slot, a sandbox's or a build's, is
 set up when it is allocated and torn down when it is released, and no slot is
@@ -2142,11 +2627,28 @@ published templates.
 ## Smoke test
 
 Kind CI produces the Kind Rust artifact image once per run and hands that exact
-image to four isolated runners. Each runner brings up its own Kind/Firecracker stack,
-runs the baseline smoke, then runs one of four duration-balanced partitions of
+image to fourteen isolated runners. Each runner brings up its own Kind/Firecracker stack,
+runs the baseline smoke, then runs one of fourteen duration-balanced partitions of
 the eligible ECW and native inventories. Scenarios remain serial within each
 shard because some mutate cluster-wide state. Every shard must pass for
 `space-ci` to pass.
+
+The baseline owns its sandbox as soon as create is admitted, including when
+the operation later fails. A successful round-trip also requires deletion to
+complete and the sandbox to answer 404. Its HTTP calls are bounded by
+`CURL_TIMEOUT_SECS` (30 seconds by default); the manual native REST suite uses
+`SPACE_SMOKE_HTTP_TIMEOUT` with the same default.
+
+The harness regression tests under `scripts/tests/test-kind-*.sh` and
+`scripts/tests/test_kind*.py` use synthetic processes, files and command
+responses; they need no running Kind cluster. Run them on Linux with Bash 5,
+GNU coreutils, Git, Python and Helm, as CI does. The artifact-key tests create
+their own small Git fixtures and do not require the developer checkout to use
+Git. On macOS, select Homebrew Bash and GNU coreutils on `PATH` before the
+Python tests; BSD `stat` and Bash 3 cannot run the Linux installer and array
+paths. The process-identity shell cases still need Linux `/proc` and must be
+validated there. Only the Datadog rendering cases fetch its pinned Helm
+subchart; pure policy checks do not need that dependency.
 
 The CI-only `SPACE_KIND_RUST_ARTIFACTS=prebuilt` mode checks
 `SPACE_KIND_PREBUILT_RUST_IMAGE_ID` against the loaded Docker image and
@@ -2175,7 +2677,10 @@ commit. A build from committed inputs, with every base from its mirrored
 digest, labels the image with its key and commit. A separate main-only job then
 pushes it to `ghcr.io/perplexityai/space-kind-rust-artifacts:<key>`, replacing
 the key's earlier image, and keeps the twenty newest versions. The shards
-never wait for that push.
+never wait for that push. That job also uploads a digest record of each push,
+`{"key", "digest", "repository", "commit"}`, as the Actions artifact
+`kind-rust-artifact-digest` (kept 30 days), for readers that can pull only by
+digest.
 
 Each PR first tries to pull its key's image. Any miss or failure builds as
 before, with a notice, including a fork, or any PR whose token cannot read the
@@ -2183,13 +2688,59 @@ package. Setting the repository variable `SPACE_KIND_RUST_REUSE` to `off`
 turns PR reuse off without a code change. A reused image goes through the same
 handoff. The runtime images Tilt builds still record the checkout's commit.
 
-To reproduce a shard, use `scripts/tests/smoke-kind-typed.sh all 1/4` (through
-`4/4`) with the same admin-token setup as a full `all` run, on a bench brought
+Outside CI, `rust-artifact-handoff.py reuse` can take main's image through a
+pull-through mirror of ghcr.io that serves content by digest, where the
+package itself cannot be read. Set `SPACE_KIND_REGISTRY_MIRROR` to the
+mirror's host and path prefix, under which it serves `ghcr.io/<owner>/<repo>`
+as `<mirror>/<owner>/<repo>`. Reuse then looks up the digest for the
+checkout's input key: in `SPACE_KIND_RUST_DIGESTS_FILE` when that names a JSON
+list of `{"key", "digest"}` records (tests and offline use), otherwise in the
+`kind-rust-artifact-digest` artifacts of the newest main CI push runs,
+read with `gh api` and the caller's GitHub token (`repo` scope), those from the
+checkout's own history first. It pulls the image by that digest, verifies its
+input-key and commit labels as it does a tagged pull, and tags it for the
+handoff. A main commit's record appears as soon as its publish job uploads
+it. With no record for the key, or any failure, it logs one line saying why
+and goes on as before: the tagged pull, then the build.
+
+A PR whose Rust inputs match no published image builds incrementally from
+main's build state instead. Main CI's `kind_rust_state` job builds each main
+commit cold in incremental mode, beside the Kind shards and outside the
+required `space-ci`. It saves three directories to the GitHub Actions cache as
+zstd tar parts (`infra/space/kind/scripts/rust-state-cache.sh`): the Cargo
+target directory, the content-synced source mirror, and the Cargo home. A pull
+request's producer restores the newest state for the same toolchain, Cargo
+config, builder image and its pinned base, build lists and build scripts
+(`rust-state-cache.sh key`), preferring one built from the same `Cargo.lock`,
+and runs `build-rust-artifacts.sh` in incremental mode. The mirror keeps the
+mtimes of files whose content did not change, so Cargo recompiles only the
+crates whose inputs changed since main's build. Without a restored state, or
+when a part is missing or fails to unpack, the producer builds in Docker mode as
+before. The merge queue runs no Kind smoke, so for a PR that selects Kind its
+own run is the last Kind check before merge, and it tests incrementally built
+artifacts whenever a state restores. Building main's state cold keeps a saved
+state from inheriting a stale output of an earlier build, but an input Cargo
+does not track would carry main's compiled crate into a restoring PR; crates
+that embed a directory (`sqlx::migrate!`) watch it from a build script for that
+reason. The state keeps rustc's incremental data
+(`SPACE_KIND_RUST_INCREMENTAL_CODEGEN`, part of its key), so a crate rebuilt
+because a dependency changed reuses its unchanged code generation, and is
+about 3.75 GB. Main CI keeps the newest state of each of the two newest build
+inputs (`ci/scripts/sccache-snapshot.py prune`): two, so an older commit's run
+that saves last cannot delete current main's state. `rust_cache_cleanup` prunes
+with the other target-directory caches, and `kind_rust_state` prunes again
+right after its save. Between build-input changes one state exists, plus one
+for each main run whose save lands before its prune. A PR on older build
+inputs finds none and builds in Docker mode. Setting the repository variable `SPACE_KIND_RUST_STATE` to `off` turns
+both the save and the restore off.
+
+To reproduce a shard, use `scripts/tests/smoke-kind-typed.sh all 1/14` (through
+`14/14`) with the same admin-token setup as a full `all` run, on a bench brought
 up with `SPACE_KIND_TELEMETRY_MODE=otel` and that variable still set, as CI
 does. With the variable set, a bench in another mode fails any shard holding a
 scenario that declares a telemetry mode, the brownout's included; without it,
 each such shard skips those scenarios and can pass. The direct CLI equivalent
-is `python -m space_smoke run --all --shard 1/4` for the selected API surface.
+is `python -m space_smoke run --all --shard 1/14` for the selected API surface.
 Shards partition the eligible scenarios by duration hint, as described above;
 run every shard from the same checkout. Never run shards concurrently against
 the same cluster. Without a shard argument, the full inventory and its existing
@@ -2262,9 +2813,10 @@ detaches the policy rule, and retires the SPACE credential reference; the
 caller remains responsible for deleting the AWS secret and echo fixture.
 
 The template-build scenario (typed, run by name; the shell suite was retired
-2026-09-23) seeds a run-scoped local ECW key, uses the pinned E2B Python SDK
-against `http://127.0.0.1:8080` with the allowlisted loopback Host header, and
-routes command checks through the public data-plane on `:8090`.
+2026-09-23) mints a run-scoped local ECW key through the admin API, uses the
+pinned E2B Python SDK against `http://127.0.0.1:8080` with the allowlisted
+loopback Host header, and routes command checks through the public data-plane
+on `:8090`.
 Using loopback for both the URL and Host also makes the SDK's separate upload
 client resolve the absolute upload URL without local DNS configuration.
 `Template.build` polls the public build-status endpoint until the recipe and
@@ -2350,7 +2902,7 @@ API is port-forwarded to [localhost:8333](http://localhost:8333).
 suspend/restore snapshot artifacts (`snapshots` bucket) and template pulls
 (`templates` bucket, populated by the `space-seed-publish` Job) — with the
 credentials the storage credentials mode gives it (below). See
-`crates/libs/vol/mgr/server/src/run.rs`.
+`crates/l40_api/volmgr/server/src/run.rs`.
 
 Verify the round-trips with the object-store port-forward:
 
@@ -2369,14 +2921,14 @@ build-manager, authenticate to the object store
 - `exchange` (the default): as deployed, volume-manager holds no keys. For
   each transfer it asks its node's credential-manager agent, on the volume
   socket, for a session scoped to the transfer's one object
-  (`exchange_credentials`, `crates/libs/vol/mgr/server/src/credentials.rs`):
+  (`exchange_credentials`, `crates/l40_api/volmgr/server/src/credentials.rs`):
   scope `space.storage.read` for a pull and `space.storage.read
   space.storage.write` for a push (which verifies its upload with HeadObject),
   the SPACE subject (`sandbox:<id>` or `template:<name>`) and a one-hour
   lifetime. The agent forwards the request as itself, with the caller's UDS
   identity as the actor. The authority checks the caller's pod and node, then
   the subject against the object (`authorize_exchange`,
-  `crates/libs/credential/mgr/server/src/storage_exchange.rs`): a sandbox may
+  `crates/l40_api/credmgr/server/src/storage_exchange.rs`): a sandbox may
   reach only its own `suspend_snapshots/<shard>/<sandbox>/…` keys inside its
   org's snapshot storage, with writes fenced to the nodes that own it, and a
   template only `templates/<name>/<hash>/…`, with published releases
@@ -2386,7 +2938,7 @@ build-manager, authenticate to the object store
   `credential_security_audit` event per decision. build-manager holds no keys
   either, and asks the authority itself, not its node's agent, whose sockets
   admit only volume-manager and template-manager to the exchange
-  (`object_store_credentials`, `crates/libs/build/mgr/src/object_store.rs`):
+  (`object_store_credentials`, `crates/l40_api/build/mgr/engine/src/object_store.rs`):
   at `https://space-credmgr-authority:9810`, trusting the authority's
   certificate, with its projected ServiceAccount token, which the authority
   maps from `space-builder-build-manager` to `space-build-manager`. It asks

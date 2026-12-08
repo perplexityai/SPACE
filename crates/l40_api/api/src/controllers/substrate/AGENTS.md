@@ -1,0 +1,150 @@
+# Substrate Controller
+
+The `Substrate` wrapper over the two adapters lives in
+`pplx-space-sandbox-lifecycle`
+(`crates/l40_api/sandbox/lifecycle/src/substrate.rs`); this crate's
+`controllers/substrate.rs` re-exports it, so callers keep their paths.
+
+## Kubernetes API Access
+
+Do not issue direct, naked Kubernetes API LIST calls from request paths or
+reconcile-tick paths, such as `Api::<T>::...list(&ListParams::default())` or
+unfiltered `Api::all(...).list(...)`.
+
+Prefer reading from an existing watcher-backed reflector `Store`, such as
+`K8sCaches`, so hot paths reuse the controller's watch/list lifecycle instead of
+adding per-request or per-tick apiserver load. If a LIST is truly unavoidable,
+it must carry a bounding selector (`.labels(...)` or a field selector) and a
+code comment explaining why a reflector read is not sufficient.
+
+## Sandbox Pod Reads
+
+Every substrate replica caches every sandbox pod, so the sandbox-pod reflector
+stores `SandboxPodView`
+(`crates/l40_api/substrate/kubernetes/src/sandbox_pod_view.rs`), never a full
+`Pod`. To read a field the view doesn't carry, add it to the view and its
+conversion; don't add a second cache or fall back to a full-object GET to get
+it.
+
+## Substrate contract
+
+Both substrates are supported. Kubernetes runs production. Direct
+(`crates/l40_api/substrate/direct/src/lib.rs`: registered nodes, node-local
+VMs, no pod per sandbox) runs single-host and non-Kubernetes deployments and
+is the planned base for pod-less hosting on Kubernetes nodes. Breaking or
+silently degrading either is a regression, whichever one the change was for.
+
+An adapter should answer only two kinds of question. Nodes: which exist, how to
+reach a node's node-api, whether a node may take new work, whether it is still
+there, how to remove it. Executions: launch, start, wake, restore, suspend,
+retire and delete one execution on a chosen node; connect to it; what the
+infrastructure observes about it. Placement, admission, warm-pool policy,
+lifecycle transitions, leases, generation allocation, retries and failure
+exits, repair, drain and evacuation are core logic. It belongs once, in shared
+code outside `crates/l40_api/substrate/direct/src/lib.rs` and
+`crates/l40_api/substrate/kubernetes/src/` that calls the adapter, such as the
+sandbox controller (`controllers/sandbox/`) and `pplx-space-sandbox-store`.
+Much of it still lives in the adapters. That code is debt: don't extend it, and
+put new core logic in shared code.
+
+For new work:
+
+- Put behavior above the adapter. Add an adapter method only for an
+  infrastructure action the existing ones cannot express, and implement it
+  for both substrates in the same PR. The one exception is a pre-check that
+  lets a route refuse before it enqueues the operation, such as
+  `check_node_pool_placement`: it returns the same `Unsupported` as the
+  operation it guards, through one refusal function both call, and the gap
+  row names both.
+- Record every gap. If one substrate cannot support an operation yet, return
+  `SubstrateError::Unsupported` from it and add a row to the gap table in its
+  module doc (`crates/l40_api/substrate/direct/src/lib.rs` or
+  `crates/l40_api/substrate/kubernetes/src/lib.rs`). An `Unsupported` without a
+  row, or a row without an owner and a removal plan, fails review; an existing
+  row is not precedent for a new one. A PR that changes Direct's behavior
+  updates the `crates/l40_api/substrate/direct/src/lib.rs` module doc, and the
+  PR that closes a gap deletes its row.
+- No single-substrate reconcilers for sandbox or node state. A loop that
+  repairs, retries, drains, evacuates or collects that state runs for both
+  substrates and reaches it through the adapter. A loop that manages
+  Kubernetes objects themselves (pods, Nodes, DaemonSets) belongs to the
+  Kubernetes adapter side, and its module doc says so. The state loops
+  `run_reconcilers` (`cluster/controller/server/src/reconcilers.rs`) starts
+  only for Kubernetes, classified in its module doc, are debt, not
+  precedent or a Direct retry path.
+- A default is one choice made for every substrate that does not override
+  it, so give an operation one only when it is right for each of them, like
+  the "nothing to do" hook `retire_fence_mismatch`; otherwise make it
+  required so each substrate decides. Never default an operation to
+  `Unsupported`: a substrate that cannot support it returns `Unsupported`
+  from its own implementation and adds the gap row. The existing
+  `Unsupported` trait defaults (`list_pool_configs`, `upsert_pool_config`,
+  `disable_pool_config`, `select_ready_worker_node_api_target`) are debt,
+  not precedent.
+- `Substrate`'s variants (`Inner` in the wrapper) stay private; shared
+  code builds one with `Substrate::from_direct` or
+  `Substrate::from_kubernetes`.
+  For a static fact about the substrate, add a `SubstrateCapabilities` field
+  with a doc comment, set it in `::DIRECT` and `::KUBERNETES`, and read it
+  through `capabilities()`. A capability states an infrastructure fact, never
+  "this SPACE feature is off here": a missing feature is a gap row. An
+  existing field that gates one is debt, not precedent.
+- Code that needs Kubernetes-only state (its client or caches) calls
+  `as_kubernetes()` only to bind and use the payload. A presence test on it,
+  or comparing `capabilities()` with either const, asks which substrate is
+  running: add a capability. archcheck's `pattern_ratchet.kubernetes_access`
+  counts `as_kubernetes(` calls in production code outside the wrapper's
+  module and this one, and a new caller fails it: the baseline only
+  shrinks. It cannot tell a presence test from a use; review catches that.
+  `pattern_ratchet.capability_identity` flags either const named in
+  production code outside the two `capabilities()` implementations.
+- `managed_by()` names the running substrate for SQL row scope and wire
+  labels; never parse it to decide behavior beyond the one existing parse,
+  `failed_active_execution_scope` (`transient_lifecycle_sweeper/store.rs`).
+- Scoping a query to a substrate's rows is required, not debt. Bind the
+  value (`managed_by = $n` from `substrate.managed_by()` or a fixed
+  `SubstrateKind`), never a `'k8s'`/`'space'` literal (archcheck's
+  `pattern_ratchet.substrate_literals`). When a fixed-scope statement may
+  run under the other substrate, return early in Rust (a capability, or
+  `failed_active_execution_scope` where it fits) instead of ANDing the
+  running value. Never choose a runtime endpoint from a row's label. Rust
+  that decides on a row's `managed_by` follows "Substrate values are bound
+  parameters" in `docs/rust/space-conventions.md`.
+- `node_direct`, `sandbox_direct_route_identities` and
+  `sandbox_direct_route_provenance` are Direct's tables, owned by
+  `pplx-space-direct-store`. Outside tests, write the route-identity and
+  provenance tables only from `crates/l40_api/substrate/direct/src/lib.rs`,
+  through that store's verbs, and `node_direct` only from the Direct node
+  registry (`routes/admin/node_maintenance.rs`), through
+  `pplx-space-direct-coordinator`, which writes it together with `nodes`.
+  Elsewhere, read them only through an existing query that joins them
+  (archcheck's `pattern_ratchet.direct_tables`). Direct-table joins in
+  shared code are debt, not precedent.
+
+## Tests
+
+Test behavior whose path differs by substrate on both substrates. Behavior
+that does not depend on the substrate needs one substrate. A
+substrate-dependent test that runs on one substrate names the gap row that
+keeps it off the other.
+
+A test that uses Postgres fails when Postgres is unavailable. Only the
+optional fixtures (`try_pg_test_db` and its variants, which
+`crates/l40_api/substrate/direct/src/tests.rs` uses) skip instead, and only
+when the run sets `SPACE_TEST_DEPS_OPTIONAL`. Such a skip is not evidence the
+test passed ("Service-dependency tests" in `docs/rust/space-conventions.md`).
+
+## Task detail
+
+`references/substrate.md` in the `space-rust-development` skill has a section
+for each of these tasks. Read it before:
+
+- Writing or running a substrate test: the helpers per substrate. The
+  Kubernetes ones need `--features kubernetes`.
+- Testing Kubernetes pod rendering.
+- Adding an operation to the adapter trait.
+- Adding a gap row.
+- Building or debugging which substrate a process runs.
+- Adding code the archcheck rules above count, or fixing their findings.
+- Reading a sandbox pod.
+- Changing retry, lease or recovery code inside an adapter.

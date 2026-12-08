@@ -49,6 +49,11 @@ export interface ApiKeyMetadata {
   allowed_surfaces: ApiSurface[];
   created_at: string;
   updated_at: string;
+  // Absent on releases before key usage and revocation records. `last_used_at`
+  // counts API authentications only; `revoked_at` is set only on revoked keys,
+  // which the list includes with `include_revoked=true`.
+  last_used_at?: string | null;
+  revoked_at?: string | null;
 }
 
 export interface CreatedApiKey {
@@ -69,6 +74,8 @@ export interface Sandbox {
   resource_type: 'sandbox' | 'pool_slot' | 'observed_local';
   name: string | null;
   user_id: string | null;
+  // The owner's email; absent from servers that do not report it.
+  user_email?: string | null;
   org_id: string | null;
   managed_by: string | null;
   lifecycle: string | null;
@@ -95,6 +102,9 @@ export interface Sandbox {
   snapshots_enabled_desired: boolean;
   snapshots_enabled: boolean | null;
   pool_template: string | null;
+  // The warm pool of a Kubernetes pool slot; absent from servers that do not
+  // report it, null on other rows.
+  pool_id?: string | null;
   disk_usage_bytes: number | null;
   failure_reason: string | null;
   age: string | null;
@@ -142,10 +152,9 @@ export interface Template {
   built_at: string | null;
   content_hash: string | null;
   runtime: string | null;
+  runtime_version?: string | null;
   arch: string | null;
   has_base_snapshot: boolean | null;
-  pool_target: number | null;
-  pool_current: number | null;
   artifact_size_bytes: number | null;
   cache_size_bytes: number | null;
   base_snapshot_size_bytes: number | null;
@@ -318,7 +327,7 @@ export interface NetworkPolicyV1 {
 export type NodeRole = 'worker' | 'builder' | 'cluster';
 
 /// How aggressively the reconciler empties a draining node. Mirrors
-/// `NodeDrainMode` in `crates/libs/common/core/src/types/node.rs`.
+/// `NodeDrainMode` in `crates/l20_domain/node/model/src/node.rs`.
 export type DrainMode = 'gentle' | 'forced';
 
 export interface ServiceHealth {
@@ -423,6 +432,9 @@ export interface NodeView {
   drain_mode: DrainMode | null;
   drain_started_at: string | null;
   drain_last_error: string | null;
+  /** As `AdminNodeResponse` reports them. */
+  drain_engine?: string;
+  drain?: AdminNodeDrain;
   sandboxes_active: number | null;
   sandboxes_local_snapshots: number | null;
   last_heartbeat: string | null;
@@ -440,9 +452,69 @@ export interface NodeView {
   };
   status: NodeStatusSnapshot | null;
   reconcile_trigger: NodeReconcileTrigger | null;
+  /** Set when the trigger could not be read; `reconcile_trigger` is then unknown. */
+  read_state_error: string | null;
+  /** As `AdminNodeResponse` reports them; absent means not reported. */
+  cordoned?: boolean;
+  node_group_id?: string;
+  runtime_installations?: NodeRuntimeInstallation[];
+  /** As `AdminNodeResponse` reports it; null when none is recorded or the
+   * API does not send it. */
+  instance_id: string | null;
 }
 
 /// Response shape for GET /admin/api/v1/nodes and action endpoints.
+/** A sandbox a v2 drain's node reports durable elsewhere. */
+export interface AdminNodeDrainEvacuated {
+  sandbox_id: string;
+  /** `full` for a suspended sandbox's snapshot, `disk` for a stopped one's. */
+  artifact_kind: string;
+  /** The drain saw the sandbox running. */
+  was_running: boolean;
+  /** The cluster controller has recorded the evacuation; until then it is
+   * recording it. */
+  recorded: boolean;
+}
+
+/** A sandbox a v2 drain's node reports as not able to move yet. */
+export interface AdminNodeDrainPending {
+  sandbox_id: string;
+  /** What it waits on: `hold` (kept running until the drain evacuates),
+   * `moving` (the drain is making it durable), `external` (work the drain
+   * doesn't drive) or `unspecified`. */
+  wait: string;
+  /** A started VM at the node's planning read. */
+  running: boolean;
+  /** A warm-pool member, not a user's sandbox. */
+  pool_member: boolean;
+  /** The node's reason, for display only. */
+  reason: string | null;
+  /** When the sandbox's row entered its current state, RFC 3339 by the
+   * node's clock. */
+  since: string | null;
+}
+
+/** A v2 drain, as the cluster controller stored it (`drain` on the admin
+ * node response, `AdminNodeDrain` in the admin protocol). `deadline` and the
+ * controller's stamps are by the database clock. */
+export interface AdminNodeDrain {
+  generation: number;
+  /** Until when the drain keeps running sandboxes running. */
+  deadline: string | null;
+  /** Undrained, until the controller has cancelled the drain on the node. */
+  cancelling: boolean;
+  /** The terminate fenced the node's instance for termination. */
+  fenced: boolean;
+  reported_at: string | null;
+  /** The last time the evacuated set grew, or the deadline once passed. */
+  evacuated_grew_at: string | null;
+  /** Every sandbox the controller recorded as evacuated in this drain. */
+  evacuated_total: string[];
+  evacuated: AdminNodeDrainEvacuated[];
+  pending: AdminNodeDrainPending[];
+  blocked: { reason: string }[];
+}
+
 export interface AdminNodeResponse {
   id: string;
   name: string | null;
@@ -461,7 +533,17 @@ export interface AdminNodeResponse {
   drain_mode: DrainMode | null;
   drain_started_at: string | null;
   drain_last_error: string | null;
+  /** `v2` for a drain the node runs itself, until it ends; absent for a v1
+   * drain or none. */
+  drain_engine?: string;
+  /** A v2 drain's state; absent for a v1 drain or none, and when the API
+   * can't read the stored state. */
+  drain?: AdminNodeDrain;
   k8s_node_name: string | null;
+  /** The EC2 instance the node's Kubernetes registration last reported;
+   * null when none is recorded (a Direct node, a provider other than AWS, an
+   * older registration), and absent from releases that do not send it. */
+  instance_id?: string | null;
   metadata: Record<string, unknown>;
   last_heartbeat: string | null;
   created_at: string;
@@ -469,6 +551,10 @@ export interface AdminNodeResponse {
   deleted_at: string | null;
   sandboxes_active: number | null;
   sandboxes_local_snapshots: number | null;
+  /** Set when occupancy was asked for and the API could not count it (the
+   * counting statement was cancelled); the counts are then null, not zero.
+   * Absent otherwise, and from older APIs. */
+  occupancy_unavailable?: boolean;
   network_slots: {
     ready: number | null;
     min_ready: number | null;
@@ -479,17 +565,46 @@ export interface AdminNodeResponse {
     max_slots: number | null;
   };
   status: NodeStatusSnapshot | null;
+  /** Present when the node has a queued state-reconciliation trigger. */
+  reconcile_trigger?: NodeReconcileTrigger;
+  /** Why the trigger and runtime installations were not read. While it is
+   * set, an absent `reconcile_trigger` means unknown, not nothing queued. */
+  read_state_error?: string;
+  /** The Kubernetes node's `spec.unschedulable`, on `GET /nodes` and
+   * `GET /nodes/{id}` only. Absent on Direct, before the API's node cache has
+   * listed, for a node the cache does not hold, and on releases that do not
+   * report it. */
+  cordoned?: boolean;
+  /** The group mirrored from the node's `space-node-group` label. Absent for
+   * an unlabeled node (a worker then belongs to the default group, which is
+   * not necessarily unlabeled), and on releases that do not report it. */
+  node_group_id?: string;
+  /** What the node reported installed, on `GET /nodes` and `GET /nodes/{id}`
+   * only; `[]` when it reported none. Absent when `read_state_error` is set,
+   * and on releases that do not report it. */
+  runtime_installations?: NodeRuntimeInstallation[];
 }
 
+export interface NodeRuntimeInstallation {
+  runtime: string;
+  runtime_version: string;
+  /** `os/arch` of each guest, e.g. `linux/x86_64`. */
+  guests: string[];
+  observed_at: string;
+}
+
+/// A node's queued state-reconciliation trigger, as GET /admin/api/v1/nodes
+/// reports it (`AdminNodeReconcileTrigger`).
 export interface NodeReconcileTrigger {
+  /** Distinct reasons, newest first by first request. */
   reasons: string[];
-  diagnostic_reason: string;
   requested_at: string;
   next_attempt_at: string;
   attempts: number;
-  last_error: string;
+  claimed_at: string | null;
   dead_at: string | null;
-  dead_reason: string;
+  dead_reason: string | null;
+  last_error: string | null;
 }
 
 export interface NodeTemplateBuild {
@@ -555,14 +670,6 @@ export interface AutoLifecycleStatus {
   last_auto_transition?: AutoLifecycleTransition | null;
   last_auto_transition_at?: number | null;
   last_auto_error?: string | null;
-}
-
-export interface PoolInfo {
-  template: string;
-  target_count: number;
-  current_count: number;
-  pending_count: number;
-  sandbox_ids: string[];
 }
 
 export type PoolConfigOwner = 'manual' | 'autoscaler';
@@ -633,6 +740,24 @@ export interface WarmPoolPolicyCapabilities {
   };
 }
 
+// A template build job, as `GET /admin/api/v1/templates/{name}/builds/{job_id}`
+// reports it.
+export type TemplateBuildState = 'pending' | 'running' | 'succeeded' | 'failed' | 'publish_failed' | 'unspecified';
+
+export interface TemplateBuildStatus {
+  job_id: string;
+  template_name: string;
+  state: TemplateBuildState;
+  content_hash: string | null;
+  error: string | null;
+}
+
+// The answer to `POST /admin/api/v1/system-templates/{template}/builds`.
+export interface TemplateBuildStart {
+  job_id: string;
+  template_name: string;
+}
+
 export interface TemplateRelease {
   id: string;
   template_name: string;
@@ -655,4 +780,20 @@ export interface MeResponse {
   user: User;
   org: Organization;
   substrate: Substrate;
+}
+
+// One entry of `GET /admin/api/v1/templates/{name}/builds` (a bare array),
+// newest first. `state` is null when the builder cannot report the job (it
+// could not be resolved or reached, timed out, or reported the job for another
+// template); `status_error` says why. `content_hash` is set on success and
+// `error` on failure.
+export interface TemplateBuildListEntry {
+  job_id: string;
+  template_name: string;
+  created_at: string;
+  builder_node_id: string | null;
+  state: TemplateBuildState | null;
+  content_hash: string | null;
+  error: string | null;
+  status_error: string | null;
 }
