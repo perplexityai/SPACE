@@ -472,10 +472,10 @@ async fn an_issued_target_is_resolved_from_its_stamp() -> TestResult {
 }
 
 /// Catches a node judged only before issuance waits: a node that goes
-/// offline or is drained while the wakeup waits on the node's trigger row
-/// would still be stamped, with the assignment and wakeup committed; and an
-/// old token that issues or releases once another controller took the item
-/// over.
+/// offline or is drained, or in canary starts draining, while the wakeup
+/// waits on the node's trigger row would still be stamped, with the
+/// assignment and wakeup committed; and an old token that issues or releases
+/// once another controller took the item over.
 #[tokio::test(flavor = "current_thread")]
 async fn a_node_that_goes_offline_while_issuance_waits_issues_nothing() -> TestResult {
     let Some(db) = try_pg_test_db_with_max_connections(4).await? else {
@@ -499,14 +499,22 @@ async fn a_node_that_goes_offline_while_issuance_waits_issues_nothing() -> TestR
     assert_eq!(effects(&db.pool, rollout, node).await?, before);
     set_status(&db.pool, node, true, 60.0).await?;
 
-    let locker = hold_trigger(&db.pool, node).await?;
-    let issuing = spawn_issue(&db.pool, &old);
-    wait_for_lock_waiters(&db.pool, 1).await?;
-    drain(&db.pool, node, Some("drained")).await?;
-    locker.commit().await?;
-    assert_eq!(issuing.await??, Issuance::Refused(Refusal::Lapsed));
-    assert_eq!(effects(&db.pool, rollout, node).await?, before);
-    drain(&db.pool, node, None).await?;
+    for (phase, drain_phase) in [("rolling", "drained"), ("canary", "draining")] {
+        set_phase(&db.pool, rollout, phase).await?;
+        let locker = hold_trigger(&db.pool, node).await?;
+        let issuing = spawn_issue(&db.pool, &old);
+        wait_for_lock_waiters(&db.pool, 1).await?;
+        drain(&db.pool, node, Some(drain_phase)).await?;
+        locker.commit().await?;
+        assert_eq!(
+            issuing.await??,
+            Issuance::Refused(Refusal::Lapsed),
+            "{phase} {drain_phase}"
+        );
+        assert_eq!(effects(&db.pool, rollout, node).await?, before);
+        drain(&db.pool, node, None).await?;
+    }
+    set_phase(&db.pool, rollout, "rolling").await?;
 
     lapse(&db.pool, rollout, node).await?;
     redrive_expired(&db.pool, rollout, MAX_ATTEMPTS).await?;

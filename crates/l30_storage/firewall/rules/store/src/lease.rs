@@ -25,8 +25,10 @@
 //! check passes, issued and not done, reachable or not, unless it's pending on
 //! a removed node: one drained, terminating or deregistered, which runs no
 //! sandboxes. A first assignment is leased only into a free slot, so no more
-//! than `active_limit` targets on nodes that aren't removed are ever
-//! unproven; a due check uses its own. Only a claim, under the header
+//! than `active_limit` targets on nodes that aren't removed are unproven,
+//! except that a cancelled drain gives its issued target its slot back even
+//! past the limit, and first assignments then wait until enough prove; a due
+//! check uses its own. Only a claim, under the header
 //! lock, takes a slot; rolling issuance shares that lock, so no claim sees a
 //! lease lapse that a committing stamp found live.
 //!

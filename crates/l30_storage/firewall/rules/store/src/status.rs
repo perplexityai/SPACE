@@ -128,7 +128,8 @@ pub enum Blocker {
     /// stale, or no status at all.
     NodeOffline,
     /// Its node is removed: deregistered, drained or terminating. It's never
-    /// leased, holds no slot, and completion skips it.
+    /// leased, holds no slot, and completion skips it; an issued canary on it
+    /// still holds the rollout in canary.
     NodeRemoved,
 }
 

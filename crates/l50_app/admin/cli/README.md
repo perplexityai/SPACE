@@ -167,7 +167,8 @@ node is offline: the controller doesn't lease it, so it holds the rollout open
 until the node returns or is removed, or the rollout is aborted. It shows
 `node_removed` while its node is removed (its registration deleted, or drained
 or terminating): the controller never leases it, and completion skips it,
-issued or not. A draining node still serves sandboxes, so it's issued and
+issued or not, except an issued canary, which keeps the rollout in canary until
+it's aborted. A draining node still serves sandboxes, so it's issued and
 checked, but never made the canary.
 
 `pause`, `resume`, `promote` and `abort` need `--reason`, which the audit log
