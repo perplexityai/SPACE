@@ -1589,6 +1589,12 @@ fn not_a_directory_refusal() -> tonic::Status {
     guest_path_refused("Not a directory (os error 20)")
 }
 
+/// The status the guest sends when a parent directory to create exists as a
+/// file: its own message, marked as a refused path.
+fn parent_is_a_file_refusal() -> tonic::Status {
+    guest_path_refused("path exists but is not a directory: /tmp/file")
+}
+
 // A write the guest refuses for its path answers 400, as envd answers an
 // upload to a directory and as a read of one answers: a directory (EISDIR) or
 // a path through a file (ENOTDIR), which the guest marks. Every other refusal
@@ -1607,8 +1613,9 @@ fn a_write_refused_for_its_path_is_a_bad_request() {
         );
     }
 
-    // The guest answers an existing non-directory where it creates a parent
-    // directory with an unmarked status of its own, which stays a 502.
+    // A guest from before the marker answered an existing non-directory where
+    // it creates a parent directory with this status unmarked, which stays a
+    // 502, as does any unmarked FAILED_PRECONDITION.
     for unchanged in [
         raw_file_write_error(tonic::Status::failed_precondition(
             "Is a directory (os error 21)",
@@ -1674,6 +1681,33 @@ async fn a_marked_refusal_from_the_parent_directory_call_answers_a_bad_request()
     assert_eq!(
         (error.status, error.message.as_str()),
         (StatusCode::BAD_REQUEST, "Not a directory (os error 20)"),
+    );
+    assert_eq!(backend.writes.load(Ordering::SeqCst), 0);
+}
+
+/// An upload below a path component that is a file is refused where its
+/// parent directory is created: the guest's mkdir answers that the path exists
+/// but is not a directory. The upload answers 400 with that message and
+/// writes nothing.
+#[tokio::test]
+async fn an_upload_below_a_file_answers_a_bad_request() {
+    if !enter_insecure_internal_rpc_test() {
+        return;
+    }
+    let backend = spawn_upload_backend(0, directory_refusal, Some(parent_is_a_file_refusal)).await;
+    let state = crate::tests::test_data_plane_state().await;
+    let route = crate::tests::ecw_resolved_route(SandboxId::new(), 1, backend.endpoint.clone());
+
+    let error = spaced_write_bytes(&state, route, "/tmp/file/child".to_string(), vec![1], None)
+        .await
+        .expect_err("the guest refuses the parent directory");
+
+    assert_eq!(
+        (error.status, error.message.as_str()),
+        (
+            StatusCode::BAD_REQUEST,
+            "path exists but is not a directory: /tmp/file",
+        ),
     );
     assert_eq!(backend.writes.load(Ordering::SeqCst), 0);
 }

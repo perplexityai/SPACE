@@ -412,12 +412,12 @@ also used when the request has no `Content-Type`) are capped at 1 MiB of
 request body and return `413` above that; send larger files as multipart or
 octet-stream.
 
-On a Linux guest, an upload whose destination is a directory answers `400`
-with the guest's reason, as envd answers it. An upload below a path component
-that is a file still answers `502` "Sandbox is not running", and the Windows
-guest's answer is unchanged. While a release rolls out, a sandbox from an older
-template answers an upload to a directory `502` until its template is rebuilt,
-and an older data plane answers a newer guest's refusal the same way.
+On a Linux guest, an upload whose destination is a directory, or whose path
+runs through a file, answers `400` with the guest's reason, as envd answers an
+upload to a directory. The Windows guest's answer is unchanged. While a release
+rolls out, a sandbox from an older template answers either upload `502` until
+its template is rebuilt, and an older data plane answers a newer guest's
+refusal the same way.
 
 ### Retrying an ambiguous command start
 
