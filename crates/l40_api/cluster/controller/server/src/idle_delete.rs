@@ -219,12 +219,13 @@ fn is_due(candidate: &SuspendedIdleDeleteCandidate) -> bool {
         .is_some_and(|delay| candidate.suspended_for_secs >= delay)
 }
 
-/// Reconciler that resumes each tick from the scan position stored by the last.
+/// Reconciler that resumes each tick from its stored scan position, or in dry-run from memory.
 pub struct Reconciler {
     config: ReconcilerConfig,
     store: IdleDeleteStore,
     feature_flags: FeatureFlagClient,
     cluster_id: Option<&'static ClusterId>,
+    dry_run_cursor: IdleDeleteCursor,
     page_size: u32,
     max_pages_per_tick: u32,
 }
@@ -241,6 +242,7 @@ impl Reconciler {
             store,
             feature_flags,
             cluster_id,
+            dry_run_cursor: IdleDeleteCursor::MIN,
             page_size: PAGE_SIZE,
             max_pages_per_tick: MAX_PAGES_PER_TICK,
         }
@@ -271,7 +273,11 @@ impl Reconciler {
             return Ok(TickReport::default());
         }
 
-        let mut cursor = self.store.load_scan_position().await?;
+        let mut cursor = if self.config.dry_run {
+            self.dry_run_cursor
+        } else {
+            self.store.load_scan_position().await?
+        };
         let mut report = TickReport::default();
         let mut handled_due: u64 = 0;
 
@@ -337,7 +343,11 @@ impl Reconciler {
                 break;
             }
         }
-        self.store.save_scan_position(cursor).await?;
+        if self.config.dry_run {
+            self.dry_run_cursor = cursor;
+        } else {
+            self.store.save_scan_position(cursor).await?;
+        }
 
         Ok(report)
     }

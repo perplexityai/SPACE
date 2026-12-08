@@ -276,11 +276,7 @@ async fn a_fresh_reconciler_resumes_after_the_last_row_and_a_finished_walk_start
     }
     // Each tick runs on a new reconciler, as after a restart or leader change.
     let tick = async || {
-        let config = ReconcilerConfig {
-            dry_run: true,
-            ..ReconcilerConfig::default()
-        };
-        let mut fresh = reconciler(pool, config, true).with_page_budget(1, 1);
+        let mut fresh = reconciler(pool, ReconcilerConfig::default(), true).with_page_budget(1, 1);
         fresh
             .tick()
             .await
@@ -293,5 +289,15 @@ async fn a_fresh_reconciler_resumes_after_the_last_row_and_a_finished_walk_start
     // Nothing is left past the last row, so the walk starts over.
     assert_eq!(tick().await?, (0, 0));
     assert_eq!(tick().await?, (1, 0));
+
+    // Dry-run keeps its position in memory and leaves the stored one alone.
+    let stored = || idle_delete::load_scan_position(pool, SubstrateKind::Kubernetes);
+    let before = stored().await?;
+    let dry_run = ReconcilerConfig {
+        dry_run: true,
+        ..ReconcilerConfig::default()
+    };
+    reconciler(pool, dry_run, true).tick().await?;
+    assert_eq!(stored().await?, before);
     Ok(())
 }
