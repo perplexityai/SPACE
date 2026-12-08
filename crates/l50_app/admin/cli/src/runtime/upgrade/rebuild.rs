@@ -1,9 +1,15 @@
 //! `space-admin-cli runtime upgrade rebuild-templates` orchestration.
-use super::build_runner::{PendingBuildJob, parse_duration_arg};
-use super::guards::{SavedLatestRelease, SavedWarmPoolPolicy, TemplateReleaseRow, jout};
+use super::build_runner::{PendingBuildJob as PJob, parse_duration_arg};
+use super::guards::{
+    FencedPoolShape, SavedLatestRelease, SavedWarmPoolPolicy, TemplateReleaseRow as RelRow,
+    api_err, jout,
+};
 use super::state::{PolicyEnvironmentState, StateFileLock};
-use super::{ClusterIdentity, UpgradeState, UpgradeStateStore, decode, short_ref};
-use crate::admin_client::{AdminClient, CliError, WarmPoolConfigResponse};
+use super::{
+    ClusterIdentity, UpgradePolicyEnvironment as PolEnv, UpgradeState, UpgradeStateStore, decode,
+    short_ref,
+};
+use crate::admin_client::{AdminClient, CliError, WarmPoolConfigResponse as PoolCfg};
 use clap::{Args, ValueEnum};
 use comfy_table::{Table, presets::UTF8_FULL_CONDENSED};
 use pplx_space_content_digest::ContentHash;
@@ -22,25 +28,21 @@ mod tests;
 use {build::*, guards::*, pools::*};
 type Res<T> = Result<T, CliError>;
 type Ctx<'a> = &'a RebuildCtx<'a>;
-type RelRows<'a> = &'a [TemplateReleaseRow];
-type PoolRows<'a> = &'a [WarmPoolConfigResponse];
+type RelRows<'a> = &'a [RelRow];
+type PoolRows<'a> = &'a [PoolCfg];
 type PolRows<'a> = &'a [WireWarmPoolPolicy];
 type SigRx = watch::Receiver<Option<&'static str>>;
-type PoolVec = Vec<WarmPoolConfigResponse>;
-type PolVec = Vec<WireWarmPoolPolicy>;
-type LiveQuad = (Vec<TemplateReleaseRow>, String, PoolVec, PolVec);
+type LiveQuad = (Vec<RelRow>, String, Vec<PoolCfg>, Vec<WireWarmPoolPolicy>);
+type LatMap = BTreeMap<String, Uuid>;
+type SnapData = (LatMap, LiveQuad, (u64, u64), Vec<CustomManualDiskIoEntry>);
 const fn poll_dur(s: u64) -> Duration {
     Duration::from_millis(if cfg!(test) { 2 } else { s * 1000 })
 }
 pub(super) const BUILD_POLL: Duration = poll_dur(2);
 pub(super) const POOL_POLL: Duration = poll_dur(5);
 pub(super) const SEED_BARRIER_WAIT: Duration = poll_dur(11);
-macro_rules! unsup {
-    ($($t:tt)*) => { Err(CliError::Unsupported(format!($($t)*))) };
-}
-macro_rules! bad_arg {
-    ($($t:tt)*) => { Err(CliError::Argument(format!($($t)*))) };
-}
+macro_rules! unsup { ($($t:tt)*) => { Err(CliError::Unsupported(format!($($t)*))) }; }
+macro_rules! bad_arg { ($($t:tt)*) => { Err(CliError::Argument(format!($($t)*))) }; }
 macro_rules! chk {
     ($c:expr, $e:expr) => {
         if !$c {
@@ -50,8 +52,7 @@ macro_rules! chk {
 }
 pub(super) use {bad_arg, chk, unsup};
 pub(super) fn prune_null(mut v: Value) -> Value {
-    let m = v.as_object_mut().expect("obj");
-    m.retain(|_, x| !x.is_null());
+    v.as_object_mut().expect("obj").retain(|_, x| !x.is_null());
     v
 }
 #[derive(Args)]
@@ -92,13 +93,12 @@ impl FromStr for ExtraRebuiltSpec {
     type Err = String;
     fn from_str(raw: &str) -> Result<Self, Self::Err> {
         let t = raw.trim();
-        let (spec, id) = t
-            .split_once('=')
-            .map_or((t, None), |(l, r)| (l, Some(r.trim())));
-        let r = id
-            .map(Uuid::parse_str)
-            .transpose()
-            .map_err(|e| e.to_string())?;
+        let (spec, id_s) = match t.split_once('=') {
+            Some((l, x)) => (l, Some(x.trim())),
+            None => (t, None),
+        };
+        let id_r = id_s.map(Uuid::parse_str).transpose();
+        let r = id_r.map_err(|e| e.to_string())?;
         let split = spec.split_once('@').or_else(|| spec.split_once(':'));
         let (n, d) = split.ok_or_else(|| format!("expected <template>@<digest>, got {t:?}"))?;
         let tpl = TemplateName::parse(n.trim()).map_err(|e| e.to_string())?;
@@ -113,27 +113,22 @@ pub(in crate::runtime::upgrade) struct PendingLatestRollback {
     pub(super) promoted_release_id: Uuid,
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 pub(super) struct RebuildState {
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub(super) pending_latest_rollbacks: BTreeMap<String, PendingLatestRollback>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) rebuilt_releases: Vec<RebuiltTemplateRelease>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub(super) temp_policy_restores: BTreeMap<String, SavedWarmPoolPolicy>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) pending_policy_specs: BTreeMap<String, SavedWarmPoolPolicy>,
     pub(super) policy_written_revisions: BTreeMap<String, String>,
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub(super) pending_job_keys: BTreeSet<Uuid>,
     pub(super) patched_pool_ids: BTreeSet<Uuid>,
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub(super) pinned_autoscale_manual_pool_ids: BTreeSet<Uuid>,
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub(super) pinned_autoscale_shapes: BTreeSet<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(super) seed_barriers: Vec<SeedBarrier>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(super) seeded_disk_io_shapes: BTreeMap<String, SeededDiskIo>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) completed: bool,
 }
 impl RebuildState {
@@ -146,11 +141,9 @@ impl RebuildState {
 }
 impl UpgradeState {
     pub(in crate::runtime::upgrade) fn pending_rebuild_hint(&self) -> Option<String> {
-        let pj = &self.pending_build_jobs;
-        let is_rb = |j: &&PendingBuildJob| {
-            j.terminal_state.is_none() && !j.drill && j.publish_tags.is_empty()
-        };
-        let j = pj.iter().find(is_rb);
+        let ks = &self.rebuild.pending_job_keys;
+        let f = |j: &&PJob| j.terminal_state.is_none() && ks.contains(&j.idempotency_key);
+        let j = self.pending_build_jobs.iter().find(f);
         chk!(self.rebuild.has_pending_recovery() || j.is_some(), None);
         let te = self.target_environment;
         let h = te.map_or_else(String::new, |e| format!(" --environment {e}"));
@@ -172,9 +165,8 @@ pub(super) fn env_for(st: &UpgradeState, id: Uuid, ver_only: bool) -> Option<Env
     st.release_environments.get(&id).copied().or_else(fb)
 }
 pub(super) fn prior_latest_for<'a>(s: &'a UpgradeState, t: &str) -> Option<&'a SavedLatestRelease> {
-    s.prior_latest_releases
-        .as_ref()?
-        .get(&TemplateName::parse(t).ok()?)
+    let k = TemplateName::parse(t).ok()?;
+    s.prior_latest_releases.as_ref()?.get(&k)
 }
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -193,11 +185,11 @@ pub(super) fn mk_rel(n: &str, ((id, ch), (env, base), ver): RelSpec) -> RebuiltT
     let j = json!({ "template_name": n, "release_id": id, "content_hash": ch, "environment": env, "base_content_hash": base, "verified_env": ver });
     serde_json::from_value(j).expect("rel")
 }
+type LockRef<'a> = Option<&'a StateFileLock>;
+type StIo<'a> = (&'a UpgradeStateStore, LockRef<'a>, &'a ClusterIdentity);
 pub(super) struct RebuildCtx<'a> {
     client: &'a AdminClient,
-    store: &'a UpgradeStateStore,
-    lock: Option<&'a StateFileLock>,
-    cluster: &'a ClusterIdentity,
+    io: StIo<'a>,
     args: &'a RebuildTemplatesArgs,
     default_env: Option<Env>,
     target_templates: &'a BTreeSet<String>,
@@ -206,7 +198,7 @@ pub(super) struct RebuildCtx<'a> {
 impl RebuildCtx<'_> {
     fn save_state(&self, st: &UpgradeState) -> Res<()> {
         chk!(!self.args.dry_run, Ok(()));
-        Ok(self.store.save(st, self.lock)?)
+        Ok(self.io.0.save(st, self.io.1)?)
     }
     fn check_interrupted(&self) -> Res<()> {
         let s = *self.shutdown.borrow();
@@ -223,32 +215,23 @@ impl RebuildCtx<'_> {
         self.check_interrupted()?;
         tokio::select! { () = tokio::time::sleep(dur) => Ok(()), err = self.wait_interrupted() => Err(err) }
     }
-    fn stash_policy(&self, st: &mut UpgradeState, k: String, r: SavedWarmPoolPolicy) -> Res<()> {
-        st.rebuild.temp_policy_restores.entry(k).or_insert(r);
-        self.save_state(st)
-    }
-    async fn reconfirm_cluster(&self) -> Res<()> {
-        let c: ClusterIdentity = self.admin_get("/cluster").await?;
-        let mm = || {
-            let prev = Some(self.cluster.name.clone());
-            Err(c.mismatch(self.store.path(), self.cluster.id, prev).into())
-        };
-        chk!(c.id == self.cluster.id, mm());
+    async fn reconfirm_dl(&self, dl: OptDl<'_>) -> Res<()> {
+        let c: ClusterIdentity = self.get_opt("/cluster", dl).await?;
+        let (p, cl) = (self.io.0.path(), self.io.2);
+        let err = || Err(c.mismatch(p, cl.id, Some(cl.name.clone())).into());
+        chk!(c.id == cl.id, err());
         Ok(())
     }
-    async fn fetch_live(&self) -> Res<LiveQuad> {
-        let r = self.admin_get("/template-releases").await?;
+    async fn fetch_live(&self, dl: OptDl<'_>) -> Res<LiveQuad> {
+        let r = self.get_opt("/template-releases", dl).await?;
         let u = self.client.admin_url("/warm-pools");
         let mut mk = || self.client.http.get(&u);
-        let raw = self.retry(false, None, &mut mk).await?;
-        let pols = self.admin_get("/warm-pool-policies").await?;
-        self.reconfirm_cluster().await?;
+        let raw = self.retry(false, dl, &mut mk).await?;
+        let pols = self.get_opt("/warm-pool-policies", dl).await?;
+        self.reconfirm_dl(dl).await?;
         Ok((r, raw.clone(), decode(&raw, "/warm-pools")?, pols))
     }
 }
-type IoList = Vec<CustomManualDiskIoEntry>;
-type SnapData = (BTreeMap<String, Uuid>, LiveQuad, (u64, u64), IoList);
-
 impl AdminClient {
     pub(super) async fn upgrade_rebuild_templates(&self, a: RebuildTemplatesArgs) -> Res<String> {
         let (sig_tx, sig_rx) = watch::channel(None);
@@ -262,9 +245,9 @@ impl AdminClient {
         verify_extra_specs(&args.extra_rebuilt_specs)?;
         let io_p = args.custom_manual_disk_io_json.as_deref();
         let custom_io = io_p.map_or_else(|| Ok(Vec::new()), load_custom_disk_io_file)?;
-        let io_tmo = custom_io.is_empty() || args.pool_timeout > SEED_BARRIER_WAIT;
-        let sw = fmt_dur(SEED_BARRIER_WAIT);
-        chk!(io_tmo, bad_arg!("--pool-timeout must exceed {sw}"));
+        if !custom_io.is_empty() && args.pool_timeout <= SEED_BARRIER_WAIT {
+            return bad_arg!("--pool-timeout must exceed {}", fmt_dur(SEED_BARRIER_WAIT));
+        }
         let cluster = self.fetch_cluster_identity().await?;
         let store =
             UpgradeStateStore::new(args.state_file.as_deref(), cluster.clone(), args.dry_run)?;
@@ -273,9 +256,9 @@ impl AdminClient {
         let mut state = loaded.unwrap_or_else(|| UpgradeState::new(&cluster));
         state.bind_target(store.path(), store.is_custom_path(), args.environment)?;
         let pj = &state.pending_build_jobs;
-        let no_d = state.drill_release_ids.is_empty()
-            && !pj.iter().any(|j| j.terminal_state.is_none() && j.drill);
-        chk!(no_d, unsup!("unfinished --drill build in state"));
+        let act_d = pj.iter().any(|j| j.terminal_state.is_none() && j.drill);
+        let ok_d = state.drill_release_ids.is_empty() && !act_d;
+        chk!(ok_d, unsup!("unfinished --drill build in state"));
         let policy = self.fetch_upgrade_policy().await?;
         let mut target_templates = BTreeSet::from(["seed".into(), "code-runtime".into()]);
         target_templates.extend(args.extra_rebuilt_specs.iter().map(|s| s.0.to_string()));
@@ -285,28 +268,34 @@ impl AdminClient {
         }
         let ctx = RebuildCtx {
             client: self,
-            store: &store,
-            lock: lock.as_ref(),
-            cluster: &cluster,
+            io: (&store, lock.as_ref(), &cluster),
             args: &args,
             default_env: policy.default_environment_ref,
             target_templates: &target_templates,
             shutdown: sig,
         };
-        let want = (args.environment, PolicyEnvironmentState::Allowed, false);
-        let envs = &policy.environments;
-        if !envs
-            .iter()
-            .any(|e| (e.environment_ref, e.state, e.memory_retired) == want)
-        {
-            if !args.dry_run && state.rebuild.has_pending_recovery() {
-                restore_policies(&ctx, &mut state, false).await?;
+        use super::StateFileError::ClusterMismatch;
+        let abort_rec = async |st: &mut UpgradeState| -> Res<()> {
+            chk!(!args.dry_run && st.pending_rebuild_hint().is_some(), Ok(()));
+            for sys in [SystemTemplate::Seed, SystemTemplate::CodeRuntime] {
+                let r = clear_pend(&ctx, st, sys).await;
+                let cm = matches!(r, Err(CliError::StateFile(ClusterMismatch { .. })));
+                chk!(!cm, r);
             }
+            restore_policies(&ctx, st, false).await
+        };
+        let want = (args.environment, PolicyEnvironmentState::Allowed, false);
+        let f_e = |e: &PolEnv| (e.environment_ref, e.state, e.memory_retired) == want;
+        if !policy.environments.iter().any(f_e) {
+            abort_rec(&mut state).await?;
             return bad_arg!("env {} does not execute under policy", args.environment);
         }
         let caps = fetch_disk_io_caps(&ctx, custom_io.is_empty()).await?;
-        let live = ctx.fetch_live().await?;
-        pools::check_no_encryptable_manual(&live.2, &target_templates)?;
+        let live = ctx.fetch_live(None).await?;
+        if let Err(e) = pools::check_no_encryptable_manual(&live.2, &target_templates) {
+            abort_rec(&mut state).await?;
+            return Err(e);
+        }
         state.capture_baseline_policy(policy.to_saved_snapshot());
         let run_latest = capture_snaps(&mut state, (&live.0, &live.1, &live.3), &target_templates)?;
         let rolls = &state.rebuild.pending_latest_rollbacks;
@@ -314,33 +303,27 @@ impl AdminClient {
         if let Some(n) = target_templates.iter().find(miss) {
             return unsup!("template {n:?} has no existing :latest tag to roll back to");
         }
-        if !args.dry_run {
-            state.rebuild.completed = false;
-            ctx.save_state(&state)?;
-        }
+        (!args.dry_run).then(|| state.rebuild.completed = false);
+        ctx.save_state(&state)?;
         let fmt_out = |(v, txt)| if args.json { jout(v) } else { Ok(txt) };
         let mut snap = (run_latest, live, caps, custom_io);
         let outcome = run_pipeline(&ctx, &mut state, &mut snap).await;
-        use super::StateFileError::ClusterMismatch;
         if args.dry_run || matches!(outcome, Err(CliError::StateFile(ClusterMismatch { .. }))) {
             return outcome.and_then(fmt_out);
         }
         let cleanup = restore_policies(&ctx, &mut state, outcome.is_ok()).await;
         match (outcome, cleanup) {
             (Ok(res), Ok(())) => {
-                let r_mut = &mut state.rebuild.pending_latest_rollbacks;
-                r_mut.retain(|k, _| !target_templates.contains(k));
-                let pend = state.rebuild.has_pending_recovery();
+                let (rb, tt) = (&mut state.rebuild, &target_templates);
+                rb.pending_latest_rollbacks.retain(|k, _| !tt.contains(k));
+                let pend = rb.has_pending_recovery();
                 chk!(!pend, unsup!("deferred recovery still pending"));
-                state.rebuild.completed = true;
+                rb.completed = true;
                 ctx.save_state(&state)?;
                 fmt_out(res)
             }
             (Ok(_), Err(err)) | (Err(err), Ok(())) => Err(err),
-            (Err(e1), Err(e2)) => {
-                let body = format!("{e1}; policy restoration also failed: {e2}");
-                Err(CliError::Api { status: 500, body })
-            }
+            (Err(e1), Err(e2)) => Err(api_err(500, format!("{e1}; restore failed: {e2}"))),
         }
     }
 }
@@ -362,27 +345,26 @@ async fn run_pipeline(ctx: Ctx<'_>, state: &mut UpgradeState, snap: &mut SnapDat
     for sys in [SystemTemplate::Seed, SystemTemplate::CodeRuntime] {
         ctx.check_interrupted()?;
         let (name, base) = (sys.to_string(), seed_hash);
-        let is_act = |j: &PendingBuildJob| j.terminal_state.is_none() && j.template == sys;
+        let is_act = |j: &PJob| j.terminal_state.is_none() && j.template == sys;
         let has_pend = state.pending_build_jobs.iter().any(is_act);
         let ok = |r: &&RebuiltTemplateRelease| {
             let k = (&r.template_name, r.environment, r.base_content_hash);
             !has_pend && live_ids.contains(&r.release_id) && k == (&name, args.environment, base)
         };
-        let rel = if let Some(mut r) = extras.iter().find(|e| e.template_name == name).cloned() {
-            if !args.dry_run {
-                if has_pend {
-                    clear_pend(ctx, state, sys).await?;
-                }
-                r.base_content_hash = base;
-                record_rebuilt_release(state, r.clone());
-                ctx.save_state(state)?;
+        let rel = if let Some(r) = extras.iter().find(|e| e.template_name == name).cloned() {
+            if has_pend && !args.dry_run {
+                clear_pend(ctx, state, sys).await?;
             }
+            (!args.dry_run).then(|| record_rebuilt_release(state, r.clone()));
+            ctx.save_state(state)?;
             r
         } else if let Some(r) = state.rebuild.rebuilt_releases.iter().rfind(ok).cloned() {
             r
         } else if args.dry_run {
-            let sp = ((Uuid::nil(), zero), (args.environment, base), false);
-            mk_rel(&name, sp)
+            mk_rel(
+                &name,
+                ((Uuid::nil(), zero), (args.environment, base), false),
+            )
         } else {
             let (jid, r) = build_tpl(ctx, state, (sys, base, args.build_timeout)).await?;
             job_ids.insert(r.template_name.clone(), jid);
@@ -391,46 +373,41 @@ async fn run_pipeline(ctx: Ctx<'_>, state: &mut UpgradeState, snap: &mut SnapDat
         (!rel.release_id.is_nil()).then(|| seed_hash.get_or_insert(rel.content_hash));
         rebuilt.insert(rel.template_name.clone(), rel);
     }
-    for extra in &extras {
-        if !rebuilt.contains_key(extra.template_name.as_str()) {
-            (!args.dry_run).then(|| record_rebuilt_release(state, extra.clone()));
-            rebuilt.insert(extra.template_name.clone(), extra.clone());
+    for e in &extras {
+        if rebuilt.insert(e.template_name.clone(), e.clone()).is_none() && !args.dry_run {
+            record_rebuilt_release(state, e.clone());
         }
     }
     ctx.save_state(state)?;
     for (k, r) in &rebuilt {
         (!r.release_id.is_nil()).then(|| cands.insert(k.clone(), r.content_hash));
     }
-    let (releases_now, pools_pre, pols_pre) = if args.dry_run {
-        (init_rels.clone(), init_pools.clone(), init_pols.clone())
-    } else {
+    if !args.dry_run {
         ctx.check_interrupted()?;
-        let (r, _, wp, mut p) = ctx.fetch_live().await?;
-        let more = apply_guards(ctx, state, ((&r, &mut p), (&cands, &mut floors))).await?;
-        policy_guards.extend(more);
-        (r, wp, p)
-    };
+        (*init_rels, _, *init_pools, *init_pols) = ctx.fetch_live(None).await?;
+        let gc = ((&init_rels[..], &mut init_pols[..]), (&cands, &mut floors));
+        policy_guards.extend(apply_guards(ctx, state, gc).await?);
+    }
     let ex_n = extras.iter().map(|e| e.template_name.as_str());
     let mut ordered_names = vec!["seed", "code-runtime"];
     ordered_names.extend(ex_n.filter(|n| !matches!(*n, "seed" | "code-runtime")));
     let (pool_tmo, dl) = (args.pool_timeout, Instant::now() + args.pool_timeout);
-    let pre_rpp = (&releases_now[..], &pools_pre[..], &pols_pre[..]);
+    let pre_rpp = (&init_rels[..], &init_pools[..], &init_pols[..]);
     let (io_p, sc) = ((&orig_pols[..], &custom_io[..]), (*caps, &floors, dl));
     let seeds = apply_seeds(ctx, state, (&(pre_rpp, io_p, sc), &rebuilt)).await?;
-    let (pools_now, policies_now) = if args.dry_run {
-        (pools_pre, pols_pre)
-    } else {
+    if !args.dry_run {
         ctx.check_interrupted()?;
-        let (_, _, wp, p) = ctx.fetch_live().await?;
-        (wp, p)
-    };
-    let live_rpp = (&releases_now[..], &pools_now[..], &policies_now[..]);
-    let (pool_actions, waits) = stage_pools(ctx, state, (live_rpp, &rebuilt)).await?;
+        let pl_tmo = || "timed out refreshing warm-pool inventory".to_string();
+        (_, _, *init_pools, *init_pols) = ctx.fetch_live(Some((dl, &pl_tmo))).await?;
+    }
+    let live_rpp = (&init_rels[..], &init_pools[..], &init_pols[..]);
+    let (pool_actions, waits) = stage_pools(ctx, state, (live_rpp, &rebuilt, dl)).await?;
     let mut promoted: BTreeMap<String, Uuid> = BTreeMap::new();
     if !args.dry_run {
-        wait_pools(ctx, ((&releases_now, &pools_now), &waits, (pool_tmo, dl))).await?;
+        let rp = (&init_rels[..], &init_pools[..]);
+        wait_pools(ctx, (rp, &waits[..], (pool_tmo, dl))).await?;
         ctx.check_interrupted()?;
-        ctx.reconfirm_cluster().await?;
+        ctx.reconfirm_dl(None).await?;
         for &name in &ordered_names {
             ctx.check_interrupted()?;
             if let Some(rel) = rebuilt.get(name) {
@@ -458,19 +435,19 @@ async fn run_pipeline(ctx: Ctx<'_>, state: &mut UpgradeState, snap: &mut SnapDat
         let p_tag = args.dry_run && rid.is_some();
         let st = match (planned, p_tag, promoted.get(name)) {
             (true, _, _) => "planned-build".into(),
-            (false, true, _) => "planned-tag".into(),
-            (false, false, Some(id)) => format!("tagged latest ({id})"),
-            (false, false, None) => "staged".into(),
+            (_, true, _) => "planned-tag".into(),
+            (_, _, Some(i)) => format!("tagged latest ({i})"),
+            _ => "staged".into(),
         };
         let dig = ch.map_or_else(|| "-".into(), |h| h.short_string());
         table.add_row([name.into(), uid(rid), dig, uid(pri), st]);
         let item = json!({ "template_name": name, "planned_build": planned, "planned_latest_tag": p_tag.then_some(rid).flatten(), "job_id": job_ids.get(name), "release_id": rid, "content_hash": ch, "prior_latest_release_id": pri });
         templates.push(prune_null(item));
     }
-    let sf_str = ctx.store.path().display().to_string();
+    let sf_str = ctx.io.0.path().display().to_string();
     let sfx = if args.dry_run { " (dry-run)" } else { "" };
     let env = short_ref(&args.environment.to_string());
-    let (cn, cid, md) = (&ctx.cluster.name, ctx.cluster.id, args.mode);
+    let (cn, cid, md) = (&ctx.io.2.name, ctx.io.2.id, args.mode);
     let (pg, ds, pa) = (policy_guards.len(), seeds.len(), pool_actions.len());
     let h1 = format!("Cluster: {cn} ({cid})\nMode: {md}{sfx}\nTarget Environment: {env}");
     let h2 = format!("Policy Guards: {pg}   Custom Disk I/O Seeds: {ds}   Pool Actions: {pa}");
@@ -497,23 +474,21 @@ fn verify_extra_specs(specs: &[ExtraRebuiltSpec]) -> Res<()> {
     Ok(())
 }
 type SnapIn<'a> = (RelRows<'a>, &'a str, PolRows<'a>);
-type LatMap = BTreeMap<String, Uuid>;
 fn capture_snaps(st: &mut UpgradeState, s: SnapIn<'_>, tgts: &BTreeSet<String>) -> Res<LatMap> {
     let (rels, raw_wp, pols) = s;
-    let sl = |r: &TemplateReleaseRow| -> SavedLatestRelease {
+    let sl = |r: &RelRow| -> SavedLatestRelease {
         let j = json!({ "release_id": r.id, "content_hash": r.content_hash });
         serde_json::from_value(j).expect("sl")
     };
-    let is_l = |r: &&TemplateReleaseRow| r.is_firecracker() && r.tags.iter().any(|t| t == "latest");
-    let mp = |r: &TemplateReleaseRow| (r.template_name.clone(), sl(r));
-    let init_p = || rels.iter().filter(is_l).map(mp).collect();
-    let prior_map = st.prior_latest_releases.get_or_insert_with(init_p);
+    let is_l = |r: &&RelRow| r.is_firecracker() && r.tags.iter().any(|t| t == "latest");
+    let mp = |r: &RelRow| (r.template_name.clone(), sl(r));
+    let mk = || rels.iter().filter(is_l).map(mp).collect();
+    let prior_map = st.prior_latest_releases.get_or_insert_with(mk);
     let mut run_latest = BTreeMap::new();
-    for r in rels.iter().filter(is_l) {
-        if tgts.contains(r.template_name.as_str()) {
-            run_latest.insert(r.template_name.to_string(), r.id);
-            prior_map.entry(r.template_name.clone()).or_insert(sl(r));
-        }
+    let ok_l = |r: &&RelRow| is_l(r) && tgts.contains(r.template_name.as_str());
+    for r in rels.iter().filter(ok_l) {
+        run_latest.insert(r.template_name.to_string(), r.id);
+        prior_map.entry(r.template_name.clone()).or_insert(sl(r));
     }
     if st.saved_warm_pool_configs.is_none() {
         st.saved_warm_pool_configs = Some(decode(raw_wp, "/warm-pools")?);
