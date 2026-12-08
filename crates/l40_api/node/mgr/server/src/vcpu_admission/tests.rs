@@ -122,3 +122,29 @@ async fn leases_admitted_before_a_restart_are_charged_their_cgroup_cpu_max() {
         "a recovered charge is kept, not read again"
     );
 }
+
+#[tokio::test]
+async fn an_unreadable_cgroup_at_launch_charges_the_larger_of_charge_and_request() {
+    let (_root, sources) = sources();
+    let ledger = VcpuLedger::default();
+    let recovered = sandbox_id(1);
+    let admitted = sandbox_id(2);
+    let active = [lease(recovered), lease(admitted)];
+    ledger.record(admitted, 8);
+    // Recovered after a restart with no cgroup: charged the node default.
+    assert_eq!(
+        ledger
+            .configured_vcpus(&active, &sources, DEFAULT_VCPUS)
+            .await,
+        u64::from(DEFAULT_VCPUS) + 8
+    );
+
+    ledger.recharge_from_cgroup(recovered, &sources, 6).await;
+    ledger.recharge_from_cgroup(admitted, &sources, 4).await;
+    assert_eq!(
+        ledger
+            .configured_vcpus(&active, &sources, DEFAULT_VCPUS)
+            .await,
+        6 + 8
+    );
+}

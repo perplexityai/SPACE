@@ -169,9 +169,9 @@ impl NodeManagerService {
     /// from its `Allocate` charge when the allocate request named no count.
     /// The cgroup, not the launch request, is the authority: a launch that
     /// adopts a running VM leaves that VM's limits as they were. The charge is
-    /// recorded, never refused, and left as it was when the cgroup cannot be
-    /// read.
-    pub(super) async fn record_launched_vcpus(&self, sandbox_id: &str) {
+    /// recorded, never refused. When the cgroup cannot be read, the lease is
+    /// charged the larger of its current charge and `requested_vcpus`.
+    pub(super) async fn record_launched_vcpus(&self, sandbox_id: &str, requested_vcpus: u32) {
         if self.vcpu_admission_config.bound().is_none() {
             return;
         }
@@ -179,7 +179,7 @@ impl NodeManagerService {
             return;
         };
         self.vcpu_ledger
-            .recharge_from_cgroup(sandbox_id, &self.memory_admission_sources)
+            .recharge_from_cgroup(sandbox_id, &self.memory_admission_sources, requested_vcpus)
             .await;
     }
 

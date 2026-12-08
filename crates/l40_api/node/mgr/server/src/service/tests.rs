@@ -709,18 +709,22 @@ pub(super) mod service_tests {
             .allocate_new_lease(launched, None, 1024, default_vcpus)
             .await
             .unwrap();
-        service.record_launched_vcpus(&launched.to_string()).await;
+        service
+            .record_launched_vcpus(&launched.to_string(), 4)
+            .await;
         assert_eq!(
             service.configured_vcpus_for_status().await,
-            Some(u64::from(default_vcpus)),
-            "an unreadable cgroup leaves the charge as it was"
+            Some(u64::from(default_vcpus.max(4))),
+            "an unreadable cgroup charges the larger of the charge and the request"
         );
         // The VM runs with 8 vCPUs whatever the launch request resolved, as
         // when a launch adopts an already running VM.
         let vm_cgroup = cgroup_base.join(launched.to_string());
         std::fs::create_dir(&vm_cgroup).unwrap();
         std::fs::write(vm_cgroup.join("cpu.max"), "800000 100000\n").unwrap();
-        service.record_launched_vcpus(&launched.to_string()).await;
+        service
+            .record_launched_vcpus(&launched.to_string(), default_vcpus)
+            .await;
         assert_eq!(service.configured_vcpus_for_status().await, Some(8));
         assert!(matches!(
             service.allocate_new_lease(next, None, 1024, 13).await,

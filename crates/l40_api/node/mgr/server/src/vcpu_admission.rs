@@ -72,15 +72,23 @@ impl VcpuLedger {
         self.lock().insert(sandbox_id, vcpus);
     }
 
-    /// Replaces `sandbox_id`'s charge with its VM cgroup `cpu.max`, keeping
-    /// the current charge when that cannot be read.
+    /// Replaces `sandbox_id`'s charge with its VM cgroup `cpu.max`. When that
+    /// cannot be read, the charge becomes the larger of the current charge
+    /// and `requested_vcpus`, so the fallback can overcharge but never
+    /// undercharge a fresh launch.
     pub(crate) async fn recharge_from_cgroup(
         &self,
         sandbox_id: SandboxId,
         sources: &MemoryAdmissionSources,
+        requested_vcpus: u32,
     ) {
-        if let Some(vcpus) = read_cgroup_vcpus(&cgroup_cpu_max(sources, sandbox_id)).await {
-            self.record(sandbox_id, vcpus);
+        match read_cgroup_vcpus(&cgroup_cpu_max(sources, sandbox_id)).await {
+            Some(vcpus) => self.record(sandbox_id, vcpus),
+            None => {
+                let mut charged = self.lock();
+                let charge = charged.entry(sandbox_id).or_insert(requested_vcpus);
+                *charge = (*charge).max(requested_vcpus);
+            }
         }
     }
 
