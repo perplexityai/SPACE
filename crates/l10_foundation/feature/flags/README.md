@@ -219,8 +219,9 @@ guest memory policy (`FailedPrecondition`, HTTP 412) instead of silently
 clamping it. It is evaluated with the sandbox id as subject and the process's
 `SPACE_CLUSTER_ID` (when set) as the `cluster_id` attribute. It defaults **off**
 so deployments without a provider or assignment preserve clamping; flipping it
-back to `false` restores clamping for new starts. Omitted memory keeps
-template/default clamping regardless of this flag.
+back to `false` restores clamping for new starts. Omitted memory (including
+inherited template or warm-pool shapes) and callers that do not send
+`memory_declared` keep clamping regardless of this flag.
 
 Sandbox-fork admission is controlled solely by `SPACE_SANDBOX_FORK_ENABLED`,
 which defaults to `true`. Set it to `false` on the API service and redeploy to

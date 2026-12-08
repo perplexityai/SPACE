@@ -567,6 +567,7 @@ fn build_vm_start_request(sandbox_id: String, vcpu: u32, memory_mib: u32) -> Sta
         sandbox_id,
         vcpu: Some(vcpu),
         memory_mib: Some(memory_mib),
+        memory_declared: false,
         checkpoint: None,
         from_warm: false,
         blocking: true,

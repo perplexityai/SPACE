@@ -1136,9 +1136,11 @@ async fn explicit_e1_selection_admits_custom_kernel_template_without_stock_kerne
     }
 }
 
-/// A declared cold-start shape must fit both node and service memory policy
-/// when the rollout flag is on. When the flag is off (the default) or memory
-/// is omitted, cold starts keep the existing clamping path.
+/// An explicitly declared cold-start shape must fit both node and service
+/// memory policy when the rollout flag is on. When the flag is off (the
+/// default), memory is omitted, or `memory_declared` is false (inherited
+/// template/pool shape or older caller), cold starts keep the existing
+/// clamping path.
 #[tokio::test]
 async fn cold_start_refuses_oversized_memory_before_allocation() {
     if !enter_isolated_test_process() {
@@ -1148,16 +1150,19 @@ async fn cold_start_refuses_oversized_memory_before_allocation() {
     use pplx_space_node_mgr_client::proto::{
         AllocateRequest, AllocateResponse, CleanupSandboxRequest, CleanupSandboxResponse,
     };
-    for (flag_enabled, requested, service_cap, rejected) in [
-        (false, Some(513), None, false),
-        (false, Some(257), Some(256), false),
-        (true, Some(513), None, true),
-        (true, Some(512), None, false),
-        (true, Some(257), Some(256), true),
-        (true, Some(256), Some(256), false),
-        (true, Some(128), Some(256), false),
-        (true, None, None, false),
-        (true, Some(0), None, false),
+    for (flag_enabled, requested, memory_declared, service_cap, rejected) in [
+        (false, Some(513), true, None, false),
+        (false, Some(257), true, Some(256), false),
+        (true, Some(513), true, None, true),
+        (true, Some(513), false, None, false),
+        (true, Some(512), true, None, false),
+        (true, Some(257), true, Some(256), true),
+        (true, Some(257), false, Some(256), false),
+        (true, Some(256), true, Some(256), false),
+        (true, Some(128), true, Some(256), false),
+        (true, None, false, None, false),
+        (true, None, true, None, false),
+        (true, Some(0), true, None, false),
     ] {
         let build = bound_template(&bound(&definition("e0")));
         let node = node_manager(&definition("e0"), Node::Executes)
@@ -1197,6 +1202,7 @@ async fn cold_start_refuses_oversized_memory_before_allocation() {
                 crate::proto::StartRequest {
                     sandbox_id: sandbox_id.clone(),
                     memory_mib: requested,
+                    memory_declared,
                     ..Default::default()
                 },
                 false,

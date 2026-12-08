@@ -133,6 +133,7 @@ impl WakeStartConfig {
             sandbox_id: sandbox_id.to_string(),
             vcpu: self.vcpu,
             memory_mib: self.memory_mib,
+            memory_declared: self.memory_declared,
             checkpoint: restore_from_suspend.then(|| "suspend".to_string()),
             blocking: blocking_ready_timeout_secs.is_some(),
             netns_path: self.network_context.netns_path_for_launch()?,

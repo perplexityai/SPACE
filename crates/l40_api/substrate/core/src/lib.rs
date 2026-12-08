@@ -422,6 +422,9 @@ pub struct CreateExecutionRequest<'a> {
     pub actor: &'a ActorRef,
     pub template_ref: &'a TemplateRef<'a>,
     pub resources: &'a SandboxResources,
+    /// True when `resources.memory_mib` came from an explicit caller request
+    /// rather than an inherited template build shape or warm-pool config.
+    pub memory_declared: bool,
     pub disk_io_limits: pplx_space_execution_spec::DiskIoLimits,
     pub env: &'a BTreeMap<String, String>,
     pub auto_lifecycle: &'a AutoLifecyclePolicy,

@@ -36,6 +36,7 @@ pub(super) fn pooled_wake_request(
             operation_activation_attempt_id: None,
             vcpu: claim.vcpu,
             memory_mib: claim.memory_mib,
+            memory_declared: false,
             netns_path: None,
             suspend_restore_storage_uri: None,
             suspend_restore_source_node: None,

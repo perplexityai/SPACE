@@ -10808,6 +10808,7 @@ mod kubernetes_tests {
             actor: &actor,
             template_ref: &template_ref,
             resources: &resources,
+            memory_declared: false,
             disk_io_limits: Default::default(),
             env: &env,
             auto_lifecycle: &auto_lifecycle,
