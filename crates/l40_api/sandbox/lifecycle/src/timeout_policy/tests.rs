@@ -45,6 +45,25 @@ fn timeout_update_keeps_trailing_delete_stage() {
 
 #[test]
 fn timeout_update_moves_only_the_access_idle_delays() {
+    use pplx_space_auto_lifecycle::AutoLifecycleWakeSource::{Access, Command};
+    let mut current = access_idle_policy_with_delete(3 * DAY, true, true, Some(7 * DAY));
+    current.wake.on = vec![Access, Command];
+    let mut expected = current.clone();
+    expected.stages[0].at = 60;
+    assert_eq!(policy_for_timeout_update(&current, 60), expected);
+    expected.stages[0].at = 8 * DAY;
+    expected.stages[1].at = 8 * DAY + 1;
+    assert_eq!(
+        policy_for_timeout_update(&current, 8 * DAY as u32),
+        expected
+    );
+}
+
+/// Applying a reset restarts every stage's idle clock, so a policy with a
+/// command-idle stage is rebuilt from its access-idle settings, as before,
+/// rather than keeping a stage the reset would postpone.
+#[test]
+fn timeout_update_rebuilds_a_policy_with_another_stage() {
     use pplx_space_auto_lifecycle::{
         AutoLifecycleConditionSet, AutoLifecycleConditionSetId, AutoLifecycleStage,
         AutoLifecycleWakeSource::{Access, Command},
@@ -60,14 +79,9 @@ fn timeout_update_moves_only_the_access_idle_delays() {
         at: DAY,
         action: AutoLifecycleIdleAction::Delete,
     });
-    let mut expected = current.clone();
-    expected.stages[0].at = 60;
-    assert_eq!(policy_for_timeout_update(&current, 60), expected);
-    expected.stages[0].at = 8 * DAY;
-    expected.stages[1].at = 8 * DAY + 1;
     assert_eq!(
-        policy_for_timeout_update(&current, 8 * DAY as u32),
-        expected
+        policy_for_timeout_update(&current, 60),
+        access_idle_policy_with_delete(60, true, true, Some(7 * DAY))
     );
 }
 

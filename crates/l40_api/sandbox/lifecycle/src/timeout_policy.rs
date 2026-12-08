@@ -127,18 +127,29 @@ pub fn lifecycle_config_from_policy(policy: &AutoLifecyclePolicy) -> Option<E2bL
     })
 }
 
-/// The policy a timeout update stores. A policy
-/// [`lifecycle_config_from_policy`] reads keeps everything but its access-idle
-/// delays: its wake sources, condition settings and any other stages stay as
-/// they are. Any other policy is replaced by an access-idle delete.
+/// The policy a timeout update stores. A policy whose only stages are the
+/// access-idle ones [`lifecycle_config_from_policy`] reads keeps everything
+/// but their delays: its wake sources and condition settings stay as they
+/// are. A policy that also has another stage, such as a command-idle one, is
+/// rebuilt from the access-idle settings instead, as before: applying the
+/// reset restarts every stage's idle clock, so keeping that stage would
+/// postpone it without any activity. Any other policy is replaced by an
+/// access-idle delete.
 pub fn policy_for_timeout_update(
     current_policy: &AutoLifecyclePolicy,
     timeout_secs: u32,
 ) -> AutoLifecyclePolicy {
-    let timeout_secs = u64::from(timeout_secs.max(1));
-    if lifecycle_config_from_policy(current_policy).is_none() {
-        return access_idle_policy(timeout_secs, false, false);
+    let Some(config) = lifecycle_config_from_policy(current_policy) else {
+        return access_idle_policy(u64::from(timeout_secs.max(1)), false, false);
+    };
+    if current_policy.stages.len() != 1 + usize::from(config.delete_after_secs.is_some()) {
+        return E2bLifecycleConfig {
+            timeout_secs,
+            ..config
+        }
+        .policy();
     }
+    let timeout_secs = u64::from(timeout_secs.max(1));
     let mut policy = current_policy.clone();
     let mut access_stages = policy
         .stages
