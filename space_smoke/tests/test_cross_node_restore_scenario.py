@@ -22,6 +22,7 @@ from space_smoke.adapters import (
     KindHarness,
 )
 from space_smoke.capabilities import ExecutionRow, RestoreActivation, SandboxPodPlacement
+from space_smoke.firewall_rules import FirewallRulesAssertions, Worker
 from space_smoke.fixtures import CrossNodeRestoreAssertions
 from space_smoke.runtime import CommandResult, InvariantViolation, ResourceScope
 from space_smoke.scenarios.local_deferred_btrfs_send_capture_restores_cross_node import (
@@ -300,6 +301,50 @@ class OrphanedCordonRecovery(unittest.TestCase):
         self.assertLess(verbs.index("annotate"), verbs.index("cordon"))
         annotate = next(c for c in kubectl.calls if c[5] == "annotate")
         self.assertIn(f"{CORDONED_NODE_ANNOTATION}=space-local-worker", annotate)
+
+
+class _GuestPlacementControl:
+    """Cordons and the Lease record, as the firewall guest placement sees them."""
+
+    def __init__(self, cordoned: set[str]) -> None:
+        self.unschedulable = set(cordoned)
+        self.recorded: list[str] = []
+        self.during_create: set[str] = set()
+
+    def acquire_worker_cordon_mutation(self):
+        return lambda: None
+
+    def kube_node_unschedulable(self, node_name: str) -> bool:
+        return node_name in self.unschedulable
+
+    def cordon_kube_node(self, node_name: str) -> None:
+        self.recorded.append(node_name)
+        self.unschedulable.add(node_name)
+
+    def uncordon_kube_node(self, node_name: str) -> None:
+        self.unschedulable.discard(node_name)
+        self.recorded = [node for node in self.recorded if node != node_name]
+
+    def sandbox_pod_placement(self, sandbox_id: str):
+        return SimpleNamespace(node_name="worker-a")
+
+
+class FirewallGuestPlacementCordons(unittest.TestCase):
+    def test_a_worker_already_cordoned_stays_cordoned_and_unrecorded(self) -> None:
+        control = _GuestPlacementControl(cordoned={"worker-c"})
+
+        def create_sandbox():
+            control.during_create = set(control.unschedulable)
+            return SimpleNamespace(sandbox=SimpleNamespace(sandbox_id=SANDBOX_ID))
+
+        firewall = FirewallRulesAssertions(cast(Any, _Fixture()), cast(Any, control), ResourceScope(), create_sandbox)
+        firewall._workers = [Worker("n1", "worker-a"), Worker("n2", "worker-b"), Worker("n3", "worker-c")]
+
+        firewall.create_guest(on=Worker("n1", "worker-a"))
+
+        self.assertEqual(control.during_create, {"worker-b", "worker-c"})
+        self.assertEqual(control.unschedulable, {"worker-c"})
+        self.assertNotIn("worker-c", control.recorded)
 
 
 class SandboxManagerSelectorMatchesTheKindCharts(unittest.TestCase):

@@ -185,6 +185,8 @@ class FirewallRulesControl(AdminApi, Protocol):
 
     def uncordon_kube_node(self, node_name: str) -> None: ...
 
+    def kube_node_unschedulable(self, node_name: str) -> bool: ...
+
     def sandbox_pod_placement(self, sandbox_id: str) -> Any: ...
 
 
@@ -820,7 +822,7 @@ class FirewallRulesAssertions:
     # --- guests ---------------------------------------------------------------------
 
     def create_guest(self, on: Worker) -> Ecw:
-        """A sandbox placed on `on`, with every other worker cordoned while it's created."""
+        """A sandbox placed on `on`, with every other schedulable worker cordoned while it's created."""
 
         # Held per create: the Lease isn't renewed, and a run can outlast it.
         lock = self._scope.defer(
@@ -829,6 +831,9 @@ class FirewallRulesAssertions:
         uncordons: list[Compensation] = []
         try:
             for name in [worker.name for worker in self._workers if worker != on]:
+                # A worker already cordoned can't take the guest, and its cordon isn't ours to lift.
+                if self._control.kube_node_unschedulable(name):
+                    continue
                 uncordons.append(self._scope.defer(
                     f"uncordon {name}", lambda name=name: self._control.uncordon_kube_node(name), critical=True
                 ))
