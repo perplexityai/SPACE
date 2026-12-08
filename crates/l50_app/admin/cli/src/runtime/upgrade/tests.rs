@@ -114,7 +114,7 @@ async fn upgrade_cli_argument_and_path_validation() {
             resolve(None, None, None),
             Err(StateFileError::NoStateDirectory)
         ));
-        for bad in ["/slash/", "trail/", "trail/.", "/x/s.json.lock", "s.lock"] {
+        for bad in ["/slash/", "trail/.", "/x/s.json.lock", "s.LOCK", ".LOCK"] {
             assert!(
                 matches!(
                     resolve(Some(bad), None, None),
