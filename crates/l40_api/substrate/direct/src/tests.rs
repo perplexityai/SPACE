@@ -5036,6 +5036,92 @@ async fn delete_execution_fenced_refuses_replacement_and_blocks_concurrent_activ
     assert!(del_d!(fast_sub, nid_st, &slot_exp).await.is_err() && slot_exp.blocks_claim_release());
     assert!(slot_exp.is_worker_delete_admitted());
 
+    let miss_msg = StateResponse {
+        sandboxes: vec![],
+        missing_ids: vec![sbx_d.to_string()],
+    };
+    for delete_first in [true, false] {
+        use std::sync::{Arc, Mutex as StdMutex};
+        use tokio::sync::Notify;
+        let w_db = Arc::new(StdMutex::new(SandboxLifecycleState::Started));
+        let obs_probe_lc = Arc::new(StdMutex::new(Vec::new()));
+        let (st_seen, bg_done) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        let (db_d, st_d, bg_d) = (
+            Arc::clone(&w_db),
+            Arc::clone(&st_seen),
+            Arc::clone(&bg_done),
+        );
+        let del_obs: sw::CallObserver = Arc::new(move || {
+            let (db_d, st_d, bg_d) = (Arc::clone(&db_d), Arc::clone(&st_d), Arc::clone(&bg_d));
+            Box::pin(async move {
+                if delete_first {
+                    *db_d.lock().unwrap() = SandboxLifecycleState::Deleting;
+                    bg_d.notify_one();
+                } else {
+                    tokio::spawn(async move {
+                        st_d.notified().await;
+                        *db_d.lock().unwrap() = SandboxLifecycleState::Deleting;
+                        bg_d.notify_one();
+                    });
+                }
+            })
+        });
+        let (db_s, obs_s, st_s) = (
+            Arc::clone(&w_db),
+            Arc::clone(&obs_probe_lc),
+            Arc::clone(&st_seen),
+        );
+        let st_obs: sw::CallObserver = Arc::new(move || {
+            let cur = *db_s.lock().unwrap();
+            obs_s.lock().unwrap().push(cur);
+            st_s.notify_one();
+            Box::pin(async {})
+        });
+        let seq = if delete_first {
+            SR::Sequence(Arc::from([SR::message(&del_msg), SR::message(&miss_msg)]))
+        } else {
+            SR::Sequence(Arc::from([
+                SR::message(&st_msg),
+                SR::message(&del_msg),
+                SR::message(&miss_msg),
+            ]))
+        };
+        let mut cfg = SWC::new([
+            ("WorkerApi/DeleteSandbox", SR::Hang),
+            ("WorkerApi/SandboxState", seq),
+        ]);
+        cfg.observers.insert("WorkerApi/DeleteSandbox", del_obs);
+        cfg.observers.insert("WorkerApi/SandboxState", st_obs);
+        let (w_ord, nid_ord) = reg_w(cfg).await?;
+        let slot_ord = Slot::new();
+        let r_first = del_d!(fast_sub, nid_ord, &slot_ord).await;
+        assert!(matches!(
+            r_first,
+            Err(SubstrateError::NodeDeleteNotAdmitted { .. })
+        ));
+        assert!(slot_ord.blocks_claim_release());
+        assert_eq!(slot_ord.is_worker_delete_admitted(), delete_first);
+        let first_seen = obs_probe_lc.lock().unwrap()[0];
+        let exp_seen = if delete_first {
+            SandboxLifecycleState::Deleting
+        } else {
+            SandboxLifecycleState::Started
+        };
+        assert_eq!(first_seen, exp_seen);
+        bg_done.notified().await;
+        if !delete_first {
+            let r_adm = del_d!(fast_sub, nid_ord, &slot_ord).await;
+            assert!(matches!(
+                r_adm,
+                Err(SubstrateError::NodeDeleteNotAdmitted { .. })
+            ));
+            assert!(slot_ord.is_worker_delete_admitted());
+        }
+        assert!(del_d!(fast_sub, nid_ord, &slot_ord).await? && slot_ord.is_teardown_confirmed());
+        assert_eq!(w_ord.received("WorkerApi/DeleteSandbox").len(), 1);
+        probe_nodes.push((w_ord, nid_ord));
+    }
+
     let sbx_c = SandboxId::new();
     insert_creating_sandbox(pool, sbx_c, SubstrateKind::Space, None).await?;
     sqlx::query(sql!(

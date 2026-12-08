@@ -391,6 +391,9 @@ async fn rollback_created_sandbox_fenced_restores_failed_on_error_or_cancellatio
     };
     use std::sync::{Arc, Mutex};
 
+    if !pplx_space_node_api_sim::enter_sim_worker_process() {
+        return Ok(());
+    }
     let db = pplx_space_db_test_fixtures::pg_test_db_with_max_connections(3).await?;
     let (pool, dbh) = (db.pool.clone(), Db::from(db.pool.clone()));
     let (pool_ref, db_ref) = (&pool, &dbh);
@@ -706,6 +709,96 @@ async fn rollback_created_sandbox_fenced_restores_failed_on_error_or_cancellatio
     assert_lc(sbx_ret, "deleting").await?;
     fail_op(trig_op).await?;
     wait_for_lc(sbx_ret, None).await?;
+
+    {
+        use crate::controllers::substrate::{Substrate, direct::DirectSubstrate};
+        use pplx_space_node_api_sim::scripted_worker::{
+            CallObserver, ScriptedReply as SR, ScriptedWorkerConfig as SWC, start_scripted_worker,
+        };
+        use pplx_space_sbx_mgr_client::proto::StateResponse;
+        let sbx_dir = SandboxId::new();
+        let dir_node = pplx_space_accounts::NodeId::new();
+        let dir_entered = mk_notify();
+        let dir_entered_obs = Arc::clone(&dir_entered);
+        let miss = SR::message(&StateResponse {
+            sandboxes: vec![],
+            missing_ids: vec![sbx_dir.to_string()],
+        });
+        let probe_err = || SR::Status(tonic::Status::unavailable("probe down"));
+        let st_seq = SR::Sequence(Arc::from([
+            probe_err(),
+            probe_err(),
+            probe_err(),
+            probe_err(),
+            probe_err(),
+            probe_err(),
+            probe_err(),
+            probe_err(),
+            probe_err(),
+            miss,
+        ]));
+        let mut dir_cfg = SWC::new([
+            ("WorkerApi/DeleteSandbox", SR::Hang),
+            ("WorkerApi/SandboxState", st_seq),
+        ]);
+        let obs: CallObserver = Arc::new(move || {
+            let n = Arc::clone(&dir_entered_obs);
+            Box::pin(async move { n.notify_one() })
+        });
+        dir_cfg.observers.insert("WorkerApi/DeleteSandbox", obs);
+        let w_dir = start_scripted_worker(dir_cfg).await?;
+        let dir_ep = format!("http://127.0.0.1:{}", w_dir.port);
+        pplx_space_direct_coordinator::create_node(
+            db_ref,
+            &pplx_space_direct_coordinator::DirectNodeRegistration {
+                node_id: dir_node,
+                name: None,
+                address: Some("127.0.0.1"),
+                node_api_endpoint: &dir_ep,
+                role: pplx_space_node_model::NodeRole::Worker,
+                managed_by: pplx_space_node_model::SubstrateKind::Space,
+                state: None,
+                metadata: &serde_json::json!({}),
+                stamp_heartbeat: false,
+            },
+        )
+        .await?;
+        insert_pooled_sandbox(&pool, sbx_dir, "space", Some(dir_node), None, None).await?;
+        sqlx::query(sql!(
+            "UPDATE sandboxes SET lifecycle = 'creating' WHERE id = $1"
+        ))
+        .bind(sbx_dir.as_uuid())
+        .execute(&pool)
+        .await?;
+        let dir_row = get_sbx(db_ref, sbx_dir).await?.expect("dir row");
+        let dir_f = CreateRollbackFence {
+            created_at: dir_row.created_at,
+            active_node_id: Some(dir_node),
+            restore_lease_token: None,
+            execution_generation: None,
+            activation_attempt_id: None,
+            only_failed: false,
+        };
+        let dir_sub = Substrate::from_direct(
+            DirectSubstrate::new(dbh.clone())
+                .with_rollback_delete_timeout(Duration::from_millis(20)),
+        );
+        let dir_ctrl = SandboxController::new(dir_sub);
+        {
+            let dir_rb = rb_f!(dir_ctrl, sbx_dir, dir_f);
+            tokio::pin!(dir_rb);
+            tokio::select! { () = dir_entered.notified() => {}, _ = &mut dir_rb => panic!("early") }
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        while get_sbx(db_ref, sbx_dir).await?.is_some() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "direct recovery timed out"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(w_dir.received("WorkerApi/DeleteSandbox").len(), 1);
+    }
     Ok(())
 }
 

@@ -1322,6 +1322,7 @@ async fn delete_execution_fenced_steps_aside_for_successor_attempt_and_releases_
         let state_seq = ScriptedReply::Sequence(Arc::from([
             mk_state(sid_own, att_old),
             mk_state(sid_own, att_new),
+            mk_state(sid, att_old),
         ]));
         let w_probe = start_scripted_worker(ScriptedWorkerConfig::new([(
             "WorkerApi/SandboxState",
@@ -1331,6 +1332,11 @@ async fn delete_execution_fenced_steps_aside_for_successor_attempt_and_releases_
         let sub_pr = mk_sub_with(own_client.clone(), w_probe.port, pod_own.clone());
         assert!(
             sub_pr
+                .confirm_released_create_attempt_unreplaced(sid_own, &probe_own)
+                .await?
+        );
+        assert!(
+            !sub_pr
                 .confirm_released_create_attempt_unreplaced(sid_own, &probe_own)
                 .await?
         );

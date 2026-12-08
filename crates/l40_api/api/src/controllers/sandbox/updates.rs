@@ -927,6 +927,7 @@ impl super::lifecycle_controller::LifecycleController {
             use crate::controllers::substrate::ConfirmedRollbackPrep as P;
             use c::RestoreRollbackClaimOutcome as R;
             let prep = match fence {
+                _ if fence.is_some() && !claimed.blocks_claim_release() => P::ClaimNotMatched,
                 Some(f) => {
                     substrate
                         .prepare_confirmed_create_rollback(db, sandbox_id, f, claimed)
@@ -1011,15 +1012,17 @@ impl super::lifecycle_controller::LifecycleController {
             mut live_cap: Option<LiveCapPair>,
             mut done_tx: Option<tokio::sync::oneshot::Sender<Result<bool, CleanupErr>>>,
         ) {
+            let recovery_deadline =
+                tokio::time::Instant::now() + std::time::Duration::from_secs(900);
             let mut delay = std::time::Duration::from_millis(50);
-            let mut last_err = None;
-            for attempt in 0..8 {
+            let mut attempt = 0u32;
+            loop {
                 let res =
                     cleanup_confirmed_rollback(&substrate, &db, sandbox_id, fence, &claimed).await;
                 if let Some((adm, td)) = live_cap.take_if(|_| claimed.is_teardown_confirmed()) {
                     Box::pin(adm.live_cap().forget(td)).await;
                 }
-                match res {
+                let mut last_err = match res {
                     Ok(ConfirmedCleanup::Done(row_gone)) => {
                         claimed.clear();
                         if let Some(tx) = done_tx.take() {
@@ -1027,29 +1030,66 @@ impl super::lifecycle_controller::LifecycleController {
                         }
                         return;
                     }
-                    Ok(ConfirmedCleanup::Retry) => last_err = None,
+                    Ok(ConfirmedCleanup::Retry) => None,
                     Ok(ConfirmedCleanup::Deferred) => {
-                        last_err = None;
                         if let Some(tx) = done_tx.take() {
                             let _ = tx.send(Ok(false));
                         }
+                        None
                     }
-                    Err(err) => last_err = Some(err),
+                    Err(err) => Some(err),
+                };
+                if claimed.is_empty() && !claimed.blocks_claim_release() {
+                    if let Some(tx) = done_tx.take() {
+                        let _ = tx.send(last_err.take().map_or(Ok(false), Err));
+                    }
+                    return;
                 }
-                let wait = if attempt == 6 {
+                if last_err
+                    .as_ref()
+                    .is_some_and(|e| e.to_string().contains("closed pool"))
+                {
+                    if let Some(tx) = done_tx.take() {
+                        let _ = tx.send(last_err.take().map_or(Ok(false), Err));
+                    }
+                    return;
+                }
+                attempt = attempt.saturating_add(1);
+                if attempt == 8 {
+                    tracing::warn!(
+                        %sandbox_id,
+                        ?last_err,
+                        "exhausted fast create-rollback cleanup retries; continuing background recovery"
+                    );
+                    if let Some(tx) = done_tx.take() {
+                        let _ = tx.send(last_err.take().map_or(Ok(false), Err));
+                    }
+                } else if attempt > 8 && tokio::time::Instant::now() >= recovery_deadline {
+                    tracing::warn!(
+                        %sandbox_id,
+                        ?last_err,
+                        "exhausted bounded create-rollback background recovery window"
+                    );
+                    if let Some(tx) = done_tx.take() {
+                        let _ = tx.send(last_err.take().map_or(Ok(false), Err));
+                    }
+                    return;
+                }
+                let wait = if attempt >= 7 {
                     claimed
                         .uncertain_dispatch_remaining()
-                        .unwrap_or_default()
+                        .unwrap_or(delay)
                         .max(delay)
                 } else {
                     delay
                 };
                 tokio::time::sleep(wait).await;
-                delay = (delay * 2).min(std::time::Duration::from_secs(2));
-            }
-            tracing::warn!(%sandbox_id, ?last_err, "exhausted confirmed create-rollback cleanup retries");
-            if let Some(tx) = done_tx.take() {
-                let _ = tx.send(last_err.map_or(Ok(false), Err));
+                let max_delay = if attempt >= 8 {
+                    std::time::Duration::from_secs(5)
+                } else {
+                    std::time::Duration::from_secs(2)
+                };
+                delay = (delay * 2).min(max_delay);
             }
         }
 

@@ -48,6 +48,7 @@ struct ClaimSlotState {
     tentative: Option<CreateRollbackDeleteClaim>,
     dispatched: bool,
     uncertain_until: Option<std::time::Instant>,
+    in_flight_ambiguous: bool,
     worker_admitted: bool,
     pod_deleted: bool,
     pods_swept: bool,
@@ -83,7 +84,11 @@ impl CreateRollbackClaimSlot {
     }
 
     const fn is_unmutated(s: &ClaimSlotState) -> bool {
-        let mut_flag = s.dispatched || s.worker_admitted || s.pod_deleted || s.pods_swept;
+        let mut_flag = s.dispatched
+            || s.in_flight_ambiguous
+            || s.worker_admitted
+            || s.pod_deleted
+            || s.pods_swept;
         !mut_flag && !s.teardown_confirmed && s.uncertain_until.is_none()
     }
 
@@ -108,16 +113,39 @@ impl CreateRollbackClaimSlot {
         self.inner().dispatched = false;
     }
 
+    pub fn has_uncertain_dispatch(&self) -> bool {
+        let s = *self.inner();
+        s.uncertain_until.is_some() || s.in_flight_ambiguous
+    }
+
+    pub fn has_in_flight_ambiguous_dispatch(&self) -> bool {
+        self.inner().in_flight_ambiguous
+    }
+
     pub fn mark_uncertain_dispatch(&self, window: std::time::Duration) {
         let (dl, mut s) = (std::time::Instant::now() + window, self.inner());
         (s.dispatched, s.uncertain_until) =
             (false, Some(s.uncertain_until.map_or(dl, |d| d.max(dl))));
     }
 
+    pub fn mark_in_flight_uncertain_dispatch(&self, window: std::time::Duration) {
+        let (dl, mut s) = (std::time::Instant::now() + window, self.inner());
+        s.dispatched = false;
+        s.in_flight_ambiguous = true;
+        s.uncertain_until = Some(s.uncertain_until.map_or(dl, |d| d.max(dl)));
+    }
+
     pub fn clear_expired_uncertain_dispatch(&self) {
         let (now, mut s) = (std::time::Instant::now(), self.inner());
-        if s.uncertain_until.is_some_and(|d| now >= d) {
+        if !s.in_flight_ambiguous && s.uncertain_until.is_some_and(|d| now >= d) {
             (s.uncertain_until, s.dispatched) = (None, false);
+        }
+    }
+
+    pub fn clear_fence_serialized_uncertain_dispatch(&self) {
+        let (now, mut s) = (std::time::Instant::now(), self.inner());
+        if s.uncertain_until.is_none_or(|d| now >= d) {
+            (s.uncertain_until, s.in_flight_ambiguous, s.dispatched) = (None, false, false);
         }
     }
 
@@ -134,7 +162,8 @@ impl CreateRollbackClaimSlot {
 
     pub fn mark_worker_delete_admitted(&self) {
         let mut s = self.inner();
-        (s.worker_admitted, s.uncertain_until, s.dispatched) = (true, None, false);
+        (s.worker_admitted, s.uncertain_until) = (true, None);
+        (s.in_flight_ambiguous, s.dispatched) = (false, false);
     }
 
     pub fn mark_pod_deleted(&self) {
@@ -158,12 +187,17 @@ impl CreateRollbackClaimSlot {
 
     pub fn mark_teardown_confirmed(&self) {
         let mut s = self.inner();
-        (s.teardown_confirmed, s.uncertain_until, s.dispatched) = (true, None, false);
+        (s.teardown_confirmed, s.uncertain_until) = (true, None);
+        (s.in_flight_ambiguous, s.dispatched) = (false, false);
     }
 
     pub fn blocks_claim_release(&self) -> bool {
         let s = *self.inner();
-        s.worker_admitted || s.uncertain_until.is_some() || s.pod_deleted || s.teardown_confirmed
+        s.worker_admitted
+            || s.uncertain_until.is_some()
+            || s.in_flight_ambiguous
+            || s.pod_deleted
+            || s.teardown_confirmed
     }
 
     pub fn candidates(&self) -> impl Iterator<Item = CreateRollbackDeleteClaim> {
@@ -184,8 +218,9 @@ impl CreateRollbackClaimSlot {
     pub fn clear(&self) {
         let mut s = self.inner();
         (s.confirmed, s.tentative) = (None, None);
-        (s.dispatched, s.uncertain_until, s.worker_admitted) = (false, None, false);
-        (s.pod_deleted, s.pods_swept, s.teardown_confirmed) = (false, false, false);
+        (s.dispatched, s.uncertain_until, s.in_flight_ambiguous) = (false, None, false);
+        (s.worker_admitted, s.pod_deleted) = (false, false);
+        (s.pods_swept, s.teardown_confirmed) = (false, false);
     }
 }
 
