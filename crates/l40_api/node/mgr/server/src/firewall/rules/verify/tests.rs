@@ -106,9 +106,12 @@ fn no_such_table() -> io::Result<Output> {
 #[test]
 fn every_semantic_drift_is_a_mismatch() {
     let judged = |stdout: &[u8]| {
-        observed(&revision(), listed(stdout), || {
-            panic!("listed the tables after the table listed")
-        })
+        observed(
+            &revision(),
+            listed(stdout),
+            || panic!("listed the tables after the table listed"),
+            || panic!("listed the table again after it listed"),
+        )
     };
     assert_eq!(
         judged(listing().to_string().as_bytes()),
@@ -120,9 +123,12 @@ fn every_semantic_drift_is_a_mismatch() {
     ] {
         let mut tables = tables();
         objects(&mut tables).splice(1.., absent.as_array().unwrap().clone());
-        let verification = observed(&revision(), no_such_table(), || {
-            listed(tables.to_string().as_bytes())
-        });
+        let verification = observed(
+            &revision(),
+            no_such_table(),
+            || listed(tables.to_string().as_bytes()),
+            || panic!("listed an absent table again"),
+        );
         assert!(
             matches!(verification, Verification::Mismatch(_)),
             "{tables}: {verification:?}"
@@ -227,7 +233,12 @@ fn unreadable_or_unsupported_listings_are_inconclusive() {
     ];
     for (case, tables) in tables_cases {
         // The first failure's detail, not the fallback's, is reported.
-        let verification = observed(&revision(), failed(1, "Error: Interrupted"), || tables);
+        let verification = observed(
+            &revision(),
+            failed(1, "Error: Interrupted"),
+            || tables,
+            || panic!("listed the table again without the tables listing it"),
+        );
         assert!(
             matches!(&verification, Verification::Inconclusive(why) if why.contains("Interrupted")),
             "{case}: {verification:?}"
@@ -235,7 +246,10 @@ fn unreadable_or_unsupported_listings_are_inconclusive() {
     }
 
     let cases = [
-        ("table added after its failed listing", no_such_table()),
+        (
+            "table added and removed around the tables listing",
+            no_such_table(),
+        ),
         (
             "command failure",
             Err(io::Error::from(io::ErrorKind::NotFound)),
@@ -272,10 +286,24 @@ fn unreadable_or_unsupported_listings_are_inconclusive() {
         ),
     ];
     for (case, listed) in cases {
-        let verification = observed(&revision(), listed, present);
+        let verification = observed(&revision(), listed, present, no_such_table);
         assert!(
             matches!(verification, Verification::Inconclusive(_)),
             "{case}: {verification:?}"
         );
     }
+}
+
+// Catches a verifier that reports a table created between its failed listing
+// and the tables listing as unreadable instead of listing it again.
+#[test]
+fn table_added_after_its_failed_listing_is_listed_again() {
+    let (table, tables) = (listing().to_string(), tables().to_string());
+    let verification = observed(
+        &revision(),
+        no_such_table(),
+        || listed(tables.as_bytes()),
+        || listed(table.as_bytes()),
+    );
+    assert_eq!(verification, Verification::Match);
 }

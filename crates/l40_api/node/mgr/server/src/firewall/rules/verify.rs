@@ -33,27 +33,32 @@ pub(crate) fn verify_with(
     nft: &Nft<'_>,
 ) -> Verification {
     let list = |args: &[&str]| nft(netns, args, &[], crate::host_command::PROBE_BUDGET);
+    let table = || list(&["-j", "list", "table", FAMILY, TABLE]);
     observed(
         revision,
-        list(&["-j", "list", "table", FAMILY, TABLE]),
+        table(),
         || list(&["-j", "list", "tables", FAMILY]),
+        table,
     )
 }
 
 /// Lists the family's tables only when the owned table can't be listed, so an
 /// absent table is told apart from a failed command without reading nft's
-/// errors, and a present table costs one nft run.
+/// errors, and a present table costs one nft run. A table the fallback lists
+/// is listed `again` once, so one created between the two runs is still read.
 fn observed(
     revision: &FirewallRuleRevision,
     table: io::Result<Output>,
     tables: impl FnOnce() -> io::Result<Output>,
+    again: impl FnOnce() -> io::Result<Output>,
 ) -> Verification {
     let checked = stdout(table)
-        .map_err(|failed| {
+        .or_else(|failed| {
             match stdout(tables()).and_then(|tables| owned_table_listed(&tables)) {
-                Ok(false) => mismatch(format!("no table {FAMILY} {TABLE}")),
-                // Listed, or unreadable too: only the first failure says why.
-                Ok(true) | Err(_) => failed,
+                Ok(false) => Err(mismatch(format!("no table {FAMILY} {TABLE}"))),
+                // Only the first failure says why the table can't be read.
+                Ok(true) => stdout(again()).map_err(|_| failed),
+                Err(_) => Err(failed),
             }
         })
         .and_then(|table| check(revision, &table));

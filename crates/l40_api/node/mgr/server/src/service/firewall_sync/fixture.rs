@@ -52,9 +52,9 @@
 //!
 //! A start waits at most `wait` (30 s in production) in all for an acceptance
 //! and the pass. Its own apply has no deadline: it reads the slot first, under
-//! up to two 5 s nft budgets, so a slot that already matches costs only that
+//! up to three 5 s nft budgets, so a slot that already matches costs only that
 //! readback; otherwise the install runs under nft's 120 s budget and another
-//! readback, so a start can take about 170 s before its launch, plus untimed
+//! readback, so a start can take about 180 s before its launch, plus untimed
 //! slot-store and scheduling waits.
 //! That is longer than node-manager's 120 s request limit, which the launch's
 //! earlier preparation also spends, and a caller's shorter deadline wins. A

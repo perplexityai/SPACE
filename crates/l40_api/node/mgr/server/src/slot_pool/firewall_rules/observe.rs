@@ -2,8 +2,8 @@
 //! assignment, writing nothing to nft. The census covers the slots the pool
 //! knows: the host's netns directory also holds namespaces node-manager
 //! doesn't own, such as CNI's, so an entry no slot names plays no part.
-//! A sweep starts no read past [`SWEEP_BUDGET`], and one read can take two nft
-//! probes, so it ends within about 70 s of its start; a slot left then is
+//! A sweep starts no read past [`SWEEP_BUDGET`], and one read can take three
+//! nft probes, so it ends within about 75 s of its start; a slot left then is
 //! unread.
 //! Each reading is revalidated after the last one while its namespace is still
 //! pinned, since a released namespace's inode is soon reused. A sweep so holds
