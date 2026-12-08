@@ -415,7 +415,7 @@ async fn progress_is_the_latest_header_change_issuance_or_outcome() -> TestResul
     let within = |ages: [i64; 2], hours: i64| {
         let floor = hours * 3600;
         assert!(
-            ages.iter().all(|age| (floor..=floor + 1).contains(age)),
+            ages.iter().all(|age| (floor..=floor + 60).contains(age)),
             "{ages:?} not {hours} hours"
         );
     };

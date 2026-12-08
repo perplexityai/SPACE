@@ -1631,8 +1631,8 @@ is confirmed.
 ## Firewall rules rollout progress
 
 While `SPACE_FIREWALL_RULES_CONTROLLER_ENABLED` is on, the cluster
-controller's elected leader reads the unfinished firewall rules rollout before
-every rollout tick and emits:
+controller's elected leader reads the unfinished firewall rules rollout every
+rollout tick period, apart from the ticks, and emits:
 
 | Metric | Tags | Value |
 | --- | --- | --- |
@@ -1643,7 +1643,8 @@ The age is on the database clock. A lease, a wait, a charged attempt or an
 answered round isn't progress until the item it belongs to is done or failed.
 With no unfinished rollout every series reports 0. A failed read logs
 `reading the firewall rules rollout's progress failed` at `warn` and emits
-nothing, and so does a tick that never returns. No rollout or node is a tag.
+nothing, and a read that never returns stops the reports; a tick that never
+returns doesn't. No rollout or node is a tag.
 As with the censuses above, combine replicas with `max`; under cumulative
 OTLP export a former leader's last value can linger. A target whose node is
 offline is listed with the `node_offline` blocker

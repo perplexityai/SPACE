@@ -16,8 +16,9 @@
 //! pauses or aborts. A node that never comes back holds its slot until the
 //! rollout is aborted: its check is never leased, so never failed. Its item
 //! lists the `node_offline` blocker, and the rollout's progress age, reported
-//! before every tick ([`report`]), keeps growing. One whose `nodes` row is
-//! deleted before it's issued no longer holds completion.
+//! every tick period apart from the ticks ([`report`]), keeps growing. One
+//! whose `nodes` row is deleted before it's issued no longer holds
+//! completion.
 //!
 //! The gate: while any item is failed, rolling leases only due checks
 //! ([`lease_checks`]), and once a check fails, the tick releases the first
@@ -483,30 +484,40 @@ pub(crate) async fn run(config: Option<Config>, pool: PgPool, shutdown: Cancella
         shutdown.cancelled().await;
         return;
     };
-    let mut interval = tokio::time::interval(config.tick.max(MIN_TICK));
+    let period = config.tick.max(MIN_TICK);
+    let (pool, config) = (&pool, &config);
+    // Apart, so a slow read can't hold a tick back, nor a slow tick a report.
+    tokio::join!(
+        every(period, &shutdown, || report(pool)),
+        // A dropped tick's transaction rolls back, and its remaining leases
+        // lapse.
+        every(period, &shutdown, move || async move {
+            if let Err(error) = tick(pool, config).await {
+                tracing::warn!(%error, "a firewall rules rollout tick failed; retrying next tick");
+            }
+        }),
+    );
+}
+
+/// Run `step` every `period`, one at a time, until `shutdown`, which drops
+/// one in progress. The first runs at once.
+async fn every<F: Future<Output = ()>>(
+    period: Duration,
+    shutdown: &CancellationToken,
+    mut step: impl FnMut() -> F,
+) {
+    let mut interval = tokio::time::interval(period);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
-        // Shutdown first: the first tick is immediate.
         tokio::select! {
             biased;
             () = shutdown.cancelled() => return,
             _ = interval.tick() => {}
         }
-        // The rollout as the last tick left it.
         tokio::select! {
             biased;
             () = shutdown.cancelled() => return,
-            () = report(&pool) => {}
-        }
-        // Raced against shutdown: a dropped transaction rolls back, and the
-        // tick's remaining leases lapse.
-        let outcome = tokio::select! {
-            biased;
-            () = shutdown.cancelled() => return,
-            outcome = tick(&pool, &config) => outcome,
-        };
-        if let Err(error) = outcome {
-            tracing::warn!(%error, "a firewall rules rollout tick failed; retrying next tick");
+            () = step() => {}
         }
     }
 }

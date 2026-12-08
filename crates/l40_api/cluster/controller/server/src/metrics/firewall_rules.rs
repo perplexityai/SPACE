@@ -1,5 +1,5 @@
 //! The firewall rules rollout, reported by the elected controller's rollout
-//! loop before every tick while it runs.
+//! loop every tick period, apart from its ticks, while it runs.
 //!
 //! * `firewall_rules.rollout.items` (gauge): the unfinished rollout's items.
 //!   Tag: `phase` (`unissued`, `awaiting_proof`, `in_flight`, `done` or
@@ -13,7 +13,8 @@
 //!   phase change leaves no stale series. In canary it also grows while a
 //!   done canary awaits promotion.
 //!
-//! A failed read reports nothing, and so does a tick that never returns.
+//! A failed read reports nothing, and a read that never returns stops the
+//! reports; a tick that never returns doesn't.
 
 use pplx_space_metrics_emit::{gauge, tag};
 

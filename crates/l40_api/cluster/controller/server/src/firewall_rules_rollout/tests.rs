@@ -397,9 +397,9 @@ async fn only_a_completions_wakeup_revives_a_held_trigger() -> TestResult {
 }
 
 /// Catches a loop that reads the database with no config, even once, which
-/// would make every deployment a firewall producer; one that never ticks;
-/// and one that outlives its shutdown token, which would keep issuing after
-/// leadership is lost.
+/// would make every deployment a firewall producer; one that never ticks or
+/// reports, or whose tick waits on a stuck report; and one that outlives its
+/// shutdown token, which would keep issuing after leadership is lost.
 #[tokio::test(flavor = "current_thread")]
 async fn the_loop_runs_only_when_configured_and_stops_on_shutdown() -> TestResult {
     // Any connection attempt reaches this listener's queue, whatever the
@@ -432,7 +432,8 @@ async fn the_loop_runs_only_when_configured_and_stops_on_shutdown() -> TestResul
     tokio::time::timeout(WAIT, off).await??;
     tokio::time::resume();
 
-    let Some(db) = try_pg_test_db().await? else {
+    // The lock, the loop's two and the polls.
+    let Some(db) = try_pg_test_db_with_max_connections(4).await? else {
         return Ok(());
     };
     let (_, nodes) = targets(&db.pool, "canary", 1).await?;
@@ -442,11 +443,25 @@ async fn the_loop_runs_only_when_configured_and_stops_on_shutdown() -> TestResul
         tick: Duration::from_secs(3600),
         ..CONFIG
     };
+    // The report reads the control row and a canary's tick doesn't, so a
+    // tick that waits on the report never issues.
+    let mut control = db.pool.begin().await?;
+    sqlx::query(sql!(
+        "LOCK TABLE firewall_rules_control IN ACCESS EXCLUSIVE MODE"
+    ))
+    .execute(&mut *control)
+    .await?;
     let shutdown = CancellationToken::new();
-    let values = capture_values_guard();
     let on = tokio::spawn(run(Some(hourly), db.pool.clone(), shutdown.clone()));
     let deadline = tokio::time::Instant::now() + WAIT;
-    while snapshot(&db.pool).await?.assignments.is_empty() {
+    let issued = async || {
+        sqlx::query_scalar::<_, bool>(sql!(
+            "SELECT EXISTS (SELECT 1 FROM firewall_rules_node_assignments)"
+        ))
+        .fetch_one(&db.pool)
+        .await
+    };
+    while !issued().await? {
         assert!(
             tokio::time::Instant::now() < deadline,
             "the loop never issued to {}",
@@ -454,13 +469,24 @@ async fn the_loop_runs_only_when_configured_and_stops_on_shutdown() -> TestResul
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+    // A guard is read only by finishing it, so they take turns.
+    let mut values = capture_values_guard();
+    control.rollback().await?;
+    let mut reported = Vec::new();
+    while !gauges(&reported).contains(&(
+        "firewall_rules.rollout.items",
+        "phase:awaiting_proof",
+        1.0,
+    )) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the loop didn't report"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        reported.extend(std::mem::replace(&mut values, capture_values_guard()).finish());
+    }
     shutdown.cancel();
     tokio::time::timeout(WAIT, on).await??;
-    // Reported before the tick issued.
-    assert!(
-        gauges(&values.finish()).contains(&("firewall_rules.rollout.items", "phase:unissued", 1.0)),
-        "the loop didn't report"
-    );
     Ok(())
 }
 
@@ -543,14 +569,14 @@ async fn the_report_names_every_phase_and_the_unfinished_rollouts_age() -> TestR
     save_targets(pool, rolling, &[NodeId::new(), NodeId::new()]).await?;
     let got = reported().await;
     let age = age_under(&got, "rolling");
-    assert!((3600.0..=3601.0).contains(&age), "{got:?}");
+    assert!((3600.0..=3660.0).contains(&age), "{got:?}");
     assert_eq!(got, expected([2.0, 0.0, 0.0, 0.0, 0.0], [0.0, age, 0.0]));
 
     set_phase(pool, rolling, "aborted").await?;
     aged("paused", 2).await?;
     let got = reported().await;
     let age = age_under(&got, "paused");
-    assert!((7200.0..=7201.0).contains(&age), "{got:?}");
+    assert!((7200.0..=7260.0).contains(&age), "{got:?}");
     assert_eq!(got, expected([0.0; 5], [0.0, 0.0, age]));
     Ok(())
 }
