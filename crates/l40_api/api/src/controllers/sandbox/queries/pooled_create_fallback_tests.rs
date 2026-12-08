@@ -282,10 +282,11 @@ async fn create_admission_memory_skips_db_when_memory_cap_inactive() {
     );
     let template = TemplateName::parse("default").unwrap();
 
-    for (requested_memory_mib, restoring, expected) in [
-        (None, false, None),
-        (Some(2048), false, Some(2048)),
-        (None, true, None),
+    for (requested_memory_mib, restoring, admitted_pool_slot_id, expected) in [
+        (None, false, None, None),
+        (None, false, Some(Uuid::now_v7()), None),
+        (Some(2048), false, None, Some(2048)),
+        (None, true, None, None),
     ] {
         let requested = SandboxResources {
             vcpu: None,
@@ -302,10 +303,16 @@ async fn create_admission_memory_skips_db_when_memory_cap_inactive() {
             requested,
             restoring,
         };
-        let (memory_mib, prefetched) =
-            resolve_create_admission_memory(&unreachable_db, input, false, false, false)
-                .await
-                .expect("count-only create must not query the database");
+        let (memory_mib, prefetched) = resolve_create_admission_memory(
+            &unreachable_db,
+            input,
+            false,
+            false,
+            false,
+            admitted_pool_slot_id,
+        )
+        .await
+        .expect("count-only create must not query the database");
         assert_eq!(memory_mib, expected);
         assert!(prefetched.is_none());
     }

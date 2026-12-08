@@ -5655,3 +5655,34 @@ async fn store_max_enabled_memory_mib_respects_enabled_and_encryptable() -> Test
     );
     Ok(())
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn store_slot_memory_mib_reads_disabled_config_and_returns_none_when_missing() -> TestResult {
+    let fixture = postgres_fixture().await?;
+    let template = TemplateName::parse("seed")?;
+    let (template_release_id, config_id, content_hash) =
+        seed_pool_config(&fixture.pool, 0x7c).await?;
+    let vcpu = VcpuCount::try_from_u32(2)?;
+    let memory = MemorySize::mib(4096)?;
+    let slot = fixture
+        .store
+        .insert_warming_slot(new_slot(
+            config_id,
+            template_release_id,
+            &template,
+            content_hash,
+            vcpu,
+            memory,
+            "slot-mem-disabled-cfg",
+        ))
+        .await?;
+
+    sqlx::query("UPDATE kubernetes_pool_configs SET enabled = FALSE WHERE id = $1")
+        .bind(config_id)
+        .execute(&fixture.pool)
+        .await?;
+
+    assert_eq!(fixture.store.slot_memory_mib(slot.id).await?, Some(4096));
+    assert_eq!(fixture.store.slot_memory_mib(Uuid::now_v7()).await?, None);
+    Ok(())
+}

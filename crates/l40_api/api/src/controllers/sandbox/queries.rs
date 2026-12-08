@@ -806,6 +806,7 @@ async fn resolve_create_admission_memory(
     memory_cap_active: bool,
     placement_requested: bool,
     volume_encryption: bool,
+    admitted_pool_slot_id: Option<Uuid>,
 ) -> Result<(Option<u64>, Option<ResolvedColdCreateShape>), ControllerError> {
     if let Some(mib) = input.requested.memory_mib {
         return Ok((Some(u64::from(mib)), None));
@@ -820,7 +821,7 @@ async fn resolve_create_admission_memory(
             input.boot_mode,
             CreateBootMode::Pool | CreateBootMode::Fallthrough
         );
-    let pool_max_mib = if pool_eligible {
+    let mut pool_max_mib = if pool_eligible {
         WarmPoolStore::new(db.clone())
             .max_enabled_memory_mib(input.template_release_id, volume_encryption)
             .await
@@ -828,6 +829,15 @@ async fn resolve_create_admission_memory(
     } else {
         None
     };
+    if let Some(pool_slot_id) = admitted_pool_slot_id {
+        let admitted_mib = WarmPoolStore::new(db.clone())
+            .slot_memory_mib(pool_slot_id)
+            .await
+            .map_err(|err| {
+                pool_store_error("failed to load admitted warm-pool slot memory", &err)
+            })?;
+        pool_max_mib = max_memory_mib(pool_max_mib, admitted_mib);
+    }
     let prefetched_cold = if input.boot_mode != CreateBootMode::Pool {
         Some(resolve_cold_create_resources(db, input).await?)
     } else {
@@ -1565,6 +1575,7 @@ impl SandboxController {
             memory_cap_active,
             placement_requested,
             volume_encryption,
+            admitted_pool_claim.map(|claim| claim.pool_slot_id),
         )
         .await?;
         // The live cap runs before the create branches between an admitted
