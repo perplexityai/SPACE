@@ -892,13 +892,15 @@ impl SandboxManagerService {
         let effective_memory_mib = requested_memory_mib
             .min(sandbox_config_cap)
             .min(node_memory_policy.guest_memory_max_mib);
+        let cgroup_memory_mib =
+            node_memory_policy.cgroup_memory_mib_for_guest(effective_memory_mib);
         ResolvedSandboxMemoryPolicy {
             requested_memory_mib,
             effective_memory_mib,
-            cgroup_memory_mib: node_memory_policy.cgroup_memory_mib_for_guest(effective_memory_mib),
+            cgroup_memory_mib,
             guest_memory_max_mib: node_memory_policy.guest_memory_max_mib,
             cgroup_memory_max_mib: node_memory_policy.cgroup_memory_mib,
-            memory_headroom_mib: node_memory_policy.headroom_mib,
+            memory_headroom_mib: cgroup_memory_mib.saturating_sub(u64::from(effective_memory_mib)),
         }
     }
 
