@@ -13,6 +13,16 @@ fn capacity_current_does_not_trust_a_cache_behind_the_last_apply() {
 }
 
 #[test]
+fn clamped_capacity_is_published_when_the_node_has_no_advertisement() {
+    // An attempt this process recorded but the Node never showed (a rejected
+    // first patch, or a replaced Node of the same name) is not held.
+    assert_eq!(
+        held_network_slot_capacity(true, None, Some("3"), None),
+        None
+    );
+}
+
+#[test]
 fn capacity_current_detects_missing_advertisement() {
     assert!(!network_slot_capacity_current(None, None, "40"));
 }

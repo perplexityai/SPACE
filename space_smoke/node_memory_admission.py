@@ -18,7 +18,8 @@ Four knobs, each restored by compensation as the scope unwinds:
 - a worker cordon, so a create can only be placed on one named worker.
 
 The first three are each written under their own mutation Lease, and the
-restore is verified.
+restore is verified. A Lease is released only once every knob is back, so a
+failed restore leaves the Leases held rather than handing the cluster on.
 
 Every observable is public state: the create response and how long it took,
 the sandbox namespace's pods (sampled while the create runs, so a pod's
@@ -105,7 +106,11 @@ class NodeMemoryAdmissionAssertions:
             ("node-ctl", self._control.acquire_node_ctl_mutation),
             ("public API", self._control.acquire_public_api_mutation),
         ):
-            self._held.append(self._scope.defer(f"release the {name} mutation lease", acquire(), critical=True))
+            self._held.append(
+                self._scope.defer(
+                    f"release the {name} mutation lease", self._release_once_restored(name, acquire()), critical=True
+                )
+            )
 
         command = self._control.node_manager_command()
         clamp = self._control.network_slots_memory_clamp_env()
@@ -144,8 +149,29 @@ class NodeMemoryAdmissionAssertions:
         )
 
     def _arm(self, name: str, restore: Callable[[], None], restored: Callable[[], bool]) -> None:
-        compensation = self._scope.defer(f"restore the standing {name}", restore, critical=True)
+        def restore_verified() -> None:
+            restore()
+            if not restored():
+                raise RuntimeError(f"the standing {name} did not come back")
+
+        compensation = self._scope.defer(f"restore the standing {name}", restore_verified, critical=True)
         self._restores.append((name, restore, restored, compensation))
+
+    def _release_once_restored(self, lease: str, release: Callable[[], None]) -> Callable[[], None]:
+        """`release`, refused while any knob's restore is still armed.
+
+        A Lease released over a knob that never came back would let the next
+        run take the cluster with a worker still refusing new sandboxes, so
+        the Lease stays held, and the cleanup failure names the knobs.
+        """
+
+        def guarded() -> None:
+            stuck = [name for name, _, _, compensation in self._restores if compensation.armed]
+            if stuck:
+                raise RuntimeError(f"keeping the {lease} mutation lease: restoring {', '.join(stuck)} failed")
+            release()
+
+        return guarded
 
     def restore_standing(self) -> None:
         """Put every knob back, check each took, then release the Leases.
@@ -231,8 +257,10 @@ class NodeMemoryAdmissionAssertions:
         return int(value) if value is not None else 120
 
     def workers(self) -> list[str]:
-        workers = self._control.sandbox_worker_nodes()
-        self._fixture.verify(bool(workers), "the cluster has no sandbox worker")
+        """The schedulable sandbox workers; one already cordoned is left to whoever cordoned it."""
+
+        workers = [node for node in self._control.sandbox_worker_nodes() if not self._control.kube_node_unschedulable(node)]
+        self._fixture.verify(bool(workers), "the cluster has no schedulable sandbox worker")
         return workers
 
     def timed_create(self, label: str) -> TimedCreate:

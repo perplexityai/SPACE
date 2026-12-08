@@ -204,9 +204,11 @@ pub(super) type AppliedNetworkSlotCapacity = std::sync::Arc<tokio::sync::Mutex<O
 /// With the clamp on, node-manager returns no memory-admittable count when it
 /// can't read node memory or its leases, and its allocate path then refuses
 /// new sandboxes. Falling back to `max_slots` would steer pods onto a node
-/// that refuses them, so the capacity already advertised (by this process,
-/// else on the Node) is held until a count arrives. A Node that has never
-/// advertised any still gets `max_slots`.
+/// that refuses them, so while the Node shows an advertisement it is held
+/// (logged as this process's last attempt, else the Node's) until a count
+/// arrives. A Node with no advertisement gets `max_slots`, even when this
+/// process attempted one: that attempt was rejected or the Node was
+/// replaced, and holding would leave it without the resource.
 fn held_network_slot_capacity<'a>(
     memory_clamp: bool,
     memory_admittable_sandboxes: Option<u32>,
@@ -216,6 +218,7 @@ fn held_network_slot_capacity<'a>(
     if !memory_clamp || memory_admittable_sandboxes.is_some() {
         return None;
     }
+    cached?;
     applied.or(cached)
 }
 
