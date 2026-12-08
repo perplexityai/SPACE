@@ -83,17 +83,18 @@ pub(super) async fn set_timeout(
     if tracked.state_input.terminal_state().is_some() {
         return Err(PublicApiError::failed_precondition("sandbox is terminal"));
     }
-    if public.idle_timeout.is_none() || public.idle_action.is_none() {
-        return Err(PublicApiError::failed_precondition(
-            "sandbox must have a single access-idle delete or suspend rule",
-        ));
-    }
     // The update moves only the access-idle delays and keeps the wake sources
     // and condition settings, so any policy with just those stages is kept.
+    // Eligibility is checked on the same snapshot the controller takes as its
+    // write precondition, not on the separate public read above.
     let current_policy = sandbox.auto_lifecycle.clone().normalized();
-    if crate::e2b::lifecycle_config_from_policy(&current_policy).is_none() {
+    let supported =
+        crate::e2b::lifecycle_config_from_policy(&current_policy).is_some_and(|config| {
+            current_policy.stages.len() == 1 + usize::from(config.delete_after_secs.is_some())
+        });
+    if !supported {
         return Err(PublicApiError::failed_precondition(
-            "unsupported idle timeout policy",
+            "sandbox must have a single access-idle delete or suspend rule",
         ));
     }
     let observed_at = OffsetDateTime::now_utc();
