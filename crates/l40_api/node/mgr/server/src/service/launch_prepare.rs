@@ -463,6 +463,12 @@ impl NodeManagerService {
                     .enforce_launch_adoption(&client, req.snapshot_restore)
                     .await?;
             }
+            self.record_launched_vcpus(
+                sandbox_id,
+                req.vcpu_count
+                    .unwrap_or_else(|| self.default_sandbox_vcpus()),
+            )
+            .await;
             return Ok(Response::new(LaunchSandboxResponse {
                 pid: pid.get().get(),
                 api_socket_path: control_socket.display().to_string(),
