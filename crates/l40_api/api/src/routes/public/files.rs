@@ -249,7 +249,11 @@ pub async fn write_file(
         [path.as_str()],
         user.as_ref(),
         |key| attempt(key.clone()),
-        |request| mkdir_parent(&state, &state.pool, &sandbox, request),
+        // A mkdir follows a write send, which may have started the wake.
+        |request| async move {
+            let sandbox = sandbox_for_send(&state_ref.pool, sandbox_ref, true).await?;
+            mkdir_parent(state_ref, &state_ref.pool, &sandbox, request).await
+        },
         sandbox.id,
     )
     .await
@@ -263,7 +267,7 @@ pub async fn write_file(
 /// the access path, which charges an implicit wake when the row it is given
 /// is dormant. The first send uses the row the request was authorized with.
 /// A later send (a resend after a restart-handoff refusal, or a `parents`
-/// write's second attempt) reads the row again: the request's row still
+/// write's mkdir and second attempt) reads the row again: the request's row still
 /// shows the lifecycle from before the first send, so it would charge again
 /// for a wake that send already started. The current row is charged only
 /// when no earlier send started the wake.
@@ -314,13 +318,26 @@ pub async fn write_file_batch(
         &fingerprint,
     )
     .await?;
+    // As for a single write, a send after the first reads the row again, so
+    // a wake an earlier send started is not charged twice.
+    let sent = AtomicBool::new(false);
+    let (state_ref, sandbox_ref, sent_ref) = (&state, &sandbox, &sent);
     let attempt = |entries: Vec<SpacedWriteBatchEntry>, key: &IdempotencyKey| {
-        state.sandbox_controller.spaced_write_batch(
-            &state.pool,
-            &sandbox,
-            SandboxApiMetricIdentity::native("files_write_batch"),
-            pplx_space_native_files::write_batch_request(sandbox.id, entries, key, user.as_ref()),
-        )
+        let request =
+            pplx_space_native_files::write_batch_request(sandbox.id, entries, key, user.as_ref());
+        let sent_before = sent_ref.swap(true, Ordering::Relaxed);
+        async move {
+            let sandbox = sandbox_for_send(&state_ref.pool, sandbox_ref, sent_before).await?;
+            state_ref
+                .sandbox_controller
+                .spaced_write_batch(
+                    &state_ref.pool,
+                    &sandbox,
+                    SandboxApiMetricIdentity::native("files_write_batch"),
+                    request,
+                )
+                .await
+        }
     };
     let response = if parents {
         let paths: Vec<String> = entries.iter().map(|entry| entry.path.clone()).collect();
@@ -329,7 +346,11 @@ pub async fn write_file_batch(
             paths.iter().map(String::as_str),
             user.as_ref(),
             |key| attempt(entries.clone(), key),
-            |request| mkdir_parent(&state, &state.pool, &sandbox, request),
+            // A mkdir follows a write send, which may have started the wake.
+            |request| async move {
+                let sandbox = sandbox_for_send(&state_ref.pool, sandbox_ref, true).await?;
+                mkdir_parent(state_ref, &state_ref.pool, &sandbox, request).await
+            },
             sandbox.id,
         )
         .await

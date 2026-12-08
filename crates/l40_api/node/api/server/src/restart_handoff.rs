@@ -258,13 +258,14 @@ pub(crate) fn mark_unsent_for_successor(status: Status) -> Status {
 /// restart drain refused. The shared stream connection can stay pinned to the
 /// draining predecessor, which keeps refusing it, so for one handoff budget
 /// after a refusal each write dials the socket afresh, as the unary replay
-/// does, to reach whichever process owns it now. The dial is the shared
-/// single-flight one, and any dial it made within [`SHARED_DIAL_TTL`] is
-/// reused even if a later refusal came in after it, so every write on this
-/// node-api dials at most about twice per second however often the
-/// predecessor refuses. A reused dial that still reaches the predecessor
-/// is only refused again before dispatch, and its caller resends. A dial
-/// that fails sent nothing, so it returns marked for the successor.
+/// does, to reach whichever process owns it now. Writes share one
+/// single-flight dialer of their own, and any dial it made within
+/// [`SHARED_DIAL_TTL`] is reused even if a later refusal came in after it,
+/// so every write on this node-api dials at most about twice per second
+/// however often the predecessor refuses. A reused dial that still reaches
+/// the predecessor is only refused again before dispatch, and its caller
+/// resends. A dial that fails sent nothing, so it returns marked for the
+/// successor.
 pub(crate) async fn sbx_streams_for_write(
     clients: &BackendClients,
 ) -> Result<SandboxManagerGrpcClient, Status> {
@@ -279,7 +280,13 @@ pub(crate) async fn sbx_streams_for_write(
     if let Some(successor) = clients.sbx_successor_for_tests() {
         return Ok(successor);
     }
-    let (_, result) = production_dialer(SbxConnection::Streams)
+    // Its own dialer: the stream replays' dialer also serves read probes,
+    // which need a dial newer than their failure and would otherwise hold
+    // up writes that could reuse a young one.
+    static WRITES: std::sync::OnceLock<RestartHandoffDialer<SandboxManagerGrpcClient>> =
+        std::sync::OnceLock::new();
+    let (_, result) = WRITES
+        .get_or_init(|| RestartHandoffDialer::new(SHARED_DIAL_TTL))
         .fresh_client(0, None, &dial_fresh)
         .await;
     result.map_err(mark_restart_retry_on_successor)
