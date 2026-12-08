@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any
 
 import space_smoke as smoke
-from space_smoke.guest.continuity_probe import compare, summarize
+from space_smoke.guest.continuity_probe import compare, incomparable, summarize
 from space_smoke.runtime import InconclusiveSmoke, ScenarioTimedOut, SmokeConfigurationError
 
 ENVIRONMENT = (
@@ -102,6 +102,8 @@ def _settings() -> Settings:
             baseline = json.loads(Path(path).read_text(encoding="utf-8"))
         except (OSError, ValueError) as error:
             raise SmokeConfigurationError(f"cannot read the baseline {path}: {error}") from error
+        if why := incomparable(baseline):
+            raise SmokeConfigurationError(f"the baseline {path} is not a continuity result: {why}")
     stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
     output = os.environ.get("SPACE_SMOKE_CONTINUITY_OUTPUT") or str(
         Path(tempfile.gettempdir()) / "space-smoke-continuity" / f"{stamp}-{uuid.uuid4().hex[:8]}.json"
@@ -230,9 +232,12 @@ def _guest_clock(test: smoke.Ecw) -> dict[str, float]:
 def _await_result(test: smoke.Ecw, run_dir: str, pid: int, duration: int) -> None:
     """Poll the probe's status until it writes its result; print its progress."""
 
+    # The probe writes its result just before it exits, so a gone probe is
+    # checked for a result again.
     poll = (
         f"cd {run_dir} && if [ -e result.json ]; then echo done; "
         f"elif kill -0 {pid} 2>/dev/null; then cat status.json 2>/dev/null || echo '{{}}'; "
+        "elif [ -e result.json ]; then echo done; "
         "else echo gone; tail -c 2000 probe.log; fi"
     )
     deadline = time.monotonic() + duration + _RESULT_GRACE_SECONDS

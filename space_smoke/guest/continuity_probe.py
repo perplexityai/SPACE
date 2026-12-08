@@ -2,7 +2,7 @@
 
 One standard-library file (Python 3.8 or newer) plays both ends, so the wire
 format has one definition. `peer` runs wherever the peer address lives and
-serves any number of probes; `run` runs in the guest; `check` is a one-shot
+serves up to `PEER_SESSIONS` runs at once; `run` runs in the guest; `check` is a one-shot
 reachability test; `compare` judges a saved result against a saved baseline.
 The operator guide is the "Traffic continuity probe" section of
 `space_smoke/scenarios/README.md`.
@@ -15,7 +15,9 @@ failure was seen needs no clock sync:
   connection carries one `RECORD` every `TCP_INTERVAL`; the peer echoes the
   bytes and notes, by sequence, every wait longer than `gap_ms`.
 - UDP: numbered `DATAGRAM`s, echoed; the peer notes which numbers it got.
-- `CP1 REPORT session` returns the peer's view as JSON.
+- `CP1 REPORT session` returns the peer's view as JSON. A view that is
+  incomplete says so, and the probe then reports the affected directions as
+  `unknown`.
 
 A lost datagram the peer never got was lost on the way to it (`to_peer`), one
 it got was lost on the way back (`from_peer`). A stall the peer also waited
@@ -36,7 +38,8 @@ import struct
 import sys
 import time
 from array import array
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
+from itertools import islice
 from typing import Any
 
 MAGIC = 0x4350
@@ -50,7 +53,9 @@ RECONNECT_SECONDS = 1.0
 # A black-holed connection never errors; give it up and measure a new one.
 ABANDON_MIN_SECONDS = 10.0
 DRAIN_SECONDS = 2.0
-REPORT_SECONDS = 5.0
+# For the whole peer report, which the probe reads into memory.
+REPORT_SECONDS = 20.0
+REPORT_LIMIT_BYTES = 32 << 20
 # A loop this late sending is the probe's own stall, not the network's.
 LATE_SECONDS = 0.01
 # A paused peer backs records up; past this the probe stops queueing more.
@@ -62,7 +67,17 @@ MAX_SEQUENCE = 4_000_000
 PEER_SESSIONS = 64
 PEER_STREAMS = 4096
 PEER_SESSION_IDLE_SECONDS = 4 * 3600
+# Below the usual 1024 open files, so the peer never runs out of descriptors.
+PEER_CONNECTIONS = 1000
+# A connection that has not said HELLO, or not read its REPORT, by then is closed.
+PEER_IDLE_SECONDS = 30.0
+PEER_SWEEP_SECONDS = 1.0
+# Evicted sessions remembered, so a run whose view was dropped is told so.
+PEER_EVICTED = 4096
 LISTED = 200
+# What the peer keeps of a run: gaps per connection and missing UDP ranges.
+PEER_KEPT = 10 * LISTED
+COMPARED = ("peer", "connections", "udp_rate", "stall_seconds")
 TIMELINE_COLUMNS = (
     "at", "tcp_echoed", "tcp_errors", "tcp_stalled", "udp_sent", "udp_lost",
     "udp_duplicates", "udp_reordered", "max_rtt_ms", "probe_late_ms",
@@ -75,16 +90,19 @@ def iso(wall: float) -> str:
     return f"{time.strftime('%Y-%m-%dT%H:%M:%S', time.gmtime(seconds))}.{millis:03d}Z"
 
 
-def ranges(values: Iterable[int]) -> list[list[int]]:
+def ranges(values: Iterable[int]) -> Iterator[list[int]]:
     """Sorted integers as inclusive [first, last] runs."""
 
-    runs: list[list[int]] = []
+    run: list[int] | None = None
     for value in values:
-        if runs and value == runs[-1][1] + 1:
-            runs[-1][1] = value
-        else:
-            runs.append([value, value])
-    return runs
+        if run is not None and value == run[1] + 1:
+            run[1] = value
+            continue
+        if run is not None:
+            yield run
+        run = [value, value]
+    if run is not None:
+        yield run
 
 
 def _errno_name(error: OSError) -> str:
@@ -120,17 +138,34 @@ def stream_stalls(stream: Mapping[str, Any], stopped: float, threshold: float) -
     return stalls
 
 
-def stall_direction(stall: Mapping[str, Any], seen: Mapping[str, Any] | None, window: int, floor: float) -> str:
-    """`to_peer` when the peer waited too near the stalled sequence, `from_peer` when not."""
+def stall_direction(
+    stall: Mapping[str, Any], seen: Mapping[str, Any] | None, window: int, floor: float, *, sent: int | None = None
+) -> str:
+    """`to_peer` when the peer waited too near the stalled sequence, `from_peer` when not.
+
+    `sent` is how many records the probe sent on the connection.
+    """
 
     if seen is None:
         return "unknown"
     after = int(stall["after_seq"])
-    if any(after <= gap[0] <= after + window for gap in seen.get("gaps", ())):
+    gaps = seen.get("gaps", ())
+    if any(after <= gap[0] <= after + window for gap in gaps):
         return "to_peer"
-    if not stall["resumed"] and seen.get("end") == "open":
+    # Every connection ends in the probe's drain, so the wait a connection is
+    # in, or ended in, counts only when records the probe sent never reached
+    # the peer.
+    short = sent is None or int(seen["last_seq"]) < sent - 1
+    if not stall["resumed"] and seen.get("end") == "open" and short:
         if int(seen["last_seq"]) <= after + window and float(seen["idle_seconds"]) > floor:
             return "to_peer"
+    final = seen.get("final_wait")
+    if not stall["resumed"] and final is not None and sent is not None:
+        if after <= int(final[0]) <= after + window and int(final[0]) < sent - 1:
+            return "to_peer"
+    # The peer kept the earliest gaps; a later one it dropped may be this stall's.
+    if seen.get("gaps_truncated") and (not gaps or after > gaps[-1][0]):
+        return "unknown"
     return "from_peer"
 
 
@@ -156,17 +191,21 @@ def udp_analysis(
             rtts.append((at, at - sent[seq]))
         counts[seq] = min(255, counts[seq] + 1)
     missing: set[int] = set()
-    peer_highest = -1
+    peer_highest = peer_through = -1
     if peer is not None:
         udp = peer.get("udp", {})
         peer_highest = int(udp.get("highest", -1))
+        # `missing` lists every number the peer lacks up to `missing_through`.
+        peer_through = int(udp.get("missing_through", peer_highest))
         for first, last in udp.get("missing", ()):
             missing.update(range(int(first), int(last) + 1))
 
     def direction(seq: int) -> str:
         if peer is None:
             return "unknown"
-        return "to_peer" if seq in missing or seq > peer_highest else "from_peer"
+        if seq > peer_highest or seq in missing:
+            return "to_peer"
+        return "from_peer" if seq <= peer_through else "unknown"
 
     lost = 0
     longest = 0
@@ -198,6 +237,7 @@ def udp_analysis(
         "reordered": len(reordered),
         "loss_ratio": lost / len(sent) if sent else 0.0,
         "lost_ranges": lost_ranges,
+        "lost_range_count": len(lost_ranges),
         "_duplicate_times": duplicates,
         "_reordered_times": reordered,
         "_rtts": rtts,
@@ -214,6 +254,11 @@ def analyze(observed: Mapping[str, Any]) -> dict[str, Any]:
     start_wall = float(observed["start_wall"])
     stopped = float(observed["stopped"])
     peer = observed.get("peer")
+    peer_error = observed.get("peer_error")
+    peer_cpu = None if peer is None else peer.get("process_cpu_seconds")
+    if peer is not None and peer.get("evicted"):
+        # Its view restarts partway through the run; what it lacks says nothing.
+        peer, peer_error = None, "the peer dropped part of this run's view (too many runs at once)"
     origin = math.floor(start_wall)
     rows = [
         [iso(origin + k)[:-5] + "Z", 0, 0, 0, 0, 0, 0, 0, 0.0, 0.0]
@@ -265,7 +310,7 @@ def analyze(observed: Mapping[str, Any]) -> dict[str, Any]:
                 "t": round(stall["from"], 3), "seconds": round(stall["to"] - stall["from"], 3),
                 "conn": conn, "gen": gen, "after_seq": stall["after_seq"], "resumed": stall["resumed"],
                 "abandoned": not stall["resumed"] and stream.get("end") == "abandoned",
-                "direction": stall_direction(stall, seen, window, floor),
+                "direction": stall_direction(stall, seen, window, floor, sent=stream.get("sent")),
                 "probe_late_ms": round(1000 * max(
                     (s for at, s in late if stall["from"] <= at <= stall["to"]), default=0.0), 3),
             })
@@ -279,6 +324,9 @@ def analyze(observed: Mapping[str, Any]) -> dict[str, Any]:
     for lost in udp["lost_ranges"]:
         for seq in range(lost["first_seq"], lost["last_seq"] + 1):
             row(sent[seq])[5] += 1
+    # Alternating loss makes a range per datagram; the timeline counts them all.
+    udp["lost_ranges"] = udp["lost_ranges"][:LISTED]
+    for lost in udp["lost_ranges"]:
         lost["from"], lost["to"] = iso(start_wall + lost["from"]), iso(start_wall + lost["to"])
     for at in udp.pop("_duplicate_times"):
         row(at)[6] += 1
@@ -319,8 +367,7 @@ def analyze(observed: Mapping[str, Any]) -> dict[str, Any]:
         },
         "udp": udp,
         "probe_late_max_ms": round(1000 * max((s for _, s in late), default=0.0), 3),
-        "peer": {"available": peer is not None, "error": observed.get("peer_error"),
-                 "process_cpu_seconds": None if peer is None else peer.get("process_cpu_seconds")},
+        "peer": {"available": peer is not None, "error": peer_error, "process_cpu_seconds": peer_cpu},
         "overhead": overhead(observed.get("counters", {}), stopped),
         "timeline": {"columns": list(TIMELINE_COLUMNS), "rows": rows},
         "problems": problems,
@@ -337,6 +384,19 @@ def overhead(counters: Mapping[str, float], seconds: float) -> dict[str, float]:
     return {"cpu_seconds": round(cpu, 3), "cpu_percent": round(100 * cpu / seconds, 3), **per}
 
 
+def incomparable(report: Any) -> str | None:
+    """Why `report` cannot be judged against or used as a baseline, or None."""
+
+    if not isinstance(report, Mapping):
+        return "it is not a JSON object"
+    config, udp = report.get("config"), report.get("udp")
+    if not isinstance(config, Mapping) or any(key not in config for key in COMPARED):
+        return f"its config lacks one of {', '.join(COMPARED)}"
+    if not isinstance(udp, Mapping) or not all(isinstance(udp.get(key), int) for key in ("sent", "lost")):
+        return "its udp lacks integer sent and lost counts"
+    return None
+
+
 def compare(run: Mapping[str, Any], baseline: Mapping[str, Any], *, tolerance: int = 0) -> list[str]:
     """Why `run` is worse than `baseline` or not comparable with it.
 
@@ -345,14 +405,17 @@ def compare(run: Mapping[str, Any], baseline: Mapping[str, Any], *, tolerance: i
     """
 
     findings: list[str] = []
-    for key in ("peer", "connections", "udp_rate", "stall_seconds"):
+    for key in COMPARED:
         if run["config"][key] != baseline["config"][key]:
             findings.append(f"{key} {run['config'][key]} differs from the baseline's {baseline['config'][key]}")
-    allowed = baseline["udp"]["loss_ratio"] * run["udp"]["sent"] + tolerance
-    if run["udp"]["lost"] > allowed:
+    sent, lost = run["udp"]["sent"], run["udp"]["lost"]
+    base_sent, base_lost = baseline["udp"]["sent"], baseline["udp"]["lost"]
+    # In integers: the ratio as a float can round below the count it came from.
+    worse = lost * base_sent > base_lost * sent + tolerance * base_sent if base_sent else lost > tolerance
+    if worse:
         findings.append(
-            f"UDP lost {run['udp']['lost']} of {run['udp']['sent']} ({run['udp']['loss_ratio']:.4%}), "
-            f"above the baseline's {baseline['udp']['loss_ratio']:.4%} plus {tolerance}"
+            f"UDP lost {lost} of {sent} ({lost / sent if sent else 0.0:.4%}), "
+            f"above the baseline's {base_lost / base_sent if base_sent else 0.0:.4%} plus {tolerance}"
         )
     return findings
 
@@ -428,6 +491,8 @@ class Stream:
     def __init__(self, conn: int, gen: int, at: float) -> None:
         self.conn, self.gen = conn, gen
         self.opened = at
+        # Whether the nonblocking connect has completed.
+        self.connected = False
         self.established: float | None = None
         self.progress = array("d")
         self.rtt = array("d")
@@ -447,6 +512,7 @@ class Stream:
         return {
             "conn": self.conn, "gen": self.gen, "opened": self.opened, "established": self.established,
             "progress": self.progress, "rtt": self.rtt, "ended": self.ended, "end": self.end,
+            "sent": self.next_seq,
         }
 
 
@@ -567,6 +633,24 @@ class Probe:
             stream.rtt.append((clock - sent_ns) / 1e9)
         del stream.inbox[:done]
 
+    def ready(self, stream: Stream, mask: int) -> None:
+        """Handle one selector event on a connection."""
+
+        if stream.sock is None:
+            return
+        if mask & selectors.EVENT_WRITE:
+            if not stream.connected:
+                # Only the first writable event reports how the connect went; a
+                # later error is the connection's own, which `flush` names.
+                error = stream.sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+                if error:
+                    self.fail(stream, f"connect:{errno.errorcode.get(error, error)}")
+                    return
+                stream.connected = True
+            self.flush(stream)
+        if mask & selectors.EVENT_READ and stream.sock is not None:
+            self.receive(stream)
+
     def tick(self, at: float) -> None:
         """Send one record per established connection; fail what has waited too long."""
 
@@ -646,7 +730,7 @@ class Probe:
         stop = float(args.duration)
         interval = 1.0 / args.udp_rate
         next_tcp = next_udp = 0.0
-        next_status = 1.0
+        next_status = 1.0 if args.status else math.inf
         udp_sent = 0
         while True:
             at = self.now()
@@ -673,20 +757,10 @@ class Probe:
                 next_status += 1.0
             wake = min(next_tcp, next_udp, next_status) if sending else stop + DRAIN_SECONDS
             for key, mask in self.selector.select(max(0.0, min(wake - self.now(), 0.05))):
-                stream = key.data
-                if stream is None:
+                if key.data is None:
                     self.receive_datagrams()
-                    continue
-                if stream.sock is None:
-                    continue
-                if mask & selectors.EVENT_WRITE:
-                    error = stream.sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
-                    if error:
-                        self.fail(stream, f"connect:{errno.errorcode.get(error, error)}")
-                        continue
-                    self.flush(stream)
-                if mask & selectors.EVENT_READ and stream.sock is not None:
-                    self.receive(stream)
+                else:
+                    self.ready(key.data, mask)
         ended = self.now()
         for stream in list(self.active):
             if stream is not None:
@@ -716,21 +790,47 @@ class Probe:
 
 
 def fetch_report(address: str, port: int, session: str) -> tuple[dict[str, Any] | None, str | None]:
+    deadline = time.monotonic() + REPORT_SECONDS
     try:
         with socket.create_connection((address, port), timeout=REPORT_SECONDS) as sock:
             sock.sendall(f"CP1 REPORT {session}\n".encode())
             data = bytearray()
             while True:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise socket.timeout(f"the report took longer than {REPORT_SECONDS:g} s")
+                sock.settimeout(left)
                 chunk = sock.recv(65536)
                 if not chunk:
                     break
                 data += chunk
+                if len(data) > REPORT_LIMIT_BYTES:
+                    return None, f"the peer's report is larger than {REPORT_LIMIT_BYTES} bytes"
         report = json.loads(data)
-        if not report:
-            return None, "the peer has no record of this run"
-        return report, None
     except (OSError, ValueError) as error:
         return None, f"{type(error).__name__}: {error}"
+    if report == {}:
+        return None, "the peer has no record of this run"
+    if not _peer_report_shape(report):
+        return None, "the peer's report is not a continuity peer's view"
+    return report, None
+
+
+def _peer_report_shape(report: Any) -> bool:
+    """Whether `report` has the fields `analyze` reads of a peer's view."""
+
+    if not isinstance(report, dict):
+        return False
+    udp, tcp = report.get("udp"), report.get("tcp")
+    if not isinstance(udp, dict) or not isinstance(udp.get("highest"), int):
+        return False
+    missing = udp.get("missing")
+    if not isinstance(missing, list) or not all(isinstance(r, list) and len(r) == 2 for r in missing):
+        return False
+    if not isinstance(udp.get("missing_through", 0), int):
+        return False
+    fields = {"conn", "gen", "end", "last_seq", "idle_seconds", "gaps"}
+    return isinstance(tcp, list) and all(isinstance(s, dict) and fields <= s.keys() for s in tcp)
 
 
 def check(args: argparse.Namespace) -> int:
@@ -775,7 +875,7 @@ def check(args: argparse.Namespace) -> int:
 
 
 class PeerSession:
-    def __init__(self, at: float) -> None:
+    def __init__(self, at: float, *, evicted: bool = False) -> None:
         self.seen = bytearray()
         self.received = 0
         self.duplicates = 0
@@ -783,6 +883,8 @@ class PeerSession:
         self.source_changes: list[list[Any]] = []
         self.streams: dict[tuple[int, int], PeerStream] = {}
         self.touched = at
+        # An earlier view of this run was dropped, so this one starts partway.
+        self.evicted = evicted
 
     def datagram(self, seq: int, source: Any) -> None:
         if source != self.source:
@@ -798,21 +900,26 @@ class PeerSession:
             self.seen[seq] = 1
 
     def report(self, at: float) -> dict[str, Any]:
-        missing = ranges(seq for seq, got in enumerate(self.seen) if not got)
+        missing = list(islice(ranges(seq for seq, got in enumerate(self.seen) if not got), PEER_KEPT + 1))
+        through = len(self.seen) - 1
+        if len(missing) > PEER_KEPT:
+            through = missing.pop()[0] - 1
         return {
             "clock": iso(time.time()),
             "process_cpu_seconds": round(sum(os.times()[:2]), 3),
+            "evicted": self.evicted,
             "udp": {
                 "received": self.received, "duplicates": self.duplicates, "highest": len(self.seen) - 1,
-                "missing": missing[: 10 * LISTED], "source_changes": self.source_changes,
+                "missing": missing, "missing_through": through, "source_changes": self.source_changes,
             },
             "tcp": [stream.report(at) for stream in self.streams.values()],
         }
 
 
 class PeerStream:
-    def __init__(self, sock: socket.socket) -> None:
+    def __init__(self, sock: socket.socket, at: float) -> None:
         self.sock = sock
+        self.accepted = at
         self.inbox = bytearray()
         self.outbox = bytearray()
         self.key: tuple[int, int] | None = None
@@ -820,17 +927,30 @@ class PeerStream:
         self.last_at = 0.0
         self.last_seq = -1
         self.gaps: list[list[float]] = []
+        self.gaps_truncated = False
+        # [last_seq, seconds] of the wait the connection ended in, past the floor.
+        self.final_wait: list[float] | None = None
         self.end = "open"
         self.opened = iso(time.time())
         self.ended: str | None = None
         self.closing = False
 
+    def wait(self, at: float) -> None:
+        """Note the wait since the last record when it is longer than the floor."""
+
+        if at - self.last_at <= self.floor:
+            return
+        if len(self.gaps) < PEER_KEPT:
+            self.gaps.append([self.last_seq, round(at - self.last_at, 3)])
+        else:
+            self.gaps_truncated = True
+
     def report(self, at: float) -> dict[str, Any]:
         assert self.key is not None
         return {
             "conn": self.key[0], "gen": self.key[1], "end": self.end, "last_seq": self.last_seq,
-            "idle_seconds": round(at - self.last_at, 3), "gaps": self.gaps[:LISTED],
-            "opened": self.opened, "ended": self.ended,
+            "idle_seconds": round(at - self.last_at, 3), "gaps": self.gaps, "gaps_truncated": self.gaps_truncated,
+            "final_wait": self.final_wait, "opened": self.opened, "ended": self.ended,
         }
 
 
@@ -838,6 +958,9 @@ class Peer:
     def __init__(self, args: argparse.Namespace) -> None:
         self.selector = selectors.DefaultSelector()
         self.sessions: dict[bytes, PeerSession] = {}
+        self.evicted: dict[bytes, None] = {}
+        self.live: set[PeerStream] = set()
+        self.swept = time.monotonic()
         self.listener = socket.create_server((args.address, args.tcp_port), backlog=128)
         self.listener.setblocking(False)
         self.udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -853,31 +976,55 @@ class Peer:
         found = self.sessions.get(key)
         if found is None:
             for old in [k for k, s in self.sessions.items() if at - s.touched > PEER_SESSION_IDLE_SECONDS]:
-                del self.sessions[old]
+                self.evict(old)
             while len(self.sessions) >= PEER_SESSIONS:
-                del self.sessions[min(self.sessions, key=lambda k: self.sessions[k].touched)]
-            found = self.sessions[key] = PeerSession(at)
+                self.evict(min(self.sessions, key=lambda k: self.sessions[k].touched))
+            found = self.sessions[key] = PeerSession(at, evicted=key in self.evicted)
+            self.evicted.pop(key, None)
         found.touched = at
         return found
 
+    def evict(self, key: bytes) -> None:
+        del self.sessions[key]
+        self.evicted[key] = None
+        if len(self.evicted) > PEER_EVICTED:
+            del self.evicted[next(iter(self.evicted))]
+
     def serve(self) -> None:
         while True:
-            for key, mask in self.selector.select():
-                if key.data == "listen":
-                    self.accept()
-                elif key.data == "udp":
-                    self.datagrams()
-                else:
-                    self.service(key.data, mask)
+            self.poll(1.0)
+
+    def poll(self, timeout: float) -> None:
+        """Serve what is ready within `timeout`, then close connections idle too long."""
+
+        for key, mask in self.selector.select(timeout):
+            if key.data == "listen":
+                self.accept()
+            elif key.data == "udp":
+                self.datagrams()
+            else:
+                self.service(key.data, mask)
+        at = time.monotonic()
+        if at - self.swept >= PEER_SWEEP_SECONDS:
+            self.swept = at
+            # A measured connection may rightly wait as long as a drop lasts.
+            for stream in [s for s in self.live if s.key is None or s.closing]:
+                if at - stream.accepted > PEER_IDLE_SECONDS:
+                    self.finish(stream)
 
     def accept(self) -> None:
         try:
             sock, _ = self.listener.accept()
         except OSError:
             return
+        if len(self.live) >= PEER_CONNECTIONS:
+            sock.close()
+            return
         sock.setblocking(False)
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        self.selector.register(sock, selectors.EVENT_READ, PeerStream(sock))
+        stream = PeerStream(sock, time.monotonic())
+        self.live.add(stream)
+        self.selector.register(sock, selectors.EVENT_READ, stream)
 
     def datagrams(self) -> None:
         while True:
@@ -897,8 +1044,16 @@ class Peer:
                 pass
 
     def finish(self, stream: PeerStream, end: str | None = None) -> None:
+        if stream not in self.live:
+            return
+        self.live.discard(stream)
         if end is not None and stream.end == "open":
             stream.end, stream.ended = end, iso(time.time())
+        if stream.key is not None and not stream.closing:
+            # Not a gap: no later record shows whether data was lost or merely not sent.
+            waited = time.monotonic() - stream.last_at
+            if waited > stream.floor:
+                stream.final_wait = [stream.last_seq, round(waited, 3)]
         try:
             self.selector.unregister(stream.sock)
         except (KeyError, ValueError):
@@ -930,9 +1085,10 @@ class Peer:
                 return
             if data:
                 self.take(stream, data)
-        if stream.sock.fileno() < 0:
+        if stream not in self.live:
             return
-        if len(stream.outbox) > 1 << 20:
+        # Echoes a guest does not read; a report is as large as the run's view.
+        if len(stream.outbox) > 1 << 20 and not stream.closing:
             self.finish(stream, "error:backlog")
             return
         events = selectors.EVENT_READ | (selectors.EVENT_WRITE if stream.outbox else 0)
@@ -977,8 +1133,7 @@ class Peer:
         at = time.monotonic()
         for offset in range(0, done, RECORD.size):
             seq = RECORD.unpack_from(stream.inbox, offset)[2]
-            if at - stream.last_at > stream.floor and len(stream.gaps) < 10 * LISTED:
-                stream.gaps.append([stream.last_seq, round(at - stream.last_at, 3)])
+            stream.wait(at)
             stream.last_at, stream.last_seq = at, seq
         del stream.inbox[:done]
 
@@ -1019,8 +1174,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "check":
         return check(args)
     if args.command == "compare":
-        with open(args.baseline, encoding="utf-8") as b, open(args.run, encoding="utf-8") as r:
-            findings = compare(json.load(r), json.load(b), tolerance=args.udp_loss_tolerance)
+        try:
+            with open(args.baseline, encoding="utf-8") as b, open(args.run, encoding="utf-8") as r:
+                baseline, result = json.load(b), json.load(r)
+        except (OSError, ValueError) as error:
+            parser.error(f"cannot read a result: {error}")
+        for name, report in (("baseline", baseline), ("run", result)):
+            if why := incomparable(report):
+                parser.error(f"the {name} is not a continuity result: {why}")
+        # A run fails on its own TCP errors and stalls, as the scenario fails it.
+        findings = list(result.get("problems", [])) + compare(result, baseline, tolerance=args.udp_loss_tolerance)
         print("\n".join(findings) or "no worse than the baseline")
         return 1 if findings else 0
     if args.stall_seconds < 4 * TCP_INTERVAL or min(args.connections, args.udp_rate, args.duration) < 1:

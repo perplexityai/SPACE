@@ -396,14 +396,18 @@ Guest TCP and UDP both end at the sandbox's net-gateway, which dials the peer
 itself, so each flow is a guest leg and an upstream leg. The two ends speak in
 sequence numbers, and the peer reports what it saw. A lost datagram is
 `to_peer` when the peer never got it and `from_peer` when it did but the echo
-never came back. A stall is `to_peer` when the peer also waited (no data
-reached it, or the peer itself stopped) and `from_peer` when it did not. Each
+never came back. A stall is `to_peer` when the peer also waited, up to the
+end of the connection if it ended first (no data reached it, or the peer
+itself stopped), and `from_peer` when it did not. Each
 TCP error names the peer's view of the same connection: `reset`, `eof`,
 `open`, or `unseen` when it never got there. Which leg failed is not visible
 from either end. Firewall rules match only packets the guest sends, so a drop
 they cause shows as `to_peer`. A connection with no progress for ten seconds
 (or five stall thresholds) is reported as an abandoned stall and replaced, so
-later changes are still measured.
+later changes are still measured. A direction is `unknown` where the peer's
+view cannot tell: it was unavailable, it dropped this run's view partway to
+make room for others, or the run went past the first 2,000 waits on a
+connection or missing UDP ranges the peer keeps.
 
 **Start the peer** where the guest reaches it. The guest's guardrails drop
 private destinations, so give the peer an address in `198.18.0.0/15`, on a
@@ -425,7 +429,9 @@ python3 continuity_probe.py peer --address 198.18.72.1   # keep it running
 ```
 
 Afterwards stop the peer and run `ip link del space-smoke-cp`. One peer serves
-any number of probes, and keeps each run's view for four hours. A peer in
+up to 64 runs and 1,000 open connections at once, closes a connection that has
+not started measuring within 30 seconds, and keeps each run's view for four
+hours. A peer in
 the worker's own host namespace leaves the node's external egress out of the
 measurement; a public host includes it. The run's
 first step checks that the guest reaches the peer, so it also proves that
@@ -466,7 +472,8 @@ uv run --frozen --python 3.11 -m space_smoke run ecw.guest_traffic_continuity
 
 The run prints progress every 10 seconds, then a summary and the result's
 path; the path and totals are also in the run's evidence. The result is JSON:
-totals, every error, stall and lost range with its time and direction, a
+totals, the first 200 errors, stalls and lost UDP ranges with their times and
+directions (`lost_range_count` counts every range), a
 per-second `timeline`, the most the probe's own loop ran late
 (`probe_late_max_ms`, also a timeline column: a stall it overlaps may be the
 probe's own), the probe's CPU, payload and wire traffic (`overhead`), and the
@@ -483,7 +490,11 @@ a pass. A peer the guest cannot reach, or a probe that dies, ends the run
 inconclusive. The default tolerance is the stated pass criterion, no more
 loss than the baseline; raise it for paths that lose a datagram now and then.
 To compare two saved results offline:
-`python3 space_smoke/guest/continuity_probe.py compare baseline.json run.json`.
+`python3 space_smoke/guest/continuity_probe.py compare baseline.json run.json`,
+which, like the scenario, exits 1 when the run had TCP errors or stalls, lost
+more UDP than the baseline allows, or differs from it in peer, connection
+count, rate or threshold, and 2 when either file cannot be read as a
+continuity result.
 
 ## Known gaps
 
