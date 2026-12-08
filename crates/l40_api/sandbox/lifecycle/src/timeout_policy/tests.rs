@@ -42,3 +42,39 @@ fn timeout_update_keeps_trailing_delete_stage() {
         updated.validate_basic().expect("valid policy");
     }
 }
+
+#[test]
+fn timeout_update_moves_only_the_access_idle_delays() {
+    use pplx_space_auto_lifecycle::{
+        AutoLifecycleConditionSet, AutoLifecycleConditionSetId, AutoLifecycleStage,
+        AutoLifecycleWakeSource::{Access, Command},
+    };
+    let mut current = access_idle_policy_with_delete(3 * DAY, true, true, Some(7 * DAY));
+    current.wake.on = vec![Access, Command];
+    current.condition_sets.insert(
+        AutoLifecycleConditionSetId::CommandIdle,
+        AutoLifecycleConditionSet::command_idle(),
+    );
+    current.stages.push(AutoLifecycleStage {
+        condition_set: AutoLifecycleConditionSetId::CommandIdle,
+        at: DAY,
+        action: AutoLifecycleIdleAction::Delete,
+    });
+    let mut expected = current.clone();
+    expected.stages[0].at = 60;
+    assert_eq!(policy_for_timeout_update(&current, 60), expected);
+    expected.stages[0].at = 8 * DAY;
+    expected.stages[1].at = 8 * DAY + 1;
+    assert_eq!(
+        policy_for_timeout_update(&current, 8 * DAY as u32),
+        expected
+    );
+}
+
+#[test]
+fn timeout_update_replaces_a_policy_without_an_access_idle_rule() {
+    assert_eq!(
+        policy_for_timeout_update(&AutoLifecyclePolicy::disabled(), 60),
+        access_idle_policy(60, false, false)
+    );
+}

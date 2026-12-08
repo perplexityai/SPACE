@@ -88,26 +88,12 @@ pub(super) async fn set_timeout(
             "sandbox must have a single access-idle delete or suspend rule",
         ));
     }
+    // The update moves only the access-idle delays and keeps the wake sources
+    // and condition settings, so any policy with just those stages is kept.
     let current_policy = sandbox.auto_lifecycle.clone().normalized();
-    let (Some(config), Some(stage)) = (
-        crate::e2b::lifecycle_config_from_policy(&current_policy),
-        current_policy.stages.first(),
-    ) else {
+    if crate::e2b::lifecycle_config_from_policy(&current_policy).is_none() {
         return Err(PublicApiError::failed_precondition(
             "unsupported idle timeout policy",
-        ));
-    };
-    if crate::e2b::access_idle_policy_with_delete(
-        stage.at,
-        config.auto_pause,
-        config.auto_resume,
-        config.delete_after_secs,
-    )
-    .normalized()
-        != current_policy
-    {
-        return Err(PublicApiError::failed_precondition(
-            "custom lifecycle policy cannot be preserved",
         ));
     }
     let observed_at = OffsetDateTime::now_utc();

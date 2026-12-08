@@ -8,7 +8,10 @@ use std::collections::BTreeMap;
 
 use pplx_space_accounts::{ApiKeyId, NodeId, OrgId, UserId};
 use pplx_space_accounts_store::{ApiSurface, CreateApiKey, NewUser, UserRole, api_keys, users};
-use pplx_space_auto_lifecycle::{AutoLifecyclePolicy, AutoLifecycleStage, AutoLifecycleWakeSource};
+use pplx_space_auto_lifecycle::{
+    AutoLifecycleConditionSet, AutoLifecycleConditionSetId, AutoLifecycleIdleAction,
+    AutoLifecyclePolicy, AutoLifecycleStage, AutoLifecycleWakeSource,
+};
 use pplx_space_db_test_fixtures::{SEED_ORG_ID, SEED_USER_ID, TestDbResult, pg_test_db};
 use pplx_space_execution_spec::DiskIoLimits;
 use pplx_space_node_api_sim::SimWorkerHarness;
@@ -440,8 +443,17 @@ async fn timeout_validation_scope_and_policy_matrix() -> TestDbResult<()> {
         .next()
         .unwrap()
         .activity_source = Some(pplx_space_auto_lifecycle::AutoLifecycleActivitySource::Command);
-    let mut custom_wake = default.clone();
-    custom_wake.wake.on = vec![AutoLifecycleWakeSource::Command];
+    // A reset would restart the command-idle clock too, so this stays refused.
+    let mut command_stage = default.clone();
+    command_stage.condition_sets.insert(
+        AutoLifecycleConditionSetId::CommandIdle,
+        AutoLifecycleConditionSet::command_idle(),
+    );
+    command_stage.stages.push(AutoLifecycleStage {
+        condition_set: AutoLifecycleConditionSetId::CommandIdle,
+        at: 30_000,
+        action: AutoLifecycleIdleAction::Delete,
+    });
     for (lifecycle, policy, expected) in [
         ("deleting", default.clone(), StatusCode::PRECONDITION_FAILED),
         ("failed", default.clone(), StatusCode::PRECONDITION_FAILED),
@@ -459,7 +471,7 @@ async fn timeout_validation_scope_and_policy_matrix() -> TestDbResult<()> {
         ),
         ("suspended", multi, StatusCode::PRECONDITION_FAILED),
         ("suspended", non_access, StatusCode::PRECONDITION_FAILED),
-        ("suspended", custom_wake, StatusCode::PRECONDITION_FAILED),
+        ("suspended", command_stage, StatusCode::PRECONDITION_FAILED),
     ] {
         let id = seed(&db.pool, lifecycle, &policy, None).await?;
         let (status, body) =
@@ -574,6 +586,39 @@ async fn timeout_keeps_trailing_delete_stage() -> TestDbResult<()> {
         stored_policy(&db.pool, id).await?,
         crate::e2b::access_idle_policy_with_delete(90, true, true, Some(3_600)).normalized()
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn timeout_keeps_wake_sources_and_condition_settings() -> TestDbResult<()> {
+    use AutoLifecycleWakeSource::{Access, Command};
+    let db = pg_test_db().await?;
+    let app = app(&db.pool).await?;
+    let mut wake_on_command = crate::e2b::access_idle_policy(21_600, true, true);
+    wake_on_command.wake.on = vec![Access, Command];
+    let mut trailing_delete =
+        crate::e2b::access_idle_policy_with_delete(900, true, false, Some(3_600));
+    trailing_delete.wake.on = vec![Command];
+    let mut delete_with_wake = crate::e2b::access_idle_policy(900, false, false);
+    delete_with_wake.wake.on = vec![Access];
+    for current in [wake_on_command, trailing_delete, delete_with_wake] {
+        let id = seed(&db.pool, "suspended", &current, None).await?;
+        let (status, response) = send(
+            &app,
+            "POST",
+            id,
+            Some(&id.to_string()),
+            json!({"timeout":"90s"}),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{current:?}: {response}");
+        let stored = stored_policy(&db.pool, id).await?;
+        assert_eq!(stored.wake, current.wake);
+        assert_eq!(stored.condition_sets, current.condition_sets);
+        let mut expected = current.stages.clone();
+        expected[0].at = 90;
+        assert_eq!(stored.stages, expected);
+    }
     Ok(())
 }
 

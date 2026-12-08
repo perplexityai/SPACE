@@ -127,21 +127,31 @@ pub fn lifecycle_config_from_policy(policy: &AutoLifecyclePolicy) -> Option<E2bL
     })
 }
 
+/// The policy a timeout update stores. A policy
+/// [`lifecycle_config_from_policy`] reads keeps everything but its access-idle
+/// delays: its wake sources, condition settings and any other stages stay as
+/// they are. Any other policy is replaced by an access-idle delete.
 pub fn policy_for_timeout_update(
     current_policy: &AutoLifecyclePolicy,
     timeout_secs: u32,
 ) -> AutoLifecyclePolicy {
-    let config = lifecycle_config_from_policy(current_policy).unwrap_or(E2bLifecycleConfig {
-        timeout_secs,
-        auto_pause: false,
-        auto_resume: false,
-        delete_after_secs: None,
-    });
-    E2bLifecycleConfig {
-        timeout_secs,
-        ..config
+    let timeout_secs = u64::from(timeout_secs.max(1));
+    if lifecycle_config_from_policy(current_policy).is_none() {
+        return access_idle_policy(timeout_secs, false, false);
     }
-    .policy()
+    let mut policy = current_policy.clone();
+    let mut access_stages = policy
+        .stages
+        .iter_mut()
+        .filter(|stage| stage.condition_set == ACCESS_IDLE_CONDITION_SET);
+    if let Some(stage) = access_stages.next() {
+        stage.at = timeout_secs;
+    }
+    // As in `access_idle_policy_with_delete`, the delete stays after the suspend.
+    if let Some(delete) = access_stages.next() {
+        delete.at = delete.at.max(timeout_secs.saturating_add(1));
+    }
+    policy
 }
 
 #[cfg(test)]
