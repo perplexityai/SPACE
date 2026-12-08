@@ -222,7 +222,7 @@ guest, so it cannot show that a request above the node's guest maximum was
 capped. To check a guest's memory, read it inside the sandbox, for example
 `MemTotal` in `/proc/meminfo`, which sits slightly below the allocation.
 
-## Delete window at create
+## Delete window at create and fork
 
 The reserved metadata key `space.delete_after` adds a delete window to a
 sandbox that suspends on timeout. Its value is a duration such as `30d` (one
@@ -233,13 +233,17 @@ key, so it does not appear in the sandbox's stored metadata.
 
 The window is an idle deadline of its own and does not wait for the suspend to
 have completed. A sandbox whose suspend has not happened by then, for example
-because it kept failing, can be deleted without having been suspended.
+because it kept failing, can be deleted without having been suspended. The
+cluster's idle-delete reconciler (`SPACE_IDLE_DELETE_DRY_RUN` in
+[Configuration](configuration.md)) counts the window from the suspend instead,
+so a deletion it makes comes later than the idle deadline by however long the
+sandbox ran before it was suspended.
 
 Later timeout, connect and refresh calls, and resumes that keep `autoPause`,
 change only the suspend timeout and keep the delete window. A timeout at or
-past the window moves deletion to one second after the suspend, so deletion
-never comes earlier than the window. A resume with `autoPause=false` deletes on
-timeout instead and drops the window.
+past the window makes the window one second longer than that timeout, so
+deletion never comes earlier than the window. A resume with `autoPause=false`
+deletes on timeout instead and drops the window.
 
 Deploy an API version supporting this key to every replica before callers send
 it. An older version stores the key as ordinary metadata and creates the
@@ -251,6 +255,24 @@ rollback, new creates behave as on the older version, and a sandbox already
 created with a window keeps it in its stored policy. A version that also
 predates keeping the window across timeout changes replaces that policy, and so
 drops the window, at the sandbox's next timeout, connect or refresh call.
+
+A fork sets the window on its new sandbox with a top-level `space.delete_after`
+field in the fork body, in the same format, for example
+`{"timeout": 900, "space.delete_after": "30d"}`. It is checked as on create,
+with the source's suspend on timeout standing in for `autoPause`: the source
+must suspend on timeout, and the window must be longer than the fork's
+`timeout`. Without the field, the fork keeps the source's window, if it has
+one; if the fork's `timeout` is at or past that window, the new sandbox's
+window is one second longer than its timeout instead. The source's policy is
+unchanged. If the source stops suspending on timeout before a fork that set
+the field runs, that fork fails rather than create a sandbox without the
+window; a fork without the field is not checked. An older API or cluster
+controller ignores the field and forks without the window, so send
+it only once every replica that serves or runs forks supports it. Before
+rolling back, stop sending it, let requests already accepted finish admission,
+and then wait for queued and running forks to finish. An older API refuses a
+retry of a fork that set the window with a 409 rather than replay it, so
+collect those results before rolling back.
 
 ## Compatibility contract
 

@@ -35,6 +35,7 @@ fn base_payload() -> TestResult<ForkSandboxPayloadV1> {
         source_sandbox_id: SOURCE,
         requested_timeout_seconds: ForkSandboxLifetimeSeconds::try_from(300)?,
         requested_count: ForkCount::try_from(1)?,
+        requested_delete_after_seconds: None,
         hard_deadline_seconds: 240,
         ecw_host_domain: Some("e2b.example.test".to_string()),
         federated_create: None,
@@ -386,6 +387,13 @@ fn fork_request_fingerprints_keep_their_digests() -> TestResult {
             &additions,
             r#"{"source_sandbox_id":"01930000-0000-7000-8000-000000000001","requested_timeout_seconds":300,"requested_count":1,"federated_subject_id":"upstream-user","egress_profile_additions":["alpha","sensor"]}"#,
             "f36ced04e1699cd21f45491e4ab033f12197970ca86a58426783e78d8b65f29f",
+        ),
+        (
+            plain.with_delete_after_seconds(Some(3600)),
+            None,
+            &none,
+            r#"{"source_sandbox_id":"01930000-0000-7000-8000-000000000001","requested_timeout_seconds":300,"requested_count":1,"requested_delete_after_seconds":3600}"#,
+            "46e9d1de314e03e3aa46dcf16538e8eeaedfca5e4f05413bb51563b76e938f62",
         ),
     ];
     for (request, subject, additions, preimage, digest) in cases {

@@ -230,6 +230,7 @@ impl From<ForkSandboxLifetimeSeconds> for u32 {
 pub struct ForkRequest {
     timeout: ForkSandboxLifetimeSeconds,
     count: ForkCount,
+    delete_after_seconds: Option<u64>,
 }
 
 impl ForkRequest {
@@ -237,7 +238,15 @@ impl ForkRequest {
         Ok(Self {
             timeout: timeout.unwrap_or(DEFAULT_FORK_TIMEOUT_SECONDS).try_into()?,
             count: count.unwrap_or(DEFAULT_FORK_COUNT).try_into()?,
+            delete_after_seconds: None,
         })
+    }
+
+    /// Gives the target an access-idle Delete stage this long after the
+    /// suspend; `None` keeps the source's.
+    pub const fn with_delete_after_seconds(mut self, seconds: Option<u64>) -> Self {
+        self.delete_after_seconds = seconds;
+        self
     }
 
     pub const fn timeout(self) -> ForkSandboxLifetimeSeconds {
@@ -246,6 +255,10 @@ impl ForkRequest {
 
     pub const fn count(self) -> ForkCount {
         self.count
+    }
+
+    pub const fn delete_after_seconds(self) -> Option<u64> {
+        self.delete_after_seconds
     }
 }
 
@@ -262,6 +275,8 @@ pub struct ForkSandboxPayloadV1 {
     source_sandbox_id: SandboxId,
     requested_timeout_seconds: ForkSandboxLifetimeSeconds,
     requested_count: ForkCount,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    requested_delete_after_seconds: Option<u64>,
     hard_deadline_seconds: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ecw_host_domain: Option<String>,
@@ -607,6 +622,7 @@ impl ForkSandboxPayloadV1 {
             source_sandbox_id,
             requested_timeout_seconds: request.timeout(),
             requested_count: request.count(),
+            requested_delete_after_seconds: request.delete_after_seconds(),
             hard_deadline_seconds: hard_deadline.as_secs(),
             ecw_host_domain: Some(ecw_host_domain),
             federated_create: None,
@@ -627,6 +643,10 @@ impl ForkSandboxPayloadV1 {
 
     pub const fn requested_count(&self) -> ForkCount {
         self.requested_count
+    }
+
+    pub const fn requested_delete_after_seconds(&self) -> Option<u64> {
+        self.requested_delete_after_seconds
     }
 
     pub const fn hard_deadline(&self) -> Duration {
@@ -1143,6 +1163,8 @@ struct ForkRequestFingerprint {
     requested_timeout_seconds: ForkSandboxLifetimeSeconds,
     requested_count: ForkCount,
     #[serde(skip_serializing_if = "Option::is_none")]
+    requested_delete_after_seconds: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     federated_subject_id: Option<UpstreamSubjectId>,
     // Omitted when empty so forks without additions keep their fingerprints.
     #[serde(skip_serializing_if = "crate::egress_profiles::EgressProfileSelection::is_empty")]
@@ -1159,6 +1181,7 @@ fn fork_request_fingerprint(
         source_sandbox_id,
         requested_timeout_seconds: request.timeout(),
         requested_count: request.count(),
+        requested_delete_after_seconds: request.delete_after_seconds(),
         federated_subject_id: federated_subject_id.cloned(),
         egress_profile_additions: egress_profile_additions.clone(),
     })?;

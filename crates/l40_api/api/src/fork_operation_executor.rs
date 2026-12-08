@@ -500,6 +500,12 @@ impl ForkSandboxOperationExecutor {
             auto_lifecycle: source.auto_lifecycle,
             network_policy: source.network_policy,
         };
+        // Refuse a window the source can't take before anything is copied.
+        target_auto_lifecycle(
+            &target_config,
+            payload.requested_timeout_seconds(),
+            payload.requested_delete_after_seconds(),
+        )?;
         let source_snapshot = if lifecycle == ForkSourceLifecycle::Suspended {
             // A memory drop holding the source sealed is about to retire the
             // artifact's memory, so don't copy it. Its seal checked that no
@@ -1094,7 +1100,11 @@ impl ForkSandboxOperationExecutor {
             let federated =
                 FederatedSandboxCreateContext::new(federated_owner, federated_service_grant)
                     .with_egress_profiles(Some(&config.egress_profiles));
-            let request = create_request(&config, payload.requested_timeout_seconds());
+            let request = create_request(
+                &config,
+                payload.requested_timeout_seconds(),
+                payload.requested_delete_after_seconds(),
+            )?;
             match tokio::time::timeout(
                 remaining,
                 self.with_claim_heartbeat(
@@ -1622,11 +1632,37 @@ fn classify_restore_controller_error(error: &ControllerError) -> RestoreControll
     }
 }
 
+fn target_auto_lifecycle(
+    config: &ForkTargetConfig,
+    requested_timeout: ForkSandboxLifetimeSeconds,
+    requested_delete_after_seconds: Option<u64>,
+) -> Result<pplx_space_auto_lifecycle::AutoLifecyclePolicy, ForkExecutionError> {
+    let mut auto_lifecycle =
+        crate::e2b::policy_for_timeout_update(&config.auto_lifecycle, requested_timeout.get());
+    // A requested window replaces the source's and needs the frozen source to suspend.
+    if let Some(delete_after_secs) = requested_delete_after_seconds {
+        let lifecycle = crate::e2b::lifecycle_config_from_policy(&auto_lifecycle)
+            .filter(|lifecycle| lifecycle.auto_pause)
+            .ok_or_else(|| {
+                ForkExecutionError::failed_precondition("space.delete_after requires autoPause")
+            })?;
+        auto_lifecycle = crate::e2b::E2bLifecycleConfig {
+            delete_after_secs: Some(delete_after_secs),
+            ..lifecycle
+        }
+        .policy();
+    }
+    Ok(auto_lifecycle)
+}
+
 fn create_request(
     config: &ForkTargetConfig,
     requested_timeout: ForkSandboxLifetimeSeconds,
-) -> CreateSandboxRequest {
-    CreateSandboxRequest {
+    requested_delete_after_seconds: Option<u64>,
+) -> Result<CreateSandboxRequest, ForkExecutionError> {
+    let auto_lifecycle =
+        target_auto_lifecycle(config, requested_timeout, requested_delete_after_seconds)?;
+    Ok(CreateSandboxRequest {
         name: None,
         template: Some(config.template.clone()),
         runtime: config.runtime.clone(),
@@ -1637,15 +1673,12 @@ fn create_request(
         memory_mib: config.memory_mib,
         disk_mib: config.disk_mib,
         file_changes: None,
-        auto_lifecycle: Some(crate::e2b::policy_for_timeout_update(
-            &config.auto_lifecycle,
-            requested_timeout.get(),
-        )),
+        auto_lifecycle: Some(auto_lifecycle),
         wait_until_ready: true,
         command_ready_wait: None,
         network_policy: config.network_policy.clone(),
         node_pool: None,
-    }
+    })
 }
 
 fn frozen_source_template_reference(

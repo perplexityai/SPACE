@@ -39,6 +39,35 @@ struct CreateResources {
     disk_mib: Option<u32>,
 }
 
+/// Parses a `space.delete_after` duration, as create and fork accept it.
+pub(super) fn parse_delete_after(raw: Option<String>) -> Result<Option<u64>, E2bApiError> {
+    raw.map(|raw| pplx_space_durations::parse_simple_duration_secs(&raw))
+        .transpose()
+        .map_err(|error| E2bApiError::bad_request(format!("invalid space.delete_after: {error}")))
+}
+
+/// A delete window trails the suspend on timeout as a later access-idle stage.
+pub(super) fn validate_delete_after(
+    delete_after_secs: Option<u64>,
+    timeout_secs: u32,
+    auto_pause: bool,
+) -> Result<(), E2bApiError> {
+    let Some(delete_after_secs) = delete_after_secs else {
+        return Ok(());
+    };
+    if !auto_pause {
+        return Err(E2bApiError::bad_request(
+            "space.delete_after requires autoPause",
+        ));
+    }
+    if delete_after_secs <= u64::from(timeout_secs.max(1)) {
+        return Err(E2bApiError::bad_request(
+            "space.delete_after must be longer than timeout",
+        ));
+    }
+    Ok(())
+}
+
 pub(super) fn translate_create_request(
     mut req: CreateSandboxRequestE2b,
 ) -> Result<CreateSandboxTranslation, E2bApiError> {
@@ -61,14 +90,7 @@ pub(super) fn translate_create_request(
     // The native field is `resources.<name>`; ECW's is the reserved
     // `space.resources` metadata key.
     .map_err(|error| E2bApiError::bad_request(format!("space.{error}")))?;
-    let delete_after_secs = req
-        .metadata
-        .remove(DELETE_AFTER_METADATA_KEY)
-        .map(|raw| pplx_space_durations::parse_simple_duration_secs(&raw))
-        .transpose()
-        .map_err(|error| {
-            E2bApiError::bad_request(format!("invalid space.delete_after: {error}"))
-        })?;
+    let delete_after_secs = parse_delete_after(req.metadata.remove(DELETE_AFTER_METADATA_KEY))?;
     let mut unsupported = Vec::new();
     let network_policy = if let Some(raw) = req.metadata.remove(NETWORK_POLICY_METADATA_KEY) {
         if req.network.is_some()
@@ -146,19 +168,7 @@ pub(super) fn translate_create_request(
     let timeout_secs = req.timeout.unwrap_or(ECW_DEFAULT_CREATE_TIMEOUT_SECS);
     let auto_pause = req.auto_pause.unwrap_or(false);
     let auto_resume = parse_e2b_auto_resume(req.auto_resume.as_ref())?;
-    // A delete window trails the suspend on timeout as a later access-idle stage.
-    if let Some(delete_after_secs) = delete_after_secs {
-        if !auto_pause {
-            return Err(E2bApiError::bad_request(
-                "space.delete_after requires autoPause",
-            ));
-        }
-        if delete_after_secs <= u64::from(timeout_secs.max(1)) {
-            return Err(E2bApiError::bad_request(
-                "space.delete_after must be longer than timeout",
-            ));
-        }
-    }
+    validate_delete_after(delete_after_secs, timeout_secs, auto_pause)?;
     let auto_lifecycle = crate::e2b::E2bLifecycleConfig {
         timeout_secs,
         auto_pause,

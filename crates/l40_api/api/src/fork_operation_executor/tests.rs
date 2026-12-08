@@ -126,6 +126,91 @@ async fn unfrozen_source_selects_capture() -> pplx_space_test_env::TestResult {
 
 #[cfg(feature = "kubernetes")]
 #[tokio::test]
+async fn a_delete_window_the_frozen_source_cannot_take_fails_before_capture()
+-> pplx_space_test_env::TestResult {
+    use pplx_space_db_test_fixtures::{SEED_ORG_ID, SEED_USER_ID, pg_test_db};
+    use pplx_space_node_model::SubstrateKind;
+    use pplx_space_public_api::{OperationKind, OperationTargetType};
+
+    use crate::public_operations::{
+        ApiProduct, CreateClaimedPublicOperationResult, CreatePublicOperation, PublicOperationStore,
+    };
+
+    let db = pg_test_db().await?;
+    let source = SandboxId::new();
+    // The seeded source no longer suspends on timeout.
+    crate::test_support::seed_sandbox(
+        &db.pool,
+        crate::test_support::SandboxSeed {
+            managed_by: SubstrateKind::Kubernetes,
+            content_hash: "sha256:0000000000000000000000000000000000000000000000000000000000000001",
+            ..crate::test_support::SandboxSeed::new(
+                source,
+                UserId::from_uuid(SEED_USER_ID),
+                OrgId::from_uuid(SEED_ORG_ID),
+                pplx_space_sandbox_model::SandboxLifecycle::Started,
+            )
+        },
+    )
+    .await?;
+    crate::test_support::kubernetes::seed_running_execution(
+        &db.pool,
+        crate::test_support::kubernetes::ExecutionSeed {
+            sandbox_id: source,
+            generation: 7,
+            pod_name: &format!("space-sbx-{}-g7", source.as_uuid().simple()),
+            pod_uid: None,
+            k8s_node_name: None,
+            route_activation_id: None,
+        },
+    )
+    .await?;
+    let request = crate::fork_operations::ForkRequest::from_wire(Some(60), Some(1))?
+        .with_delete_after_seconds(Some(3600));
+    let payload = ForkSandboxPayloadV1::new(source, request, "e2b.example.test".into());
+    let source_id = source.to_string();
+    let CreateClaimedPublicOperationResult::Claimed {
+        claim_token,
+        operation,
+    } = PublicOperationStore::new(db.pool.clone())
+        .create_claimed_operation(CreatePublicOperation {
+            org_id: OrgId::from_uuid(SEED_ORG_ID),
+            actor_user_id: Some(UserId::from_uuid(SEED_USER_ID)),
+            api_product: ApiProduct::Native,
+            kind: OperationKind::ForkSandbox,
+            target_type: Some(OperationTargetType::Sandbox),
+            target_id: Some(&source_id),
+            payload_json: serde_json::to_value(ForkSandboxPayload::v1(payload))?,
+            idempotency: None,
+            traceparent: None,
+        })
+        .await?
+    else {
+        panic!("new fork must own its claim");
+    };
+    let substrate = Substrate::from_kubernetes(
+        crate::controllers::substrate::kubernetes::test_fixtures::substrate_with_store(
+            db.pool.clone(),
+        ),
+    );
+    let executor = ForkSandboxOperationExecutor::new(
+        db.pool.clone(),
+        substrate.clone(),
+        SandboxController::new(substrate),
+    );
+
+    let result = Box::pin(executor.execute(&claim_token, &operation)).await;
+
+    assert_eq!(result.state, OperationState::Failed);
+    assert_eq!(
+        result.terminal_error_code,
+        Some(PublicErrorCode::FailedPrecondition)
+    );
+    Ok(())
+}
+
+#[cfg(feature = "kubernetes")]
+#[tokio::test]
 async fn ready_capture_completes_in_one_claim_but_pending_upload_still_yields()
 -> pplx_space_test_env::TestResult {
     use pplx_space_artifact_model::ExactStorageUri;
@@ -302,7 +387,12 @@ fn target_config() -> ForkTargetConfig {
 fn create_request_applies_requested_fork_timeout() {
     let mut config = target_config();
     config.auto_lifecycle = crate::e2b::policy_for_timeout_update(&config.auto_lifecycle, 60);
-    let request = create_request(&config, ForkSandboxLifetimeSeconds::try_from(42).unwrap());
+    let request = create_request(
+        &config,
+        ForkSandboxLifetimeSeconds::try_from(42).unwrap(),
+        None,
+    )
+    .unwrap();
     let policy = request.auto_lifecycle.unwrap();
 
     assert_eq!(
@@ -317,7 +407,9 @@ fn create_request_applies_timeout_to_disabled_source_lifecycle_policy() {
     let request = create_request(
         &target_config(),
         ForkSandboxLifetimeSeconds::try_from(42).unwrap(),
-    );
+        None,
+    )
+    .unwrap();
     let policy = request.auto_lifecycle.unwrap();
 
     assert_eq!(
@@ -325,6 +417,53 @@ fn create_request_applies_timeout_to_disabled_source_lifecycle_policy() {
         Some(42),
         "the explicit fork timeout must govern the child"
     );
+}
+
+#[test]
+fn create_request_gives_the_target_a_requested_delete_window() {
+    use pplx_space_auto_lifecycle::AutoLifecycleIdleAction::{Delete, Suspend};
+    let mut config = target_config();
+    config.auto_lifecycle = crate::e2b::access_idle_policy_with_delete(60, true, true, Some(600));
+    let stages = |delete_after| {
+        create_request(
+            &config,
+            ForkSandboxLifetimeSeconds::try_from(42).unwrap(),
+            delete_after,
+        )
+        .unwrap()
+        .auto_lifecycle
+        .unwrap()
+        .stages
+        .iter()
+        .map(|stage| (stage.at, stage.action))
+        .collect::<Vec<_>>()
+    };
+
+    assert_eq!(stages(None), [(42, Suspend), (600, Delete)]);
+    assert_eq!(stages(Some(3600)), [(42, Suspend), (3600, Delete)]);
+}
+
+#[test]
+fn create_request_refuses_a_delete_window_once_the_source_stops_suspending() {
+    let mut config = target_config();
+    config.auto_lifecycle = crate::e2b::access_idle_policy_with_delete(60, false, false, None);
+    let timeout = ForkSandboxLifetimeSeconds::try_from(42).unwrap();
+
+    let unchanged = create_request(&config, timeout, None).unwrap();
+    assert_eq!(
+        unchanged
+            .auto_lifecycle
+            .unwrap()
+            .stages
+            .last()
+            .map(|stage| stage.action),
+        Some(pplx_space_auto_lifecycle::AutoLifecycleIdleAction::Delete)
+    );
+    assert!(matches!(
+        create_request(&config, timeout, Some(3600)),
+        Err(ForkExecutionError::Terminal { message, .. })
+            if message == "space.delete_after requires autoPause"
+    ));
 }
 
 #[test]
