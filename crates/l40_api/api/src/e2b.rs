@@ -202,12 +202,16 @@ pub mod schema {
         pub domain: Option<String>,
     }
 
-    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+    #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
     pub struct SandboxForkRequestE2b {
         #[serde(default)]
         pub timeout: Option<u32>,
         #[serde(default)]
         pub count: Option<u32>,
+        /// Idle delete window of the target, in create's `space.delete_after`
+        /// form; absent, the target keeps the source's.
+        #[serde(default, rename = "space.delete_after")]
+        pub delete_after: Option<String>,
     }
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

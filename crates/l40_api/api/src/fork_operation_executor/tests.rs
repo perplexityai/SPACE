@@ -302,7 +302,11 @@ fn target_config() -> ForkTargetConfig {
 fn create_request_applies_requested_fork_timeout() {
     let mut config = target_config();
     config.auto_lifecycle = crate::e2b::policy_for_timeout_update(&config.auto_lifecycle, 60);
-    let request = create_request(&config, ForkSandboxLifetimeSeconds::try_from(42).unwrap());
+    let request = create_request(
+        &config,
+        ForkSandboxLifetimeSeconds::try_from(42).unwrap(),
+        None,
+    );
     let policy = request.auto_lifecycle.unwrap();
 
     assert_eq!(
@@ -317,6 +321,7 @@ fn create_request_applies_timeout_to_disabled_source_lifecycle_policy() {
     let request = create_request(
         &target_config(),
         ForkSandboxLifetimeSeconds::try_from(42).unwrap(),
+        None,
     );
     let policy = request.auto_lifecycle.unwrap();
 
@@ -325,6 +330,29 @@ fn create_request_applies_timeout_to_disabled_source_lifecycle_policy() {
         Some(42),
         "the explicit fork timeout must govern the child"
     );
+}
+
+#[test]
+fn create_request_gives_the_target_a_requested_delete_window() {
+    use pplx_space_auto_lifecycle::AutoLifecycleIdleAction::{Delete, Suspend};
+    let mut config = target_config();
+    config.auto_lifecycle = crate::e2b::access_idle_policy_with_delete(60, true, true, Some(600));
+    let stages = |delete_after| {
+        create_request(
+            &config,
+            ForkSandboxLifetimeSeconds::try_from(42).unwrap(),
+            delete_after,
+        )
+        .auto_lifecycle
+        .unwrap()
+        .stages
+        .iter()
+        .map(|stage| (stage.at, stage.action))
+        .collect::<Vec<_>>()
+    };
+
+    assert_eq!(stages(None), [(42, Suspend), (600, Delete)]);
+    assert_eq!(stages(Some(3600)), [(42, Suspend), (3600, Delete)]);
 }
 
 #[test]

@@ -7934,6 +7934,94 @@ async fn ecw_fork_is_admitted_for_its_source_before_it_is_recorded() -> TestResu
     Ok(())
 }
 
+/// A fork's `space.delete_after` is refused as create refuses it, with the
+/// source's suspend standing in for `autoPause`, and an accepted one is
+/// recorded for the executor while the source keeps its policy.
+#[tokio::test(flavor = "current_thread")]
+async fn ecw_fork_checks_and_records_its_delete_window() -> TestResult {
+    let db = pg_test_db().await?;
+    let (org, actor) = seed_ecw_caller(&db.pool).await?;
+    let node = NodeId::new();
+    register_worker(&db.pool, node).await?;
+    let (suspending, deleting) = (SandboxId::new(), SandboxId::new());
+    let policy = e2b_auto_lifecycle_policy(60, true, false);
+    for (source, policy) in [
+        (suspending, policy.clone()),
+        (deleting, e2b_auto_lifecycle_policy(60, false, false)),
+    ] {
+        insert_connect_route_sandbox(&db.pool, source, "started", "on_node", Some(node)).await?;
+        pplx_space_sandbox_store::set_auto_lifecycle_policy(&db.pool, source, &policy)
+            .await?
+            .then_some(())
+            .ok_or("the sandbox is recorded")?;
+    }
+    let state = AppState::from_pool(db.pool.clone()).await?;
+    let fork = |source: SandboxId, delete_after: &str| {
+        e2b_api_routes()
+            .layer(Extension(AuthEcwActor(Some(actor.clone()))))
+            .layer(Extension(AuthOrg(org.clone())))
+            .layer(Extension(test_ecw_host_config()))
+            .with_state(state.clone())
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/sandboxes/{source}/fork"))
+                    .header(header::HOST, TEST_ECW_API_HOST)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header("idempotency-key", format!("ecw-fork-window-{delete_after}"))
+                    .body(Body::from(
+                        json!({"timeout": 60, "space.delete_after": delete_after}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+    };
+
+    for (source, delete_after, message) in [
+        (suspending, "soon", "invalid space.delete_after"),
+        (
+            suspending,
+            "60s",
+            "space.delete_after must be longer than timeout",
+        ),
+        (deleting, "1h", "space.delete_after requires autoPause"),
+    ] {
+        // An admitted fork would wait for an outcome instead of answering.
+        let response =
+            tokio::time::timeout(Duration::from_secs(30), fork(source, delete_after)).await??;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{delete_after}");
+        let body: serde_json::Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await?)?;
+        let text = body["message"].as_str().ok_or("message")?;
+        assert!(text.starts_with(message), "{delete_after}: {text}");
+    }
+    assert!(fork_operations(&db.pool).await?.is_empty());
+
+    // The route then waits for an outcome no executor here produces.
+    let recorded = async {
+        loop {
+            if let Some(operation) = fork_operations(&db.pool).await?.into_iter().next() {
+                return TestResult::Ok(operation);
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let operation = tokio::select! {
+        answered = fork(suspending, "1h") => panic!("the fork answered before an outcome exists: {:?}", answered?.status()),
+        recorded = tokio::time::timeout(Duration::from_secs(30), recorded) => recorded??,
+    };
+    let row = pplx_space_public_operation_store::operations::fork_state(
+        &db.pool,
+        org.id,
+        pplx_space_public_api::OperationId::from_uuid(operation),
+    )
+    .await?
+    .ok_or("the fork is recorded")?;
+    let payload = crate::fork_operations::decode_fork_payload(row.payload_json)?;
+    assert_eq!(payload.requested_delete_after_seconds(), Some(3600));
+    assert_eq!(stored_auto_lifecycle(&db.pool, suspending).await?, policy);
+    Ok(())
+}
+
 /// An exact retry of a federated fork that added a profile replays the
 /// recorded outcome even after an operator removed that profile: added names
 /// are checked against configuration only when a fork is admitted.

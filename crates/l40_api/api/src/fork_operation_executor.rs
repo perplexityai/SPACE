@@ -1094,7 +1094,11 @@ impl ForkSandboxOperationExecutor {
             let federated =
                 FederatedSandboxCreateContext::new(federated_owner, federated_service_grant)
                     .with_egress_profiles(Some(&config.egress_profiles));
-            let request = create_request(&config, payload.requested_timeout_seconds());
+            let request = create_request(
+                &config,
+                payload.requested_timeout_seconds(),
+                payload.requested_delete_after_seconds(),
+            );
             match tokio::time::timeout(
                 remaining,
                 self.with_claim_heartbeat(
@@ -1625,7 +1629,20 @@ fn classify_restore_controller_error(error: &ControllerError) -> RestoreControll
 fn create_request(
     config: &ForkTargetConfig,
     requested_timeout: ForkSandboxLifetimeSeconds,
+    requested_delete_after_seconds: Option<u64>,
 ) -> CreateSandboxRequest {
+    let mut auto_lifecycle =
+        crate::e2b::policy_for_timeout_update(&config.auto_lifecycle, requested_timeout.get());
+    // A requested window replaces the source's; admission checked that the source suspends.
+    if let Some(delete_after_secs) = requested_delete_after_seconds
+        && let Some(lifecycle) = crate::e2b::lifecycle_config_from_policy(&auto_lifecycle)
+    {
+        auto_lifecycle = crate::e2b::E2bLifecycleConfig {
+            delete_after_secs: Some(delete_after_secs),
+            ..lifecycle
+        }
+        .policy();
+    }
     CreateSandboxRequest {
         name: None,
         template: Some(config.template.clone()),
@@ -1637,10 +1654,7 @@ fn create_request(
         memory_mib: config.memory_mib,
         disk_mib: config.disk_mib,
         file_changes: None,
-        auto_lifecycle: Some(crate::e2b::policy_for_timeout_update(
-            &config.auto_lifecycle,
-            requested_timeout.get(),
-        )),
+        auto_lifecycle: Some(auto_lifecycle),
         wait_until_ready: true,
         command_ready_wait: None,
         network_policy: config.network_policy.clone(),

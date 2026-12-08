@@ -222,7 +222,7 @@ guest, so it cannot show that a request above the node's guest maximum was
 capped. To check a guest's memory, read it inside the sandbox, for example
 `MemTotal` in `/proc/meminfo`, which sits slightly below the allocation.
 
-## Delete window at create
+## Delete window at create and fork
 
 The reserved metadata key `space.delete_after` adds a delete window to a
 sandbox that suspends on timeout. Its value is a duration such as `30d` (one
@@ -251,6 +251,15 @@ rollback, new creates behave as on the older version, and a sandbox already
 created with a window keeps it in its stored policy. A version that also
 predates keeping the window across timeout changes replaces that policy, and so
 drops the window, at the sandbox's next timeout, connect or refresh call.
+
+A fork sets the window on its new sandbox with a top-level `space.delete_after`
+field in the fork body, in the same format, for example
+`{"timeout": 900, "space.delete_after": "30d"}`. It is checked as on create,
+with the source's suspend on timeout standing in for `autoPause`: the source
+must suspend on timeout, and the window must be longer than the fork's
+`timeout`. Without the field, the fork keeps the source's window, if it has
+one. The source's policy is unchanged. An older version ignores the field and
+forks without a new window.
 
 ## Compatibility contract
 

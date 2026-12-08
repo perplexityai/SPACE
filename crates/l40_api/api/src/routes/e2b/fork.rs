@@ -59,8 +59,10 @@ pub(super) async fn fork_sandbox(
 ) -> Result<(StatusCode, Json<serde_json::Value>), E2bApiError> {
     let actor = actor.ok_or_else(E2bApiError::unauthorized)?;
     let source_sandbox_id = parse_fork_source_sandbox_id(&source_sandbox_id)?;
+    let delete_after_seconds = super::parse_delete_after(request.delete_after)?;
     let request = ForkRequest::from_wire(request.timeout, request.count)
-        .map_err(|error| E2bApiError::bad_request(error.to_string()))?;
+        .map_err(|error| E2bApiError::bad_request(error.to_string()))?
+        .with_delete_after_seconds(delete_after_seconds);
     let idempotency_key = parse_idempotency_key(&headers)?;
     let store = PublicOperationStore::new(state.pool.clone());
     let federated_owner = super::lifecycle::federated_owner_ref(&federated);
@@ -133,6 +135,13 @@ pub(super) async fn fork_sandbox(
     let scope = super::ecw_access_scope(&org, &federated);
     let source =
         super::fetch_scoped_sandbox(&state, &scope, &source_sandbox_id.to_string()).await?;
+    // The target keeps the source's suspend, so the window needs a suspending source.
+    super::validate_delete_after(
+        request.delete_after_seconds(),
+        request.timeout().get(),
+        super::e2b_lifecycle_config_from_policy(&source.auto_lifecycle)
+            .is_some_and(|config| config.auto_pause),
+    )?;
     let operation_actor_user_id =
         fork_execution_actor_id(actor.id, actor.org_id, source.user_id, source.org_id);
     // A legacy local source keeps local semantics through the bridge: the fork
