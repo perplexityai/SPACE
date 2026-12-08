@@ -1,27 +1,17 @@
 //! System-template builds, release resolution, and `:latest` tag promotion.
-use super::super::build_runner::{BuildEnvelope, PendingBuildJob, extract_conflict_job_id};
-use super::guards::{TRANSIENT_RETRIES, is_transient_error};
+use super::super::build_runner::{BuildEnvelope, extract_conflict_job_id};
+use super::super::guards::{
+    api_err, error_is_retryable_conflict, extract_twin_original_release_id,
+};
 use super::*;
-use crate::admin_client::{CliError, interpret_response};
-use crate::runtime::decode;
-use crate::runtime::upgrade::guards::{TemplateReleaseRow, api_err, error_is_retryable_conflict};
-use crate::runtime::upgrade::{guards::extract_twin_original_release_id, state::UpgradeState};
+use crate::admin_client::interpret_response;
 use jiff::{SignedDuration, Timestamp};
-use pplx_space_content_digest::ContentHash;
-use pplx_space_execution_spec::EnvironmentReference as Env;
-use pplx_space_template_model::TemplateReference;
-use pplx_space_template_model::{BuildRunId, SystemTemplate, TemplateBuildJobState as JobState};
+use pplx_space_template_model::{TemplateBuildJobState as JobState, TemplateReference};
 use reqwest::{RequestBuilder, StatusCode};
-use serde_json::{Value, json};
-use std::time::Duration;
-use tokio::time::Instant;
-use uuid::Uuid;
 const IDEMPOTENCY_KEY_HEADER: &str = "Idempotency-Key";
 const MAX_TAG_RACES: usize = 3;
 const HTTP_CAP: Duration = Duration::from_secs(30);
-type PollOut = (JobState, BuildEnvelope);
 type BuildArg = (SystemTemplate, Option<ContentHash>, Duration);
-type BuildOut = (BuildRunId, RebuiltTemplateRelease);
 type RelCtx<'a> = (RelRows<'a>, &'a UpgradeState);
 type DlMsg<'a> = (Instant, &'a dyn Fn() -> String);
 pub(super) fn fmt_dur(d: Duration) -> String {
@@ -29,9 +19,8 @@ pub(super) fn fmt_dur(d: Duration) -> String {
 }
 pub(super) fn rem_dl(dl: Instant, msg: impl FnOnce() -> String) -> Res<Duration> {
     let rem = dl.saturating_duration_since(Instant::now());
-    (!rem.is_zero())
-        .then_some(rem)
-        .ok_or_else(|| CliError::Unsupported(msg()))
+    chk!(!rem.is_zero(), Err(CliError::Unsupported(msg())));
+    Ok(rem)
 }
 fn is_live_state(s: JobState) -> bool {
     use JobState::*;
@@ -43,8 +32,9 @@ fn is_reservation_conflict(body: &str) -> bool {
     };
     let k = |d: &Value| d.get("key").and_then(Value::as_str) == Some("reserved_at");
     let a = v.get("details").and_then(Value::as_array);
-    let r = a.is_some_and(|x| x.iter().any(k)) || extract_conflict_job_id(body).is_some();
-    error_is_retryable_conflict(body) || r
+    error_is_retryable_conflict(body)
+        || a.is_some_and(|x| x.iter().any(k))
+        || extract_conflict_job_id(body).is_some()
 }
 async fn has_active_build(ctx: Ctx<'_>, tpl: SystemTemplate, id: BuildRunId) -> Res<bool> {
     let p1 = format!("/templates/{tpl}/builds/{id}");
@@ -70,9 +60,8 @@ pub(super) async fn clear_pend(c: Ctx<'_>, st: &mut UpgradeState, t: SystemTempl
             let k = j.idempotency_key;
             return unsup!("pending {t} {k} lacks job_id; run `build --clear-pending`");
         };
-        if j.content_hash.is_none() && has_active_build(c, t, jid).await? {
-            return unsup!("pending {t} build is still active");
-        }
+        let done = j.content_hash.is_some() || !has_active_build(c, t, jid).await?;
+        chk!(done, unsup!("pending {t} build is still active"));
     }
     st.pending_build_jobs.retain(|j| !is_t(j));
     c.save_state(st)
@@ -102,8 +91,10 @@ pub(super) async fn send_dl(c: Ctx<'_>, req: RequestBuilder, (dl, t): DlMsg<'_>)
         err = c.wait_interrupted() => Err(err),
     }
 }
-type TplJob = (SystemTemplate, BuildRunId);
-async fn wait_dl(c: Ctx<'_>, (tpl, jid): TplJob, (dl, tmo_d): (Instant, Duration)) -> Res<PollOut> {
+type PollOut = (JobState, BuildEnvelope);
+type BuildOut = (BuildRunId, RebuiltTemplateRelease);
+type WaitJob = ((SystemTemplate, BuildRunId), (Instant, Duration));
+async fn wait_dl(c: Ctx<'_>, ((tpl, jid), (dl, tmo_d)): WaitJob) -> Res<PollOut> {
     let url = c.client.admin_url(format!("/templates/{tpl}/builds/{jid}"));
     let dur = fmt_dur(tmo_d);
     let tmo = || format!("timed out waiting for {tpl} build {jid} after {dur}");
@@ -113,13 +104,10 @@ async fn wait_dl(c: Ctx<'_>, (tpl, jid): TplJob, (dl, tmo_d): (Instant, Duration
             Ok(raw) => {
                 let env: BuildEnvelope = decode(&raw, "build status")?;
                 let ok = env.job_id == jid && env.template_name == Some(tpl);
-                let Some(st) = env.state.filter(|_| ok) else {
-                    return Err(CliError::Decode("build status mismatch".into()));
-                };
-                use JobState::{Pending, Running};
-                if !matches!(st, Pending | Running) {
-                    return Ok((st, env));
-                }
+                let bad = || CliError::Decode("build status mismatch".into());
+                let st = env.state.filter(|_| ok).ok_or_else(bad)?;
+                let live = matches!(st, JobState::Pending | JobState::Running);
+                chk!(live, Ok((st, env)));
             }
             Err(e) if is_transient_error(&e) => {}
             Err(e) => return Err(e),
@@ -133,10 +121,10 @@ pub(super) async fn build_tpl(ctx: Ctx<'_>, st: &mut UpgradeState, a: BuildArg) 
     ctx.check_interrupted()?;
     let (env, dl) = (ctx.args.environment, Instant::now() + timeout);
     let b_tmo = || format!("timed out during {tpl} build");
-    let b_res = base_hash
-        .map(|h| format!("seed@{h}").parse::<TemplateReference>())
-        .transpose();
-    let base = b_res.map_err(|e| CliError::Argument(e.to_string()))?;
+    let b_opt = base_hash.map(|h| format!("seed@{h}").parse::<TemplateReference>());
+    let base = b_opt
+        .transpose()
+        .map_err(|e| CliError::Argument(e.to_string()))?;
     let is_act = |j: &&PendingBuildJob| j.terminal_state.is_none() && j.template == tpl && !j.drill;
     let ok_r =
         |e: &PendingBuildJob| (e.environment, &e.base) == (env, &base) && e.publish_tags.is_empty();
@@ -156,10 +144,9 @@ pub(super) async fn build_tpl(ctx: Ctx<'_>, st: &mut UpgradeState, a: BuildArg) 
         if let Some(id) = pending.job_id {
             break id;
         }
-        if resumed && !pending.has_live_idempotency_window() {
-            let k = pending.idempotency_key;
-            return unsup!("pending {tpl} build key {k} expired");
-        }
+        let k = pending.idempotency_key;
+        let ok_w = !resumed || pending.has_live_idempotency_window();
+        chk!(ok_w, unsup!("pending {tpl} build key {k} expired"));
         let mut ambig = resumed;
         match post_job(ctx, (&pending, dl), &mut ambig).await {
             Ok(id) => {
@@ -195,14 +182,14 @@ pub(super) async fn build_tpl(ctx: Ctx<'_>, st: &mut UpgradeState, a: BuildArg) 
             }
             Err(err) => {
                 let k = pending.idempotency_key;
+                st.pending_build_jobs.retain(|j| j.idempotency_key != k);
                 if ambig {
-                    pending.error = Some(match &err {
+                    let b = match &err {
                         CliError::Api { body, .. } => body.clone(),
                         o => o.to_string(),
-                    });
+                    };
+                    pending.error = Some(b);
                     st.upsert_pending_build(pending);
-                } else {
-                    st.pending_build_jobs.retain(|j| j.idempotency_key != k);
                 }
                 ctx.save_state(st)?;
                 return Err(err);
@@ -213,13 +200,14 @@ pub(super) async fn build_tpl(ctx: Ctx<'_>, st: &mut UpgradeState, a: BuildArg) 
     let content_hash = match pending.content_hash {
         Some(ch) => ch,
         None => {
-            let (bst, status) = wait_dl(ctx, (tpl, job_id), (dl, timeout)).await?;
+            let (bst, status) = wait_dl(ctx, ((tpl, job_id), (dl, timeout))).await?;
             let (Succeeded, Some(ch)) = (bst, status.content_hash) else {
-                st.pending_build_jobs.retain(|j| j.idempotency_key != pkey);
-                ctx.save_state(st)?;
+                if matches!(bst, Failed | PublishFailed) {
+                    st.pending_build_jobs.retain(|j| j.idempotency_key != pkey);
+                    ctx.save_state(st)?;
+                }
                 let error = status.error.unwrap_or_else(|| "no error detail".into());
-                let ch = status.content_hash;
-                let jid = job_id.to_string();
+                let (jid, ch) = (job_id.to_string(), status.content_hash);
                 return Err(match bst {
                     Succeeded => CliError::Decode(format!("{tpl} {job_id} omitted content_hash")),
                     Failed | PublishFailed => CliError::Build {
@@ -262,10 +250,8 @@ async fn post_job(ctx: Ctx<'_>, (j, dl): PostIn<'_>, amb: &mut bool) -> Res<Buil
             Ok(raw) => {
                 *amb = true;
                 let acc: BuildEnvelope = decode(&raw, "system template build")?;
-                if acc.template_name != Some(tpl) {
-                    let m = format!("build named {:?} instead of {tpl}", acc.template_name);
-                    return Err(CliError::Decode(m));
-                }
+                let bad = || CliError::Decode(format!("build {:?} != {tpl}", acc.template_name));
+                chk!(acc.template_name == Some(tpl), Err(bad()));
                 return Ok(acc.job_id);
             }
             Err(CliError::Api { status: 409, body }) => {
@@ -280,9 +266,7 @@ async fn post_job(ctx: Ctx<'_>, (j, dl): PostIn<'_>, amb: &mut bool) -> Res<Buil
             Err(err) => {
                 let is_4xx = matches!(&err, CliError::Api { status, .. } if *status < 500);
                 let tr = is_transient_error(&err);
-                if is_4xx && !tr {
-                    return Err(err);
-                }
+                chk!(!(is_4xx && !tr), Err(err));
                 *amb = true;
                 if tr && let Ok(r) = rem_dl(dl, tmo) {
                     ctx.sleep(BUILD_POLL.min(r)).await?;
@@ -303,15 +287,17 @@ type CasIn = (Uuid, Uuid, bool);
 async fn cas_latest_tag(ctx: Ctx<'_>, st: &mut UpgradeState, tpl: &str, a: CasIn) -> Res<Uuid> {
     let (mut target, exp_old, twin_ok) = a;
     let req = json!({ "tag": "latest", "expected_current_release_id": exp_old });
-    let (mut redir, mut races, mut tries) = (false, 0, 0);
+    let had_prior = twin_ok && st.rebuild.pending_latest_rollbacks.contains_key(tpl);
+    let (mut redir, mut ambig, mut drop_rb) = (false, had_prior, false);
+    let (mut races, mut tries) = (0, 0);
+    let is_5xx = |e: &CliError| matches!(e, CliError::Api { status, .. } if *status >= 500);
     let res: Res<Uuid> = loop {
         if twin_ok {
+            st.rebuild.pending_latest_rollbacks.remove(tpl);
             if target != exp_old {
                 let j = json!({ "previous_release_id": exp_old, "promoted_release_id": target });
                 let ent = serde_json::from_value(j).expect("ent");
                 st.rebuild.pending_latest_rollbacks.insert(tpl.into(), ent);
-            } else {
-                st.rebuild.pending_latest_rollbacks.remove(tpl);
             }
             ctx.save_state(st)?;
         }
@@ -319,8 +305,8 @@ async fn cas_latest_tag(ctx: Ctx<'_>, st: &mut UpgradeState, tpl: &str, a: CasIn
         match ctx.put_1::<_, Value>(&p, &req).await {
             Ok(_) => break Ok(target),
             Err(CliError::Api { status: 409, body }) => {
-                let orig_opt = (twin_ok && !redir).then(|| extract_twin_original_release_id(&body));
-                if let Some(orig) = orig_opt.flatten() {
+                let orig = (twin_ok && !redir).then(|| extract_twin_original_release_id(&body));
+                if let Some(orig) = orig.flatten() {
                     (target, redir, races, tries) = (orig, true, 0, 0);
                     continue;
                 }
@@ -329,13 +315,16 @@ async fn cas_latest_tag(ctx: Ctx<'_>, st: &mut UpgradeState, tpl: &str, a: CasIn
                     ctx.sleep(BUILD_POLL).await?;
                     continue;
                 }
+                drop_rb = !ambig;
                 break Err(api_err(409, body));
             }
             Err(CliError::Api { status: 412, body }) => {
                 let ok = live_lat(ctx, tpl).await?.map(|x| x.0) == Some(target);
+                drop_rb = !ambig;
                 break ok.then_some(target).ok_or_else(|| api_err(412, body));
             }
-            Err(err) if is_transient_error(&err) => {
+            Err(err) if is_transient_error(&err) || is_5xx(&err) => {
+                ambig = true;
                 if twin_ok {
                     ctx.check_interrupted()?;
                 }
@@ -343,18 +332,23 @@ async fn cas_latest_tag(ctx: Ctx<'_>, st: &mut UpgradeState, tpl: &str, a: CasIn
                 if cur == Some(target) {
                     break Ok(target);
                 }
-                if cur == Some(exp_old) && tries < TRANSIENT_RETRIES {
-                    tries += 1;
-                    ctx.sleep(BUILD_POLL).await?;
-                    continue;
+                if cur == Some(exp_old) {
+                    if is_transient_error(&err) && tries < TRANSIENT_RETRIES {
+                        tries += 1;
+                        ctx.sleep(BUILD_POLL).await?;
+                        continue;
+                    }
+                    drop_rb = true;
                 }
                 break Err(err);
             }
-            Err(err) => break Err(err),
+            Err(err) => {
+                drop_rb = !ambig && !is_5xx(&err);
+                break Err(err);
+            }
         }
     };
-    let api_rej = matches!(&res, Err(e @ CliError::Api { .. }) if !is_transient_error(e));
-    if twin_ok && api_rej {
+    if twin_ok && drop_rb {
         st.rebuild.pending_latest_rollbacks.remove(tpl);
         ctx.save_state(st)?;
     }
@@ -369,9 +363,8 @@ pub(super) async fn promote_tag(c: Ctx<'_>, s: &mut UpgradeState, a: PromIn<'_>)
         if cur == Some((pid, r.content_hash)) {
             return Ok(pid);
         }
-        if cur.map(|x| x.0) != Some(e.previous_release_id) {
-            return unsup!("pending :latest recovery for {t} points to {pid}");
-        }
+        let ok_p = cur.map(|x| x.0) == Some(e.previous_release_id);
+        chk!(ok_p, unsup!("pending :latest for {t} -> {pid}"));
     }
     let prev = ex.map_or(p, |e| e.previous_release_id);
     cas_latest_tag(c, s, t, (r.release_id, prev, true)).await
@@ -380,7 +373,16 @@ type RevIn<'a> = (&'a str, PendingLatestRollback);
 pub(super) async fn revert_latest_tag(c: Ctx<'_>, s: &mut UpgradeState, a: RevIn<'_>) -> Res<()> {
     let (t, e) = a;
     let cas = (e.previous_release_id, e.promoted_release_id, false);
-    cas_latest_tag(c, s, t, cas).await?;
+    match cas_latest_tag(c, s, t, cas).await {
+        Ok(_) => {}
+        Err(CliError::Api { status: 412, body }) => {
+            let ok = live_lat(c, t)
+                .await?
+                .is_some_and(|x| x.0 != e.promoted_release_id);
+            chk!(ok, Err(api_err(412, body)));
+        }
+        Err(err) => return Err(err),
+    }
     s.rebuild.pending_latest_rollbacks.remove(t);
     c.save_state(s)
 }
@@ -411,19 +413,21 @@ fn known_env_release(ids: &[Uuid], env: Env, st: &UpgradeState) -> Option<Uuid> 
 type TplHash<'a> = (&'a str, ContentHash);
 const NO_META: &str = "created no release and /template-releases omits execution_metadata";
 fn pick_rel((tpl, hash): TplHash<'_>, p: &PendingBuildJob, (after, st): RelCtx<'_>) -> Res<Uuid> {
-    let m = matching_releases(after, tpl, hash);
-    let created: Vec<_> = match p.prior_release_ids.as_deref() {
-        Some(b) => m.iter().copied().filter(|id| !b.contains(id)).collect(),
-        None => Vec::new(),
+    let mut m = matching_releases(after, tpl, hash);
+    m.retain(|id| !st.drill_release_ids.contains(id));
+    if let Some(id) = known_env_release(&m, p.environment, st) {
+        return Ok(id);
+    }
+    let Some(b) = p.prior_release_ids.as_deref() else {
+        return unsup!("{tpl}@{hash} {NO_META}; pass --extra-rebuilt-spec");
     };
-    let dup = || format!("multiple new {tpl}@{hash}: {created:?}");
-    match created.as_slice() {
-        [only] => Ok(*only),
-        [] => match known_env_release(&m, p.environment, st) {
-            Some(id) => Ok(id),
-            None => unsup!("{tpl}@{hash} {NO_META}; pass --extra-rebuilt-spec"),
-        },
-        _ => Err(CliError::Decode(dup())),
+    let cr: Vec<_> = m.into_iter().filter(|id| !b.contains(id)).collect();
+    match cr.as_slice() {
+        [id] if env_for(st, *id, false).is_none() => Ok(*id),
+        [_, _, ..] => Err(CliError::Decode(format!(
+            "multiple new {tpl}@{hash}: {cr:?}"
+        ))),
+        _ => unsup!("{tpl}@{hash} {NO_META}; pass --extra-rebuilt-spec"),
     }
 }
 type RelVec = Vec<RebuiltTemplateRelease>;
@@ -435,19 +439,20 @@ pub(super) fn resolve_ext(sp: &[ExtraRebuiltSpec], env: Env, rc: RelCtx<'_>) -> 
         let m = matching_releases(rels, name, hash);
         let (id, ver) = match rid_opt {
             Some(id) if !m.contains(&id) => return bad_arg!("{name}@{hash}={id} not found"),
-            Some(id) if st.drill_release_ids.contains(&id) => {
-                return bad_arg!("{name}@{hash}={id} is a --drill release");
-            }
             Some(id) => {
+                let not_d = !st.drill_release_ids.contains(&id);
+                chk!(not_d, bad_arg!("{id} is a --drill release"));
                 if let Some(rec) = env_for(st, id, false).filter(|&r| r != env) {
                     return bad_arg!("{name}@{hash}={id} is recorded for {rec}, not {env}");
                 }
                 (id, env_for(st, id, true) == Some(env))
             }
-            None => match known_env_release(&m, env, st) {
-                Some(id) => (id, true),
-                None => return bad_arg!("{name}@{hash} unrecorded on {env}; pass =<uuid>"),
-            },
+            None => {
+                let Some(id) = known_env_release(&m, env, st) else {
+                    return bad_arg!("{name}@{hash} unrecorded on {env}; pass =<uuid>");
+                };
+                (id, true)
+            }
         };
         out.push(mk_rel(name, ((id, hash), (env, None), ver)));
     }

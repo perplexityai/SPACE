@@ -555,14 +555,14 @@ impl UpgradeStateStore {
     pub(super) fn reset(&self) -> Result<bool, StateFileError> {
         let file_name = validate_file_path(&self.path)?;
         let chk = |st: Option<&UpgradeState>| {
-            let Some(s) = st.filter(|s| s.rebuild.has_pending_recovery()) else {
+            let Some(h) = st.and_then(UpgradeState::pending_rebuild_hint) else {
                 return Ok(());
             };
-            let mut h = s
-                .target_environment
-                .map_or_else(String::new, |e| format!(" --environment {e}"));
-            h.push_str(&format_state_file_flag(self.custom_path, &self.path));
-            Err(StateFileError::PendingRebuildRecovery(self.path.clone(), h))
+            let f = format!(
+                "{h}{}",
+                format_state_file_flag(self.custom_path, &self.path)
+            );
+            Err(StateFileError::PendingRebuildRecovery(self.path.clone(), f))
         };
         if self.dry_run {
             let loaded = self.load()?;
