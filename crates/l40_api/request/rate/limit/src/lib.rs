@@ -683,5 +683,9 @@ mod metrics {
     }
 }
 
+mod config;
+
+pub use config::{MIN_RPS, RateLimitConfigError, RequestRateLimitConfig, parse_limits};
+
 #[cfg(test)]
 mod tests;
