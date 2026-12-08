@@ -258,7 +258,7 @@ pub(crate) struct RebuildTemplatesArgs {
     /// Pool staging mode (`guest-kernel` pins manual pools; `latest-refresh` awaits autoscaler).
     #[arg(long, value_enum, default_value_t = RebuildTemplatesModeArg::GuestKernel)]
     pub(crate) mode: RebuildTemplatesModeArg,
-    /// Derived rebuilt release (`<template>@<digest>[=<release-id>]`) to warm and tag `:latest`.
+    /// Derived rebuilt release or `=<release-id>` system override (`<template>@<digest>[=<release-id>]`).
     #[arg(long = "extra-rebuilt-spec", value_name = "SPEC")]
     pub(crate) extra_rebuilt_specs: Vec<ExtraRebuiltSpec>,
     /// JSON file listing custom manual warm-pool `disk_io_max_*` limits to preserve.

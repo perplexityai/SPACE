@@ -1,28 +1,24 @@
-use std::{
-    path::Path,
-    str::FromStr,
-    sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    },
-};
-
 use axum::{
     Json, Router,
-    extract::{Path as AxumPath, State},
+    extract::{Path as P, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
-    routing::{get, post, put},
+    routing::{delete, get, post, put},
 };
 use clap::{Parser, ValueEnum};
 use serde_json::{Value, json};
-use tokio::sync::Mutex;
+use std::{
+    path::Path,
+    str::FromStr,
+    sync::Arc,
+    sync::atomic::{AtomicUsize, Ordering},
+};
+use tokio::sync::{Mutex, watch};
 use uuid::Uuid;
 
-use super::{ExtraRebuiltSpec, RebuildTemplatesModeArg};
+use super::{ExtraRebuiltSpec, RebuildTemplatesArgs, RebuildTemplatesModeArg};
 use crate::{
     admin_client::{AdminClient, CliError},
-    cli::{Cli, Commands, RuntimeCommands, RuntimeUpgradeCommands},
     runtime::tests::{E0, E1, with_server},
 };
 
@@ -39,17 +35,18 @@ const H_RT_NEW: &str = "sha256:2323232323232323232323232323232323232323232323232
 const H_EXTRA: &str = "sha256:3131313131313131313131313131313131313131313131313131313131313131";
 
 type SharedMock = Arc<Mutex<MockCluster>>;
+type S = State<SharedMock>;
 
 fn rel_row(id: &str, tpl: &str, hash: &str, latest: bool, ts: &str) -> Value {
     json!({ "id": id, "template_name": tpl, "runtime": "fc", "content_hash": hash, "tags": if latest { vec!["latest"] } else { vec![] }, "created_at": ts })
 }
 
 fn pool_row(rel: (&str, &str, &str), shape: (u64, u64, u64), owner: &str, enabled: bool) -> Value {
-    json!({ "id": Uuid::now_v7().to_string(), "template_release_id": rel.0, "template_name": rel.1, "content_hash": rel.2, "vcpu": shape.0, "memory_mib": shape.1, "disk_mib": 8192, "target_ready_slots": shape.2, "refill_per_tick": 1, "max_warming_slots": 2, "namespace": "space-sandboxes", "enabled": enabled, "encryptable": false, "managed_by": owner, "ready_slots": 0, "created_at": "2026-06-01T00:00:00Z", "updated_at": "2026-12-07T01:00:06Z" })
+    json!({ "id": Uuid::now_v7().to_string(), "template_release_id": rel.0, "template_name": rel.1, "content_hash": rel.2, "vcpu": shape.0, "memory_mib": shape.1, "disk_mib": 8192, "target_ready_slots": shape.2, "refill_per_tick": 1, "max_warming_slots": 2, "enabled": enabled, "encryptable": false, "managed_by": owner, "ready_slots": 0, "created_at": "2026-06-01T00:00:00Z", "updated_at": "2026-12-07T01:00:06Z" })
 }
 
 fn pol_row(tpl: &str, vcpu: u64, mem: u64, min_slots: u64, retain: u64) -> Value {
-    json!({ "template_name": tpl, "runtime": "fc", "vcpu": vcpu, "memory_mib": mem, "min_ready_slots": min_slots, "max_ready_slots": 4, "refill_per_tick": 1, "max_warming_slots": 2, "retain_releases": retain, "enabled": true, "updated_at": "2026-06-01T00:00:00Z" })
+    json!({ "template_name": tpl, "runtime": "fc", "vcpu": vcpu, "memory_mib": mem, "min_ready_slots": min_slots, "max_ready_slots": 6, "refill_per_tick": 1, "max_warming_slots": 2, "retain_releases": retain, "enabled": true, "updated_at": "2026-06-01T00:00:00Z" })
 }
 
 fn shape_u64(b: &Value, k: &str) -> (u64, u64, u64) {
@@ -60,58 +57,49 @@ fn shape_u64(b: &Value, k: &str) -> (u64, u64, u64) {
 #[derive(Default)]
 struct MockCluster {
     cluster_id: Option<&'static str>,
+    default_env: Option<&'static str>,
     target_state: &'static str,
     releases: Vec<Value>,
     pools: Vec<Value>,
     policies: Vec<Value>,
     events: Vec<String>,
     submitted_builds: Vec<(String, Option<String>, Value)>,
-    seed_409_once: bool,
+    seed_409_once: Option<&'static str>,
     status_503_once: bool,
-    releases_503_after_seed_once: bool,
+    releases_503_after_seed: usize,
     stall_rt_build: bool,
     cache_hit_no_new_release: bool,
     stall_pool_ready: bool,
     switch_cluster_on_pool_wait: bool,
     autoscale_seed_policy_io: bool,
+    fail_on_tag_call: Option<usize>,
+    interrupt_on_first_tag: bool,
+    sig_tx: Option<watch::Sender<Option<&'static str>>>,
+    twin_tag_503s: usize,
+    tag_calls: usize,
     pool_reads: AtomicUsize,
 }
 
 impl MockCluster {
     fn standard() -> Self {
-        let (bare, t0) = (
-            H_EXTRA.strip_prefix("sha256:").unwrap(),
-            "2026-06-01T00:00:00Z",
-        );
+        let bare = H_EXTRA.strip_prefix("sha256:").unwrap();
+        let (t0, t_anc) = ("2026-06-01T00:00:00Z", "2026-01-01T00:00:00Z");
+        let anc_id = "01900000-0000-7000-8000-000000000100";
         let h_anc = "sha256:1010101010101010101010101010101010101010101010101010101010101010";
+        let rt_k = (RT_OLD_REL, "code-runtime", H_RT_OLD);
+        let rt_p = pool_row(rt_k, (2, 2048, 3), "manual", true);
+        let ex_k = (EXTRA_REL, "worker-app", bare);
+        let ex_p = pool_row(ex_k, (2, 1024, 1), "manual", true);
         Self {
+            default_env: Some(E1),
             target_state: "allowed",
             releases: vec![
-                rel_row(
-                    "01900000-0000-7000-8000-000000000100",
-                    "seed",
-                    h_anc,
-                    false,
-                    "2026-01-01T00:00:00Z",
-                ),
+                rel_row(anc_id, "seed", h_anc, false, t_anc),
                 rel_row(SEED_OLD_REL, "seed", H_SEED_OLD, true, t0),
                 rel_row(RT_OLD_REL, "code-runtime", H_RT_OLD, true, t0),
                 rel_row(EXTRA_REL, "worker-app", bare, false, "2026-11-01T00:00:00Z"),
             ],
-            pools: vec![
-                pool_row(
-                    (RT_OLD_REL, "code-runtime", H_RT_OLD),
-                    (2, 2048, 3),
-                    "manual",
-                    true,
-                ),
-                pool_row(
-                    (EXTRA_REL, "worker-app", bare),
-                    (2, 1024, 1),
-                    "manual",
-                    true,
-                ),
-            ],
+            pools: vec![rt_p, ex_p],
             policies: vec![pol_row("seed", 2, 1024, 2, 1)],
             ..Self::default()
         }
@@ -127,19 +115,11 @@ async fn get_pools(State(st): State<SharedMock>) -> Json<Vec<Value>> {
     let mut s = st.lock().await;
     let prev_reads = s.pool_reads.fetch_add(1, Ordering::SeqCst);
     let has_seed = s.releases.iter().any(|r| r["id"] == SEED_NEW_REL);
-    let seeded = s
-        .pools
-        .iter()
-        .any(|p| p["template_release_id"] == SEED_NEW_REL);
-    if s.autoscale_seed_policy_io && has_seed && !seeded {
+    let is_sn = |p: &Value| p["template_release_id"] == SEED_NEW_REL;
+    if s.autoscale_seed_policy_io && has_seed && !s.pools.iter().any(is_sn) {
         s.events.push("autoscale_seed:seed".into());
-        let r = pool_row(
-            (SEED_NEW_REL, "seed", H_SEED_NEW),
-            (2, 1024, 2),
-            "autoscaler",
-            true,
-        );
-        s.pools.push(r);
+        let ns = (SEED_NEW_REL, "seed", H_SEED_NEW);
+        s.pools.push(pool_row(ns, (2, 1024, 2), "autoscaler", true));
     }
     if s.switch_cluster_on_pool_wait && prev_reads >= 1 {
         s.cluster_id = Some("01900000-0000-7000-8000-00000000c1b1");
@@ -153,19 +133,17 @@ async fn get_pools(State(st): State<SharedMock>) -> Json<Vec<Value>> {
 }
 
 async fn put_pool(State(st): State<SharedMock>, Json(b): Json<Value>) -> Response {
+    assert!(b.get("namespace").is_none());
     let mut s = st.lock().await;
     let tpl = b["template_name"].as_str().unwrap().to_string();
     let rel_id = b["template_release_id"].as_str().unwrap();
     let req_h = b.get("content_hash").and_then(Value::as_str);
-    let stored = s.releases.iter().find(|r| {
-        r["id"] == rel_id
-            && r["template_name"] == tpl
-            && req_h.is_none_or(|h| r["content_hash"] == h)
+    let hit = s.releases.iter().find(|r| {
+        let ok_h = req_h.is_none_or(|h| r["content_hash"] == h);
+        r["id"] == rel_id && r["template_name"] == tpl && ok_h
     });
-    let Some(stored) = stored
-        .and_then(|r| r["content_hash"].as_str())
-        .map(String::from)
-    else {
+    let hash_opt = hit.and_then(|r| r["content_hash"].as_str());
+    let Some(stored) = hash_opt.map(String::from) else {
         return (StatusCode::NOT_FOUND, "release mismatch").into_response();
     };
     s.events.push(format!("put_pool:{tpl}"));
@@ -178,134 +156,161 @@ async fn put_pool(State(st): State<SharedMock>, Json(b): Json<Value>) -> Respons
         ex["enabled"] = b["enabled"].clone();
         return Json(ex.clone()).into_response();
     }
-    let row = pool_row(
-        (rel_id, &tpl, &stored),
-        sh,
-        "manual",
-        b["enabled"].as_bool().unwrap(),
-    );
+    let en = b["enabled"].as_bool().unwrap();
+    let row = pool_row((rel_id, &tpl, &stored), sh, "manual", en);
     s.pools.push(row.clone());
     Json(row).into_response()
+}
+
+async fn delete_pool(State(st): S, P(id): P<String>) -> Response {
+    let mut s = st.lock().await;
+    s.events.push(format!("delete_pool:{id}"));
+    if let Some(ex) = s.pools.iter_mut().find(|p| p["id"] == id) {
+        ex["enabled"] = json!(false);
+        ex["target_ready_slots"] = json!(0);
+        return Json(ex.clone()).into_response();
+    }
+    StatusCode::NOT_FOUND.into_response()
 }
 
 async fn put_policy(State(st): State<SharedMock>, Json(b): Json<Value>) -> Json<Value> {
     let mut s = st.lock().await;
     let tpl = b["template_name"].as_str().unwrap().to_string();
-    s.events
-        .push(format!("put_policy:{tpl}:retain={}", b["retain_releases"]));
+    let ret = &b["retain_releases"];
+    s.events.push(format!("put_policy:{tpl}:retain={ret}"));
     let has_io = b.get("disk_io_max_operations_per_sec").is_some();
     let mut row = b.clone();
-    row["runtime"] = json!("fc");
-    row["updated_at"] = json!("2026-12-07T01:00:10Z");
-    row["disk_io_source"] = if has_io {
-        json!("warm_pool")
-    } else {
-        Value::Null
-    };
-    if let Some(ex) = s.policies.iter_mut().find(|p| {
+    (row["runtime"], row["updated_at"]) = (json!("fc"), json!("2026-12-07T01:00:10Z"));
+    row["disk_io_source"] = json!(has_io.then_some("warm_pool"));
+    match s.policies.iter_mut().find(|p| {
         p["template_name"] == tpl && p["vcpu"] == b["vcpu"] && p["memory_mib"] == b["memory_mib"]
     }) {
-        *ex = row.clone();
-    } else {
-        s.policies.push(row.clone());
+        Some(ex) => *ex = row.clone(),
+        None => s.policies.push(row.clone()),
     }
-    let rt_manual = s
-        .pools
-        .iter()
-        .any(|p| p["template_release_id"] == RT_NEW_TWIN_REL && p["managed_by"] == "manual");
-    if b["enabled"] == true && has_io && tpl == "code-runtime" && !rt_manual {
-        let rel = (RT_NEW_TWIN_REL, "code-runtime", H_RT_NEW);
-        let mut seeded = pool_row(rel, shape_u64(&b, "min_ready_slots"), "autoscaler", true);
+    let is_rt_man =
+        |p: &Value| p["template_release_id"] == RT_NEW_TWIN_REL && p["managed_by"] == "manual";
+    if b["enabled"] == true && has_io && tpl == "code-runtime" && !s.pools.iter().any(is_rt_man) {
+        let orig =
+            s.default_env == Some(E0) && s.releases.iter().any(|r| r["id"] == RT_NEW_ORIG_REL);
+        let rid = [RT_NEW_TWIN_REL, RT_NEW_ORIG_REL][usize::from(orig)];
+        let sh = shape_u64(&b, "min_ready_slots");
+        let mut seeded = pool_row((rid, "code-runtime", H_RT_NEW), sh, "autoscaler", true);
         seeded["updated_at"] = json!("2026-12-07T01:00:11Z");
-        s.pools
-            .retain(|p| p["template_release_id"] != RT_NEW_TWIN_REL);
+        s.pools.retain(|p| p["template_release_id"] != rid);
         s.pools.push(seeded);
     }
     Json(row)
 }
 
 async fn post_build(
-    State(st): State<SharedMock>,
-    AxumPath(tpl): AxumPath<String>,
-    headers: HeaderMap,
+    State(st): S,
+    P(tpl): P<String>,
+    h: HeaderMap,
     Json(b): Json<Value>,
 ) -> Response {
     let mut s = st.lock().await;
-    let idem = headers
-        .get("Idempotency-Key")
-        .and_then(|v| v.to_str().ok())
-        .map(String::from);
+    let hv = h.get("Idempotency-Key").and_then(|v| v.to_str().ok());
     s.events.push(format!("post_build:{tpl}"));
-    s.submitted_builds.push((tpl.clone(), idem, b));
+    s.submitted_builds
+        .push((tpl.clone(), hv.map(String::from), b));
     let jid = Uuid::now_v7().to_string();
-    if tpl == "seed" && std::mem::replace(&mut s.seed_409_once, false) {
-        let err = json!({ "code": "conflict", "details": [{ "key": "job_id", "value": jid }] });
-        return (StatusCode::CONFLICT, Json(err)).into_response();
+    if let Some(kind) = (tpl == "seed").then(|| s.seed_409_once.take()).flatten() {
+        let det = match kind {
+            "job" => json!([{ "key": "job_id", "value": jid }]),
+            "unknown" => json!([{ "key": "reserved_at", "value": "0" }]),
+            _ => json!([]),
+        };
+        let body = json!({ "code": "conflict", "details": det });
+        return (StatusCode::CONFLICT, Json(body)).into_response();
     }
-    (
-        StatusCode::ACCEPTED,
-        Json(json!({ "job_id": jid, "template_name": tpl })),
-    )
-        .into_response()
+    let ok = json!({ "job_id": jid, "template_name": tpl });
+    (StatusCode::ACCEPTED, Json(ok)).into_response()
 }
 
-async fn get_build_status(
-    State(st): State<SharedMock>,
-    AxumPath((tpl, jid)): AxumPath<(String, String)>,
-) -> Response {
+async fn get_build_status(State(st): S, P((tpl, jid)): P<(String, String)>) -> Response {
     let mut s = st.lock().await;
     if std::mem::replace(&mut s.status_503_once, false) {
         return (StatusCode::SERVICE_UNAVAILABLE, "outage").into_response();
     }
     if tpl == "code-runtime" && s.stall_rt_build {
-        return Json(json!({ "job_id": jid, "template_name": tpl, "state": "running" }))
-            .into_response();
+        let r = json!({ "job_id": jid, "template_name": tpl, "state": "running" });
+        return Json(r).into_response();
     }
-    let (rel_id, nh, ts) = if tpl == "seed" {
-        (SEED_NEW_REL, H_SEED_NEW, "2026-12-07T01:00:01Z")
-    } else {
-        (RT_NEW_TWIN_REL, H_RT_NEW, "2026-12-07T01:00:02Z")
+    let (rel_id, nh, ts) = match tpl == "seed" {
+        true => (SEED_NEW_REL, H_SEED_NEW, "2026-12-07T01:00:01Z"),
+        false => (RT_NEW_TWIN_REL, H_RT_NEW, "2026-12-07T01:00:02Z"),
     };
     let hit = tpl == "seed" && s.cache_hit_no_new_release;
     if !hit && !s.releases.iter().any(|r| r["id"] == rel_id) {
         s.releases.push(rel_row(rel_id, &tpl, nh, false, ts));
     }
-    let hash = if hit { H_SEED_OLD } else { nh };
-    Json(json!({ "job_id": jid, "template_name": tpl, "state": "succeeded", "content_hash": hash }))
-        .into_response()
+    let h = if hit { H_SEED_OLD } else { nh };
+    let r = json!({ "job_id": jid, "template_name": tpl, "state": "succeeded", "content_hash": h });
+    Json(r).into_response()
 }
 
-async fn put_tag(
-    State(st): State<SharedMock>,
-    AxumPath(id): AxumPath<String>,
-    Json(b): Json<Value>,
-) -> Response {
+async fn put_tag(State(st): S, P(id): P<String>, Json(b): Json<Value>) -> Response {
     assert_eq!(b["tag"], "latest");
-    st.lock().await.events.push(format!("put_tag:{id}"));
+    let mut s = st.lock().await;
+    s.tag_calls += 1;
+    if s.fail_on_tag_call == Some(s.tag_calls) {
+        return (StatusCode::BAD_REQUEST, "injected tag failure").into_response();
+    }
     if id == RT_NEW_TWIN_REL {
+        s.events.push(format!("put_tag:{id}"));
+        if s.twin_tag_503s > 0 {
+            s.twin_tag_503s -= 1;
+            if let Some(tx) = s.sig_tx.take() {
+                let _ = tx.send(Some("SIGINT"));
+            }
+            return (StatusCode::SERVICE_UNAVAILABLE, "transient").into_response();
+        }
         let msg = json!({ "message": format!("not original; tag its original release {RT_NEW_ORIG_REL}") });
         return (StatusCode::CONFLICT, Json(msg)).into_response();
     }
+    let hit = s.releases.iter().find(|r| r["id"] == id);
+    let tpl = hit.map_or("code-runtime", |r| r["template_name"].as_str().unwrap());
+    let tpl = tpl.to_string();
+    if let Some(exp) = b.get("expected_current_release_id").and_then(Value::as_str) {
+        let is_exp = |r: &Value| {
+            let lat = r["tags"].as_array().unwrap().contains(&json!("latest"));
+            r["template_name"] == tpl && r["id"] == exp && lat
+        };
+        if !s.releases.iter().any(is_exp) {
+            return (StatusCode::PRECONDITION_FAILED, "cas mismatch").into_response();
+        }
+    }
+    for r in s.releases.iter_mut().filter(|r| r["template_name"] == tpl) {
+        let tags: &[&str] = if r["id"] == id { &["latest"] } else { &[] };
+        r["tags"] = json!(tags);
+    }
+    s.events.push(format!("put_tag:{id}"));
     Json(json!({ "id": id })).into_response()
 }
 
 fn mock_router(state: SharedMock) -> Router {
-    let envs = |target: &'static str| {
-        let row = |e, st| json!({ "environment_ref": e, "state": st, "memory_retired": false });
-        json!({ "generation": 7, "default_environment_ref": E0, "legacy_unbound_allowed": false, "environments": [row(E0, "allowed"), row(E1, target)] })
+    let cid = "01900000-0000-7000-8000-00000000c1a0";
+    let e2 = "sha256:2222222222222222222222222222222222222222222222222222222222222222";
+    let envs = |def: Option<&'static str>, st: &'static str| {
+        let row = |e, s| json!({ "environment_ref": e, "state": s, "memory_retired": false });
+        json!({ "generation": 7, "default_environment_ref": def, "legacy_unbound_allowed": false, "environments": [row(E0, "allowed"), row(E1, st), row(e2, "allowed")] })
+    };
+    let rels = |State(st): State<SharedMock>| async move {
+        let mut s = st.lock().await;
+        if s.releases.iter().any(|r| r["id"] == SEED_NEW_REL) && s.releases_503_after_seed > 0 {
+            s.releases_503_after_seed -= 1;
+            return (StatusCode::SERVICE_UNAVAILABLE, "transient").into_response();
+        }
+        Json(s.releases.clone()).into_response()
     };
     let api = Router::new()
-        .route("/cluster", get(|State(st): State<SharedMock>| async move { Json(json!({ "id": st.lock().await.cluster_id.unwrap_or("01900000-0000-7000-8000-00000000c1a0"), "name": "alpha" })) }))
-        .route("/runtime-environments", get(move |State(st): State<SharedMock>| async move { Json(envs(st.lock().await.target_state)) }))
+        .route("/cluster", get(move |State(st): State<SharedMock>| async move { Json(json!({ "id": st.lock().await.cluster_id.unwrap_or(cid), "name": "alpha" })) }))
+        .route("/runtime-environments", get(move |State(st): State<SharedMock>| async move { let s = st.lock().await; Json(envs(s.default_env, s.target_state)) }))
         .route("/warm-pool-policy-capabilities", get(|| async { Json(json!({ "disk_io": { "max_operations_per_sec": 25000, "max_bandwidth_mib_per_sec": 300 } })) }))
-        .route("/template-releases", get(|State(st): State<SharedMock>| async move {
-            let mut s = st.lock().await;
-            if s.releases.iter().any(|r| r["id"] == SEED_NEW_REL) && std::mem::replace(&mut s.releases_503_after_seed_once, false) {
-                return (StatusCode::SERVICE_UNAVAILABLE, "transient").into_response();
-            }
-            Json(s.releases.clone()).into_response()
-        }))
+        .route("/template-releases", get(rels))
         .route("/warm-pools", get(get_pools).put(put_pool))
+        .route("/warm-pools/{pool_id}", delete(delete_pool))
         .route("/warm-pool-policies", get(|State(st): State<SharedMock>| async move { Json(st.lock().await.policies.clone()) }).put(put_policy))
         .route("/system-templates/{template}/builds", post(post_build))
         .route("/templates/{template}/builds/{job_id}", get(get_build_status))
@@ -313,35 +318,33 @@ fn mock_router(state: SharedMock) -> Router {
     Router::new().nest("/admin/api/v1", api).with_state(state)
 }
 
+#[derive(Parser)]
+struct T {
+    #[command(flatten)]
+    a: RebuildTemplatesArgs,
+}
+
 async fn run_mock(
-    mock: MockCluster,
+    mut m: MockCluster,
     extra: &str,
     sf: &Path,
 ) -> (Result<Value, CliError>, SharedMock) {
     let raw = format!(
-        "space-admin-cli runtime upgrade rebuild-templates --environment {E1} --json --state-file {} {extra}",
+        "t --environment {E1} --json --state-file {} {extra}",
         sf.display()
     );
-    let Commands::Runtime {
-        command:
-            RuntimeCommands::Upgrade {
-                command: RuntimeUpgradeCommands::RebuildTemplates(args),
-            },
-    } = Cli::try_parse_from(raw.split_whitespace()).unwrap().command
-    else {
-        unreachable!()
-    };
-    let shared = Arc::new(Mutex::new(mock));
+    let args = T::try_parse_from(raw.split_whitespace()).unwrap().a;
+    let (sig_tx, sig_rx) = watch::channel(None);
+    m.sig_tx = m.interrupt_on_first_tag.then_some(sig_tx);
+    let shared = Arc::new(Mutex::new(m));
     let (clone, mut slot) = (Arc::clone(&shared), None);
     let out = &mut slot;
     with_server(mock_router(shared), |c: AdminClient| async move {
-        *out = Some(c.upgrade_rebuild_templates(args).await);
+        *out = Some(c.run_upgrade_rebuild(args, sig_rx).await);
     })
     .await;
-    (
-        slot.unwrap().map(|s| serde_json::from_str(&s).unwrap()),
-        clone,
-    )
+    let val = slot.unwrap().map(|s| serde_json::from_str(&s).unwrap());
+    (val, clone)
 }
 
 fn event_pos(events: &[String], needle: &str) -> usize {
@@ -350,29 +353,20 @@ fn event_pos(events: &[String], needle: &str) -> usize {
 
 #[test]
 fn rebuild_cli_and_spec_parsing_contracts() {
+    let sub = format!("c runtime upgrade rebuild-templates --environment {E1}");
+    crate::cli::Cli::try_parse_from(sub.split_whitespace()).unwrap();
     for &m in RebuildTemplatesModeArg::value_variants() {
-        let parsed = RebuildTemplatesModeArg::from_str(&m.to_string(), false).unwrap();
-        assert_eq!(parsed, m);
+        let got = RebuildTemplatesModeArg::from_str(&m.to_string(), false);
+        assert_eq!(got.unwrap(), m);
     }
     let _ = RebuildTemplatesModeArg::from_str("bogus", false).unwrap_err();
     let bare = H_EXTRA.strip_prefix("sha256:").unwrap();
     let exp_id = Some(Uuid::parse_str(EXTRA_REL).unwrap());
-    for d in [
-        format!("@{H_EXTRA}"),
-        format!(":{H_EXTRA}"),
-        format!(":{bare}"),
-    ] {
-        let p = ExtraRebuiltSpec::from_str(&format!("worker-app{d}={EXTRA_REL}")).unwrap();
-        assert_eq!(
-            (p.template_name.as_str(), p.release_id),
-            ("worker-app", exp_id)
-        );
+    for (sep, h) in [('@', H_EXTRA), (':', H_EXTRA), (':', bare)] {
+        let p = ExtraRebuiltSpec::from_str(&format!("worker-app{sep}{h}={EXTRA_REL}")).unwrap();
+        assert!(p.template_name.as_str() == "worker-app" && p.release_id == exp_id);
     }
-    for bad in [
-        "no-delim",
-        "worker-app@not-hex",
-        "worker-app@sha256:abcd=bad",
-    ] {
+    for bad in ["no-delim", "a@not-hex", "a@sha256:aa=bad"] {
         let _ = ExtraRebuiltSpec::from_str(bad).unwrap_err();
     }
 }
@@ -388,12 +382,13 @@ async fn dry_run_validates_target_and_previews_without_mutations() {
     assert!(matches!(res.unwrap_err(), CliError::Argument(m) if m.contains("does not execute")));
 
     let extra = format!("--dry-run --extra-rebuilt-spec worker-app@{H_EXTRA}={EXTRA_REL}");
-    let (res, mock) = run_mock(MockCluster::standard(), &extra, &sf).await;
+    let mut dry = MockCluster::standard();
+    dry.releases[0]["tags"] = json!([dry.releases[0]["content_hash"].clone()]);
+    let (res, mock) = run_mock(dry, &extra, &sf).await;
     let out = res.unwrap();
     assert_eq!(out["dry_run"], true);
-    assert_eq!(out["policy_guards"][0]["guarded_retain_releases"], 2);
-    assert!(!sf.exists());
-    assert!(mock.lock().await.events.is_empty());
+    assert_eq!(out["policy_guards"][0]["guarded_retain_releases"], 3);
+    assert!(!sf.exists() && mock.lock().await.events.is_empty());
 }
 
 #[tokio::test]
@@ -402,42 +397,56 @@ async fn guest_kernel_rebuild_stages_pools_preserves_custom_disk_io_and_restores
     let sf = dir.path().join("state.json");
     let io_path = dir.path().join("disk_io.json");
     write_custom_io(&io_path);
+
+    let mut pre = MockCluster::standard();
+    pre.default_env = Some(E0);
+    let ts_o = "2026-06-02T00:00:00Z";
+    let orig_rt = rel_row(RT_NEW_ORIG_REL, "code-runtime", H_RT_NEW, false, ts_o);
+    pre.releases.push(orig_rt.clone());
+    let pre_arg = format!("--custom-manual-disk-io-json {}", io_path.display());
+    let (pre_res, _) = run_mock(pre, &pre_arg, &dir.path().join("pre.json")).await;
+    assert!(matches!(pre_res.unwrap_err(), CliError::Unsupported(m) if m.contains("digest twin")));
+
+    let io_disp = io_path.display();
     let extra = format!(
-        "--custom-manual-disk-io-json {} --extra-rebuilt-spec worker-app@{H_EXTRA}={EXTRA_REL}",
-        io_path.display()
+        "--custom-manual-disk-io-json {io_disp} --extra-rebuilt-spec worker-app@{H_EXTRA}={EXTRA_REL}"
     );
+    let e2 = "sha256:2222222222222222222222222222222222222222222222222222222222222222";
     let mut mock = MockCluster::standard();
+    (mock.default_env, mock.autoscale_seed_policy_io) = (Some(e2), true);
+    (mock.seed_409_once, mock.status_503_once) = (Some("job"), true);
+    (mock.releases_503_after_seed, mock.twin_tag_503s) = (1, 3);
+    mock.releases.push(orig_rt);
+    mock.policies.push(pol_row("code-runtime", 2, 2048, 0, 1));
     mock.policies[0]["disk_io_source"] = json!("warm_pool");
     mock.policies[0]["disk_io_max_operations_per_sec"] = json!(15000);
     mock.policies[0]["disk_io_max_bandwidth_mib_per_sec"] = json!(200);
-    mock.autoscale_seed_policy_io = true;
-    mock.seed_409_once = true;
-    mock.status_503_once = true;
     let (res, shared) = run_mock(mock, &extra, &sf).await;
     let report = res.unwrap();
-
     let tags =
         json!({ "seed": SEED_NEW_REL, "code-runtime": RT_NEW_ORIG_REL, "worker-app": EXTRA_REL });
     assert_eq!(report["promoted_latest_tags"], tags);
     assert_eq!(report["custom_disk_io_seeds"][0], "code-runtime:2:2048");
 
     let g = shared.lock().await;
-    let pos = |n| event_pos(&g.events, n);
+    let pos = |n: &str| event_pos(&g.events, n);
+    let seed_tag = format!("put_tag:{SEED_NEW_REL}");
+    let rt_tag = format!("put_tag:{RT_NEW_TWIN_REL}");
     assert!(pos("put_policy:seed:retain=2") < pos("post_build:seed"));
     assert!(pos("autoscale_seed:seed") < pos("put_pool:seed"));
+    assert!(pos("put_pool:code-runtime") < pos(&seed_tag) && pos(&seed_tag) < pos(&rt_tag));
     assert!(g.events.iter().any(|e| e == "put_pool:worker-app"));
-    assert_eq!(g.submitted_builds.len(), 2);
-    assert!(g.submitted_builds[0].1.is_some());
+    assert!(g.submitted_builds.len() == 2 && g.submitted_builds[0].1.is_some());
     let exp_base = format!("seed@{H_SEED_NEW}");
     assert_eq!(g.submitted_builds[1].2["base"], exp_base);
-    assert_eq!(g.policies[0]["retain_releases"], 1);
-    assert_eq!(g.policies[1]["enabled"], false);
+    assert!(g.policies[0]["retain_releases"] == 1 && g.policies[1]["retain_releases"] == 1);
+    assert_eq!(g.policies[1]["max_ready_slots"], 6);
 
     let saved_sf: Value = serde_json::from_slice(&std::fs::read(&sf).unwrap()).unwrap();
     let rb = &saved_sf["rebuild"];
-    assert_eq!(rb["completed"], true);
-    assert!(rb.get("temp_policy_restores").is_none());
-    assert!(rb["pinned_autoscale_manual_pool_ids"][0].is_string());
+    assert!(rb["completed"] == true && rb["pinned_autoscale_manual_pool_ids"][0].is_string());
+    let no_tmp = rb.get("temp_policy_restores").is_none();
+    assert!(no_tmp && rb.get("pending_latest_rollbacks").is_none());
 }
 
 #[tokio::test]
@@ -446,102 +455,131 @@ async fn abort_and_latest_refresh_fences_preserve_rollback_safety() {
     let p = |n| dir.path().join(n);
     let rj = |n| serde_json::from_slice::<Value>(&std::fs::read(p(n)).unwrap()).unwrap();
 
+    let mut rej = MockCluster::standard();
+    rej.seed_409_once = Some("rejected");
+    let (rej_r, rej_m) = run_mock(rej, "", &p("stall.json")).await;
+    assert!(rej_r.unwrap_err().to_string().contains("409"));
+    let rb0 = &rj("stall.json")["rebuild"];
+    assert!(rb0.get("pending_build_jobs").is_none());
+    assert_eq!(rej_m.lock().await.policies[0]["retain_releases"], 1);
+    let mut unk = MockCluster::standard();
+    unk.seed_409_once = Some("unknown");
+    let (unk_r, unk_m) = run_mock(unk, "", &p("stall.json")).await;
+    assert!(unk_r.unwrap_err().to_string().contains("409"));
+    let p_seed = &rj("stall.json")["rebuild"]["pending_build_jobs"]["seed"];
+    let idem0 = p_seed["idempotency_key"].clone();
+    assert!(idem0.is_string() && unk_m.lock().await.policies[0]["retain_releases"] == 2);
     let mut rel_fail = MockCluster::standard();
-    rel_fail.releases_503_after_seed_once = true;
-    let (rf_res, _) = run_mock(rel_fail, "", &p("stall.json")).await;
-    let _ = rf_res.unwrap_err();
-    assert!(rj("stall.json")["rebuild"]["pending_build_jobs"]["seed"].is_object());
+    rel_fail.releases_503_after_seed = 4;
+    let (rel_r, rel_m) = run_mock(rel_fail, "", &p("stall.json")).await;
+    assert!(rel_r.unwrap_err().to_string().contains("503"));
+    assert_eq!(json!(rel_m.lock().await.submitted_builds[0].1), idem0);
+    let seed_ovr = format!("--extra-rebuilt-spec seed@{H_SEED_OLD}={SEED_OLD_REL}");
+    let (ovr_err, _) = run_mock(MockCluster::standard(), &seed_ovr, &p("stall.json")).await;
+    let ovr_s = ovr_err.unwrap_err().to_string();
+    assert!(ovr_s.contains("pending seed build"));
 
-    let t1 = "2026-12-07T01:00:01Z";
-    let seed_new = rel_row(SEED_NEW_REL, "seed", H_SEED_NEW, false, t1);
+    let ts1 = "2026-12-07T01:00:01Z";
+    let seed_new = rel_row(SEED_NEW_REL, "seed", H_SEED_NEW, false, ts1);
     let mut stall = MockCluster::standard();
     stall.releases.push(seed_new.clone());
     stall.stall_rt_build = true;
     let (res, stall_mock) = run_mock(stall, "--build-timeout 0.02s", &p("stall.json")).await;
-    let _ = res.unwrap_err();
-    assert_eq!(stall_mock.lock().await.submitted_builds.len(), 1);
-    let saved = rj("stall.json");
-    assert!(saved["rebuild"]["pending_build_jobs"]["code-runtime"].is_object());
-    assert_eq!(
-        saved["rebuild"]["temp_policy_restores"]["seed:2:1024"]["retain_releases"],
-        1
-    );
+    assert!(res.is_err() && stall_mock.lock().await.submitted_builds.len() == 1);
+    let saved = &rj("stall.json")["rebuild"];
+    assert!(saved["pending_build_jobs"]["code-runtime"].is_object());
+    let rest_ret = &saved["temp_policy_restores"]["seed:2:1024"]["retain_releases"];
+    assert_eq!(rest_ret, 1);
     assert_eq!(stall_mock.lock().await.policies[0]["retain_releases"], 3);
     let mut resume = MockCluster::standard();
     resume.releases.push(seed_new);
     let (res2, resume_mock) = run_mock(resume, "", &p("stall.json")).await;
-    let _ = res2.unwrap();
-    assert!(resume_mock.lock().await.submitted_builds.is_empty());
+    assert!(res2.is_ok() && resume_mock.lock().await.submitted_builds.is_empty());
+    let (res3, ovr_rt) = run_mock(MockCluster::standard(), &seed_ovr, &p("stall.json")).await;
+    let sb = &ovr_rt.lock().await.submitted_builds;
+    assert!(res3.is_ok() && sb.len() == 1 && sb[0].0 == "code-runtime");
+    assert_eq!(sb[0].2["base"], format!("seed@{H_SEED_OLD}"));
 
     let mut sw = MockCluster::standard();
-    sw.stall_pool_ready = true;
-    sw.switch_cluster_on_pool_wait = true;
+    (sw.stall_pool_ready, sw.switch_cluster_on_pool_wait) = (true, true);
     let (res, sw_mock) = run_mock(sw, "--pool-timeout 0.02s", &p("sw.json")).await;
     assert!(res.unwrap_err().to_string().contains("belongs to cluster"));
-    let sw_evs = &sw_mock.lock().await.events;
-    assert!(!sw_evs.iter().any(|e| e.starts_with("put_tag:")));
+    let has_pfx = |evs: &[String], q| evs.iter().any(|e| e.starts_with(q));
+    assert!(!has_pfx(&sw_mock.lock().await.events, "put_tag:"));
     assert!(rj("sw.json")["rebuild"]["temp_policy_restores"]["seed:2:1024"].is_object());
 
     let io_path = p("abort_io.json");
     write_custom_io(&io_path);
-    let io_arg = format!(
-        "--pool-timeout 0.02s --custom-manual-disk-io-json {}",
-        io_path.display()
-    );
+    let io_disp = io_path.display();
+    let io_arg = format!("--pool-timeout 0.02s --custom-manual-disk-io-json {io_disp}");
+    let tn = format!("put_tag:{SEED_NEW_REL}");
+    let to = format!("put_tag:{SEED_OLD_REL}");
     let mut abort = MockCluster::standard();
     abort.stall_pool_ready = true;
     let (_, abort_mock) = run_mock(abort, &io_arg, &p("abort.json")).await;
-    let abort_snap = abort_mock.lock().await;
-    let evs = &abort_snap.events;
-    let restore_pos = evs
-        .iter()
-        .rposition(|e| e == "put_policy:seed:retain=1")
-        .unwrap();
-    assert!(event_pos(evs, &format!("put_tag:{SEED_OLD_REL}")) < restore_pos);
-    let abort_retry = MockCluster {
-        releases: abort_snap.releases.clone(),
-        pools: abort_snap.pools.clone(),
-        policies: abort_snap.policies.clone(),
-        ..MockCluster::standard()
-    };
-    drop(abort_snap);
+    let ab = abort_mock.lock().await;
+    let p_ret = event_pos(&ab.events, "put_policy:seed:retain=1");
+    assert!(!ab.events.contains(&tn) && event_pos(&ab.events, &to) < p_ret);
+    let mut abort_retry = MockCluster::standard();
+    (abort_retry.releases, abort_retry.pools) = (ab.releases.clone(), ab.pools.clone());
+    abort_retry.policies.clone_from(&ab.policies);
+    drop(ab);
     let (retry_res, retry_mock) = run_mock(abort_retry, &io_arg, &p("abort.json")).await;
     assert_eq!(retry_res.unwrap()["custom_disk_io_seeds"], json!([]));
-    let retry_evs = &retry_mock.lock().await.events;
-    assert!(
-        !retry_evs
-            .iter()
-            .any(|e| e.starts_with("put_policy:code-runtime:"))
-    );
+    let r_evs = &retry_mock.lock().await.events;
+    assert!(!has_pfx(r_evs, "put_policy:code-runtime:"));
+
+    let rt_t = format!("put_tag:{RT_NEW_TWIN_REL}");
+    for (f, intr) in [("partial.json", false), ("sig.json", true)] {
+        let mut m = MockCluster::standard();
+        (m.interrupt_on_first_tag, m.twin_tag_503s) = (intr, usize::from(intr));
+        m.fail_on_tag_call = (!intr).then_some(2);
+        let (r, mk) = run_mock(m, "", &p(f)).await;
+        assert!(!intr || r.unwrap_err().to_string().contains("interrupted by SIGINT"));
+        let evs = &mk.lock().await.events;
+        let rt_n = evs.iter().filter(|&e| e == &rt_t).count();
+        assert!(event_pos(evs, &tn) < event_pos(evs, &to) && (!intr || rt_n == 1));
+        assert!(rj(f)["rebuild"].get("pending_latest_rollbacks").is_none());
+    }
 
     let mut cache = MockCluster::standard();
     cache.cache_hit_no_new_release = true;
-    let err = run_mock(cache, "", &p("cache.json")).await.0.unwrap_err();
-    assert!(err.to_string().contains("omits execution_metadata"));
+    let (cache_res, cache_mock) = run_mock(cache, "", &p("cache.json")).await;
+    let msg = cache_res.unwrap_err().to_string();
+    assert!(msg.contains("omits execution_metadata"));
+    let cache_rb = &rj("cache.json")["rebuild"];
+    assert!(cache_rb.get("pending_build_jobs").is_none());
+    let mut cache_ovr = MockCluster::standard();
+    let cm_rels = cache_mock.lock().await.releases.clone();
+    cache_ovr.releases = cm_rels;
+    let (co_res, _) = run_mock(cache_ovr, &seed_ovr, &p("cache.json")).await;
+    let _ = co_res.unwrap();
 
     let mut lr = MockCluster::standard();
-    lr.policies.extend([
-        pol_row("seed", 4, 4096, 0, 2),
-        pol_row("seed", 8, 8192, 1, 2),
-    ]);
+    lr.policies.push(pol_row("seed", 4, 4096, 0, 2));
+    lr.policies.push(pol_row("seed", 8, 8192, 1, 2));
     let ns = (SEED_NEW_REL, "seed", H_SEED_NEW);
-    lr.pools
-        .push(pool_row(ns, (8, 8192, 1), "autoscaler", true));
-    lr.pools
-        .extend([(2, 1024), (4, 4096)].map(|(v, m)| pool_row(ns, (v, m, 0), "manual", false)));
-    let (lr_res, _) = run_mock(lr, "--mode latest-refresh", &p("lr.json")).await;
-    let lr_out = lr_res.unwrap();
-    let seed_acts: Vec<_> = lr_out["pool_actions"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|a| a["template_name"] == "seed")
-        .map(|a| a["action"].as_str().unwrap())
-        .collect();
-    let exp = [
-        "unfence_autoscale_manual",
-        "keep_zero_min_fenced_disabled",
-        "await_autoscaler",
-    ];
-    assert_eq!(seed_acts, exp);
+    let auto_p = pool_row(ns, (8, 8192, 1), "autoscaler", true);
+    lr.pools.push(auto_p);
+    for (v, m) in [(2, 1024), (4, 4096)] {
+        lr.pools.push(pool_row(ns, (v, m, 0), "manual", false));
+    }
+    let seed_acts = |v: Value| -> Vec<String> {
+        let arr = v["pool_actions"].as_array().unwrap();
+        let f = arr.iter().filter(|a| a["template_name"] == "seed");
+        f.map(|a| a["action"].as_str().unwrap().into()).collect()
+    };
+    let (lr_res, lr_mock) = run_mock(lr, "--mode latest-refresh", &p("lr.json")).await;
+    let (a0, a1) = ("unfence_autoscale_manual", "keep_zero_min_fenced_disabled");
+    assert_eq!(seed_acts(lr_res.unwrap()), [a0, a1, "await_autoscaler"]);
+    let mut lr2 = MockCluster::standard();
+    let lrg = lr_mock.lock().await;
+    (lr2.releases, lr2.pools) = (lrg.releases.clone(), lrg.pools.clone());
+    lr2.policies.clone_from(&lrg.policies);
+    drop(lrg);
+    lr2.policies[0]["min_ready_slots"] = json!(0);
+    let (lr2_res, lr2_mock) = run_mock(lr2, "--mode latest-refresh", &p("lr.json")).await;
+    assert_eq!(seed_acts(lr2_res.unwrap())[0], a1);
+    let lr2_g = lr2_mock.lock().await;
+    assert!(has_pfx(&lr2_g.events, "delete_pool:") && lr2_g.policies[0]["min_ready_slots"] == 0);
 }
