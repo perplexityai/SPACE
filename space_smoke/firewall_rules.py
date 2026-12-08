@@ -182,6 +182,8 @@ class FirewallRulesControl(AdminApi, Protocol):
 
     def firewall_rules_assignment_recorded(self, node_name: str) -> bool: ...
 
+    def worker_network_slots(self, node_name: str) -> list[dict[str, Any]]: ...
+
     def smoke_traffic_rules(self, node_name: str) -> list[str]: ...
 
     def acquire_worker_cordon_mutation(self) -> Callable[[], None]: ...
@@ -959,10 +961,19 @@ class FirewallRulesAssertions:
         self.expect_rules(guest, on, revision)
 
     def expect_idle_rules(self, on: Worker, revision: Mapping[str, Any]) -> None:
-        """Each idle slot's namespace on `on` enforces exactly `revision`'s rules; there is one at least."""
+        """Each healthy ready idle slot's namespace on `on` enforces exactly `revision`'s rules; there is one at least.
 
-        readbacks = self._control.firewall_rules_readbacks(on.name, None)
-        self._fixture.verify(bool(readbacks), f"{on.name} must keep an idle slot", worker=on.name)
+        A slot goes ready only after installing the accepted ruleset, so one still being created or reset isn't judged.
+        """
+
+        slots = self._control.worker_network_slots(on.name)
+        ready = {
+            f"sns-{slot['slot_id']:06d}"
+            for slot in slots
+            if slot["state"] == "ready" and slot["health"] == "healthy" and slot["sandbox_id"] is None
+        }
+        readbacks = [readback for readback in self._control.firewall_rules_readbacks(on.name, None) if readback.netns in ready]
+        self._fixture.verify(bool(readbacks), f"{on.name} must keep a ready idle slot", worker=on.name, slots=slots)
         for readback in readbacks:
             self._judge_readback(readback, revision, f"idle slot {readback.netns} on {on.name}")
 
