@@ -3,6 +3,12 @@
 //!
 //! Locks: the opener's ([`open_round`](crate::open_round)), then the wakeup's.
 //!
+//! An answer that can't settle the check yet, one settling or an early
+//! verdict, is asked again once its round, asked `t` after issuance or the
+//! last resume, is `t` minus `first_check_in` plus 10 s old, from 10 s to
+//! [`SETTLING_RECHECK_MAX`], so re-asks made when due double from 10 s. A
+//! round asked past the attempt deadline waits [`REPORT_MAX_AGE`].
+//!
 //! Each round is charged at most once while its node can be asked. Past the
 //! attempt deadline, a check whose node's trigger is held is charged on every
 //! lease without asking, so it fails at `max_attempts` even if the hold never
@@ -31,10 +37,21 @@ use crate::{
     UnknownReason, Wakeup, roll_back,
 };
 
+/// The first and shortest wait before asking a settling answer again.
+pub(crate) const SETTLING_RECHECK_FIRST: Duration = Duration::from_secs(10);
+/// The longest wait before asking a settling answer again, for a round asked
+/// before the attempt deadline.
+pub(crate) const SETTLING_RECHECK_MAX: Duration = Duration::from_secs(160);
+
 /// How a check paces and judges its node. No production values are approved.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CheckPolicy {
-    /// How long after asking, waiting or retrying the check is next due.
+    /// When an issued target's first check falls due, as issuance schedules
+    /// it; settling re-asks double from 10 s after it.
+    pub first_check_in: Duration,
+    /// How long after asking, waiting or retrying the check is next due; an
+    /// ask, or a wait on a settling answer, falls due sooner if its round is to
+    /// be asked again sooner.
     pub revisit_in: Duration,
     /// Past this long after issuance, or the rollout's last resume, each
     /// re-ask charges an attempt, and so does each lease that finds the node's
@@ -256,43 +273,44 @@ async fn check(
         Err(refusal) => return Ok(Check::Refused(refusal)),
     };
     // On one clock reading, under the locks.
-    let (due, attempts, issued_at, round, document, current, fresh, overdue) = sqlx::query_as::<
-        _,
-        (
-            bool,
-            i64,
-            OffsetDateTime,
-            Option<i64>,
-            Option<String>,
-            bool,
-            bool,
-            bool,
-        ),
-    >(sql!(
-        "WITH clock AS (SELECT clock_timestamp() AS reading)
-             SELECT coalesce(i.next_check_at <= clock.reading, false),
-                    i.attempts,
-                    i.issued_at,
-                    o.accepted_round,
-                    o.accepted_report::text,
-                    coalesce(clock.reading
-                             < o.accepted_round_issued_at + make_interval(secs => $3), false),
-                    coalesce(o.accepted_round_issued_at
-                                 > clock.reading - make_interval(secs => $5)
-                             AND o.accepted_round_issued_at >= i.issued_at, false),
-                    clock.reading >= i.issued_at + make_interval(secs => $4)
-             FROM clock, firewall_rules_rollout_items i
-             JOIN firewall_rules_node_observations o ON o.node_id = i.node_id
-             WHERE i.rollout_id = $1
-               AND i.node_id = $2"
-    ))
-    .bind(target.rollout_id)
-    .bind(target.node_id)
-    .bind(REPORT_MAX_AGE.as_secs_f64())
-    .bind(policy.attempt_deadline.as_secs_f64())
-    .bind(policy.proof_max_age.as_secs_f64())
-    .fetch_one(&mut **tx)
-    .await?;
+    let (due, attempts, issued_at, round, document, answered_at, reading, fresh, overdue) =
+        sqlx::query_as::<
+            _,
+            (
+                bool,
+                i64,
+                OffsetDateTime,
+                Option<i64>,
+                Option<String>,
+                Option<OffsetDateTime>,
+                OffsetDateTime,
+                bool,
+                bool,
+            ),
+        >(sql!(
+            "WITH clock AS (SELECT clock_timestamp() AS reading)
+                 SELECT coalesce(i.next_check_at <= clock.reading, false),
+                        i.attempts,
+                        i.issued_at,
+                        o.accepted_round,
+                        o.accepted_report::text,
+                        o.accepted_round_issued_at,
+                        clock.reading,
+                        coalesce(o.accepted_round_issued_at
+                                     > clock.reading - make_interval(secs => $4)
+                                 AND o.accepted_round_issued_at >= i.issued_at, false),
+                        clock.reading >= i.issued_at + make_interval(secs => $3)
+                 FROM clock, firewall_rules_rollout_items i
+                 JOIN firewall_rules_node_observations o ON o.node_id = i.node_id
+                 WHERE i.rollout_id = $1
+                   AND i.node_id = $2"
+        ))
+        .bind(target.rollout_id)
+        .bind(target.node_id)
+        .bind(policy.attempt_deadline.as_secs_f64())
+        .bind(policy.proof_max_age.as_secs_f64())
+        .fetch_one(&mut **tx)
+        .await?;
     if !due {
         return Ok(Check::NotDue);
     }
@@ -332,10 +350,16 @@ async fn check(
                     }
                     // Stale or early evidence settles, so its verdict never
                     // charges or fails the item.
-                    Some(_) if current => {
-                        return wait(tx, target, policy, Wait::Settling { round }).await;
-                    }
-                    Some(_) => Some(round),
+                    Some(_) => match answered_at
+                        .map(|answered_at| asked_again_at(policy, issued_at, answered_at))
+                        .filter(|again| *again > reading)
+                    {
+                        Some(again) => {
+                            let settling = Check::Waiting(Wait::Settling { round });
+                            return wait_until(tx, target, policy, again, settling).await;
+                        }
+                        None => Some(round),
+                    },
                     None => None,
                 }
             }
@@ -372,10 +396,36 @@ async fn check(
         (Err(_), _) => return Ok(Check::Refused(OpenRefusal::Lapsed)),
     };
     asking.commit().await?;
-    let waiting = Requeue::Wait {
-        next_check_in: policy.revisit_in,
+    // Due by the time a settling answer to it would be asked again; checked
+    // unanswered then, it just waits.
+    let asked_at = OffsetDateTime::from_unix_timestamp_nanos(question.issued_at.as_nanosecond())
+        .map_err(|error| sqlx::Error::Decode(Box::new(error)))?;
+    let again = asked_again_at(policy, issued_at, asked_at);
+    wait_until(tx, target, policy, again, Check::Asked(question)).await
+}
+
+/// When a round asked at `asked_at` is to be asked again if its answer can't
+/// settle the check, for an item issued or last resumed at `issued_at`: once
+/// it is `t` minus `first_check_in` plus 10 s old, from 10 s to
+/// [`SETTLING_RECHECK_MAX`], `t` being how long after `issued_at` it was
+/// asked, or [`REPORT_MAX_AGE`] old if it was asked past the attempt deadline.
+fn asked_again_at(
+    policy: &CheckPolicy,
+    issued_at: OffsetDateTime,
+    asked_at: OffsetDateTime,
+) -> OffsetDateTime {
+    // Too long to hold is longer than any time between stored times.
+    let signed = |wait: Duration| time::Duration::try_from(wait).unwrap_or(time::Duration::MAX);
+    let asked_in = asked_at - issued_at;
+    let after = if asked_in < signed(policy.attempt_deadline) {
+        asked_in
+            .saturating_sub(signed(policy.first_check_in))
+            .saturating_add(signed(SETTLING_RECHECK_FIRST))
+            .clamp(signed(SETTLING_RECHECK_FIRST), signed(SETTLING_RECHECK_MAX))
+    } else {
+        signed(REPORT_MAX_AGE)
     };
-    end_lease(tx, target, &waiting, Check::Asked(question)).await
+    asked_at.saturating_add(after)
 }
 
 /// `document`'s answer, if it is about `locked`'s assignment and epoch. A
@@ -634,6 +684,36 @@ async fn wait(
         next_check_in: policy.revisit_in,
     };
     end_lease(tx, target, &waiting, Check::Waiting(wait)).await
+}
+
+/// End the lease waiting as [`wait`] does, but due by `again` if that is
+/// sooner, on the item row's lock.
+async fn wait_until(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    target: &LeasedTarget,
+    policy: &CheckPolicy,
+    again: OffsetDateTime,
+    waited: Check,
+) -> Result<Check, sqlx::Error> {
+    let waiting = Requeue::Wait {
+        next_check_in: policy.revisit_in,
+    };
+    let ended = end_lease(tx, target, &waiting, waited).await?;
+    if !matches!(ended, Check::Refused(_)) {
+        sqlx::query(sql!(
+            "UPDATE firewall_rules_rollout_items
+             SET next_check_at = $3
+             WHERE rollout_id = $1
+               AND node_id = $2
+               AND next_check_at > $3"
+        ))
+        .bind(target.rollout_id)
+        .bind(target.node_id)
+        .bind(again)
+        .execute(&mut **tx)
+        .await?;
+    }
+    Ok(ended)
 }
 
 /// End the lease as `ending`, returning `ended`; under the item lock only a

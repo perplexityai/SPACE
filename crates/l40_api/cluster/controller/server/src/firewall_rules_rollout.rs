@@ -129,8 +129,6 @@ pub(crate) struct Config {
     /// expiry and are handled one after another, so it must cover
     /// `active_limit` of them.
     pub(crate) lease: Duration,
-    /// When an issued target's first check falls due.
-    pub(crate) first_check_in: Duration,
     /// The targets a rolling rollout may have leased, or issued and not yet
     /// proved.
     pub(crate) active_limit: u64,
@@ -225,7 +223,7 @@ pub(crate) async fn tick(pool: &PgPool, config: &Config) -> Result<Vec<Handled>,
         let issued = issue_canary_and_release(
             &mut conn,
             &target,
-            config.first_check_in,
+            config.policy.first_check_in,
             &mut FirewallWakeup,
         )
         .await;
@@ -279,7 +277,7 @@ pub(crate) async fn tick(pool: &PgPool, config: &Config) -> Result<Vec<Handled>,
             Work::FirstAssignment => issue_and_release(
                 &mut conn,
                 &target,
-                config.first_check_in,
+                config.policy.first_check_in,
                 &mut FirewallWakeup,
             )
             .await

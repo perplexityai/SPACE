@@ -64,6 +64,7 @@ impl Config {
             return Err(ConfigError::LeaseTooLong);
         }
         let policy = CheckPolicy {
+            first_check_in: seconds(env, FIRST_CHECK_IN_ENV, DEFAULT_FIRST_CHECK_IN_SECS)?,
             revisit_in: seconds(env, REVISIT_IN_ENV, DEFAULT_REVISIT_IN_SECS)?,
             attempt_deadline: seconds(env, ATTEMPT_DEADLINE_ENV, DEFAULT_ATTEMPT_DEADLINE_SECS)?,
             max_attempts: positive(env, MAX_ATTEMPTS_ENV, DEFAULT_MAX_ATTEMPTS)?,
@@ -74,7 +75,6 @@ impl Config {
         Ok(Some(Self {
             tick: seconds(env, TICK_ENV, DEFAULT_TICK_SECS)?,
             lease,
-            first_check_in: seconds(env, FIRST_CHECK_IN_ENV, DEFAULT_FIRST_CHECK_IN_SECS)?,
             active_limit: positive(env, ACTIVE_LIMIT_ENV, DEFAULT_ACTIVE_LIMIT)?,
             policy,
             manager_epoch: MILESTONE_ONE_MANAGER_EPOCH,
