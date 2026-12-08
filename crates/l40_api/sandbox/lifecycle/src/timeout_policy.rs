@@ -127,21 +127,42 @@ pub fn lifecycle_config_from_policy(policy: &AutoLifecyclePolicy) -> Option<E2bL
     })
 }
 
+/// The policy a timeout update stores. A policy whose only stages are the
+/// access-idle ones [`lifecycle_config_from_policy`] reads keeps everything
+/// but their delays: its wake sources and condition settings stay as they
+/// are. A policy that also has another stage, such as a command-idle one, is
+/// rebuilt from the access-idle settings instead, as before: applying the
+/// reset restarts every stage's idle clock, so keeping that stage would
+/// postpone it without any activity. Any other policy is replaced by an
+/// access-idle delete.
 pub fn policy_for_timeout_update(
     current_policy: &AutoLifecyclePolicy,
     timeout_secs: u32,
 ) -> AutoLifecyclePolicy {
-    let config = lifecycle_config_from_policy(current_policy).unwrap_or(E2bLifecycleConfig {
-        timeout_secs,
-        auto_pause: false,
-        auto_resume: false,
-        delete_after_secs: None,
-    });
-    E2bLifecycleConfig {
-        timeout_secs,
-        ..config
+    let Some(config) = lifecycle_config_from_policy(current_policy) else {
+        return access_idle_policy(u64::from(timeout_secs.max(1)), false, false);
+    };
+    if current_policy.stages.len() != 1 + usize::from(config.delete_after_secs.is_some()) {
+        return E2bLifecycleConfig {
+            timeout_secs,
+            ..config
+        }
+        .policy();
     }
-    .policy()
+    let timeout_secs = u64::from(timeout_secs.max(1));
+    let mut policy = current_policy.clone();
+    let mut access_stages = policy
+        .stages
+        .iter_mut()
+        .filter(|stage| stage.condition_set == ACCESS_IDLE_CONDITION_SET);
+    if let Some(stage) = access_stages.next() {
+        stage.at = timeout_secs;
+    }
+    // As in `access_idle_policy_with_delete`, the delete stays after the suspend.
+    if let Some(delete) = access_stages.next() {
+        delete.at = delete.at.max(timeout_secs.saturating_add(1));
+    }
+    policy
 }
 
 #[cfg(test)]
