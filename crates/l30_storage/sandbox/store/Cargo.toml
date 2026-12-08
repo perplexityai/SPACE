@@ -9,6 +9,7 @@ publish.workspace = true
 
 [package.metadata.space.state]
 postgres = [
+  "idle_delete_scan_cursors",
   "node_local_backup_pending",
   "sandbox_ecw_credential_epochs",
   "sandbox_k8s_executions",
