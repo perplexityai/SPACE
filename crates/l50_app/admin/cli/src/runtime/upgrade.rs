@@ -21,7 +21,9 @@ pub(crate) mod build_runner;
 pub(crate) mod guards;
 mod records;
 mod rollback;
+mod rebuild;
 mod state;
+pub(crate) use rebuild::{ExtraRebuiltSpec, RebuildTemplatesModeArg};
 pub(crate) use state::StateFileError;
 use state::{
     ClusterIdentity, PolicyEnvironmentState, SavedEnvironmentPolicy, SavedPolicySnapshot,
@@ -439,6 +441,9 @@ impl AdminClient {
             } => {
                 self.upgrade_preflight_command(from, to, report_only, json)
                     .await
+            }
+            RuntimeUpgradeCommands::RebuildTemplates(args) => {
+                self.upgrade_rebuild_templates(args).await
             }
             RuntimeUpgradeCommands::Build(args) => self.upgrade_build_command(args).await,
             RuntimeUpgradeCommands::Guards(args) => self.upgrade_guards_command(args).await,

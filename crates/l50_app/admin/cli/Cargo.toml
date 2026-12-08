@@ -31,6 +31,7 @@ uuid = { workspace = true, features = ["serde"] }
 # internal
 pplx-space-common-cli = { workspace = true }
 pplx-space-content-digest = { workspace = true, features = ["serde"] }
+pplx-space-durations = { workspace = true, features = ["serde"] }
 pplx-space-execution-spec = { workspace = true, features = ["serde"] }
 
 [target.'cfg(unix)'.dependencies]
