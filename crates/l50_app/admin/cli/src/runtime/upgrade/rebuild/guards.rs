@@ -1,17 +1,11 @@
-//! Admin API retry helpers, retention-floor computation, policy guards, and
-//! temporary policy / `:latest` tag restoration.
-use super::{
-    BUILD_POLL, Ctx, PolRows, RebuildCtx, RelRows, Res, build::assign_latest_tag, prior_latest_for,
-};
-use crate::{
-    admin_client::{CliError, WarmPoolConfigResponse, warm_pool_retire_url},
-    runtime::{
-        decode,
-        upgrade::{
-            guards::{SavedWarmPoolPolicy, TemplateReleaseRow},
-            state::UpgradeState,
-        },
-    },
+//! Admin API retry helpers, retention floors, and policy guards/restoration.
+use super::build::{rem_dl, revert_latest_tag, send_dl, touch_latest_tag};
+use super::{BUILD_POLL, Ctx, PolRows, RebuildCtx, RelRows, Res, prior_latest_for, unsup};
+use crate::admin_client::{CliError, WarmPoolConfigResponse, warm_pool_retire_url};
+use crate::runtime::decode;
+use crate::runtime::upgrade::{
+    guards::{SavedWarmPoolPolicy, TemplateReleaseRow},
+    state::UpgradeState,
 };
 use jiff::Timestamp;
 use pplx_space_content_digest::ContentHash;
@@ -20,13 +14,14 @@ use reqwest::RequestBuilder;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
+use tokio::time::Instant;
 use uuid::Uuid;
-const TRANSIENT_RETRIES: usize = 3;
+pub(super) const TRANSIENT_RETRIES: usize = 3;
 type HashPair = (Option<ContentHash>, Option<ContentHash>);
 type CandMap = BTreeMap<String, ContentHash>;
-type GuardMaps<'a> = (&'a CandMap, &'a mut BTreeMap<String, u32>);
-type LiveRelPol<'a> = (RelRows<'a>, PolRows<'a>);
-type ValVec = Vec<Value>;
+type FloorMap = BTreeMap<String, u32>;
+type GuardIn<'a> = ((RelRows<'a>, PolRows<'a>), (&'a CandMap, &'a mut FloorMap));
+type GetDl<'a> = (Instant, &'a dyn Fn() -> String);
 #[derive(Clone, Debug, Deserialize)]
 pub(super) struct WireWarmPoolPolicy {
     pub(super) runtime: String,
@@ -39,6 +34,10 @@ impl WireWarmPoolPolicy {
         let s = &self.spec;
         self.runtime == "fc" && (s.template_name.as_str(), s.vcpu, s.memory_mib) == (tpl, v, m)
     }
+    fn shape_key(&self) -> String {
+        let s = &self.spec;
+        policy_shape_key(s.template_name.as_str(), s.vcpu, s.memory_mib)
+    }
 }
 pub(super) fn pool_matches_unencrypted(p: &WarmPoolConfigResponse, k: (Uuid, u32, u32)) -> bool {
     !p.encryptable && (p.template_release_id, p.vcpu, p.memory_mib) == k
@@ -47,9 +46,12 @@ pub(super) fn default_disk_io() -> (u64, u64) {
     let d = DiskIoLimits::default();
     (d.max_operations_per_sec(), d.max_bandwidth_mib_per_sec())
 }
-pub(super) async fn fetch_disk_io_caps(ctx: Ctx<'_>) -> Res<(u64, u64)> {
-    let raw: Value = ctx.admin_get("/warm-pool-policy-capabilities").await?;
+pub(super) async fn fetch_disk_io_caps(ctx: Ctx<'_>, skip: bool) -> Res<(u64, u64)> {
     let (def_ops, def_bw) = default_disk_io();
+    if skip {
+        return Ok((def_ops, def_bw));
+    }
+    let raw: Value = ctx.admin_get("/warm-pool-policy-capabilities").await?;
     let u = |k| raw.get("disk_io")?.get(k)?.as_u64();
     let ops = u("max_operations_per_sec").unwrap_or(def_ops);
     Ok((ops, u("max_bandwidth_mib_per_sec").unwrap_or(def_bw)))
@@ -57,21 +59,29 @@ pub(super) async fn fetch_disk_io_caps(ctx: Ctx<'_>) -> Res<(u64, u64)> {
 pub(super) fn policy_shape_key(tpl: &str, vcpu: u32, mem: u32) -> String {
     format!("{tpl}:{vcpu}:{mem}")
 }
-pub(super) const fn is_transient_error(err: &CliError) -> bool {
-    match err {
-        CliError::Transport(_) => true,
-        CliError::Api { status, .. } => matches!(status, 408 | 429 | 500..=599),
-        _ => false,
-    }
+pub(super) fn is_transient_error(err: &CliError) -> bool {
+    use CliError::{Api, Transport};
+    let retry = |s| matches!(s, 408 | 429 | 500..=599);
+    matches!(err, Transport(_)) || matches!(err, Api { status, .. } if retry(*status))
 }
+type ReqFn<'a> = &'a mut dyn FnMut() -> RequestBuilder;
+type ValVec = Vec<Value>;
 impl RebuildCtx<'_> {
-    pub(super) async fn send_retry(&self, mut mk: impl FnMut() -> RequestBuilder) -> Res<String> {
+    pub(super) async fn retry(&self, dl: Option<GetDl<'_>>, mk: ReqFn<'_>) -> Res<String> {
         for attempt in 0..=TRANSIENT_RETRIES {
             self.check_interrupted()?;
-            match self.client.send(mk()).await {
+            let res = match dl {
+                Some(dt) => send_dl(self, mk(), dt).await,
+                None => self.client.send(mk()).await,
+            };
+            match res {
                 Ok(raw) => return Ok(raw),
                 Err(e) if attempt < TRANSIENT_RETRIES && is_transient_error(&e) => {
-                    self.sleep(BUILD_POLL).await?;
+                    let wait = match dl {
+                        Some((d, t)) => BUILD_POLL.min(rem_dl(d, t)?),
+                        None => BUILD_POLL,
+                    };
+                    self.sleep(wait).await?;
                 }
                 Err(e) => return Err(e),
             }
@@ -80,25 +90,37 @@ impl RebuildCtx<'_> {
     }
     pub(super) async fn admin_get<T: DeserializeOwned>(&self, p: &str) -> Res<T> {
         let u = self.client.admin_url(p);
-        decode(&self.send_retry(|| self.client.http.get(&u)).await?, p)
-    }
-    pub(super) async fn put<B: Serialize, T: DeserializeOwned>(&self, p: &str, b: &B) -> Res<T> {
-        let u = self.client.admin_url(p);
-        let raw = self.send_retry(|| self.client.http.put(&u).json(b)).await?;
+        let raw = self.retry(None, &mut || self.client.http.get(&u)).await?;
         decode(&raw, p)
     }
+    pub(super) async fn get_dl<T: DeserializeOwned>(&self, p: &str, dt: GetDl<'_>) -> Res<T> {
+        let u = self.client.admin_url(p);
+        let mut mk = || self.client.http.get(&u);
+        decode(&self.retry(Some(dt), &mut mk).await?, p)
+    }
+    pub(super) async fn put_1<B: Serialize, T: DeserializeOwned>(&self, p: &str, b: &B) -> Res<T> {
+        self.check_interrupted()?;
+        self.reconfirm_cluster().await?;
+        let req = self.client.http.put(self.client.admin_url(p)).json(b);
+        decode(&self.client.send(req).await?, p)
+    }
+    pub(super) async fn put<B: Serialize, T: DeserializeOwned>(&self, p: &str, b: &B) -> Res<T> {
+        self.reconfirm_cluster().await?;
+        let u = self.client.admin_url(p);
+        let mut mk = || self.client.http.put(&u).json(b);
+        decode(&self.retry(None, &mut mk).await?, p)
+    }
     pub(super) async fn admin_retire_pool(&self, id: Uuid) -> Res<()> {
+        self.reconfirm_cluster().await?;
         let u = warm_pool_retire_url(&self.client.base_url, id);
-        match self.send_retry(|| self.client.http.post(&u)).await {
+        match self.retry(None, &mut || self.client.http.post(&u)).await {
             Ok(_) | Err(CliError::Api { status: 404, .. }) => Ok(()),
             Err(e) => Err(e),
         }
     }
 }
 pub(super) fn retention_floor(rels: RelRows<'_>, tpl: &str, (inc, cand): HashPair) -> u32 {
-    let mut req = BTreeSet::new();
-    req.extend(inc);
-    req.extend(cand);
+    let req: BTreeSet<_> = inc.into_iter().chain(cand).collect();
     if req.is_empty() {
         return 1;
     }
@@ -120,51 +142,58 @@ pub(super) fn retention_floor(rels: RelRows<'_>, tpl: &str, (inc, cand): HashPai
     }
     u32::try_from(slots).unwrap_or(u32::MAX)
 }
-pub(super) async fn apply_guards(
-    c: Ctx<'_>,
-    s: &mut UpgradeState,
-    l: LiveRelPol<'_>,
-    m: GuardMaps<'_>,
-) -> Res<ValVec> {
-    let (cands, floors) = m;
+pub(super) fn check_pol_rev(st: &UpgradeState, k: &str, live: Option<&str>) -> Res<()> {
+    if st.rebuild.temp_policy_restores.contains_key(k)
+        && let (Some(exp), Some(cur)) = (st.rebuild.policy_written_revisions.get(k), live)
+        && cur != exp
+    {
+        return unsup!("policy {k} edited externally ({cur} != {exp})");
+    }
+    Ok(())
+}
+pub(super) async fn apply_guards(c: Ctx<'_>, s: &mut UpgradeState, a: GuardIn<'_>) -> Res<ValVec> {
+    let ((rels, pols), (cands, floors)) = a;
     let mut applied = Vec::new();
-    for pol in l.1 {
+    for pol in pols {
         let sp = &pol.spec;
         let name = sp.template_name.as_str();
         if !sp.enabled || pol.runtime != "fc" || !c.target_templates.contains(name) {
             continue;
         }
-        let key = policy_shape_key(name, sp.vcpu, sp.memory_mib);
+        let key = pol.shape_key();
+        check_pol_rev(s, &key, Some(&pol.updated_at))?;
         let prev = floors.get(&key).copied().unwrap_or(0);
-        let cur = prev.max(sp.retain_releases);
         let inc = prior_latest_for(s, name).map(|p| p.content_hash);
-        let req = retention_floor(l.0, name, (inc, cands.get(name).copied()));
-        floors.insert(key.clone(), cur.max(req));
-        if cur >= req {
+        let req = retention_floor(rels, name, (inc, cands.get(name).copied())).max(prev);
+        floors.insert(key.clone(), req.max(sp.retain_releases));
+        if sp.retain_releases >= req {
             continue;
         }
-        if !c.dry_run {
+        if !c.args.dry_run {
             c.check_interrupted()?;
-            c.stash_policy(s, key, sp.clone())?;
+            c.stash_policy(s, key.clone(), sp.clone())?;
             let mut g = sp.clone();
             g.retain_releases = req;
-            let req_body = g.to_restore_request();
-            let _: WireWarmPoolPolicy = c.put("/warm-pool-policies", &req_body).await?;
+            let req_b = g.to_restore_request();
+            let up: WireWarmPoolPolicy = c.put("/warm-pool-policies", &req_b).await?;
+            let revs = &mut s.rebuild.policy_written_revisions;
+            revs.insert(key, up.updated_at);
+            c.save_state(s)?;
         }
-        let row = json!({ "template_name": name, "vcpu": sp.vcpu, "memory_mib": sp.memory_mib, "previous_retain_releases": cur, "guarded_retain_releases": req });
-        applied.push(row);
+        applied.push(json!({ "template_name": name, "vcpu": sp.vcpu, "memory_mib": sp.memory_mib, "previous_retain_releases": sp.retain_releases, "guarded_retain_releases": req }));
     }
     Ok(applied)
 }
-
 pub(super) async fn restore_policies(ctx: Ctx<'_>, st: &mut UpgradeState, ok: bool) -> Res<()> {
-    let active = st
-        .pending_build_jobs
-        .iter()
-        .any(|j| j.terminal_state.is_none());
+    let pj = &st.pending_build_jobs;
+    let active = pj.iter().any(|j| !j.drill && j.terminal_state.is_none());
     let revert = !ok && !st.rebuild.pending_latest_rollbacks.is_empty();
     let restore = !st.rebuild.temp_policy_restores.is_empty() && !active;
     if !revert && !restore {
+        if !ok && !active && !st.rebuild.seed_barriers.is_empty() {
+            st.rebuild.seed_barriers.clear();
+            ctx.save_state(st)?;
+        }
         return Ok(());
     }
     let (_, shutdown) = tokio::sync::watch::channel(None);
@@ -172,39 +201,44 @@ pub(super) async fn restore_policies(ctx: Ctx<'_>, st: &mut UpgradeState, ok: bo
     ctx.reconfirm_cluster().await?;
     let mut reverted = BTreeSet::new();
     if revert {
-        while let Some((tpl, &id)) = st.rebuild.pending_latest_rollbacks.iter().next() {
+        while let Some((tpl, &ent)) = st.rebuild.pending_latest_rollbacks.iter().next() {
             let tpl = tpl.clone();
-            assign_latest_tag(ctx, id, None).await?;
-            st.rebuild.pending_latest_rollbacks.remove(&tpl);
-            ctx.save_state(st)?;
+            revert_latest_tag(ctx, st, (&tpl, ent)).await?;
             reverted.insert(tpl);
         }
     }
     if restore {
         if !ok {
-            let mut need = BTreeSet::new();
-            for p in st.rebuild.temp_policy_restores.values() {
-                if p.enabled && !reverted.contains(p.template_name.as_str()) {
-                    need.insert(p.template_name.to_string());
-                }
-            }
+            let vals = st.rebuild.temp_policy_restores.values();
+            let it = vals.filter(|p| p.enabled && !reverted.contains(p.template_name.as_str()));
+            let need: BTreeSet<_> = it.map(|p| p.template_name.to_string()).collect();
             if !need.is_empty() {
                 let rels: Vec<TemplateReleaseRow> = ctx.admin_get("/template-releases").await?;
                 for r in &rels {
                     let is_lat = r.tags.iter().any(|t| t == "latest");
                     if r.is_firecracker() && need.contains(r.template_name.as_str()) && is_lat {
-                        match assign_latest_tag(ctx, r.id, Some(r.id)).await {
-                            Ok(_) | Err(CliError::Api { status: 412, .. }) => {}
-                            Err(e) => return Err(e),
-                        }
+                        touch_latest_tag(ctx, r.id).await?;
                     }
                 }
             }
         }
+        let lp: Vec<WireWarmPoolPolicy> = ctx.admin_get("/warm-pool-policies").await?;
         while let Some((k, p)) = st.rebuild.temp_policy_restores.iter().next() {
-            let (k, body) = (k.clone(), p.to_restore_request());
-            let _: WireWarmPoolPolicy = ctx.put("/warm-pool-policies", &body).await?;
+            let (k, p) = (k.clone(), p.clone());
+            let hit = lp.iter().find(|x| x.runtime == "fc" && x.shape_key() == k);
+            check_pol_rev(st, &k, hit.map(|l| l.updated_at.as_str()))?;
+            if st.rebuild.policy_written_revisions.remove(&k).is_some() {
+                ctx.save_state(st)?;
+            }
+            if !hit.is_some_and(|l| l.spec == p) {
+                let req_b = p.to_restore_request();
+                let _: WireWarmPoolPolicy = ctx.put("/warm-pool-policies", &req_b).await?;
+            }
             st.rebuild.temp_policy_restores.remove(&k);
+            ctx.save_state(st)?;
+        }
+        if !ok {
+            st.rebuild.seed_barriers.clear();
             ctx.save_state(st)?;
         }
     }
