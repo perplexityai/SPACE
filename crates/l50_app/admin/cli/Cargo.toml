@@ -17,8 +17,9 @@ path = "src/main.rs"
 [dependencies]
 clap = { workspace = true, features = ["derive", "env"] }
 comfy-table = { workspace = true }
+jiff = { workspace = true }
 pplx-space-admin-protocol = { workspace = true, features = ["serde"] }
-pplx-space-node-model = { workspace = true }
+pplx-space-node-model = { workspace = true, features = ["serde"] }
 pplx-space-template-model = { workspace = true }
 reqwest = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
@@ -33,7 +34,8 @@ pplx-space-content-digest = { workspace = true, features = ["serde"] }
 pplx-space-execution-spec = { workspace = true, features = ["serde"] }
 
 [target.'cfg(unix)'.dependencies]
-nix = { workspace = true, features = ["term"] }
+nix = { workspace = true, features = ["fs", "term", "user"] }
+pplx-space-atomic-file = { workspace = true }
 
 [dev-dependencies]
 axum = { workspace = true }

@@ -1,7 +1,8 @@
 //! `space-admin-cli runtime env ...`: the cluster's execution environment
 //! policy, through `/admin/api/v1/runtime-environments`. The server validates
 //! every write and enforces the policy rules; this module sends requests and
-//! renders what comes back. `runtime campaign ...` lives in [`campaign`].
+//! renders what comes back. `runtime campaign ...` lives in [`campaign`], and
+//! `runtime upgrade ...` lives in [`upgrade`].
 
 use std::collections::BTreeMap;
 
@@ -101,18 +102,22 @@ struct NodePage {
     next_after: Option<Uuid>,
 }
 
-#[derive(Debug, Default, Deserialize)]
-struct Counts {
-    sandboxes: u64,
-    sandboxes_by_lifecycle: BTreeMap<String, u64>,
+#[derive(Clone, Debug, Default, Deserialize)]
+pub(super) struct Counts {
+    pub(super) sandboxes: u64,
+    pub(super) sandboxes_by_lifecycle: BTreeMap<String, u64>,
     #[serde(default)]
-    sandboxes_not_runnable: u64,
-    template_releases: u64,
+    pub(super) sandboxes_not_runnable: u64,
+    pub(super) template_releases: u64,
     #[serde(default)]
-    template_releases_in_use: u64,
+    pub(super) template_releases_in_use: u64,
 }
 
 impl Counts {
+    pub(super) fn runnable_sandboxes(&self) -> u64 {
+        self.sandboxes.saturating_sub(self.sandboxes_not_runnable)
+    }
+
     /// Sandboxes, noting how many can't run again.
     fn sandboxes_cell(&self) -> String {
         match self.sandboxes_not_runnable {
@@ -166,7 +171,7 @@ impl Paged for NodePage {
     }
 }
 
-fn runtime_environments_url(base_url: &str, suffix: &str) -> String {
+pub(super) fn runtime_environments_url(base_url: &str, suffix: &str) -> String {
     format!("{base_url}{ADMIN_API_PREFIX}/runtime-environments{suffix}")
 }
 
@@ -186,6 +191,7 @@ impl AdminClient {
         match command {
             RuntimeCommands::Env { command } => self.env_command(command).await,
             RuntimeCommands::Campaign { command } => self.campaign_command(command).await,
+            RuntimeCommands::Upgrade { command } => self.upgrade_command(command).await,
         }
     }
 
@@ -670,6 +676,7 @@ fn render_population(population: &Population) -> String {
 }
 
 mod campaign;
+pub(crate) mod upgrade;
 
 #[cfg(test)]
 pub(crate) mod tests;
