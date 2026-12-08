@@ -123,28 +123,28 @@ async fn leases_admitted_before_a_restart_are_charged_their_cgroup_cpu_max() {
     );
 }
 
-#[tokio::test]
-async fn an_unreadable_cgroup_at_launch_charges_the_larger_of_charge_and_request() {
-    let (_root, sources) = sources();
+#[test]
+fn a_launch_raises_but_never_lowers_a_charge() {
     let ledger = VcpuLedger::default();
-    let recovered = sandbox_id(1);
-    let admitted = sandbox_id(2);
-    let active = [lease(recovered), lease(admitted)];
-    ledger.record(admitted, 8);
-    // Recovered after a restart with no cgroup: charged the node default.
-    assert_eq!(
-        ledger
-            .configured_vcpus(&active, &sources, DEFAULT_VCPUS)
-            .await,
-        u64::from(DEFAULT_VCPUS) + 8
-    );
+    let throttled = sandbox_id(1);
+    let undercharged = sandbox_id(2);
+    let unreadable = sandbox_id(3);
+    let unknown = sandbox_id(4);
+    ledger.record(throttled, 8);
+    ledger.record(undercharged, DEFAULT_VCPUS);
+    ledger.record(unreadable, DEFAULT_VCPUS);
 
-    ledger.recharge_from_cgroup(recovered, &sources, 6).await;
-    ledger.recharge_from_cgroup(admitted, &sources, 4).await;
+    ledger.charge_launch(throttled, Some(2), 2);
+    ledger.charge_launch(undercharged, Some(8), DEFAULT_VCPUS);
+    ledger.charge_launch(unreadable, None, 6);
+    ledger.charge_launch(unknown, None, 4);
+
+    let charged = ledger.lock();
+    assert_eq!(charged[&throttled], 8, "a throttled VM keeps its charge");
+    assert_eq!(charged[&undercharged], 8);
     assert_eq!(
-        ledger
-            .configured_vcpus(&active, &sources, DEFAULT_VCPUS)
-            .await,
-        6 + 8
+        charged[&unreadable], 6,
+        "an unreadable cgroup charges the request"
     );
+    assert_eq!(charged[&unknown], 4);
 }

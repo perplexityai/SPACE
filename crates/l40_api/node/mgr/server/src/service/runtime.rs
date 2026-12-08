@@ -165,12 +165,12 @@ impl NodeManagerService {
             .unwrap_or(crate::cgroup::DEFAULT_VCPU_COUNT)
     }
 
-    /// Charges a launched sandbox its VM cgroup `cpu.max`, which can differ
-    /// from its `Allocate` charge when the allocate request named no count.
-    /// The cgroup, not the launch request, is the authority: a launch that
-    /// adopts a running VM leaves that VM's limits as they were. The charge is
-    /// recorded, never refused. When the cgroup cannot be read, the lease is
-    /// charged the larger of its current charge and `requested_vcpus`.
+    /// Raises a launched sandbox's charge to its VM cgroup `cpu.max`, or to
+    /// `requested_vcpus` when the cgroup cannot be read; see
+    /// [`VcpuLedger::charge_launch`](crate::vcpu_admission::VcpuLedger::charge_launch).
+    /// The cgroup is read without the admission lock and the charge is written
+    /// under it, so an admission decision sees the charge either before or
+    /// after. The charge is never refused.
     pub(super) async fn record_launched_vcpus(&self, sandbox_id: &str, requested_vcpus: u32) {
         if self.vcpu_admission_config.bound().is_none() {
             return;
@@ -178,9 +178,12 @@ impl NodeManagerService {
         let Ok(sandbox_id) = sandbox_id.parse::<SandboxId>() else {
             return;
         };
+        let cgroup_vcpus =
+            crate::vcpu_admission::vm_cgroup_vcpus(&self.memory_admission_sources, sandbox_id)
+                .await;
+        let _guard = self.memory_admission_lock.lock().await;
         self.vcpu_ledger
-            .recharge_from_cgroup(sandbox_id, &self.memory_admission_sources, requested_vcpus)
-            .await;
+            .charge_launch(sandbox_id, cgroup_vcpus, requested_vcpus);
     }
 
     /// Configured vCPUs of the node's active leases, or `None` when the

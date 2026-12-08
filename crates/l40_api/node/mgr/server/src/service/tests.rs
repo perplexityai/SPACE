@@ -726,12 +726,33 @@ pub(super) mod service_tests {
             .record_launched_vcpus(&launched.to_string(), default_vcpus)
             .await;
         assert_eq!(service.configured_vcpus_for_status().await, Some(8));
+        std::fs::write(vm_cgroup.join("cpu.max"), "1000000 100000\n").unwrap();
+        let admission = service.memory_admission_lock.lock().await;
+        let launched_id = launched.to_string();
+        let mut recharge = Box::pin(service.record_launched_vcpus(&launched_id, default_vcpus));
+        assert!(
+            futures_util::poll!(recharge.as_mut()).is_pending(),
+            "a recharge waits for an admission decision in progress"
+        );
+        assert_eq!(service.configured_vcpus_for_status().await, Some(8));
+        drop(admission);
+        recharge.await;
+        assert_eq!(service.configured_vcpus_for_status().await, Some(10));
+        std::fs::write(vm_cgroup.join("cpu.max"), "800000 100000\n").unwrap();
+        service
+            .record_launched_vcpus(&launched.to_string(), default_vcpus)
+            .await;
+        assert_eq!(
+            service.configured_vcpus_for_status().await,
+            Some(10),
+            "a throttled VM keeps its charge"
+        );
         assert!(matches!(
-            service.allocate_new_lease(next, None, 1024, 13).await,
+            service.allocate_new_lease(next, None, 1024, 11).await,
             Err(AllocateNewLeaseError::VcpuAdmission(_))
         ));
         service
-            .allocate_new_lease(next, None, 1024, 12)
+            .allocate_new_lease(next, None, 1024, 10)
             .await
             .expect("exactly at the bound admits");
     }

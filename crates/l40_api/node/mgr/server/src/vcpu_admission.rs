@@ -72,24 +72,23 @@ impl VcpuLedger {
         self.lock().insert(sandbox_id, vcpus);
     }
 
-    /// Replaces `sandbox_id`'s charge with its VM cgroup `cpu.max`. When that
-    /// cannot be read, the charge becomes the larger of the current charge
-    /// and `requested_vcpus`, so the fallback can overcharge but never
-    /// undercharge a fresh launch.
-    pub(crate) async fn recharge_from_cgroup(
+    /// Charges a launched sandbox the larger of its current charge and
+    /// `cgroup_vcpus`, its VM cgroup `cpu.max` read after launch, or
+    /// `requested_vcpus` when that could not be read. A launch never lowers a
+    /// charge, because an adopted VM can have been throttled below its launch
+    /// count and later raised back. A lease whose `Allocate` charge exceeds
+    /// what its VM got, such as one from a sandbox-manager that sends no
+    /// count, stays overcharged until it is released.
+    pub(crate) fn charge_launch(
         &self,
         sandbox_id: SandboxId,
-        sources: &MemoryAdmissionSources,
+        cgroup_vcpus: Option<u32>,
         requested_vcpus: u32,
     ) {
-        match read_cgroup_vcpus(&cgroup_cpu_max(sources, sandbox_id)).await {
-            Some(vcpus) => self.record(sandbox_id, vcpus),
-            None => {
-                let mut charged = self.lock();
-                let charge = charged.entry(sandbox_id).or_insert(requested_vcpus);
-                *charge = (*charge).max(requested_vcpus);
-            }
-        }
+        let launched = cgroup_vcpus.unwrap_or(requested_vcpus);
+        let mut charged = self.lock();
+        let charge = charged.entry(sandbox_id).or_insert(launched);
+        *charge = (*charge).max(launched);
     }
 
     /// Drops sandboxes that no longer hold an active lease. Callers hold the
@@ -146,6 +145,15 @@ fn cgroup_cpu_max(sources: &MemoryAdmissionSources, sandbox_id: SandboxId) -> st
         .firecracker_cgroup_base()
         .join(sandbox_id.to_string())
         .join("cpu.max")
+}
+
+/// Whole vCPUs of `sandbox_id`'s VM cgroup `cpu.max`, or `None` when it cannot
+/// be read or is unlimited.
+pub(crate) async fn vm_cgroup_vcpus(
+    sources: &MemoryAdmissionSources,
+    sandbox_id: SandboxId,
+) -> Option<u32> {
+    read_cgroup_vcpus(&cgroup_cpu_max(sources, sandbox_id)).await
 }
 
 /// Reads whole vCPUs from a `cpu.max` of the form `<quota> <period>`.

@@ -181,14 +181,15 @@ the configured vCPUs of the node's active leases plus its own (`AllocateRequest.
 or `[sandbox_cgroup].vcpu_count` when unset) would exceed it. The refusal is
 `RESOURCE_EXHAUSTED` prefixed `node vcpu admission refused:`, handled like a
 memory admission refusal, and is counted by `node_cpu.vcpu_admission.decisions`.
-The bound is enforced only at `Allocate`. A successful `LaunchSandbox` replaces
-the lease's charge with its VM cgroup `cpu.max`, so a launch that adopts a
-running VM is charged that VM's limit, not the request's. When `cpu.max` cannot
-be read at launch, the lease is charged the larger of its current charge and the
-launch request's vCPUs. That never undercharges a fresh launch, but it can
-overcharge one whose recovered charge was above its request. For an adopted VM whose
-cgroup was also unreadable when its charge was recovered, it can be below the
-running quota until the lease is released or a later launch reads its cgroup. A launch only corrects the charge and never refuses. A lease allocated without
+The bound is enforced only at `Allocate`. A successful `LaunchSandbox`, including
+one that adopts a running VM, raises the lease's charge to its VM cgroup
+`cpu.max`, or to the launch request's vCPUs when `cpu.max` cannot be read. A
+launch never lowers a charge, so a VM throttled below its launch count keeps its
+charge, and a lease whose `Allocate` charge exceeds what its VM got stays
+overcharged until it is released. For an adopted VM whose cgroup was unreadable
+both when its charge was recovered and at launch, the charge can be below the
+running quota until the lease is released or a later launch reads its cgroup.
+A launch only corrects the charge and never refuses. A lease allocated without
 `AllocateRequest.vcpu_count`, as an older sandbox-manager sends it, is charged
 `[sandbox_cgroup].vcpu_count`. When its VM launches with more vCPUs, the node
 can sit above the bound until that lease is released.
