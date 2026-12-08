@@ -17,6 +17,8 @@ enum Fate {
     Done,
     /// Issued and released, unproven.
     Issued,
+    /// Leased and released, never issued.
+    Unissued,
     InFlight,
     Failed,
 }
@@ -33,8 +35,10 @@ async fn rollout_with(
     save_targets(pool, rollout, &nodes).await?;
     let leased = lease(pool, rollout, 10).await?;
     assert_eq!(nodes_of(&leased), nodes);
-    for target in &leased {
-        issued(pool, target).await?;
+    for (target, fate) in leased.iter().zip(fates) {
+        if !matches!(fate, Fate::Unissued) {
+            issued(pool, target).await?;
+        }
     }
     make_checks_due(pool, rollout).await?;
     for (target, fate) in leased.iter().zip(fates) {
@@ -53,7 +57,7 @@ async fn rollout_with(
                 let done = checked(pool, target).await?;
                 assert!(matches!(done, Check::Done { .. }), "{done:?}");
             }
-            Fate::Issued => assert!(requeue(pool, target, &RELEASE).await?),
+            Fate::Issued | Fate::Unissued => assert!(requeue(pool, target, &RELEASE).await?),
             Fate::InFlight => {}
             Fate::Failed => assert!(fail_target(pool, target, "unproven").await?),
         }
@@ -220,6 +224,7 @@ async fn completion_adopts_the_revision_and_finishes_the_rollout() -> TestResult
         assert_eq!(snapshot(&db.pool).await?.1, delivery);
         assert_eq!(unfinished_rollout(&db.pool).await?, None);
         assert_eq!(adopted(&db.pool).await?, Some(revision));
+        assert_eq!(skipped(&db.pool, rollout).await?, 0);
 
         let completed = snapshot(&db.pool).await?;
         assert_eq!(
@@ -236,40 +241,159 @@ async fn completion_adopts_the_revision_and_finishes_the_rollout() -> TestResult
     Ok(())
 }
 
+/// Delete `node`'s registration; its snapshot and trigger go with it.
+async fn deregister(pool: &PgPool, node: NodeId) -> TestResult {
+    sqlx::query(sql!("DELETE FROM nodes WHERE id = $1"))
+        .bind(node)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// `node`'s item in `rollout`: its phase, last error and whether it's issued.
+async fn item(
+    pool: &PgPool,
+    rollout: RolloutId,
+    node: NodeId,
+) -> TestResult<(String, Option<String>, bool)> {
+    Ok(sqlx::query_as(sql!(
+        "SELECT phase, last_error, issued_at IS NOT NULL
+         FROM firewall_rules_rollout_items
+         WHERE rollout_id = $1 AND node_id = $2"
+    ))
+    .bind(rollout)
+    .bind(node)
+    .fetch_one(pool)
+    .await?)
+}
+
+/// The targets `rollout`'s status read reports completion skipped.
+async fn skipped(pool: &PgPool, rollout: RolloutId) -> TestResult<u64> {
+    Ok(read_rollout(pool, rollout)
+        .await?
+        .ok_or("no rollout")?
+        .skipped())
+}
+
+/// What happens to the last target's node before completion runs.
+#[derive(Clone, Copy, Debug)]
+enum Node {
+    Registered,
+    Deleted,
+    /// Deleted, then registered again under its ID, not yet polled.
+    Returned,
+}
+
+/// Catches the regression where an unissued target whose `nodes` row is
+/// deleted holds the rollout open until an abort; a completion that leaves
+/// the skipped target no reason, or rewrites the done one; a status read
+/// that doesn't count it as skipped once completed, or counts it before; and a
+/// skipped target that returns and whose Fetch keeps it on the previous
+/// default.
+#[tokio::test(flavor = "current_thread")]
+async fn completion_skips_unissued_targets_whose_node_is_deleted() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let previous = adopt(&db.pool, 1, "[]").await?;
+    let (rollout, leased) =
+        rollout_with(&db.pool, "rolling", &[Fate::Done, Fate::Unissued]).await?;
+    let (done, unissued) = (leased[0].node_id, leased[1].node_id);
+    sqlx::query(sql!(
+        "INSERT INTO firewall_rules_node_assignments (node_id, assignment_generation, revision_id)
+         VALUES ($1, 1, $2)"
+    ))
+    .bind(unissued)
+    .bind(previous)
+    .execute(&db.pool)
+    .await?;
+    deregister(&db.pool, unissued).await?;
+    let revision = RevisionId(revision_of(&db.pool, rollout).await?);
+    let proven = item(&db.pool, rollout, done).await?;
+    assert_eq!(skipped(&db.pool, rollout).await?, 0);
+
+    assert!(all_targets_done(&db.pool, rollout).await?);
+    assert_eq!(
+        completion(&db.pool, rollout).await?,
+        Completion::Completed {
+            revision,
+            previous: AdoptedRevision::Revision(previous)
+        }
+    );
+    assert_eq!(adopted(&db.pool).await?, Some(revision));
+    assert_eq!(item(&db.pool, rollout, done).await?, proven);
+    assert_eq!(
+        item(&db.pool, rollout, unissued).await?,
+        (
+            "pending".to_owned(),
+            Some(crate::complete::SKIPPED_UNREGISTERED.to_owned()),
+            false
+        )
+    );
+    assert_eq!(skipped(&db.pool, rollout).await?, 1);
+
+    insert_ready_worker_node(&db.pool, unissued).await?;
+    assert!(assign_default(&Db::from(db.pool.clone()), unissued).await?);
+    assert!(matches!(moved(&db.pool, unissued).await?, (Some((2, r)), _) if r == revision.0));
+    // Its return proves nothing it applied.
+    assert_eq!(skipped(&db.pool, rollout).await?, 1);
+    Ok(())
+}
+
 /// Catches a completion with a target open, or failed (there's no failure
 /// budget), with no targets (an empty set drains), or of a canary with its
-/// target done; a refusal that writes anything; and a missing control row
-/// taken for no default.
+/// target done; one that skips a deleted node's issued, in-flight or failed
+/// target, completes with no done target, or still skips a node registered
+/// again; a refusal that writes anything; an aborted rollout's unissued
+/// targets counted as skipped; and a missing control row taken for no
+/// default.
 #[tokio::test(flavor = "current_thread")]
 async fn an_unproven_rollout_completes_nothing() -> TestResult {
-    use Fate::{Done, Failed, InFlight, Issued};
+    use Fate::{Done, Failed, InFlight, Issued, Unissued};
+    use Node::{Deleted, Registered, Returned};
     let Some(db) = try_pg_test_db().await? else {
         return Ok(());
     };
     // Whether every saved target is done: a canary's are, but it waits.
-    let rows: [(&str, &[Fate], bool); 5] = [
-        ("rolling", &[Done, Issued], false),
-        ("rolling", &[Done, InFlight], false),
-        ("rolling", &[Done, Failed], false),
-        ("rolling", &[], false),
-        ("canary", &[Done], true),
+    let rows: [(&str, &[Fate], Node, bool); 10] = [
+        ("rolling", &[Done, Issued], Registered, false),
+        ("rolling", &[Done, InFlight], Registered, false),
+        ("rolling", &[Done, Failed], Registered, false),
+        ("rolling", &[], Registered, false),
+        ("canary", &[Done], Registered, true),
+        ("rolling", &[Done, Issued], Deleted, false),
+        ("rolling", &[Done, InFlight], Deleted, false),
+        ("rolling", &[Done, Failed], Deleted, false),
+        ("rolling", &[Unissued], Deleted, false),
+        ("rolling", &[Done, Unissued], Returned, false),
     ];
-    for (phase, fates, done) in rows {
-        let (rollout, _) = rollout_with(&db.pool, phase, fates).await?;
+    for (phase, fates, node, done) in rows {
+        let (rollout, leased) = rollout_with(&db.pool, phase, fates).await?;
+        if let (Some(last), Deleted | Returned) = (leased.last(), node) {
+            deregister(&db.pool, last.node_id).await?;
+            if let Returned = node {
+                insert_ready_worker_node(&db.pool, last.node_id).await?;
+            }
+        }
         assert_eq!(
             all_targets_done(&db.pool, rollout).await?,
             done,
-            "{phase} {fates:?}"
+            "{phase} {fates:?} {node:?}"
         );
         let before = snapshot(&db.pool).await?;
         assert_eq!(
             completion(&db.pool, rollout).await?,
             Completion::NotComplete,
-            "{phase} {fates:?}"
+            "{phase} {fates:?} {node:?}"
         );
-        assert_eq!(snapshot(&db.pool).await?, before, "{phase} {fates:?}");
+        assert_eq!(
+            snapshot(&db.pool).await?,
+            before,
+            "{phase} {fates:?} {node:?}"
+        );
         // Frees the slot for the next row.
         set_phase(&db.pool, rollout, "aborted").await?;
+        assert_eq!(skipped(&db.pool, rollout).await?, 0, "{fates:?} {node:?}");
     }
 
     let (rollout, _) = rollout_with(&db.pool, "rolling", &[Done]).await?;

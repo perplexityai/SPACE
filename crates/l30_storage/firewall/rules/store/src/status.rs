@@ -5,7 +5,9 @@
 //! Progress is out of the rollout's targets, its items as frozen at the
 //! start, whatever nodes are registered now. Done stays done: an item's
 //! evidence age and a later assignment are reported beside it, never
-//! folded into it.
+//! folded into it. A completed rollout's pending items are the unissued ones
+//! its completion skipped, their nodes' rows deleted, each saying so in
+//! `last_error`.
 
 use std::num::NonZeroU32;
 
@@ -65,6 +67,18 @@ impl RolloutStatus {
     /// Promotion may still refuse it if that target's assignment has moved.
     pub fn awaiting_promotion(&self) -> bool {
         self.phase == HeaderPhase::Canary && self.items.done > 0
+    }
+
+    /// The targets completion skipped: a completed rollout's unissued
+    /// items, which still hold whatever their nodes last accepted. Zero for
+    /// any other phase, whose unissued items are still to issue or were
+    /// abandoned by an abort.
+    pub fn skipped(&self) -> u64 {
+        if self.phase == HeaderPhase::Completed {
+            self.items.unissued
+        } else {
+            0
+        }
     }
 }
 

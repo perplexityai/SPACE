@@ -54,6 +54,8 @@ struct RolloutResponse {
     /// The rollout's items as frozen at its start: the denominator.
     targets: u64,
     items: ItemCountsResponse,
+    /// Of `items.unissued`, the targets completion skipped.
+    skipped: u64,
     adopted: bool,
     awaiting_promotion: bool,
 }
@@ -79,6 +81,7 @@ fn rollout_response(status: &RolloutStatus) -> RolloutResponse {
             done: counts.done,
             failed: counts.failed,
         },
+        skipped: status.skipped(),
         adopted: status.adopted,
         awaiting_promotion: status.awaiting_promotion(),
     }

@@ -151,15 +151,18 @@ revision the answer prints.
 
 `rollout show` prints the phase and generation, the rollout's targets (the
 nodes frozen at its start) with their item counts, whether its revision is the
-adopted default, and whether promotion is ready. `list` follows every page,
-newest first, and `--unfinished` keeps only canary, rolling and paused
-rollouts. `items` follows every page in node order, and `--phase` keeps one
-item phase. With `--json`, both print every page's entries in one array. Writes
-are never retried. If one fails in transport, it may still have landed, so
-check before retrying: a phase change with `firewall rollout show <id>`, and a
-push or rollback with `firewall rollout list` without `--unfinished`, since an
-aborted rollout is finished. Retry a rollback only with `--to`: without it, the
-target can change.
+adopted default, and whether promotion is ready. Once the rollout is completed,
+it also prints how many targets its completion skipped: ones not yet issued
+whose registration was deleted, which keep whatever they last accepted rather
+than the rollout's revision (`unknown` from a server that doesn't report them).
+`list` follows every page, newest first, and `--unfinished` keeps only canary,
+rolling and paused rollouts. `items` follows every page in node order, and
+`--phase` keeps one item phase. With `--json`, both print every page's entries
+in one array. Writes are never retried. If one fails in transport, it may still
+have landed, so check before retrying: a phase change with
+`firewall rollout show <id>`, and a push or rollback with
+`firewall rollout list` without `--unfinished`, since an aborted rollout is
+finished. Retry a rollback only with `--to`: without it, the target can change.
 
 ## Install
 

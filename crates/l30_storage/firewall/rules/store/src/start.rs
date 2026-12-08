@@ -212,8 +212,8 @@ impl Targets for Unapproved {
 }
 
 /// Every live Kubernetes worker, offline ones included: an offline target
-/// holds the rollout's slot until it proves or an operator aborts the
-/// rollout (`:abort`).
+/// holds the rollout's slot until it proves, its `nodes` row is deleted
+/// before it's issued, or an operator aborts the rollout (`:abort`).
 struct EveryLiveWorker;
 
 impl Targets for EveryLiveWorker {

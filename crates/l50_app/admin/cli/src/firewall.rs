@@ -104,6 +104,9 @@ struct Rollout {
     finished_at: Option<String>,
     targets: u64,
     items: ItemCounts,
+    /// `None` from a server that doesn't report it.
+    #[serde(default)]
+    skipped: Option<u64>,
     adopted: bool,
     awaiting_promotion: bool,
 }
@@ -477,6 +480,12 @@ fn render_rollout(rollout: &Rollout) -> String {
     );
     if let Some(finished_at) = &rollout.finished_at {
         out.push_str(&format!("\nFinished: {finished_at}"));
+    }
+    if rollout.phase == "completed" {
+        let skipped = rollout
+            .skipped
+            .map_or_else(|| "unknown".to_string(), |n| n.to_string());
+        out.push_str(&format!("\nSkipped: {skipped}"));
     }
     out
 }
