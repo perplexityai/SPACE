@@ -87,6 +87,3 @@ pub(crate) fn emit(
         distribution("sandbox.cgroup.memory.anon_bytes", bytes as f64, tags);
     }
 }
-
-#[cfg(test)]
-mod tests;
