@@ -209,7 +209,8 @@ fields, and invalid values return HTTP 400. Omitted fields retain the normal
 create defaults. ECW consumes `space.resources`, so it does not appear in the
 sandbox's stored metadata; other metadata is preserved.
 
-If the deployment offers [named sizes](api/index.md#named-sizes),
+If the deployment offers named sizes (see the API reference's
+["Named sizes" section](api/index.md)),
 `space.resources` may instead carry `size`, for example
 `{"size": "m"}`, and the create gets that size's shape as if its `vcpu`,
 `memory_mib` and `disk_mib` had been sent. `size` with any of those fields, a

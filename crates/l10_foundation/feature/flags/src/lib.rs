@@ -223,8 +223,8 @@ pub const SPACE_API_CLIENT_CONCURRENCY_QUOTAS_FLAG: JsonFlag =
 /// instead of raw resources. Shape: an object mapping each size name to
 /// `{"vcpu": <u32>, "memory_mib": <u32>, "disk_mib": <u32>}` with `disk_mib`
 /// optional, for example `{"m": {"vcpu": 4, "memory_mib": 16384}}`. Read by
-/// space-api on the constant cluster subject only for a create that names a
-/// size. Nothing resolved, or a value that is not an object, is an empty
+/// space-api on the constant cluster subject, with the process's cluster id as
+/// the `cluster_id` attribute, only for a create that names a size. Nothing resolved, or a value that is not an object, is an empty
 /// catalog, which refuses every create naming a size; an entry that fails the
 /// raw-resource bounds is ignored and logged.
 pub const SPACE_API_SANDBOX_SIZES_FLAG: JsonFlag = JsonFlag::new("space-api-sandbox-sizes");

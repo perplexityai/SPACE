@@ -1,4 +1,6 @@
-use pplx_space_feature_flags::{FeatureFlagClient, SPACE_API_SANDBOX_SIZES_FLAG};
+use pplx_space_feature_flags::{
+    AttributeValue, Attributes, FeatureFlagClient, SPACE_API_SANDBOX_SIZES_FLAG, Unresolved,
+};
 use pplx_space_public_api::SandboxResources;
 use serde_json::json;
 
@@ -117,6 +119,69 @@ fn an_unresolved_flag_offers_no_sizes() {
         assert_eq!(
             SandboxSizeCatalog::from_flags(&flags).resolve("m"),
             Err(SandboxSizeError::Disabled)
+        );
+    }
+}
+
+/// A flag backend that serves the example catalog to one cluster's
+/// `cluster_id` attribute and nothing to any other read, the way a flagd
+/// targeting rule falls through to an empty default. It panics on any subject
+/// but the constant one, so a read that changes the subject fails here.
+struct OneClusterCatalog;
+
+impl pplx_space_feature_flags::FeatureFlagProvider for OneClusterCatalog {
+    fn state(&self) -> pplx_space_feature_flags::ProviderState {
+        pplx_space_feature_flags::ProviderState::Ready
+    }
+
+    fn bool_value(&self, _: &str, _: &str, _: &Attributes) -> Result<bool, Unresolved> {
+        Err(Unresolved::NoAssignment)
+    }
+
+    fn integer_value(&self, _: &str, _: &str, _: &Attributes) -> Result<i64, Unresolved> {
+        Err(Unresolved::NoAssignment)
+    }
+
+    fn float_value(&self, _: &str, _: &str, _: &Attributes) -> Result<f64, Unresolved> {
+        Err(Unresolved::NoAssignment)
+    }
+
+    fn string_value(&self, _: &str, _: &str, _: &Attributes) -> Result<String, Unresolved> {
+        Err(Unresolved::NoAssignment)
+    }
+
+    fn json_value(
+        &self,
+        flag_key: &str,
+        subject_key: &str,
+        attributes: &Attributes,
+    ) -> Result<serde_json::Value, Unresolved> {
+        assert_eq!(flag_key, SPACE_API_SANDBOX_SIZES_FLAG.key());
+        assert_eq!(subject_key, "space-cluster");
+        match attributes.get("cluster_id") {
+            Some(AttributeValue::String(cluster)) if cluster == "cluster-a" => {
+                Ok(example_catalog())
+            }
+            _ => Ok(json!({})),
+        }
+    }
+}
+
+#[test]
+fn the_catalog_is_targeted_by_cluster_id() {
+    let flags = FeatureFlagClient::from_provider(OneClusterCatalog);
+    let cluster = |id: &str| pplx_space_cluster_id::ClusterId::parse(id).unwrap();
+
+    assert_eq!(
+        SandboxSizeCatalog::from_flags_for_cluster(&flags, Some(&cluster("cluster-a")))
+            .resolve("m"),
+        Ok(shape(4, 16384, None))
+    );
+    for other in [Some(cluster("cluster-b")), None] {
+        assert_eq!(
+            SandboxSizeCatalog::from_flags_for_cluster(&flags, other.as_ref()).resolve("m"),
+            Err(SandboxSizeError::Disabled),
+            "{other:?}"
         );
     }
 }

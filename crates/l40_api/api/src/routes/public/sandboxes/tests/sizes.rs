@@ -113,6 +113,26 @@ async fn a_named_size_is_recorded_as_the_declared_shape_it_stands_for() -> TestD
     .await?;
     assert_eq!(status, StatusCode::ACCEPTED, "{replay}");
     assert_eq!(replay["operation_id"], sized_operation);
+
+    // It still replays once the catalog no longer offers the size, while a
+    // new create naming it is refused.
+    let without_m = FeatureFlagClient::fixed_json([(
+        SPACE_API_SANDBOX_SIZES_FLAG.key(),
+        json!({ "s": { "vcpu": 2, "memory_mib": 8192 } }),
+    )]);
+    for (label, flags) in [
+        ("cleared catalog", FeatureFlagClient::disabled()),
+        ("size removed", without_m),
+    ] {
+        let app = native_app(&db.pool, flags).await?;
+        let body = json!({ "template": "seed:latest", "size": "m" });
+        let (status, replay) = post_create(&app, "sized", body.clone()).await?;
+        assert_eq!(status, StatusCode::ACCEPTED, "{label}: {replay}");
+        assert_eq!(replay["operation_id"], sized_operation, "{label}");
+        let (status, refused) = post_create(&app, "new", body).await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{label}: {refused}");
+    }
+    assert_eq!(recorded_creates(&db.pool).await?, 2);
     Ok(())
 }
 

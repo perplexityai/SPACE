@@ -258,7 +258,6 @@ pub(crate) async fn create_native_sandbox_operation(
     inline: Option<&InlineLifecycle>,
 ) -> Result<SandboxOperationResponse, PublicApiError> {
     let (mut request, mut fingerprint) = prepare_native_create_request(request)?;
-    resolve_native_create_size(&mut request, sizes)?;
     if let Some(profiles) = federated_create
         .as_ref()
         .and_then(|context| context.egress_profiles.as_ref())
@@ -269,11 +268,44 @@ pub(crate) async fn create_native_sandbox_operation(
             "request": fingerprint, "egress_profiles": profiles,
         }))?;
     }
+    let store = PublicOperationStore::new(db.clone());
+    let idempotency = CreatePublicOperationIdempotency {
+        method: HttpOperationMethod::Post,
+        path_template: OperationPathTemplate::new(CREATE_SANDBOX_PATH_TEMPLATE),
+        key: idempotency_key,
+        request_fingerprint: &fingerprint,
+    };
+    // A size the catalog no longer resolves still lets a retry of the create
+    // it once recorded replay, or conflict, as any other retry does; only a
+    // new create needs the size to resolve now.
+    let replay = match resolve_native_create_size(&mut request, sizes) {
+        Ok(()) => None,
+        Err(refusal) => match store
+            .observe_operation_idempotency(org_id, ApiProduct::Native, &idempotency)
+            .await?
+        {
+            ObservePublicOperationIdempotency::Missing => return Err(refusal),
+            ObservePublicOperationIdempotency::Existing(operation_id) => {
+                Some(CreatePublicOperationResult::Existing(operation_id))
+            }
+            ObservePublicOperationIdempotency::Conflict {
+                operation_id,
+                expected_fingerprint,
+            } => Some(CreatePublicOperationResult::IdempotencyConflict {
+                operation_id,
+                expected_fingerprint,
+            }),
+        },
+    };
     let cold_inline = inline;
     let inline = pool_claims
         .as_ref()
         .and_then(|claims| claims.inline.clone());
-    let plan = match pool_claims.as_ref().map(|claims| claims.controller) {
+    let plan = match pool_claims
+        .as_ref()
+        .map(|claims| claims.controller)
+        .filter(|_| replay.is_none())
+    {
         None => NativeCreatePoolPlan::Unclaimed(AdmissionClaimOutcome::Disabled),
         Some(controller) => {
             let controller_request = controller_create_request(request.clone(), None);
@@ -302,13 +334,6 @@ pub(crate) async fn create_native_sandbox_operation(
             .then(request_client_id)
             .filter(|client_id| *client_id != ClientIdTag::UNKNOWN)
             .map(|client_id| client_id.as_str().to_owned());
-    let store = PublicOperationStore::new(db.clone());
-    let idempotency = CreatePublicOperationIdempotency {
-        method: HttpOperationMethod::Post,
-        path_template: OperationPathTemplate::new(CREATE_SANDBOX_PATH_TEMPLATE),
-        key: idempotency_key,
-        request_fingerprint: &fingerprint,
-    };
     let fresh_sandbox_id = PublicSandboxId::new();
     // Every create this route records is built here, just before the store
     // call that records it, so each is admitted for the ID it carries.
@@ -340,8 +365,9 @@ pub(crate) async fn create_native_sandbox_operation(
 
     // A create recorded claimed, committed and running inline.
     let mut inline_start = None;
-    let (sandbox_id, outcome, result) = match plan {
-        NativeCreatePoolPlan::Unclaimed(outcome) => {
+    let (sandbox_id, outcome, result) = match (replay, plan) {
+        (Some(result), _) => (fresh_sandbox_id, AdmissionClaimOutcome::Disabled, result),
+        (None, NativeCreatePoolPlan::Unclaimed(outcome)) => {
             let sandbox_id_string = fresh_sandbox_id.to_string();
             let result = create_unclaimed_operation(
                 &store,
@@ -353,10 +379,13 @@ pub(crate) async fn create_native_sandbox_operation(
             .await?;
             (fresh_sandbox_id, outcome, result)
         }
-        NativeCreatePoolPlan::Claim {
-            controller,
-            template_release_id,
-        } => {
+        (
+            None,
+            NativeCreatePoolPlan::Claim {
+                controller,
+                template_release_id,
+            },
+        ) => {
             // Take the idempotency lock before touching the pool: a retry or
             // a conflicting reuse of the key answers without claiming, and a
             // concurrent same-key request waits here until this one commits.

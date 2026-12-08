@@ -140,7 +140,7 @@ can match on beyond the subject.
 | `space-cluster-rate-limiter` | boolean | constant `space-cluster` | `cluster_id` | on |
 | `space-api-client-concurrency-limiter` | boolean | constant `space-cluster` | `cluster_id` | on |
 | `space-api-client-concurrency-quotas` | JSON object | constant `space-cluster` | `cluster_id` | env-configured caps |
-| `space-api-sandbox-sizes` | JSON object | constant `space-cluster` | none | no named sizes |
+| `space-api-sandbox-sizes` | JSON object | constant `space-cluster` | `cluster_id` | no named sizes |
 | `space-api-timeout-lock-bypass` | boolean | canonical sandbox UUID string | none | off |
 | `space-net-gateway-known-egress-domains` | JSON object | sandbox id | none | the deployment's local list |
 | `space-cluster-api-client-side-balancing` | boolean | `sandbox:`/`session:`/`org:` prefixed id | `cluster_id` | off |
@@ -168,10 +168,15 @@ size and leaves raw-resource creates unchanged. space-api reads it only for a
 create that names a size. Each entry maps a name to `vcpu`, `memory_mib` and an
 optional `disk_mib`, for example `{"m": {"vcpu": 4, "memory_mib": 16384}}`; an
 entry outside the bounds raw resources are checked against is ignored and
-logged, and the rest still resolve. Set it only once every space-api replica
-reads it, and clear it before rolling space-api back to a version that does
-not: an older Native create handler ignores the `size` field it does not know
-and creates the sandbox at the template's shape.
+logged, and the rest still resolve. Like the limiter flags below, it keeps the
+constant subject and carries the process's `SPACE_CLUSTER_ID` as the
+`cluster_id` attribute, so a positive rule on `cluster_id` can offer sizes on
+one cluster of a shared flag environment while the others fall through to the
+empty default. Set it only once every space-api replica reads it, and send no
+`size` until then. Before rolling space-api back to a version that does not
+read it, callers must stop sending `size`: clearing the flag makes current
+replicas refuse it, but an older Native create handler ignores the field and
+creates the sandbox at the template's shape.
 
 The three limiter flags (`space-cluster-rate-limiter`,
 `space-api-client-concurrency-limiter` and

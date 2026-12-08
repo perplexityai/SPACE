@@ -50,7 +50,7 @@ A sandbox list page holds at most `limit` sandboxes, and ends early once it reac
 
 ## Named sizes
 
-A deployment can offer named sandbox sizes. A create may then set the top-level `size` field instead of `resources`, for example `{"template": "seed:latest", "size": "m"}`. The API replaces the name with that size's `vcpu`, `memory_mib` and, if the size declares one, `disk_mib`, and treats the create exactly as one that sent those `resources`; the sandbox's `resources` report them. An idempotent retry must resend `size`, not the shape it stands for.
+A deployment can offer named sandbox sizes. A create may then set the top-level `size` field instead of `resources`, for example `{"template": "seed:latest", "size": "m"}`. The API replaces the name with that size's `vcpu`, `memory_mib` and, if the size declares one, `disk_mib`, and treats the create exactly as one that sent those `resources`; the sandbox's `resources` report them. An idempotent retry must resend `size`, not the shape it stands for; it replays the recorded create even if the deployment has since stopped offering that size.
 
 Each of these returns `invalid_request` (400) before anything is created:
 

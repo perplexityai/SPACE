@@ -13,17 +13,26 @@
 //! entry that is malformed or outside the bounds raw resources are checked
 //! against ([`validate_resources`]) is left out and logged; the other entries
 //! still resolve.
+//!
+//! The flag is evaluated on a constant subject with the process's cluster id
+//! as the `cluster_id` attribute, the convention the admission limiters'
+//! cluster-wide flags use, so a targeting rule can offer sizes on one cluster
+//! of a shared flag environment while the others fall through to its default.
 
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
-use pplx_space_feature_flags::{FeatureFlagClient, SPACE_API_SANDBOX_SIZES_FLAG};
+use pplx_space_cluster_id::{ClusterId, process_cluster_id};
+use pplx_space_feature_flags::{Attributes, FeatureFlagClient, SPACE_API_SANDBOX_SIZES_FLAG};
 use pplx_space_public_api::SandboxResources;
 use pplx_space_public_api::limits::validate_resources;
 
 /// The constant cluster subject the size catalog is evaluated on.
 const SANDBOX_SIZES_FLAG_SUBJECT: &str = "space-cluster";
+
+/// The attribute that carries the process's cluster id.
+const CLUSTER_ID_ATTRIBUTE: &str = "cluster_id";
 
 /// The shape one size name resolves to.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize)]
@@ -82,13 +91,30 @@ type ParsedFlag = (serde_json::Value, Arc<SandboxSizeCatalog>);
 static LAST_PARSED: LazyLock<Mutex<Option<ParsedFlag>>> = LazyLock::new(Default::default);
 
 impl SandboxSizeCatalog {
-    /// The catalog the flag currently resolves to, empty when it resolves
-    /// nothing.
+    /// The catalog the flag currently resolves to for this process's
+    /// cluster, empty when it resolves nothing.
     pub(crate) fn from_flags(feature_flags: &FeatureFlagClient) -> Arc<Self> {
+        Self::from_flags_for_cluster(feature_flags, process_cluster_id())
+    }
+
+    /// The catalog the flag resolves to for `cluster_id`; a process with no
+    /// cluster id sends no attribute.
+    fn from_flags_for_cluster(
+        feature_flags: &FeatureFlagClient,
+        cluster_id: Option<&ClusterId>,
+    ) -> Arc<Self> {
+        let attributes = cluster_id
+            .map(|cluster_id| {
+                Attributes::from([(
+                    CLUSTER_ID_ATTRIBUTE.to_owned(),
+                    cluster_id.as_str().to_owned().into(),
+                )])
+            })
+            .unwrap_or_default();
         let Some(value) = feature_flags.json_value(
             SPACE_API_SANDBOX_SIZES_FLAG,
             SANDBOX_SIZES_FLAG_SUBJECT,
-            Default::default(),
+            attributes,
         ) else {
             return Arc::default();
         };

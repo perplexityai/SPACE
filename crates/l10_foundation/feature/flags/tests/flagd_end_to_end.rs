@@ -240,7 +240,9 @@ fn the_two_nesting_flags_arrive_stringified_from_flagd() {
 }
 
 /// The sandbox size catalog arrives from flagd with each size's shape as JSON
-/// text, the encoding the space-api reader decodes per entry.
+/// text, the encoding the space-api reader decodes per entry, and a rule on
+/// the `cluster_id` attribute offers it to the cluster it names while the
+/// others fall through to the empty default.
 #[test]
 fn sandbox_size_entries_arrive_stringified_from_flagd() {
     let directory = tempfile::tempdir().expect("a temp dir for the flag file");
@@ -252,9 +254,14 @@ fn sandbox_size_entries_arrive_stringified_from_flagd() {
               "flags": {{
                 "{sizes}": {{
                   "state": "ENABLED",
-                  "defaultVariant": "populated",
-                  "variants": {{ "populated": {{ "m": {{ "vcpu": 4, "memory_mib": 16384 }} }} }},
-                  "targeting": {{}}
+                  "defaultVariant": "none",
+                  "variants": {{
+                    "none": {{}},
+                    "populated": {{ "m": {{ "vcpu": 4, "memory_mib": 16384 }} }}
+                  }},
+                  "targeting": {{
+                    "if": [{{ "==": [{{ "var": "cluster_id" }}, "cluster-a"] }}, "populated", null]
+                  }}
                 }}
               }}
             }}"#,
@@ -268,7 +275,7 @@ fn sandbox_size_entries_arrive_stringified_from_flagd() {
             .resolve_json(
                 SPACE_API_SANDBOX_SIZES_FLAG,
                 "space-cluster",
-                Attributes::default(),
+                Attributes::from([("cluster_id".to_owned(), "cluster-a".into())]),
             )
             .expect("the size catalog should resolve as JSON");
         let entry = sizes
@@ -279,6 +286,17 @@ fn sandbox_size_entries_arrive_stringified_from_flagd() {
             serde_json::from_str::<serde_json::Value>(entry).expect("the entry text is JSON"),
             serde_json::json!({ "vcpu": 4, "memory_mib": 16384 }),
         );
+        for other in [
+            Attributes::from([("cluster_id".to_owned(), "cluster-b".into())]),
+            Attributes::default(),
+        ] {
+            assert_eq!(
+                client
+                    .resolve_json(SPACE_API_SANDBOX_SIZES_FLAG, "space-cluster", other)
+                    .expect("the default catalog should resolve as JSON"),
+                serde_json::json!({}),
+            );
+        }
     });
 }
 
