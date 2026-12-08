@@ -903,9 +903,28 @@ impl KubernetesSubstrate {
             %sandbox_id,
             "restore was taken over before its Wake was sent; joining the re-drive"
         );
+        // Seed the retry hint from the winner's lease, read within this
+        // request's budget, so a join that runs out before its first waiter
+        // observation still answers with a lease-derived Retry-After. Later
+        // waiter observations replace it.
+        let winner_lease_remaining = tokio::time::timeout_at(
+            join_deadline,
+            self.store.fetch_restore_ownership_snapshot(sandbox_id),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .map(|(_, _, remaining_secs)| remaining_secs)
+        .filter(|remaining_secs| *remaining_secs > 0.0)
+        .map(Duration::from_secs_f64);
         let mut backoff = RecoveryJoinBackoff::new(self.recovery_join_backoff);
         match self
-            .wait_for_user_restore(sandbox_id, join_deadline, None, &mut backoff)
+            .wait_for_user_restore(
+                sandbox_id,
+                join_deadline,
+                winner_lease_remaining,
+                &mut backoff,
+            )
             .await?
         {
             UserRestoreJoin::Completed(binding) => Ok(ExecutionActivation::joined(*binding)),

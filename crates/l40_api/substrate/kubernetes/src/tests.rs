@@ -5283,6 +5283,69 @@ mod kubernetes_tests {
         Ok(())
     }
 
+    /// A takeover found with less budget left than the join's first poll
+    /// delay: the join times out before any waiter observation, and the
+    /// retry hint still comes from the re-drive's lease.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_taken_over_restore_out_of_budget_before_its_first_poll_keeps_the_lease_hint()
+    -> Result<(), BoxError> {
+        if !pplx_space_node_api_sim::enter_sim_worker_process() {
+            return Ok(());
+        }
+        // Arrange.
+        let db = pplx_space_db_test_fixtures::pg_test_db().await?;
+        let pool = db.pool.clone();
+        let sandbox_id = SandboxId::new();
+        seed_restoring_sandbox_with_active_lease(&pool, sandbox_id, Duration::from_millis(200))
+            .await?;
+        let sandbox = fetch_sandbox(&pool, sandbox_id)
+            .await?
+            .expect("inserted sandbox must be visible");
+        let winner = Uuid::now_v7();
+        take_over_once_routable(&pool, winner).await?;
+        let wake_attempts = Arc::new(AtomicUsize::new(0));
+        let worker = start_sequenced_wake_worker(Arc::clone(&wake_attempts), Some(1), true).await?;
+        let mut substrate = substrate_with_store_client_and_proxy_port(
+            pool.clone(),
+            running_pod_kubernetes_client(Arc::new(Mutex::new(Vec::new())), "127.0.0.1"),
+            worker.port,
+        )
+        .with_recovery_join_backoff(Duration::from_secs(60), Duration::from_secs(60));
+        substrate.store = substrate
+            .store
+            .clone()
+            .with_restore_dispatch_fence(RestoreDispatchFence::Enabled);
+
+        // Act.
+        let result = substrate
+            .wake_execution_with_metric_identity(
+                &sandbox,
+                Duration::from_secs(2),
+                SandboxApiMetricIdentity::ecw("connect"),
+                pplx_space_substrate::RecoveryCharge::exempt_for_tests(),
+            )
+            .await;
+
+        // Assert.
+        assert!(restore_leased_to(&pool, sandbox_id, winner).await?);
+        let Err(SubstrateError::RestoreInFlight {
+            lease_remaining, ..
+        }) = result
+        else {
+            return Err(
+                format!("a takeover out of budget must answer retryably, got {result:?}").into(),
+            );
+        };
+        let lease_remaining = lease_remaining
+            .ok_or("the retry hint must come from the re-drive's lease before any poll")?;
+        assert!(
+            lease_remaining > Duration::from_secs(30),
+            "the hint tracks the re-drive's minute-long lease, got {lease_remaining:?}"
+        );
+        assert_eq!(wake_attempts.load(Ordering::SeqCst), 0);
+        Ok(())
+    }
+
     /// The restore pod's start activates the runtime before the owner's
     /// Wake, and the node's report of it moves the row from `restoring` to
     /// `started`, clearing the owner's token, as soon as the execution is
