@@ -215,6 +215,8 @@ pub struct NodeManagerService {
     memory_admission_config: MemoryAdmissionConfig,
     memory_admission_sources: MemoryAdmissionSources,
     memory_admission_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
+    vcpu_admission_config: crate::vcpu_admission::VcpuAdmissionConfig,
+    vcpu_ledger: std::sync::Arc<crate::vcpu_admission::VcpuLedger>,
     sandbox_cgroup_gate_locks: SandboxCgroupGateLocks,
     sandbox_vm_cgroup_locks: SandboxCgroupFamilyLocks,
     sandbox_sidecar_cgroup_locks: SandboxCgroupFamilyLocks,
@@ -429,6 +431,8 @@ impl NodeManagerService {
             memory_admission_config,
             memory_admission_sources: settings.memory_admission_sources,
             memory_admission_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            vcpu_admission_config: Default::default(),
+            vcpu_ledger: Default::default(),
             sandbox_cgroup_gate_locks: std::sync::Arc::new(tokio::sync::Mutex::new(
                 std::collections::HashMap::new(),
             )),

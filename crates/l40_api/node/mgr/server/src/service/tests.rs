@@ -571,8 +571,8 @@ pub(super) mod service_tests {
         let second_id = SandboxId::from_str("019d84bd-280d-7331-99c6-b63377f3b4b5").unwrap();
 
         let (first, second) = tokio::join!(
-            service.allocate_new_lease(first_id, None, 8320),
-            service.allocate_new_lease(second_id, None, 8320)
+            service.allocate_new_lease(first_id, None, 8320, 2),
+            service.allocate_new_lease(second_id, None, 8320, 2)
         );
 
         let outcomes = [first, second];
@@ -593,6 +593,79 @@ pub(super) mod service_tests {
             ))
         )));
         assert_eq!(service.pool.active_memory_reservations().unwrap().len(), 1);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn new_lease_admission_bounds_configured_vcpus() {
+        let root = tempfile::tempdir().unwrap();
+        let meminfo_path = root.path().join("meminfo");
+        std::fs::write(
+            &meminfo_path,
+            "MemTotal:       1073741824 kB\nMemAvailable:   1073741824 kB\n",
+        )
+        .unwrap();
+        let cgroup_base = root.path().join("cgroups");
+        std::fs::create_dir(&cgroup_base).unwrap();
+
+        let mut service = service_for_unit_tests().await;
+        service.pool = NetworkPool::open_in_memory_for_test(NetworkPoolConfig::new(4));
+        service.pool.set_all_slots_ready_for_test();
+        service.memory_admission_sources = MemoryAdmissionSources::new(meminfo_path, cgroup_base);
+        service = service.with_vcpu_admission_config(crate::vcpu_admission::VcpuAdmissionConfig {
+            max_configured_vcpus: 20,
+        });
+        let ids = [
+            "019d84bd-280d-7331-99c6-b63377f3a3a2",
+            "019d84bd-280d-7331-99c6-b63377f3b4b5",
+            "019d84bd-280d-7331-99c6-b63377f3c5c6",
+        ]
+        .map(|id| SandboxId::from_str(id).unwrap());
+
+        let (first, second) = tokio::join!(
+            service.allocate_new_lease(ids[0], None, 1024, 16),
+            service.allocate_new_lease(ids[1], None, 1024, 8)
+        );
+        let outcomes = [first, second];
+        assert_eq!(
+            outcomes.iter().filter(|outcome| outcome.is_ok()).count(),
+            1,
+            "concurrent allocations must not both pass the bound: {outcomes:?}"
+        );
+        assert!(
+            outcomes
+                .iter()
+                .any(|outcome| matches!(outcome, Err(AllocateNewLeaseError::VcpuAdmission(_))))
+        );
+        let (admitted, refused) = if outcomes[0].is_ok() {
+            (ids[0], ids[1])
+        } else {
+            (ids[1], ids[0])
+        };
+        let room = if admitted == ids[0] { 4 } else { 12 };
+        service
+            .allocate_new_lease(ids[2], None, 1024, room)
+            .await
+            .expect("exactly at the bound admits");
+        assert!(matches!(
+            service.allocate_new_lease(refused, None, 1024, 1).await,
+            Err(AllocateNewLeaseError::VcpuAdmission(
+                crate::vcpu_admission::VcpuAdmissionError::BoundExceeded {
+                    configured_vcpus: 20,
+                    sandbox_vcpus: 1,
+                    max_configured_vcpus: 20,
+                }
+            ))
+        ));
+
+        service
+            .pool
+            .release(&admitted.to_string())
+            .unwrap()
+            .unwrap();
+        service
+            .allocate_new_lease(refused, None, 1024, 20 - room)
+            .await
+            .expect("a released lease frees its vCPUs");
     }
 
     pub(in crate::service) fn bind_test_execution(
@@ -730,6 +803,8 @@ pub(super) mod service_tests {
                 vacant.join("firecracker-cgroups"),
             ),
             memory_admission_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            vcpu_admission_config: Default::default(),
+            vcpu_ledger: Default::default(),
             sandbox_cgroup_gate_locks: std::sync::Arc::new(tokio::sync::Mutex::new(
                 std::collections::HashMap::new(),
             )),

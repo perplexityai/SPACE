@@ -6,6 +6,10 @@ pub const MEMORY_CAPTURE_WAIT_TIMEOUT: std::time::Duration = std::time::Duration
 /// Events. Distinguishes memory admission from other ResourceExhausted errors.
 pub const MEMORY_ADMISSION_REFUSAL_PREFIX: &str = "node memory admission refused:";
 
+/// Stable allocation-status prefix for a refusal by the node's configured-vCPU
+/// bound. Carried and retried like [`MEMORY_ADMISSION_REFUSAL_PREFIX`].
+pub const VCPU_ADMISSION_REFUSAL_PREFIX: &str = "node vcpu admission refused:";
+
 /// `UNAVAILABLE` message node-manager returns for a call it refuses because
 /// its shutdown has begun. Clients match it by its exact text to tell a
 /// restart from other `UNAVAILABLE` answers, and released clients compare

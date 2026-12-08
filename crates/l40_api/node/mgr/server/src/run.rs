@@ -134,6 +134,9 @@ pub struct NodeMgrRunConfig {
     /// Node memory kept available in addition to a new sandbox cgroup demand,
     /// in MiB.
     pub memory_admission_reserve_mib: Option<u64>,
+    /// Most configured vCPUs the node's active sandboxes may sum to. `None`
+    /// defers to the config file; 0 is unbounded.
+    pub vcpu_admission_max_configured_vcpus: Option<u32>,
 }
 
 /// Why [`run`] returned without a clean shutdown. Every variant is a startup
@@ -234,6 +237,7 @@ struct NodeConfig {
     network_pool: NetworkPoolFileConfig,
     sandbox_cgroup: SandboxCgroupFileConfig,
     memory_admission: MemoryAdmissionFileConfig,
+    vcpu_admission: VcpuAdmissionFileConfig,
     disk_io_reservation: DiskIoReservationFileConfig,
 }
 
@@ -274,6 +278,12 @@ struct SandboxCgroupFileConfig {
 #[serde(default, deny_unknown_fields)]
 struct MemoryAdmissionFileConfig {
     reserve_mib: Option<u64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct VcpuAdmissionFileConfig {
+    max_configured_vcpus: Option<u32>,
 }
 
 fn read_node_config(path: &Path) -> Result<NodeConfig, RunNodeMgrError> {
@@ -522,6 +532,21 @@ fn resolve_memory_admission_config(
     })
 }
 
+fn resolve_vcpu_admission_config(
+    cli: &NodeMgrRunConfig,
+    file: &VcpuAdmissionFileConfig,
+) -> crate::vcpu_admission::VcpuAdmissionConfig {
+    crate::vcpu_admission::VcpuAdmissionConfig {
+        max_configured_vcpus: setting(
+            "vcpu_admission.max_configured_vcpus",
+            cli.vcpu_admission_max_configured_vcpus,
+            None,
+            file.max_configured_vcpus,
+            crate::vcpu_admission::VcpuAdmissionConfig::default().max_configured_vcpus,
+        ),
+    }
+}
+
 fn resolve_disk_io_reservation_config(
     file: DiskIoReservationFileConfig,
 ) -> Result<DiskIoReservationConfig, RunNodeMgrError> {
@@ -641,6 +666,7 @@ pub async fn run(
     let sandbox_cgroup_config = resolve_sandbox_cgroup_config(&cli, &file.sandbox_cgroup)?;
     let parent_memory_reserve_mib = resolve_parent_memory_reserve_mib(&cli, &file.sandbox_cgroup)?;
     let memory_admission_config = resolve_memory_admission_config(&cli, &file.memory_admission)?;
+    let vcpu_admission_config = resolve_vcpu_admission_config(&cli, &file.vcpu_admission);
     let mut disk_io_reservation_config =
         resolve_disk_io_reservation_config(file.disk_io_reservation)?;
     let service_settings = crate::config::ServiceSettings::from_env()?;
@@ -843,6 +869,7 @@ pub async fn run(
             // After the service mutex, which the assignment record requires.
             Ok(service) => service
                 .with_disk_io_ceiling(disk_io_ceiling)
+                .with_vcpu_admission_config(vcpu_admission_config)
                 .with_firewall_rules_sync(firewall_rules_sync.as_deref()),
             Err(crate::slot_pool::PoolOpenError::StartupCancelled) => return Ok(()),
             Err(error) => return Err(RunNodeMgrError::NodeManagerService(error)),
@@ -889,6 +916,7 @@ pub async fn run(
             sandbox_guest_memory_max_mib,
             sandbox_memory_headroom_mib,
             memory_admission_reserve_mib = memory_admission_config.reserve_mib,
+            vcpu_admission_max_configured_vcpus = vcpu_admission_config.max_configured_vcpus,
             sandbox_cgroup_parent_cpu_reserved_count = sandbox_parent_cpu_limit.reserved_count,
             sandbox_cgroup_parent_cpu_max = sandbox_parent_cpu_limit.cpu_max,
             host_memory_bytes = sandbox_parent_memory_limit.host_memory_bytes,

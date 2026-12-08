@@ -173,6 +173,19 @@ because disabling it by mistake would leave every create queued forever.
 | `SPACE_SUSPEND_DEFAULT_FORMAT` | `btrfs-send` | Set `full` to roll the suspend codec default back. |
 | `SPACE_CLUSTER_CONTROLLER_LEADER_ELECTION_ENABLED` | on | Kill switch. On, the cluster controller contends for its leader Lease when it runs in a Kubernetes pod (`KUBERNETES_SERVICE_HOST` and `KUBERNETES_SERVICE_PORT` both set) or uses the Kubernetes substrate, and otherwise runs the reconcilers without a lease. Off runs them without a lease everywhere. Running without a lease is only safe with one replica. |
 
+Node-manager can bound the summed configured vCPUs of a node's sandboxes with
+`[vcpu_admission].max_configured_vcpus` in its TOML file, or
+`--vcpu-admission-max-configured-vcpus`, which takes precedence. Unset or `0`
+is unbounded, the default. With a bound, `Allocate` refuses a new sandbox when
+the configured vCPUs of the node's active leases plus its own (`AllocateRequest.vcpu_count`,
+or `[sandbox_cgroup].vcpu_count` when unset) would exceed it. The refusal is
+`RESOURCE_EXHAUSTED` prefixed `node vcpu admission refused:`, handled like a
+memory admission refusal, and is counted by `node_cpu.vcpu_admission.decisions`.
+Leases admitted before a node-manager restart are charged their VM cgroup
+`cpu.max`. The bound counts configuration, not CPU use, and the scheduler does
+not see it. Releases that predate the setting ignore the TOML section, but
+reject the flag.
+
 A node-local cleanup that owns a sandbox is not a lifecycle state. Sandbox
 manager publishes it as `cleanup.state` (`REQUIRED` or `FAILED`) on `State`,
 `List` and `ListBuildReferencingSandboxes`, beside the lifecycle the cleanup is

@@ -522,6 +522,39 @@ async fn unreadable_events_leave_waits_pending() {
     rejections.shutdown().await;
 }
 
+/// A configured-vCPU refusal is retried exactly like a memory refusal: it
+/// ends a wait only under memory fail-fast. Without its own branch it would
+/// read as transient ResourceExhausted and never fail fast.
+#[test]
+fn vcpu_admission_refusal_is_read_as_a_memory_admission_refusal() {
+    let reason = "node has 60 configured vCPUs; a new sandbox with 8 vCPUs would exceed \
+                  the configured-vCPU bound of 64";
+    let message = format!(
+        "Failed to create pod sandbox: node-mgr Allocate [space-err=ResourceExhausted]: \
+         {VCPU_ADMISSION_REFUSAL_PREFIX} {reason}"
+    );
+    let parsed = parse_refusal(&message).expect("vCPU refusal parses");
+    assert_eq!(
+        parsed,
+        ParsedRefusal::MemoryAdmission(
+            format!("{VCPU_ADMISSION_REFUSAL_PREFIX} {reason}").into_boxed_str()
+        )
+    );
+    let started = Instant::now();
+    let mut state = State::default();
+    state.retain(
+        "pod-vcpu",
+        parsed,
+        started,
+        Some(started + REFUSAL_RETENTION),
+    );
+    assert!(retained_refusal(&state, "pod-vcpu", false, started).is_none());
+    assert!(matches!(
+        retained_refusal(&state, "pod-vcpu", true, started),
+        Some(SubstrateError::Unavailable { message }) if message.contains("configured-vCPU bound")
+    ));
+}
+
 /// Refusals are kept for [`REFUSAL_RETENTION`] and for at most
 /// [`MAX_RETAINED_PODS`] pods, the oldest dropped first.
 #[test]
