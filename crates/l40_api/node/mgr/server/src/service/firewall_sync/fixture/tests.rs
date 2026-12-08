@@ -28,6 +28,7 @@ use crate::slot_pool::{
 mod delivery;
 mod linux;
 mod observe;
+mod ready;
 mod start;
 
 const SLOT: u32 = 1;
@@ -60,7 +61,7 @@ async fn bind(fault: Option<Fault>, accepted: Option<u64>, wait: Duration) -> Bo
 }
 
 /// A healthy slot in each of `states`, each with its own namespace, and
-/// `accepted`'s startup pass settled.
+/// `accepted`'s startup pass settled. A missing slot is left as a new pool's.
 async fn bind_slots(
     slots: BoundSlots,
     fault: Option<Fault>,
@@ -68,6 +69,16 @@ async fn bind_slots(
     wait: Duration,
     states: &[SlotState],
 ) -> Bound {
+    let mut bound = unbound(fault, accepted, states).await;
+    bound.service = rebind(bound.service, slots, &bound.path, &bound.host, wait);
+    if accepted.is_some() {
+        settled(&bound.service).await;
+    }
+    bound
+}
+
+/// As [`bind_slots`] leaves them, before the binding.
+async fn unbound(fault: Option<Fault>, accepted: Option<u64>, states: &[SlotState]) -> Bound {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("assignment.json");
     if let Some(generation) = accepted {
@@ -89,11 +100,9 @@ async fn bind_slots(
     let mut namespaces = Vec::new();
     for ((slot, state), kind) in (0..).zip(states).zip(kinds) {
         namespaces.push(host.name(slot, kind));
-        set_slot(&service.pool, slot, *state, 1);
-    }
-    let service = rebind(service, slots, &path, &host, wait);
-    if accepted.is_some() {
-        settled(&service).await;
+        if *state != SlotState::Missing {
+            set_slot(&service.pool, slot, *state, 1);
+        }
     }
     Bound {
         _dir: dir,
@@ -572,6 +581,7 @@ async fn a_busy_slot_runs_nothing_until_redelivery() {
 
 fn attempted(readback: Verification, current: Result<(), Stale>) -> SlotFirewallReport {
     SlotFirewallReport::Attempted(Box::new(SlotFirewallAttempt {
+        sequence: 0,
         node_id: NODE,
         assignment_generation: 12,
         revision_id: Uuid::from_u128(12),

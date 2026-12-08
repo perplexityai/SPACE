@@ -12,7 +12,7 @@ use pplx_space_accounts::NodeId;
 use uuid::Uuid;
 
 use super::db::query_record_by_slot;
-use super::reset::SlotGuard;
+use super::reset::{RulesNotStarted, SlotGuard};
 use super::{NetworkPool, SlotHealth, SlotRecord, SlotState, SlotStoreError};
 use crate::firewall::assignment::{DesiredAssignment, FirewallAssignments, Unavailable};
 use crate::firewall::rules::install::{InstallOutcome, install_with};
@@ -127,6 +127,9 @@ pub struct NamespaceIdentity {
 /// with the assignment and slot it was made for.
 #[derive(Debug)]
 pub struct SlotFirewallAttempt {
+    /// Taken as the attempt starts, under the slot's ownership, so a later
+    /// attempt on the slot has a higher one.
+    pub sequence: u64,
     pub node_id: NodeId,
     pub assignment_generation: u64,
     pub revision_id: Uuid,
@@ -177,6 +180,8 @@ pub(crate) trait SlotHost: Send + Sync + 'static {
     fn looked_up(&self) {}
     /// Test seam between an observation's last read and its final checks.
     fn observed(&self) {}
+    /// Test seam after an apply releases its slot, before its caller hears.
+    fn applied(&self) {}
     /// A new network namespace no sandbox can name, gone once the file drops.
     fn scratch_namespace(&self) -> io::Result<File> {
         std::thread::spawn(|| {
@@ -200,6 +205,16 @@ impl SlotHost for Live {
     fn namespace_path(&self, slot: &SlotInfo) -> PathBuf {
         slot.ns_path().into()
     }
+}
+
+/// What a pool slot's create, reset or revalidation installs before the slot
+/// counts as Ready.
+pub(crate) struct ReadyRules {
+    pub assignments: Arc<FirewallAssignments>,
+    pub host: Arc<dyn SlotHost>,
+    pub nft: Arc<Nft<'static>>,
+    /// Told of each attempt before its slot can be persisted Ready.
+    pub attempted: Box<dyn Fn(&SlotFirewallAttempt) + Send + Sync>,
 }
 
 /// Exclusive ownership of a slot at the lifecycle it was read at.
@@ -236,8 +251,67 @@ impl NetworkPool {
         // pool.db cannot block the runtime and dropping this future cannot
         // release the slot while nft can still run.
         self.task_tracker
-            .spawn_blocking(move || apply_blocking(&pool, &assignments, request, &*host, &*nft))
+            .spawn_blocking(move || {
+                let report = apply_blocking(&pool, &assignments, request, &*host, &*nft);
+                host.applied();
+                report
+            })
             .await
+    }
+
+    /// Installs the accepted assignment in a slot about to go Ready, and
+    /// reads it back; the accepted generation, if any. A failed install is
+    /// only reported: the slot still goes Ready, and its launch checks it
+    /// again. `Err` is a namespace that couldn't be pinned, so nft never ran
+    /// and the slot isn't Ready until a retry. A revalidation names the idle
+    /// `validated` generation it read, so a slot leased since is left alone,
+    /// and its Ready write is fenced.
+    pub(super) fn install_ready_rules(
+        &self,
+        slot_id: u32,
+        validated: Option<u64>,
+    ) -> Result<Option<u64>, RulesNotStarted> {
+        let Some(rules) = self.ready_rules.get() else {
+            return Ok(None);
+        };
+        // With none accepted, a later acceptance's pass covers the slot.
+        let Some(desired) = rules.assignments.current().ok().flatten() else {
+            return Ok(None);
+        };
+        let installed = Ok(Some(desired.generation));
+        // Reported as tried so a store fault isn't charged to the slot; its
+        // Ready write meets the same store.
+        let Ok(Some(record)) = self.record(slot_id) else {
+            return installed;
+        };
+        let expected = validated.map(|slot_generation| SlotTarget {
+            slot_generation,
+            sandbox_id: None,
+            namespace: None,
+        });
+        let target = Target {
+            record: &record,
+            expected: expected.as_ref(),
+            // An existing slot may already match; a created or scrubbed one
+            // has no table.
+            skip_matching: validated.is_some(),
+        };
+        let (host, nft) = (&*rules.host, &*rules.nft);
+        match attempt(self, &rules.assignments, &desired, target, host, nft) {
+            SlotFirewallReport::Attempted(attempt) => (rules.attempted)(&attempt),
+            SlotFirewallReport::NotRun(NotRun::Namespace(error)) => {
+                return Err(RulesNotStarted(error));
+            }
+            SlotFirewallReport::NotRun(_) => {}
+        }
+        installed
+    }
+
+    /// The generation [`Self::install_ready_rules`] would install now.
+    pub(super) fn ready_rules_wanted(&self) -> Option<u64> {
+        let rules = self.ready_rules.get()?;
+        let accepted = rules.assignments.current().ok().flatten()?;
+        Some(accepted.generation)
     }
 
     /// Every slot an apply would take now, at the incarnation read. The pool
@@ -345,10 +419,38 @@ fn apply_blocking(
         Ok(desired) => desired,
         Err(not_runnable) => return SlotFirewallReport::NotRun(not_runnable.into()),
     };
-    let info = &owned.record.info;
+    let target = Target {
+        record: &owned.record,
+        expected: request.expected.as_ref(),
+        skip_matching: request.skip_matching,
+    };
+    attempt(pool, assignments, &desired, target, host, nft)
+}
+
+/// The slot an attempt writes, at the lifecycle its owner read.
+struct Target<'a> {
+    record: &'a SlotRecord,
+    expected: Option<&'a SlotTarget>,
+    skip_matching: bool,
+}
+
+/// Installs `desired` in the namespace of a slot its caller owns, and reads
+/// it back.
+fn attempt(
+    pool: &NetworkPool,
+    assignments: &FirewallAssignments,
+    desired: &DesiredAssignment,
+    target: Target<'_>,
+    host: &dyn SlotHost,
+    nft: &Nft<'_>,
+) -> SlotFirewallReport {
+    let sequence = pool
+        .firewall_attempts
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let info = &target.record.info;
     let owner = SlotTarget::of(info);
     // Both checked under ownership, before nft runs.
-    let expected = request.expected.as_ref();
+    let expected = target.expected;
     if expected.is_some_and(|target| !target.same_occupant(&owner)) {
         return SlotFirewallReport::NotRun(NotRun::Changed);
     }
@@ -360,7 +462,7 @@ fn apply_blocking(
     if expected.is_some_and(|target| target.namespace.is_some_and(|pinned| pinned != namespace)) {
         return SlotFirewallReport::NotRun(NotRun::Changed);
     }
-    let before = request
+    let before = target
         .skip_matching
         .then(|| verify_with(&desired.revision, &netns, nft));
     let (submitted, readback) = match before {
@@ -370,8 +472,9 @@ fn apply_blocking(
             (Some(submitted), verify_with(&desired.revision, &netns, nft))
         }
     };
-    let current = still_current(pool, assignments, &desired, &owned.record, &path, namespace);
+    let current = still_current(pool, assignments, desired, target.record, &path, namespace);
     SlotFirewallReport::Attempted(Box::new(SlotFirewallAttempt {
+        sequence,
         node_id: desired.node_id,
         assignment_generation: desired.generation,
         revision_id: desired.revision_id,

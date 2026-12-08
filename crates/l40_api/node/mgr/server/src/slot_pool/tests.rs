@@ -2359,7 +2359,7 @@ mod slot_pool_tests {
 
         {
             let mut conn = pool.db.lock().unwrap();
-            apply_ready_validation_updates(&mut conn, &config, &[update]).unwrap();
+            apply_ready_validation_updates(&mut conn, &config, None, &[update]).unwrap();
         }
 
         let recovered = record(&pool, 0);
@@ -2626,10 +2626,12 @@ mod slot_pool_tests {
             apply_ready_validation_updates(
                 &mut conn,
                 &config,
+                None,
                 &[ReadyValidationUpdate::Healthy {
                     slot_id: 0,
                     generation: 8,
                     previous_state: SlotState::Creating,
+                    installed: None,
                 }],
             )
             .unwrap();
@@ -2849,6 +2851,7 @@ mod slot_pool_tests {
             apply_ready_validation_updates(
                 &mut conn,
                 &config,
+                None,
                 &[ReadyValidationUpdate::Degraded {
                     slot_id: 0,
                     generation: 0,

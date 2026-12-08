@@ -459,6 +459,18 @@ pub struct NetworkPool {
     transient_reset_failures: DashMap<ResetKey, u32>,
     validation_transient_failures: DashMap<ValidationRetryKey, u32>,
     node_status_dirty: std::sync::Arc<dyn NodeStatusDirtySink>,
+    /// Set once a node-wide firewall binding starts; unset, create, reset and
+    /// revalidation leave the fleet ruleset alone.
+    #[cfg(target_os = "linux")]
+    pub(crate) ready_rules: std::sync::OnceLock<firewall_rules::ReadyRules>,
+    /// The next slot firewall attempt's number.
+    #[cfg(target_os = "linux")]
+    firewall_attempts: std::sync::atomic::AtomicU64,
+    /// Whether startup has decided on a node-wide firewall binding, either
+    /// way; create, reset and revalidation wait for it.
+    firewall_sync_decided: tokio::sync::watch::Sender<bool>,
+    #[cfg(test)]
+    test_host_networking_built: AtomicBool,
 }
 
 impl NetworkPool {
@@ -644,6 +656,14 @@ impl NetworkPool {
             transient_reset_failures: DashMap::new(),
             validation_transient_failures: DashMap::new(),
             node_status_dirty,
+            #[cfg(target_os = "linux")]
+            ready_rules: std::sync::OnceLock::new(),
+            #[cfg(target_os = "linux")]
+            firewall_attempts: std::sync::atomic::AtomicU64::new(0),
+            // The binding is decided after the pool opens.
+            firewall_sync_decided: tokio::sync::watch::Sender::new(false),
+            #[cfg(test)]
+            test_host_networking_built: AtomicBool::new(false),
         });
         pool.enqueue_pending_resets()?;
         spawn_worker(pool.clone(), job_rx);
@@ -699,6 +719,13 @@ impl NetworkPool {
             transient_reset_failures: DashMap::new(),
             validation_transient_failures: DashMap::new(),
             node_status_dirty,
+            #[cfg(target_os = "linux")]
+            ready_rules: std::sync::OnceLock::new(),
+            #[cfg(target_os = "linux")]
+            firewall_attempts: std::sync::atomic::AtomicU64::new(0),
+            firewall_sync_decided: tokio::sync::watch::Sender::new(true),
+            #[cfg(test)]
+            test_host_networking_built: AtomicBool::new(false),
         })
     }
 
@@ -1799,6 +1826,51 @@ fn retire_stale_pod_namespace_lease(
         "retired stale network lease after previous pod namespace disappeared"
     );
     Ok(record.info.slot)
+}
+
+impl NetworkPool {
+    /// Startup has decided whether a node-wide firewall binding installs the
+    /// accepted assignment in slots made ready. Until a caller of
+    /// [`Self::open`] calls this, create, reset and revalidation wait.
+    pub fn decide_firewall_sync(&self) {
+        self.firewall_sync_decided.send_replace(true);
+    }
+
+    /// Waits until [`Self::decide_firewall_sync`]; false at shutdown.
+    async fn firewall_sync_decided(&self) -> bool {
+        let mut decided = self.firewall_sync_decided.subscribe();
+        tokio::select! {
+            biased;
+            () = self.shutdown_token.cancelled() => false,
+            // The sender lives in `self`, so this never fails.
+            decided = decided.wait_for(|decided| *decided) => decided.is_ok(),
+        }
+    }
+
+    /// Whether a test took this pool's host networking as built, so a create,
+    /// reset or revalidation reaches what follows without root.
+    fn host_networking_built(&self) -> bool {
+        #[cfg(test)]
+        return self.test_host_networking_built.load(Ordering::SeqCst);
+        #[cfg(not(test))]
+        false
+    }
+}
+
+/// Without nft there is no fleet ruleset to install.
+#[cfg(not(target_os = "linux"))]
+impl NetworkPool {
+    fn install_ready_rules(
+        &self,
+        _slot_id: u32,
+        _validated: Option<u64>,
+    ) -> Result<Option<u64>, reset::RulesNotStarted> {
+        Ok(None)
+    }
+
+    fn ready_rules_wanted(&self) -> Option<u64> {
+        None
+    }
 }
 
 #[cfg(test)]

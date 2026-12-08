@@ -39,6 +39,11 @@ impl SlotValidationError {
     }
 }
 
+/// A ready slot's rules install couldn't pin its namespace, so nft never ran.
+#[derive(Debug, thiserror::Error)]
+#[error("cannot pin the sandbox network namespace to install its firewall rules: {0}")]
+pub(super) struct RulesNotStarted(#[source] pub(super) std::io::Error);
+
 #[derive(Debug, thiserror::Error)]
 pub(super) enum SlotResetError {
     #[error(
@@ -71,6 +76,8 @@ pub(super) enum SlotResetError {
     Teardown(#[from] net::NetworkTeardownError),
     #[error(transparent)]
     Handoff(#[from] NetworkHandoffError),
+    #[error(transparent)]
+    Rules(#[from] RulesNotStarted),
 }
 
 impl SlotResetError {
@@ -81,6 +88,7 @@ impl SlotResetError {
             Self::Teardown(_) | Self::Handoff(_) => SlotResetDisposition::RetryCleanup,
             Self::External { disposition, .. } => *disposition,
             Self::TaskJoin(_) => SlotResetDisposition::Quarantine,
+            Self::Rules(_) => SlotResetDisposition::RetryTransient,
         }
     }
 }
@@ -238,6 +246,59 @@ impl Drop for ResetClaim {
     }
 }
 
+/// Locks pool.db once the generation last tried in the slot is the accepted
+/// one, installing again otherwise; `None` at shutdown or on a poisoned lock,
+/// and `Err` when an install couldn't pin the namespace, for a retry.
+/// A pass lists under this lock only after its acceptance commits, so that
+/// pass either finds the slot Ready or its generation is installed here. Each
+/// further turn needs a newer acceptance, or the store to flip. The install
+/// keeps `hold`, as the caller's blocking work does. It waits first for
+/// startup to decide on a firewall binding.
+pub(super) async fn lock_ready<'a>(
+    pool: &'a std::sync::Arc<NetworkPool>,
+    hold: &(impl Clone + Send + 'static),
+    slot_id: u32,
+) -> Result<Option<std::sync::MutexGuard<'a, Connection>>, RulesNotStarted> {
+    if !pool.firewall_sync_decided().await {
+        return Ok(None);
+    }
+    let mut installed = None;
+    loop {
+        let Ok(conn) = pool.db.lock() else {
+            return Ok(None);
+        };
+        let wanted = pool.ready_rules_wanted();
+        if wanted == installed {
+            return Ok(Some(conn));
+        }
+        drop(conn);
+        if pool.shutdown_token.is_cancelled() {
+            return Ok(None);
+        }
+        let (hold, installer) = (hold.clone(), pool.clone());
+        let install = move || {
+            let _hold = hold;
+            installer.install_ready_rules(slot_id, None)
+        };
+        let job = pool.task_tracker.spawn_blocking(install).await;
+        installed = tried(slot_id, wanted, job)?;
+    }
+}
+
+/// What an install task returned, or for one that panicked `wanted`, read
+/// before it started, so the slot still goes Ready on the generation tried,
+/// as after a refused install.
+pub(super) fn tried(
+    slot_id: u32,
+    wanted: Option<u64>,
+    job: Result<Result<Option<u64>, RulesNotStarted>, tokio::task::JoinError>,
+) -> Result<Option<u64>, RulesNotStarted> {
+    job.unwrap_or_else(|error| {
+        tracing::warn!(slot_id, %error, "firewall rule install task failed");
+        Ok(wanted)
+    })
+}
+
 /// How a reset attempt ended, for the scheduler's retry pacing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum ResetAttempt {
@@ -272,10 +333,64 @@ macro_rules! refusing_teardown {
 #[cfg(test)]
 pub(super) use refusing_teardown;
 
+/// Expands to an in-place reset that refuses and the count of its calls, as
+/// [`refusing_teardown`] does for teardown.
+#[cfg(test)]
+macro_rules! refusing_reset {
+    () => {{
+        static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        fn refuse_reset(_: &str, _: &crate::net::NetId, _: Option<&str>) -> Result<(), String> {
+            CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err("a slot this test does not own".into())
+        }
+        (refuse_reset, &CALLS)
+    }};
+}
+#[cfg(test)]
+pub(super) use refusing_reset;
+
+/// Expands to a retained-cache cleanup that refuses and the count of its
+/// calls, as [`refusing_teardown`] does for teardown.
+#[cfg(test)]
+macro_rules! refusing_cleanup {
+    () => {{
+        static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        fn refuse_cleanup(
+            _: &crate::net::SlotInfo,
+        ) -> Result<(), crate::slot_pool::reset::SlotResetError> {
+            CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err(crate::slot_pool::reset::SlotResetError::External {
+                message: "a slot this test does not own".into(),
+                disposition: crate::slot_pool::reset::SlotResetDisposition::RetryCleanup,
+            })
+        }
+        (refuse_cleanup, &CALLS)
+    }};
+}
+#[cfg(test)]
+pub(super) use refusing_cleanup;
+
 pub(super) async fn reset_slot_with(
     pool: std::sync::Arc<NetworkPool>,
     slot_id: u32,
     teardown: fn(&str, &NetId, Option<&str>) -> Result<(), net::NetworkTeardownError>,
+) -> ResetAttempt {
+    reset_slot_with_in_place(
+        pool,
+        slot_id,
+        teardown,
+        net::reset_network_slot,
+        neutralize_retained_cache_for_lease,
+    )
+    .await
+}
+
+pub(super) async fn reset_slot_with_in_place(
+    pool: std::sync::Arc<NetworkPool>,
+    slot_id: u32,
+    teardown: fn(&str, &NetId, Option<&str>) -> Result<(), net::NetworkTeardownError>,
+    reset_in_place: fn(&str, &NetId, Option<&str>) -> Result<(), String>,
+    neutralize_cache: fn(&SlotInfo) -> Result<(), SlotResetError>,
 ) -> ResetAttempt {
     if pool.shutdown_token.is_cancelled() {
         return ResetAttempt::Done;
@@ -366,6 +481,7 @@ pub(super) async fn reset_slot_with(
         "network slot reset started"
     );
     if reset_kind == LeaseKind::Pooled
+        && !pool.host_networking_built()
         && let Err(error) = host_ready_for_pool_fill_off_runtime(&config).await
     {
         tracing::warn!(
@@ -394,8 +510,11 @@ pub(super) async fn reset_slot_with(
     let setup_pool = pool.clone();
     let result = pool.task_tracker.spawn_blocking(move || -> Result<(), SlotResetError> {
         let _claim = blocking_claim;
+        if setup_pool.host_networking_built() {
+            return Ok(());
+        }
         assert_lease_process_stopped(&lease_info)?;
-        neutralize_retained_cache_for_lease(&lease_info)?;
+        neutralize_cache(&lease_info)?;
         assert_retained_cache_clean_for_lease(&sandbox_cache_dir, &lease_info)?;
         let net = NetId::from_slot(slot_id);
         let ns = net.ns();
@@ -405,7 +524,7 @@ pub(super) async fn reset_slot_with(
         }
 
         if previous_pod_netns == target_pod_netns {
-            if let Err(error) = net::reset_network_slot(&ns, &net, target_pod_netns.as_deref()) {
+            if let Err(error) = reset_in_place(&ns, &net, target_pod_netns.as_deref()) {
                 tracing::warn!(slot_id, error = %error, "in-place network slot reset failed; rebuilding slot");
                 setup_pool.handoff_network_namespace_with(slot_id, lease_info.generation, SlotState::Resetting, target_pod_netns.as_deref(), teardown)?;
                 net::setup_network(&ns, &net, target_pod_netns.as_deref())
@@ -423,6 +542,17 @@ pub(super) async fn reset_slot_with(
     .map_err(|e| SlotResetError::TaskJoin(e.to_string()))
     .and_then(|result| result);
 
+    // After the scrub, so the slot isn't left blank.
+    let (result, ready) = match (result, reset_kind) {
+        (Ok(()), LeaseKind::Pooled) => {
+            let hold = (claim.clone(), mutation_claim.clone());
+            match lock_ready(&pool, &hold, slot_id).await {
+                Ok(conn) => (Ok(()), conn),
+                Err(error) => (Err(error.into()), None),
+            }
+        }
+        (result, _) => (result, None),
+    };
     match result {
         Ok(()) => {
             tracing::info!(
@@ -433,7 +563,11 @@ pub(super) async fn reset_slot_with(
                 "network slot reset blocking phase complete"
             );
             let changed = {
-                let Ok(conn) = pool.db.lock() else {
+                let conn = match reset_kind {
+                    LeaseKind::Pooled => ready,
+                    LeaseKind::Ephemeral => pool.db.lock().ok(),
+                };
+                let Some(conn) = conn else {
                     return ResetAttempt::Done;
                 };
                 let now = now_secs();
@@ -454,7 +588,15 @@ pub(super) async fn reset_slot_with(
                     )
                 };
                 match result {
-                    Ok(changed) => changed,
+                    Ok(changed) => {
+                        if changed > 0 {
+                            // Dropped while pool.db is held, so a pass that
+                            // lists the slot Ready can own it.
+                            claim.disarm();
+                            drop(claim);
+                        }
+                        changed
+                    }
                     Err(error) => {
                         tracing::error!(
                             slot_id,
@@ -488,7 +630,6 @@ pub(super) async fn reset_slot_with(
                 "network slot reset completed"
             );
             pool.mark_node_status_dirty();
-            claim.disarm();
             pool.rebalance_ready_slots();
         }
         Err(error) => {

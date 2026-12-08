@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::os::unix::process::ExitStatusExt as _;
 use std::process::{ExitStatus, Output};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use pplx_space_firewall_rules_protocol::decode_revision;
@@ -254,6 +255,117 @@ pub(crate) fn hold_store(pool: &Arc<NetworkPool>) -> std::sync::mpsc::Sender<()>
     release
 }
 
+/// Takes `pool`'s host networking as built, so its slot work needs no root.
+fn host_networking_built(pool: &NetworkPool) {
+    let built = &pool.test_host_networking_built;
+    built.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Fills the lowest missing slot as the fill worker does, with its host
+/// networking taken as built; its ID.
+pub(crate) async fn create(pool: &Arc<NetworkPool>) -> u32 {
+    let (slot_id, created) = fill(pool, false).await;
+    assert!(created);
+    slot_id
+}
+
+/// Fills the lowest missing slot, or with `repair` the lowest degraded one,
+/// as [`create`] does; its ID and whether the fill succeeded.
+pub(crate) async fn fill(pool: &Arc<NetworkPool>, repair: bool) -> (u32, bool) {
+    host_networking_built(pool);
+    let (slot_id, generation) =
+        super::super::worker::claim_missing_for_create(pool, repair).unwrap();
+    // Refuses host teardown and in-place reset should that bypass ever fail.
+    let (teardown, _) = super::super::reset::refusing_teardown!();
+    let (reset_in_place, _) = super::super::reset::refusing_reset!();
+    let created = super::super::worker::create_slot_with(
+        pool.clone(),
+        slot_id,
+        generation,
+        repair,
+        teardown,
+        reset_in_place,
+    );
+    (slot_id, bounded(created).await)
+}
+
+/// Resets a released slot as the reset worker does, with its host networking
+/// taken as built.
+pub(crate) async fn reset(pool: &Arc<NetworkPool>, slot_id: u32) {
+    host_networking_built(pool);
+    // Refuses host teardown, in-place reset and retained-cache cleanup should
+    // that bypass ever fail.
+    let (teardown, _) = super::super::reset::refusing_teardown!();
+    let (reset_in_place, _) = super::super::reset::refusing_reset!();
+    let (cleanup, _) = super::super::reset::refusing_cleanup!();
+    bounded(super::super::reset::reset_slot_with_in_place(
+        pool.clone(),
+        slot_id,
+        teardown,
+        reset_in_place,
+        cleanup,
+    ))
+    .await;
+}
+
+/// Revalidates each ready slot that isn't healthy, as the fill worker's
+/// adoption does after a restart, with host networking taken as built;
+/// whether any needs another pass.
+pub(crate) async fn adopt(pool: &Arc<NetworkPool>) -> bool {
+    host_networking_built(pool);
+    let adopted = super::super::worker::adopt_ready_slots(pool.clone());
+    bounded(adopted).await.unwrap()
+}
+
+/// The slots startup recovery would revalidate now.
+pub(crate) fn recoverable(pool: &NetworkPool) -> Vec<SlotRecord> {
+    let conn = pool.db.lock().unwrap();
+    super::super::db::query_startup_recoverable_idle_records(&conn, &pool.config()).unwrap()
+}
+
+/// Revalidates `records`, read earlier, as startup recovery does, with host
+/// networking taken as built; whether any needs another try.
+pub(crate) async fn revalidate(pool: &Arc<NetworkPool>, records: Vec<SlotRecord>) -> bool {
+    host_networking_built(pool);
+    let domain = super::super::ValidationRetryDomain::StartupIdle;
+    let job = super::super::worker::validate_and_apply_recoverable_idle_records(
+        pool.clone(),
+        pool.config(),
+        records,
+        domain,
+    );
+    bounded(job).await.unwrap()
+}
+
+/// Leaves missing slot `slot_id` degraded, as a failed create does.
+pub(crate) fn degraded(pool: &NetworkPool, slot_id: u32) {
+    let conn = pool.db.lock().unwrap();
+    let (now, row) = (
+        now_secs(),
+        slots::slot_by_id(&conn, slot_id).unwrap().unwrap(),
+    );
+    let (generation, health) = (row.generation, row.health.as_str());
+    let claimed = slots::worker::claim_missing_for_create(&conn, slot_id, generation, health, now);
+    assert_eq!(claimed.unwrap(), 1);
+    let failed = slots::worker::degrade_failed_create(&conn, slot_id, generation, "test", now);
+    assert_eq!(failed.unwrap(), 1);
+}
+
+/// Leaves whether firewall sync is on undecided, as before startup decides.
+pub(crate) fn undecided(pool: &NetworkPool) {
+    pool.firewall_sync_decided.send_replace(false);
+}
+
+/// Whether some slot work waits for that decision.
+pub(crate) fn awaiting_decision(pool: &NetworkPool) -> bool {
+    pool.firewall_sync_decided.receiver_count() > 0
+}
+
+/// Leaves every ready slot unvalidated, as a restart does.
+pub(crate) fn restarted(pool: &NetworkPool) {
+    slots::mark_ready_slots_unvalidated(&pool.db.lock().unwrap(), now_secs()).unwrap();
+}
+
 /// Holds the slot as other work would, until dropped.
 pub(crate) fn busy(pool: &Arc<NetworkPool>, slot_id: u32) -> impl Send {
     SlotGuard::try_acquire(pool, slot_id).unwrap()
@@ -287,6 +399,8 @@ pub(crate) enum Fault {
     Unlistable,
     /// Refuses without committing, as nft does a ruleset the kernel rejects.
     Refuses,
+    /// Panics before running, as a bug in the install job would.
+    Panics,
 }
 
 /// No slot names this namespace kind.
@@ -326,12 +440,16 @@ pub(crate) struct FakeHost {
     installs: Mutex<Vec<(NamespaceIdentity, Vec<Value>)>>,
     /// Each nft run's namespace and arguments.
     calls: Mutex<Vec<(NamespaceIdentity, String)>>,
+    /// Fails the next namespace open.
+    pub(crate) unpinnable: AtomicBool,
     /// Fired once, after the next lookup.
     pub(crate) looked_up: Hook,
     /// Fired once, after the next install commits.
     pub(crate) installed: Hook,
     /// Fired once, after an observation's last read.
     pub(crate) observed: Hook,
+    /// Fired once, after an apply releases its slot.
+    pub(crate) applied: Hook,
 }
 
 impl FakeHost {
@@ -345,9 +463,11 @@ impl FakeHost {
             tables: Mutex::default(),
             installs: Mutex::default(),
             calls: Mutex::default(),
+            unpinnable: AtomicBool::default(),
             looked_up: Mutex::default(),
             installed: Mutex::default(),
             observed: Mutex::default(),
+            applied: Mutex::default(),
         })
     }
 
@@ -400,6 +520,7 @@ impl FakeHost {
             false => *self.fault.lock().unwrap(),
         };
         let command = args.join(" ");
+        assert_ne!(fault, Some(Fault::Panics), "injected nft panic");
         if !scratch {
             let mut calls = self.calls.lock().unwrap();
             calls.push((namespace, command.clone()));
@@ -477,6 +598,9 @@ fn output(code: i32, stdout: Vec<u8>) -> Output {
 
 impl SlotHost for FakeHost {
     fn namespace_path(&self, slot: &SlotInfo) -> PathBuf {
+        if self.unpinnable.swap(false, Ordering::SeqCst) {
+            return self.links.path().join("absent");
+        }
         self.link(slot.slot)
     }
 
@@ -486,6 +610,10 @@ impl SlotHost for FakeHost {
 
     fn observed(&self) {
         fire(&self.observed);
+    }
+
+    fn applied(&self) {
+        fire(&self.applied);
     }
 
     /// Fresh each time, as a new namespace is.
@@ -761,6 +889,7 @@ fn only_a_failed_install_left_unmatched_is_refused() {
         (Some(InstallOutcome::Committed), mismatch(), current(), None),
     ] {
         let attempt = SlotFirewallAttempt {
+            sequence: 0,
             node_id: NODE,
             assignment_generation: 12,
             revision_id: Uuid::from_u128(12),
