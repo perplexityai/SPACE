@@ -13,7 +13,7 @@ Four knobs, each restored by compensation as the scope unwinds:
 
 - node-manager's reserve, a command flag (node-manager has no env for it),
   captured before it is written and put back verbatim.
-- node-ctl's `SPACE_NETWORK_SLOTS_MEMORY_CLAMP`, captured and put back.
+- node-ctl's `SPACE_NODECTL_NETWORK_SLOTS_MEMORY_CLAMP`, captured and put back.
 - the API's `SPACE_CREATE_FAIL_FAST_ON_NODE_REJECTION`, captured and put back.
 - a worker cordon, so a create can only be placed on one named worker.
 

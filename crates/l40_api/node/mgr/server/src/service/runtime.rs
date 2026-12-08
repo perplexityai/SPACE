@@ -1047,10 +1047,14 @@ impl NodeManagerService {
                 return None;
             }
         };
-        // Size new sandboxes like the largest one running here (at least the
-        // node default): the workload placed on a node is the best predictor
-        // of the next pod's demand, and overcounting what fits is what lets
-        // the scheduler send pods admission then refuses.
+        // Count in units of the largest demand a new sandbox can bring:
+        // `Allocate` clamps each demand to the node's configured sandbox
+        // memory, so with that set every unit is the node's maximum sandbox
+        // size, whatever size is running here. A node of small sandboxes then
+        // advertises fewer slots than small creates would fill, but never a
+        // slot a maximum-size create would be refused on. An active lease
+        // above it (one admitted before the limit was lowered, or any lease
+        // on a node with no limit) raises the unit.
         let reference_demand_mib = active_leases
             .iter()
             .map(|lease| lease.memory_reservation_mib)

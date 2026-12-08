@@ -1127,7 +1127,7 @@ UNANSWERED_TEMPLATE_EVICT_AFTER_BOUNDS = (10, 600)
 # read once at start), node-ctl's capacity clamp, and the API's fail-fast.
 WORKER_NODE_MANAGER_DAEMONSET = f"space-{NODE_MANAGER}"
 MEMORY_ADMISSION_RESERVE_FLAG = "--memory-admission-reserve-mib"
-NETWORK_SLOTS_MEMORY_CLAMP_ENV = "SPACE_NETWORK_SLOTS_MEMORY_CLAMP"
+NETWORK_SLOTS_MEMORY_CLAMP_ENV = "SPACE_NODECTL_NETWORK_SLOTS_MEMORY_CLAMP"
 CREATE_FAIL_FAST_ENV = "SPACE_CREATE_FAIL_FAST_ON_NODE_REJECTION"
 NETWORK_SLOTS_RESOURCE = "space.pplx.net/network-slots"
 # The node-manager DaemonSets (worker and builder), on which the

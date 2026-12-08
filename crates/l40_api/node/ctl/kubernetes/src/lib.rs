@@ -37,7 +37,7 @@ const TEMPLATE_MANAGER_RPC_TIMEOUT: std::time::Duration = std::time::Duration::f
 const TEMPLATE_PULL_RPC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
 /// Env flag clamping the advertised network-slot capacity to what node memory
 /// admission would accept (default off: capacity is `network_pool_max_slots`).
-const NETWORK_SLOTS_MEMORY_CLAMP_ENV: &str = "SPACE_NETWORK_SLOTS_MEMORY_CLAMP";
+const NETWORK_SLOTS_MEMORY_CLAMP_ENV: &str = "SPACE_NODECTL_NETWORK_SLOTS_MEMORY_CLAMP";
 /// Cadence of the memory-clamped network-slot capacity reconcile. Memory headroom
 /// moves within seconds under a create ramp, faster than the shared
 /// node-object pass on the node-status tick, and a stale capacity keeps the

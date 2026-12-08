@@ -1362,7 +1362,7 @@ class NodeMemoryAdmissionControl(Protocol):
     """Privileged kind-only knobs and reads for the node memory admission scenarios.
 
     node-manager's memory admission reserve (a command flag), node-ctl's
-    `SPACE_NETWORK_SLOTS_MEMORY_CLAMP` and the API's
+    `SPACE_NODECTL_NETWORK_SLOTS_MEMORY_CLAMP` and the API's
     `SPACE_CREATE_FAIL_FAST_ON_NODE_REJECTION` are each captured before they
     are written and put back verbatim, each under its own mutation Lease.
     """
