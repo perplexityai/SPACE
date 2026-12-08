@@ -258,12 +258,16 @@ field in the fork body, in the same format, for example
 with the source's suspend on timeout standing in for `autoPause`: the source
 must suspend on timeout, and the window must be longer than the fork's
 `timeout`. Without the field, the fork keeps the source's window, if it has
-one. The source's policy is unchanged. If the source stops suspending on
-timeout before the fork runs, the fork fails rather than create a sandbox
-without the window. An older API or cluster controller ignores the field and
-forks without the window, so send it only once every replica that serves or
-runs forks supports it. Before rolling back, stop sending it and wait for
-queued and running forks to finish.
+one; if the fork's `timeout` is at or past that window, the new sandbox
+deletes one second after its timeout instead. The source's policy is
+unchanged. If the source stops suspending on timeout before the fork runs,
+the fork fails rather than create a sandbox without the window. An older API
+or cluster controller ignores the field and forks without the window, so send
+it only once every replica that serves or runs forks supports it. Before
+rolling back, stop sending it, let requests already accepted finish admission,
+and then wait for queued and running forks to finish. An older API refuses a
+retry of a fork that set the window with a 409 rather than replay it, so
+collect those results before rolling back.
 
 ## Compatibility contract
 

@@ -500,6 +500,12 @@ impl ForkSandboxOperationExecutor {
             auto_lifecycle: source.auto_lifecycle,
             network_policy: source.network_policy,
         };
+        // Refuse a window the source can't take before anything is copied.
+        target_auto_lifecycle(
+            &target_config,
+            payload.requested_timeout_seconds(),
+            payload.requested_delete_after_seconds(),
+        )?;
         let source_snapshot = if lifecycle == ForkSourceLifecycle::Suspended {
             // A memory drop holding the source sealed is about to retire the
             // artifact's memory, so don't copy it. Its seal checked that no
@@ -1626,11 +1632,11 @@ fn classify_restore_controller_error(error: &ControllerError) -> RestoreControll
     }
 }
 
-fn create_request(
+fn target_auto_lifecycle(
     config: &ForkTargetConfig,
     requested_timeout: ForkSandboxLifetimeSeconds,
     requested_delete_after_seconds: Option<u64>,
-) -> Result<CreateSandboxRequest, ForkExecutionError> {
+) -> Result<pplx_space_auto_lifecycle::AutoLifecyclePolicy, ForkExecutionError> {
     let mut auto_lifecycle =
         crate::e2b::policy_for_timeout_update(&config.auto_lifecycle, requested_timeout.get());
     // A requested window replaces the source's and needs the frozen source to suspend.
@@ -1646,6 +1652,16 @@ fn create_request(
         }
         .policy();
     }
+    Ok(auto_lifecycle)
+}
+
+fn create_request(
+    config: &ForkTargetConfig,
+    requested_timeout: ForkSandboxLifetimeSeconds,
+    requested_delete_after_seconds: Option<u64>,
+) -> Result<CreateSandboxRequest, ForkExecutionError> {
+    let auto_lifecycle =
+        target_auto_lifecycle(config, requested_timeout, requested_delete_after_seconds)?;
     Ok(CreateSandboxRequest {
         name: None,
         template: Some(config.template.clone()),
