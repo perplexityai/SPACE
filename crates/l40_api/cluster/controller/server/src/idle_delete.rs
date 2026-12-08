@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use pplx_space_accounts::OrgId;
 use pplx_space_api::public_sandbox_operations::{DeleteIfIdle, SandboxLifecycleOperationPayload};
 use pplx_space_cluster_id::{ClusterId, process_cluster_id};
-use pplx_space_feature_flags::{BoolFlag, FeatureFlagClient};
+use pplx_space_feature_flags::{BoolFlag, FeatureFlagClient, JsonFlag};
 use pplx_space_idempotency_key::IdempotencyKey;
 use pplx_space_node_model::SubstrateKind;
 use pplx_space_postgres_pool::Db;
@@ -32,9 +32,14 @@ const DEFAULT_MAX_PER_TICK: u32 = 100;
 const MAX_PER_TICK_CEILING: u32 = 10_000;
 const PAGE_SIZE: u32 = 1_000;
 const MAX_PAGES_PER_TICK: u32 = 10;
+const PAGE_SIZE_CEILING: u32 = 10_000;
+const MAX_PAGES_PER_TICK_CEILING: u32 = 100;
 
 /// Enables the reconciler for the cluster id subject, read once per tick.
 const ENABLED_FLAG: BoolFlag = BoolFlag::new("space-idle-delete-enabled", false);
+/// Retunes the scan rate for the cluster id subject, read once per tick. An
+/// absent field keeps its local value; an invalid field reverts all of them.
+const CONFIG_FLAG: JsonFlag = JsonFlag::new("space-idle-delete-config");
 const DRY_RUN_ENV: &str = "SPACE_IDLE_DELETE_DRY_RUN";
 const MAX_PER_TICK_ENV: &str = "SPACE_IDLE_DELETE_MAX_PER_TICK";
 
@@ -76,6 +81,48 @@ impl ReconcilerConfig {
             ),
         }
     }
+}
+
+/// How much one tick may scan and enqueue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ScanLimits {
+    page_size: u32,
+    max_pages_per_tick: u32,
+    max_per_tick: u32,
+}
+
+// A flag provider may retune scan throughput, but never delete eligibility or loop timing.
+fn effective_limits(fallback: ScanLimits, value: Option<serde_json::Value>) -> ScanLimits {
+    let Some(value) = value else {
+        return fallback;
+    };
+    let parsed = (|| {
+        let object = value.as_object()?;
+        let bounded = |key, default, ceiling: u32| match object.get(key) {
+            None => Some(default),
+            Some(value) => {
+                let value = u32::try_from(value.as_u64()?).ok()?;
+                (1..=ceiling).contains(&value).then_some(value)
+            }
+        };
+        Some(ScanLimits {
+            page_size: bounded("page_size", fallback.page_size, PAGE_SIZE_CEILING)?,
+            max_pages_per_tick: bounded(
+                "max_pages_per_tick",
+                fallback.max_pages_per_tick,
+                MAX_PAGES_PER_TICK_CEILING,
+            )?,
+            max_per_tick: bounded("max_per_tick", fallback.max_per_tick, MAX_PER_TICK_CEILING)?,
+        })
+    })();
+    parsed.unwrap_or_else(|| {
+        tracing::warn!(
+            flag_key = CONFIG_FLAG.key(),
+            ?fallback,
+            "invalid idle-delete config; using local limits"
+        );
+        fallback
+    })
 }
 
 /// Counts from a single reconciler tick.
@@ -263,16 +310,30 @@ impl Reconciler {
         if !enabled {
             return Ok(TickReport::default());
         }
+        let limits = effective_limits(
+            ScanLimits {
+                page_size: self.page_size,
+                max_pages_per_tick: self.max_pages_per_tick,
+                max_per_tick: self.config.max_per_tick,
+            },
+            self.cluster_id.and_then(|id| {
+                self.feature_flags
+                    .json_value(CONFIG_FLAG, id.as_str(), Default::default())
+            }),
+        );
         let budget = if self.config.dry_run {
-            u64::from(self.config.max_per_tick)
+            u64::from(limits.max_per_tick)
         } else {
             let active_deletes = self.store.active_delete_backlog().await?;
-            u64::from(self.config.max_per_tick).saturating_sub(active_deletes)
+            u64::from(limits.max_per_tick).saturating_sub(active_deletes)
         };
         if budget == 0 {
             return Ok(TickReport::default());
         }
 
+        // Duplicates and failures don't spend the budget, so enqueue attempts
+        // are bounded too, as the snapshot-retention sweeper bounds its candidates.
+        let max_attempts = u64::from(limits.max_per_tick).saturating_mul(2);
         let mut cursor = if self.config.dry_run {
             self.dry_run_cursor
         } else {
@@ -281,10 +342,10 @@ impl Reconciler {
         let mut report = TickReport::default();
         let mut handled_due: u64 = 0;
 
-        for _ in 0..self.max_pages_per_tick {
+        for _ in 0..limits.max_pages_per_tick {
             let candidates = self
                 .store
-                .scan_suspended_page(cursor, self.page_size)
+                .scan_suspended_page(cursor, limits.page_size)
                 .await?;
             let page_len = candidates.len();
             let mut hit_cap = false;
@@ -329,7 +390,7 @@ impl Reconciler {
                     }
                 }
 
-                if handled_due >= budget {
+                if handled_due >= budget || report.due >= max_attempts {
                     hit_cap = true;
                     break;
                 }
@@ -338,7 +399,7 @@ impl Reconciler {
             if hit_cap {
                 break;
             }
-            if page_len < self.page_size as usize {
+            if page_len < limits.page_size as usize {
                 cursor = IdleDeleteCursor::MIN;
                 break;
             }
