@@ -1107,15 +1107,15 @@ async fn delete_execution_fenced_steps_aside_for_successor_attempt_and_releases_
         };
         pplx_space_db_test_fixtures::TestDbResult::Ok((sid, f))
     };
+    use crate::{CreateRollbackTeardownLock as Lock, ReleasedAttemptProof as Proof};
     type KS = KubernetesSubstrate;
     type F = CreateRollbackFence;
     async fn refused(d: &Db, s: &KS, id: SandboxId, f: F) -> TestResult {
         let mut tx = d.begin().await?;
-        assert!(
-            s.lock_owned_create_rollback_teardown_in(&mut tx, id, f, false)
-                .await?
-                .is_none()
-        );
+        let out = s
+            .lock_owned_create_rollback_teardown_in(&mut tx, id, f, Proof::Unconfirmed)
+            .await?;
+        assert!(matches!(out, Lock::Disowned));
         tx.rollback().await?;
         Ok(())
     }
@@ -1142,7 +1142,17 @@ async fn delete_execution_fenced_steps_aside_for_successor_attempt_and_releases_
     let sub = substrate_with_store(db.pool.clone());
     refused(db_ref, &sub, sid, fence).await?;
     assert_eq!(rel_att(sid, att_new).await?, 1);
-    refused(db_ref, &sub, sid, fence).await?;
+    let probe_sup = {
+        let mut tx = dbh.begin().await?;
+        let out = sub
+            .lock_owned_create_rollback_teardown_in(&mut tx, sid, fence, Proof::Unconfirmed)
+            .await?;
+        tx.rollback().await?;
+        match out {
+            Lock::ConfirmReleasedAttempt(p) => p,
+            other => panic!("expected ConfirmReleasedAttempt, got {other:?}"),
+        }
+    };
     let recorded = RecordedExecution::Read {
         pod_uid: Some(PodUid::parse("fenced-create-uid")?),
         route_activation_id: Some(att_old),
@@ -1184,24 +1194,34 @@ async fn delete_execution_fenced_steps_aside_for_successor_attempt_and_releases_
         .await?
         .expect("claim");
     let own_lk = sub
-        .lock_owned_create_rollback_teardown_in(&mut c_own_tx, sid_own, f_own, false)
+        .lock_owned_create_rollback_teardown_in(&mut c_own_tx, sid_own, f_own, Proof::Unconfirmed)
         .await?;
-    assert!(own_lk.is_some());
+    assert!(matches!(own_lk, Lock::Owned(_)));
     c_own_tx.commit().await?;
     assert_eq!(rel_att(sid_own, att_old).await?, 0);
     sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions SET activation_attempt_id = NULL WHERE sandbox_id = $1"
+        "UPDATE sandbox_k8s_executions SET activation_attempt_id = NULL, pod_ip = '127.0.0.1' WHERE sandbox_id = $1"
     ))
     .bind(sid_own.as_uuid())
     .execute(&db.pool)
     .await?;
-    let mut s_tx = dbh.begin().await?;
-    let s_cl = c::claim_failed_create_for_delete(&mut s_tx, sid_own, f_own, Some(c_own)).await?;
-    let s_lk = sub
-        .lock_owned_create_rollback_teardown_in(&mut s_tx, sid_own, f_own, true)
-        .await?;
-    assert!(s_cl.is_some() && s_lk.is_some());
-    s_tx.rollback().await?;
+    let probe_own = {
+        let mut s_tx = dbh.begin().await?;
+        let s_cl =
+            c::claim_failed_create_for_delete(&mut s_tx, sid_own, f_own, Some(c_own)).await?;
+        let p_lk = sub
+            .lock_owned_create_rollback_teardown_in(&mut s_tx, sid_own, f_own, Proof::PriorClaim)
+            .await?;
+        let u_lk = sub
+            .lock_owned_create_rollback_teardown_in(&mut s_tx, sid_own, f_own, Proof::Unconfirmed)
+            .await?;
+        assert!(s_cl.is_some() && matches!(p_lk, Lock::Owned(_)));
+        s_tx.rollback().await?;
+        match u_lk {
+            Lock::ConfirmReleasedAttempt(p) => p,
+            other => panic!("expected ConfirmReleasedAttempt, got {other:?}"),
+        }
+    };
 
     let pod_na_name = "space-sbx-fenced-not-admitted-g1";
     let (sid_na, f_na) = seed_pod(pod_na_name, "fenced-na-uid", None).await?;
@@ -1226,10 +1246,12 @@ async fn delete_execution_fenced_steps_aside_for_successor_attempt_and_releases_
     let cl_na = c::claim_failed_create_for_delete(&mut claim_tx, sid_na, f_na, None)
         .await?
         .expect("claim");
-    let rf_na = sub_na
-        .lock_owned_create_rollback_teardown_in(&mut claim_tx, sid_na, f_na, false)
+    let Lock::Owned(rf_na) = sub_na
+        .lock_owned_create_rollback_teardown_in(&mut claim_tx, sid_na, f_na, Proof::Unconfirmed)
         .await?
-        .expect("owned");
+    else {
+        panic!("expected Owned");
+    };
     claim_tx.commit().await?;
 
     let assign_err = sub_na
@@ -1262,10 +1284,102 @@ async fn delete_execution_fenced_steps_aside_for_successor_attempt_and_releases_
     rel_tx.commit().await?;
 
     if pplx_space_node_api_sim::enter_sim_worker_process() {
+        use pplx_space_sbx_mgr_client::proto::{SandboxInfo, StateResponse, TransitionReceipt};
         use std::sync::{
             Arc,
             atomic::{AtomicBool, Ordering::SeqCst},
         };
+        let pod_own = sandbox_pod(
+            "space-sbx-fenced-own-g1",
+            "fenced-own-uid",
+            sid_own,
+            1,
+            "Running",
+            Some("127.0.0.1"),
+        );
+        let pod_own_json = serde_json::to_value(&pod_own)?;
+        let (own_client, _) = scripted_kube_client(move |req| match req.method {
+            Method::GET if req.path.ends_with("space-sbx-fenced-own-g1") => {
+                KubeReply::Json(StatusCode::OK, pod_own_json.clone())
+            }
+            _ => kube_status(StatusCode::NOT_FOUND, "NotFound"),
+        });
+        let mk_state = |id: SandboxId, att: AttId| {
+            ScriptedReply::message(&StateResponse {
+                sandboxes: vec![SandboxInfo {
+                    sandbox_id: id.to_string(),
+                    transition_receipt: Some(TransitionReceipt {
+                        kind: "activation_completed".into(),
+                        execution_generation: 1,
+                        activation_attempt_id: Some(att.to_string()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }],
+                missing_ids: Vec::new(),
+            })
+        };
+        let state_seq = ScriptedReply::Sequence(Arc::from([
+            mk_state(sid_own, att_old),
+            mk_state(sid_own, att_new),
+        ]));
+        let w_probe = start_scripted_worker(ScriptedWorkerConfig::new([(
+            "WorkerApi/SandboxState",
+            state_seq,
+        )]))
+        .await?;
+        let sub_pr = mk_sub_with(own_client.clone(), w_probe.port, pod_own.clone());
+        assert!(
+            sub_pr
+                .confirm_released_create_attempt_unreplaced(sid_own, &probe_own)
+                .await?
+        );
+        assert!(
+            !sub_pr
+                .confirm_released_create_attempt_unreplaced(sid_own, &probe_own)
+                .await?
+        );
+        assert!(
+            !sub_pr
+                .confirm_released_create_attempt_unreplaced(sid, &probe_sup)
+                .await?
+        );
+        let sub_pr_dead = mk_sub_with(own_client, 9, pod_own);
+        assert!(matches!(
+            sub_pr_dead
+                .confirm_released_create_attempt_unreplaced(sid_own, &probe_own)
+                .await,
+            Err(SubstrateError::NodeDeleteNotAdmitted { .. })
+        ));
+        let mut r_tx = dbh.begin().await?;
+        let r_ok = sub
+            .lock_owned_create_rollback_teardown_in(
+                &mut r_tx,
+                sid_own,
+                f_own,
+                Proof::WorkerReceiptAt(probe_own.observed_updated_at()),
+            )
+            .await?;
+        assert!(matches!(r_ok, Lock::Owned(_)));
+        r_tx.rollback().await?;
+        sqlx::query(sql!(
+            "UPDATE sandbox_k8s_executions SET updated_at = updated_at + INTERVAL '1 millisecond' WHERE sandbox_id = $1"
+        ))
+        .bind(sid_own.as_uuid())
+        .execute(&db.pool)
+        .await?;
+        let mut r_stale_tx = dbh.begin().await?;
+        let r_stale = sub
+            .lock_owned_create_rollback_teardown_in(
+                &mut r_stale_tx,
+                sid_own,
+                f_own,
+                Proof::WorkerReceiptAt(probe_own.observed_updated_at()),
+            )
+            .await?;
+        assert!(matches!(r_stale, Lock::ConfirmReleasedAttempt(_)));
+        r_stale_tx.rollback().await?;
+
         let worker = start_scripted_worker(ScriptedWorkerConfig::new(std::iter::empty())).await?;
         worker
             .sim
@@ -1289,10 +1403,12 @@ async fn delete_execution_fenced_steps_aside_for_successor_attempt_and_releases_
         });
         let sub_adm = mk_sub_with(conflict_client.clone(), worker.port, pod_with_ip.clone());
         let mut tx = dbh.begin().await?;
-        let rf = sub_adm
-            .lock_owned_create_rollback_teardown_in(&mut tx, sid_na, f_na, false)
+        let Lock::Owned(rf) = sub_adm
+            .lock_owned_create_rollback_teardown_in(&mut tx, sid_na, f_na, Proof::Unconfirmed)
             .await?
-            .expect("owned");
+        else {
+            panic!("expected Owned");
+        };
         tx.rollback().await?;
         let slot = Slot::new();
         let out = td!(sub_adm, sid_na, &rf, Some(&slot)).await?;

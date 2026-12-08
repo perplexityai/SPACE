@@ -351,6 +351,7 @@ pub(super) struct K8sNodeRoleUpsert<'a> {
     pub instance_id: Option<&'a Ec2InstanceId>,
 }
 
+#[derive(Debug)]
 pub(super) struct ActiveExecutionStatusRow {
     pub(super) generation: i64,
     pub(super) pod_name: String,

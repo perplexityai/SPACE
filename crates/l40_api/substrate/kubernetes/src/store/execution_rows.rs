@@ -1049,54 +1049,94 @@ impl K8sStore {
         Self::active_status_in(&self.pool, sandbox_id).await
     }
 
-    /// Lock and return the active Kubernetes execution row in `tx` when it
-    /// still belongs to `fence` (`Ok(None)` when a successor execution or
-    /// malformed pod name disowns the rollback, `Ok(Some(None))` when no
-    /// execution is active).
+    /// Lock and classify the active Kubernetes execution row in `tx` for `fence`.
     pub(crate) async fn lock_owned_create_rollback_execution_in(
         &self,
         tx: &mut Tx<'_>,
         sandbox_id: SandboxId,
         fence: pplx_space_sandbox_store::create::CreateRollbackFence,
-        allow_released_attempt: bool,
-    ) -> Result<Option<Option<ActiveExecutionStatusRow>>, SubstrateError> {
-        if let Some(expected) = fence.execution_generation
-            && pplx_space_sandbox_store::create::has_k8s_execution_after(
-                &mut *tx, sandbox_id, expected,
-            )
-            .await
-            .db_context("failed to inspect kubernetes execution history for create rollback")?
+        proof: crate::ReleasedAttemptProof,
+    ) -> Result<crate::CreateRollbackTeardownLock, SubstrateError> {
+        use crate::{
+            CreateRollbackTeardownLock as Lock, ReleasedAttemptProbe, ReleasedAttemptProof as P,
+        };
+        use pplx_space_sandbox_store::{
+            create::has_k8s_execution_after as has_after,
+            k8s_executions::runtime_attribution::lock_tracked_pod,
+        };
+        let err_hist = "failed to inspect kubernetes execution history for create rollback";
+        if let Some(g) = fence.execution_generation
+            && has_after(&mut *tx, sandbox_id, g)
+                .await
+                .db_context(err_hist)?
         {
-            return Ok(None);
+            return Ok(Lock::Disowned);
         }
         let mut active = Self::active_status_in(&mut *tx, sandbox_id).await?;
+        let mut locked_ts = None;
         if let Some(row) = &active {
-            let locked = self
-                .lock_tracked_pod_in(&mut *tx, sandbox_id, row.generation)
-                .await?;
-            active = if locked.is_some() {
-                Self::active_status_in(&mut *tx, sandbox_id).await?
+            let locked = lock_tracked_pod(&mut *tx, sandbox_id, row.generation)
+                .await
+                .db_context("failed to lock the tracked Kubernetes pod")?;
+            if let Some(l) = locked {
+                locked_ts = Some(l.updated_at);
+                active = Self::active_status_in(&mut *tx, sandbox_id).await?;
             } else {
-                None
-            };
+                if let Some(g) = fence.execution_generation
+                    && has_after(&mut *tx, sandbox_id, g)
+                        .await
+                        .db_context(err_hist)?
+                {
+                    return Ok(Lock::Disowned);
+                }
+                active = None;
+            }
         }
-        let execution_owned = active.as_ref().is_none_or(|row| {
-            let attempt_matches = fence.activation_attempt_id.is_none_or(|expected| {
-                (row.activation_attempt_id == Some(expected)
-                    || (allow_released_attempt
-                        && row.activation_attempt_id.is_none()
-                        && row.route_activation_id == Some(expected)))
-                    && row
-                        .route_activation_id
-                        .is_none_or(|route_att| route_att == expected)
-            });
-            crate::PodName::parse(&row.pod_name).is_ok()
-                && fence
-                    .execution_generation
-                    .is_none_or(|expected| row.generation == expected)
-                && attempt_matches
-        });
-        Ok(execution_owned.then_some(active))
+        let Some(row) = active else {
+            return Ok(Lock::Owned(pplx_space_substrate::RetireFence::NoExecution));
+        };
+        let Ok(pod_name) = crate::PodName::parse(&row.pod_name) else {
+            return Ok(Lock::Disowned);
+        };
+        if fence
+            .execution_generation
+            .is_some_and(|g| row.generation != g)
+        {
+            return Ok(Lock::Disowned);
+        }
+        let owned = match fence.activation_attempt_id {
+            None => true,
+            Some(exp) if row.route_activation_id.is_some_and(|r| r != exp) => false,
+            Some(exp) if row.activation_attempt_id == Some(exp) => true,
+            Some(exp)
+                if row.activation_attempt_id.is_none() && row.route_activation_id == Some(exp) =>
+            {
+                match proof {
+                    P::PriorClaim => true,
+                    P::WorkerReceiptAt(ts) if locked_ts == Some(ts) => true,
+                    P::Unconfirmed | P::WorkerReceiptAt(_) => {
+                        let Some(ts) = locked_ts else {
+                            return Ok(Lock::Disowned);
+                        };
+                        let p = ReleasedAttemptProbe::new(row, pod_name, exp, ts);
+                        return Ok(Lock::ConfirmReleasedAttempt(Box::new(p)));
+                    }
+                }
+            }
+            Some(_) => false,
+        };
+        if !owned {
+            return Ok(Lock::Disowned);
+        }
+        let mut pf =
+            pplx_space_substrate::PodIdentityFence::new(pod_name).with_generation(row.generation);
+        pf.pod_uid = row.pod_uid.clone();
+        pf.activation_attempt_id = row.activation_attempt_id;
+        pf.recorded = pplx_space_substrate::RecordedExecution::Read {
+            pod_uid: row.pod_uid,
+            route_activation_id: row.route_activation_id,
+        };
+        Ok(Lock::Owned(pplx_space_substrate::RetireFence::Pod(pf)))
     }
 }
 

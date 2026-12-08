@@ -514,6 +514,68 @@ impl Substrate {
     }
 
     #[cfg(feature = "kubernetes")]
+    async fn claim_k8s_rollback_fence(
+        s: &kubernetes::KubernetesSubstrate,
+        db: &Db,
+        id: SandboxId,
+        f: RollbackFence,
+        c: &ClaimSlot,
+        settle: bool,
+    ) -> Result<Result<RetireFence, ConfirmedRollbackPrep>, SubstrateError> {
+        use kubernetes::{CreateRollbackTeardownLock as Lock, ReleasedAttemptProof as Proof};
+        let mut proof = Proof::Unconfirmed;
+        for _ in 0..3 {
+            let Some(mut p) = PendingRollbackClaim::begin(db, id, f, c).await? else {
+                if !settle {
+                    release_create_rollback_claim(db, id, f, c).await;
+                }
+                return Ok(Err(ConfirmedRollbackPrep::ClaimNotMatched));
+            };
+            let eff_proof = if p.had_prior {
+                Proof::PriorClaim
+            } else {
+                proof
+            };
+            match s
+                .lock_owned_create_rollback_teardown_in(&mut p.tx, id, f, eff_proof)
+                .await?
+            {
+                Lock::Owned(rf) => {
+                    return p
+                        .finish(Some(rf))
+                        .await?
+                        .ok_or_else(|| SubstrateError::Failed {
+                            message: "rollback claim missing".into(),
+                        })
+                        .map(Ok);
+                }
+                Lock::Disowned => {
+                    p.finish::<RetireFence>(None).await?;
+                    return Ok(Err(ConfirmedRollbackPrep::Superseded));
+                }
+                Lock::ConfirmReleasedAttempt(probe) => {
+                    p.tx.rollback().await.db_context("failed to roll back")?;
+                    if !s
+                        .confirm_released_create_attempt_unreplaced(id, &probe)
+                        .await?
+                    {
+                        if p.had_prior && !settle {
+                            release_create_rollback_claim(db, id, f, c).await;
+                        }
+                        return Ok(Err(ConfirmedRollbackPrep::Superseded));
+                    }
+                    proof = Proof::WorkerReceiptAt(probe.observed_updated_at());
+                }
+            }
+        }
+        Err(SubstrateError::LockContention {
+            message: format!(
+                "sandbox {id} kubernetes execution kept changing during create rollback confirmation"
+            ),
+        })
+    }
+
+    #[cfg(feature = "kubernetes")]
     async fn delete_created_exec_k8s(
         s: &kubernetes::KubernetesSubstrate,
         db: &Db,
@@ -523,17 +585,9 @@ impl Substrate {
         settle: bool,
     ) -> Result<ConfirmedRollbackPrep, SubstrateError> {
         for pass in [0u8, 1] {
-            let Some(mut p) = PendingRollbackClaim::begin(db, id, f, c).await? else {
-                if !settle {
-                    release_create_rollback_claim(db, id, f, c).await;
-                }
-                return Ok(ConfirmedRollbackPrep::ClaimNotMatched);
-            };
-            let verified = s
-                .lock_owned_create_rollback_teardown_in(&mut p.tx, id, f, p.had_prior)
-                .await?;
-            let Some(rf) = p.finish(verified).await? else {
-                return Ok(ConfirmedRollbackPrep::Superseded);
+            let rf = match Self::claim_k8s_rollback_fence(s, db, id, f, c, settle).await? {
+                Ok(rf) => rf,
+                Err(prep) => return Ok(prep),
             };
             let outcome = match s.teardown_create_rollback_execution(id, &rf, Some(c)).await {
                 Ok(out) => out,
@@ -627,10 +681,16 @@ impl Substrate {
                 .await?
                 .is_some()),
             #[cfg(feature = "kubernetes")]
-            Inner::Kubernetes(s) => Ok(s
-                .lock_owned_create_rollback_teardown_in(tx, id, f, false)
-                .await?
-                .is_some()),
+            Inner::Kubernetes(s) => Ok(matches!(
+                s.lock_owned_create_rollback_teardown_in(
+                    tx,
+                    id,
+                    f,
+                    kubernetes::ReleasedAttemptProof::Unconfirmed,
+                )
+                .await?,
+                kubernetes::CreateRollbackTeardownLock::Owned(_)
+            )),
         }
     }
 

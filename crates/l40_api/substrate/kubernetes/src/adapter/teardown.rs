@@ -198,41 +198,162 @@ pub(super) enum PodFenceCheck {
     Mismatch(PodFenceMismatch),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReleasedAttemptProof {
+    Unconfirmed,
+    PriorClaim,
+    WorkerReceiptAt(time::OffsetDateTime),
+}
+
+#[derive(Debug)]
+pub struct ReleasedAttemptProbe {
+    active: ActiveExecutionStatusRow,
+    pod_name: PodName,
+    expected_attempt: pplx_space_sandbox_model::SandboxActivationAttemptId,
+    observed_updated_at: time::OffsetDateTime,
+}
+
+impl ReleasedAttemptProbe {
+    pub(crate) fn new(
+        active: ActiveExecutionStatusRow,
+        pod_name: PodName,
+        expected_attempt: pplx_space_sandbox_model::SandboxActivationAttemptId,
+        observed_updated_at: time::OffsetDateTime,
+    ) -> Self {
+        Self {
+            active,
+            pod_name,
+            expected_attempt,
+            observed_updated_at,
+        }
+    }
+
+    pub fn observed_updated_at(&self) -> time::OffsetDateTime {
+        self.observed_updated_at
+    }
+}
+
+#[derive(Debug)]
+pub enum CreateRollbackTeardownLock {
+    Owned(RetireFence),
+    ConfirmReleasedAttempt(Box<ReleasedAttemptProbe>),
+    Disowned,
+}
+
 impl KubernetesSubstrate {
-    /// Verify and lock the active Kubernetes execution inside `tx`, returning
-    /// the [`RetireFence`] when `fence` still owns it.
+    /// Verify and lock the active Kubernetes execution inside `tx`.
     pub async fn lock_owned_create_rollback_teardown_in(
         &self,
         tx: &mut pplx_space_postgres_pool::Tx<'_>,
         sandbox_id: SandboxId,
         fence: pplx_space_sandbox_store::create::CreateRollbackFence,
-        allow_released_attempt: bool,
-    ) -> Result<Option<RetireFence>, SubstrateError> {
-        let Some(active_opt) = self
-            .store
-            .lock_owned_create_rollback_execution_in(tx, sandbox_id, fence, allow_released_attempt)
-            .await?
-        else {
-            return Ok(None);
+        proof: ReleasedAttemptProof,
+    ) -> Result<CreateRollbackTeardownLock, SubstrateError> {
+        self.store
+            .lock_owned_create_rollback_execution_in(tx, sandbox_id, fence, proof)
+            .await
+    }
+
+    async fn teardown_worker_with_node_fallback(
+        &self,
+        pod_ip: PodIp,
+        node_name: Option<&str>,
+    ) -> Result<(String, RuntimeClient), String> {
+        let mut worker = self
+            .teardown_worker(pod_ip, RetireStopRoute::Execution, node_name)
+            .await;
+        if let (Err(err), Some(node)) = (&worker, node_name) {
+            let unreachable = err.clone();
+            worker = self
+                .teardown_worker(pod_ip, RetireStopRoute::Node, Some(node))
+                .await
+                .map_err(|nc| format!("{unreachable}; {nc}"));
+        }
+        worker
+    }
+
+    /// Ask the worker whether `p` is still the latest completed activation on this pod.
+    pub async fn confirm_released_create_attempt_unreplaced(
+        &self,
+        sandbox_id: SandboxId,
+        p: &ReleasedAttemptProbe,
+    ) -> Result<bool, SubstrateError> {
+        use pplx_space_sandbox_model::SandboxTransitionReceiptKind as Kind;
+        use pplx_space_sbx_mgr_client::proto::StateRequest;
+        let pod = self
+            .read_fenced_pod(
+                &p.active,
+                &p.pod_name,
+                FenceReadFreshness::MustBeAuthoritative,
+            )
+            .await?;
+        if let Some(u) = p.active.pod_uid.as_ref()
+            && pod
+                .as_deref()
+                .and_then(SandboxPodView::uid)
+                .is_some_and(|lu| lu != u.as_str())
+        {
+            return Ok(false);
+        }
+        let node = p.active.k8s_node_name.as_deref();
+        let not_admitted = |message| SubstrateError::NodeDeleteNotAdmitted { message };
+        let mut client = if let Some((ip, _)) = fenced_runtime_pod_ip(&p.active, pod.as_deref()) {
+            self.teardown_worker_with_node_fallback(ip, node)
+                .await
+                .map(|(_, c)| c)
+                .map_err(not_admitted)?
+        } else {
+            let Some(n) = node else { return Ok(false) };
+            let target = NodeApiTarget {
+                managed_by: SpaceNodeManagedBy::Kubernetes,
+                role: SpaceNodeRole::Worker,
+                direct_endpoint: None,
+                substrate_node_id: Some(n),
+            };
+            let Ok(addr) = self.try_resolve_node_api_endpoint(&target) else {
+                return Ok(false);
+            };
+            Self::worker_client_at(&addr, self.budgets.teardown_worker_connect)
+                .await
+                .ok_or_else(|| not_admitted(format!("node-api at {addr} unreachable")))?
         };
-        let retire_fence = match active_opt {
-            None => RetireFence::NoExecution,
-            Some(active) => {
-                let Ok(pod_name) = PodName::parse(&active.pod_name) else {
-                    return Ok(None);
-                };
-                let mut pod_fence =
-                    PodIdentityFence::new(pod_name).with_generation(active.generation);
-                pod_fence.pod_uid = active.pod_uid.clone();
-                pod_fence.activation_attempt_id = active.activation_attempt_id;
-                pod_fence.recorded = RecordedExecution::Read {
-                    pod_uid: active.pod_uid,
-                    route_activation_id: active.route_activation_id,
-                };
-                RetireFence::Pod(pod_fence)
+        let req = StateRequest {
+            sandbox_ids: vec![sandbox_id.to_string()],
+        };
+        let fut = client.sandbox_state(req);
+        let resp = match tokio::time::timeout(self.budgets.teardown_node_delete_wait, fut).await {
+            Ok(Ok(r)) => r.into_inner(),
+            Ok(Err(s)) if s.code() == tonic::Code::NotFound => return Ok(false),
+            Ok(Err(s)) => return Err(not_admitted(format!("sandbox {sandbox_id} probe: {s}"))),
+            Err(_) => {
+                return Err(not_admitted(format!(
+                    "sandbox {sandbox_id} probe timed out"
+                )));
             }
         };
-        Ok(Some(retire_fence))
+        let id_str = sandbox_id.to_string();
+        let Some(info) = resp.sandboxes.into_iter().find(|s| s.sandbox_id == id_str) else {
+            return Ok(false);
+        };
+        let exp = p.expected_attempt.to_string();
+        let uid_ok = p
+            .active
+            .pod_uid
+            .as_ref()
+            .is_none_or(|u| info.pod_uid.as_deref().is_none_or(|iu| iu == u.as_str()));
+        let gen_ok = info
+            .execution_generation
+            .is_none_or(|g| g == p.active.generation);
+        let route_ok = info
+            .activation_attempt_id
+            .as_deref()
+            .is_none_or(|a| a == exp);
+        let receipt_ok = info.transition_receipt.as_ref().is_some_and(|r| {
+            r.kind == Kind::ActivationCompleted.as_str()
+                && r.execution_generation == p.active.generation
+                && r.activation_attempt_id.as_deref() == Some(exp.as_str())
+        });
+        Ok(uid_ok && gen_ok && route_ok && receipt_ok)
     }
 
     /// Execute one delete-mode teardown pass against `retire_fence`.
