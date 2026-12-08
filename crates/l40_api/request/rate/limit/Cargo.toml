@@ -17,6 +17,8 @@ test-support = ["pplx-space-sandbox-admission-store/test-support"]
 
 [dependencies]
 rand = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
 tracing = { workspace = true }
 
 # internal

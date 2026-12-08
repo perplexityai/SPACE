@@ -457,5 +457,11 @@ mod metrics {
     }
 }
 
+mod config;
+
+pub use config::{
+    DEFAULT_KEY, MIN_RPS, RateLimitConfigError, RequestRateLimitConfig, parse_limits,
+};
+
 #[cfg(test)]
 mod tests;
