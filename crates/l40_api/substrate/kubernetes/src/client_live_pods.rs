@@ -35,7 +35,7 @@
 //! index can't keep a client refused for sandboxes it has already deleted.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     sync::{Arc, PoisonError, RwLock},
 };
 
@@ -47,7 +47,7 @@ use tokio::time::Instant;
 
 use super::sandbox_pod_view::{SandboxPodKey, SandboxPodView};
 use pplx_space_substrate::{
-    CountedIds, LiveCountExclusions, LiveSandboxCount, LiveSandboxCountUnknown,
+    CountedIds, LiveCountExclusions, LiveSandboxCount, LiveSandboxCountUnknown, LiveSandboxUsage,
 };
 
 #[derive(Clone, Default)]
@@ -72,18 +72,22 @@ struct ClientLivePodsState {
     watch_generation: u64,
 }
 
+type PodMemoryEntry = (Box<str>, Option<u64>);
+type ClientSandboxes = HashMap<SandboxId, Vec<PodMemoryEntry>>;
+
 #[derive(Default)]
 struct ClientLivePodIndex {
-    /// Pod name -> the label value and sandbox it counts for. Holds only
-    /// qualifying pods. Keyed by name alone because the sandbox-pod watch is
-    /// scoped to one namespace.
-    by_pod: HashMap<Box<str>, (ClientId, SandboxId)>,
-    /// Label value -> sandbox -> its qualifying pod count.
-    by_client: HashMap<ClientId, HashMap<SandboxId, u32>>,
+    /// Pod name -> the label value, sandbox, and declared memory (MiB) it
+    /// counts for. Holds only qualifying pods. Keyed by name alone because the
+    /// sandbox-pod watch is scoped to one namespace.
+    by_pod: HashMap<Box<str>, (ClientId, SandboxId, Option<u64>)>,
+    /// Label value -> sandbox -> its qualifying pods and declared memory (MiB).
+    by_client: HashMap<ClientId, ClientSandboxes>,
 }
 
-/// The label value and sandbox a pod counts for, when it qualifies.
-fn qualifying(pod: &SandboxPodView) -> Option<(ClientId, SandboxId)> {
+/// The label value, sandbox, and declared memory a pod counts for, when it
+/// qualifies.
+fn qualifying(pod: &SandboxPodView) -> Option<(ClientId, SandboxId, Option<u64>)> {
     if pod.is_terminal()
         || pod.is_deleting()
         || pod.annotation(SandboxPodKey::Checkpoint) == Some(STOPPED_MATERIALIZATION_CHECKPOINT)
@@ -94,7 +98,7 @@ fn qualifying(pod: &SandboxPodView) -> Option<(ClientId, SandboxId)> {
     let sandbox = pod
         .annotation_or_label(SandboxPodKey::SandboxId)
         .and_then(|value| value.parse::<SandboxId>().ok())?;
-    Some((client, sandbox))
+    Some((client, sandbox, pod.memory_mib()))
 }
 
 impl ClientLivePodIndex {
@@ -104,28 +108,31 @@ impl ClientLivePodIndex {
             return;
         }
         self.remove(pod.name());
-        let Some((client, sandbox)) = next else {
+        let Some((client, sandbox, memory_mib)) = next else {
             return;
         };
-        *self
-            .by_client
+        let pod_name: Box<str> = pod.name().into();
+        self.by_client
             .entry(client.clone())
             .or_default()
             .entry(sandbox)
-            .or_default() += 1;
-        self.by_pod.insert(pod.name().into(), (client, sandbox));
+            .or_default()
+            .push((pod_name.clone(), memory_mib));
+        self.by_pod.insert(pod_name, (client, sandbox, memory_mib));
     }
 
     fn remove(&mut self, pod_name: &str) {
-        let Some((client, sandbox)) = self.by_pod.remove(pod_name) else {
+        let Some((client, sandbox, _)) = self.by_pod.remove(pod_name) else {
             return;
         };
         let Some(sandboxes) = self.by_client.get_mut(&client) else {
             return;
         };
         if let Some(pods) = sandboxes.get_mut(&sandbox) {
-            *pods = pods.saturating_sub(1);
-            if *pods == 0 {
+            if let Some(pos) = pods.iter().position(|(name, _)| name.as_ref() == pod_name) {
+                pods.swap_remove(pos);
+            }
+            if pods.is_empty() {
                 sandboxes.remove(&sandbox);
             }
         }
@@ -134,15 +141,24 @@ impl ClientLivePodIndex {
         }
     }
 
-    fn count(&self, ids: &CountedIds, exclusions: &LiveCountExclusions<'_>) -> u64 {
-        let mut counted: HashSet<SandboxId> = HashSet::new();
-        let mut add = |sandboxes: &HashMap<SandboxId, u32>| {
-            counted.extend(
-                sandboxes
-                    .keys()
-                    .copied()
-                    .filter(|sandbox| !exclusions.excludes(*sandbox)),
-            );
+    fn count_usage(
+        &self,
+        ids: &CountedIds,
+        exclusions: &LiveCountExclusions<'_>,
+        fallback_memory_mib: u64,
+    ) -> (u64, u64) {
+        let mut counted: HashMap<SandboxId, Option<u64>> = HashMap::new();
+        let mut add = |sandboxes: &ClientSandboxes| {
+            for (sandbox, pods) in sandboxes {
+                if exclusions.excludes(*sandbox) {
+                    continue;
+                }
+                let memory_mib = pods.iter().filter_map(|(_, mem)| *mem).max();
+                counted
+                    .entry(*sandbox)
+                    .and_modify(|existing| *existing = (*existing).max(memory_mib))
+                    .or_insert(memory_mib);
+            }
         };
         match ids {
             CountedIds::Exactly(ids) => {
@@ -160,7 +176,11 @@ impl ClientLivePodIndex {
                 }
             }
         }
-        u64::try_from(counted.len()).unwrap_or(u64::MAX)
+        let count = u64::try_from(counted.len()).unwrap_or(u64::MAX);
+        let memory_mib = counted.values().fold(0u64, |acc, mem| {
+            acc.saturating_add(mem.unwrap_or(fallback_memory_mib))
+        });
+        (count, memory_mib)
     }
 }
 
@@ -273,14 +293,31 @@ impl ClientLivePods {
         exclusions: &LiveCountExclusions<'_>,
         ready: bool,
     ) -> LiveSandboxCount {
+        match self.count_usage(ids, exclusions, 0, ready) {
+            LiveSandboxUsage::Known { count, .. } => LiveSandboxCount::Known(count),
+            LiveSandboxUsage::Unknown(reason) => LiveSandboxCount::Unknown(reason),
+        }
+    }
+
+    /// Count the distinct sandboxes and sum their declared memory (in MiB),
+    /// using `fallback_memory_mib` for any sandbox whose qualifying pods omit
+    /// `space.pplx.net/memory-mib`.
+    pub(super) fn count_usage(
+        &self,
+        ids: &CountedIds,
+        exclusions: &LiveCountExclusions<'_>,
+        fallback_memory_mib: u64,
+        ready: bool,
+    ) -> LiveSandboxUsage {
         if !ready {
-            return LiveSandboxCount::Unknown(LiveSandboxCountUnknown::PodCacheCold);
+            return LiveSandboxUsage::Unknown(LiveSandboxCountUnknown::PodCacheCold);
         }
         let state = self.index.read().unwrap_or_else(PoisonError::into_inner);
         if state.watch_failing_since.is_some() || state.rebuilding.is_some() {
-            return LiveSandboxCount::Unknown(LiveSandboxCountUnknown::PodCacheStale);
+            return LiveSandboxUsage::Unknown(LiveSandboxCountUnknown::PodCacheStale);
         }
-        LiveSandboxCount::Known(state.live.count(ids, exclusions))
+        let (count, memory_mib) = state.live.count_usage(ids, exclusions, fallback_memory_mib);
+        LiveSandboxUsage::Known { count, memory_mib }
     }
 }
 

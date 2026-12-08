@@ -384,3 +384,69 @@ fn a_stopped_re_placement_pod_never_counts() {
     let alpha = CountedIds::Exactly(vec![id("alpha")]);
     assert_eq!(count(&index, &alpha, None), LiveSandboxCount::Known(1));
 }
+
+/// `count_usage` sums declared pod memory per distinct sandbox, falls back when
+/// the annotation is absent, deduplicates multiple pods for the same sandbox by
+/// max declared size, and respects activating/pending exclusions.
+#[test]
+fn count_usage_sums_mixed_declared_memory_and_deduplicates_sandboxes() {
+    let pod_with_memory =
+        |name: &str, sandbox: SandboxId, client: &str, memory_mib: Option<u64>| {
+            let mut annotations = serde_json::Map::new();
+            annotations.insert(
+                SANDBOX_ID_ANNOTATION.to_string(),
+                serde_json::Value::String(sandbox.to_string()),
+            );
+            if let Some(memory_mib) = memory_mib {
+                annotations.insert(
+                    pplx_space_sandbox_pod::SANDBOX_MEMORY_MIB_ANNOTATION.to_string(),
+                    serde_json::Value::String(memory_mib.to_string()),
+                );
+            }
+            let raw: Pod = serde_json::from_value(serde_json::json!({
+                "metadata": {
+                    "name": name,
+                    "namespace": "space",
+                    "labels": { SANDBOX_CLIENT_ID_LABEL: client },
+                    "annotations": annotations,
+                },
+                "spec": { "containers": [] },
+                "status": { "phase": "Running" },
+            }))
+            .expect("valid pod");
+            SandboxPodView::from(raw)
+        };
+
+    let (small, large, unannotated, pending_sbx) = (
+        SandboxId::new(),
+        SandboxId::new(),
+        SandboxId::new(),
+        SandboxId::new(),
+    );
+    let index = seeded([
+        pod_with_memory("small-1", small, "alpha", Some(512)),
+        // Two pods for `large` (e.g. replacement in flight): counted once at max (4096).
+        pod_with_memory("large-1", large, "alpha", Some(2048)),
+        pod_with_memory("large-2", large, "alpha", Some(4096)),
+        // Missing annotation uses fallback (1024).
+        pod_with_memory("unannotated-1", unannotated, "alpha", None),
+        // Excluded via already_pending.
+        pod_with_memory("pending-1", pending_sbx, "alpha", Some(8192)),
+        // Different client: not counted for alpha.
+        pod_with_memory("other-1", SandboxId::new(), "beta", Some(16384)),
+    ]);
+
+    let alpha = CountedIds::Exactly(vec![id("alpha")]);
+    let already_pending = HashSet::from([pending_sbx]);
+    let exclusions = LiveCountExclusions {
+        activating: None,
+        already_pending: &already_pending,
+    };
+    assert_eq!(
+        index.count_usage(&alpha, &exclusions, 1024, true),
+        LiveSandboxUsage::Known {
+            count: 3,
+            memory_mib: 512 + 4096 + 1024,
+        }
+    );
+}

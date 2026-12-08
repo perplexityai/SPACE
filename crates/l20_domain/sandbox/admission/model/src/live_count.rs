@@ -35,6 +35,17 @@ pub enum LiveSandboxCount {
     Unknown(LiveSandboxCountUnknown),
 }
 
+/// A client's live sandboxes and their declared memory, as the substrate sees them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LiveSandboxUsage {
+    Known {
+        count: u64,
+        memory_mib: u64,
+    },
+    /// The substrate can't count; admission admits with this reason.
+    Unknown(LiveSandboxCountUnknown),
+}
+
 /// Why a substrate couldn't count. Each is its own metric reason, so a cap
 /// that never fires can be told apart from one that can't see.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

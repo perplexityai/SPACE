@@ -20,6 +20,8 @@ fn config(per_client: Option<NonZeroU64>, unknown: Option<NonZeroU64>) -> Client
     ClientLiveCapConfig {
         per_client,
         unknown,
+        per_client_memory_mib: None,
+        unknown_memory_mib: None,
         known_clients: BTreeSet::from(["alpha".to_string()]),
         concurrency_overrides_active: true,
         redis_url: None,
@@ -46,11 +48,13 @@ fn ids_resolve_to_bounded_keys() {
     let alpha = resolve(&config, None, &id("alpha")).expect("listed");
     assert_eq!(alpha.key, "alpha");
     assert_eq!(alpha.ids, CountedIds::Exactly(vec![id("alpha")]));
-    assert_eq!(alpha.cap, NonZeroU64::new(4).unwrap());
+    assert_eq!(alpha.cap, cap(4));
+    assert_eq!(alpha.memory_cap_mib, None);
     let gamma = resolve(&config, None, &id("gamma")).expect("unlisted");
     assert_eq!(gamma.key, "unknown");
     assert_eq!(gamma.ids, CountedIds::AllExcept(vec![id("alpha")]));
-    assert_eq!(gamma.cap, NonZeroU64::new(2).unwrap());
+    assert_eq!(gamma.cap, cap(2));
+    assert_eq!(gamma.memory_cap_mib, None);
     assert_eq!(resolve(&config, None, &ClientId::unknown()), Some(gamma));
     assert_eq!(resolve(&config, None, &ClientId::native()), None);
 }
@@ -66,11 +70,17 @@ fn the_flag_tunes_caps_but_never_turns_one_on() {
     }));
     let env_both = config(cap(4), cap(2));
     let beta = resolve(&env_both, Some(&tuned), &id("beta")).expect("listed by the flag");
-    assert_eq!((beta.key.as_str(), beta.cap.get()), ("beta", 9));
+    assert_eq!(
+        (beta.key.as_str(), beta.cap.map(NonZeroU64::get)),
+        ("beta", Some(9))
+    );
     let omega = resolve(&env_both, Some(&tuned), &id("omega")).expect("listed by overrides");
-    assert_eq!((omega.key.as_str(), omega.cap.get()), ("omega", 4));
+    assert_eq!(
+        (omega.key.as_str(), omega.cap.map(NonZeroU64::get)),
+        ("omega", Some(4))
+    );
     let unknown = resolve(&env_both, Some(&tuned), &id("gamma")).expect("unknown");
-    assert_eq!(unknown.cap.get(), 3);
+    assert_eq!(unknown.cap.map(NonZeroU64::get), Some(3));
     assert_eq!(
         unknown.ids,
         CountedIds::AllExcept(vec![id("alpha"), id("beta"), id("omega")])
@@ -78,7 +88,10 @@ fn the_flag_tunes_caps_but_never_turns_one_on() {
     assert_eq!(resolve(&env_both, Some(&tuned), &ClientId::native()), None);
     // A zero entry is ignored: it neither lists its id nor lifts a cap.
     let zeta = resolve(&env_both, Some(&tuned), &id("zeta")).expect("still capped");
-    assert_eq!((zeta.key.as_str(), zeta.cap.get()), ("unknown", 3));
+    assert_eq!(
+        (zeta.key.as_str(), zeta.cap.map(NonZeroU64::get)),
+        ("unknown", Some(3))
+    );
 
     let env_off = config(None, None);
     assert_eq!(resolve(&env_off, Some(&tuned), &id("beta")), None);
@@ -88,8 +101,11 @@ fn the_flag_tunes_caps_but_never_turns_one_on() {
     let unknown_only = config(None, cap(2));
     let beta_unlisted = resolve(&unknown_only, Some(&tuned), &id("beta")).expect("unknown");
     assert_eq!(
-        (beta_unlisted.key.as_str(), beta_unlisted.cap.get()),
-        ("unknown", 3)
+        (
+            beta_unlisted.key.as_str(),
+            beta_unlisted.cap.map(NonZeroU64::get)
+        ),
+        ("unknown", Some(3))
     );
 
     // Nor does an `overrides` entry.
@@ -182,7 +198,8 @@ async fn a_cluster_id_rule_retunes_only_the_cluster_it_names() {
         ClientLiveCap::with_config(substrate, config(cap(10), None), flags.clone())
             .with_flag_cluster_id(cluster_id.map(cluster).as_ref())
             .check_for(&id("alpha"))
-            .map(|check| check.cap.get())
+            .and_then(|check| check.cap)
+            .map(NonZeroU64::get)
     };
     let quotas = SPACE_API_CLIENT_CONCURRENCY_QUOTAS_FLAG.key();
     let shared = serde_json::json!({"live": {"alpha": 5}});
@@ -213,4 +230,58 @@ async fn a_cluster_id_rule_retunes_only_the_cluster_it_names() {
             );
         }
     }
+}
+
+/// The optional memory cap follows the same env-gate and per-key flag override
+/// rules as the count cap: unset in env means `live_memory_mib` has no effect,
+/// zero entries are ignored, and count + memory caps compose cleanly.
+#[test]
+fn memory_cap_resolves_with_env_gate_and_flag_overrides() {
+    let tuned = flag(serde_json::json!({
+        "live": { "alpha": 5 },
+        "live_memory_mib": "{\"beta\": 8192, \"unknown\": 4096, \"zero\": 0, \"bad\": \"x\"}",
+    }));
+
+    // When memory cap env is unset, `live_memory_mib` neither caps nor lists ids.
+    let count_only = config(cap(10), cap(2));
+    let beta = resolve(&count_only, Some(&tuned), &id("beta")).expect("falls into unknown");
+    assert_eq!(beta.key, "unknown");
+    assert_eq!(beta.cap, cap(2));
+    assert_eq!(beta.memory_cap_mib, None);
+
+    // Memory cap enabled alongside count cap: overrides apply per key.
+    let both = ClientLiveCapConfig {
+        per_client_memory_mib: cap(16384),
+        unknown_memory_mib: cap(2048),
+        ..config(cap(10), cap(2))
+    };
+    let alpha = resolve(&both, Some(&tuned), &id("alpha")).expect("listed in env");
+    assert_eq!(alpha.cap, cap(5));
+    assert_eq!(alpha.memory_cap_mib, cap(16384));
+
+    let beta = resolve(&both, Some(&tuned), &id("beta")).expect("listed by live_memory_mib");
+    assert_eq!(beta.key, "beta");
+    assert_eq!(beta.cap, cap(10));
+    assert_eq!(beta.memory_cap_mib, cap(8192));
+
+    let gamma = resolve(&both, Some(&tuned), &id("gamma")).expect("unknown");
+    assert_eq!(gamma.key, "unknown");
+    assert_eq!(gamma.cap, cap(2));
+    assert_eq!(gamma.memory_cap_mib, cap(4096));
+
+    // Zero entry in `live_memory_mib` is ignored.
+    let zero = resolve(&both, Some(&tuned), &id("zero")).expect("still unknown");
+    assert_eq!(zero.key, "unknown");
+    assert_eq!(zero.memory_cap_mib, cap(4096));
+
+    // Memory cap alone (count cap unset) still produces a CapCheck.
+    let memory_only = ClientLiveCapConfig {
+        per_client_memory_mib: cap(4096),
+        unknown_memory_mib: None,
+        ..config(None, None)
+    };
+    let alpha_mem = resolve(&memory_only, Some(&tuned), &id("alpha")).expect("memory capped");
+    assert_eq!(alpha_mem.cap, None);
+    assert_eq!(alpha_mem.memory_cap_mib, cap(4096));
+    assert_eq!(resolve(&memory_only, Some(&tuned), &id("gamma")), None);
 }

@@ -1487,6 +1487,28 @@ impl SandboxController {
                 "node_pool placement is incompatible with boot_mode=pool",
             ));
         }
+        let incoming_memory_mib = match requested_resources.memory_mib {
+            Some(mib) => Some(u64::from(mib)),
+            None if restore_from.is_none()
+                && self
+                    .lifecycle
+                    .cluster_admission
+                    .as_ref()
+                    .is_some_and(|admission| admission.live_cap().has_memory_cap()) =>
+            {
+                crate::template_inventory_store::release_build_shape(
+                    db,
+                    &template_name,
+                    &resolved_content_hash,
+                    runtime,
+                )
+                .await
+                .ok()
+                .flatten()
+                .map(|shape| shape.memory.as_mib_floor())
+            }
+            None => None,
+        };
         // The live cap runs before the create branches between an admitted
         // claim, a pool bypass and a pool attempt, so forks and pinned creates
         // are capped too and a warm pod isn't claimed only to be refused. A
@@ -1495,6 +1517,7 @@ impl SandboxController {
             self.lifecycle.cluster_admission.as_ref(),
             sandbox_uuid,
             &attribution,
+            incoming_memory_mib,
         )
         .await?
         .map(tokio::sync::Mutex::new);

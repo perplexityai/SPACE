@@ -602,15 +602,20 @@ pub(super) async fn reserve_live_cap(
     admission: Option<&std::sync::Arc<crate::cluster_admission::ClusterSandboxAdmission>>,
     sandbox_id: SandboxId,
     attribution: &ActivationAttribution,
+    memory_mib: Option<u64>,
 ) -> Result<Option<LiveReservation>, ControllerError> {
     let (Some(admission), Some(client)) = (admission, attribution.key().pod_label(None)) else {
         return Ok(None);
     };
     // Boxed: the callers' futures are already large, and tests build them
     // unoptimized.
-    Box::pin(admission.live_cap().reserve(&client, sandbox_id))
-        .await
-        .map_err(live_cap_controller_error)
+    Box::pin(
+        admission
+            .live_cap()
+            .reserve_with_memory(&client, sandbox_id, memory_mib),
+    )
+    .await
+    .map_err(live_cap_controller_error)
 }
 
 /// A client at its live cap: a `429` with the jittered `Retry-After`, and no
@@ -666,6 +671,7 @@ async fn charge_implicit_activation(
         admission,
         sandbox.id,
         &ActivationAttribution::inherit(sandbox.activating_client_id.as_ref()),
+        sandbox.memory_mib.and_then(|mib| u64::try_from(mib).ok()),
     )
     .await?;
 
@@ -794,11 +800,34 @@ impl super::lifecycle_controller::LifecycleController {
         sandbox_id: SandboxId,
         attribution: &ActivationAttribution,
     ) -> Result<Option<LiveReservation>, ControllerError> {
+        self.admit_action_cluster_activation_with_memory(
+            action,
+            lifecycle,
+            sandbox_id,
+            attribution,
+            None,
+        )
+        .await
+    }
+
+    async fn admit_action_cluster_activation_with_memory(
+        &self,
+        action: SandboxAction,
+        lifecycle: Option<SandboxLifecycle>,
+        sandbox_id: SandboxId,
+        attribution: &ActivationAttribution,
+        memory_mib: Option<u64>,
+    ) -> Result<Option<LiveReservation>, ControllerError> {
         let Some(class) = action.activation_class(lifecycle) else {
             return Ok(None);
         };
-        let live =
-            reserve_live_cap(self.cluster_admission.as_ref(), sandbox_id, attribution).await?;
+        let live = reserve_live_cap(
+            self.cluster_admission.as_ref(),
+            sandbox_id,
+            attribution,
+            memory_mib,
+        )
+        .await?;
         self.admit_cluster_activation(class).await?;
         Ok(substrate_may_create(live))
     }
@@ -1289,11 +1318,12 @@ impl super::lifecycle_controller::LifecycleController {
                     if Self::defers_to_restore_claim(lifecycle) {
                         None
                     } else {
-                        self.admit_action_cluster_activation(
+                        self.admit_action_cluster_activation_with_memory(
                             action,
                             lifecycle,
                             typed_id,
                             &attribution,
+                            sandbox.memory_mib.and_then(|mib| u64::try_from(mib).ok()),
                         )
                         .await?
                     }
@@ -1337,11 +1367,12 @@ impl super::lifecycle_controller::LifecycleController {
                         None
                     } else {
                         match self
-                            .admit_action_cluster_activation(
+                            .admit_action_cluster_activation_with_memory(
                                 action,
                                 Some(lifecycle),
                                 typed_id,
                                 &attribution,
+                                sandbox.memory_mib.and_then(|mib| u64::try_from(mib).ok()),
                             )
                             .await
                         {

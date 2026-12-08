@@ -1,7 +1,7 @@
 //! The live cap's pending set. The script and its key layout are in the
 //! sibling `live_pending.lua`; every call is one `EVALSHA`.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 use std::time::Duration;
 
@@ -54,6 +54,7 @@ pub(crate) enum PendingSetError {
 pub struct PendingRead {
     cutoff: String,
     members: HashSet<SandboxId>,
+    memory_mib: HashMap<SandboxId, u64>,
 }
 
 impl PendingRead {
@@ -61,6 +62,22 @@ impl PendingRead {
     pub fn members(&self) -> &HashSet<SandboxId> {
         &self.members
     }
+
+    /// Declared memory recorded for a pending sandbox when read with
+    /// [`LivePendingSet::read_with_memory`].
+    pub fn memory_mib(&self, sandbox: &SandboxId) -> Option<u64> {
+        self.memory_mib.get(sandbox).copied()
+    }
+}
+
+/// Optional memory-cap inputs checked alongside the count cap in
+/// [`LivePendingSet::reserve_with_memory`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MemoryCapCheck {
+    pub cap_mib: u64,
+    pub visible_mib: u64,
+    pub incoming_mib: u64,
+    pub fallback_mib: u64,
 }
 
 /// The script's verdict on one reservation.
@@ -70,8 +87,10 @@ pub enum ReserveVerdict {
     Admitted,
     /// The activation's own sandbox was already pending: renewed.
     Renewed,
-    /// At the cap.
+    /// At the count cap.
     Refused,
+    /// Over the declared memory cap.
+    RefusedMemory,
     /// A refusal that counted members the read missed: redo the check.
     Retry,
     /// The read's cutoff is older than the grace: redo the check.
@@ -181,7 +200,47 @@ impl LivePendingSet {
         let members = reply
             .filter_map(|member| member.parse::<SandboxId>().ok())
             .collect();
-        Ok(PendingRead { cutoff, members })
+        Ok(PendingRead {
+            cutoff,
+            members,
+            memory_mib: HashMap::new(),
+        })
+    }
+
+    /// Same as [`Self::read`], also returning each pending sandbox's recorded
+    /// declared memory in MiB when present.
+    pub async fn read_with_memory(
+        &self,
+        ids: &CountedIds,
+    ) -> Result<PendingRead, AdmissionStoreError> {
+        let (mode, listed) = mode_and_ids(ids);
+        let reply: Vec<String> = self
+            .invoke(vec!["read".into(), mode.into(), listed, "memory".into()])
+            .await?;
+        let mut reply = reply.into_iter();
+        let cutoff = reply.next().ok_or_else(|| {
+            AdmissionStoreError::from_inner(PendingSetError::Reply(
+                "read returned no cutoff".into(),
+            ))
+        })?;
+        let mut members = HashSet::new();
+        let mut memory_mib = HashMap::new();
+        while let Some(member) = reply.next() {
+            let mem = reply.next().unwrap_or_default();
+            if let Ok(sandbox_id) = member.parse::<SandboxId>() {
+                members.insert(sandbox_id);
+                if let Ok(mib) = mem.parse::<u64>()
+                    && mib > 0
+                {
+                    memory_mib.insert(sandbox_id, mib);
+                }
+            }
+        }
+        Ok(PendingRead {
+            cutoff,
+            members,
+            memory_mib,
+        })
     }
 
     /// Add `member` if `visible` plus the pending members at the read's cutoff
@@ -195,6 +254,26 @@ impl LivePendingSet {
         visible: u64,
         timing: PendingTiming,
     ) -> Result<ReserveVerdict, AdmissionStoreError> {
+        self.reserve_with_memory(ids, read, member, Some(cap), visible, None, timing)
+            .await
+    }
+
+    /// Add `member` if neither `cap` (when `Some`) nor `memory` (when `Some`)
+    /// is exceeded at the read's cutoff.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each parameter maps directly to a Lua reserve argument"
+    )]
+    pub async fn reserve_with_memory(
+        &self,
+        ids: &CountedIds,
+        read: &PendingRead,
+        member: &Member<'_>,
+        cap: Option<u64>,
+        visible: u64,
+        memory: Option<MemoryCapCheck>,
+        timing: PendingTiming,
+    ) -> Result<ReserveVerdict, AdmissionStoreError> {
         let (mode, listed) = mode_and_ids(ids);
         let read_members = read
             .members
@@ -202,26 +281,32 @@ impl LivePendingSet {
             .map(SandboxId::to_string)
             .collect::<Vec<_>>()
             .join(",");
-        let (verdict, _total): (String, i64) = self
-            .invoke(vec![
-                "reserve".into(),
-                mode.into(),
-                listed,
-                read.cutoff.clone(),
-                member.client.as_str().into(),
-                member.sandbox.to_string(),
-                member.owner.into(),
-                cap.to_string(),
-                visible.to_string(),
-                secs(timing.ttl),
-                secs(timing.grace),
-                read_members,
-            ])
-            .await?;
+        let mut args = vec![
+            "reserve".into(),
+            mode.into(),
+            listed,
+            read.cutoff.clone(),
+            member.client.as_str().into(),
+            member.sandbox.to_string(),
+            member.owner.into(),
+            cap.unwrap_or(0).to_string(),
+            visible.to_string(),
+            secs(timing.ttl),
+            secs(timing.grace),
+            read_members,
+        ];
+        if let Some(memory) = memory {
+            args.push(memory.cap_mib.to_string());
+            args.push(memory.visible_mib.to_string());
+            args.push(memory.incoming_mib.to_string());
+            args.push(memory.fallback_mib.to_string());
+        }
+        let (verdict, _total): (String, i64) = self.invoke(args).await?;
         match verdict.as_str() {
             "admitted" => Ok(ReserveVerdict::Admitted),
             "renewed" => Ok(ReserveVerdict::Renewed),
             "refused" => Ok(ReserveVerdict::Refused),
+            "refused_memory" => Ok(ReserveVerdict::RefusedMemory),
             "retry" => Ok(ReserveVerdict::Retry),
             "stale" => Ok(ReserveVerdict::Stale),
             other => Err(AdmissionStoreError::from_inner(PendingSetError::Reply(

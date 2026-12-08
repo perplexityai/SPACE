@@ -22,7 +22,7 @@ use super::*;
 /// caches the script under it, so a changed script would cost each server a
 /// `NOSCRIPT` reload at rollout and leave old and new replicas on different
 /// scripts.
-const SCRIPT_SHA1: &str = "0d8a66f4da6af8a5ededc24eb71f401814878db0";
+const SCRIPT_SHA1: &str = "01b35e5fee98e58e8c8084a95c2f2376fbb90ad7";
 
 /// The key every production call sends, spelled out rather than read from
 /// the constant it pins.
@@ -256,6 +256,7 @@ async fn reserve_sends_the_read_it_counts_at() -> TestResult {
     let read = PendingRead {
         cutoff: "1700000000.250000".into(),
         members: HashSet::from([sandbox(ADOPTED)]),
+        memory_mib: HashMap::new(),
     };
     let member = Member {
         client: &alpha,
@@ -502,6 +503,7 @@ async fn each_verb_answers_for_its_state() -> TestResult {
     let old = PendingRead {
         cutoff: "1.000000".into(),
         members: HashSet::new(),
+        memory_mib: HashMap::new(),
     };
     let verdict = set
         .reserve(&ids, &old, &member(second, "c"), 9, 0, LONG)

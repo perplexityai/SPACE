@@ -379,7 +379,11 @@ impl KubernetesSubstrate {
             return Ok(());
         }
         charge
-            .precheck_live_cap(sandbox.id, sandbox.activating_client_id.as_ref())
+            .precheck_live_cap_with_memory(
+                sandbox.id,
+                sandbox.activating_client_id.as_ref(),
+                sandbox.memory_mib.and_then(|mib| u64::try_from(mib).ok()),
+            )
             .await
     }
 

@@ -32,8 +32,10 @@ pub mod client_live_cap {
     pub enum Reason {
         /// Counted, and under the cap.
         UnderCap,
-        /// Counted, and at the cap.
+        /// Counted, and at the count cap.
         AtCap,
+        /// Summed declared memory, and over the memory cap.
+        AtMemoryCap,
         /// The activation's own sandbox was already pending: renewed.
         AlreadyPending,
         /// The pending set kept moving under the check; refused after the
@@ -60,6 +62,7 @@ pub mod client_live_cap {
             match self {
                 Self::UnderCap => "under_cap",
                 Self::AtCap => "at_cap",
+                Self::AtMemoryCap => "at_memory_cap",
                 Self::AlreadyPending => "already_pending",
                 Self::Contended => "contended",
                 Self::StoreUnavailable => "store_unavailable",

@@ -83,7 +83,7 @@ pub use unscheduled_backlog::*;
 
 pub use pplx_space_sandbox_admission_model::{
     ActivationAdmissionClass, CountedIds, LiveCountExclusions, LiveSandboxCount,
-    LiveSandboxCountUnknown,
+    LiveSandboxCountUnknown, LiveSandboxUsage,
 };
 pub use retry_after::GATEWAY_RETRY_AFTER;
 
