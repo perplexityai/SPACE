@@ -250,6 +250,54 @@ async fn pages_due_sandboxes_and_bounds_by_active_delete_backlog() -> TestResult
 
     let t3 = reconciler.tick().await?;
     assert_eq!((t3.scanned, t3.due, t3.enqueued), (1, 1, 1));
-    assert_eq!(reconciler.cursor, IdleDeleteCursor::MIN);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_fresh_reconciler_resumes_after_the_last_row_and_a_finished_walk_starts_over()
+-> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    // The older sandbox isn't due yet, so `due` tells the two rows apart.
+    for (delete_at, age) in [(7200, 5400), (1800, 4800)] {
+        seed(
+            pool,
+            SubstrateKind::Kubernetes,
+            SandboxLifecycle::Suspended,
+            &policy(&[
+                (60, AutoLifecycleIdleAction::Suspend),
+                (delete_at, AutoLifecycleIdleAction::Delete),
+            ]),
+            age,
+        )
+        .await?;
+    }
+    // Each tick runs on a new reconciler, as after a restart or leader change.
+    let tick = async || {
+        let mut fresh = reconciler(pool, ReconcilerConfig::default(), true).with_page_budget(1, 1);
+        fresh
+            .tick()
+            .await
+            .map(|report| (report.scanned, report.due))
+    };
+
+    assert_eq!(tick().await?, (1, 0));
+    // The next one scans the second row, not the first again.
+    assert_eq!(tick().await?, (1, 1));
+    // Nothing is left past the last row, so the walk starts over.
+    assert_eq!(tick().await?, (0, 0));
+    assert_eq!(tick().await?, (1, 0));
+
+    // Dry-run keeps its position in memory and leaves the stored one alone.
+    let stored = || idle_delete::load_scan_position(pool, SubstrateKind::Kubernetes);
+    let before = stored().await?;
+    let dry_run = ReconcilerConfig {
+        dry_run: true,
+        ..ReconcilerConfig::default()
+    };
+    reconciler(pool, dry_run, true).tick().await?;
+    assert_eq!(stored().await?, before);
     Ok(())
 }
