@@ -795,11 +795,12 @@ fn max_memory_mib(pool_max_mib: Option<u64>, cold_mib: Option<u64>) -> Option<u6
     }
 }
 
-/// Resolve the memory weight charged at live-cap admission. Count-only
-/// deployments (`!memory_cap_active`) take no DB query. Unshaped pool-eligible
-/// creates charge the larger of the largest enabled pool config for
-/// `(template_release_id, volume_encryption)` and the cold-fallback shape, and
-/// return the resolved cold shape so cold fallback does not resolve it twice.
+/// Resolve the memory weight charged at live-cap admission. Count-only callers
+/// (`!memory_cap_active`) take no DB query. Unshaped pool-eligible creates
+/// charge the larger of the largest enabled pool config for
+/// `(template_release_id, volume_encryption)`, any admitted pool slot, and the
+/// cold-fallback shape, and return the resolved cold shape so cold fallback
+/// does not resolve it twice.
 async fn resolve_create_admission_memory(
     db: &Db,
     input: ColdCreateShapeInput<'_>,
@@ -1551,11 +1552,15 @@ impl SandboxController {
                 "node_pool placement is incompatible with boot_mode=pool",
             ));
         }
-        let memory_cap_active = self
-            .lifecycle
-            .cluster_admission
-            .as_ref()
-            .is_some_and(|admission| admission.live_cap().has_memory_cap());
+        let memory_cap_active =
+            self.lifecycle
+                .cluster_admission
+                .as_ref()
+                .is_some_and(|admission| {
+                    admission
+                        .live_cap()
+                        .has_memory_cap_for_attribution(&attribution)
+                });
         let (incoming_memory_mib, prefetched_cold_shape) = resolve_create_admission_memory(
             db,
             ColdCreateShapeInput {

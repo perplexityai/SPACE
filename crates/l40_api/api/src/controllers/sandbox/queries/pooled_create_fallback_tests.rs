@@ -317,3 +317,74 @@ async fn create_admission_memory_skips_db_when_memory_cap_inactive() {
         assert!(prefetched.is_none());
     }
 }
+
+#[tokio::test]
+async fn create_admission_memory_skips_db_for_count_only_and_native_callers() {
+    use crate::client_live_cap::{ClientLiveCap, ClientLiveCapConfig};
+    use crate::controllers::substrate::{Substrate, direct::DirectSubstrate};
+    use pplx_space_accounts::ClientId;
+    use pplx_space_feature_flags::FeatureFlagClient;
+    use std::collections::BTreeSet;
+    use std::num::NonZeroU64;
+
+    let unreachable_db = Db::unreachable_for_tests();
+    let cap = ClientLiveCap::with_config(
+        Substrate::from_direct(DirectSubstrate::new(unreachable_db.clone())),
+        ClientLiveCapConfig {
+            per_client: NonZeroU64::new(10),
+            unknown: NonZeroU64::new(10),
+            per_client_memory_mib: NonZeroU64::new(4096),
+            unknown_memory_mib: None,
+            known_clients: BTreeSet::from(["client-a".to_string()]),
+            concurrency_overrides_active: false,
+            redis_url: None,
+        },
+        FeatureFlagClient::disabled(),
+    );
+
+    let client_a = ActivationAttribution::resolve(
+        ActivationClient::Client(ClientId::parse("client-a").unwrap()),
+        None,
+    );
+    let client_b = ActivationAttribution::resolve(
+        ActivationClient::Client(ClientId::parse("client-b").unwrap()),
+        None,
+    );
+    let native = ActivationAttribution::native();
+    let unresolved = ActivationAttribution::inherit_unresolved();
+
+    assert!(cap.has_memory_cap_for_attribution(&client_a));
+    assert!(cap.has_memory_cap_for_attribution(&unresolved));
+    assert!(!cap.has_memory_cap_for_attribution(&client_b));
+    assert!(!cap.has_memory_cap_for_attribution(&native));
+
+    let template = TemplateName::parse("default").unwrap();
+    for attribution in [&client_b, &native] {
+        let input = ColdCreateShapeInput {
+            capabilities: SubstrateCapabilities::KUBERNETES,
+            runtime: RuntimeKind::Firecracker,
+            boot_mode: CreateBootMode::Fallthrough,
+            template: &template,
+            content_hash: "sha256:test",
+            template_release_id: Uuid::now_v7(),
+            requested: SandboxResources {
+                vcpu: None,
+                memory_mib: None,
+                disk_mib: None,
+            },
+            restoring: false,
+        };
+        let (memory_mib, prefetched) = resolve_create_admission_memory(
+            &unreachable_db,
+            input,
+            cap.has_memory_cap_for_attribution(attribution),
+            false,
+            false,
+            Some(Uuid::now_v7()),
+        )
+        .await
+        .expect("count-only and native callers must not query the database");
+        assert_eq!(memory_mib, None);
+        assert!(prefetched.is_none());
+    }
+}

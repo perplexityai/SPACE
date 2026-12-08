@@ -71,7 +71,10 @@ use pplx_space_sandbox_admission_store::{
 use pplx_space_sandbox_model::SandboxId;
 
 use crate::AdmissionSignals;
-use pplx_space_substrate::{LiveSandboxCount, LiveSandboxCountUnknown, LiveSandboxUsage};
+use pplx_space_substrate::{
+    ActivationAttribution, KeyResolution, LiveSandboxCount, LiveSandboxCountUnknown,
+    LiveSandboxUsage,
+};
 
 #[cfg(test)]
 mod tests;
@@ -615,6 +618,16 @@ impl ClientLiveCap {
             && self
                 .check_for(client)
                 .is_some_and(|check| check.memory.is_some())
+    }
+
+    /// Whether a live memory cap applies to `attribution` (or could apply when
+    /// the client key is still unresolved).
+    pub fn has_memory_cap_for_attribution(&self, attribution: &ActivationAttribution) -> bool {
+        match attribution.key() {
+            KeyResolution::Resolved(Some(client)) => self.has_memory_cap_for(client),
+            KeyResolution::Resolved(None) => false,
+            KeyResolution::Unresolved => self.has_memory_cap(),
+        }
     }
 
     fn check_for(&self, client: &ClientId) -> Option<CapCheck> {
