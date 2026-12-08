@@ -70,6 +70,8 @@ locals {
     one(local.existing_mng_default_pool_names)
   ]
   cluster_addon_configuration_values = {
+    # Passed through unchanged: the calling root owns the whole configuration.
+    "coredns" = var.coredns_configuration_values
     "metrics-server" = var.metrics_server_resources == null ? null : jsonencode({
       # metrics-server's memory footprint grows with the number of pods it
       # must cache. Keep the CPU request at the addon default while allowing
