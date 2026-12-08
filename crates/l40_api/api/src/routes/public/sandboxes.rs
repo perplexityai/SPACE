@@ -1,9 +1,13 @@
 use crate::routes::public::error::database_error;
-use pplx_space_common_core::types::{NodeId, OrgId, SandboxId, UserId};
+use pplx_space_accounts::{OrgId, UserId};
+use pplx_space_public_api_http::PublicJson;
+use pplx_space_sandbox_model::SandboxId;
 
-use pplx_space_common_core::sql;
 use std::{convert::Infallible, str::FromStr, time::Duration};
 
+use crate::metrics::operations::InlineAdmissionPath;
+use crate::metrics::sandbox::api::{ClientIdTag, request_client_id};
+use crate::metrics::warm_pool::AdmissionClaimOutcome;
 use axum::{
     Extension, Json,
     body::Bytes,
@@ -14,16 +18,8 @@ use axum::{
         sse::{Event, KeepAlive, Sse},
     },
 };
-use pplx_space_common_core::types::{
-    AutoLifecyclePolicy, IdempotencyKey, SandboxLifecycle, SubstrateKind,
-};
-use pplx_space_common_svc::types::{
-    FACET_SANDBOX_DESIRED_STATE, SANDBOX_FAILURE_ACTIVATION_ATTEMPT_ID_KEY,
-    SANDBOX_FAILURE_EPISODE_KEY, SANDBOX_FAILURE_EXECUTION_GENERATION_KEY,
-    SANDBOX_FAILURE_POD_UID_KEY,
-};
-use pplx_space_metrics::operations::InlineAdmissionPath;
-use pplx_space_metrics::warm_pool::AdmissionClaimOutcome;
+use pplx_space_guest_process::IdempotencyKey;
+use pplx_space_postgres_pool::Db;
 use pplx_space_public_api::{
     ConditionStatus, CreateSandboxRequest, OperationId, OperationKind, OperationState,
     OperationTargetType, PageCursor, PublicErrorCode, PublicOperationRecord, PublicPage,
@@ -33,9 +29,13 @@ use pplx_space_public_api::{
     SandboxOperationResponse, SandboxResources, SandboxStatsResponse, UpdateSandboxRequest,
     routes as native_routes,
 };
+use pplx_space_sandbox_model::SandboxLifecycle;
+use pplx_space_sandbox_store::direct::sandbox_listing::{self, PageWalk, public::PublicSandboxRow};
+use pplx_space_sandbox_store::{
+    SandboxMetadata as ControllerSandboxMetadata, SandboxMetadataValue,
+};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use sqlx::{FromRow, PgPool, types::Json as SqlJson};
 use time::OffsetDateTime;
 
 use crate::{
@@ -43,13 +43,14 @@ use crate::{
         ControllerError,
         sandbox::{
             AdmissionPoolPlan, SandboxController, fetch_sandbox,
-            list_page::{ListPage, PageWalkParams, SANDBOX_LIST_ROW_OVERHEAD_BYTES, page_rows_cte},
+            lifecycle::user_admission::{UserLifecycleRequest, admit_user_lifecycle},
+            list_page::{ListPage, SANDBOX_LIST_ROW_OVERHEAD_BYTES},
         },
         substrate::AdmissionPoolClaim,
     },
-    inline_operations::{InlineLifecycle, InlineRefusal},
+    inline_operations::{InlineLifecycle, InlineOperations, InlineRefusal, count_not_offered},
     middleware::auth::{AuthFederatedOwner, AuthOrg, AuthUser},
-    models::{Sandbox, SandboxMetadata as ControllerSandboxMetadata, SandboxMetadataValue},
+    models::Sandbox,
     public_operations::{
         ApiProduct, CreateInlinePublicOperationResult, CreatePublicOperation,
         CreatePublicOperationIdempotency, CreatePublicOperationResult, HttpOperationMethod,
@@ -61,7 +62,11 @@ use crate::{
         UpdateSandboxOperationPayload, controller_create_request,
     },
     public_sandbox_projection::public_lifecycle_state as project_public_lifecycle_state,
-    routes::{AppState, metrics::RouteTemplateName},
+    routes::{
+        AppState,
+        metrics::RouteTemplateName,
+        mirror::{idempotency_key, parse_rollback_body},
+    },
 };
 
 use super::{
@@ -69,7 +74,6 @@ use super::{
     error::{PublicApiError, with_retry_after_hint},
 };
 
-const IDEMPOTENCY_KEY_HEADER: &str = "idempotency-key";
 const CREATE_SANDBOX_PATH_TEMPLATE: &str = native_routes::CREATE_SANDBOX.path();
 const UPDATE_SANDBOX_PATH_TEMPLATE: &str = native_routes::UPDATE_SANDBOX.path();
 const DEFAULT_SANDBOX_LIST_LIMIT: u16 = 100;
@@ -88,7 +92,7 @@ pub async fn create_sandbox(
     Extension(AuthUser(actor)): Extension<AuthUser>,
     federated: Option<Extension<AuthFederatedOwner>>,
     headers: HeaderMap,
-    Json(request): Json<CreateSandboxRequest>,
+    PublicJson(request): PublicJson<CreateSandboxRequest>,
 ) -> Result<impl IntoResponse, PublicApiError> {
     let idempotency_key = idempotency_key(&headers)?;
     let template_name = request.template.name().as_str().to_owned();
@@ -141,12 +145,47 @@ fn native_create_pool_claim_enabled(
     feature_flags: &pplx_space_feature_flags::FeatureFlagClient,
 ) -> bool {
     native_create_pool_claim_gate(
-        pplx_space_common_core::env::env_flag_var(
+        pplx_space_env_vars::env_flag_var(
             NATIVE_CREATE_POOL_CLAIM_ENV,
             DEFAULT_NATIVE_CREATE_POOL_CLAIM_ENABLED,
         ),
         feature_flags,
     )
+}
+
+/// Log the settings that decide what this process runs inline, as they took
+/// effect, once at startup: the inline master, kinds, permits and
+/// organization limit, whether the process can execute at all, and the
+/// warm-pool create's own switches. The flags under the env masters are read
+/// per request and are not in it.
+pub(crate) fn log_inline_configuration(inline: &InlineOperations) {
+    let config = inline.config();
+    let execution = inline.execution();
+    let kinds = config
+        .kinds
+        .iter()
+        .map(|kind| kind.as_str())
+        .collect::<Vec<_>>()
+        .join(",");
+    let create_inline_wait = inline_create::wait_from_env();
+    tracing::info!(
+        inline_operations_enabled = config.enabled,
+        inline_kinds = %kinds,
+        inline_max_concurrent = config.max_concurrent,
+        inline_capacity = inline.capacity(),
+        inline_org_limit = config.org_limit.map_or(0, std::num::NonZeroU32::get),
+        route_signing = inline.route_signing(),
+        create_pool_claim_env_enabled = pplx_space_env_vars::env_flag_var(
+            NATIVE_CREATE_POOL_CLAIM_ENV,
+            DEFAULT_NATIVE_CREATE_POOL_CLAIM_ENABLED,
+        ),
+        create_inline_enabled = create_inline_wait.is_some(),
+        create_inline_wait_ms = create_inline_wait.map_or(0, |wait| wait.as_millis() as u64),
+        claim_stale_secs = execution.claim_stale_after.as_secs(),
+        retry_deferral_enabled = execution.defer_retry_waits,
+        inline_test_hold_secs = config.test_hold.map_or(0, |hold| hold.as_secs()),
+        "native inline execution configuration"
+    );
 }
 
 fn native_create_pool_claim_gate(
@@ -199,7 +238,7 @@ pub(crate) struct NativeCreatePoolClaims<'a> {
     reason = "the native create's request-scoped inputs; bundling them only moves the list"
 )]
 pub(crate) async fn create_native_sandbox_operation(
-    pool: &PgPool,
+    db: &Db,
     org_id: OrgId,
     actor_user_id: UserId,
     idempotency_key: &IdempotencyKey,
@@ -229,7 +268,7 @@ pub(crate) async fn create_native_sandbox_operation(
         Some(controller) => {
             let controller_request = controller_create_request(request.clone(), None);
             match controller
-                .plan_admission_pool_claim(pool, org_id, &controller_request)
+                .plan_admission_pool_claim(db, org_id, &controller_request)
                 .await
             {
                 AdmissionPoolPlan::Eligible {
@@ -248,7 +287,12 @@ pub(crate) async fn create_native_sandbox_operation(
         }
     };
 
-    let store = PublicOperationStore::new(pool.clone());
+    let metric_client_id =
+        crate::public_sandbox_operations::native_create_client_attribution_enabled()
+            .then(request_client_id)
+            .filter(|client_id| *client_id != ClientIdTag::UNKNOWN)
+            .map(|client_id| client_id.as_str().to_owned());
+    let store = PublicOperationStore::new(db.clone());
     let idempotency = CreatePublicOperationIdempotency {
         method: HttpOperationMethod::Post,
         path_template: OperationPathTemplate::new(CREATE_SANDBOX_PATH_TEMPLATE),
@@ -256,8 +300,11 @@ pub(crate) async fn create_native_sandbox_operation(
         request_fingerprint: &fingerprint,
     };
     let fresh_sandbox_id = PublicSandboxId::new();
+    // Every create this route records is built here, just before the store
+    // call that records it, so each is admitted for the ID it carries.
     let create =
         |sandbox_id: PublicSandboxId, sandbox_id_string, pool_claim: Option<AdmissionPoolClaim>| {
+            admit_user_lifecycle(sandbox_id.into(), UserLifecycleRequest::Create);
             CreatePublicOperation {
                 org_id,
                 actor_user_id: Some(actor_user_id),
@@ -268,6 +315,7 @@ pub(crate) async fn create_native_sandbox_operation(
                 payload_json: CreateSandboxOperationPayload {
                     sandbox_id,
                     request: request.clone(),
+                    metric_client_id: metric_client_id.clone(),
                     // Placement is operator-only (admin surface); the public API never pins.
                     node_pool: None,
                     federated_create: federated_create.clone(),
@@ -381,7 +429,14 @@ pub(crate) async fn create_native_sandbox_operation(
                                     CreateInlinePublicOperationResult::NotCreated(result) => result,
                                 }
                             } else {
-                                admission.create_or_roll_back(input).await?
+                                let result = admission.create_or_roll_back(input).await?;
+                                count_not_offered(
+                                    InlineAdmissionPath::WarmPoolCreate,
+                                    OperationKind::CreateSandbox,
+                                    InlineRefusal::EnvOff,
+                                    &result,
+                                );
+                                result
                             };
                             (sandbox_id, AdmissionClaimOutcome::Hit, result)
                         }
@@ -423,9 +478,9 @@ pub(crate) async fn create_native_sandbox_operation(
 
     let mut response = match result {
         CreatePublicOperationResult::Created(operation_id) => {
-            pplx_space_metrics::warm_pool::admission_claim(outcome);
+            crate::metrics::warm_pool::admission_claim(outcome);
             // The path names no sandbox yet; the request span learns it here.
-            pplx_space_common_svc::record_sandbox_id(
+            pplx_space_sandbox_grpc::record_sandbox_id(
                 &tracing::Span::current(),
                 &sandbox_id.to_string(),
             );
@@ -502,9 +557,18 @@ async fn create_unclaimed_operation(
     inline: Option<&InlineLifecycle>,
 ) -> Result<CreatePublicOperationResult, PublicApiError> {
     let org_id = input.org_id;
-    let inline = inline.filter(|inline| inline.enabled_for(org_id, OperationKind::CreateSandbox));
+    let path = InlineAdmissionPath::ColdCreate;
+    let kind = OperationKind::CreateSandbox;
+    let not_offered = inline.and_then(|inline| inline.offer_refusal(org_id, kind));
+    let count = |result: CreatePublicOperationResult| {
+        if let Some(refusal) = not_offered {
+            count_not_offered(path, kind, refusal, &result);
+        }
+        result
+    };
+    let inline = inline.filter(|_| not_offered.is_none());
     if inline.is_none() && sandbox_quota.is_none() {
-        return Ok(store.create_operation(input).await?);
+        return Ok(count(store.create_operation(input).await?));
     }
     let mut admission = store
         .begin_operation_admission(org_id, ApiProduct::Native, idempotency)
@@ -513,7 +577,7 @@ async fn create_unclaimed_operation(
         if let Some(quota) = sandbox_quota {
             admit_within_sandbox_quota(&mut admission, quota).await?;
         }
-        return Ok(admission.create(input).await?);
+        return Ok(count(admission.create(input).await?));
     };
     match admission.observation() {
         ObservePublicOperationIdempotency::Missing => {}
@@ -532,9 +596,13 @@ async fn create_unclaimed_operation(
     if let Some(quota) = sandbox_quota {
         admit_within_sandbox_quota(&mut admission, quota).await?;
     }
-    let path = InlineAdmissionPath::ColdCreate;
-    let Some(offer) = inline.offer(org_id, OperationKind::CreateSandbox, path) else {
-        return Ok(admission.create(input).await?);
+    let offer = match inline.offer(org_id, kind, path) {
+        Ok(offer) => offer,
+        Err(refusal) => {
+            let result = admission.create(input).await?;
+            count_not_offered(path, kind, refusal, &result);
+            return Ok(result);
+        }
     };
     let recorded = admission
         .create_claimed_if_sole_active(input, offer)
@@ -653,11 +721,11 @@ pub async fn get_sandbox(
 }
 
 pub(crate) async fn read_public_sandbox(
-    pool: &PgPool,
+    db: &Db,
     org_id: OrgId,
     sandbox_id: PublicSandboxId,
 ) -> Result<PublicSandbox, PublicApiError> {
-    let Some(sandbox) = fetch_public_sandbox(pool, org_id, sandbox_id)
+    let Some(sandbox) = fetch_public_sandbox(db, org_id, sandbox_id)
         .await
         .map_err(database_error)?
     else {
@@ -803,7 +871,7 @@ pub async fn update_sandbox(
     Extension(AuthUser(actor)): Extension<AuthUser>,
     headers: HeaderMap,
     Path(sandbox_id): Path<String>,
-    Json(request): Json<UpdateSandboxRequest>,
+    PublicJson(request): PublicJson<UpdateSandboxRequest>,
 ) -> Result<(StatusCode, Json<SandboxOperationResponse>), PublicApiError> {
     let idempotency_key = idempotency_key(&headers)?;
     validate_update_request(&request)?;
@@ -871,7 +939,7 @@ pub async fn apply_custom_sandbox_action(
             .map(IntoResponse::into_response);
     }
     let (sandbox_id, action) = parse_action_segment(&sandbox_id_and_action, |operation| {
-        super::hidden_operations::visible(&state, org.id, operation)
+        crate::routes::hidden_operations::visible(&state, org.id, operation)
     })?;
     let rollback = rollback_request(action, &body)?;
     enqueue_lifecycle_operation(
@@ -933,7 +1001,7 @@ impl ListSandboxesQuery {
 }
 
 pub(super) async fn delete_replay_in_owner_scope(
-    pool: &PgPool,
+    db: &Db,
     org_id: OrgId,
     subject_id: Option<UserId>,
     headers: &HeaderMap,
@@ -945,7 +1013,7 @@ pub(super) async fn delete_replay_in_owner_scope(
     let key = idempotency_key(headers)?;
     let action = SandboxLifecycleAction::Delete;
     let fingerprint = lifecycle_request_fingerprint(sandbox_id, action, None)?;
-    let store = PublicOperationStore::new(pool.clone());
+    let store = PublicOperationStore::new(db.clone());
     let observation = store
         .observe_operation_idempotency(
             org_id,
@@ -976,7 +1044,7 @@ pub(super) async fn delete_replay_in_owner_scope(
     reason = "the lifecycle action's request-scoped inputs; bundling them only moves the list"
 )]
 async fn enqueue_lifecycle_operation(
-    pool: &PgPool,
+    db: &Db,
     inline: Option<&InlineLifecycle>,
     org_id: OrgId,
     actor_user_id: UserId,
@@ -988,7 +1056,7 @@ async fn enqueue_lifecycle_operation(
     let idempotency_key = idempotency_key(&headers)?;
     let sandbox_id = parse_public_sandbox_id(sandbox_id)?;
     let fingerprint = lifecycle_request_fingerprint(sandbox_id, action, rollback.as_ref())?;
-    let store = PublicOperationStore::new(pool.clone());
+    let store = PublicOperationStore::new(db.clone());
     let idempotency = CreatePublicOperationIdempotency {
         method: lifecycle_method(action),
         path_template: lifecycle_path_template(action),
@@ -1035,12 +1103,14 @@ async fn enqueue_lifecycle_operation(
     if !found {
         return Err(PublicApiError::not_found("sandbox not found"));
     }
+    admit_user_lifecycle(sandbox_id.into(), UserLifecycleRequest::from(action));
     let sandbox_id_string = sandbox_id.to_string();
     let payload_json = SandboxLifecycleOperationPayload {
         sandbox_id,
         action,
         rollback,
         wake_activity: None,
+        delete_if_idle: None,
     }
     .into_json();
     let input = CreatePublicOperation {
@@ -1056,15 +1126,25 @@ async fn enqueue_lifecycle_operation(
     };
     let wake = action == SandboxLifecycleAction::Wake;
     let path = InlineAdmissionPath::LifecycleAction;
-    let offered = inline.and_then(|inline| {
+    let kind = input.kind;
+    let offered = inline.map(|inline| {
         inline
-            .offer(org_id, input.kind, path)
+            .offer(org_id, kind, path)
             .map(|offer| (inline, offer))
     });
     let result = match offered {
-        None if wake => admission.create_or_join_active_wake(input).await?,
-        None => admission.create(input).await?,
-        Some((inline, offer)) => {
+        None | Some(Err(_)) => {
+            let result = if wake {
+                admission.create_or_join_active_wake(input).await?
+            } else {
+                admission.create(input).await?
+            };
+            if let Some(Err(refusal)) = offered {
+                count_not_offered(path, kind, refusal, &result);
+            }
+            result
+        }
+        Some(Ok((inline, offer))) => {
             let recorded = if wake {
                 admission
                     .create_or_join_active_wake_claimed_if_sole_active(input, offer)
@@ -1137,241 +1217,49 @@ fn rollback_request(
         .map_err(|error| PublicApiError::bad_request(error.to_string()))
 }
 
-/// Why a lifecycle action's body is not a valid `:rollback` body.
-#[derive(Debug, thiserror::Error)]
-pub(crate) enum RollbackBodyError {
-    #[error("rollback requires snapshot_name")]
-    Missing,
-    #[error("invalid rollback request: {0}")]
-    Invalid(#[source] serde_json::Error),
-}
-
-/// The `:rollback` body for a rollback, `None` for any other action, whose
-/// body is ignored. Shared with the admin `:force-rollback`.
-pub(crate) fn parse_rollback_body(
-    action: SandboxLifecycleAction,
-    body: &[u8],
-) -> Result<Option<RollbackSandboxRequest>, RollbackBodyError> {
-    if action != SandboxLifecycleAction::Rollback {
-        return Ok(None);
-    }
-    if body.is_empty() {
-        return Err(RollbackBodyError::Missing);
-    }
-    serde_json::from_slice::<RollbackSandboxRequest>(body)
-        .map(Some)
-        .map_err(RollbackBodyError::Invalid)
-}
-
 async fn ensure_sandbox_owner(
-    pool: &PgPool,
+    db: &Db,
     org_id: OrgId,
     sandbox_id: PublicSandboxId,
 ) -> Result<(), PublicApiError> {
-    let found = sqlx::query_scalar::<_, bool>(sql!(
-        "SELECT EXISTS(
-             SELECT 1
-             FROM sandboxes
-             WHERE id = $1 AND org_id = $2
-         )"
-    ))
-    .bind(sandbox_id.as_uuid())
-    .bind(org_id)
-    .fetch_one(pool)
-    .await
-    .map_err(database_error)?;
+    let found =
+        pplx_space_sandbox_store::row_reads::org_owns(db, SandboxId::from(sandbox_id), org_id)
+            .await
+            .map_err(database_error)?;
     if !found {
         return Err(PublicApiError::not_found("sandbox not found"));
     }
     Ok(())
 }
 
-#[derive(Debug, Clone, FromRow)]
-struct PublicSandboxRow {
-    id: SandboxId,
-    name: Option<String>,
-    lifecycle: String,
-    has_current_failure: bool,
-    placement: String,
-    active_node_id: Option<NodeId>,
-    template_id: Option<String>,
-    content_hash: Option<String>,
-    vcpu: Option<i32>,
-    memory_mib: Option<i32>,
-    disk_mib: Option<i32>,
-    metadata: SqlJson<ControllerSandboxMetadata>,
-    next_auto_event_at: Option<i64>,
-    auto_lifecycle: SqlJson<AutoLifecyclePolicy>,
-    created_at: OffsetDateTime,
-    updated_at: OffsetDateTime,
-    /// A page row is followed by another sandbox in list order, whether or
-    /// not the page's byte budget let it in.
-    has_next: bool,
-}
-
-const PUBLIC_SANDBOX_SELECT: &str = "SELECT s.id,
-            s.name,
-            s.lifecycle,
-            COALESCE(
-                s.lifecycle = 'failed'
-                AND LOWER(TRIM(sos.status)) = 'failed'
-                AND (
-                    (
-                        s.managed_by = $6
-                        AND EXISTS (
-                            SELECT 1
-                            FROM sandbox_k8s_executions execution
-                            WHERE execution.sandbox_id = s.id
-                              AND execution.active
-                              AND failure_observation.observed_payload
-                                  -> $2::TEXT
-                                  @> jsonb_build_object(
-                                      $3::TEXT, execution.generation,
-                                      $4::TEXT, execution.pod_uid,
-                                      $5::TEXT, execution.route_activation_id::TEXT
-                                  )
-                              AND execution.pod_uid IS NOT NULL
-                              AND execution.route_activation_id IS NOT NULL
-                        )
-                    )
-                    OR (
-                        s.managed_by = $7
-                        AND direct_route.sandbox_id IS NOT NULL
-                        AND failure_observation.observed_payload
-                            -> $2::TEXT
-                            @> jsonb_build_object(
-                                $3::TEXT, direct_route.execution_generation,
-                                $5::TEXT, direct_route.activation_attempt_id::TEXT
-                            )
-                    )
-                ),
-                FALSE
-            ) AS has_current_failure,
-            s.placement,
-            s.active_node_id,
-            s.template_id,
-            s.content_hash,
-            s.vcpu,
-            s.memory_mib,
-            s.disk_mib,
-            s.metadata,
-            s.next_auto_event_at,
-            s.auto_lifecycle_json AS auto_lifecycle,
-            s.created_at,
-            s.updated_at";
-
-/// The joins of a public sandbox row onto `s`.
-const PUBLIC_SANDBOX_JOINS: &str = "LEFT JOIN sandbox_direct_route_identities direct_route
-       ON direct_route.sandbox_id = s.id
-     LEFT JOIN sandbox_observed_states sos
-       ON sos.sandbox_id = s.id
-      AND sos.node_id = COALESCE(direct_route.current_node_id, s.active_node_id)
-     LEFT JOIN node_facet_observed_status failure_observation
-       ON failure_observation.node_id = COALESCE(direct_route.current_node_id, s.active_node_id)
-      AND failure_observation.facet = $1
-      AND failure_observation.element = s.id::TEXT";
-
-/// The sandboxes the list shows after the cursor: the org's live sandboxes,
-/// owned by subject $12 or, without one, by a local user.
-const PAGE_CANDIDATE_ROWS: &str = "SELECT s.id, s.created_at
-    FROM sandboxes s
-    WHERE s.org_id = $8
-      AND s.lifecycle <> 'deleted'
-      AND (($12::UUID IS NOT NULL AND s.user_id = $12)
-        OR ($12::UUID IS NULL AND EXISTS (
-            SELECT 1 FROM users owner WHERE owner.id = s.user_id
-              AND owner.owner_source = 'local'
-        )))
-      AND {after_cursor}
-    ORDER BY s.created_at DESC, s.id DESC
-    LIMIT {max_rows}";
-
-const PAGE_WALK_PARAMS: PageWalkParams = PageWalkParams {
-    cursor_created_at: "$9",
-    cursor_id: "$10",
-    max_rows: "$11",
-    max_bytes: "$13",
-    row_overhead_bytes: "$14",
-    // The public sandbox has no env.
-    lists_env: false,
-};
-
-#[derive(Clone, Copy)]
-enum PublicSandboxQuery {
-    ById,
-    Page,
-}
-
-fn public_sandbox_query(query: PublicSandboxQuery) -> sqlx::AssertSqlSafe<String> {
-    // Control-plane retention keeps deleted tombstones, but deleted public
-    // resources are NotFound and must not consume a list page's lookahead.
-    let sql = match query {
-        PublicSandboxQuery::ById => format!(
-            "{PUBLIC_SANDBOX_SELECT}, FALSE AS has_next
-             FROM sandboxes s
-             {PUBLIC_SANDBOX_JOINS}
-             WHERE s.id = $8 AND s.org_id = $9 AND s.lifecycle <> 'deleted'"
-        ),
-        PublicSandboxQuery::Page => format!(
-            "{page_rows}
-             {PUBLIC_SANDBOX_SELECT}, page.has_next
-             FROM page_rows page
-             JOIN sandboxes s ON s.id = page.id
-             {PUBLIC_SANDBOX_JOINS}
-             ORDER BY page.position",
-            page_rows = page_rows_cte(PAGE_CANDIDATE_ROWS, &PAGE_WALK_PARAMS),
-        ),
-    };
-    sqlx::AssertSqlSafe(sql!(sql))
-}
-
 async fn fetch_public_sandbox(
-    pool: &PgPool,
+    db: &Db,
     org_id: OrgId,
     sandbox_id: PublicSandboxId,
-) -> Result<Option<PublicSandboxRow>, sqlx::Error> {
-    sqlx::query_as::<_, PublicSandboxRow>(public_sandbox_query(PublicSandboxQuery::ById))
-        .bind(FACET_SANDBOX_DESIRED_STATE)
-        .bind(SANDBOX_FAILURE_EPISODE_KEY)
-        .bind(SANDBOX_FAILURE_EXECUTION_GENERATION_KEY)
-        .bind(SANDBOX_FAILURE_POD_UID_KEY)
-        .bind(SANDBOX_FAILURE_ACTIVATION_ATTEMPT_ID_KEY)
-        .bind(SubstrateKind::Kubernetes)
-        .bind(SubstrateKind::Space)
-        .bind(sandbox_id.as_uuid())
-        .bind(org_id)
-        .fetch_optional(pool)
-        .await
+) -> Result<Option<PublicSandboxRow>, pplx_space_postgres_pool::DbError> {
+    sandbox_listing::public::by_id(db, SandboxId::from(sandbox_id), org_id).await
 }
 
 async fn fetch_sandboxes_page(
-    pool: &PgPool,
+    db: &Db,
     org_id: OrgId,
     subject_id: Option<UserId>,
     cursor: Option<(OffsetDateTime, SandboxId)>,
     limit: u16,
     max_bytes: i64,
-) -> Result<Vec<PublicSandboxRow>, sqlx::Error> {
-    let (cursor_created_at, cursor_id) = cursor
-        .map(|(created_at, id)| (Some(created_at), Some(id)))
-        .unwrap_or((None, None));
-    sqlx::query_as::<_, PublicSandboxRow>(public_sandbox_query(PublicSandboxQuery::Page))
-        .bind(FACET_SANDBOX_DESIRED_STATE)
-        .bind(SANDBOX_FAILURE_EPISODE_KEY)
-        .bind(SANDBOX_FAILURE_EXECUTION_GENERATION_KEY)
-        .bind(SANDBOX_FAILURE_POD_UID_KEY)
-        .bind(SANDBOX_FAILURE_ACTIVATION_ATTEMPT_ID_KEY)
-        .bind(SubstrateKind::Kubernetes)
-        .bind(SubstrateKind::Space)
-        .bind(org_id)
-        .bind(cursor_created_at)
-        .bind(cursor_id)
-        .bind(i64::from(limit) + 1)
-        .bind(subject_id)
-        .bind(max_bytes)
-        .bind(SANDBOX_LIST_ROW_OVERHEAD_BYTES)
-        .fetch_all(pool)
-        .await
+) -> Result<Vec<PublicSandboxRow>, pplx_space_postgres_pool::DbError> {
+    sandbox_listing::public::page(
+        db,
+        org_id,
+        subject_id,
+        &PageWalk {
+            after: cursor,
+            max_rows: i64::from(limit) + 1,
+            max_bytes,
+            row_overhead_bytes: SANDBOX_LIST_ROW_OVERHEAD_BYTES,
+        },
+    )
+    .await
 }
 
 async fn sandbox_operation_response(
@@ -1393,18 +1281,6 @@ async fn sandbox_operation_response(
         sandbox_id,
         operation: None,
     })
-}
-
-/// The native `Idempotency-Key` header, shared by every `/v1` route that
-/// requires one so all of them match the published parameter.
-pub(crate) fn idempotency_key(headers: &HeaderMap) -> Result<IdempotencyKey, PublicApiError> {
-    let Some(value) = headers.get(IDEMPOTENCY_KEY_HEADER) else {
-        return Err(PublicApiError::bad_request(
-            "Idempotency-Key header is required",
-        ));
-    };
-    IdempotencyKey::parse_header(value.as_bytes())
-        .map_err(|error| PublicApiError::bad_request(error.to_string()))
 }
 
 fn validate_update_request(request: &UpdateSandboxRequest) -> Result<(), PublicApiError> {
@@ -1550,26 +1426,41 @@ fn public_sandbox_from_row(sandbox: PublicSandboxRow) -> Result<PublicSandbox, P
     let failure_code = sandbox
         .has_current_failure
         .then_some(SandboxFailureCode::RuntimeFailure);
+    // The deadline is the one the sandbox's node last published, and only a
+    // node holding the sandbox's runtime schedules one. A suspended or stopped
+    // sandbox keeps the deadline it had when it left its node, so it reports
+    // none.
+    let resident = matches!(
+        state,
+        SandboxLifecycleState::Running | SandboxLifecycleState::Paused
+    );
     let expires_at = sandbox
         .next_auto_event_at
+        .filter(|_| resident)
         .map(OffsetDateTime::from_unix_timestamp)
         .transpose()
         .map_err(|error| {
             tracing::error!(%error, "invalid stored sandbox idle deadline");
             PublicApiError::internal()
         })?;
-    let (idle_timeout, idle_action) = match sandbox.auto_lifecycle.0.stages.as_slice() {
-        [stage] => match crate::e2b::lifecycle_config_from_policy(&sandbox.auto_lifecycle.0) {
-            Some(config) => (
+    // A trailing access-idle delete stage is not projected; report the first.
+    let (idle_timeout, idle_action) = match (
+        sandbox.auto_lifecycle.stages.first(),
+        crate::e2b::lifecycle_config_from_policy(&sandbox.auto_lifecycle),
+    ) {
+        (Some(stage), Some(config))
+            if sandbox.auto_lifecycle.stages.len()
+                == 1 + usize::from(config.delete_after_secs.is_some()) =>
+        {
+            (
                 Some(format!("{}s", stage.at)),
                 Some(if config.auto_pause {
                     SandboxIdleAction::Suspend
                 } else {
                     SandboxIdleAction::Delete
                 }),
-            ),
-            None => (None, None),
-        },
+            )
+        }
         _ => (None, None),
     };
     Ok(PublicSandbox {
@@ -1587,7 +1478,7 @@ fn public_sandbox_from_row(sandbox: PublicSandboxRow) -> Result<PublicSandbox, P
                 .and_then(|value| u32::try_from(value).ok()),
             disk_mib: sandbox.disk_mib.and_then(|value| u32::try_from(value).ok()),
         },
-        metadata: public_metadata(sandbox.metadata.0),
+        metadata: public_metadata(sandbox.metadata),
         expires_at,
         idle_timeout,
         idle_action,

@@ -55,18 +55,27 @@ export async function getConsoleSandboxList(query: string, signal?: AbortSignal)
 
 // `GET /sandboxes/spaced-versions`; see `loadSpacedCounts` for what a server
 // without it answers.
-export function getSpacedVersionCounts(): Promise<unknown> {
-  return adminApi.get<unknown>('/v1/sandboxes/spaced-versions');
+export function getSpacedVersionCounts(signal?: AbortSignal): Promise<unknown> {
+  return adminApi.get<unknown>('/v1/sandboxes/spaced-versions', { signal });
 }
+
+// The bound on one read of `getConsoleSandbox` by the sandbox page. The route
+// runs a few database statements, each cut off by the application roles'
+// server-side `statement_timeout` (10 s by default), so a healthy API answers
+// in well under a second and a struggling one answers with its own error long
+// before this. Past it the request is not getting an answer: the page has
+// skipped about seven of its 4 s poll ticks, and the read fails so the next
+// tick reads again.
+export const SANDBOX_READ_TIMEOUT_MS = 30_000;
 
 // `id` may be any form `parseSandboxRef` accepts; the admin route takes only
 // the `sbx_` form.
-export async function getConsoleSandbox(id: string): Promise<Sandbox> {
+export async function getConsoleSandbox(id: string, signal?: AbortSignal): Promise<Sandbox> {
   const ref = parseSandboxRef(id);
   if (!ref) {
     throw new ApiError(400, 'Not a sandbox ID, UUID or sandbox pod name');
   }
-  return adminSandboxToConsoleSandbox(await adminApi.get<Sandbox>(`/v1/sandboxes/${ref.publicId}`));
+  return adminSandboxToConsoleSandbox(await adminApi.get<Sandbox>(`/v1/sandboxes/${ref.publicId}`, { signal }));
 }
 
 export interface AdminOperationRecord extends PublicOperationRecord {
@@ -186,15 +195,17 @@ export async function updateConsoleSandbox(
 
 // Create a sandbox under an arbitrary org from the operator surface. The
 // public create path is bound to the signed-in admin's own org; this admin
-// route enqueues the same create operation under the target org (owner
-// defaults to the org's oldest user server-side).
+// route enqueues the same create operation under the target org, owned by
+// `userId`, a user of that org the operator chose (see `sandboxOwner`). The
+// API refuses a `userId` from another org.
 export async function createConsoleSandboxForOrg(
   orgId: string,
+  userId: string,
   sandbox: unknown,
 ): Promise<SandboxOperationResponse> {
   return adminApi.post<SandboxOperationResponse>(
     '/v1/sandboxes',
-    { org_id: orgId, sandbox },
+    { org_id: orgId, user_id: userId, sandbox },
     { 'Idempotency-Key': idempotencyKey() },
   );
 }
@@ -219,8 +230,6 @@ export function publicTemplateToConsoleTemplate(template: PublicTemplate): Templ
     runtime: variant?.runtime ?? null,
     arch: variant?.arch ?? null,
     has_base_snapshot: variant?.has_base_snapshot ?? null,
-    pool_target: null,
-    pool_current: null,
     artifact_size_bytes: variant?.artifact_size_bytes ?? null,
     cache_size_bytes: null,
     base_snapshot_size_bytes: variant?.base_snapshot_size_bytes ?? null,

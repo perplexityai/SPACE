@@ -81,6 +81,7 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -100,6 +101,9 @@ PROVENANCE_DIR = STATE_DIR / "provenance"
 # One mark per checkout that ran a writer of the shared build inputs; see
 # lib/shared-build-inputs.sh, which names each by the same hash.
 WRITERS_DIR = PROVENANCE_DIR / "writers"
+# Held exclusively while one probe reads the marks; outside `writers/`, whose
+# every entry is a mark.
+PROBE_LOCK = PROVENANCE_DIR / "writers.probe.lock"
 REVISION_LABEL = "org.opencontainers.image.revision"
 NAMESPACE = "space"
 
@@ -153,22 +157,28 @@ def writer_marks() -> tuple[str, bool]:
 
     A writer touches its mark when it starts, after taking a shared lock on
     it that it holds until it exits, so a mark that is locked belongs to a
-    writer still running.
+    writer still running. The probe's own try-lock is exclusive, so two
+    probes at once would read each other as a writer; Tilt runs up to eight
+    build chains at once, each starting with a snapshot, so probes take turns
+    under `PROBE_LOCK`.
     """
     ours = hashlib.sha256(str(REPO_ROOT).encode()).hexdigest()[:16]
     digest, running = hashlib.sha256(), False
-    for mark in sorted(WRITERS_DIR.glob("*")):
-        if mark.name == ours:
-            continue
-        try:
-            with mark.open() as handle:
-                digest.update(f"{mark.name} {os.fstat(handle.fileno()).st_mtime_ns}\n".encode())
-                try:
-                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except BlockingIOError:
-                    running = True
-        except OSError:
-            continue
+    PROBE_LOCK.parent.mkdir(parents=True, exist_ok=True)
+    with PROBE_LOCK.open("a") as probe:
+        fcntl.flock(probe, fcntl.LOCK_EX)
+        for mark in sorted(WRITERS_DIR.glob("*")):
+            if mark.name == ours:
+                continue
+            try:
+                with mark.open() as handle:
+                    digest.update(f"{mark.name} {os.fstat(handle.fileno()).st_mtime_ns}\n".encode())
+                    try:
+                        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        running = True
+            except OSError:
+                continue
     return digest.hexdigest()[:16], running
 
 
@@ -231,6 +241,21 @@ def image_digests(ref: str) -> tuple[str, str]:
 
 def docker_build(command: list[str], identity: str, revision_label: bool) -> None:
     env = dict(os.environ, SPACE_GIT_SHA=identity)
+    if "SPACE_BUILD_TIME" in command and re.fullmatch(r"[0-9a-f]{40,64}", identity):
+        # Descriptor identity must not vary with a cold-cache rebuild.
+        revision = identity.split("-dirty-", 1)[0]
+        if (REPO_ROOT / ".sl").exists():
+            timestamp = run([
+                "sl", "-R", str(REPO_ROOT), "log", "-r", revision,
+                "-T", "{date|hgdate}",
+            ]).split()[0]
+        else:
+            timestamp = run([
+                "git", "-C", str(REPO_ROOT), "show", "-s", "--format=%ct", revision,
+            ]).strip()
+        env["SPACE_BUILD_TIME"] = datetime.fromtimestamp(
+            float(timestamp), timezone.utc,
+        ).strftime("%Y-%m-%dT%H:%M:%SZ")
     label = ["--label", f"{REVISION_LABEL}={identity}"] if revision_label else []
     status = subprocess.run(command + label, env=env).returncode
     if status:

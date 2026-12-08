@@ -2,6 +2,7 @@
 //! a node's templates from the cached template inventory.
 
 use super::*;
+use pplx_space_postgres_pool::Db;
 
 pub(super) const NODE_API_TEMPLATE_RPC_TIMEOUT: Duration = Duration::from_secs(600);
 
@@ -12,19 +13,6 @@ pub(super) struct NodeTemplateSnapshotResponse {
     pub(super) vcpu: u32,
     pub(super) memory_mib: u32,
     pub(super) snapshot_hash: String,
-}
-
-#[derive(Debug, FromRow)]
-pub(super) struct NodeTemplateInventoryRow {
-    pub(super) name: String,
-    pub(super) content_hash: Option<String>,
-    pub(super) build_date: Option<String>,
-    pub(super) artifact_size_bytes: Option<i64>,
-    pub(super) cache_size_bytes: Option<i64>,
-    pub(super) disk_size_mb: Option<i32>,
-    pub(super) runtime: Option<String>,
-    pub(super) arch: Option<String>,
-    pub(super) snapshots: sqlx::types::Json<Vec<NodeTemplateSnapshotResponse>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -120,57 +108,35 @@ pub(super) fn non_empty_optional(value: Option<String>) -> Option<String> {
 }
 
 pub(super) async fn delete_cached_node_template_inventory(
-    pool: &sqlx::PgPool,
+    db: &Db,
     node_id: NodeId,
     template: &str,
     content_hash: Option<&str>,
-) -> Result<(), sqlx::Error> {
+) -> Result<(), DbError> {
     if let Some(content_hash) = content_hash {
-        sqlx::query(sql!(
-            "DELETE FROM node_template_inventory
-             WHERE node_id = $1
-               AND template_name = $2
-               AND content_hash = $3"
-        ))
-        .bind(node_id)
-        .bind(template)
-        .bind(content_hash)
-        .execute(pool)
+        pplx_space_node_template_inventory_store::delete_node_template_build(
+            db,
+            node_id,
+            template,
+            content_hash,
+        )
         .await?;
     } else {
-        sqlx::query(sql!(
-            "DELETE FROM node_template_inventory
-             WHERE node_id = $1
-               AND template_name = $2"
-        ))
-        .bind(node_id)
-        .bind(template)
-        .execute(pool)
-        .await?;
+        pplx_space_node_template_inventory_store::delete_node_template(db, node_id, template)
+            .await?;
     }
 
-    let remaining: i64 = sqlx::query_scalar(sql!(
-        "SELECT COUNT(*)::BIGINT
-         FROM node_template_inventory
-         WHERE node_id = $1
-           AND template_name = $2"
-    ))
-    .bind(node_id)
-    .bind(template)
-    .fetch_one(pool)
-    .await?;
+    let remaining =
+        pplx_space_node_template_inventory_store::node_template_build_count(db, node_id, template)
+            .await?;
 
     if remaining == 0 {
-        sqlx::query(sql!(
-            "DELETE FROM node_facet_observed_status
-             WHERE node_id = $1
-               AND facet = $2
-               AND element = $3"
-        ))
-        .bind(node_id)
-        .bind(FACET_NETWORK_POLICY)
-        .bind(format!("template:{template}"))
-        .execute(pool)
+        pplx_space_sandbox_teardown::observed_status::delete_for_element(
+            db,
+            node_id,
+            FACET_NETWORK_POLICY,
+            &format!("template:{template}"),
+        )
         .await?;
     }
 
@@ -178,13 +144,13 @@ pub(super) async fn delete_cached_node_template_inventory(
 }
 
 pub(super) async fn note_node_template_deleted(
-    pool: &sqlx::PgPool,
+    db: &Db,
     node: &NodeRow,
     template: &str,
     content_hash: Option<&str>,
 ) {
     if let Err(error) =
-        delete_cached_node_template_inventory(pool, node.id, template, content_hash).await
+        delete_cached_node_template_inventory(db, node.id, template, content_hash).await
     {
         tracing::warn!(
             node_id = %node.id,
@@ -196,7 +162,7 @@ pub(super) async fn note_node_template_deleted(
     }
 
     if let Err(error) = enqueue_node_reconcile_refs_and_trigger(
-        pool,
+        db,
         node.id,
         &[ReconcileRef::full(ReconcileFacet::TemplateInventory)],
         ReconcileReason::ManualNodeReconcile,
@@ -384,6 +350,7 @@ pub async fn delete_node_template(
                 name,
                 content_hash: Some(content_hash),
                 tag: None,
+                environment: None,
             }),
         };
         let response = match target_role {
@@ -446,7 +413,7 @@ pub async fn delete_node_template(
 }
 
 pub(super) async fn list_templates_for_node(
-    pool: &sqlx::PgPool,
+    db: &Db,
     node: NodeRow,
 ) -> NodeTemplateInventoryResponse {
     let node_response = node_response(node.clone());
@@ -459,22 +426,9 @@ pub(super) async fn list_templates_for_node(
         };
     }
 
-    match sqlx::query_as::<_, NodeTemplateInventoryRow>(sql!(
-        "SELECT template_name AS name,
-                NULLIF(content_hash, '') AS content_hash,
-                built_at AS build_date,
-                artifact_size_bytes,
-                cache_size_bytes,
-                disk_size_mb,
-                runtime,
-                arch,
-                snapshots
-         FROM node_template_inventory
-         WHERE node_id = $1
-         ORDER BY template_name ASC, content_hash ASC"
-    ))
-    .bind(node.id)
-    .fetch_all(pool)
+    match pplx_space_node_template_inventory_store::node_template_builds::<
+        Vec<NodeTemplateSnapshotResponse>,
+    >(db, node.id)
     .await
     {
         Ok(rows) => NodeTemplateInventoryResponse {
@@ -498,7 +452,7 @@ pub(super) async fn list_templates_for_node(
                         .and_then(|value| u32::try_from(value).ok()),
                     runtime: build.runtime,
                     arch: build.arch,
-                    snapshots: build.snapshots.0,
+                    snapshots: build.snapshots,
                 })
                 .collect(),
         },
@@ -529,12 +483,10 @@ pub async fn list_node_templates(
             .collect::<Vec<_>>(),
         Err(err) => return err.into_response(),
     };
-
-    let pool = state.pool.clone();
     let mut inventories = stream::iter(nodes.into_iter().enumerate())
         .map(|(index, node)| {
-            let pool = pool.clone();
-            async move { (index, list_templates_for_node(&pool, node).await) }
+            let db = state.pool.clone();
+            async move { (index, list_templates_for_node(&db, node).await) }
         })
         .buffer_unordered(NODE_TEMPLATE_INVENTORY_CONCURRENCY)
         .collect::<Vec<_>>()

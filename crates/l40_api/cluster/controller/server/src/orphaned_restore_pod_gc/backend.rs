@@ -1,9 +1,9 @@
 //! Dependency-injection seams so the reconciler core is testable without a
 //! live cluster or Postgres:
 //!
-//! - [`PodBackend`] — enumerate restore pods from the reflector cache, re-read
-//!   one authoritatively, and delete one with a UID + resourceVersion
-//!   precondition. Live impl: [`KubernetesPodBackend`].
+//! - [`PodBackend`] — enumerate restore and terminal pods from the reflector
+//!   cache, re-read one authoritatively, and delete one with a UID +
+//!   resourceVersion precondition. Live impl: [`KubernetesPodBackend`].
 //! - [`SandboxStore`] — classify the owning `sandboxes` rows for a batch of
 //!   sandbox ids, each with its pods' lowest generation. Live impl:
 //!   [`super::store::SandboxDbStore`].
@@ -14,7 +14,9 @@ use std::sync::Arc;
 use k8s_openapi::api::core::v1::Pod;
 use kube::api::{Api, DeleteParams, Preconditions};
 use pplx_space_api::controllers::substrate::kubernetes::KubernetesSubstrate;
-use pplx_space_common_core::types::{PodUid, SandboxId};
+use pplx_space_k8s_ids::PodUid;
+use pplx_space_postgres_pool::DbError;
+use pplx_space_sandbox_model::SandboxId;
 
 use super::classify::{RestorePodSnapshot, SandboxRestoreState};
 
@@ -48,8 +50,12 @@ pub trait PodBackend: Send + Sync {
     /// list. The loop skips ticks until then so it never acts on a cold cache.
     fn caches_ready(&self) -> bool;
 
-    /// Snapshot every *restore* pod currently in the reflector cache
-    /// (fresh-create pods carry no restore annotation and are excluded).
+    /// Snapshot every *restore* pod and every *terminal* (`Succeeded` or
+    /// `Failed`) pod currently in the reflector cache, and with
+    /// `running_pods` on, every other pod too. Otherwise a running or pending
+    /// fresh-create pod carries no restore annotation and is excluded; the
+    /// reconciler decides which of the listed pods it classifies (see
+    /// [`RestorePodSnapshot::is_scanned`]).
     fn list_restore_pods(
         &self,
     ) -> impl std::future::Future<Output = Vec<RestorePodSnapshot>> + Send;
@@ -86,18 +92,22 @@ pub trait SandboxStore: Send + Sync {
     fn classify_sandboxes(
         &self,
         floors: &[(SandboxId, i64)],
-    ) -> impl std::future::Future<
-        Output = Result<HashMap<SandboxId, SandboxRestoreState>, sqlx::Error>,
-    > + Send;
+    ) -> impl std::future::Future<Output = Result<HashMap<SandboxId, SandboxRestoreState>, DbError>> + Send;
 }
 
 pub struct KubernetesPodBackend {
     substrate: Arc<KubernetesSubstrate>,
+    /// List every sandbox pod, not just restore and terminal ones
+    /// (`running_pods`).
+    list_running: bool,
 }
 
 impl KubernetesPodBackend {
-    pub fn new(substrate: Arc<KubernetesSubstrate>) -> Self {
-        Self { substrate }
+    pub fn new(substrate: Arc<KubernetesSubstrate>, list_running: bool) -> Self {
+        Self {
+            substrate,
+            list_running,
+        }
     }
 }
 
@@ -112,11 +122,13 @@ impl PodBackend for KubernetesPodBackend {
             .state()
             .iter()
             // Gate the (allocating) snapshot build on the cheap annotation
-            // check so the per-tick cost scales with the restore-pod subset,
-            // not every sandbox pod in the cache. A restored sandbox's pod
-            // keeps the annotation after the restore completes, so the
-            // sandbox-row disposition, not this filter, decides orphanhood.
-            .filter(|pod| pod.has_restore_annotation())
+            // and phase checks so the per-tick cost scales with the restore
+            // and terminal subset, not every sandbox pod in the cache. A
+            // restored sandbox's pod keeps the annotation after the restore
+            // completes, so the sandbox-row disposition, not this filter,
+            // decides orphanhood. With `running_pods` on every pod is listed,
+            // and the reconciler's age and warm-pool checks narrow it.
+            .filter(|pod| self.list_running || pod.has_restore_annotation() || pod.is_terminal())
             .map(|pod| RestorePodSnapshot::from_pod(pod))
             .collect()
     }

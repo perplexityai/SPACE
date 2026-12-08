@@ -1,15 +1,17 @@
+pub mod lookup_scope;
+
 pub mod proto {
     tonic::include_proto!("space.template.manager.v1");
 }
 
-use pplx_space_common_core::types::{TemplateReference, TemplateSelector};
 use pplx_space_common_grpc::{
     GrpcClientTrace, trace_grpc_client_transport as wrap_grpc_client_channel,
 };
+use pplx_space_template_model::{TemplateReference, TemplateSelector};
 use tonic::transport::{Channel, Endpoint};
 
 /// Unix socket path for the template-manager gRPC service.
-pub const SOCKET_PATH: &str = pplx_space_common_core::host::linux::paths::TEMPLATE_MANAGER_SOCKET;
+pub const SOCKET_PATH: &str = pplx_space_host_layout::paths::TEMPLATE_MANAGER_SOCKET;
 /// Server request budget, including cold-cache artifact materialization in GetTemplate.
 pub const GRPC_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_mins(10);
 const LOCAL_ENDPOINT_URI: &str = "http://[::]:50051";
@@ -43,6 +45,7 @@ impl TryFrom<&TemplateReference> for proto::TemplateRef {
             name: reference.name().as_str().to_string(),
             content_hash: None,
             tag: None,
+            environment: None,
         };
         match reference.selector() {
             TemplateSelector::Tag(tag) => {
@@ -58,6 +61,24 @@ impl TryFrom<&TemplateReference> for proto::TemplateRef {
             }
         }
         Ok(template)
+    }
+}
+
+impl proto::TemplateFullInfo {
+    /// Environment the listed build is bound to; `None` for unbound builds.
+    /// Template-manager caches a rootfs once per environment it's bound to,
+    /// so one digest can be listed more than once.
+    pub fn environment(
+        &self,
+    ) -> Result<
+        Option<pplx_space_execution_spec::EnvironmentReference>,
+        pplx_space_content_digest::DigestParseError,
+    > {
+        self.execution
+            .as_ref()
+            .and_then(|execution| execution.environment.as_deref())
+            .map(str::parse)
+            .transpose()
     }
 }
 

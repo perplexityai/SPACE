@@ -1,14 +1,14 @@
 use super::cleanup_helpers::*;
 use super::validation::*;
 use super::*;
-use pplx_space_common_core::host::linux::paths;
-use pplx_space_common_core::host::linux::paths::{FIRECRACKER_LOG_FILE, FIRECRACKER_METRICS_FIFO};
-use pplx_space_common_core::sandbox_storage::{validate_rootfs_bytes, validate_rootfs_mib};
-use pplx_space_common_core::types::RuntimeKind;
+use pplx_space_execution_spec::RuntimeKind;
+use pplx_space_host_layout::paths;
+use pplx_space_host_layout::paths::{FIRECRACKER_LOG_FILE, FIRECRACKER_METRICS_FIFO};
 use pplx_space_node_runtime_core::proto::{ArtifactIntegrityRequirement, VerifiedRuntimeLaunch};
 use pplx_space_node_runtime_core::runtime_inventory::{
     ExecutionSelectionMode, ExecutionSourceIntegrity, RuntimeFileRole, boot_component_role,
 };
+use pplx_space_sandbox_model::sandbox_storage::{validate_rootfs_bytes, validate_rootfs_mib};
 
 struct PreparationOwnership {
     lease: SlotInfo,
@@ -17,30 +17,38 @@ struct PreparationOwnership {
 }
 
 impl NodeManagerService {
-    async fn launch_admitted_runtime(
+    pub(super) async fn launch_admitted_runtime(
         &self,
-        sandbox_id: &str,
+        lease: &SlotInfo,
         request: pplx_space_node_runtime_core::proto::LaunchRuntimeRequest,
     ) -> Result<pplx_space_node_runtime_core::proto::LaunchRuntimeResponse, Status> {
+        let sandbox_id = lease.sandbox_id.as_str();
         let expected_environment = request
             .verified_runtime
             .as_ref()
             .map(|verified| verified.environment_reference.clone());
-        let launched = self
-            .runtime_supervisor
-            .launch_runtime(request)
-            .await
-            .map_err(pplx_space_node_runtime_core::launch_admission::supervisor_launch_status)?
-            .into_inner();
-        if expected_environment
-            .is_some_and(|reference| launched.accepted_environment_reference != reference)
-        {
-            kill_launched_process_after_pid_persist_failure(self, sandbox_id, launched.pid).await;
-            return Err(Status::failed_precondition(
-                "supervisor did not acknowledge the verified execution environment",
-            ));
-        }
-        Ok(launched)
+        let namespace = request.network_namespace.clone();
+        let launch = async {
+            let launched = self
+                .runtime_supervisor
+                .launch_runtime(request)
+                .await
+                .map_err(pplx_space_node_runtime_core::launch_admission::supervisor_launch_status)?
+                .into_inner();
+            // Inside the gate, so the kill runs before an acceptance the
+            // gate holds back.
+            if expected_environment
+                .is_some_and(|reference| launched.accepted_environment_reference != reference)
+            {
+                kill_launched_process_after_pid_persist_failure(self, sandbox_id, launched.pid)
+                    .await;
+                return Err(Status::failed_precondition(
+                    "supervisor did not acknowledge the verified execution environment",
+                ));
+            }
+            Ok(launched)
+        };
+        self.admit_launch(lease, &namespace, launch).await
     }
 
     async fn acquire_preparation_ownership(
@@ -77,7 +85,9 @@ impl NodeManagerService {
         }
         validate_sandbox_uid(sandbox_id, uid, current.sandbox_uid)?;
         if self.pool.shutdown_token.is_cancelled() {
-            return Err(Status::unavailable("node-manager is shutting down"));
+            return Err(Status::unavailable(
+                pplx_space_node_mgr_client::SHUTTING_DOWN_MESSAGE,
+            ));
         }
         Ok(PreparationOwnership {
             lease: current,
@@ -118,18 +128,18 @@ fn parse_runtime_request(
     requested_execution: Option<&pplx_space_execution_common::proto::ExecutionMetadata>,
 ) -> Result<
     (
-        pplx_space_common_core::types::RuntimeKind,
-        Option<pplx_space_common_core::types::ExecutionMetadata>,
+        pplx_space_execution_spec::RuntimeKind,
+        Option<pplx_space_execution_spec::ExecutionMetadata>,
     ),
     Status,
 > {
-    use pplx_space_common_core::types::RuntimeKind;
+    use pplx_space_execution_spec::RuntimeKind;
 
     let runtime = runtime
         .parse::<RuntimeKind>()
         .map_err(|error| Status::invalid_argument(error.to_string()))?;
     let requested = requested_execution
-        .map(pplx_space_common_core::types::ExecutionMetadata::try_from)
+        .map(pplx_space_execution_spec::ExecutionMetadata::try_from)
         .transpose()
         .map_err(|error| Status::invalid_argument(error.to_string()))?;
     Ok((runtime, requested))
@@ -150,13 +160,14 @@ fn parse_execution_selection_mode(value: i32) -> Result<ExecutionSelectionMode, 
 
 fn sandbox_metadata(
     req: &PrepareSandboxRequest,
-    execution: pplx_space_common_core::types::ExecutionMetadata,
-) -> Result<pplx_space_common_core::types::SandboxArtifactMetadata, Status> {
+    execution: pplx_space_execution_spec::ExecutionMetadata,
+) -> Result<pplx_space_artifact_model::SandboxArtifactMetadata, Status> {
     use std::str::FromStr;
 
-    use pplx_space_common_core::types::{
-        ContentHash, ORPHANED_SANDBOX_TEMPLATE, SandboxArtifactMetadata, SandboxId, TemplateName,
-    };
+    use pplx_space_artifact_model::SandboxArtifactMetadata;
+    use pplx_space_content_digest::ContentHash;
+    use pplx_space_sandbox_model::SandboxId;
+    use pplx_space_template_model::{ORPHANED_SANDBOX_TEMPLATE, TemplateName};
 
     let sandbox_id = SandboxId::from_str(&req.sandbox_id)
         .map_err(|error| Status::invalid_argument(error.to_string()))?;
@@ -199,12 +210,22 @@ fn sandbox_metadata(
 }
 
 fn write_sandbox_metadata_atomic(path: &Path, contents: &[u8]) -> Result<(), Status> {
+    write_sandbox_metadata_with_group(path, contents, gids::SPACE_CACHE_RW)
+}
+
+/// Write `metadata.json` readable and writable by its group, as every
+/// sandbox-manager and the VM owner need it.
+pub(super) fn write_sandbox_metadata_with_group(
+    path: &Path,
+    contents: &[u8],
+    gid: u32,
+) -> Result<(), Status> {
     use std::io::Write;
     super::artifact_fs::write_atomic(path, |mut output| {
         output
             .write_all(contents)
             .map_err(super::artifact_fs::error)?;
-        super::trusted_paths::set_permissions(output, Some(gids::SPACE_CACHE_RW), 0o660)
+        super::trusted_paths::set_permissions(output, Some(gid), 0o660)
     })
     .map(|_| ())
 }
@@ -236,9 +257,9 @@ fn prepare_sandbox_cache_paths(sandbox_id: &str) -> PrepareSandboxCachePaths {
 fn log_resolved_execution(
     operation: &'static str,
     sandbox_id: &str,
-    execution: &pplx_space_common_core::types::ExecutionMetadata,
+    execution: &pplx_space_execution_spec::ExecutionMetadata,
 ) {
-    use pplx_space_common_core::types::ArtifactComponentKind;
+    use pplx_space_execution_spec::ArtifactComponentKind;
 
     let state_format = execution.state_format();
     let kernel = execution
@@ -313,14 +334,12 @@ impl NodeManagerService {
             .runtime_files
             .path(RuntimeFileRole::LauncherExecutable)
             .map(|path| path.display().to_string());
-        if runtime == pplx_space_common_core::types::RuntimeKind::Firecracker
-            && jailer_bin.is_none()
-        {
+        if runtime == pplx_space_execution_spec::RuntimeKind::Firecracker && jailer_bin.is_none() {
             return Err(Status::failed_precondition(
                 "resolved runtime is missing its launcher",
             ));
         }
-        let standalone = runtime == pplx_space_common_core::types::RuntimeKind::CloudHypervisor;
+        let standalone = runtime == pplx_space_execution_spec::RuntimeKind::CloudHypervisor;
         if standalone && self.disk_io_ceiling.configured().is_some() {
             return Err(Status::failed_precondition(
                 "runtime does not support a live node disk-I/O ceiling",
@@ -358,7 +377,7 @@ impl NodeManagerService {
             Some(
                 resolved_execution
                     .component(
-                        pplx_space_common_core::types::ArtifactComponentKind::Kernel,
+                        pplx_space_execution_spec::ArtifactComponentKind::Kernel,
                         Some(&boot_component_role()),
                     )
                     .ok_or_else(|| {
@@ -371,7 +390,7 @@ impl NodeManagerService {
             Some(
                 resolved_execution
                     .component(
-                        pplx_space_common_core::types::ArtifactComponentKind::Firmware,
+                        pplx_space_execution_spec::ArtifactComponentKind::Firmware,
                         Some(&"firmware".parse().map_err(|error| {
                             Status::internal(format!("firmware role: {error}"))
                         })?),
@@ -574,18 +593,7 @@ impl NodeManagerService {
             };
             let authentication = match component.integrity {
                 ExecutionSourceIntegrity::FsVerity => Some(Authentication::FsVerity(
-                    component
-                        .metadata
-                        .digest
-                        .map(pplx_space_node_runtime_core::catalog::compiled_verity_digest)
-                        .transpose()
-                        .map_err(|error| Status::failed_precondition(error.to_string()))?
-                        .flatten()
-                        .ok_or_else(|| {
-                            Status::failed_precondition(
-                                "sealed boot component has no trusted measurement",
-                            )
-                        })?,
+                    sealed_boot_component_verity(component)?,
                 )),
                 ExecutionSourceIntegrity::CatalogSha256 if standalone => Some(
                     Authentication::CatalogSha256(component.metadata.digest.ok_or_else(|| {
@@ -594,6 +602,11 @@ impl NodeManagerService {
                         )
                     })?),
                 ),
+                ExecutionSourceIntegrity::CatalogSha256
+                    if resolved_execution.environment.is_some() =>
+                {
+                    custom_boot_kernel_sha256(component)?.map(Authentication::CatalogSha256)
+                }
                 // Firecracker retains its existing SHA-verified legacy path.
                 ExecutionSourceIntegrity::CatalogSha256
                 | ExecutionSourceIntegrity::UnverifiedExternal => None,
@@ -709,7 +722,7 @@ impl NodeManagerService {
             self.ensure_guest_dhcp(sandbox_id, req.execution_fence.as_ref())
                 .await?;
         }
-        let launched = self.launch_admitted_runtime(sandbox_id, request).await?;
+        let launched = self.launch_admitted_runtime(&lease, request).await?;
         let fc_pid = launched.pid;
         if let Err(error) = self.pool.set_pid(sandbox_id, fc_pid) {
             tracing::error!(
@@ -816,7 +829,7 @@ impl NodeManagerService {
             && resolved_execution.runtime_files.integrity() == ExecutionSourceIntegrity::FsVerity
         {
             warn_legacy_execution(sandbox_id);
-            pplx_space_metrics::node_manager::legacy_execution_source_launch();
+            crate::metrics::node_manager::legacy_execution_source_launch();
         }
 
         Ok(Response::new(LaunchSandboxResponse {
@@ -928,7 +941,7 @@ impl NodeManagerService {
         let sandbox_cache_dir_b = sandbox_cache_dir.clone();
         let snapshots_dir_b = snapshots_dir.clone();
         let sandbox_metadata_path_b =
-            pplx_space_common_core::host::linux::paths::sandbox_metadata_path(sandbox_id);
+            pplx_space_host_layout::paths::sandbox_metadata_path(sandbox_id);
         let sandbox_metadata = sandbox_metadata.clone();
         let vm_config_json = req.vm_config_json.clone();
         let rootfs_size_mb = req.rootfs_size_mb;
@@ -1109,11 +1122,11 @@ impl NodeManagerService {
 fn protected_launch_environment(
     kind: RuntimeKind,
     runtime: ExecutionSourceIntegrity,
-    environment: Option<pplx_space_common_core::types::EnvironmentReference>,
-    requested: Option<pplx_space_common_core::types::EnvironmentReference>,
+    environment: Option<pplx_space_execution_spec::EnvironmentReference>,
+    requested: Option<pplx_space_execution_spec::EnvironmentReference>,
     snapshot_restore: bool,
     components: impl IntoIterator<Item = ExecutionSourceIntegrity>,
-) -> Result<Option<pplx_space_common_core::types::EnvironmentReference>, Status> {
+) -> Result<Option<pplx_space_execution_spec::EnvironmentReference>, Status> {
     let authenticated = |integrity| match integrity {
         ExecutionSourceIntegrity::FsVerity => true,
         ExecutionSourceIntegrity::CatalogSha256 => kind == RuntimeKind::CloudHypervisor,
@@ -1145,7 +1158,7 @@ fn protected_launch_environment(
 fn resize_guest_disk(
     rootfs_path: &str,
     rootfs_size_mb: u32,
-    layout: pplx_space_common_core::types::guest_image::GuestDiskLayout,
+    layout: pplx_space_execution_spec::guest_image::GuestDiskLayout,
 ) -> Result<(), Status> {
     let target_bytes = validate_rootfs_mib(rootfs_size_mb)
         .map_err(|error| Status::invalid_argument(error.to_string()))?
@@ -1173,7 +1186,7 @@ fn resize_guest_disk(
     backing
         .resize(target_bytes)
         .map_err(super::artifact_fs::error)?;
-    if layout == pplx_space_common_core::types::guest_image::GuestDiskLayout::OpaqueRawDisk {
+    if layout == pplx_space_execution_spec::guest_image::GuestDiskLayout::OpaqueRawDisk {
         return Ok(());
     }
     // These tools must see the pinned inode too, not a cache pathname which
@@ -1228,6 +1241,28 @@ fn run_rootfs_resize_command(
     )))
 }
 
+use pplx_space_node_runtime_core::runtime_inventory::ResolvedArtifactComponent as ResolvedBootComp;
+
+pub(super) fn sealed_boot_component_verity(
+    c: &ResolvedBootComp,
+) -> Result<pplx_space_node_runtime_core::verity::VerityDigest, Status> {
+    use pplx_space_node_runtime_core::catalog::compiled_verity_digest;
+    let fp = |s: &str| Status::failed_precondition(s);
+    let cat = c.metadata.digest.map(compiled_verity_digest).transpose();
+    let v = c.verity.or(cat.map_err(|e| fp(&e.to_string()))?.flatten());
+    v.ok_or_else(|| fp("sealed boot component has no trusted measurement"))
+}
+
+pub(super) fn custom_boot_kernel_sha256(
+    c: &ResolvedBootComp,
+) -> Result<Option<pplx_space_content_digest::Digest>, Status> {
+    let fp = |s: &str| Status::failed_precondition(s);
+    let d = c.metadata.digest;
+    let d = d.ok_or_else(|| fp("authenticated boot component has no catalog digest"))?;
+    let stock = pplx_space_node_runtime_core::catalog::is_compiled_kernel_digest(d);
+    Ok((!stock.map_err(|e| fp(&e.to_string()))?).then_some(d))
+}
+
 // Keep a per-process warning sample while counting every legacy launch.
 fn warn_legacy_execution(sandbox_id: &str) {
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -1258,7 +1293,7 @@ mod tests;
 /// than stalling the VMM, and readable by sandbox-manager's group.
 fn create_firecracker_metrics_fifo(path: &Path, sandbox_uid: u32) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt as _;
-    let sbxmgr_gid = pplx_space_common_core::host::linux::identities::groups::SPACE_SBXMGR.gid;
+    let sbxmgr_gid = pplx_space_host_layout::identities::groups::SPACE_SBXMGR.gid;
     nix::unistd::mkfifo(path, nix::sys::stat::Mode::from_bits_truncate(0o600))?;
     let configured = std::os::unix::fs::lchown(path, Some(sandbox_uid), Some(sbxmgr_gid))
         .and_then(|()| std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o640)));

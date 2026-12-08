@@ -18,15 +18,16 @@
 //! A view is not a snapshot: two accessors are two reads. Callers that compare
 //! their answers hold the connection guard, or a transaction, across both.
 
-use pplx_space_common_core::types::{
-    ExecutionGeneration, LocalArtifactId, SandboxActivationAttemptId, SandboxCleanupEpisodeId,
-    SandboxId, SandboxRuntimeLabel, TransferScopeId,
-};
 use pplx_space_node_mgr_protocol::execution_fence::ExecutionFence;
+use pplx_space_sandbox_model::{
+    ExecutionGeneration, SandboxActivationAttemptId, SandboxCleanupEpisodeId, SandboxId,
+    SandboxRuntimeLabel,
+};
+use pplx_space_snapshot_model::{LocalArtifactId, TransferScopeId};
 use rusqlite::params;
 
 use crate::auto_lifecycle_delete_receipts::AutoLifecycleDeleteReceipt;
-use crate::db::guest_health_scan::StateLabelRead;
+use crate::db::guest_health_scan::StatusRead;
 use crate::db::inventory_read::InventoryReadError;
 use crate::db::local_artifact_leases::NamedArtifactPublication;
 use crate::db::route_activation_claims::OpenRouteActivationClaim;
@@ -69,7 +70,8 @@ pub enum Decoded<T> {
 
 impl<T> Decoded<T> {
     /// Whether a row exists, decodable or not.
-    pub fn is_present(&self) -> bool {
+    #[cfg(test)]
+    pub(crate) fn is_present(&self) -> bool {
         match self {
             Self::Absent => false,
             Self::Present(_) | Self::Undecodable(_) => true,
@@ -77,7 +79,8 @@ impl<T> Decoded<T> {
     }
 
     /// The record, failing on a row that does not decode.
-    pub fn into_strict(self) -> Result<Option<T>> {
+    #[cfg(test)]
+    pub(crate) fn into_strict(self) -> Result<Option<T>> {
         match self {
             Self::Absent => Ok(None),
             Self::Present(value) => Ok(Some(value)),
@@ -106,10 +109,10 @@ impl SandboxView<'_> {
         }
     }
 
-    /// The `state` label as stored, `None` without a row. The label is not
-    /// parsed, so a state this binary does not know is still returned.
-    pub fn current_state_label(&self) -> Result<Option<String>> {
-        crate::db::current_state_label(self.conn, self.id)
+    /// The status, or the stored text when it names none this binary knows;
+    /// `None` without a row.
+    pub fn current_status(&self) -> Result<Option<crate::db::ReadStatus>> {
+        crate::db::current_status_or_text(self.conn, self.id)
     }
 
     /// The route's execution generation, `None` without a row or without a
@@ -437,7 +440,7 @@ impl RouteClaimFacet<'_> {
 
     /// Whether this node rolled back the activation of `claim`, already
     /// matched as the open claim (see
-    /// [`crate::db::route_activation_claims::claim_rolled_back`]).
+    /// `crate::db::route_activation_claims::claim_rolled_back`).
     pub fn rolled_back(self, claim: &OpenRouteActivationClaim) -> Result<bool> {
         crate::db::route_activation_claims::claim_rolled_back(self.0.conn, self.0.id, claim)
     }
@@ -475,7 +478,21 @@ impl ArtifactsFacet<'_> {
         self,
         staged_artifact: LocalArtifactId,
     ) -> Result<Vec<LocalArtifactRow>> {
-        crate::db::other_local_artifacts_awaiting_backup(self.0.conn, self.0.id, staged_artifact)
+        crate::db::other_local_artifacts_awaiting_backup(
+            self.0.conn,
+            self.0.id,
+            Some(staged_artifact),
+        )
+    }
+
+    /// The artifacts other than `pin`, or all of them for `None`, without a
+    /// backup-completed stamp: what a suspended eviction, which deletes every
+    /// local artifact of the sandbox, must prove before it claims the row.
+    pub fn awaiting_backup_besides(
+        self,
+        pin: Option<LocalArtifactId>,
+    ) -> Result<Vec<LocalArtifactRow>> {
+        crate::db::other_local_artifacts_awaiting_backup(self.0.conn, self.0.id, pin)
     }
 }
 
@@ -486,10 +503,10 @@ pub struct SandboxViews<'c> {
 }
 
 impl<'c> SandboxViews<'c> {
-    /// Each sandbox's `state` label as stored, `None` without a row, through
-    /// one prepared statement. Only preparing it fails the whole read; each
-    /// id's read fails on its own.
-    pub fn state_labels(self) -> Result<Vec<(&'c String, StateLabelRead)>> {
-        crate::db::guest_health_scan::state_labels_for_ids(self.conn, self.ids)
+    /// Each sandbox's status, `None` without a row, through one prepared
+    /// statement. Only preparing it fails the whole read; each id's read fails
+    /// on its own.
+    pub fn statuses(self) -> Result<Vec<(&'c String, StatusRead)>> {
+        crate::db::guest_health_scan::statuses_for_ids(self.conn, self.ids)
     }
 }

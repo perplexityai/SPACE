@@ -36,12 +36,13 @@ use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::metrics::{
+    TooManyRequestsReason, UploadAdmissionScope, UploadRejectReason, UploadSurface,
+};
 use axum::body::Body;
 use axum::http::Version;
-use pplx_space_common_core::types::{OrgId, SandboxId};
-use pplx_space_metrics::data_plane::{
-    TooManyRequestsReason, UploadAdmissionScope, UploadRejectReason,
-};
+use pplx_space_accounts::OrgId;
+use pplx_space_sandbox_model::SandboxId;
 use rand::RngExt as _;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
@@ -314,7 +315,9 @@ impl UploadAdmission {
         if debt > admitted_debt {
             return Err(upload_over_rate(debt - admitted_debt));
         }
-        let permit = self.admit_permits(tenant, reserve_bytes, wait).await?;
+        let permit = self
+            .admit_permits(UploadSurface::Ecw, tenant, reserve_bytes, wait)
+            .await?;
         let ended = BodyEnd::default();
         let floor = self.min_body_rate.filter(|_| !shares_connection);
         let max_duration = self.http2_upload_max_duration.filter(|_| shares_connection);
@@ -366,6 +369,7 @@ impl UploadAdmission {
     /// `concurrency`, not `bytes`.
     async fn admit_permits(
         &self,
+        surface: UploadSurface,
         tenant: UploadTenant,
         reserve_bytes: u64,
         wait: Duration,
@@ -376,17 +380,17 @@ impl UploadAdmission {
             .sandboxes
             .admit(tenant.sandbox_id, deadline, reserve_bytes)
             .await
-            .map_err(|reason| upload_rejected(UploadAdmissionScope::Sandbox, reason))?;
+            .map_err(|reason| upload_rejected(surface, UploadAdmissionScope::Sandbox, reason))?;
         let org = self
             .orgs
             .admit(tenant.org_id, deadline, reserve_bytes)
             .await
-            .map_err(|reason| upload_rejected(UploadAdmissionScope::Org, reason))?;
+            .map_err(|reason| upload_rejected(surface, UploadAdmissionScope::Org, reason))?;
         let pod = self
             .pod
             .admit(deadline, reserve_bytes)
             .await
-            .map_err(|reason| upload_rejected(UploadAdmissionScope::Pod, reason))?;
+            .map_err(|reason| upload_rejected(surface, UploadAdmissionScope::Pod, reason))?;
         Ok(UploadPermit {
             pod,
             _org: org,
@@ -420,14 +424,31 @@ impl UploadAdmission {
     }
 
     /// Permits alone, without a governed body, for tests that hold a budget
-    /// or share. Production uploads go through [`Self::admit_upload`].
+    /// or share. Production uploads go through [`Self::admit_upload`], or
+    /// [`Self::admit_ungoverned`] for Native writes.
     #[cfg(test)]
     pub(crate) async fn admit(
         &self,
         tenant: UploadTenant,
         reserve_bytes: u64,
     ) -> Result<UploadPermit, EcwProxyError> {
-        self.admit_permits(tenant, reserve_bytes, self.wait).await
+        self.admit_permits(UploadSurface::Ecw, tenant, reserve_bytes, self.wait)
+            .await
+    }
+
+    /// Permits alone, for a Native write: none of this admission's body
+    /// limits govern its body. It waits up to the admission wait if `waits`,
+    /// whatever its protocol, or takes what is free at once; the caller
+    /// decides (see `native_files`'s admission).
+    pub(crate) async fn admit_ungoverned(
+        &self,
+        tenant: UploadTenant,
+        reserve_bytes: u64,
+        waits: bool,
+    ) -> Result<UploadPermit, EcwProxyError> {
+        let wait = if waits { self.wait } else { Duration::ZERO };
+        self.admit_permits(UploadSurface::Native, tenant, reserve_bytes, wait)
+            .await
     }
 
     #[cfg(test)]
@@ -554,9 +575,11 @@ fn transfer_rate_exceeded(debt: Duration) -> EcwProxyError {
     EcwProxyError::org_transfer_rate_exceeded(clears_in + jittered_retry_after())
 }
 
-/// An upload refused at admission over its org's transfer rate.
+/// An ECW upload refused at admission over its org's transfer rate; a
+/// Native write is not held to the rate.
 fn upload_over_rate(debt: Duration) -> EcwProxyError {
-    pplx_space_metrics::data_plane::upload_rejected(
+    crate::metrics::upload_rejected(
+        UploadSurface::Ecw,
         UploadAdmissionScope::Org,
         UploadRejectReason::TransferRate,
     );
@@ -572,8 +595,12 @@ fn upload_rate_error(debt: Duration) -> EcwProxyError {
 
 /// An upload refused for a budget's slots or bytes. Rate refusals go
 /// through [`upload_over_rate`], which knows the debt.
-fn upload_rejected(scope: UploadAdmissionScope, reason: UploadRejectReason) -> EcwProxyError {
-    pplx_space_metrics::data_plane::upload_rejected(scope, reason);
+fn upload_rejected(
+    surface: UploadSurface,
+    scope: UploadAdmissionScope,
+    reason: UploadRejectReason,
+) -> EcwProxyError {
+    crate::metrics::upload_rejected(surface, scope, reason);
     let error = EcwProxyError::too_many_uploads(jittered_retry_after());
     error.with_too_many_requests_reason(match (scope, reason) {
         (UploadAdmissionScope::Pod, UploadRejectReason::Concurrency) => {

@@ -1,4 +1,4 @@
-use pplx_space_common_core::types::LocalArtifactId;
+use pplx_space_snapshot_model::LocalArtifactId;
 use std::os::unix::fs::PermissionsExt;
 
 use super::cache_cleanup::is_sandbox_running;
@@ -10,14 +10,15 @@ use super::template_snapshot_support::{
     rollback_template_base_snapshot_state,
 };
 use super::validation::{canonical_batched_sandbox_ids, snapshot_type_from_proto};
+use super::write_gate::{ArtifactReadGuard, LockedWriter, Producer, Reader};
 use super::*;
-use pplx_space_common_core::inventory::InventoryBudget;
+use pplx_space_rpc_contracts::inventory::InventoryBudget;
 
 fn state_publication_metric_field(
     field: crate::db::SandboxStatePublicationMetadataField,
-) -> pplx_space_metrics::sandbox::publication::StatePublicationField {
+) -> pplx_space_sandbox_metrics::publication::StatePublicationField {
     use crate::db::SandboxStatePublicationMetadataField as DbField;
-    use pplx_space_metrics::sandbox::publication::StatePublicationField as MetricField;
+    use pplx_space_sandbox_metrics::publication::StatePublicationField as MetricField;
 
     match field {
         DbField::QuarantineReasonCode => MetricField::QuarantineReasonCode,
@@ -35,11 +36,11 @@ fn state_publication_metric_field(
 }
 
 fn state_publication_metadata_disposition(
-    state: SandboxState,
-) -> pplx_space_metrics::sandbox::publication::StatePublicationDisposition {
-    use pplx_space_metrics::sandbox::publication::StatePublicationDisposition;
+    state: SandboxStatus,
+) -> pplx_space_sandbox_metrics::publication::StatePublicationDisposition {
+    use pplx_space_sandbox_metrics::publication::StatePublicationDisposition;
 
-    if state == SandboxState::Quarantined {
+    if state.is_unowned(SandboxState::Quarantined) {
         StatePublicationDisposition::FallbackQuarantined
     } else {
         StatePublicationDisposition::OmitTransitionReceipt
@@ -47,10 +48,10 @@ fn state_publication_metadata_disposition(
 }
 
 use futures_util::{StreamExt, stream};
-use pplx_space_common_core::types::{ArtifactKind, ArtifactOrigin};
 use pplx_space_events::{
     SandboxEventDetails, SandboxEventSource, SandboxEventType, emit_sandbox_event,
 };
+use pplx_space_snapshot_model::{ArtifactKind, ArtifactOrigin};
 
 const STATE_INFO_CONCURRENCY: usize = 16;
 const MIB_BYTES: u64 = 1024 * 1024;
@@ -184,7 +185,7 @@ impl OperationSnapshotPlan {
 
 fn disk_operation_snapshot_response(
     local_artifact_id: LocalArtifactId,
-    snapshot_name: &pplx_space_common_core::types::SnapshotName,
+    snapshot_name: &pplx_space_snapshot_model::SnapshotName,
 ) -> crate::proto::CreateSnapshotResponse {
     crate::proto::CreateSnapshotResponse {
         snapshot_name: snapshot_name.to_string(),
@@ -201,8 +202,8 @@ fn disk_operation_snapshot_response(
 
 fn disk_operation_snapshot_name(
     request_id: Uuid,
-) -> Result<pplx_space_common_core::types::SnapshotName, Status> {
-    pplx_space_common_core::types::SnapshotName::parse(format!("d-operation-{request_id}"))
+) -> Result<pplx_space_snapshot_model::SnapshotName, Status> {
+    pplx_space_snapshot_model::SnapshotName::parse(format!("d-operation-{request_id}"))
         .map_err(|error| Status::internal(format!("invalid generated snapshot name: {error}")))
 }
 
@@ -223,11 +224,15 @@ impl DiskOperationSnapshotPaths {
     }
 }
 
+/// The operation snapshot's paths under `cache_root`, the node's sandbox
+/// cache.
 fn disk_operation_snapshot_paths(
+    cache_root: &str,
     sandbox_id: &str,
-    snapshot_name: &pplx_space_common_core::types::SnapshotName,
+    snapshot_name: &pplx_space_snapshot_model::SnapshotName,
 ) -> DiskOperationSnapshotPaths {
-    let capture = pplx_space_common_core::host::linux::paths::sandbox_snapshot_dir(
+    let capture = pplx_space_host_layout::paths::sandbox_snapshot_dir_in(
+        cache_root,
         sandbox_id,
         snapshot_name.as_str(),
     );
@@ -240,7 +245,7 @@ fn disk_operation_snapshot_paths(
 fn disk_operation_snapshot_artifact_id(
     sandbox_id: &str,
     request_id: Uuid,
-    execution_generation: pplx_space_common_core::types::ExecutionGeneration,
+    execution_generation: pplx_space_sandbox_model::ExecutionGeneration,
     source_state: SandboxState,
 ) -> LocalArtifactId {
     let identity = format!(
@@ -257,7 +262,7 @@ fn disk_operation_snapshot_artifact_id(
 fn emit_disk_operation_snapshot_published(
     sandbox_id: &str,
     local_artifact_id: LocalArtifactId,
-    snapshot_name: &pplx_space_common_core::types::SnapshotName,
+    snapshot_name: &pplx_space_snapshot_model::SnapshotName,
 ) {
     emit_sandbox_event(
         sandbox_id,
@@ -265,7 +270,7 @@ fn emit_disk_operation_snapshot_published(
         SandboxEventSource::SbxManager,
         SandboxEventDetails::default()
             .local_artifact_id(local_artifact_id.to_string())
-            .artifact_kind(pplx_space_common_core::types::ArtifactKind::Disk.as_str())
+            .artifact_kind(pplx_space_snapshot_model::ArtifactKind::Disk.as_str())
             .artifact_origin("snapshot")
             .snapshot_id(snapshot_name.to_string()),
     );
@@ -275,13 +280,13 @@ fn disk_operation_snapshot_artifact_matches(
     artifact: &crate::db::LocalArtifactRow,
     expected_local_artifact_id: LocalArtifactId,
     sandbox_id: &str,
-    snapshot_name: &pplx_space_common_core::types::SnapshotName,
+    snapshot_name: &pplx_space_snapshot_model::SnapshotName,
     paths: &DiskOperationSnapshotPaths,
 ) -> bool {
     artifact.local_artifact_id == expected_local_artifact_id
         && artifact.sandbox_id == sandbox_id
-        && artifact.artifact_kind == pplx_space_common_core::types::ArtifactKind::Disk
-        && artifact.artifact_origin == pplx_space_common_core::types::ArtifactOrigin::Snapshot
+        && artifact.artifact_kind == pplx_space_snapshot_model::ArtifactKind::Disk
+        && artifact.artifact_origin == pplx_space_snapshot_model::ArtifactOrigin::Snapshot
         && artifact.snapshot_name.as_ref() == Some(snapshot_name)
         && paths.contains(&artifact.local_path)
 }
@@ -358,7 +363,7 @@ fn operation_snapshot_post_create_disposition(
 async fn remove_created_disk_operation_snapshot(
     node_client: &mut pplx_space_node_mgr_client::NodeManagerGrpcClient,
     sandbox_id: &str,
-    snapshot_name: &pplx_space_common_core::types::SnapshotName,
+    snapshot_name: &pplx_space_snapshot_model::SnapshotName,
     failure: &Status,
 ) -> Result<(), Status> {
     match node_client
@@ -384,7 +389,7 @@ async fn remove_created_disk_operation_snapshot(
 async fn remove_disk_operation_snapshot_attempt(
     node_client: &mut pplx_space_node_mgr_client::NodeManagerGrpcClient,
     sandbox_id: &str,
-    snapshot_name: &pplx_space_common_core::types::SnapshotName,
+    snapshot_name: &pplx_space_snapshot_model::SnapshotName,
     paths: &DiskOperationSnapshotPaths,
     failure: &Status,
 ) -> Result<(), Status> {
@@ -450,21 +455,24 @@ fn operation_snapshot_next_step(
 
 fn live_sandbox_namespace(
     pid_alive: bool,
-    runtime_label: &pplx_space_common_core::types::SandboxRuntimeLabel,
+    runtime_label: &pplx_space_sandbox_model::SandboxRuntimeLabel,
 ) -> Option<String> {
     pid_alive.then(|| format!("sns-{runtime_label}"))
 }
 
 fn sandbox_status_from_runtime_observation(
-    state: SandboxState,
+    state: SandboxStatus,
     pid_alive: bool,
     vm_state: Option<VmState>,
-) -> SandboxState {
+) -> SandboxStatus {
     if pid_alive
-        && matches!(state, SandboxState::Started | SandboxState::Paused)
+        && matches!(
+            state.unowned(),
+            Some(SandboxState::Started | SandboxState::Paused)
+        )
         && vm_state == Some(VmState::Paused)
     {
-        SandboxState::Paused
+        SandboxState::Paused.into()
     } else {
         state
     }
@@ -497,17 +505,14 @@ fn apply_route_identity_provenance_to_state(
         provenance.current_substrate_kind,
         provenance.retained_substrate_kind,
     ];
-    let substrate_kind = if observed_substrates.contains(&Some(
-        pplx_space_common_core::types::NodeManagedBy::Kubernetes,
-    )) {
-        crate::proto::SandboxSubstrateKind::Kubernetes
-    } else if observed_substrates
-        .contains(&Some(pplx_space_common_core::types::NodeManagedBy::Space))
-    {
-        crate::proto::SandboxSubstrateKind::Direct
-    } else {
-        crate::proto::SandboxSubstrateKind::Unspecified
-    };
+    let substrate_kind =
+        if observed_substrates.contains(&Some(pplx_space_node_model::NodeManagedBy::Kubernetes)) {
+            crate::proto::SandboxSubstrateKind::Kubernetes
+        } else if observed_substrates.contains(&Some(pplx_space_node_model::NodeManagedBy::Space)) {
+            crate::proto::SandboxSubstrateKind::Direct
+        } else {
+            crate::proto::SandboxSubstrateKind::Unspecified
+        };
     sandbox.route_provenance_substrate_kind = substrate_kind as i32;
 
     let generation = [
@@ -548,12 +553,12 @@ impl SandboxManagerService {
             return Err(Status::invalid_argument("sandbox_ids is required"));
         }
 
-        use pplx_space_common_core::inventory::{MAX_ITEMS, MAX_RAW_BYTES};
+        use pplx_space_rpc_contracts::inventory::{MAX_ITEMS, MAX_RAW_BYTES};
         // Release SQLite between batches without resetting the RPC's budgets.
         let mut raw_budget = InventoryBudget::new(MAX_ITEMS, MAX_RAW_BYTES);
         let mut metadata_budget = InventoryBudget::new(MAX_ITEMS, MAX_RAW_BYTES);
         let mut response = StateResponse::default();
-        for batch in sandbox_ids.chunks(pplx_space_common_core::inventory::READ_BATCH_ITEMS) {
+        for batch in sandbox_ids.chunks(pplx_space_rpc_contracts::inventory::READ_BATCH_ITEMS) {
             let (batch, remaining_raw, remaining_metadata) = self
                 .state_batch(batch.to_vec(), raw_budget, metadata_budget)
                 .await?;
@@ -611,6 +616,9 @@ impl SandboxManagerService {
                         StatePageError::PinnedArtifactCreatedAt(error) => Status::internal(
                             format!("load pinned artifact capture times: {error}"),
                         ),
+                        StatePageError::RuntimeUpgrades(error) => {
+                            Status::internal(format!("load runtime upgrade fences: {error}"))
+                        }
                         StatePageError::RecoveryObservations(error) => {
                             tracing::warn!(%error, "failed to load quarantine recovery observations");
                             Status::internal(format!("load quarantine recovery observations: {error}"))
@@ -646,18 +654,19 @@ impl SandboxManagerService {
                             if let Some(observation) = decoded.recovery_observation {
                                 recovery_observations.insert(id, observation);
                             }
-                            rows.push(decoded.row);
+                            rows.push((decoded.row, decoded.published_execution));
                         }
-                        StatePageRow::StateOnly(crate::db::read::StateOnlyRow {
-                            sandbox_id,
-                            lifecycle,
-                            error,
-                            route_provenance,
-                        }) => {
-                            let disposition = pplx_space_metrics::sandbox::publication::StatePublicationDisposition::StateOnly;
-                            pplx_space_metrics::sandbox::publication::degraded(
-                                pplx_space_metrics::sandbox::publication::StatePublicationComponent::Worker,
-                                pplx_space_metrics::sandbox::publication::StatePublicationField::CoreRow,
+                        StatePageRow::StateOnly(row) => {
+                            let crate::db::read::StateOnlyRow {
+                                sandbox_id,
+                                lifecycle,
+                                error,
+                                route_provenance,
+                            } = *row;
+                            let disposition = pplx_space_sandbox_metrics::publication::StatePublicationDisposition::StateOnly;
+                            pplx_space_sandbox_metrics::publication::degraded(
+                                pplx_space_sandbox_metrics::publication::StatePublicationComponent::Worker,
+                                pplx_space_sandbox_metrics::publication::StatePublicationField::CoreRow,
                                 disposition,
                             );
                             tracing::warn!(
@@ -678,10 +687,27 @@ impl SandboxManagerService {
                                 }
                                 None => crate::db::ActivationRouteProvenance::default(),
                             };
+                            // A status this binary can't decode publishes an
+                            // unspecified lifecycle and only the recorded
+                            // completion; the degraded flag marks it unknown.
+                            let status = SandboxStatus::from_columns(
+                                &lifecycle.lifecycle,
+                                lifecycle.cleanup_state.as_deref(),
+                            );
                             let mut sandbox = SandboxInfo {
-                                lifecycle: Some(crate::proto::SandboxLifecycleState::from_label(&lifecycle.state).unwrap_or(crate::proto::SandboxLifecycleState::Unspecified) as i32),
+                                lifecycle: Some(status.map_or(
+                                    crate::proto::SandboxLifecycleState::Unspecified,
+                                    |status| status.lifecycle().into(),
+                                ) as i32),
                                 sandbox_id,
                                 state_changed_at: sqlite_timestamp(&lifecycle.state_changed_at),
+                                cleanup: cleanup_observation(
+                                    status.map_or(
+                                        crate::proto::SandboxCleanupState::Unspecified,
+                                        cleanup_owner,
+                                    ),
+                                    lifecycle.cleanup_completion,
+                                ),
                                 state_degraded: true,
                                 ..SandboxInfo::default()
                             };
@@ -708,9 +734,10 @@ impl SandboxManagerService {
         })
         .await?;
         let mut route_identity_provenance = route_identity_provenance;
-        let sandbox_results = stream::iter(rows.into_iter().map(|sandbox| {
+        let sandbox_results = stream::iter(rows.into_iter().map(|row| {
+            let (sandbox, published_execution) = row;
             let sandbox_id = sandbox.id.clone();
-            let status = sandbox.state.to_string();
+            let status = (sandbox.state, sandbox.cleanup_completion);
             let metadata = publication_metadata.remove(&sandbox.id);
             let state_changed_at = state_changed_at.remove(&sandbox.id);
             let pinned_artifact_created_at = pinned_artifact_created_at.remove(&sandbox.id);
@@ -732,6 +759,7 @@ impl SandboxManagerService {
                 sandbox_id,
                 status,
                 sandbox,
+                published_execution,
                 metadata,
                 state_changed_at,
                 pinned_artifact_created_at,
@@ -745,6 +773,7 @@ impl SandboxManagerService {
                 sandbox_id,
                 status,
                 sandbox,
+                published_execution,
                 metadata,
                 state_changed_at,
                 pinned_artifact_created_at,
@@ -764,7 +793,14 @@ impl SandboxManagerService {
                         pinned_artifact_created_at,
                         recovery_observation,
                     )
-                    .await,
+                    .await
+                    // The State page names the execution to publish, which
+                    // differs from the saved one while an upgrade fences the
+                    // sandbox.
+                    .map(|mut info| {
+                        info.execution = published_execution.as_ref().map(Into::into);
+                        info
+                    }),
                 )
             },
         )
@@ -785,19 +821,21 @@ impl SandboxManagerService {
                     sandboxes.push(sandbox);
                 }
                 Err(error) => {
-                    let disposition = pplx_space_metrics::sandbox::publication::StatePublicationDisposition::StateOnly;
-                    pplx_space_metrics::sandbox::publication::degraded(
-                        pplx_space_metrics::sandbox::publication::StatePublicationComponent::Worker,
-                        pplx_space_metrics::sandbox::publication::StatePublicationField::CoreRow,
+                    let disposition = pplx_space_sandbox_metrics::publication::StatePublicationDisposition::StateOnly;
+                    pplx_space_sandbox_metrics::publication::degraded(
+                        pplx_space_sandbox_metrics::publication::StatePublicationComponent::Worker,
+                        pplx_space_sandbox_metrics::publication::StatePublicationField::CoreRow,
                         disposition,
                     );
                     tracing::warn!(%sandbox_id, %error, %disposition, "publishing lifecycle without unpublishable sandbox fields");
+                    // The row was read; only fields published from it failed,
+                    // so its status and recorded completion are still known.
+                    let (status, completion) = status;
                     let mut sandbox = SandboxInfo {
-                        lifecycle: Some(
-                            crate::proto::SandboxLifecycleState::from_label(&status)
-                                .unwrap_or(crate::proto::SandboxLifecycleState::Unspecified)
-                                as i32,
-                        ),
+                        lifecycle: Some(crate::proto::SandboxLifecycleState::from(
+                            status.lifecycle(),
+                        ) as i32),
+                        cleanup: cleanup_observation(cleanup_owner(status), completion),
                         sandbox_id,
                         state_degraded: true,
                         ..SandboxInfo::default()
@@ -859,7 +897,7 @@ impl SandboxManagerService {
         let pid = if pid_alive { sandbox.pid } else { None };
         let health = self.watchdog.get_health(id).await;
         let observed_state = if pid_alive {
-            if sandbox.state.is_transient() || sandbox.state == SandboxState::Quarantined {
+            if sandbox.state.is_transient() || sandbox.state.is_unowned(SandboxState::Quarantined) {
                 sandbox_status_from_runtime_observation(sandbox.state, pid_alive, None)
             } else {
                 sandbox_status_from_runtime_observation(
@@ -939,9 +977,9 @@ impl SandboxManagerService {
             Some(Ok(metadata)) => (Some(metadata), true),
             Some(Err(error)) => {
                 let disposition = state_publication_metadata_disposition(sandbox.state);
-                pplx_space_metrics::sandbox::publication::degraded(
-                    pplx_space_metrics::sandbox::publication::StatePublicationComponent::Worker,
-                    pplx_space_metrics::sandbox::publication::StatePublicationField::CoreRow,
+                pplx_space_sandbox_metrics::publication::degraded(
+                    pplx_space_sandbox_metrics::publication::StatePublicationComponent::Worker,
+                    pplx_space_sandbox_metrics::publication::StatePublicationField::CoreRow,
                     disposition,
                 );
                 tracing::warn!(
@@ -960,8 +998,8 @@ impl SandboxManagerService {
             .unwrap_or_else(|error| {
                 let field = state_publication_metric_field(error.field());
                 let disposition = state_publication_metadata_disposition(sandbox.state);
-                pplx_space_metrics::sandbox::publication::degraded(
-                    pplx_space_metrics::sandbox::publication::StatePublicationComponent::Worker,
+                pplx_space_sandbox_metrics::publication::degraded(
+                    pplx_space_sandbox_metrics::publication::StatePublicationComponent::Worker,
                     field,
                     disposition,
                 );
@@ -974,11 +1012,11 @@ impl SandboxManagerService {
                 );
                 None
             });
-        if sandbox.state == SandboxState::Quarantined && !metadata_was_present {
-            let disposition = pplx_space_metrics::sandbox::publication::StatePublicationDisposition::FallbackQuarantined;
-            pplx_space_metrics::sandbox::publication::degraded(
-                pplx_space_metrics::sandbox::publication::StatePublicationComponent::Worker,
-                pplx_space_metrics::sandbox::publication::StatePublicationField::QuarantineReasonCode,
+        if sandbox.state.is_unowned(SandboxState::Quarantined) && !metadata_was_present {
+            let disposition = pplx_space_sandbox_metrics::publication::StatePublicationDisposition::FallbackQuarantined;
+            pplx_space_sandbox_metrics::publication::degraded(
+                pplx_space_sandbox_metrics::publication::StatePublicationComponent::Worker,
+                pplx_space_sandbox_metrics::publication::StatePublicationField::QuarantineReasonCode,
                 disposition,
             );
             tracing::warn!(
@@ -1005,7 +1043,7 @@ impl SandboxManagerService {
             Some(crate::db::SandboxStatePublicationMetadata::Quarantined { reason_code }) => {
                 (Some(reason_code.as_str().to_owned()), None)
             }
-            None if sandbox.state == SandboxState::Quarantined => (
+            None if sandbox.state.is_unowned(SandboxState::Quarantined) => (
                 Some(SandboxQuarantineReasonCode::NodePublishedQuarantined.to_string()),
                 None,
             ),
@@ -1018,10 +1056,10 @@ impl SandboxManagerService {
                 match observation {
                     Ok(observation) => Some(observation),
                     Err(error) => {
-                        let disposition = pplx_space_metrics::sandbox::publication::StatePublicationDisposition::OmitQuarantineRecoveryObservation;
-                        pplx_space_metrics::sandbox::publication::degraded(
-                                pplx_space_metrics::sandbox::publication::StatePublicationComponent::Worker,
-                                pplx_space_metrics::sandbox::publication::StatePublicationField::QuarantineRecoveryObservation,
+                        let disposition = pplx_space_sandbox_metrics::publication::StatePublicationDisposition::OmitQuarantineRecoveryObservation;
+                        pplx_space_sandbox_metrics::publication::degraded(
+                                pplx_space_sandbox_metrics::publication::StatePublicationComponent::Worker,
+                                pplx_space_sandbox_metrics::publication::StatePublicationField::QuarantineRecoveryObservation,
                                 disposition,
                             );
                         tracing::warn!(
@@ -1041,7 +1079,9 @@ impl SandboxManagerService {
         Ok(SandboxInfo {
             sandbox_id: sandbox.id.clone(),
             template: Some(sandbox.template.clone()),
-            lifecycle: Some(crate::proto::SandboxLifecycleState::from(observed_state) as i32),
+            lifecycle: Some(
+                crate::proto::SandboxLifecycleState::from(observed_state.lifecycle()) as i32,
+            ),
             pid,
             namespace: live_sandbox_namespace(pid_alive, &sandbox.uuid8),
             uid: sandbox.uid,
@@ -1082,26 +1122,26 @@ impl SandboxManagerService {
             }),
             current_local_artifact_kind: sandbox.current_local_artifact_kind.map(
                 |kind| match kind {
-                    pplx_space_common_core::types::ArtifactKind::Disk => {
+                    pplx_space_snapshot_model::ArtifactKind::Disk => {
                         crate::proto::ArtifactKind::Disk as i32
                     }
-                    pplx_space_common_core::types::ArtifactKind::Full => {
+                    pplx_space_snapshot_model::ArtifactKind::Full => {
                         crate::proto::ArtifactKind::Full as i32
                     }
                 },
             ),
             current_local_artifact_origin: sandbox.current_local_artifact_origin.map(|origin| {
                 match origin {
-                    pplx_space_common_core::types::ArtifactOrigin::Stop => {
+                    pplx_space_snapshot_model::ArtifactOrigin::Stop => {
                         crate::proto::ArtifactOrigin::Stop as i32
                     }
-                    pplx_space_common_core::types::ArtifactOrigin::Suspend => {
+                    pplx_space_snapshot_model::ArtifactOrigin::Suspend => {
                         crate::proto::ArtifactOrigin::Suspend as i32
                     }
-                    pplx_space_common_core::types::ArtifactOrigin::Snapshot => {
+                    pplx_space_snapshot_model::ArtifactOrigin::Snapshot => {
                         crate::proto::ArtifactOrigin::Snapshot as i32
                     }
-                    pplx_space_common_core::types::ArtifactOrigin::Fork => {
+                    pplx_space_snapshot_model::ArtifactOrigin::Fork => {
                         crate::proto::ArtifactOrigin::Fork as i32
                     }
                 }
@@ -1124,11 +1164,20 @@ impl SandboxManagerService {
                 .pod_uid
                 .as_ref()
                 .map(ToString::to_string),
+            external_address: (!sandbox.state.lifecycle().completes_wait())
+                .then(|| id.parse::<SandboxId>().ok())
+                .flatten()
+                .and_then(|sandbox_id| {
+                    self.external_addresses
+                        .get(&sandbox_id, &sandbox.space_api_route_identity)
+                })
+                .map(|address| address.to_string()),
             activation_attempt_id: sandbox
                 .space_api_route_identity
                 .activation_attempt_id
                 .map(|attempt| attempt.to_string()),
             state_changed_at: state_changed_at.as_deref().and_then(sqlite_timestamp),
+            cleanup: cleanup_observation(cleanup_owner(sandbox.state), sandbox.cleanup_completion),
             state_degraded: false,
             health_status,
             health_observed_at,
@@ -1157,8 +1206,8 @@ impl SandboxManagerService {
         self.authorize_peer(&request, "CreateSnapshot", ALLOW_SANDBOX_OPERATOR)?;
         let req = request.into_inner();
         let artifact_kind = match snapshot_type_from_proto(req.r#type)? {
-            crate::proto::SnapshotType::Disk => pplx_space_common_core::types::ArtifactKind::Disk,
-            _ => pplx_space_common_core::types::ArtifactKind::Full,
+            crate::proto::SnapshotType::Disk => pplx_space_snapshot_model::ArtifactKind::Disk,
+            _ => pplx_space_snapshot_model::ArtifactKind::Full,
         };
         if let Some(crate::proto::create_snapshot_source::Source::DurableArtifact(source)) = req
             .source
@@ -1171,9 +1220,9 @@ impl SandboxManagerService {
         }
 
         let sandbox = self.lookup_sandbox(&req.sandbox_id)?;
-        let (_wake_guard, _artifact_guard) = self
-            .auto_lifecycle
-            .artifact_publication_locks(&sandbox.id, artifact_kind)
+        let (_wake_guard, locked) = self
+            .write_gate
+            .lock_publication_for_read(&sandbox.id, artifact_kind, Reader::BeforeAdmission)
             .await;
         let sandbox = self.lookup_sandbox(&sandbox.id)?;
         self.ensure_memory_state_supported(&sandbox, "create snapshot")?;
@@ -1183,14 +1232,15 @@ impl SandboxManagerService {
 
         if req.creation_identity.is_some() || req.source.is_some() {
             return self
-                .create_operation_snapshot(&req, &sandbox, artifact_kind)
+                .create_operation_snapshot(&req, &sandbox, artifact_kind, locked)
                 .await;
         }
+        let _artifact_guard = locked.admit(LockedWriter::Producer(Producer::Snapshot))?;
 
         // Determine snapshot type (default to full for backward compat)
         let snap_type = match artifact_kind {
-            pplx_space_common_core::types::ArtifactKind::Disk => "disk",
-            pplx_space_common_core::types::ArtifactKind::Full => "full",
+            pplx_space_snapshot_model::ArtifactKind::Disk => "disk",
+            pplx_space_snapshot_model::ArtifactKind::Full => "full",
         };
 
         // For full snapshots, validate state transition
@@ -1202,7 +1252,7 @@ impl SandboxManagerService {
                 .map_err(Status::from)?;
         }
 
-        // Generate snapshot name with f-/d- prefix (required by list/rollback/export).
+        // Generate snapshot name with f-/d- prefix (required by list/rollback).
         // Labels are NOT embedded in the name — they go in the sidecar JSON only.
         // This preserves the {prefix}-{tier}-{timestamp} format that node-manager parses.
         let type_prefix = if snap_type == "full" { "f" } else { "d" };
@@ -1210,7 +1260,7 @@ impl SandboxManagerService {
         let snapshot_name = format!("{type_prefix}-manual-{now}");
         validate_snapshot_name(&snapshot_name)?;
         let typed_snapshot_name =
-            pplx_space_common_core::types::SnapshotName::parse(snapshot_name.clone()).map_err(
+            pplx_space_snapshot_model::SnapshotName::parse(snapshot_name.clone()).map_err(
                 |error| Status::internal(format!("generated snapshot name is invalid: {error}")),
             )?;
         let local_artifact_id = LocalArtifactId::new();
@@ -1222,6 +1272,7 @@ impl SandboxManagerService {
                 auto_lifecycle: self.auto_lifecycle.clone(),
                 health_lifecycle: self.watchdog.lifecycle_epochs(),
                 node_manager: self.node_manager.clone(),
+                write_gate: self.write_gate.clone(),
             };
 
             let completion = crate::snapshot_scheduler::do_checkpoint(&ctx, id, &snapshot_name)
@@ -1259,10 +1310,7 @@ impl SandboxManagerService {
         // Write label to sidecar JSON if provided (full snapshots only — disk snapshots
         // are read-only btrfs subvolumes, sidecar writes would fail silently)
         if !label.is_empty() && snap_type == "full" {
-            let snap_dir = pplx_space_common_core::host::linux::paths::sandbox_snapshot_dir(
-                id,
-                &snapshot_name,
-            );
+            let snap_dir = pplx_space_host_layout::paths::sandbox_snapshot_dir(id, &snapshot_name);
             let sidecar_path = format!("{snap_dir}/snapshot.json");
             // Read existing sidecar (written by do_checkpoint for full snapshots)
             let mut meta: serde_json::Value = std::fs::read_to_string(&sidecar_path)
@@ -1278,15 +1326,14 @@ impl SandboxManagerService {
             );
         }
 
-        // Return the snapshot name as the ID — this is what delete/rollback/export use
+        // Return the snapshot name as the ID — this is what delete/rollback use
         // Return the actual type created (not the request type, which may be UNSPECIFIED)
         let actual_type = if snap_type == "full" {
             crate::proto::SnapshotType::Full
         } else {
             crate::proto::SnapshotType::Disk
         };
-        let local_path =
-            pplx_space_common_core::host::linux::paths::sandbox_snapshot_dir(id, &snapshot_name);
+        let local_path = pplx_space_host_layout::paths::sandbox_snapshot_dir(id, &snapshot_name);
         let publish_result = {
             let db = self.db_conn()?;
             crate::db::publish_named_local_artifact(
@@ -1351,8 +1398,7 @@ impl SandboxManagerService {
             r#type: actual_type.into(),
             published_artifact: Some(crate::proto::PublishedArtifact {
                 local_artifact_id: local_artifact_id.to_string(),
-                artifact_kind: if artifact_kind == pplx_space_common_core::types::ArtifactKind::Full
-                {
+                artifact_kind: if artifact_kind == pplx_space_snapshot_model::ArtifactKind::Full {
                     crate::proto::ArtifactKind::Full as i32
                 } else {
                     crate::proto::ArtifactKind::Disk as i32
@@ -1364,13 +1410,19 @@ impl SandboxManagerService {
         }))
     }
 
+    /// An operation snapshot of `initial_sandbox`, read under `locked`, its
+    /// artifact lock. A retry of one that already completed is answered with
+    /// its earlier result before the gate admits anything, so a node sealed
+    /// since still answers it; a new one is admitted as a producer under
+    /// the same lock.
     async fn create_operation_snapshot(
         &self,
         req: &crate::proto::CreateSnapshotRequest,
         initial_sandbox: &crate::db::SandboxRow,
-        artifact_kind: pplx_space_common_core::types::ArtifactKind,
+        artifact_kind: pplx_space_snapshot_model::ArtifactKind,
+        locked: ArtifactReadGuard,
     ) -> Result<Response<crate::proto::CreateSnapshotResponse>, Status> {
-        if artifact_kind != pplx_space_common_core::types::ArtifactKind::Disk {
+        if artifact_kind != pplx_space_snapshot_model::ArtifactKind::Disk {
             return Err(Status::unimplemented(
                 "operation-safe full snapshots are reserved for rich runtime capture",
             ));
@@ -1381,12 +1433,11 @@ impl SandboxManagerService {
         let precondition = current_snapshot_precondition(req)?;
         let request_id = Uuid::parse_str(&identity.request_id)
             .map_err(|error| Status::invalid_argument(format!("invalid request_id: {error}")))?;
-        let expected_generation = pplx_space_common_core::types::ExecutionGeneration::new(
-            precondition.execution_generation,
-        )
-        .map_err(|error| {
-            Status::invalid_argument(format!("invalid execution_generation: {error}"))
-        })?;
+        let expected_generation =
+            pplx_space_sandbox_model::ExecutionGeneration::new(precondition.execution_generation)
+                .map_err(|error| {
+                Status::invalid_argument(format!("invalid execution_generation: {error}"))
+            })?;
         let expected_state =
             match crate::proto::SnapshotSourceLifecycle::try_from(precondition.lifecycle) {
                 Ok(crate::proto::SnapshotSourceLifecycle::Started) => SandboxState::Started,
@@ -1405,7 +1456,11 @@ impl SandboxManagerService {
             expected_generation,
             expected_state,
         );
-        let paths = disk_operation_snapshot_paths(&sandbox_id, &snapshot_name);
+        let paths = disk_operation_snapshot_paths(
+            &self.cache_root().to_string_lossy(),
+            &sandbox_id,
+            &snapshot_name,
+        );
 
         let existing = {
             let db = self
@@ -1444,7 +1499,7 @@ impl SandboxManagerService {
                 &db,
                 &sandbox_id,
                 local_artifact_id,
-                pplx_space_common_core::types::ArtifactKind::Disk,
+                pplx_space_snapshot_model::ArtifactKind::Disk,
                 &snapshot_name,
                 local_path,
             )
@@ -1475,6 +1530,7 @@ impl SandboxManagerService {
             }
             OperationSnapshotNextStep::RemoveUnboundSnapshot => true,
         };
+        let _artifact_guard = locked.admit(LockedWriter::Producer(Producer::OperationSnapshot))?;
 
         let validate_source = || -> Result<OperationSnapshotPlan, Status> {
             let sandbox = self.lookup_sandbox(&sandbox_id)?;
@@ -1486,18 +1542,22 @@ impl SandboxManagerService {
                     "source execution generation changed before snapshot creation",
                 ));
             }
-            if sandbox.state != expected_state {
+            if !sandbox.state.is_unowned(expected_state) {
                 return Err(Status::aborted(format!(
                     "source lifecycle changed from {expected_state} to {} before snapshot creation",
                     sandbox.state
                 )));
             }
-            OperationSnapshotPlan::from_state(sandbox.state).ok_or_else(|| {
-                Status::failed_precondition(format!(
-                    "source lifecycle {} does not support operation snapshots",
-                    sandbox.state
-                ))
-            })
+            sandbox
+                .state
+                .unowned()
+                .and_then(OperationSnapshotPlan::from_state)
+                .ok_or_else(|| {
+                    Status::failed_precondition(format!(
+                        "source lifecycle {} does not support operation snapshots",
+                        sandbox.state
+                    ))
+                })
         };
         let plan = validate_source()?;
 
@@ -1629,13 +1689,10 @@ impl SandboxManagerService {
                 crate::transfer_directory::prepare(&artifact_dir).map_err(|error| {
                     Status::internal(format!("prepare encrypted disk artifact: {error}"))
                 })?;
-                pplx_space_common_io::reflink::reflink_file(
-                    &capture,
-                    &artifact_dir.join("cow.luks"),
-                )
-                .map_err(|error| {
-                    Status::internal(format!("copy encrypted disk artifact: {error}"))
-                })?;
+                pplx_space_reflink::reflink_file(&capture, &artifact_dir.join("cow.luks"))
+                    .map_err(|error| {
+                        Status::internal(format!("copy encrypted disk artifact: {error}"))
+                    })?;
                 let cow = artifact_dir.join("cow.luks");
                 std::fs::set_permissions(&cow, std::fs::Permissions::from_mode(0o660))
                     .map_err(|error| Status::internal(error.to_string()))?;
@@ -1661,6 +1718,15 @@ impl SandboxManagerService {
                     &sandbox_id,
                     &initial_sandbox.template,
                     content_hash,
+                    // The parent's partition follows the sandbox's binding, as
+                    // the snapshot sidecar records it, else as the row does;
+                    // node-manager falls back to the legacy build when the
+                    // sandbox descends from it.
+                    super::tail_support::codec_environment(
+                        &sandbox_id,
+                        super::tail_support::sandbox_snapshot_execution_metadata(initial_sandbox),
+                        initial_sandbox.execution_metadata.as_ref(),
+                    ),
                     snapshot_name.as_str(),
                     &paths.artifact,
                     &self.node_manager,
@@ -1858,7 +1924,7 @@ impl SandboxManagerService {
         let wake_lock = self.auto_lifecycle.wake_lock(&sandbox_id);
         let _guard = wake_lock.lock().await;
 
-        let (sandbox, content_hash) = {
+        let (sandbox, content_hash, partition) = {
             let db = self.db_conn()?;
             let sandbox = crate::db::read::sandbox(&db, &sandbox_id)
                 .map_err(|e| Status::internal(format!("db error: {e}")))?
@@ -1868,10 +1934,10 @@ impl SandboxManagerService {
                     "template base snapshots require a template-owned sandbox",
                 ));
             }
-            if sandbox.state != SandboxState::Paused {
+            if !sandbox.state.is_unowned(SandboxState::Paused) {
                 return Err(Status::failed_precondition(format!(
                     "template base snapshot requires paused sandbox, got {}",
-                    sandbox.state.as_str()
+                    sandbox.state
                 )));
             }
             self.ensure_memory_state_supported(&sandbox, "create template base snapshot")?;
@@ -1880,12 +1946,17 @@ impl SandboxManagerService {
             })?;
             validate_path_component("template", &sandbox.template)?;
             validate_path_component("content_hash", &content_hash)?;
+            // Before checkpointing: a refused partition costs no capture.
+            let partition = super::validation::template_snapshot_partition(
+                req.cache_partition.as_deref(),
+                sandbox.execution_metadata.as_ref(),
+            )?;
             sandbox
                 .state
                 .transition(SandboxState::Checkpointing)
                 .map_err(Status::from)?;
             begin_template_base_snapshot_state(&db, &sandbox.id)?;
-            (sandbox, content_hash)
+            (sandbox, content_hash, partition)
         };
 
         let staging_dir = format!(
@@ -1966,9 +2037,10 @@ impl SandboxManagerService {
 
             let snapshot_memory_mib =
                 snapshot_file_memory_mib(&staging_dir_path.join("snapshot.base"))?;
-            let snapshot_dir = pplx_space_common_core::host::linux::paths::template_snapshot_dir(
+            let snapshot_dir = super::validation::template_base_snapshot_dir(
                 &sandbox.template,
                 &content_hash,
+                partition,
                 req.vcpu,
                 snapshot_memory_mib,
             );
@@ -2045,6 +2117,45 @@ fn durable_copy_destination_origin(value: i32) -> Result<ArtifactOrigin, Status>
             "durable artifact copies cannot publish snapshot origin without a snapshot name",
         )),
         _ => Err(Status::invalid_argument("destination_origin must be FORK")),
+    }
+}
+
+/// A row's published cleanup: what its recorded cleanup does when it
+/// finishes, and whether a cleanup owns the row. The shim's legacy teardown
+/// reads the completion to tell a row whose cleanup keeps the sandbox, such as
+/// a failed stop, start or suspend, from a failed delete. An armed activation
+/// has a completion and no owning cleanup; an intent-less cleanup row has an
+/// owning cleanup and no completion. Absent only when neither is recorded.
+pub(super) fn cleanup_observation(
+    state: crate::proto::SandboxCleanupState,
+    completion: Option<crate::db::CleanupCompletion>,
+) -> Option<crate::proto::SandboxCleanup> {
+    use crate::db::CleanupCompletion;
+    use crate::proto::{SandboxCleanupCompletion as Completion, SandboxCleanupState as State};
+    if completion.is_none() && state == State::Unspecified {
+        return None;
+    }
+    let completion = match completion {
+        None => Completion::Unspecified,
+        Some(CleanupCompletion::MarkCreated) => Completion::MarkCreated,
+        Some(CleanupCompletion::MarkStopped) => Completion::MarkStopped,
+        Some(CleanupCompletion::MarkSuspended) => Completion::MarkSuspended,
+        Some(CleanupCompletion::Quarantine) => Completion::Quarantine,
+        Some(CleanupCompletion::DeleteRow) => Completion::DeleteRow,
+        Some(CleanupCompletion::DeletePoolClone) => Completion::DeletePoolClone,
+    };
+    Some(crate::proto::SandboxCleanup {
+        completion: completion as i32,
+        state: state as i32,
+    })
+}
+
+/// The cleanup that owns a row with this status, as published.
+pub(super) fn cleanup_owner(status: SandboxStatus) -> crate::proto::SandboxCleanupState {
+    match status.cleanup() {
+        Some(CleanupState::Required) => crate::proto::SandboxCleanupState::Required,
+        Some(CleanupState::Failed) => crate::proto::SandboxCleanupState::Failed,
+        None => crate::proto::SandboxCleanupState::Unspecified,
     }
 }
 

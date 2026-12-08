@@ -5,7 +5,8 @@ use std::sync::{Arc, Mutex};
 use super::*;
 use async_trait::async_trait;
 use pplx_space_common_jobs::{Job, JobError, JobExecutor, WorkerConfig};
-use pplx_space_common_svc::{ServiceMutex, UnixSocketOptions};
+use pplx_space_service_mutex::ServiceMutex;
+use pplx_space_unix_socket_bind::UnixSocketOptions;
 use tonic::codegen::Bytes;
 use tonic::transport::Channel;
 use tonic_health::ServingStatus;
@@ -57,6 +58,7 @@ async fn takeover_wait_keeps_liveness_and_withholds_readiness() {
         let shutdown = CancellationToken::new();
         let _guard = shutdown.clone().drop_guard();
         let config = SbxMgrRunConfig {
+            automatic_guest_updates: false,
             socket_path: root.path().join("production.sock"),
             host_control_socket_path: root.path().join("control.sock"),
             health_socket_path: Some(health_socket.clone()),
@@ -205,7 +207,7 @@ async fn recovery_wait_does_not_hold_the_dependency_work_gate() {
 
 #[test]
 fn host_ownership_configuration_is_explicit_and_fails_closed() {
-    use pplx_space_common_core::types::NodeManagedBy;
+    use pplx_space_node_model::NodeManagedBy;
     assert_eq!(
         parse_node_managed_by(Err(std::env::VarError::NotPresent)).unwrap(),
         None
@@ -458,9 +460,9 @@ async fn spawn_health_server(
     active_response_streams: ActiveResponseStreams,
 ) -> (HealthReporter, CancellationToken, GrpcServerHandle) {
     let listener =
-        pplx_space_common_svc::bind_unix_socket(socket_path, UnixSocketOptions::new(0o600))
+        pplx_space_unix_socket_bind::bind_unix_socket(socket_path, UnixSocketOptions::new(0o600))
             .unwrap();
-    let (reporter, health) = pplx_space_common_svc::grpc_health_service();
+    let (reporter, health) = pplx_space_grpc_server::grpc_health_service();
     reporter
         .set_service_status(service, ServingStatus::Serving)
         .await;
@@ -760,7 +762,7 @@ async fn grpc_writer_during_pre_handoff_drain_returns_retry_on_successor() {
     let dir = temp_socket_dir();
     let socket_path = dir.path().join("sandbox-manager.sock");
     let listener =
-        pplx_space_common_svc::bind_unix_socket(&socket_path, UnixSocketOptions::new(0o600))
+        pplx_space_unix_socket_bind::bind_unix_socket(&socket_path, UnixSocketOptions::new(0o600))
             .unwrap();
     let service = SandboxManagerService::for_test(crate::db::Connection::open_in_memory());
     let rpc_drain_token = CancellationToken::new();
@@ -788,8 +790,9 @@ async fn grpc_writer_during_pre_handoff_drain_returns_retry_on_successor() {
     service.begin_draining_for_restart();
 
     let result = client
-        .stats(crate::proto::StatsRequest {
+        .update(crate::proto::UpdateRequest {
             sandbox_id: "sandbox".to_string(),
+            ..Default::default()
         })
         .await;
     shutdown_token.cancel();
@@ -807,7 +810,7 @@ async fn grpc_in_flight_request_interrupted_at_handoff_is_not_marked_replayable(
     let dir = temp_socket_dir();
     let socket_path = dir.path().join("sandbox-manager.sock");
     let listener =
-        pplx_space_common_svc::bind_unix_socket(&socket_path, UnixSocketOptions::new(0o600))
+        pplx_space_unix_socket_bind::bind_unix_socket(&socket_path, UnixSocketOptions::new(0o600))
             .unwrap();
     let service = SandboxManagerService::for_test(crate::db::Connection::open_in_memory());
     let rpc_drain_token = CancellationToken::new();
@@ -839,8 +842,9 @@ async fn grpc_in_flight_request_interrupted_at_handoff_is_not_marked_replayable(
     let mut client = crate::proto::sandbox_manager_client::SandboxManagerClient::new(channel);
     let request = tokio::spawn(async move {
         client
-            .stats(crate::proto::StatsRequest {
+            .update(crate::proto::UpdateRequest {
                 sandbox_id: "sandbox".to_string(),
+                ..Default::default()
             })
             .await
     });
@@ -1388,20 +1392,30 @@ async fn a_database_holding_a_recorded_capture_reopens_at_startup() {
     let path = dir.path().join("sandbox-manager.db");
     crate::db::migrate_at(&path).await.unwrap();
     let conn = crate::db::Connection::open_at(&path).unwrap();
-    let sandbox_id = pplx_space_common_core::types::SandboxId::new();
-    let generation = pplx_space_common_core::types::ExecutionGeneration::new(7).unwrap();
+    let sandbox_id = pplx_space_sandbox_model::SandboxId::new();
+    let generation = pplx_space_sandbox_model::ExecutionGeneration::new(7).unwrap();
     let staged = crate::service::tests::service_tests::insert_stranded_teardown_suspend_sandbox(
         &conn, sandbox_id, generation,
     );
     let artifact_dir = dir.path().join("suspend");
     std::fs::create_dir_all(&artifact_dir).unwrap();
-    crate::capture_record::write(&artifact_dir, staged, generation).unwrap();
-    conn.execute(
-        "UPDATE local_artifacts SET local_path = ?1 WHERE local_artifact_id = ?2",
-        crate::db::fixture::params![artifact_dir.to_str().unwrap(), staged.to_string()],
+    crate::capture_record::write(
+        &artifact_dir,
+        staged,
+        generation,
+        crate::capture_record::RecordWriter::CapturingTeardown,
     )
     .unwrap();
-    let upload: pplx_space_common_core::types::JobId =
+    // A retried capture stages the same artifact again at its directory.
+    crate::db::stage_teardown_suspend_artifact(
+        &conn,
+        &sandbox_id.to_string(),
+        generation,
+        staged,
+        artifact_dir.to_str().unwrap(),
+    )
+    .unwrap();
+    let upload: pplx_space_accounts::JobId =
         "019d84bd-280d-7331-99c6-000000000003".parse().unwrap();
     jobs::insert_job(
         conn.raw(),
@@ -1426,7 +1440,10 @@ async fn a_database_holding_a_recorded_capture_reopens_at_startup() {
     let row = crate::db::get_sandbox(&conn, &sandbox_id.to_string())
         .unwrap()
         .unwrap();
-    assert_eq!(row.state, crate::state::SandboxState::Suspending);
+    assert_eq!(
+        row.state,
+        crate::state::SandboxStatus::from(crate::state::SandboxState::Suspending)
+    );
     assert_eq!(row.current_local_artifact_id, Some(staged));
     assert_eq!(
         crate::db::latest_teardown_suspend_operation(&conn, &sandbox_id.to_string())

@@ -22,6 +22,14 @@ pub struct SandboxEventDetails {
     pub trigger: Option<String>,
     pub from_state: Option<String>,
     pub to_state: Option<String>,
+    /// The cleanup that owned the sandbox before and after the transition
+    /// (`none`, `required`, `failed`, or `unknown` when the emitter could not
+    /// read it). Sandbox-manager sets these next to the underlying lifecycle
+    /// in `from_state`/`to_state`. Older releases folded cleanup into
+    /// `cleanup_required`/`cleanup_failed` in those state fields; consumers
+    /// should use the cleanup fields to identify cleanup ownership.
+    pub from_cleanup_state: Option<String>,
+    pub to_cleanup_state: Option<String>,
     pub target_state: Option<String>,
     pub lifecycle_state: Option<String>,
     pub placement: Option<String>,
@@ -167,6 +175,8 @@ impl SandboxEventDetails {
         error_kind,
         operation,
         reason,
+        from_cleanup_state,
+        to_cleanup_state,
         target_state,
         lifecycle_state,
         placement,
@@ -280,9 +290,9 @@ impl SandboxEventDetails {
 
     pub fn execution_metadata(
         mut self,
-        execution: &pplx_space_common_core::types::ExecutionMetadata,
+        execution: &pplx_space_execution_spec::ExecutionMetadata,
     ) -> Self {
-        use pplx_space_common_core::types::ArtifactComponentKind;
+        use pplx_space_execution_spec::ArtifactComponentKind;
 
         self.runtime = Some(execution.runtime().kind.alias().to_string());
         self.runtime_version = Some(execution.runtime().version.to_string());
@@ -409,8 +419,10 @@ impl std::fmt::Display for SandboxRestoreProvenance {
 
 /// Where a create's vCPU and memory came from, reported on `create_completed`.
 /// A partial request reports the fallback that filled the gap (`build` or
-/// `default`), not `request`. `default` means the node shim boots the unset
-/// fields at its fixed defaults.
+/// `default`), not `request`. `default` means the release has no recorded
+/// build shape, so the unset fields reach the node unset, and a cold boot
+/// there takes them from the template's metadata (2 vCPU and 1024 MiB when it
+/// has none).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CreateShapeSource {
     Request,

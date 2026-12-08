@@ -1,6 +1,6 @@
 use super::*;
 
-use pplx_space_common_svc::page_cache;
+use pplx_space_page_cache as page_cache;
 
 /// RAII guard that removes a key from the importing_templates set on drop.
 pub(super) struct ImportGuard {
@@ -167,16 +167,47 @@ pub(super) fn compute_snapshot_hash(snap_dir: &str) -> std::io::Result<String> {
     Ok(result.iter().map(|b| format!("{b:02x}")).collect())
 }
 
+/// Which cache partition a `GetTemplate` request's environment selects
+/// its build from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PartitionChoice {
+    /// No environment: the legacy build first, then any other.
+    Any,
+    /// `TemplateRef.environment`: that partition's build first, then the
+    /// legacy one, then any other.
+    Prefer(crate::db::TemplateCachePartition),
+    /// `GetTemplateRequest.environment_required`: only a build bound to that
+    /// partition, for an exact digest.
+    Require(crate::db::TemplateCachePartition),
+}
+
+impl PartitionChoice {
+    /// The partition a pull must land its build in, if any.
+    pub(super) const fn required(self) -> Option<crate::db::TemplateCachePartition> {
+        match self {
+            Self::Require(partition) => Some(partition),
+            Self::Any | Self::Prefer(_) => None,
+        }
+    }
+}
+
+/// The build a `GetTemplate` request selects: a name plus an optional exact
+/// hash, from the partition `partition` chooses.
+#[derive(Clone)]
+pub(super) struct TemplateSelection {
+    pub(super) name: String,
+    pub(super) content_hash: String,
+    pub(super) partition: PartitionChoice,
+}
+
 /// Builds a `GetTemplateResponse` from a local SQLite lookup. Returns
 /// `Status::not_found` when the build row isn't there. Used both for
 /// the initial lookup in [`TemplateManagerService::get_template`] and
 /// for the re-lookup after an auto-pull from the configured volume.
 pub(super) async fn build_get_template_response(
     template_root: PathBuf,
-    db: Arc<Mutex<rusqlite::Connection>>,
-    template_id: String,
-    req_hash: String,
-    req_tag: String,
+    db: crate::db::SharedConnection,
+    selection: TemplateSelection,
     snapshot_selector: Option<(u32, u32)>,
     policy_snapshot_memory_mib: Option<u32>,
 ) -> Result<crate::proto::GetTemplateResponse, Status> {
@@ -185,20 +216,30 @@ pub(super) async fn build_get_template_response(
             .lock()
             .map_err(|e| Status::internal(format!("db mutex poisoned: {e}")))?;
 
-        let (name, content_hash) =
-            TemplateManagerService::resolve_template(&conn, &template_id, &req_hash, &req_tag)?;
+        let build = TemplateManagerService::resolve_selected_build(
+            &conn,
+            &selection.name,
+            &selection.content_hash,
+            selection.partition,
+        )?;
+        let name = build.name.clone();
+        let content_hash = build.content_hash.clone();
+        let partition = build.cache_partition;
 
-        let build = crate::db::get_build(&conn, &name, &content_hash)
-            .map_err(|e| Status::internal(format!("db get_build: {e}")))?
-            .ok_or_else(|| Status::not_found(format!("build not found: {name}@{content_hash}")))?;
-
-        let snapshots = crate::db::list_snapshots(&conn, &name, &content_hash)
+        let snapshots = crate::db::list_snapshots(&conn, &name, &content_hash, partition)
             .map_err(|e| Status::internal(format!("db list_snapshots: {e}")))?;
 
         let settings = crate::db::get_template_settings(&conn, &name)
             .map_err(|e| Status::internal(format!("db get_template_settings: {e}")))?;
+        let snapshot_key = |vcpu, memory_mib| crate::db::SnapshotKey {
+            name: &name,
+            content_hash: &content_hash,
+            cache_partition: partition,
+            vcpu,
+            memory_mib,
+        };
         let matched_snapshot = if let Some((vcpu, memory_mib)) = snapshot_selector {
-            crate::db::get_snapshot(&conn, &name, &content_hash, vcpu, memory_mib)
+            crate::db::get_snapshot(&conn, snapshot_key(vcpu, memory_mib))
                 .map_err(|e| Status::internal(format!("db get_snapshot: {e}")))?
         } else if let Some(settings) = settings
             .as_ref()
@@ -206,12 +247,13 @@ pub(super) async fn build_get_template_response(
         {
             let vcpu = settings.snapshot_vcpu;
             let memory_mib = policy_snapshot_memory_mib.unwrap_or(settings.snapshot_memory_mib);
-            crate::db::get_snapshot(&conn, &name, &content_hash, vcpu, memory_mib)
+            crate::db::get_snapshot(&conn, snapshot_key(vcpu, memory_mib))
                 .map_err(|e| Status::internal(format!("db get_snapshot: {e}")))?
         } else {
             snapshots.first().map(|s| crate::db::SnapshotRow {
                 name: s.name.clone(),
                 content_hash: s.content_hash.clone(),
+                cache_partition: s.cache_partition,
                 vcpu: s.vcpu,
                 memory_mib: s.memory_mib,
                 snapshot_hash: s.snapshot_hash.clone(),
@@ -219,15 +261,17 @@ pub(super) async fn build_get_template_response(
             })
         };
 
-        let template_dir_path = build_artifacts_dir(&template_root, &name, &content_hash)
-            .to_string_lossy()
-            .into_owned();
+        let template_dir_path =
+            build_artifacts_dir(&template_root, &name, &content_hash, partition)
+                .to_string_lossy()
+                .into_owned();
         let snapshot_result = matched_snapshot.as_ref().map(|snap| {
             (
                 snapshot_artifacts_dir(
                     &template_root,
                     &name,
                     &content_hash,
+                    partition,
                     snap.vcpu,
                     snap.memory_mib,
                 )
@@ -264,6 +308,7 @@ pub(super) async fn build_get_template_response(
             .map(|settings| settings.default_auto_lifecycle_authority)
             .unwrap_or(crate::db::PolicyAuthority::Cluster);
         drop(conn);
+        let environment = build.environment();
 
         crate::rootfs_cache::verify_rootfs_from_metadata(&template_dir_path).map_err(|error| {
             Status::failed_precondition(format!(
@@ -277,6 +322,7 @@ pub(super) async fn build_get_template_response(
                 name: build.name,
                 content_hash: Some(build.content_hash),
                 tag: None,
+                environment: environment.map(|environment| environment.to_string()),
             }),
             build_date: build.build_date,
             artifact_size_bytes: build.artifact_size_bytes,
@@ -297,6 +343,8 @@ pub(super) async fn build_get_template_response(
             network_policy_generation: default_network_policy_generation,
             network_policy_authority: default_network_policy_authority.as_proto_i32(),
             auto_lifecycle_authority: default_auto_lifecycle_authority.as_proto_i32(),
+            // Set by the `cached_only` lookup once its checks pass.
+            cached_only: false,
         })
     })
     .await
@@ -319,7 +367,7 @@ pub(super) fn get_template_metric_tags(name: &str, req_hash: &str, req_tag: &str
     // The `GetTemplate` cache-hit/miss path is always caller-driven; the
     // prefetch loop never goes through this code, so the trigger is
     // hard-coded to `on_demand` here.
-    pplx_space_metrics::template::request_tags(
+    crate::metrics::request_tags(
         name,
         req_hash,
         req_tag,
@@ -328,5 +376,5 @@ pub(super) fn get_template_metric_tags(name: &str, req_hash: &str, req_tag: &str
 }
 
 pub(super) fn record_fetch_error(name: &str, req_hash: &str, req_tag: &str, reason: &'static str) {
-    pplx_space_metrics::template::fetch_error(name, req_hash, req_tag, reason);
+    crate::metrics::fetch_error(name, req_hash, req_tag, reason);
 }

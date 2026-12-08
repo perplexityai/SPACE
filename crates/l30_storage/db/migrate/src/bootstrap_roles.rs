@@ -50,7 +50,7 @@
 //! until the next `bootstrap-roles` run — which is why provisioning must
 //! re-run this command after migrations.
 
-use pplx_space_common_svc::sql;
+use pplx_space_sql_locator::sql;
 use std::collections::BTreeSet;
 
 use clap::Parser;
@@ -86,18 +86,34 @@ const RDS_SUPERUSER_ROLE: &str = "rds_superuser";
 /// have any existing grant revoked on every run. Extend this list in the
 /// same PR as any migration that creates a credential-bearing table — the
 /// bootstrap end-to-end test cross-checks it against `wrapped_dek` columns
-/// in the migrated schema.
+/// in the migrated schema. Before a migration drops one, add its name to
+/// [`RETIRED_CREDENTIAL_TABLES`].
 const CREDENTIAL_TABLES: &[&str] = &[
     "org_master_keys",
     "org_branching_keys",
     "org_storage_vend_identities",
-    "user_credentials",
-    "org_credentials",
-    "sandbox_encrypted_fields",
     "snapshot_storage_location_encrypted_fields",
     "template_release_storage_location_encrypted_fields",
     "template_encrypted_fields",
     "sandbox_volume_encryption",
+];
+
+/// Credential tables a migration drops. A bootstrap run fences one like
+/// [`CREDENTIAL_TABLES`] whenever it finds it: before the drop applies (the
+/// provisioning Job runs bootstrap before migrations), or after a rollback's
+/// down migration re-creates it. No bootstrap runs right after a down, so a
+/// re-created table keeps the default-privilege grants of `space_user` and
+/// `space_ro` until the next run unless its down migration revokes them. Unlike
+/// [`CREDENTIAL_TABLES`], a name here need not exist. Add a name here in a code
+/// change ahead of the migration that drops its table, which may only remove
+/// the name from [`CREDENTIAL_TABLES`]. Delete it only once every database has
+/// applied that drop and no release that can be rolled back to still has the
+/// table: until then a bootstrap can still meet the table, before migrations
+/// run or after a down.
+const RETIRED_CREDENTIAL_TABLES: &[&str] = &[
+    "org_credentials",
+    "sandbox_encrypted_fields",
+    "user_credentials",
 ];
 
 /// Columns holding password/token hashes or replayable bearer material that
@@ -114,6 +130,21 @@ const RO_COLUMN_DENYLIST: &[(&str, &[&str])] = &[
     ("template_system_publication_grants", &["id"]),
     ("template_tenant_publication_grants", &["id"]),
 ];
+
+/// Relations bootstrap grants the application roles nothing on: compatibility
+/// views being browned out before a migration drops them. The brownout revokes
+/// the application roles' privileges so a remaining reader fails loudly, and
+/// the grant loop would otherwise restore them on the next run. Revokes still
+/// apply to a listed relation: the credential fence, and the column fence's
+/// `space_ro` revoke without its column-scoped re-grant. Beyond those revokes,
+/// bootstrap does not redo a brownout that something else undid, such as a
+/// migration that recreates the view or a run from an image without the entry.
+/// An entry must ship in every migrator image that can run bootstrap while its
+/// brownout is in effect. Remove it only after the migration that drops its
+/// view has applied everywhere: provisioning runs bootstrap before migrations,
+/// so an image without the entry would re-grant the view before the drop. An
+/// entry that names no relation is ignored.
+const GRANT_EXCLUDED_RELATIONS: &[&str] = &[];
 
 #[derive(Parser)]
 pub struct BootstrapRolesArgs {
@@ -670,7 +701,7 @@ async fn bootstrap(
     skipped += adopt_relation_ownership(conn).await?;
     skipped += adopt_routine_ownership(conn).await?;
     skipped += adopt_type_ownership(conn).await?;
-    skipped += converge_grants(conn).await?;
+    skipped += converge_grants(conn, GRANT_EXCLUDED_RELATIONS, RETIRED_CREDENTIAL_TABLES).await?;
     Ok(skipped)
 }
 
@@ -1337,7 +1368,14 @@ async fn converge_schema_privileges(conn: &mut PgConnection) -> Result<usize, Bo
     Ok(skipped)
 }
 
-async fn converge_grants(conn: &mut PgConnection) -> Result<usize, BootstrapRolesError> {
+/// Relations in `excluded` receive no grants; see [`GRANT_EXCLUDED_RELATIONS`].
+/// Tables in `retired` are fenced like [`CREDENTIAL_TABLES`] while they exist;
+/// see [`RETIRED_CREDENTIAL_TABLES`].
+async fn converge_grants(
+    conn: &mut PgConnection,
+    excluded: &[&str],
+    retired: &[&str],
+) -> Result<usize, BootstrapRolesError> {
     let mut skipped = 0_usize;
 
     for sql in [
@@ -1380,10 +1418,16 @@ async fn converge_grants(conn: &mut PgConnection) -> Result<usize, BootstrapRole
     .map_err(BootstrapRolesError::EnumerateRelationsForGrants)?;
     let relations = parse_relations(relations)?;
 
-    let credential_tables: BTreeSet<&str> = CREDENTIAL_TABLES.iter().copied().collect();
+    let credential_tables: BTreeSet<&str> =
+        CREDENTIAL_TABLES.iter().chain(retired).copied().collect();
     let ro_column_denylist: std::collections::BTreeMap<&str, &[&str]> =
         RO_COLUMN_DENYLIST.iter().copied().collect();
+    let excluded: BTreeSet<&str> = excluded.iter().copied().collect();
     for (relkind, relname) in &relations {
+        if excluded.contains(relname.as_str()) {
+            tracing::info!(relation = %relname, "granting nothing on excluded relation");
+            continue;
+        }
         let target = quote_ident(relname);
         let statements = if relkind.is_sequence() {
             vec![format!(
@@ -1459,6 +1503,10 @@ async fn converge_grants(conn: &mut PgConnection) -> Result<usize, BootstrapRole
             relation: relname.clone(),
             source,
         })?;
+        // A listed relation keeps the revoke but gets no column-scoped re-grant.
+        if excluded.contains(relname.as_str()) {
+            continue;
+        }
         let columns = ro_visible_columns(conn, relname, denied).await?;
         if !columns.is_empty() {
             let column_list = columns

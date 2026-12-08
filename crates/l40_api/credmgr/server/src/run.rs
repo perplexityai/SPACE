@@ -14,11 +14,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use pplx_space_common_svc::core::host::linux::identities::group_names;
-use pplx_space_common_svc::core::types::{KekProvider, MasterKeyIdentifier};
-use pplx_space_common_svc::{
-    AcquireOutcome, DEFAULT_DRAIN_TIMEOUT, LocalHealthServer, PeerProcessCheckMode, ServiceMutex,
-};
+use pplx_space_byok_model::{KekProvider, MasterKeyIdentifier};
+use pplx_space_host_layout::identities::group_names;
+use pplx_space_local_health::LocalHealthServer;
+use pplx_space_service_lifecycle::DEFAULT_DRAIN_TIMEOUT;
+use pplx_space_service_mutex::{AcquireOutcome, ServiceMutex};
+use pplx_space_uds_peer_auth::PeerProcessCheckMode;
 use tokio::task::JoinSet;
 use tokio_stream::wrappers::UnixListenerStream;
 use tokio_util::sync::CancellationToken;
@@ -128,7 +129,7 @@ pub enum RunCredmgrError {
     #[error("--volume-socket requires UDS and a path distinct from --socket")]
     InvalidVolumeSocket,
     #[error("invalid peer-process check mode: {0}")]
-    PeerProcessCheck(#[source] pplx_space_common_svc::PeerProcessCheckModeEnvError),
+    PeerProcessCheck(#[source] pplx_space_uds_peer_auth::PeerProcessCheckModeEnvError),
     #[error("{STORAGE_VEND_ROLE_ENV} must be valid UTF-8")]
     StorageVendRoleNotUnicode,
     #[error("{STORAGE_VEND_ROLE_ENV} is not a valid IAM role ARN")]
@@ -157,7 +158,7 @@ pub enum RunCredmgrError {
     )]
     PlaintextTcpRefused { addr: SocketAddr },
     #[error("failed to initialize the credential-manager space_creds pool: {0}")]
-    DatabasePool(#[source] pplx_space_common_svc::sql::DatabaseConnectOptionsError),
+    DatabasePool(#[source] pplx_space_postgres_pool::DatabaseConnectOptionsError),
     #[error("invalid intermediate-key broker URL {url:?}: {source}")]
     IntermediateKeyBrokerUrl {
         url: String,
@@ -187,9 +188,7 @@ pub enum RunCredmgrError {
     #[error("invalid intermediate-key broker protocol configuration: {0}")]
     IntermediateKeyBrokerProtocol(#[source] BrokerProtocolConfigError),
     #[error("invalid federated-identity policy: {0}")]
-    FederatedIdentityPolicy(
-        #[source] pplx_space_common_svc::federated_identity::FederatedIdentityPolicyError,
-    ),
+    FederatedIdentityPolicy(#[source] pplx_space_federated_identity::FederatedIdentityPolicyError),
     #[error("invalid AWS Private CA configuration: {0}")]
     IntermediateCaConfig(#[source] crate::intermediate_ca::aws_private_ca::ConfigError),
     #[error(transparent)]
@@ -207,20 +206,18 @@ pub enum RunCredmgrError {
     )]
     MissingPlatformKekIdentifier,
     #[error("SPACE_PLATFORM_KEK_IDENTIFIER is invalid: {0}")]
-    InvalidPlatformKekIdentifier(
-        #[source] pplx_space_common_svc::core::types::MasterKeyIdentifierParseError,
-    ),
+    InvalidPlatformKekIdentifier(#[source] pplx_space_byok_model::MasterKeyIdentifierParseError),
     #[error(
         "SPACE_PLATFORM_KEK_PROVIDER=intermediate-key-broker requires DATABASE_URL and a \
          non-empty SPACE_CREDMGR_INTERMEDIATE_KEY_BROKER_URL"
     )]
     MissingIntermediateKeyBrokerPlatformConfig,
-    #[error("failed to bind the credential-manager health socket: {0}")]
-    HealthSocket(#[source] pplx_space_common_svc::bootstrap::BindUnixSocketError),
+    #[error("failed to start the credential-manager health server: {0}")]
+    HealthSocket(#[source] pplx_space_local_health::LocalHealthServerError),
     #[error("failed to acquire the credential-manager service mutex: {0}")]
-    ServiceMutex(#[source] pplx_space_common_svc::service_mutex::AcquireError),
+    ServiceMutex(#[source] pplx_space_service_mutex::AcquireError),
     #[error("failed to bind the credential-manager socket: {0}")]
-    BindSocket(#[source] pplx_space_common_svc::bootstrap::BindUnixSocketError),
+    BindSocket(#[source] pplx_space_unix_socket_bind::BindUnixSocketError),
     #[error("volume credential socket preflight failed for {path}: {source}")]
     VolumeSocketPreflight {
         path: PathBuf,
@@ -505,6 +502,7 @@ pub async fn run(
                 service,
                 config.socket_path.clone(),
                 node_local,
+                Handoff::AfterDrain,
                 shutdown_token,
             )
             .await?
@@ -543,10 +541,10 @@ async fn initialize_authority_service(
     let pool = match std::env::var("DATABASE_URL") {
         Ok(url) if !url.is_empty() => {
             let credentials_pool =
-                pplx_space_common_svc::sql::CredentialsPool::connect_lazy(&url, SERVICE_NAME)
+                pplx_space_postgres_pool::CredentialsPool::connect_lazy(&url, SERVICE_NAME)
                     .map_err(RunCredmgrError::DatabasePool)?;
             tracing::info!("prepared lazy space_creds credential-manager database pool");
-            Some(credentials_pool.pool().clone())
+            Some(credentials_pool.db())
         }
         _ => None,
     };
@@ -582,9 +580,9 @@ async fn initialize_authority_service(
             (private_ca_issuer, resolver)
         };
 
-    let platform_kek_provider = pplx_space_common_svc::core::types::platform_default_kek_provider();
-    let in_memory_enabled = pplx_space_common_core::env::env_flag(
-        pplx_space_common_core::env::test_hook_var(IN_MEMORY_KEK_ENABLED_ENV).as_deref(),
+    let platform_kek_provider = pplx_space_byok_model::platform_default_kek_provider();
+    let in_memory_enabled = pplx_space_env_vars::env_flag(
+        pplx_space_test_hooks::test_hook_var(IN_MEMORY_KEK_ENABLED_ENV).as_deref(),
         false,
     );
     let mut composite = CompositeKeyWrapper::new();
@@ -609,7 +607,7 @@ async fn initialize_authority_service(
         let pool = pool
             .as_ref()
             .ok_or(RunCredmgrError::InMemoryPlatformKekMissingDatabase)?;
-        let identifier = pplx_space_common_core::env::test_hook_var(PLATFORM_KEK_IDENTIFIER_ENV)
+        let identifier = pplx_space_test_hooks::test_hook_var(PLATFORM_KEK_IDENTIFIER_ENV)
             .filter(|value| !value.is_empty())
             .ok_or(RunCredmgrError::MissingPlatformKekIdentifier)?;
         let identifier = MasterKeyIdentifier::parse(identifier)
@@ -640,7 +638,7 @@ async fn initialize_authority_service(
         // node-local instance never installs this backend.
         let identity = Arc::new(PgIntermediateKeyIdentityLookup::new(
             pool.clone(),
-            pplx_space_common_svc::federated_identity::FederatedIdentityPolicy::from_env()
+            pplx_space_federated_identity::FederatedIdentityPolicy::from_env()
                 .map_err(RunCredmgrError::FederatedIdentityPolicy)?
                 .grant_audience,
         ));
@@ -875,6 +873,21 @@ struct NodeLocalActivation {
     service_mutex: ServiceMutex,
 }
 
+/// When a node-local credential-manager that is shutting down hands the
+/// service mutex to its successor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Handoff {
+    /// As the drain starts. The listeners close then, so the predecessor only
+    /// finishes RPCs it has already accepted while the successor binds and
+    /// serves new ones. Only the node credential agent, which forwards each
+    /// RPC to the authority and holds no database, runs beside its successor
+    /// this way; its callers are then refused for one mutex poll rather than
+    /// for the whole drain.
+    AtDrainStart,
+    /// Once the drain has finished.
+    AfterDrain,
+}
+
 /// Which listener a supervised credential-manager gRPC server serves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CredentialManagerServerKind {
@@ -955,7 +968,7 @@ async fn prepare_node_local(
         }
         None => LocalHealthServer::spawn_optional(
             config.health_socket_path.as_deref(),
-            pplx_space_common_svc::UnixSocketOptions::new(0o660),
+            pplx_space_unix_socket_bind::UnixSocketOptions::new(0o660),
             SERVICE_NAME,
             shutdown_token.clone(),
         )
@@ -1003,10 +1016,11 @@ async fn prepare_node_local(
 fn bind_credential_manager_socket(
     path: &Path,
 ) -> Result<tokio::net::UnixListener, RunCredmgrError> {
-    pplx_space_common_svc::bind_unix_socket(
+    pplx_space_unix_socket_bind::bind_unix_socket(
         path,
-        pplx_space_common_svc::UnixSocketOptions::new(0o770)
-            .with_group(pplx_space_common_svc::SocketGroup::Required(SOCKET_GROUP)),
+        pplx_space_unix_socket_bind::UnixSocketOptions::new(0o770).with_group(
+            pplx_space_unix_socket_bind::SocketGroup::Required(SOCKET_GROUP),
+        ),
     )
     .map_err(RunCredmgrError::BindSocket)
 }
@@ -1022,7 +1036,7 @@ impl CredentialListeners {
             .volume_socket_path
             .as_ref()
             .map(|path| {
-                pplx_space_common_svc::bind_unix_socket(path, volume_socket::options())
+                pplx_space_unix_socket_bind::bind_unix_socket(path, volume_socket::options())
                     .map_err(RunCredmgrError::BindSocket)
             })
             .transpose()?;
@@ -1064,22 +1078,49 @@ async fn serve_uds_until<S>(
 where
     S: CredentialManager,
 {
-    let (_, health_service) = pplx_space_common_svc::grpc_health_service();
-    pplx_space_common_svc::grpc_server_builder()
-        .layer(pplx_space_common_svc::grpc_trace_layer())
+    let (_, health_service) = pplx_space_grpc_server::grpc_health_service();
+    // The end of the accept stream starts the drain (see
+    // `accept_until_shutdown`); the shutdown future only keeps it graceful.
+    pplx_space_grpc_server::grpc_server_builder()
+        .layer(pplx_space_grpc_server::grpc_trace_layer())
         .layer(
-            pplx_space_common_svc::conservative_uds_grpc_rate_limiter_layer(
+            pplx_space_grpc_rate_limiter::conservative_uds_grpc_rate_limiter_layer(
                 "space-credential-manager",
             ),
         )
         .layer(access)
         .add_service(health_service)
         .add_service(CredentialManagerServer::new(service))
-        .serve_with_incoming_shutdown(UnixListenerStream::new(listener), async move {
-            shutdown_token.cancelled().await
-        })
+        .serve_with_incoming_shutdown(
+            accept_until_shutdown(listener, shutdown_token),
+            std::future::pending(),
+        )
         .await
         .map_err(ServeError::UdsServer)
+}
+
+/// `listener`'s connections until `shutdown` fires, when the listener itself
+/// is dropped. Tonic keeps the stream it serves until every accepted
+/// connection has drained, and a listener kept with it would go on completing
+/// connects into a backlog nothing accepts: a caller's RPC would then hang
+/// until the drain ends and fail with the connection reset. Closed, it refuses
+/// them at once, so the caller's connect retry reaches the successor as soon
+/// as the successor binds.
+fn accept_until_shutdown(
+    listener: tokio::net::UnixListener,
+    shutdown: CancellationToken,
+) -> impl futures_util::Stream<Item = std::io::Result<tokio::net::UnixStream>> {
+    let mut listener = Some(UnixListenerStream::new(listener));
+    let mut shutdown = Box::pin(shutdown.cancelled_owned());
+    futures_util::stream::poll_fn(move |cx| {
+        if shutdown.as_mut().poll(cx).is_ready() {
+            listener = None;
+        }
+        match listener.as_mut() {
+            Some(listener) => futures_util::Stream::poll_next(std::pin::Pin::new(listener), cx),
+            None => std::task::Poll::Ready(None),
+        }
+    })
 }
 
 async fn serve_node_local_uds<S>(
@@ -1087,6 +1128,7 @@ async fn serve_node_local_uds<S>(
     service: S,
     production_socket: PathBuf,
     node_local: NodeLocalActivation,
+    handoff: Handoff,
     shutdown_token: CancellationToken,
 ) -> Result<(), RunCredmgrError>
 where
@@ -1105,6 +1147,7 @@ where
     supervise_node_local_servers(
         servers,
         node_local,
+        handoff,
         shutdown_token,
         production_shutdown_token,
     )
@@ -1138,9 +1181,12 @@ async fn serve_node_local_uds_and_tcp(
     );
     node_local.health_server.activate(production_socket);
 
+    // The TCP listener keeps its port until the drain ends, so a successor
+    // taking over earlier could not bind it.
     supervise_node_local_servers(
         servers,
         node_local,
+        Handoff::AfterDrain,
         shutdown_token,
         production_shutdown_token,
     )
@@ -1150,6 +1196,7 @@ async fn serve_node_local_uds_and_tcp(
 async fn supervise_node_local_servers(
     mut servers: JoinSet<(CredentialManagerServerKind, Result<(), ServeError>)>,
     node_local: NodeLocalActivation,
+    handoff: Handoff,
     shutdown_token: CancellationToken,
     production_shutdown_token: CancellationToken,
 ) -> Result<(), RunCredmgrError> {
@@ -1169,8 +1216,16 @@ async fn supervise_node_local_servers(
         health_server,
         service_mutex,
     } = node_local;
+    production_shutdown_token.cancel();
+    let service_mutex = match handoff {
+        Handoff::AtDrainStart => {
+            drop(service_mutex);
+            tracing::info!("released service mutex; draining accepted RPCs beside the successor");
+            None
+        }
+        Handoff::AfterDrain => Some(service_mutex),
+    };
     let drain = async {
-        production_shutdown_token.cancel();
         let mut results = Vec::new();
         if let Some(result) = first_exit {
             results.push(result);
@@ -1400,7 +1455,7 @@ async fn start_agent<U: AgentUpstream>(
     let health_shutdown = shutdown_token.child_token();
     let health_server = LocalHealthServer::spawn_optional_waiting(
         config.health_socket_path.as_deref(),
-        pplx_space_common_svc::UnixSocketOptions::new(0o660),
+        pplx_space_unix_socket_bind::UnixSocketOptions::new(0o660),
         SERVICE_NAME,
         health_shutdown.clone(),
     )
@@ -1493,6 +1548,7 @@ async fn run_agent(
         ),
         config.socket_path,
         node_local,
+        Handoff::AtDrainStart,
         shutdown_token,
     )
     .await
@@ -1535,15 +1591,15 @@ async fn serve_tcp_until(
                 %addr,
                 "credential manager TCP listener using static-token auth only (k8sAuth disabled)"
             );
-            let static_token = pplx_space_common_svc::auth::required_bearer_token(
-                pplx_space_common_svc::auth::SPACE_INTERNAL_TOKEN_ENV,
+            let static_token = pplx_space_rpc_auth::required_bearer_token(
+                pplx_space_rpc_auth::SPACE_INTERNAL_TOKEN_ENV,
             )
             .map_err(ServeError::InternalToken)?;
             crate::tcp_auth::CredmgrTcpAuthLayer::static_token(static_token)
         }
     };
 
-    let mut builder = pplx_space_common_svc::grpc_server_builder();
+    let mut builder = pplx_space_grpc_server::grpc_server_builder();
     match &security {
         TcpSecurity::ServerTls { cert, key } => {
             let identity =
@@ -1565,23 +1621,27 @@ async fn serve_tcp_until(
     // The auth layer authenticates every non-health request and injects the
     // resolved caller identity; the health service stays exempt inside the
     // layer so Kubernetes gRPC probes work without a credential.
-    let (_, health_service) = pplx_space_common_svc::grpc_health_service();
+    let (_, health_service) = pplx_space_grpc_server::grpc_health_service();
     builder
-        .layer(pplx_space_common_svc::grpc_rate_limiter_layer(
-            pplx_space_common_svc::GrpcRateLimiterConfig::enforce("space-credential-manager-tcp")
-                .with_default_limits(
-                    pplx_space_common_svc::GrpcRateLimiterLimits::conservative_worker_default(),
-                )
-                .with_method_limits(
-                    intermediate_ca::ISSUE_INTERMEDIATE_METHOD_PATH,
-                    intermediate_ca::issue_rate_limits(),
-                )
-                // TCP peers carry no Linux peer identity; rate-limit them
-                // as one shared bucket instead of rejecting outright.
-                .with_unknown_peer_policy(pplx_space_common_svc::UnknownPeerPolicy::SharedBucket),
+        .layer(pplx_space_grpc_rate_limiter::grpc_rate_limiter_layer(
+            pplx_space_grpc_rate_limiter::GrpcRateLimiterConfig::enforce(
+                "space-credential-manager-tcp",
+            )
+            .with_default_limits(
+                pplx_space_grpc_rate_limiter::GrpcRateLimiterLimits::conservative_worker_default(),
+            )
+            .with_method_limits(
+                intermediate_ca::ISSUE_INTERMEDIATE_METHOD_PATH,
+                intermediate_ca::issue_rate_limits(),
+            )
+            // TCP peers carry no Linux peer identity; rate-limit them
+            // as one shared bucket instead of rejecting outright.
+            .with_unknown_peer_policy(
+                pplx_space_grpc_rate_limiter::UnknownPeerPolicy::SharedBucket,
+            ),
         ))
         .layer(auth_layer)
-        .layer(pplx_space_common_svc::grpc_trace_layer())
+        .layer(pplx_space_grpc_server::grpc_trace_layer())
         .add_service(health_service)
         .add_service(CredentialManagerServer::new(service))
         .serve_with_shutdown(addr, async move { shutdown_token.cancelled().await })

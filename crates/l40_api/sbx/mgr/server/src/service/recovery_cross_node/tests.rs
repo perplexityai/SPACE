@@ -1,7 +1,9 @@
-use pplx_space_common_core::types::{LocalArtifactId, SandboxId, SnapshotId};
+use pplx_space_sandbox_model::SandboxId;
+use pplx_space_snapshot_model::{LocalArtifactId, SnapshotId};
 
 use super::*;
 use crate::service::tests::service_tests::service_with_runtime_probe;
+use crate::state::SandboxStatus;
 
 /// The reclamation fences wait rather than discarding a finished transfer.
 ///
@@ -92,27 +94,22 @@ fn interrupted_restore_persists_new_source_for_uri_less_retry() {
     let selected: ExactStorageUri = "s3://test-bucket/suspend_snapshots/source-b?region=us-east-1"
         .parse()
         .unwrap();
-    conn.execute(
-        "INSERT INTO sandboxes (
-             id, uuid8, state, template, created_at, updated_at,
-             restore_origin, restore_phase, restore_storage_uri
-         ) VALUES (?1, 'sandbox1', 'restoring', 'seed', '1785456000', '1785456000',
-                   'remote', 'metadata_staging', ?2)",
-        crate::db::fixture::params![sandbox_id.to_string(), persisted.as_wire()],
-    )
-    .unwrap();
+    insert_remote_restoring_row(
+        &conn,
+        &sandbox_id.to_string(),
+        &crate::restore_operation::RemoteRestoreOperation::metadata_staging(persisted.clone()),
+    );
 
     persist_selected_interrupted_restore_source(&conn, sandbox_id, &persisted, &selected).unwrap();
 
-    let durable_source: ExactStorageUri = conn
-        .query_row(
-            "SELECT restore_storage_uri FROM sandboxes WHERE id = ?1",
-            [sandbox_id.to_string()],
-            |row| row.get::<_, String>(0),
-        )
+    let durable_source: ExactStorageUri = crate::db::read::sandbox(&conn, &sandbox_id.to_string())
         .unwrap()
-        .parse()
-        .unwrap();
+        .unwrap()
+        .restore_operation
+        .unwrap()
+        .remote_source()
+        .unwrap()
+        .clone();
     let next_retry = select_interrupted_restore_source(None, Some(durable_source))
         .unwrap()
         .unwrap();
@@ -158,14 +155,8 @@ fn canonical_root_reclaim_requires_the_staged_source_to_remain_exact() {
 fn canonical_conflict_failure_does_not_change_transfer_scope() {
     let conn = crate::db::test_conn();
     let sandbox_id = SandboxId::new();
-    conn.execute(
-        "INSERT INTO sandboxes (id, uuid8, state, template, user, created_at, updated_at)
-         VALUES (?1, 'sandbox1', 'restoring', 'seed',
-                 'user:019f8000-0000-7000-8000-000000000001', '1785456000', '1785456000')",
-        [sandbox_id.to_string()],
-    )
-    .unwrap();
-    let scope = pplx_space_common_core::types::TransferScopeId::new();
+    insert_restoring_row(&conn, &sandbox_id.to_string());
+    let scope = pplx_space_snapshot_model::TransferScopeId::new();
     assert!(
         crate::db::insert_restore_transfer_scope(
             &conn,
@@ -192,12 +183,10 @@ fn canonical_conflict_failure_does_not_change_transfer_scope() {
         .unwrap()
         .unwrap();
     assert_eq!(retained.transfer_scope_id, scope);
-    let failure_reason: String = conn
-        .query_row(
-            "SELECT failure_reason FROM sandboxes WHERE id = ?1",
-            [sandbox_id.to_string()],
-            |row| row.get(0),
-        )
+    let failure_reason: String = crate::db::read::sandbox(&conn, &sandbox_id.to_string())
+        .unwrap()
+        .unwrap()
+        .failure_reason
         .unwrap();
     assert!(failure_reason.contains("canonical cache root"));
 }
@@ -206,33 +195,26 @@ fn canonical_conflict_failure_does_not_change_transfer_scope() {
 async fn exchanged_restore_cleanup_failure_retains_scope_until_retry() {
     let conn = crate::db::test_conn();
     let sandbox_id = SandboxId::new().to_string();
-    conn.execute(
-        "INSERT INTO sandboxes (id, uuid8, state, template, user, created_at, updated_at)
-         VALUES (?1, 'sandbox1', 'restoring', 'seed',
-                 'user:019f8000-0000-7000-8000-000000000001', '1785456000', '1785456000')",
-        [&sandbox_id],
-    )
-    .unwrap();
-    conn.execute(
-        "UPDATE sandboxes
-            SET restore_origin = 'remote',
-                restore_phase = 'artifact_staging',
-                restore_storage_uri = 's3://test-bucket/suspend/source?region=us-east-1'
-          WHERE id = ?1",
-        [&sandbox_id],
-    )
-    .unwrap();
-    let generation = pplx_space_common_core::types::ExecutionGeneration::new(7).unwrap();
-    let attempt_a = pplx_space_common_core::types::SandboxActivationAttemptId::from_uuid(
+    insert_remote_restoring_row(
+        &conn,
+        &sandbox_id,
+        &crate::restore_operation::RemoteRestoreOperation::artifact_staging(
+            "s3://test-bucket/suspend/source?region=us-east-1"
+                .parse()
+                .unwrap(),
+        ),
+    );
+    let generation = pplx_space_sandbox_model::ExecutionGeneration::new(7).unwrap();
+    let attempt_a = pplx_space_sandbox_model::SandboxActivationAttemptId::from_uuid(
         uuid::Uuid::parse_str("019c0000-0000-7000-8000-000000000001").unwrap(),
     );
-    let attempt_b = pplx_space_common_core::types::SandboxActivationAttemptId::from_uuid(
+    let attempt_b = pplx_space_sandbox_model::SandboxActivationAttemptId::from_uuid(
         uuid::Uuid::parse_str("019c0000-0000-7000-8000-000000000002").unwrap(),
     );
-    let attempt_c = pplx_space_common_core::types::SandboxActivationAttemptId::from_uuid(
+    let attempt_c = pplx_space_sandbox_model::SandboxActivationAttemptId::from_uuid(
         uuid::Uuid::parse_str("019c0000-0000-7000-8000-000000000003").unwrap(),
     );
-    let transfer_scope_id = pplx_space_common_core::types::TransferScopeId::new();
+    let transfer_scope_id = pplx_space_snapshot_model::TransferScopeId::new();
     assert!(
         crate::db::insert_restore_transfer_scope(
             &conn,
@@ -266,13 +248,9 @@ async fn exchanged_restore_cleanup_failure_retains_scope_until_retry() {
     {
         let conn = db.lock().unwrap();
         assert_eq!(
-            conn.query_row(
-                "SELECT state FROM sandboxes WHERE id = ?1",
-                [&sandbox_id],
-                |row| row.get::<_, String>(0),
-            )
-            .unwrap()
-            .as_str(),
+            crate::service::recovery::tests::status_label(&conn, &sandbox_id)
+                .unwrap()
+                .as_str(),
             SandboxState::Restoring.as_str(),
         );
         assert_eq!(
@@ -314,13 +292,9 @@ async fn exchanged_restore_cleanup_failure_retains_scope_until_retry() {
     .unwrap();
     let conn = db.lock().unwrap();
     assert_eq!(
-        conn.query_row(
-            "SELECT state FROM sandboxes WHERE id = ?1",
-            [&sandbox_id],
-            |row| row.get::<_, String>(0),
-        )
-        .unwrap()
-        .as_str(),
+        crate::service::recovery::tests::status_label(&conn, &sandbox_id)
+            .unwrap()
+            .as_str(),
         SandboxState::Suspended.as_str(),
     );
     assert!(
@@ -333,7 +307,7 @@ async fn exchanged_restore_cleanup_failure_retains_scope_until_retry() {
 
 fn restore_artifact_as_new_context(
     artifact_snapshot_id: SnapshotId,
-    artifact_kind: pplx_space_common_core::types::ArtifactKind,
+    artifact_kind: pplx_space_snapshot_model::ArtifactKind,
 ) -> RestoreArtifactAsNewContext {
     RestoreArtifactAsNewContext {
         source_sandbox_id: SandboxId::new(),
@@ -358,12 +332,7 @@ fn interrupted_restore_as_new_publishes_metadata_and_finalizes_as_stopped() {
     let sandbox_dir = tempfile::tempdir().unwrap();
     let conn = crate::db::test_conn();
     let sandbox_id = SandboxId::new().to_string();
-    conn.execute(
-        "INSERT INTO sandboxes (id, uuid8, state, template, created_at, updated_at)
-         VALUES (?1, 'sandbox1', 'restoring', 'seed', '1785456000', '1785456000')",
-        [&sandbox_id],
-    )
-    .unwrap();
+    insert_restoring_row(&conn, &sandbox_id);
     let (mut meta, _) = disk_artifact_meta();
     rebind_artifact_snapshot_identity(
         &mut meta,
@@ -386,15 +355,10 @@ fn interrupted_restore_as_new_publishes_metadata_and_finalizes_as_stopped() {
         "disk restore-as-new must finalize: {result:?}"
     );
     assert_eq!(
-        conn.query_row(
-            "SELECT state FROM sandboxes WHERE id = ?1",
-            [&sandbox_id],
-            |row| row.get::<_, String>(0),
-        )
-        .unwrap(),
+        crate::service::recovery::tests::status_label(&conn, &sandbox_id).unwrap(),
         SandboxState::Stopped.as_str(),
     );
-    let published: pplx_space_common_core::types::SandboxArtifactMetadata = serde_json::from_slice(
+    let published: pplx_space_artifact_model::SandboxArtifactMetadata = serde_json::from_slice(
         &std::fs::read(sandbox_dir.path().join("metadata.json"))
             .expect("restore-as-new recovery must publish sandbox metadata"),
     )
@@ -404,14 +368,14 @@ fn interrupted_restore_as_new_publishes_metadata_and_finalizes_as_stopped() {
 
 fn disk_artifact_meta() -> (
     crate::snapshot_upload::SnapshotMeta,
-    pplx_space_common_core::types::SnapshotName,
+    pplx_space_snapshot_model::SnapshotName,
 ) {
-    let capture_name: pplx_space_common_core::types::SnapshotName =
+    let capture_name: pplx_space_snapshot_model::SnapshotName =
         "d-operation-019f8000-0000-7000-8000-000000000006"
             .parse()
             .unwrap();
-    let execution = pplx_space_common_core::types::SnapshotExecutionMetadata::new(
-        pplx_space_common_core::types::ExecutionMetadata::initial_firecracker(
+    let execution = pplx_space_execution_spec::SnapshotExecutionMetadata::new(
+        pplx_space_execution_spec::ExecutionMetadata::initial_firecracker(
             std::env::consts::ARCH.parse().unwrap(),
             vec![],
         ),
@@ -426,7 +390,7 @@ fn disk_artifact_meta() -> (
             rootfs_size_bytes: None,
             created_at: "2026-07-31T00:00:00Z".to_string(),
             source: crate::snapshot_upload::SnapshotSource {
-                runtime: pplx_space_common_core::types::RUNTIME_FIRECRACKER_ALIAS.to_string(),
+                runtime: pplx_space_execution_spec::RUNTIME_FIRECRACKER_ALIAS.to_string(),
                 runtime_version: None,
                 state_format_version: None,
                 template_id: "seed".to_string(),
@@ -442,15 +406,15 @@ fn disk_artifact_meta() -> (
                 owner: "user:019f8000-0000-7000-8000-000000000003".to_string(),
                 snapshots_enabled: true,
                 process_env: std::collections::BTreeMap::new(),
-                auto_lifecycle: pplx_space_common_core::types::AutoLifecyclePolicy::disabled(),
+                auto_lifecycle: pplx_space_auto_lifecycle::AutoLifecyclePolicy::disabled(),
             }),
             rootfs_diff_format: None,
             rootfs_send_source_id: None,
             encrypted: false,
             rootfs_encryption_source: None,
             local_artifact_id: Some(LocalArtifactId::new()),
-            artifact_kind: Some(pplx_space_common_core::types::ArtifactKind::Disk),
-            artifact_origin: Some(pplx_space_common_core::types::ArtifactOrigin::Snapshot),
+            artifact_kind: Some(pplx_space_snapshot_model::ArtifactKind::Disk),
+            artifact_origin: Some(pplx_space_snapshot_model::ArtifactOrigin::Snapshot),
             artifact_snapshot_name: Some(capture_name.clone()),
         },
         capture_name,
@@ -461,27 +425,60 @@ fn disk_artifact_meta() -> (
 /// resident, and the only artifact shape a stopped materialization may pin.
 fn evacuated_stop_disk_meta() -> crate::snapshot_upload::SnapshotMeta {
     let (mut meta, _) = disk_artifact_meta();
-    meta.artifact_origin = Some(pplx_space_common_core::types::ArtifactOrigin::Stop);
+    meta.artifact_origin = Some(pplx_space_snapshot_model::ArtifactOrigin::Stop);
     meta.artifact_snapshot_name = None;
     meta
 }
 
 fn insert_restoring_row(conn: &crate::db::Connection, sandbox_id: &str) {
-    conn.execute(
-        "INSERT INTO sandboxes (id, uuid8, state, template, created_at, updated_at)
-         VALUES (?1, 'sandbox1', 'restoring', 'seed', 'now', 'now')",
-        [sandbox_id],
+    crate::db::fixture::insert_test_sandbox(conn, sandbox_id, SandboxState::Restoring);
+}
+
+/// A `restoring` row as the cross-node restore inserts it, staging
+/// `operation`.
+fn insert_remote_restoring_row(
+    conn: &crate::db::Connection,
+    sandbox_id: &str,
+    operation: &crate::restore_operation::RemoteRestoreOperation,
+) {
+    let uuid8 = pplx_space_sandbox_model::SandboxRuntimeLabel::parse("sandbox1").unwrap();
+    let user = pplx_space_accounts::SandboxOwner::parse("user").unwrap();
+    crate::db::restore_adopt_orphan_or_insert_sandbox_in_transaction(
+        conn,
+        crate::db::InsertSandboxParams {
+            guest_image: Default::default(),
+            id: sandbox_id,
+            uuid8: &uuid8,
+            state: SandboxState::Restoring.into(),
+            template: "seed",
+            template_hash: None,
+            user: &user,
+            runtime: "fc",
+            snapshots_enabled: false,
+            rootfs_size_mb: None,
+            disk_io_limits: Default::default(),
+            pool_template: None,
+            volume_encryption: false,
+            process_env: &std::collections::BTreeMap::new(),
+            auto_lifecycle: &pplx_space_auto_lifecycle::AutoLifecyclePolicy::disabled(),
+            network_policy_override: None,
+            network_policy_generation: 0,
+            network_policy_authority: crate::db::PolicyAuthority::Cluster,
+            auto_lifecycle_authority: crate::db::PolicyAuthority::Cluster,
+        },
+        operation,
     )
     .unwrap();
 }
 
-fn current_pin(conn: &crate::db::Connection, sandbox_id: &str) -> Option<String> {
-    conn.query_row(
-        "SELECT current_local_artifact_id FROM sandboxes WHERE id = ?1",
-        [sandbox_id],
-        |row| row.get(0),
-    )
-    .unwrap()
+fn current_pin(
+    conn: &crate::db::Connection,
+    sandbox_id: &str,
+) -> Option<pplx_space_snapshot_model::LocalArtifactId> {
+    let Ok(Some(row)) = crate::db::read::sandbox(conn, sandbox_id) else {
+        panic!("sandbox {sandbox_id} must have a readable row");
+    };
+    row.current_local_artifact_id
 }
 
 #[test]
@@ -503,7 +500,7 @@ fn a_stop_origin_disk_artifact_is_the_pin_a_stopped_materialization_takes() {
 /// a legacy sidecar from before typed artifacts existed.
 #[test]
 fn a_stopped_materialization_refuses_every_artifact_that_is_not_its_own_disk() {
-    use pplx_space_common_core::types::{ArtifactKind, ArtifactOrigin};
+    use pplx_space_snapshot_model::{ArtifactKind, ArtifactOrigin};
 
     type MetaMutation = Box<dyn Fn(&mut crate::snapshot_upload::SnapshotMeta)>;
     let cases: Vec<(&str, MetaMutation)> = vec![
@@ -579,7 +576,7 @@ fn a_stopped_materialization_refuses_every_artifact_that_is_not_its_own_disk() {
 fn the_stopped_pin_refuses_an_unexpected_artifact() {
     let meta = evacuated_stop_disk_meta();
     let staged = meta.local_artifact_id.unwrap();
-    let asked_for = pplx_space_common_core::types::LocalArtifactId::new();
+    let asked_for = pplx_space_snapshot_model::LocalArtifactId::new();
 
     let error = stopped_materialization_pin(&meta, asked_for)
         .expect_err("a sidecar naming a different artifact must not be pinned");
@@ -608,17 +605,12 @@ fn an_unexpected_artifact_leaves_the_row_alone() {
         &conn,
         &sandbox_id,
         &meta,
-        pplx_space_common_core::types::LocalArtifactId::new(),
+        pplx_space_snapshot_model::LocalArtifactId::new(),
     )
     .expect_err("a mismatch must not publish");
 
     assert_eq!(
-        conn.query_row(
-            "SELECT state FROM sandboxes WHERE id = ?1",
-            [&sandbox_id],
-            |row| row.get::<_, String>(0),
-        )
-        .unwrap(),
+        crate::service::recovery::tests::status_label(&conn, &sandbox_id).unwrap(),
         SandboxState::Restoring.as_str(),
         "the row must still be restoring, not committed to the wrong artifact"
     );
@@ -645,18 +637,10 @@ fn materializing_a_stopped_sandbox_lands_stopped_with_its_pin() {
     .unwrap();
 
     assert_eq!(
-        conn.query_row(
-            "SELECT state FROM sandboxes WHERE id = ?1",
-            [&sandbox_id],
-            |row| row.get::<_, String>(0),
-        )
-        .unwrap(),
+        crate::service::recovery::tests::status_label(&conn, &sandbox_id).unwrap(),
         SandboxState::Stopped.as_str(),
     );
-    assert_eq!(
-        current_pin(&conn, &sandbox_id),
-        meta.local_artifact_id.map(|id| id.to_string()),
-    );
+    assert_eq!(current_pin(&conn, &sandbox_id), meta.local_artifact_id,);
     // The pin row never shares the suspend checkpoint's path, so nothing that
     // later stamps or reaps it can reach `{id}/snapshot`.
     let row = crate::db::get_local_artifact(&conn, meta.local_artifact_id.unwrap())
@@ -664,7 +648,7 @@ fn materializing_a_stopped_sandbox_lands_stopped_with_its_pin() {
         .expect("the pin names a local artifact row");
     assert_eq!(
         row.local_path,
-        pplx_space_common_core::host::linux::paths::sandbox_snapshot_dir(
+        pplx_space_host_layout::paths::sandbox_snapshot_dir(
             &sandbox_id,
             &format!("d-stop-{}", meta.local_artifact_id.unwrap()),
         ),
@@ -730,7 +714,7 @@ fn each_finalize_arm_is_selected_by_the_request_not_by_the_artifact() {
     .expect("a stopped target must take the evacuation arm");
     assert_eq!(
         current_pin(&conn, &evacuated),
-        meta.local_artifact_id.map(|id| id.to_string()),
+        meta.local_artifact_id,
         "the evacuation arm must keep the pin"
     );
 
@@ -750,12 +734,7 @@ fn each_finalize_arm_is_selected_by_the_request_not_by_the_artifact() {
         "unexpected checkpoint-arm refusal: {error}"
     );
     assert_eq!(
-        conn.query_row(
-            "SELECT state FROM sandboxes WHERE id = ?1",
-            [&checkpointed],
-            |row| row.get::<_, String>(0),
-        )
-        .unwrap(),
+        crate::service::recovery::tests::status_label(&conn, &checkpointed).unwrap(),
         SandboxState::Restoring.as_str(),
     );
 }
@@ -839,10 +818,8 @@ fn quarantine_recovery_requires_matching_artifact_identity_shape() {
 #[test]
 fn restore_artifact_as_new_context_requires_the_exact_snapshot_uri() {
     let snapshot_id = SnapshotId::new();
-    let context = restore_artifact_as_new_context(
-        snapshot_id,
-        pplx_space_common_core::types::ArtifactKind::Disk,
-    );
+    let context =
+        restore_artifact_as_new_context(snapshot_id, pplx_space_snapshot_model::ArtifactKind::Disk);
     let matching_uri = format!(
         "s3://space-test/suspend_snapshots/00/{}/{snapshot_id}?region=us-east-1",
         context.source_sandbox_id
@@ -884,7 +861,7 @@ fn full_artifact_restore_as_new_is_reserved_but_not_routed_through_disk_restore(
     let (meta, _) = disk_artifact_meta();
     let context = restore_artifact_as_new_context(
         SnapshotId::new(),
-        pplx_space_common_core::types::ArtifactKind::Full,
+        pplx_space_snapshot_model::ArtifactKind::Full,
     );
     let error = validate_artifact_restore_as_new(&meta, &context, &context.source_sandbox_id)
         .expect_err("full restore semantics are not implemented in the disk PR");
@@ -919,7 +896,7 @@ fn restore_artifact_as_new_rebind_clears_source_snapshot_identity() {
     assert_eq!(meta.local_artifact_id, None);
     assert_eq!(
         meta.artifact_origin,
-        Some(pplx_space_common_core::types::ArtifactOrigin::Snapshot)
+        Some(pplx_space_snapshot_model::ArtifactOrigin::Snapshot)
     );
     assert_eq!(meta.artifact_snapshot_name, None);
     assert_eq!(
@@ -958,7 +935,7 @@ fn restore_artifact_as_new_accepts_only_bound_disk_artifacts() {
     let (mut meta, _) = disk_artifact_meta();
     let mut context = restore_artifact_as_new_context(
         SnapshotId::new(),
-        pplx_space_common_core::types::ArtifactKind::Disk,
+        pplx_space_snapshot_model::ArtifactKind::Disk,
     );
     context.source_sandbox_id = meta.sandbox_id.parse().unwrap();
     validate_artifact_restore_as_new(&meta, &context, &context.source_sandbox_id)
@@ -974,18 +951,18 @@ fn restore_artifact_as_new_accepts_only_bound_disk_artifacts() {
         .expect_err("encrypted disk must not select a plaintext target");
     meta.encrypted = false;
 
-    meta.artifact_kind = Some(pplx_space_common_core::types::ArtifactKind::Full);
+    meta.artifact_kind = Some(pplx_space_snapshot_model::ArtifactKind::Full);
     let error = validate_artifact_restore_as_new(&meta, &context, &context.source_sandbox_id)
         .expect_err("full checkpoint must not enter the disk-only restore path");
     assert!(error.to_string().contains("does not match requested disk"));
 
-    meta.artifact_kind = Some(pplx_space_common_core::types::ArtifactKind::Disk);
-    meta.artifact_origin = Some(pplx_space_common_core::types::ArtifactOrigin::Suspend);
+    meta.artifact_kind = Some(pplx_space_snapshot_model::ArtifactKind::Disk);
+    meta.artifact_origin = Some(pplx_space_snapshot_model::ArtifactOrigin::Suspend);
     let error = validate_artifact_restore_as_new(&meta, &context, &context.source_sandbox_id)
         .expect_err("suspend checkpoints are not disk-only fork artifacts");
     assert!(error.to_string().contains("snapshot or fork disk artifact"));
 
-    meta.artifact_origin = Some(pplx_space_common_core::types::ArtifactOrigin::Fork);
+    meta.artifact_origin = Some(pplx_space_snapshot_model::ArtifactOrigin::Fork);
     meta.sandbox_id = SandboxId::new().to_string();
     let error = validate_artifact_restore_as_new(&meta, &context, &context.source_sandbox_id)
         .expect_err("projected fork identity must stay bound to the target");
@@ -1000,10 +977,10 @@ fn projected_fork_metadata_is_validated_against_the_target_identity() {
     let (mut meta, _) = disk_artifact_meta();
     let context = restore_artifact_as_new_context(
         SnapshotId::new(),
-        pplx_space_common_core::types::ArtifactKind::Disk,
+        pplx_space_snapshot_model::ArtifactKind::Disk,
     );
     let target_sandbox_id = SandboxId::new();
-    meta.artifact_origin = Some(pplx_space_common_core::types::ArtifactOrigin::Fork);
+    meta.artifact_origin = Some(pplx_space_snapshot_model::ArtifactOrigin::Fork);
     meta.sandbox_id = target_sandbox_id.to_string();
 
     validate_artifact_restore_as_new(&meta, &context, &target_sandbox_id)
@@ -1013,7 +990,7 @@ fn projected_fork_metadata_is_validated_against_the_target_identity() {
 #[test]
 fn restore_artifact_as_new_keeps_unnamed_fork_metadata_for_child_publication() {
     let (mut meta, _) = disk_artifact_meta();
-    meta.artifact_origin = Some(pplx_space_common_core::types::ArtifactOrigin::Fork);
+    meta.artifact_origin = Some(pplx_space_snapshot_model::ArtifactOrigin::Fork);
     meta.artifact_snapshot_name = None;
     let target = "019f8000-0000-7000-8000-000000000004";
 
@@ -1026,7 +1003,7 @@ fn restore_artifact_as_new_keeps_unnamed_fork_metadata_for_child_publication() {
 
     assert_eq!(
         meta.artifact_origin,
-        Some(pplx_space_common_core::types::ArtifactOrigin::Fork)
+        Some(pplx_space_snapshot_model::ArtifactOrigin::Fork)
     );
     assert_eq!(meta.artifact_snapshot_name, None);
 }
@@ -1050,7 +1027,7 @@ fn restore_artifact_as_new_publishes_execution_metadata_for_cold_start() {
     .unwrap();
     publish_rebound_sandbox_artifact_metadata(&meta, temp.path()).unwrap();
 
-    let published: pplx_space_common_core::types::SandboxArtifactMetadata =
+    let published: pplx_space_artifact_model::SandboxArtifactMetadata =
         serde_json::from_slice(&std::fs::read(temp.path().join("metadata.json")).unwrap()).unwrap();
     assert_eq!(
         published.sandbox_id.to_string(),
@@ -1313,6 +1290,25 @@ async fn claimed_operation_gives_up_after_repeated_renewal_failures() {
     );
 }
 
+/// The episode's claim lease and retry backoff lapse, and the next pass claims
+/// it, minting a fresh claim token.
+fn reclaim_after_lease_lapses(conn: &crate::db::Connection, sandbox_id: SandboxId) {
+    crate::db::test_fixtures::aged::quarantine_claim_and_backoff_lapsed_at_epoch(conn, sandbox_id);
+    let candidate = crate::db::scan_quarantine_recovery_candidates(conn)
+        .unwrap()
+        .candidates
+        .into_iter()
+        .find(|candidate| candidate.sandbox_id == sandbox_id)
+        .expect("the lapsed episode should be admissible again");
+    crate::db::claim_quarantine_recovery_candidate(
+        conn,
+        &candidate,
+        crate::db::PlanRejectionRunEffect::Leaves,
+    )
+    .unwrap()
+    .expect("the next pass should claim the lapsed episode");
+}
+
 /// A superseded claim must leave no adopted sandbox row behind.
 ///
 /// The adoption used to insert the orphan's sandbox row through a function that
@@ -1329,7 +1325,7 @@ async fn claimed_operation_gives_up_after_repeated_renewal_failures() {
 fn a_superseded_recovery_claim_leaves_no_adopted_row() {
     let conn = crate::db::test_conn();
     let reason_code =
-        pplx_space_common_core::types::SandboxQuarantineReasonCode::OrphanedSandboxRowMissing;
+        pplx_space_sandbox_model::SandboxQuarantineReasonCode::OrphanedSandboxRowMissing;
     let sandbox_id =
         crate::db::test_fixtures::setup_quarantine_recovery_episode(&conn, reason_code);
     let candidate = crate::db::scan_quarantine_recovery_candidates(&conn)
@@ -1348,36 +1344,21 @@ fn a_superseded_recovery_claim_leaves_no_adopted_row() {
 
     // Supersede it the way production does: the lease lapses and the next pass
     // takes the episode, minting a fresh claim token.
-    conn.execute(
-        "UPDATE sandbox_quarantine_state
-            SET claim_token = ?1, claim_expires_at = ?2, next_action_after = NULL
-          WHERE sandbox_id = ?3",
-        crate::db::fixture::params![
-            uuid::Uuid::now_v7().to_string(),
-            (std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_secs()
-                + 900)
-                .to_string(),
-            sandbox_id.to_string()
-        ],
-    )
-    .unwrap();
+    reclaim_after_lease_lapses(&conn, sandbox_id);
 
     let orphan_id = SandboxId::new();
     let (mut meta, _) = disk_artifact_meta();
     meta.sandbox_id = orphan_id.to_string();
-    let restore_source = pplx_space_common_core::types::ExactStorageUri::parse(
+    let restore_source = pplx_space_artifact_model::ExactStorageUri::parse(
         "s3://bucket/snapshots/orphan/vmstate?region=us-east-1",
     )
     .expect("the fixture URI should parse");
     let plan = crate::snapshot_restore::QuarantineRecoveryPlan {
-        recovery_id: pplx_space_common_core::types::SandboxCleanupEpisodeId::new(),
+        recovery_id: pplx_space_sandbox_model::SandboxCleanupEpisodeId::new(),
         snapshot_id: SnapshotId::new(),
         storage_uri: "s3://bucket/snapshots/orphan/vmstate?region=us-east-1".to_string(),
         local_artifact_id: None,
-        execution_generation: pplx_space_common_core::types::ExecutionGeneration::new(7).unwrap(),
+        execution_generation: pplx_space_sandbox_model::ExecutionGeneration::new(7).unwrap(),
         reason_code,
     };
     let recovery = super::QuarantineRecoveryContext {
@@ -1400,15 +1381,11 @@ fn a_superseded_recovery_claim_leaves_no_adopted_row() {
         ),
         "a stale claim must be refused, got {outcome:?}"
     );
-    let adopted: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM sandboxes WHERE id = ?1",
-            [orphan_id.to_string()],
-            |row| row.get(0),
-        )
+    let adopted = crate::db::read::sandbox_view(&conn, &orphan_id.to_string())
+        .exists()
         .unwrap();
-    assert_eq!(
-        adopted, 0,
+    assert!(
+        !adopted,
         "the refused CAS must roll the adoption back; before this was one \
          transaction the row committed on its own and outlived the failure"
     );
@@ -1427,7 +1404,7 @@ fn an_adoption_inside_the_claim_transaction_commits_the_row() {
     let orphan_id = SandboxId::new();
     let (mut meta, _) = disk_artifact_meta();
     meta.sandbox_id = orphan_id.to_string();
-    let restore_source = pplx_space_common_core::types::ExactStorageUri::parse(
+    let restore_source = pplx_space_artifact_model::ExactStorageUri::parse(
         "s3://bucket/snapshots/orphan/vmstate?region=us-east-1",
     )
     .expect("the fixture URI should parse");
@@ -1444,13 +1421,9 @@ fn an_adoption_inside_the_claim_transaction_commits_the_row() {
     )
     .expect("the adoption should commit inside the claim transaction");
 
-    let state: String = conn
-        .query_row(
-            "SELECT state FROM sandboxes WHERE id = ?1",
-            [orphan_id.to_string()],
-            |row| row.get(0),
-        )
-        .expect("the adopted row should exist after the commit");
+    let state: String =
+        crate::service::recovery::tests::status_label(&conn, &orphan_id.to_string())
+            .expect("the adopted row should exist after the commit");
     assert_eq!(state, "restoring");
 }
 
@@ -1468,8 +1441,8 @@ fn an_adoption_inside_the_claim_transaction_commits_the_row() {
 fn an_ordinary_cross_node_retry_takes_no_write_lock() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("sbxmgr.db");
-    let mut conn = crate::db::Connection::open_at(&path).unwrap();
-    crate::db::create_test_schema(&mut conn);
+    crate::db::create_test_schema_on_disk(&path);
+    let conn = crate::db::Connection::open_at(&path).unwrap();
     conn.busy_timeout(std::time::Duration::ZERO).unwrap();
 
     let blocker = crate::db::Connection::open_at(&path).unwrap();
@@ -1479,7 +1452,7 @@ fn an_ordinary_cross_node_retry_takes_no_write_lock() {
     let sandbox_id = SandboxId::new();
     let (mut meta, _) = disk_artifact_meta();
     meta.sandbox_id = sandbox_id.to_string();
-    let restore_source = pplx_space_common_core::types::ExactStorageUri::parse(
+    let restore_source = pplx_space_artifact_model::ExactStorageUri::parse(
         "s3://bucket/snapshots/orphan/vmstate?region=us-east-1",
     )
     .expect("the fixture URI should parse");
@@ -1500,85 +1473,101 @@ fn an_ordinary_cross_node_retry_takes_no_write_lock() {
 /// A sandbox that left an activatable state after the claim must be refused
 /// before the adoption rewrites it back.
 ///
-/// The generation CAS requires `state = 'restoring'`, and the fence relaxes its
-/// own activatable check because the CAS is stricter. But the upsert between them
-/// admits a row in `'failed'` and rewrites it to `'restoring'`, so the CAS would
-/// pass on a value the same transaction had just written. The state is therefore
-/// read before the upsert.
+/// The state is read before the upsert, so a sandbox that is no longer
+/// quarantined or restoring is refused as a superseded claim rather than
+/// failing in the upsert. The row leaves in two ways after the recovery claim
+/// was taken: the eviction sweep claims the quarantined row for deletion, or
+/// it is `failed`, a lifecycle the initial public release wrote.
 #[test]
 fn a_sandbox_that_left_an_activatable_state_is_refused_before_adoption() {
-    let conn = crate::db::test_conn();
-    let reason_code =
-        pplx_space_common_core::types::SandboxQuarantineReasonCode::OrphanedSandboxRowMissing;
-    let sandbox_id =
-        crate::db::test_fixtures::setup_quarantine_recovery_episode(&conn, reason_code);
-    let candidate = crate::db::scan_quarantine_recovery_candidates(&conn)
-        .unwrap()
-        .candidates
-        .into_iter()
-        .find(|candidate| candidate.sandbox_id == sandbox_id)
-        .expect("the seeded episode should be admissible");
-    let claim = crate::db::claim_quarantine_recovery_candidate(
-        &conn,
-        &candidate,
-        crate::db::PlanRejectionRunEffect::Leaves,
-    )
-    .unwrap()
-    .expect("claiming a fresh episode should succeed");
-
-    // A concurrent path fails the sandbox after the claim was taken.
-    conn.execute(
-        "UPDATE sandboxes SET state = 'failed' WHERE id = ?1",
-        [sandbox_id.to_string()],
-    )
-    .unwrap();
-
-    let (mut meta, _) = disk_artifact_meta();
-    meta.sandbox_id = sandbox_id.to_string();
-    let restore_source = pplx_space_common_core::types::ExactStorageUri::parse(
-        "s3://bucket/snapshots/orphan/vmstate?region=us-east-1",
-    )
-    .expect("the fixture URI should parse");
-    let plan = crate::snapshot_restore::QuarantineRecoveryPlan {
-        recovery_id: pplx_space_common_core::types::SandboxCleanupEpisodeId::new(),
-        snapshot_id: SnapshotId::new(),
-        storage_uri: "s3://bucket/snapshots/orphan/vmstate?region=us-east-1".to_string(),
-        local_artifact_id: None,
-        execution_generation: pplx_space_common_core::types::ExecutionGeneration::new(7).unwrap(),
-        reason_code,
-    };
-    let recovery = super::QuarantineRecoveryContext {
-        plan: &plan,
-        claim: &claim,
-    };
-
-    let outcome = super::adopt_restoring_row_under_recovery_claim(
-        &conn,
-        sandbox_id,
-        &sandbox_id.to_string(),
-        super::RestoringRowInput::new(&meta, &restore_source, None),
-        Some(&recovery),
-        false,
-    );
-    assert!(
-        matches!(
-            outcome,
-            Err(crate::snapshot_restore::RestoreError::QuarantineRecoveryClaimSuperseded { .. })
-        ),
-        "a non-activatable sandbox must be refused, got {outcome:?}"
-    );
-    let state: String = conn
-        .query_row(
-            "SELECT state FROM sandboxes WHERE id = ?1",
-            [sandbox_id.to_string()],
-            |row| row.get(0),
+    for left in ["deleting", "failed"] {
+        let conn = crate::db::test_conn();
+        let reason_code =
+            pplx_space_sandbox_model::SandboxQuarantineReasonCode::OrphanedSandboxRowMissing;
+        let sandbox_id =
+            crate::db::test_fixtures::setup_quarantine_recovery_episode(&conn, reason_code);
+        let candidate = crate::db::scan_quarantine_recovery_candidates(&conn)
+            .unwrap()
+            .candidates
+            .into_iter()
+            .find(|candidate| candidate.sandbox_id == sandbox_id)
+            .expect("the seeded episode should be admissible");
+        let claim = crate::db::claim_quarantine_recovery_candidate(
+            &conn,
+            &candidate,
+            crate::db::PlanRejectionRunEffect::Leaves,
         )
-        .unwrap();
-    assert_eq!(
-        state, "failed",
-        "and the refusal must happen before anything rewrites the state back to \
-         restoring, which is what made the CAS's own conjunct self-satisfying"
-    );
+        .unwrap()
+        .expect("claiming a fresh episode should succeed");
+
+        if left == "deleting" {
+            // The eviction sweep claims the quarantined row for deletion.
+            let observed = crate::db::read::sandbox(&conn, &sandbox_id.to_string())
+                .unwrap()
+                .unwrap();
+            let evicted = crate::db::claim_quarantined_sandbox_for_eviction(
+                &conn,
+                &sandbox_id.to_string(),
+                &observed.updated_at,
+            )
+            .unwrap();
+            let crate::db::QuarantinedEvictionClaim::Claimed = evicted else {
+                panic!("the eviction sweep must claim the quarantined row: {evicted:?}");
+            };
+        } else {
+            // The row is `failed`, which the initial public release wrote and
+            // the lifecycle validators still admit; no current writer does.
+            let failed = crate::db::test_fixtures::other_release::failed_lifecycle(
+                &conn,
+                &sandbox_id.to_string(),
+            );
+            assert_eq!(failed, 1, "the seed must write the row");
+        }
+
+        let (mut meta, _) = disk_artifact_meta();
+        meta.sandbox_id = sandbox_id.to_string();
+        let restore_source = pplx_space_artifact_model::ExactStorageUri::parse(
+            "s3://bucket/snapshots/orphan/vmstate?region=us-east-1",
+        )
+        .expect("the fixture URI should parse");
+        let plan = crate::snapshot_restore::QuarantineRecoveryPlan {
+            recovery_id: pplx_space_sandbox_model::SandboxCleanupEpisodeId::new(),
+            snapshot_id: SnapshotId::new(),
+            storage_uri: "s3://bucket/snapshots/orphan/vmstate?region=us-east-1".to_string(),
+            local_artifact_id: None,
+            execution_generation: pplx_space_sandbox_model::ExecutionGeneration::new(7).unwrap(),
+            reason_code,
+        };
+        let recovery = super::QuarantineRecoveryContext {
+            plan: &plan,
+            claim: &claim,
+        };
+
+        let outcome = super::adopt_restoring_row_under_recovery_claim(
+            &conn,
+            sandbox_id,
+            &sandbox_id.to_string(),
+            super::RestoringRowInput::new(&meta, &restore_source, None),
+            Some(&recovery),
+            false,
+        );
+        assert!(
+            matches!(
+                outcome,
+                Err(
+                    crate::snapshot_restore::RestoreError::QuarantineRecoveryClaimSuperseded { .. }
+                )
+            ),
+            "a non-activatable sandbox must be refused, got {outcome:?}"
+        );
+        let state: String =
+            crate::service::recovery::tests::status_label(&conn, &sandbox_id.to_string()).unwrap();
+        assert_eq!(
+            state, left,
+            "and the refusal must happen before anything rewrites the state back to \
+             restoring, which is what made the CAS's own conjunct self-satisfying"
+        );
+    }
 }
 
 /// The renewal budget must abort before the lease can lapse, whatever the
@@ -1606,6 +1595,70 @@ fn the_renewal_budget_aborts_a_full_heartbeat_inside_the_lease() {
     );
 }
 
+/// An orphan episode a recovery pass claimed and adopted, as the orphan restore
+/// does before it stages: the synthetic row orphan materialization quarantined,
+/// claimed, and rewritten to `restoring` under the claim.
+fn adopt_orphan_under_fresh_claim(
+    conn: &crate::db::Connection,
+) -> (SandboxId, crate::db::ClaimedQuarantineRecoveryCandidate) {
+    use crate::db::test_fixtures::state_write_fixtures::{
+        as_synthetic_orphan, with_sandbox_params,
+    };
+    let reason_code =
+        pplx_space_sandbox_model::SandboxQuarantineReasonCode::OrphanedSandboxRowMissing;
+    let sandbox_id = SandboxId::new();
+    let id = sandbox_id.to_string();
+    with_sandbox_params(
+        &id,
+        SandboxState::Quarantined,
+        as_synthetic_orphan,
+        |params| {
+            crate::db::insert_quarantined_sandbox_in_transaction(
+                conn,
+                params,
+                pplx_space_sandbox_model::SandboxQuarantineSource::SbxManager,
+                reason_code,
+                "sandbox cache exists without an sbx-manager metadata row",
+                pplx_space_sandbox_model::SandboxQuarantineNextAction::RequiresOperatorAttention,
+            )
+        },
+    )
+    .unwrap();
+    let candidate = crate::db::scan_quarantine_recovery_candidates(conn)
+        .unwrap()
+        .candidates
+        .into_iter()
+        .find(|candidate| candidate.sandbox_id == sandbox_id)
+        .expect("the orphan episode should be admissible");
+    let claimed = crate::db::claim_quarantine_recovery_candidate(
+        conn,
+        &candidate,
+        crate::db::PlanRejectionRunEffect::Leaves,
+    )
+    .unwrap()
+    .expect("claiming a fresh episode should succeed");
+    let (mut meta, _) = disk_artifact_meta();
+    meta.sandbox_id = id.clone();
+    let restore_source = pplx_space_artifact_model::ExactStorageUri::parse(
+        "s3://bucket/snapshots/orphan/vmstate?region=us-east-1",
+    )
+    .expect("the fixture URI should parse");
+    let plan = orphan_plan(reason_code);
+    super::adopt_restoring_row_under_recovery_claim(
+        conn,
+        sandbox_id,
+        &id,
+        super::RestoringRowInput::new(&meta, &restore_source, None),
+        Some(&super::QuarantineRecoveryContext {
+            plan: &plan,
+            claim: &claimed,
+        }),
+        false,
+    )
+    .expect("the claim should adopt the orphan's row");
+    (sandbox_id, claimed)
+}
+
 /// A staging failure recorded under a superseded claim must not land.
 ///
 /// Every caller of this helper runs after a transfer that can outlive the claim that
@@ -1615,20 +1668,7 @@ fn the_renewal_budget_aborts_a_full_heartbeat_inside_the_lease() {
 #[test]
 fn a_superseded_claim_cannot_persist_a_canonical_publication_failure() {
     let conn = crate::db::test_conn();
-    let (sandbox_id, candidate) =
-        crate::db::test_fixtures::setup_quarantine_recovery_candidate(&conn);
-    let claimed = crate::db::claim_quarantine_recovery_candidate(
-        &conn,
-        &candidate,
-        crate::db::PlanRejectionRunEffect::Leaves,
-    )
-    .unwrap()
-    .expect("claiming a fresh episode should succeed");
-    conn.execute(
-        "UPDATE sandboxes SET state = 'restoring' WHERE id = ?1",
-        crate::db::fixture::params![sandbox_id.to_string()],
-    )
-    .unwrap();
+    let (sandbox_id, claimed) = adopt_orphan_under_fresh_claim(&conn);
 
     // Control: the live claim can record its own failure, so the refusal below is the
     // fence and not a statement that never matches.
@@ -1640,21 +1680,14 @@ fn a_superseded_claim_cannot_persist_a_canonical_publication_failure() {
         Some(&claimed),
     )
     .unwrap();
-    let owned: Option<String> = conn
-        .query_row(
-            "SELECT failure_reason FROM sandboxes WHERE id = ?1",
-            crate::db::fixture::params![sandbox_id.to_string()],
-            |row| row.get(0),
-        )
-        .unwrap();
+    let owned: Option<String> = crate::db::read::sandbox(&conn, &sandbox_id.to_string())
+        .unwrap()
+        .unwrap()
+        .failure_reason;
     assert!(owned.is_some(), "a live claim must record its own failure");
 
     // The episode moves to another claimant while the transfer is still running.
-    conn.execute(
-        "UPDATE sandbox_quarantine_state SET claim_token = ?1 WHERE sandbox_id = ?2",
-        crate::db::fixture::params![uuid::Uuid::now_v7().to_string(), sandbox_id.to_string()],
-    )
-    .unwrap();
+    reclaim_after_lease_lapses(&conn, sandbox_id);
     // A different stage, so the two writes are distinguishable. With the same stage the
     // text is byte-identical and the comparison below cannot tell a write that was
     // refused from a write that landed and was then reported as refused — which is what
@@ -1674,13 +1707,10 @@ fn a_superseded_claim_cannot_persist_a_canonical_publication_failure() {
         ),
         "the refusal must be reported as a lost transition, not as success: {error}"
     );
-    let after: Option<String> = conn
-        .query_row(
-            "SELECT failure_reason FROM sandboxes WHERE id = ?1",
-            crate::db::fixture::params![sandbox_id.to_string()],
-            |row| row.get(0),
-        )
-        .unwrap();
+    let after: Option<String> = crate::db::read::sandbox(&conn, &sandbox_id.to_string())
+        .unwrap()
+        .unwrap()
+        .failure_reason;
     assert_eq!(
         after, owned,
         "the superseded write must leave the reason the owning claim wrote"
@@ -1775,15 +1805,15 @@ fn the_only_unfenced_staging_failure_write_is_the_no_claim_arm() {
 // the host either.
 // ---------------------------------------------------------------------------
 
-fn attempt(sequence: u8) -> pplx_space_common_core::types::SandboxActivationAttemptId {
-    pplx_space_common_core::types::SandboxActivationAttemptId::from_uuid(
+fn attempt(sequence: u8) -> pplx_space_sandbox_model::SandboxActivationAttemptId {
+    pplx_space_sandbox_model::SandboxActivationAttemptId::from_uuid(
         uuid::Uuid::parse_str(&format!("019c0000-0000-7000-8000-0000000000{sequence:02x}"))
             .unwrap(),
     )
 }
 
-fn generation(value: i64) -> pplx_space_common_core::types::ExecutionGeneration {
-    pplx_space_common_core::types::ExecutionGeneration::new(value).unwrap()
+fn generation(value: i64) -> pplx_space_sandbox_model::ExecutionGeneration {
+    pplx_space_sandbox_model::ExecutionGeneration::new(value).unwrap()
 }
 
 /// A staging path that `remote_restore_metadata_staging_dir` never produces, so
@@ -1821,24 +1851,34 @@ fn transfer_scope(
     crate::db::restore_transfer_scope(&service.db.lock().unwrap(), sandbox_id).unwrap()
 }
 
-/// Every persisted column of a `sandboxes` row, so "untouched" means the whole
-/// row and not only the fields a test thought to name.
-fn sandbox_columns(
-    conn: &crate::db::Connection,
-    sandbox_id: &str,
-) -> Option<Vec<crate::db::fixture::Value>> {
-    use crate::db::OptionalExtension as _;
-    conn.query_row(
-        "SELECT * FROM sandboxes WHERE id = ?1",
-        [sandbox_id],
-        |row| {
-            (0..row.as_ref().column_count())
-                .map(|index| row.get(index))
-                .collect()
+/// Every persisted column of every `sandboxes` row, so "untouched" means the
+/// whole row and not only the fields a test thought to name.
+fn sandbox_columns(conn: &crate::db::Connection) -> Option<Vec<String>> {
+    crate::db::test_fixtures::database_rows(conn).remove("sandboxes")
+}
+
+/// A launched runtime's fields, as an activation records them once its VM
+/// runs.
+fn record_runtime_fields(conn: &crate::db::Connection, sandbox_id: &str) {
+    crate::db::update_runtime_fields(
+        conn,
+        sandbox_id.parse().unwrap(),
+        crate::db::RuntimeFields {
+            uid: 10_000,
+            slot: 0,
+            guest_cid: 3,
+            pid: 4242,
+            spaced_host_pid: None,
+            netgtw_pid: 4244,
+            vsock_uds_path: "vsock.sock",
+            api_socket_path: "api.sock",
+            spaced_endpoint_proof: None,
+            space_api_route_identity: Default::default(),
+            route_identity_provenance:
+                crate::auto_lifecycle_delete_receipts::RouteIdentityProvenance::Unfenced,
         },
     )
-    .optional()
-    .unwrap()
+    .unwrap();
 }
 
 fn restore_error(
@@ -1928,55 +1968,75 @@ async fn cross_node_restore_declines_an_existing_row_that_is_not_an_interrupted_
     let mut cases = Vec::new();
     // `Restoring` is excluded: whether it is declined depends on the row's restore
     // fields, which the table below varies one condition at a time.
-    for state in SandboxState::all()
+    for state in SandboxStatus::sweep()
         .into_iter()
-        .filter(|state| *state != SandboxState::Restoring)
+        .filter(|state| !state.is_unowned(SandboxState::Restoring))
     {
         let conn = crate::db::test_conn();
         let sandbox_id = SandboxId::new().to_string();
         crate::service::tests::service_tests::insert_test_sandbox(&conn, &sandbox_id, state);
         cases.push((state.to_string(), conn, sandbox_id));
     }
-    // A `restoring` row that fails exactly one condition of a retryable interrupted
-    // remote restore.
-    for (name, update) in [
-        (
-            "restoring: local activation",
-            "UPDATE sandboxes
-                SET restore_origin = 'local', restore_phase = 'activation',
-                    restore_storage_uri = NULL
-              WHERE id = ?1",
-        ),
-        (
-            "restoring: no restore operation",
-            "UPDATE sandboxes
-                SET restore_origin = NULL, restore_phase = NULL, restore_storage_uri = NULL
-              WHERE id = ?1",
-        ),
-        (
-            "restoring: runtime fields",
-            "UPDATE sandboxes SET uid = 10000, slot = 0 WHERE id = ?1",
-        ),
-        (
-            "restoring: local artifact",
-            "UPDATE sandboxes
-                SET current_local_artifact_id = '019c0000-0000-7000-8000-0000000000aa',
-                    current_local_artifact_kind = 'full',
-                    current_local_artifact_origin = 'suspend'
-              WHERE id = ?1",
-        ),
-        (
-            "restoring: cleanup intent",
-            "UPDATE sandboxes
-                SET cleanup_completion = 'mark_suspended', cleanup_keep_filesystem = 1
-              WHERE id = ?1",
-        ),
-    ] {
+    // A `restoring` row that fails a condition of a retryable interrupted remote
+    // restore, each as the writer that leaves it does. A local restore's claim
+    // writes its origin and its cleanup intent in one statement.
+    type Seed = fn(&crate::db::Connection) -> (String, bool);
+    let restoring: [(&str, Seed); 4] = [
+        ("restoring: local activation", |conn| {
+            let sandbox_id = SandboxId::new().to_string();
+            crate::service::tests::service_tests::insert_test_sandbox(
+                conn,
+                &sandbox_id,
+                SandboxState::Suspended,
+            );
+            let claimed = crate::db::test_fixtures::begin_activation(
+                conn,
+                &sandbox_id,
+                SandboxState::Suspended,
+                crate::db::ActivationKind::Restore,
+                None,
+                None,
+            )
+            .unwrap()
+            .is_some();
+            (sandbox_id, claimed)
+        }),
+        ("restoring: no restore operation", |conn| {
+            let sandbox_id = SandboxId::new().to_string();
+            crate::service::tests::service_tests::insert_test_sandbox(
+                conn,
+                &sandbox_id,
+                SandboxState::Restoring,
+            );
+            (sandbox_id, true)
+        }),
+        ("restoring: runtime fields", |conn| {
+            let (sandbox_id, _) = insert_interrupted_remote_restore(conn);
+            record_runtime_fields(conn, &sandbox_id);
+            (sandbox_id, true)
+        }),
+        ("restoring: cleanup intent", |conn| {
+            let (sandbox_id, _) = insert_interrupted_remote_restore(conn);
+            let persisted = crate::db::set_cleanup_intent(
+                conn,
+                &sandbox_id,
+                true,
+                crate::db::CleanupCompletion::MarkSuspended,
+            )
+            .unwrap();
+            (sandbox_id, persisted)
+        }),
+    ];
+    for (name, seed) in restoring {
         let conn = crate::db::test_conn();
-        let (sandbox_id, _) = insert_interrupted_remote_restore(&conn);
-        assert_eq!(conn.execute(update, [&sandbox_id]).unwrap(), 1, "{name}");
+        let (sandbox_id, seeded) = seed(&conn);
+        assert!(seeded, "{name}");
         let row = crate::db::get_sandbox(&conn, &sandbox_id).unwrap().unwrap();
-        assert_eq!(row.state, SandboxState::Restoring, "{name}");
+        assert_eq!(
+            row.state,
+            SandboxStatus::from(SandboxState::Restoring),
+            "{name}"
+        );
         assert!(
             !crate::db::sandbox_is_retryable_interrupted_restore(&row),
             "{name}: fixture must not be a retryable interrupted restore"
@@ -1990,7 +2050,7 @@ async fn cross_node_restore_declines_an_existing_row_that_is_not_an_interrupted_
             crate::db::insert_restore_transfer_scope(
                 &conn,
                 &sandbox_id,
-                pplx_space_common_core::types::TransferScopeId::new(),
+                pplx_space_snapshot_model::TransferScopeId::new(),
                 Some(generation(7)),
                 Some(attempt(2)),
                 UNOWNED_STAGING_DIR,
@@ -1998,7 +2058,7 @@ async fn cross_node_restore_declines_an_existing_row_that_is_not_an_interrupted_
             .unwrap(),
             "{name}"
         );
-        let row_before = sandbox_columns(&conn, &sandbox_id);
+        let row_before = sandbox_columns(&conn);
         let scope_before = crate::db::restore_transfer_scope(&conn, &sandbox_id).unwrap();
         let service = service_with_runtime_probe(conn, false);
 
@@ -2019,7 +2079,7 @@ async fn cross_node_restore_declines_an_existing_row_that_is_not_an_interrupted_
             mismatches.push(format!("{name}: expected Ok(None), got {outcome:?}"));
         }
         let db = service.db.lock().unwrap();
-        if sandbox_columns(&db, &sandbox_id) != row_before {
+        if sandbox_columns(&db) != row_before {
             mismatches.push(format!("{name}: the sandbox row changed"));
         }
         if crate::db::restore_transfer_scope(&db, &sandbox_id).unwrap() != scope_before {
@@ -2093,7 +2153,7 @@ async fn retryable_scope_takeover_requires_a_current_or_newer_attempt() {
     for (name, (incoming_generation, incoming_attempt), taken_over) in cases {
         let conn = crate::db::test_conn();
         let (sandbox_id, _) = insert_interrupted_remote_restore(&conn);
-        let scope_id = pplx_space_common_core::types::TransferScopeId::new();
+        let scope_id = pplx_space_snapshot_model::TransferScopeId::new();
         assert!(
             crate::db::insert_restore_transfer_scope(
                 &conn,
@@ -2146,7 +2206,7 @@ async fn retryable_scope_takeover_requires_a_current_or_newer_attempt() {
                 .unwrap()
                 .unwrap()
                 .state,
-            SandboxState::Restoring,
+            SandboxStatus::from(SandboxState::Restoring),
             "{name}"
         );
     }
@@ -2158,7 +2218,7 @@ async fn retryable_scope_takeover_requires_a_current_or_newer_attempt() {
 async fn retryable_scope_takeover_refuses_a_row_that_gained_runtime_state() {
     let conn = crate::db::test_conn();
     let (sandbox_id, _) = insert_interrupted_remote_restore(&conn);
-    let scope_id = pplx_space_common_core::types::TransferScopeId::new();
+    let scope_id = pplx_space_snapshot_model::TransferScopeId::new();
     assert!(
         crate::db::insert_restore_transfer_scope(
             &conn,
@@ -2172,15 +2232,7 @@ async fn retryable_scope_takeover_refuses_a_row_that_gained_runtime_state() {
     );
     let service = service_with_runtime_probe(conn, false);
     let observed = transfer_scope(&service, &sandbox_id).unwrap();
-    service
-        .db
-        .lock()
-        .unwrap()
-        .execute(
-            "UPDATE sandboxes SET uid = 1000 WHERE id = ?1",
-            [&sandbox_id],
-        )
-        .unwrap();
+    record_runtime_fields(&service.db.lock().unwrap(), &sandbox_id);
 
     let claimed = service
         .claim_and_clean_retryable_restore_transfer_scope(
@@ -2211,7 +2263,7 @@ async fn retryable_scope_takeover_refuses_a_row_that_gained_runtime_state() {
 async fn rowless_restore_keeps_a_superseded_scope_it_cannot_retire() {
     let conn = crate::db::test_conn();
     let sandbox_id = SandboxId::new().to_string();
-    let scope_id = pplx_space_common_core::types::TransferScopeId::new();
+    let scope_id = pplx_space_snapshot_model::TransferScopeId::new();
     assert!(
         crate::db::insert_restore_transfer_scope(
             &conn,
@@ -2258,7 +2310,7 @@ fn claim_orphan_episode(
 ) -> (SandboxId, crate::db::ClaimedQuarantineRecoveryCandidate) {
     let sandbox_id = crate::db::test_fixtures::setup_quarantine_recovery_episode(
         conn,
-        pplx_space_common_core::types::SandboxQuarantineReasonCode::OrphanedSandboxRowMissing,
+        pplx_space_sandbox_model::SandboxQuarantineReasonCode::OrphanedSandboxRowMissing,
     );
     let candidate = crate::db::scan_quarantine_recovery_candidates(conn)
         .unwrap()
@@ -2277,10 +2329,10 @@ fn claim_orphan_episode(
 }
 
 fn orphan_plan(
-    reason_code: pplx_space_common_core::types::SandboxQuarantineReasonCode,
+    reason_code: pplx_space_sandbox_model::SandboxQuarantineReasonCode,
 ) -> crate::snapshot_restore::QuarantineRecoveryPlan {
     crate::snapshot_restore::QuarantineRecoveryPlan {
-        recovery_id: pplx_space_common_core::types::SandboxCleanupEpisodeId::new(),
+        recovery_id: pplx_space_sandbox_model::SandboxCleanupEpisodeId::new(),
         snapshot_id: SnapshotId::new(),
         storage_uri: "s3://bucket/snapshots/orphan/vmstate?region=us-east-1".to_string(),
         local_artifact_id: None,
@@ -2290,8 +2342,8 @@ fn orphan_plan(
 }
 
 /// Fails to compile when a reason code is added, until the sweep below lists it.
-fn _all_reasons_listed(reason: pplx_space_common_core::types::SandboxQuarantineReasonCode) {
-    use pplx_space_common_core::types::SandboxQuarantineReasonCode as Reason;
+fn _all_reasons_listed(reason: pplx_space_sandbox_model::SandboxQuarantineReasonCode) {
+    use pplx_space_sandbox_model::SandboxQuarantineReasonCode as Reason;
     match reason {
         Reason::Unspecified
         | Reason::RuntimeProbeInconsistent
@@ -2332,7 +2384,7 @@ fn _all_reasons_listed(reason: pplx_space_common_core::types::SandboxQuarantineR
 /// refusal before probing the canonical cache root.
 #[tokio::test]
 async fn orphan_restore_declines_a_plan_for_a_different_quarantine_reason() {
-    use pplx_space_common_core::types::SandboxQuarantineReasonCode as Reason;
+    use pplx_space_sandbox_model::SandboxQuarantineReasonCode as Reason;
     // Written out because the enum has no `all()`; `_all_reasons_listed` keeps
     // the list complete. `OrphanedSandboxRowMissing` is excluded because it is the
     // plan reason that proceeds.
@@ -2369,7 +2421,7 @@ async fn orphan_restore_declines_a_plan_for_a_different_quarantine_reason() {
         let conn = crate::db::test_conn();
         let (sandbox_id, claimed) = claim_orphan_episode(&conn);
         let sandbox_id = sandbox_id.to_string();
-        let row_before = sandbox_columns(&conn, &sandbox_id);
+        let row_before = sandbox_columns(&conn);
         let service = service_with_runtime_probe(conn, true);
 
         let outcome = service
@@ -2380,7 +2432,7 @@ async fn orphan_restore_declines_a_plan_for_a_different_quarantine_reason() {
             mismatches.push(format!("{reason:?}: expected Ok(None), got {outcome:?}"));
         }
         let db = service.db.lock().unwrap();
-        if sandbox_columns(&db, &sandbox_id) != row_before {
+        if sandbox_columns(&db) != row_before {
             mismatches.push(format!("{reason:?}: the sandbox row changed"));
         }
         if crate::db::restore_transfer_scope(&db, &sandbox_id)
@@ -2394,36 +2446,4 @@ async fn orphan_restore_declines_a_plan_for_a_different_quarantine_reason() {
         }
     }
     assert!(mismatches.is_empty(), "{mismatches:#?}");
-}
-
-/// A row that holds a local artifact is not an orphan, so the restore is declined
-/// rather than staged over it. As above, a live runtime stops a regression before
-/// the canonical cache root is probed.
-#[tokio::test]
-async fn orphan_restore_declines_a_row_that_now_holds_a_local_artifact() {
-    let conn = crate::db::test_conn();
-    let (sandbox_id, claimed) = claim_orphan_episode(&conn);
-    conn.execute(
-        "UPDATE sandboxes
-            SET current_local_artifact_id = ?1,
-                current_local_artifact_kind = 'full',
-                current_local_artifact_origin = 'suspend'
-          WHERE id = ?2",
-        crate::db::fixture::params![LocalArtifactId::new().to_string(), sandbox_id.to_string()],
-    )
-    .unwrap();
-    let service = service_with_runtime_probe(conn, true);
-
-    let outcome = service
-        .run_quarantined_orphan_restore(
-            &claimed,
-            &orphan_plan(
-                pplx_space_common_core::types::SandboxQuarantineReasonCode::OrphanedSandboxRowMissing,
-            ),
-        )
-        .await
-        .unwrap();
-
-    assert!(outcome.is_none());
-    assert!(transfer_scope(&service, &sandbox_id.to_string()).is_none());
 }

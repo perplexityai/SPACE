@@ -14,11 +14,14 @@ use axum::{
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use futures_util::{Stream, StreamExt, stream};
 use http_body_util::BodyExt;
-use pplx_space_common_core::types::{GuestUserName, SandboxId, validate_linux_guest_path_input};
-use pplx_space_common_svc::bootstrap::wrap_grpc_client_channel;
+use pplx_space_common_grpc::trace_grpc_client_transport as wrap_grpc_client_channel;
+use pplx_space_guest_process::{GuestUserName, validate_linux_guest_path_input};
+use pplx_space_native_files::RESTART_HANDOFF_RESEND_POLICY;
 use pplx_space_node_api_client::{
     NodeApiOperationBudget, proto::worker_api_client::WorkerApiClient,
 };
+use pplx_space_sandbox_model::SandboxId;
+use pplx_space_sbx_mgr_client::is_restart_retry_on_successor;
 use pplx_space_sbx_mgr_client::operations as spaced_ops;
 use pplx_space_sbx_mgr_client::proto::{
     SpacedCreateWatcherRequest, SpacedFileEvent, SpacedFileEventKind, SpacedFileInfo,
@@ -256,9 +259,15 @@ pub(super) async fn read_file(
                 .spaced_read(request)
                 .await
         },
-        raw_file_read_error,
+        file_read_open_error,
     )
     .await?;
+    let stream = pplx_space_native_files::start_read(
+        stream,
+        NodeApiOperationBudget::FilesystemTransferOpen.timeout(),
+    )
+    .await
+    .map_err(file_read_start_error)?;
 
     let mut bytes_read = 0usize;
     let stream = stream.map(move |chunk| {
@@ -784,16 +793,22 @@ async fn spaced_write_bytes(
                 let channel = ecw_backend_channel(state, &route)
                     .await
                     .map_err(EcwRouteAttemptError::Proxy)?;
-                let mut client = WorkerApiClient::new(wrap_grpc_client_channel(channel));
-                let stream = requests.stream();
-                client
-                    .spaced_write(node_api_request_with_route_token_state(
-                        stream,
+                resend_while_sandbox_manager_hands_over(|| {
+                    let mut client =
+                        WorkerApiClient::new(wrap_grpc_client_channel(channel.clone()));
+                    let request = node_api_request_with_route_token_state(
+                        requests.stream(),
                         route.space_api_route_token.as_ref(),
-                    )?)
-                    .await
-                    .map(|response| response.into_inner())
-                    .map_err(EcwRouteAttemptError::Status)
+                    );
+                    async move {
+                        client
+                            .spaced_write(request?)
+                            .await
+                            .map(|response| response.into_inner())
+                            .map_err(EcwRouteAttemptError::Status)
+                    }
+                })
+                .await
             }
         },
         raw_file_write_error,
@@ -876,22 +891,33 @@ async fn spaced_write_spooled(
         "filesystem_write",
         NodeApiOperationBudget::FilesystemTransferOpen.timeout(),
         move |route, _remaining| {
-            let chunks = upload.chunks();
             let path = path.clone();
             let user = user.clone();
             async move {
                 let channel = ecw_backend_channel(state, &route)
                     .await
                     .map_err(EcwRouteAttemptError::Proxy)?;
-                let mut client = WorkerApiClient::new(wrap_grpc_client_channel(channel));
-                let (read_failed, read_failure) = tokio::sync::oneshot::channel();
-                let stream =
-                    spooled_write_requests(route.sandbox_id, path, chunks, user, read_failed);
-                let write = client.spaced_write(node_api_request_with_route_token_state(
-                    stream,
-                    route.space_api_route_token.as_ref(),
-                )?);
-                fail_on_spool_read_failure(write, read_failure).await
+                resend_while_sandbox_manager_hands_over(|| {
+                    let mut client =
+                        WorkerApiClient::new(wrap_grpc_client_channel(channel.clone()));
+                    let (read_failed, read_failure) = tokio::sync::oneshot::channel();
+                    let stream = spooled_write_requests(
+                        route.sandbox_id,
+                        path.clone(),
+                        upload.chunks(),
+                        user.clone(),
+                        read_failed,
+                    );
+                    let request = node_api_request_with_route_token_state(
+                        stream,
+                        route.space_api_route_token.as_ref(),
+                    );
+                    async move {
+                        fail_on_spool_read_failure(client.spaced_write(request?), read_failure)
+                            .await
+                    }
+                })
+                .await
             }
         },
         raw_file_write_error,
@@ -899,6 +925,47 @@ async fn spaced_write_spooled(
     .await?;
     check_spooled_write_len(response.bytes_written, upload.len())?;
     Ok(route)
+}
+
+/// Sends a write whose whole upload the data plane holds, and sends it again
+/// while node-api answers with the retry-on-successor marker. Sandbox-manager's
+/// restart drain sets it on a call it refuses before dispatch, and node-api
+/// sets it on a write whose dial to sandbox-manager failed before sending it,
+/// so either way the guest never saw the refused write. A resend reaches the
+/// successor once it owns sandbox-manager's socket, within the drain budget.
+/// Every other outcome, any other answered status included, is returned as
+/// the attempt's result: the write may have run. A caller that gives up drops
+/// the wait with its request.
+async fn resend_while_sandbox_manager_hands_over<T, SendWrite, Fut>(
+    mut send: SendWrite,
+) -> Result<T, EcwRouteAttemptError>
+where
+    SendWrite: FnMut() -> Fut,
+    Fut: Future<Output = Result<T, EcwRouteAttemptError>>,
+{
+    let started_at = tokio::time::Instant::now();
+    let mut resends = 0;
+    loop {
+        let refusal = match send().await {
+            Err(EcwRouteAttemptError::Status(status)) if is_restart_retry_on_successor(&status) => {
+                status
+            }
+            outcome => return outcome,
+        };
+        let Some(delay) = RESTART_HANDOFF_RESEND_POLICY.backoff_delay(resends) else {
+            return Err(EcwRouteAttemptError::Status(refusal));
+        };
+        if started_at.elapsed() + delay >= RESTART_HANDOFF_RESEND_POLICY.max_elapsed {
+            return Err(EcwRouteAttemptError::Status(refusal));
+        }
+        tracing::debug!(
+            resends,
+            retry_in = ?delay,
+            "sandbox-manager's handoff refused a held upload; resending it to the successor"
+        );
+        tokio::time::sleep(delay).await;
+        resends += 1;
+    }
 }
 
 /// Runs the write call until it finishes or `spooled_write_requests` reports
@@ -1274,7 +1341,7 @@ pub(super) async fn e2b_watch_dir(
         Some(Err(error)) => return error.into_response(),
         None => {
             // The permit above already counted the attach as `ok`.
-            pplx_space_metrics::data_plane::stream_closed(ECW_FILE_WATCH_STREAM_KIND, "shutdown");
+            crate::metrics::stream_closed(ECW_FILE_WATCH_STREAM_KIND, "shutdown");
             return EcwProxyError::draining().into_response();
         }
     };
@@ -1333,17 +1400,14 @@ impl<S> E2bWatchConnectStream<S> {
             return;
         }
         self.close_recorded = true;
-        pplx_space_metrics::data_plane::stream_closed(ECW_FILE_WATCH_STREAM_KIND, result);
+        crate::metrics::stream_closed(ECW_FILE_WATCH_STREAM_KIND, result);
     }
 }
 
 impl<S> Drop for E2bWatchConnectStream<S> {
     fn drop(&mut self) {
         if !self.close_recorded {
-            pplx_space_metrics::data_plane::stream_closed(
-                ECW_FILE_WATCH_STREAM_KIND,
-                "client_closed",
-            );
+            crate::metrics::stream_closed(ECW_FILE_WATCH_STREAM_KIND, "client_closed");
         }
     }
 }
@@ -1414,10 +1478,7 @@ where
 }
 
 fn record_ecw_watch_stream_bytes(bytes: &Bytes) {
-    pplx_space_metrics::data_plane::stream_bytes_out(
-        ECW_FILE_WATCH_STREAM_KIND,
-        bytes.len() as u64,
-    );
+    crate::metrics::stream_bytes_out(ECW_FILE_WATCH_STREAM_KIND, bytes.len() as u64);
 }
 
 async fn decode_watch_dir_request(
@@ -1621,7 +1682,7 @@ fn e2b_event_name(root: &str, path: &str) -> Option<String> {
         return None;
     }
     if !path.starts_with('/') {
-        return Some(path.strip_prefix("./").unwrap_or(path).to_string());
+        return Some(path.trim_prefix("./").to_string());
     }
 
     let root = normalized_absolute_path(root);
@@ -1670,6 +1731,64 @@ fn raw_file_read_error(status: tonic::Status) -> EcwProxyError {
             .with_classification(ResponseOrigin::Spaced, ResponseKind::BackendStatus);
     }
     error
+}
+
+/// A read the guest refused for its path, as envd answers a read of a
+/// directory: 400 with the guest's reason. Anything else reads as
+/// [`raw_file_read_error`] does, which answers every other 409 as the
+/// sandbox not running.
+fn refused_file_read(status: tonic::Status) -> EcwProxyError {
+    EcwProxyError::new(
+        StatusCode::BAD_REQUEST,
+        status.message(),
+        ResponseOrigin::Spaced,
+        ResponseKind::Validation,
+    )
+    .with_backend_status(status)
+}
+
+/// The reason the guest gave a FAILED_PRECONDITION, if it gave one.
+fn guest_precondition_reason(status: &tonic::Status) -> Option<&str> {
+    if status.code() != tonic::Code::FailedPrecondition {
+        return None;
+    }
+    status
+        .metadata()
+        .get(pplx_space_guest_process::status::ERROR_REASON_METADATA_KEY)
+        .and_then(|reason| reason.to_str().ok())
+}
+
+/// The answer to a read whose open failed: one the guest marked as its
+/// refusal of the path's kind (a FIFO, a socket) is [`refused_file_read`],
+/// and one it marked as the file being held by another of its processes is
+/// a 409 with the guest's reason, which can clear on retry.
+fn file_read_open_error(status: tonic::Status) -> EcwProxyError {
+    match guest_precondition_reason(&status) {
+        Some(pplx_space_guest_process::status::GUEST_PATH_REFUSED) => refused_file_read(status),
+        Some(pplx_space_guest_process::status::GUEST_FILE_IN_USE) => EcwProxyError::new(
+            StatusCode::CONFLICT,
+            status.message(),
+            ResponseOrigin::Spaced,
+            ResponseKind::BackendStatus,
+        )
+        .with_backend_status(status),
+        _ => raw_file_read_error(status),
+    }
+}
+
+/// The answer to a read that failed before its first chunk, after the guest
+/// opened the path. Only the guest's filesystem fails a stream there with
+/// FAILED_PRECONDITION (a directory's first read; a lifecycle fence ends one
+/// ABORTED). One it did not mark otherwise is [`refused_file_read`], from a
+/// guest of any release; the Windows guest reports even a failed open there.
+fn file_read_start_error(status: tonic::Status) -> EcwProxyError {
+    let unmarked_refusal = status.code() == tonic::Code::FailedPrecondition
+        && guest_precondition_reason(&status).is_none();
+    if unmarked_refusal {
+        refused_file_read(status)
+    } else {
+        file_read_open_error(status)
+    }
 }
 
 pub(super) fn raw_file_write_error(status: tonic::Status) -> EcwProxyError {

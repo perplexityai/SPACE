@@ -4,9 +4,9 @@
 //! and the suspend/restore snapshot volume ([`crate::snapshot_encryption`]) —
 //! key off the sandbox's **immutable `volume_encryption` flag**: stamped by the
 //! control plane at create, persisted on the local `sandboxes` row, and carried
-//! across nodes by the snapshot metadata (`SnapshotMeta.encrypted`) and the
-//! transfer headers. Call sites read that local state directly; no service
-//! round-trip re-decides encryption for an existing sandbox, so a
+//! across nodes by the snapshot metadata (`SnapshotMeta.encrypted`). Call
+//! sites read that local state directly; no service round-trip re-decides
+//! encryption for an existing sandbox, so a
 //! credential-service outage cannot affect plaintext sandboxes (warm-pool
 //! members included — they are stamped plaintext at create). The warm-pool
 //! composite shape ([`crate::rootfs_encryption`]'s pool arm) does add a
@@ -26,4 +26,4 @@
 
 /// Root of the per-sandbox on-disk layout the encrypted-volume backing files
 /// live under (`<CACHE_DIR>/<sandbox_id>/instance/...`).
-pub(crate) const CACHE_DIR: &str = pplx_space_common_core::host::linux::paths::SANDBOX_CACHE_DIR;
+pub(crate) const CACHE_DIR: &str = pplx_space_host_layout::paths::SANDBOX_CACHE_DIR;

@@ -409,6 +409,8 @@ message CopyObjectRequest {
     string subject_id = 1;
     string source_s3_uri = 2;
     string destination_s3_uri = 3;
+    reserved 4;
+    reserved "destination_storage_class";
 }
 
 enum TransferJobStatus {

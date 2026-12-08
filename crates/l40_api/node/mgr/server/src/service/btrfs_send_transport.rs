@@ -4,7 +4,7 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 
-use pplx_space_common_svc::{LocalRole, UdsPeerPrincipal};
+use pplx_space_uds_peer_auth::{LocalRole, UdsPeerPrincipal};
 use tonic::{Request, Response, Status};
 use uuid::Uuid;
 
@@ -20,21 +20,17 @@ const ROOT: &str = "/space/cache/.btrfs-send-staging";
 const ALLOWED: &[UdsPeerPrincipal] = &[
     UdsPeerPrincipal::Root,
     UdsPeerPrincipal::Role(LocalRole::Admin),
-    UdsPeerPrincipal::Service(
-        pplx_space_common_core::host::linux::identities::user_names::SPACE_VOLMGR,
-    ),
+    UdsPeerPrincipal::Service(pplx_space_host_layout::identities::user_names::SPACE_VOLMGR),
 ];
-/// Capabilities disclose nothing about any source. Sandbox-manager reads them
-/// to decide whether to defer a send; lease operations stay volume-manager's.
+/// Capabilities disclose nothing about any source. Older sandbox-managers read
+/// them to decide whether to defer a send; current ones rely on volume-manager,
+/// which advertises streaming only when `supported` is true. Lease operations
+/// stay volume-manager's.
 const CAPABILITIES_ALLOWED: &[UdsPeerPrincipal] = &[
     UdsPeerPrincipal::Root,
     UdsPeerPrincipal::Role(LocalRole::Admin),
-    UdsPeerPrincipal::Service(
-        pplx_space_common_core::host::linux::identities::user_names::SPACE_VOLMGR,
-    ),
-    UdsPeerPrincipal::Service(
-        pplx_space_common_core::host::linux::identities::user_names::SPACE_SBXMGR,
-    ),
+    UdsPeerPrincipal::Service(pplx_space_host_layout::identities::user_names::SPACE_VOLMGR),
+    UdsPeerPrincipal::Service(pplx_space_host_layout::identities::user_names::SPACE_SBXMGR),
 ];
 type Body = Pin<Box<dyn tokio_stream::Stream<Item = Result<BtrfsSendChunk, Status>> + Send>>;
 
@@ -42,8 +38,8 @@ type Body = Pin<Box<dyn tokio_stream::Stream<Item = Result<BtrfsSendChunk, Statu
 /// retries the whole transfer with a fresh send.
 #[cfg(target_os = "linux")]
 fn framing_status(error: framing::FramingError) -> Status {
+    use crate::metrics::node_manager::BtrfsSendStreamRejection as Rejection;
     use framing::FramingError;
-    use pplx_space_metrics::node_manager::BtrfsSendStreamRejection as Rejection;
     let reason = match error {
         FramingError::BadMagic => Rejection::BadMagic,
         FramingError::Version(_) => Rejection::Version,
@@ -53,7 +49,7 @@ fn framing_status(error: framing::FramingError) -> Status {
         FramingError::DataAfterEnd { .. } => Rejection::DataAfterEnd,
         FramingError::Truncated { .. } => Rejection::Truncated,
     };
-    pplx_space_metrics::node_manager::btrfs_send_stream_rejected(reason);
+    crate::metrics::node_manager::btrfs_send_stream_rejected(reason);
     tracing::warn!(%error, "rejected btrfs send stream before forwarding it");
     Status::aborted(format!("btrfs send stream rejected: {error}"))
 }

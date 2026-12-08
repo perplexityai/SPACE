@@ -8,30 +8,33 @@ use pplx_space_api::controllers::sandbox::SandboxController;
 use pplx_space_api::controllers::substrate::Substrate;
 use pplx_space_api::egress_profiles::EgressProfiles;
 use pplx_space_api::fork_operation_executor::ForkSandboxOperationExecutor;
-#[cfg(test)]
-use pplx_space_api::public_operation_driver::{
-    DEFAULT_CLAIM_STALE_AFTER, DEFAULT_M1_MAX_AGE, DEFAULT_MAX_RETRY_ATTEMPTS, DEFAULT_RETRY_AFTER,
-    M1_MAX_AGE_ENV, RETRY_DEFERRAL_ENABLED_ENV,
-};
-use pplx_space_api::public_operation_driver::{
-    OperationExecutionConfig, OperationExecutor, claim_renewal_interval,
-    drive_deferrable_operation, execution_span, expire_overdue_queued_operations,
-};
-pub use pplx_space_api::public_operation_driver::{OperationExecutionResult, TickReport};
-use pplx_space_api::public_operations::{
-    ClaimLimits, ClaimPublicOperations, ClaimedPublicOperation, OrgSlotLimit, PublicOperationClaim,
-    PublicOperationRequeueReason, PublicOperationStore, ReleaseClaimedPublicOperation,
-    ReleasedClaim, TEARDOWN_KINDS,
-};
+use pplx_space_api::public_sandbox_memory_operations::SandboxMemoryDropOperationExecutor;
 use pplx_space_api::public_sandbox_operations::{
     CreateSandboxOperationExecutor, SandboxLifecycleOperationExecutor,
     UpdateSandboxOperationExecutor,
 };
 use pplx_space_api::public_template_operations::DeleteTemplateOperationExecutor;
-use pplx_space_api::tls_interception_exemptions::TlsInterceptionExemptions;
 use pplx_space_feature_flags::FeatureFlagClient;
+use pplx_space_net_common::tls_interception_exemptions::TlsInterceptionExemptions;
+use pplx_space_postgres_pool::Db;
 use pplx_space_public_api::{OperationId, OperationKind, OperationState, PublicErrorCode};
-use sqlx::PgPool;
+#[cfg(test)]
+use pplx_space_public_operation_engine::public_operation_driver::{
+    DEFAULT_CLAIM_STALE_AFTER, DEFAULT_M1_MAX_AGE, DEFAULT_MAX_RETRY_ATTEMPTS, DEFAULT_RETRY_AFTER,
+    M1_MAX_AGE_ENV, RETRY_DEFERRAL_ENABLED_ENV,
+};
+use pplx_space_public_operation_engine::public_operation_driver::{
+    OperationExecutionConfig, OperationExecutor, claim_renewal_interval,
+    drive_deferrable_operation, execution_span, expire_overdue_queued_operations,
+};
+pub use pplx_space_public_operation_engine::public_operation_driver::{
+    OperationExecutionResult, TickReport,
+};
+use pplx_space_public_operation_engine::public_operations::{
+    ClaimLimits, ClaimPublicOperations, ClaimedPublicOperation, OrgSlotLimit, PublicOperationClaim,
+    PublicOperationRequeueReason, PublicOperationStore, ReleaseClaimedPublicOperation,
+    ReleasedClaim, TEARDOWN_KINDS,
+};
 use std::sync::Arc;
 use tokio::task::JoinSet;
 use tokio::time::MissedTickBehavior;
@@ -87,6 +90,17 @@ const HELD_BACK_CLAIM_BACKOFF: Duration = Duration::from_millis(250);
 /// in this process becomes claimable again.
 const BUSY_KEY_RETRY_AFTER: Duration = Duration::from_secs(1);
 const KEYED_CLAIM_ENABLED_ENV: &str = "SPACE_PUBLIC_OPERATION_DISPATCHER_KEYED_CLAIM_ENABLED";
+/// How long a stopping dispatcher lets its executions run on to record their
+/// own outcomes before it stops the rest and hands their operations back.
+const SHUTDOWN_EXECUTION_GRACE: Duration = Duration::from_secs(5);
+/// How long a stopping dispatcher's hand-backs may take. With the grace this
+/// stays inside the reconcilers' shutdown drain, so a leader that stops still
+/// drains cleanly and releases its Lease instead of leaving it to expire.
+const SHUTDOWN_HAND_BACK_TIMEOUT: Duration = Duration::from_secs(3);
+const _: () = assert!(
+    SHUTDOWN_EXECUTION_GRACE.as_millis() + SHUTDOWN_HAND_BACK_TIMEOUT.as_millis()
+        < crate::reconcilers::SHUTDOWN_DRAIN_TIMEOUT.as_millis()
+);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReconcilerConfig {
@@ -114,6 +128,10 @@ pub struct ReconcilerConfig {
     /// was held back; see [`HELD_BACK_CLAIM_BACKOFF`]. Not read from the
     /// environment: only tests shorten it.
     pub held_back_claim_backoff: Duration,
+    /// How long a stopping dispatcher lets its executions run on; see
+    /// [`SHUTDOWN_EXECUTION_GRACE`]. Not read from the environment: only
+    /// tests shorten it.
+    pub shutdown_grace: Duration,
     /// How each claimed operation is renewed, retried and bounded: the same
     /// settings, read from the same variables, as inline execution in the
     /// API. Its `defer_retry_waits` is the retry-deferral kill switch,
@@ -135,6 +153,7 @@ impl Default for ReconcilerConfig {
             org_slot_headroom: DEFAULT_ORG_SLOT_HEADROOM as usize,
             keyed_claim_enabled: true,
             held_back_claim_backoff: HELD_BACK_CLAIM_BACKOFF,
+            shutdown_grace: SHUTDOWN_EXECUTION_GRACE,
             execution: OperationExecutionConfig::default(),
         }
     }
@@ -142,10 +161,10 @@ impl Default for ReconcilerConfig {
 
 impl ReconcilerConfig {
     pub fn from_env() -> Self {
-        Self::from_environment(&pplx_space_common_core::env::ProcessEnvironment)
+        Self::from_environment(&pplx_space_env_vars::ProcessEnvironment)
     }
 
-    pub(crate) fn from_environment(env: &dyn pplx_space_common_core::env::Environment) -> Self {
+    pub(crate) fn from_environment(env: &dyn pplx_space_env_vars::Environment) -> Self {
         let config = env_config::EnvConfig(env);
         let default = Self::default();
         Self {
@@ -191,6 +210,7 @@ impl ReconcilerConfig {
             keyed_claim_enabled: config
                 .truthy_default(KEYED_CLAIM_ENABLED_ENV, default.keyed_claim_enabled),
             held_back_claim_backoff: default.held_back_claim_backoff,
+            shutdown_grace: default.shutdown_grace,
             // Shared with inline execution in the API, which must renew,
             // retry and bound an operation as this loop does.
             execution: OperationExecutionConfig::from_environment(env),
@@ -223,29 +243,33 @@ pub struct NativePublicOperationExecutor {
     sandbox_lifecycle: SandboxLifecycleOperationExecutor,
     delete_template: DeleteTemplateOperationExecutor,
     fork_sandbox: ForkSandboxOperationExecutor,
+    drop_sandbox_memory: SandboxMemoryDropOperationExecutor,
 }
 
 impl NativePublicOperationExecutor {
     pub fn new(
-        pool: PgPool,
+        db: impl Into<Db>,
         substrate: Substrate,
         feature_flags: FeatureFlagClient,
-        grant_audience: pplx_space_common_core::types::FederatedGrantAudience,
+        grant_audience: pplx_space_accounts::FederatedGrantAudience,
         tls_interception_exemptions: Option<TlsInterceptionExemptions>,
         egress_profiles: EgressProfiles,
-    ) -> Result<Self, pplx_space_common_svc::space_api_route_ed25519::SpaceApiRouteEd25519Error>
-    {
+    ) -> Result<Self, pplx_space_api_route::ed25519::SpaceApiRouteEd25519Error> {
         let route_ed25519_authority = Arc::new(
-            pplx_space_common_svc::space_api_route_ed25519::SpaceApiRouteEd25519Authority::load_required_from_env()?,
+            pplx_space_api_route::ed25519::SpaceApiRouteEd25519Authority::load_required_from_env()?,
         );
         Ok(Self::with_cluster_admission(
-            pool,
+            db,
             substrate.clone(),
             ClusterSandboxAdmission::with_config(
-                substrate,
+                substrate.clone(),
                 ClusterSandboxAdmissionConfig::from_env(),
+                feature_flags.clone(),
+            )
+            .with_live_cap(pplx_space_api::client_live_cap::ClientLiveCap::new(
+                substrate,
                 feature_flags,
-            ),
+            )),
             route_ed25519_authority,
             grant_audience,
             tls_interception_exemptions,
@@ -254,16 +278,15 @@ impl NativePublicOperationExecutor {
     }
 
     fn with_cluster_admission(
-        pool: PgPool,
+        db: impl Into<Db>,
         substrate: Substrate,
         cluster_admission: ClusterSandboxAdmission,
-        route_ed25519_authority: Arc<
-            pplx_space_common_svc::space_api_route_ed25519::SpaceApiRouteEd25519Authority,
-        >,
-        grant_audience: pplx_space_common_core::types::FederatedGrantAudience,
+        route_ed25519_authority: Arc<pplx_space_api_route::ed25519::SpaceApiRouteEd25519Authority>,
+        grant_audience: pplx_space_accounts::FederatedGrantAudience,
         tls_interception_exemptions: Option<TlsInterceptionExemptions>,
         egress_profiles: EgressProfiles,
     ) -> Self {
+        let db = db.into();
         let controller =
             SandboxController::with_cluster_admission(substrate.clone(), cluster_admission.clone())
                 .with_route_ed25519_authority(Some(route_ed25519_authority))
@@ -272,14 +295,18 @@ impl NativePublicOperationExecutor {
                 .with_egress_profiles(egress_profiles);
         Self {
             cluster_admission,
-            create_sandbox: CreateSandboxOperationExecutor::new(pool.clone(), controller.clone()),
-            update_sandbox: UpdateSandboxOperationExecutor::new(pool.clone(), controller.clone()),
+            create_sandbox: CreateSandboxOperationExecutor::new(db.clone(), controller.clone()),
+            update_sandbox: UpdateSandboxOperationExecutor::new(db.clone(), controller.clone()),
             sandbox_lifecycle: SandboxLifecycleOperationExecutor::new(
-                pool.clone(),
+                db.clone(),
                 controller.clone(),
             ),
-            delete_template: DeleteTemplateOperationExecutor::new(pool.clone()),
-            fork_sandbox: ForkSandboxOperationExecutor::new(pool, substrate, controller),
+            delete_template: DeleteTemplateOperationExecutor::new(db.clone()),
+            drop_sandbox_memory: SandboxMemoryDropOperationExecutor::new(
+                db.clone(),
+                crate::memory_drop_objects::from_env(),
+            ),
+            fork_sandbox: ForkSandboxOperationExecutor::new(db, substrate, controller),
         }
     }
 
@@ -310,6 +337,7 @@ const NATIVE_PUBLIC_OPERATION_KINDS: &[OperationKind] = &[
     OperationKind::RollbackSandbox,
     OperationKind::DeleteTemplate,
     OperationKind::ForkSandbox,
+    OperationKind::DropSandboxMemory,
 ];
 
 #[async_trait]
@@ -327,6 +355,9 @@ impl PublicOperationExecutor for NativePublicOperationExecutor {
             OperationKind::CreateSandbox => self.create_sandbox.execute(&operation).await.into(),
             OperationKind::UpdateSandbox => self.update_sandbox.execute(&operation).await.into(),
             OperationKind::DeleteTemplate => self.delete_template.execute(&operation).await.into(),
+            OperationKind::DropSandboxMemory => {
+                self.drop_sandbox_memory.execute(&operation).await.into()
+            }
             OperationKind::ForkSandbox => self
                 .fork_sandbox
                 .execute(claim_token, &operation)
@@ -416,6 +447,8 @@ pub async fn run<E>(
     let mut busy_keys: HashMap<String, OperationId> = HashMap::new();
     let mut task_keys: HashMap<tokio::task::Id, String> = HashMap::new();
     let mut other_tasks: HashSet<tokio::task::Id> = HashSet::new();
+    // Each execution's claim, to hand back if shutdown stops the execution.
+    let mut claims: HashMap<tokio::task::Id, (String, ClaimedPublicOperation)> = HashMap::new();
     let mut hand_backs = JoinSet::new();
     // Reclaiming an operation still executing here means its execution lost
     // the claim and notices only at its next renewal. Any other collision is
@@ -430,10 +463,10 @@ pub async fn run<E>(
             _ = interval.tick() => {
                 // Free finished executions' slots and keys before claiming.
                 while let Some(joined) = in_flight.try_join_next_with_id() {
-                    finish_execution(joined, &mut busy_keys, &mut task_keys, &mut other_tasks);
+                    finish_execution(joined, &mut busy_keys, &mut task_keys, &mut other_tasks, &mut claims);
                     claim_backoff_until = None;
                 }
-                pplx_space_metrics::operations::dispatcher_slots(
+                crate::metrics::operations::dispatcher_slots(
                     in_flight.len(),
                     slots.concurrency,
                     other_tasks.len(),
@@ -472,7 +505,7 @@ pub async fn run<E>(
                         // must not make its successor look busy.
                         let mut finished_meanwhile = false;
                         while let Some(joined) = in_flight.try_join_next_with_id() {
-                            finish_execution(joined, &mut busy_keys, &mut task_keys, &mut other_tasks);
+                            finish_execution(joined, &mut busy_keys, &mut task_keys, &mut other_tasks, &mut claims);
                             finished_meanwhile = true;
                         }
                         let claimed = claim.operations.len();
@@ -510,6 +543,7 @@ pub async fn run<E>(
                             }
                             let is_teardown = TEARDOWN_KINDS.contains(&operation.kind);
                             let span = execution_span(&operation);
+                            let claimed = (claim.claim_token.clone(), operation.clone());
                             let execution = execute_claimed_operation(
                                 store.clone(),
                                 executor.clone(),
@@ -519,6 +553,7 @@ pub async fn run<E>(
                             )
                             .instrument(span);
                             let task = in_flight.spawn(execution);
+                            claims.insert(task.id(), claimed);
                             if !is_teardown {
                                 other_tasks.insert(task.id());
                             }
@@ -553,7 +588,7 @@ pub async fn run<E>(
                 }
             }
             Some(joined) = in_flight.join_next_with_id(), if !in_flight.is_empty() => {
-                finish_execution(joined, &mut busy_keys, &mut task_keys, &mut other_tasks);
+                finish_execution(joined, &mut busy_keys, &mut task_keys, &mut other_tasks, &mut claims);
                 claim_backoff_until = None;
             }
             Some(_) = hand_backs.join_next(), if !hand_backs.is_empty() => {}
@@ -561,27 +596,66 @@ pub async fn run<E>(
         }
     }
 
-    // Stop claiming, but let claimed executions finish and record their
-    // outcome, matching the previous behavior of completing the in-progress
-    // batch before exiting.
-    while let Some(joined) = in_flight.join_next_with_id().await {
-        finish_execution(joined, &mut busy_keys, &mut task_keys, &mut other_tasks);
+    // Stop claiming, and let claimed executions finish and record their
+    // outcomes within the grace. Stop the rest and hand their operations
+    // back, due now: left claimed, an operation waits `claim_stale_after`
+    // before the dispatcher that replaces this one may start it.
+    let drained = tokio::time::timeout(config.shutdown_grace, async {
+        while let Some(joined) = in_flight.join_next_with_id().await {
+            finish_execution(
+                joined,
+                &mut busy_keys,
+                &mut task_keys,
+                &mut other_tasks,
+                &mut claims,
+            );
+        }
+    })
+    .await
+    .is_ok();
+    if !drained {
+        in_flight.abort_all();
+        while let Some(joined) = in_flight.join_next_with_id().await {
+            if let Some((claim_token, operation)) = finish_execution(
+                joined,
+                &mut busy_keys,
+                &mut task_keys,
+                &mut other_tasks,
+                &mut claims,
+            ) {
+                hand_backs.spawn(hand_back_stopped(store.clone(), claim_token, operation));
+            }
+        }
     }
-    while hand_backs.join_next().await.is_some() {}
+    let handed_back = tokio::time::timeout(SHUTDOWN_HAND_BACK_TIMEOUT, async {
+        while hand_backs.join_next().await.is_some() {}
+    })
+    .await;
+    if handed_back.is_err() {
+        tracing::warn!(
+            "public-operation-dispatcher stopped before every hand-back finished; \
+             an operation not handed back becomes claimable once its claim goes stale"
+        );
+    }
 }
 
-type ExecutionOutcome =
-    Result<TickReport, pplx_space_api::public_operations::PublicOperationStoreError>;
+type ExecutionOutcome = Result<
+    TickReport,
+    pplx_space_public_operation_engine::public_operations::PublicOperationStoreError,
+>;
 
-/// Frees the finished execution's slot and key, whether it returned or panicked: a
-/// panicked execution is gone, and the claim it stopped renewing goes stale
-/// so the claim query recovers the operation in its key's order.
+/// Frees the finished execution's slot and key, whether it returned, panicked
+/// or was stopped: a panicked execution is gone, and the claim it stopped
+/// renewing goes stale so the claim query recovers the operation in its key's
+/// order. Returns the claim of an execution shutdown stopped, for the caller
+/// to hand back.
 fn finish_execution(
     joined: Result<(tokio::task::Id, ExecutionOutcome), tokio::task::JoinError>,
     busy_keys: &mut HashMap<String, OperationId>,
     task_keys: &mut HashMap<tokio::task::Id, String>,
     other_tasks: &mut HashSet<tokio::task::Id>,
-) {
+    claims: &mut HashMap<tokio::task::Id, (String, ClaimedPublicOperation)>,
+) -> Option<(String, ClaimedPublicOperation)> {
     let task_id = match &joined {
         Ok((task_id, _)) => *task_id,
         Err(error) => error.id(),
@@ -590,7 +664,71 @@ fn finish_execution(
     if let Some(key) = task_keys.remove(&task_id) {
         busy_keys.remove(&key);
     }
-    log_execution_outcome(joined.map(|(_, outcome)| outcome));
+    let claim = claims.remove(&task_id);
+    match joined {
+        Err(error) if error.is_cancelled() => claim,
+        joined => {
+            log_execution_outcome(joined.map(|(_, outcome)| outcome));
+            None
+        }
+    }
+}
+
+/// Requeue, due now, an operation whose execution shutdown stopped, without
+/// charging the attempt it did not finish. The execution has ended, so a
+/// create a later delete supersedes ends canceled instead.
+async fn hand_back_stopped(
+    store: PublicOperationStore,
+    claim_token: String,
+    operation: ClaimedPublicOperation,
+) {
+    match store
+        .release_claimed_operation_with_duration(ReleaseClaimedPublicOperation {
+            claim_token,
+            operation_id: operation.id,
+            progress_message: "handed back: the dispatcher running it stopped".to_owned(),
+            retry_after: Duration::ZERO,
+            count_attempt: false,
+            undo_first_start: false,
+            cancel_if_superseded: true,
+            carried_error: None,
+        })
+        .await
+    {
+        Ok((ReleasedClaim::Superseded { delete_id }, duration_ms)) => {
+            pplx_space_public_operation_engine::metrics::operations::completed(
+                operation.api_product.as_str(),
+                operation.kind.as_str(),
+                OperationState::Canceled.as_str(),
+            );
+            if let Some(duration_ms) = duration_ms {
+                pplx_space_public_operation_engine::metrics::operations::duration(
+                    operation.api_product.as_str(),
+                    operation.kind.as_str(),
+                    OperationState::Canceled.as_str(),
+                    duration_ms,
+                );
+            }
+            tracing::info!(
+                operation_id = %operation.id,
+                delete_operation_id = %delete_id,
+                "public create canceled instead of handed back: a later delete supersedes it"
+            );
+        }
+        Ok((ReleasedClaim::Requeued, _)) => tracing::info!(
+            operation_id = %operation.id,
+            kind = operation.kind.as_str(),
+            "public-operation-dispatcher stopped an execution as it shut down; handed it back"
+        ),
+        // It recorded an outcome, or lost its claim, before it was stopped.
+        Ok((ReleasedClaim::Lost, _)) => {}
+        Err(error) => tracing::warn!(
+            operation_id = %operation.id,
+            error = %error,
+            "public-operation-dispatcher could not hand back a stopped execution; \
+             it becomes claimable once its claim goes stale"
+        ),
+    }
 }
 
 /// Requeue an operation this process cannot start because another of its
@@ -612,7 +750,7 @@ async fn hand_back_busy_key(
          locally; handing it back"
     );
     match store
-        .release_claimed_operation(ReleaseClaimedPublicOperation {
+        .release_claimed_operation_with_duration(ReleaseClaimedPublicOperation {
             claim_token,
             operation_id: operation.id,
             progress_message: "waiting for an earlier operation on the same sandbox".to_owned(),
@@ -624,20 +762,28 @@ async fn hand_back_busy_key(
         })
         .await
     {
-        Ok(ReleasedClaim::Superseded { delete_id }) => {
+        Ok((ReleasedClaim::Superseded { delete_id }, duration_ms)) => {
             // Not an execution, so counted as a cancel at enqueue is.
-            pplx_space_metrics::operations::completed(
+            pplx_space_public_operation_engine::metrics::operations::completed(
                 operation.api_product.as_str(),
                 operation.kind.as_str(),
                 OperationState::Canceled.as_str(),
             );
+            if let Some(duration_ms) = duration_ms {
+                pplx_space_public_operation_engine::metrics::operations::duration(
+                    operation.api_product.as_str(),
+                    operation.kind.as_str(),
+                    OperationState::Canceled.as_str(),
+                    duration_ms,
+                );
+            }
             tracing::info!(
                 operation_id = %operation.id,
                 delete_operation_id = %delete_id,
                 "public create canceled instead of handed back: a later delete supersedes it"
             );
         }
-        Ok(ReleasedClaim::Requeued | ReleasedClaim::Lost) => {}
+        Ok((ReleasedClaim::Requeued | ReleasedClaim::Lost, _)) => {}
         Err(error) => tracing::warn!(
             operation_id = %operation.id,
             error = %error,
@@ -649,7 +795,10 @@ async fn hand_back_busy_key(
 
 fn log_execution_outcome(
     joined: Result<
-        Result<TickReport, pplx_space_api::public_operations::PublicOperationStoreError>,
+        Result<
+            TickReport,
+            pplx_space_public_operation_engine::public_operations::PublicOperationStoreError,
+        >,
         tokio::task::JoinError,
     >,
 ) {
@@ -766,7 +915,10 @@ async fn claim_up_to<E>(
     store: &PublicOperationStore,
     executor: &E,
     slots: ClaimSlots,
-) -> Result<PublicOperationClaim, pplx_space_api::public_operations::PublicOperationStoreError>
+) -> Result<
+    PublicOperationClaim,
+    pplx_space_public_operation_engine::public_operations::PublicOperationStoreError,
+>
 where
     E: PublicOperationExecutor,
 {
@@ -797,7 +949,10 @@ pub async fn tick<E>(
     config: &ReconcilerConfig,
     store: &PublicOperationStore,
     executor: &E,
-) -> Result<TickReport, pplx_space_api::public_operations::PublicOperationStoreError>
+) -> Result<
+    TickReport,
+    pplx_space_public_operation_engine::public_operations::PublicOperationStoreError,
+>
 where
     E: PublicOperationExecutor + Clone,
 {
@@ -837,7 +992,10 @@ async fn execute_claimed_operation<E>(
     claim_token: String,
     config: OperationExecutionConfig,
     operation: ClaimedPublicOperation,
-) -> Result<TickReport, pplx_space_api::public_operations::PublicOperationStoreError>
+) -> Result<
+    TickReport,
+    pplx_space_public_operation_engine::public_operations::PublicOperationStoreError,
+>
 where
     E: PublicOperationExecutor,
 {

@@ -1,7 +1,7 @@
 use super::*;
 use crate::bridge::BridgeGuestOperationBudget;
 use crate::protocol::*;
-use pplx_space_common_core::types::ProcessId;
+use pplx_space_guest_process::ProcessId;
 
 const MAX_GUEST_PROCESS_INFO_ARGUMENTS: usize = 4_096;
 const MAX_GUEST_PROCESS_INFO_ENVIRONMENT: usize = 4_096;
@@ -14,7 +14,7 @@ impl SpacedHostService {
     pub(super) fn process_grpc_service(
         &self,
     ) -> pplx_space_common_grpc::RequestAdmission<ProcessServer<Self>> {
-        use pplx_space_spaced_common::process_limits;
+        use pplx_space_spaced_guest_protocol::process_limits;
         pplx_space_common_grpc::RequestAdmission::new(
             ProcessServer::new(self.clone())
                 .max_decoding_message_size(process_limits::MAX_MESSAGE_BYTES),
@@ -58,7 +58,7 @@ impl Process for SpacedHostService {
         request: Request<StartRequest>,
     ) -> Result<Response<Self::StartStream>, Status> {
         let request = bridge_process_start_request(request.into_inner(), self.inner.guest_agent)
-            .map_err(pplx_space_common_grpc::mark_guest_process_error)?;
+            .map_err(pplx_space_rpc_status_protocol::mark_guest_process_error)?;
         let guest_stream = self
             .call_bridge_guest_process(
                 "bridge_guest_process_start",
@@ -70,7 +70,7 @@ impl Process for SpacedHostService {
                         client
                             .start(request)
                             .await
-                            .map_err(pplx_space_common_grpc::mark_guest_process_error)
+                            .map_err(pplx_space_rpc_status_protocol::mark_guest_process_error)
                     }
                 },
             )
@@ -83,7 +83,7 @@ impl Process for SpacedHostService {
         request: Request<ConnectProcessRequest>,
     ) -> Result<Response<Self::ConnectProcessStream>, Status> {
         let request = bridge_process_connect_request(request.into_inner())
-            .map_err(pplx_space_common_grpc::mark_guest_process_error)?;
+            .map_err(pplx_space_rpc_status_protocol::mark_guest_process_error)?;
         let guest_stream = self
             .call_bridge_guest_process(
                 "bridge_guest_process_connect",
@@ -95,7 +95,7 @@ impl Process for SpacedHostService {
                         client
                             .connect_process(request)
                             .await
-                            .map_err(pplx_space_common_grpc::mark_guest_process_error)
+                            .map_err(pplx_space_rpc_status_protocol::mark_guest_process_error)
                     }
                 },
             )
@@ -121,7 +121,7 @@ impl Process for SpacedHostService {
                     async move {
                         client
                             .list_processes(
-                                pplx_space_spaced_common::proto::bridge_guest::ListProcessesRequest {
+                                pplx_space_spaced_guest_protocol::proto::bridge_guest::ListProcessesRequest {
                                     include_exited,
                                     process_id,
                                 },

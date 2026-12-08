@@ -28,6 +28,14 @@ fn lifecycle_validation_accepts_retained_labels_and_rejects_unknown_writes() {
         conn.execute("UPDATE sandboxes SET state = ?1 WHERE id = ?1", [label])
             .unwrap();
     }
+    // Cleanup ownership lives in `cleanup_state`, never in `state`.
+    for label in ["cleanup_required", "cleanup_failed"] {
+        assert_lifecycle_rejected(insert(&conn, label, &Value::Text(label.into())));
+        assert_lifecycle_rejected(conn.execute(
+            "UPDATE sandboxes SET state = ?1 WHERE id = 'started'",
+            [label],
+        ));
+    }
     for state in [
         Value::Text("future_state".into()),
         Value::Text("".into()),

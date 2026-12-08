@@ -5,11 +5,10 @@
 // rest are cloned from it.
 // Exponential backoff on failures (5s → 160s max).
 
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use pplx_space_common_core::ids::sandbox_label_or_id;
-use pplx_space_common_core::types::TEMPLATE_MANAGER_SANDBOX_OWNER;
+use pplx_space_accounts::TEMPLATE_MANAGER_SANDBOX_OWNER;
+use pplx_space_sandbox_model::ids::sandbox_label_or_id;
 
 const BASE_TICK: u64 = 5;
 const MAX_TICK: u64 = 160;
@@ -23,7 +22,7 @@ pub(crate) enum PoolError {
     #[error("sandbox-manager RPC failed: {0}")]
     SandboxRpc(#[from] tonic::Status),
     #[error("template-manager DB failed: {0}")]
-    Db(#[from] rusqlite::Error),
+    Db(#[from] crate::db::Error),
     #[error("pool clone task failed: {0}")]
     Join(#[from] tokio::task::JoinError),
     #[error("template has no build that supports memory pools")]
@@ -36,13 +35,19 @@ type PoolResult<T> = Result<T, PoolError>;
 /// and the rootfs sandbox-manager resolves come from the same row. `None` when
 /// no ready build is cached: sandbox-manager's lookup then pulls the latest
 /// release. A refill uses the build, as the lookup it replaces recorded, so it
-/// advances the build's LRU; a failed touch only costs LRU accuracy.
+/// advances the build's LRU in its own partition; a failed touch only costs
+/// LRU accuracy.
 pub(crate) fn pool_refill_build(
-    conn: &rusqlite::Connection,
+    conn: &crate::db::Connection,
     template: &str,
 ) -> PoolResult<Option<crate::db::BuildRow>> {
     if let Some(build) = pool_build(conn, template)? {
-        if let Err(error) = crate::db::touch_build(conn, &build.name, &build.content_hash) {
+        if let Err(error) = crate::db::touch_build(
+            conn,
+            &build.name,
+            &build.content_hash,
+            build.cache_partition,
+        ) {
             eprintln!("[pool-manager] {template}: could not touch pool build LRU: {error}");
         }
         return Ok(Some(build));
@@ -53,13 +58,13 @@ pub(crate) fn pool_refill_build(
 /// Admission and refill share eligibility, including the distinction between
 /// absent builds (intent may precede publication) and present but unusable builds.
 pub(crate) fn pool_build(
-    conn: &rusqlite::Connection,
+    conn: &crate::db::Connection,
     template: &str,
 ) -> PoolResult<Option<crate::db::BuildRow>> {
     if let Some(build) = pool_base_build(conn, template)? {
         return Ok(Some(build));
     }
-    if crate::db::list_builds_by_name(conn, template)?.is_empty() {
+    if crate::db::list_build_partitions(conn, template)?.is_empty() {
         return Ok(None);
     }
     // Cached builds must support memory pools. An unavailable
@@ -67,19 +72,49 @@ pub(crate) fn pool_build(
     Err(PoolError::NoPoolBuild)
 }
 
-/// Prefer Firecracker when a template has builds for several runtimes;
-/// otherwise select its newest pool-capable build. Defaults, snapshot checks,
-/// and refills must all select the same immutable build and runtime.
+/// The build a template's pool boots, over every cache partition: a
+/// Firecracker build first, then a legacy-partition build, then the newest.
+/// Defaults, snapshot checks, and refills must all select the same immutable
+/// build and runtime.
+///
+/// Pool creates and clones reach sandbox-manager without an environment, and
+/// its lookup of a digest (`find_ready_build` with no preference) returns the
+/// row with the lowest partition key, legacy first. So of each digest's rows
+/// only that one is a candidate, and every lookup resolves exactly the build
+/// chosen here. A legacy row is one whatever its binding, since startup
+/// recovery adopts legacy-layout builds bound to another environment in
+/// place; an environment partition's row bound to something else is never one.
 pub(crate) fn pool_base_build(
-    conn: &rusqlite::Connection,
+    conn: &crate::db::Connection,
     template: &str,
-) -> rusqlite::Result<Option<crate::db::BuildRow>> {
-    Ok(crate::db::list_builds_by_name(conn, template)?
+) -> crate::db::Result<Option<crate::db::BuildRow>> {
+    use crate::db::TemplateCachePartition;
+    let builds = crate::db::list_builds_by_name(conn, template)?;
+    let mut resolved: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    for build in &builds {
+        let key = build.cache_partition.key();
+        resolved
+            .entry(build.content_hash.clone())
+            .and_modify(|lowest| {
+                if key < *lowest {
+                    lowest.clone_from(&key);
+                }
+            })
+            .or_insert(key);
+    }
+    Ok(builds
         .into_iter()
+        .filter(|build| {
+            (build.cache_partition == TemplateCachePartition::Legacy
+                || pplx_space_execution_catalog::catalog::template_cache_partition(
+                    build.environment(),
+                ) == build.cache_partition)
+                && resolved.get(&build.content_hash) == Some(&build.cache_partition.key())
+        })
         .filter_map(|build| {
-            use pplx_space_common_core::types::RuntimeKind;
+            use pplx_space_execution_spec::RuntimeKind;
             let runtime = build.runtime.parse::<RuntimeKind>().ok()?;
-            let manifest: pplx_space_common_core::types::TemplateManifest =
+            let manifest: pplx_space_template_manifest::TemplateManifest =
                 serde_json::from_str(&build.manifest_json).ok()?;
             let execution = manifest.execution_metadata().ok()?;
             if let Some(execution) = execution {
@@ -109,11 +144,15 @@ pub(crate) fn pool_base_build(
                 .then_some((runtime == RuntimeKind::Firecracker, build))
         })
         .max_by(|left, right| {
-            (left.0, &left.1.build_date, &left.1.content_hash).cmp(&(
-                right.0,
-                &right.1.build_date,
-                &right.1.content_hash,
-            ))
+            let key = |(firecracker, build): &(bool, crate::db::BuildRow)| {
+                (
+                    *firecracker,
+                    build.cache_partition == TemplateCachePartition::Legacy,
+                    build.build_date.clone(),
+                    build.content_hash.clone(),
+                )
+            };
+            key(left).cmp(&key(right))
         })
         .map(|(_, build)| build))
 }
@@ -134,7 +173,7 @@ impl PoolTickOutcome {
 }
 
 /// Main loop: runs forever with adaptive tick interval.
-pub async fn pool_loop(db: Arc<Mutex<rusqlite::Connection>>) {
+pub async fn pool_loop(db: crate::db::SharedConnection) {
     let mut consecutive_failures: u32 = 0;
 
     loop {
@@ -173,7 +212,7 @@ pub async fn pool_loop(db: Arc<Mutex<rusqlite::Connection>>) {
 }
 
 /// Returns the tick outcome, including any pool sandboxes that failed this tick.
-async fn pool_tick(db: &Arc<Mutex<rusqlite::Connection>>) -> PoolResult<PoolTickOutcome> {
+async fn pool_tick(db: &crate::db::SharedConnection) -> PoolResult<PoolTickOutcome> {
     let mut outcome = PoolTickOutcome::default();
     let pools = {
         let conn = db
@@ -195,15 +234,15 @@ async fn pool_tick(db: &Arc<Mutex<rusqlite::Connection>>) -> PoolResult<PoolTick
     // Unknown inventory cannot prove pool capacity or authorize its cleanup.
     for sandbox in &all_sandboxes {
         sandbox
-            .observed_lifecycle()
+            .observed_status()
             .map_err(|error| PoolError::SandboxClient(error.to_string()))?;
     }
 
     // Clean up failed pool sandboxes
     for sbx in &all_sandboxes {
         if sbx.pool_template.is_some()
-            && sbx.observed_lifecycle().is_ok_and(|state| {
-                state == pplx_space_sbx_mgr_client::proto::SandboxLifecycleState::Failed
+            && sbx.observed_status().is_ok_and(|state| {
+                state.is_unowned(pplx_space_sbx_mgr_client::proto::SandboxLifecycleState::Failed)
             })
         {
             outcome.record_failure(PoolError::FailedSandbox {
@@ -227,6 +266,7 @@ async fn pool_tick(db: &Arc<Mutex<rusqlite::Connection>>) -> PoolResult<PoolTick
                     sandbox_id: sbx.sandbox_id.clone(),
                     template_filter: None,
                     blocking: true,
+                    discard_retained_filesystem_reason: None,
                 })
                 .await
             {
@@ -245,8 +285,10 @@ async fn pool_tick(db: &Arc<Mutex<rusqlite::Connection>>) -> PoolResult<PoolTick
             .iter()
             .filter(|s| {
                 s.pool_template.as_deref() == Some(pool.template.as_str())
-                    && s.observed_lifecycle().is_ok_and(|state| {
-                        state == pplx_space_sbx_mgr_client::proto::SandboxLifecycleState::Paused
+                    && s.observed_status().is_ok_and(|state| {
+                        state.is_unowned(
+                            pplx_space_sbx_mgr_client::proto::SandboxLifecycleState::Paused,
+                        )
                     })
             })
             .count();
@@ -255,16 +297,26 @@ async fn pool_tick(db: &Arc<Mutex<rusqlite::Connection>>) -> PoolResult<PoolTick
             .iter()
             .filter(|s| {
                 s.pool_template.as_deref() == Some(pool.template.as_str())
-                    && (s.observed_lifecycle().is_ok_and(|state| {
-                        state == pplx_space_sbx_mgr_client::proto::SandboxLifecycleState::Creating
-                    }) || s.observed_lifecycle().is_ok_and(|state| {
-                        state == pplx_space_sbx_mgr_client::proto::SandboxLifecycleState::Created
-                    }) || s.observed_lifecycle().is_ok_and(|state| {
-                        state == pplx_space_sbx_mgr_client::proto::SandboxLifecycleState::Starting
-                    }) || s.observed_lifecycle().is_ok_and(|state| {
-                        state == pplx_space_sbx_mgr_client::proto::SandboxLifecycleState::Started
-                    }) || s.observed_lifecycle().is_ok_and(|state| {
-                        state == pplx_space_sbx_mgr_client::proto::SandboxLifecycleState::Pausing
+                    && (s.observed_status().is_ok_and(|state| {
+                        state.is_unowned(
+                            pplx_space_sbx_mgr_client::proto::SandboxLifecycleState::Creating,
+                        )
+                    }) || s.observed_status().is_ok_and(|state| {
+                        state.is_unowned(
+                            pplx_space_sbx_mgr_client::proto::SandboxLifecycleState::Created,
+                        )
+                    }) || s.observed_status().is_ok_and(|state| {
+                        state.is_unowned(
+                            pplx_space_sbx_mgr_client::proto::SandboxLifecycleState::Starting,
+                        )
+                    }) || s.observed_status().is_ok_and(|state| {
+                        state.is_unowned(
+                            pplx_space_sbx_mgr_client::proto::SandboxLifecycleState::Started,
+                        )
+                    }) || s.observed_status().is_ok_and(|state| {
+                        state.is_unowned(
+                            pplx_space_sbx_mgr_client::proto::SandboxLifecycleState::Pausing,
+                        )
                     }))
             })
             .count();
@@ -280,8 +332,10 @@ async fn pool_tick(db: &Arc<Mutex<rusqlite::Connection>>) -> PoolResult<PoolTick
             .iter()
             .find(|s| {
                 s.pool_template.as_deref() == Some(pool.template.as_str())
-                    && s.observed_lifecycle().is_ok_and(|state| {
-                        state == pplx_space_sbx_mgr_client::proto::SandboxLifecycleState::Paused
+                    && s.observed_status().is_ok_and(|state| {
+                        state.is_unowned(
+                            pplx_space_sbx_mgr_client::proto::SandboxLifecycleState::Paused,
+                        )
                     })
             })
             .map(|s| s.sandbox_id.clone());
@@ -296,7 +350,7 @@ async fn pool_tick(db: &Arc<Mutex<rusqlite::Connection>>) -> PoolResult<PoolTick
             );
             for _ in 0..clones_this_tick {
                 handles.push(tokio::spawn(clone_and_start(
-                    Arc::clone(db),
+                    db.clone(),
                     source_id.clone(),
                     pool.template.clone(),
                     pool.vcpu,
@@ -310,7 +364,7 @@ async fn pool_tick(db: &Arc<Mutex<rusqlite::Connection>>) -> PoolResult<PoolTick
                 pool.template
             );
             match create_from_base(
-                Arc::clone(db),
+                db.clone(),
                 pool.template.clone(),
                 pool.from_snapshot(),
                 pool.vcpu,
@@ -328,7 +382,7 @@ async fn pool_tick(db: &Arc<Mutex<rusqlite::Connection>>) -> PoolResult<PoolTick
                     let remaining = deficit.saturating_sub(1);
                     for _ in 0..remaining {
                         handles.push(tokio::spawn(clone_and_start(
-                            Arc::clone(db),
+                            db.clone(),
                             new_id.clone(),
                             pool.template.clone(),
                             pool.vcpu,
@@ -355,15 +409,15 @@ async fn pool_tick(db: &Arc<Mutex<rusqlite::Connection>>) -> PoolResult<PoolTick
 }
 
 /// Create a pool sandbox from base snapshot (slow path). Returns sandbox_id on success.
-async fn create_from_base(
-    db: Arc<Mutex<rusqlite::Connection>>,
+pub(crate) async fn create_from_base(
+    db: crate::db::SharedConnection,
     template: String,
     from_snapshot: bool,
     vcpu: u32,
     memory_mib: u32,
 ) -> PoolResult<String> {
     let build = {
-        let db = Arc::clone(&db);
+        let db = db.clone();
         let template = template.clone();
         tokio::task::spawn_blocking(move || {
             let conn = db
@@ -377,14 +431,11 @@ async fn create_from_base(
         Some(build) => {
             let runtime = build
                 .runtime
-                .parse::<pplx_space_common_core::types::RuntimeKind>()
+                .parse::<pplx_space_execution_spec::RuntimeKind>()
                 .map_err(|error| tonic::Status::failed_precondition(error.to_string()))?;
             (Some(build.content_hash), runtime)
         }
-        None => (
-            None,
-            pplx_space_common_core::types::RuntimeKind::Firecracker,
-        ),
+        None => (None, pplx_space_execution_spec::RuntimeKind::Firecracker),
     };
     match do_create_from_base(
         &template,
@@ -410,7 +461,7 @@ async fn create_from_base(
 async fn do_create_from_base(
     template: &str,
     content_hash: Option<String>,
-    runtime: pplx_space_common_core::types::RuntimeKind,
+    runtime: pplx_space_execution_spec::RuntimeKind,
     from_snapshot: bool,
     vcpu: u32,
     memory_mib: u32,
@@ -444,6 +495,7 @@ async fn do_create_from_base(
             rootfs_size_mb: None,
             disk_io_max_operations_per_sec: None,
             disk_io_max_bandwidth_mib_per_sec: None,
+            required_environment: None,
             network_policy: None,
             network_policy_generation: 0,
             network_policy_authority: crate::db::PolicyAuthority::Cluster.as_proto_i32(),
@@ -510,6 +562,7 @@ async fn do_create_from_base(
                 sandbox_id: sandbox_id.clone(),
                 template_filter: None,
                 blocking: true,
+                discard_retained_filesystem_reason: None,
             })
             .await
         {
@@ -525,7 +578,7 @@ async fn do_create_from_base(
 
 /// Clone from a paused sandbox, start, and pause. Returns sandbox_id on success.
 async fn clone_and_start(
-    db: Arc<Mutex<rusqlite::Connection>>,
+    db: crate::db::SharedConnection,
     source_id: String,
     template: String,
     vcpu: u32,
@@ -551,11 +604,18 @@ async fn do_clone_and_start(
     vcpu: u32,
     memory_mib: u32,
 ) -> PoolResult<String> {
-    let mut sbx_client = pplx_space_sbx_mgr_client::connect_for_memory_clone()
+    // Connect before allocating a child: a dial failure after clone publication
+    // would leave no caller to start it or request its disposal.
+    let mut sbx_client = pplx_space_sbx_mgr_client::connect()
         .await
         .map_err(|e| PoolError::SandboxClient(e.to_string()))?;
+    let mut clone_client = pplx_space_sbx_mgr_client::connect_for_memory_clone(
+        pplx_space_node_mgr_client::MEMORY_CAPTURE_WAIT_TIMEOUT,
+    )
+    .await
+    .map_err(|e| PoolError::SandboxClient(e.to_string()))?;
 
-    let clone_resp = sbx_client
+    let clone_resp = clone_client
         .clone_from_donor(pplx_space_sbx_mgr_client::proto::CloneFromDonorRequest {
             donor_sandbox_id: source_id.to_string(),
             template: template.to_string(),
@@ -618,6 +678,7 @@ async fn do_clone_and_start(
                 sandbox_id: sandbox_id.clone(),
                 template_filter: None,
                 blocking: true,
+                discard_retained_filesystem_reason: None,
             })
             .await
         {

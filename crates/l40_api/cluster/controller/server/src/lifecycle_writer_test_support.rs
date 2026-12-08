@@ -12,19 +12,27 @@ use std::time::Duration;
 
 use axum::response::IntoResponse;
 use k8s_openapi::api::core::v1::Pod;
+use pplx_space_accounts::NodeId;
 use pplx_space_api::controllers::substrate::kubernetes::{
     KubernetesSubstrate, TEST_SANDBOX_NAMESPACE,
 };
-use pplx_space_common_core::sql;
-use pplx_space_common_core::types::{NodeId, SandboxId};
-use pplx_space_common_grpc::internal_transport::INSECURE_DEV_ENV;
-use pplx_space_common_svc::bearer_token::{
+use pplx_space_bearer_token::{
     SPACE_NODE_API_INTERNAL_TOKEN_PATH_ENV, SPACE_NODE_API_TOKEN_PATH_ENV,
 };
+use pplx_space_common_grpc::internal_transport::INSECURE_DEV_ENV;
 use pplx_space_db_test_fixtures::TestDb;
+use pplx_space_node_model::{NodeDrainMode, NodeRole};
+use pplx_space_node_registration_store::drain_write::{DrainColumnsUpdate, update_drain_columns};
+use pplx_space_node_registration_store::{K8sNodeRegistration, register_k8s_node};
+use pplx_space_sandbox_model::{SandboxId, SandboxLifecycle};
+use pplx_space_sandbox_store::delete::{mark_deleting, restore_lifecycle_from_deleting};
+use pplx_space_sandbox_test_fixtures::aged::{self, HourOldExecution};
+use pplx_space_sandbox_test_fixtures::matrix::{self, WriterSweepRow};
+use pplx_space_snapshot_model::{ArtifactKind, ArtifactOrigin, LocalArtifactId};
+use pplx_space_sql_locator::sql;
 use pplx_space_test_env::TestResult;
-use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
+use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
 /// Lifecycles the `BEFORE UPDATE` trigger lets an evacuation marker survive a
@@ -73,55 +81,81 @@ impl SandboxSeed {
     }
 }
 
+/// Insert `seed` as `sandbox_id`: a cell of the lifecycle-writer sweeps
+/// (`matrix::writer_sweep_row`).
 pub(crate) async fn insert_sandbox(
     pool: &PgPool,
     sandbox_id: SandboxId,
     seed: &SandboxSeed,
 ) -> TestResult {
-    sqlx::query(sql!(
-        "INSERT INTO sandboxes (
-             id, user_id, org_id, managed_by, lifecycle, placement,
-             active_node_id, target_node_id, evacuation_restore_target,
-             network_policy_generation, template_id, content_hash,
-             lifecycle_changed_at, placement_changed_at
-         ) VALUES (
-             $1,
-             '00000000-0000-0000-0000-000000000010',
-             '00000000-0000-0000-0000-000000000001',
-             $2, $3, CASE WHEN $4::uuid IS NULL THEN 'unplaced' ELSE 'on_node' END,
-             $4, $5, $6, 1, 'app-runtime', 'sha256:synthetic',
-             NOW() - make_interval(secs => $7::BIGINT),
-             NOW() - make_interval(secs => $7::BIGINT + 3600)
-         )"
-    ))
-    .bind(sandbox_id)
-    .bind(seed.managed_by)
-    .bind(&seed.lifecycle)
-    .bind(seed.active_node_id)
-    .bind(seed.target_node_id)
-    .bind(seed.marker)
-    .bind(seed.lifecycle_age_secs)
-    .execute(pool)
+    matrix::writer_sweep_row(
+        pool,
+        sandbox_id,
+        WriterSweepRow {
+            lifecycle: &seed.lifecycle,
+            managed_by: seed.managed_by.parse()?,
+            active_node_id: seed.active_node_id,
+            target_node_id: seed.target_node_id,
+            marker: seed.marker,
+            lifecycle_age: Duration::from_secs(u64::try_from(seed.lifecycle_age_secs)?),
+        },
+    )
     .await?;
     Ok(())
 }
 
-/// A `k8s` worker `nodes` row with the given drain columns.
+/// The Kubernetes Node name [`insert_node`] registers its nodes under.
+pub(crate) const NODE_NAME: &str = "ip-10-0-0-99.synthetic.internal";
+/// The Kubernetes Node UID [`insert_node`] registers its nodes under.
+pub(crate) const NODE_UID: &str = "uid-synthetic";
+
+/// A `registered` Kubernetes worker at `10.0.0.99`, registered as the
+/// Kubernetes node inventory registers a Node (`register_k8s_node`, as
+/// [`NODE_NAME`] with UID [`NODE_UID`]). A drain phase or mode is then
+/// written as a drain writes it (`update_drain_columns`), which stamps
+/// `drain_started_at` when it writes a phase.
+///
+/// Every node it registers shares that Node name and UID, which production
+/// gives only one node.
 pub(crate) async fn insert_node(
     pool: &PgPool,
-    drain_phase: Option<&str>,
-    drain_mode: Option<&str>,
+    drain_phase: Option<&'static str>,
+    drain_mode: Option<NodeDrainMode>,
 ) -> TestResult<NodeId> {
     let node_id = NodeId::new();
-    sqlx::query(sql!(
-        "INSERT INTO nodes (id, address, role, managed_by, state, drain_phase, drain_mode)
-         VALUES ($1, '10.0.0.99'::inet, 'worker', 'k8s', 'registered', $2, $3)"
-    ))
-    .bind(node_id)
-    .bind(drain_phase)
-    .bind(drain_mode)
-    .execute(pool)
+    let mut tx = pool.begin().await?;
+    register_k8s_node(
+        &mut *tx,
+        K8sNodeRegistration {
+            node_id,
+            name: NODE_NAME,
+            uid: NODE_UID,
+            role: NodeRole::Worker,
+            address: Some("10.0.0.99"),
+            state: "registered",
+            manage_state: true,
+            instance_id: None,
+        },
+        |_| {},
+    )
     .await?;
+    if (drain_phase.is_some() || drain_mode.is_some())
+        && !update_drain_columns(
+            &mut *tx,
+            node_id,
+            DrainColumnsUpdate {
+                phase: drain_phase,
+                set_started_at: drain_phase.is_some(),
+                clear_started_at: false,
+                terminate_decrement_capacity: None,
+                drain_mode,
+            },
+        )
+        .await?
+    {
+        return Err("the drain columns matched no node".into());
+    }
+    tx.commit().await?;
     Ok(node_id)
 }
 
@@ -150,26 +184,24 @@ pub(crate) fn pod_uid(sandbox_id: SandboxId, generation: i64) -> String {
 }
 
 /// Insert an execution an hour old, with the pod name and UID
-/// [`pod_name`] and [`pod_uid`] derive for its generation.
+/// [`pod_name`] and [`pod_uid`] derive for its generation
+/// (`aged::execution_written_an_hour_ago`).
 pub(crate) async fn insert_execution(
     pool: &PgPool,
     sandbox_id: SandboxId,
     execution: ExecutionSeed,
 ) -> TestResult {
-    sqlx::query(sql!(
-        "INSERT INTO sandbox_k8s_executions
-            (sandbox_id, generation, pod_name, pod_namespace, pod_uid,
-             state, active, created_at, updated_at)
-         VALUES ($1, $2, $3, 'sandboxes', $4, $5, $6,
-                 NOW() - INTERVAL '1 hour', NOW() - INTERVAL '1 hour')"
-    ))
-    .bind(sandbox_id)
-    .bind(execution.generation)
-    .bind(pod_name(sandbox_id, execution.generation))
-    .bind(pod_uid(sandbox_id, execution.generation))
-    .bind(execution.state)
-    .bind(execution.active)
-    .execute(pool)
+    aged::execution_written_an_hour_ago(
+        pool,
+        sandbox_id,
+        HourOldExecution {
+            generation: execution.generation,
+            pod_name: &pod_name(sandbox_id, execution.generation),
+            pod_uid: &pod_uid(sandbox_id, execution.generation),
+            state: execution.state,
+            active: execution.active,
+        },
+    )
     .await?;
     Ok(())
 }
@@ -183,30 +215,22 @@ pub(crate) async fn insert_snapshot(
     state: &str,
     offset_secs: i64,
 ) -> TestResult {
-    let snapshot_id = Uuid::now_v7();
-    sqlx::query(sql!(
-        "INSERT INTO snapshots (id, sandbox_id, type, state, source_node_id, timestamp)
-         VALUES (
-             $1, $2, 'full', $3, $4,
-             (SELECT lifecycle_changed_at + make_interval(secs => $5::BIGINT)
-                FROM sandboxes WHERE id = $2)
-         )"
-    ))
-    .bind(snapshot_id)
-    .bind(sandbox_id)
-    .bind(state)
-    .bind(NodeId::new())
-    .bind(offset_secs)
-    .execute(pool)
+    let snapshot_id = pplx_space_snapshot_model::SnapshotId::from_uuid(Uuid::now_v7());
+    pplx_space_snapshot_test_fixtures::aged::insert_full_snapshot_after_lifecycle_change(
+        pool,
+        snapshot_id,
+        sandbox_id,
+        state,
+        NodeId::new(),
+        offset_secs,
+    )
     .await?;
     if state == "ready" {
-        sqlx::query(sql!(
-            "INSERT INTO snapshot_storage_locations (snapshot_id, storage_connection_string)
-             VALUES ($1, $2)"
-        ))
-        .bind(snapshot_id)
-        .bind(format!("s3://synthetic-bucket/{snapshot_id}"))
-        .execute(pool)
+        pplx_space_snapshot_test_fixtures::aged::insert_location_without_org(
+            pool,
+            snapshot_id,
+            &format!("s3://synthetic-bucket/{snapshot_id}"),
+        )
         .await?;
     }
     Ok(())
@@ -214,48 +238,67 @@ pub(crate) async fn insert_snapshot(
 
 /// Record a published local suspend artifact on the row.
 pub(crate) async fn pin_local_artifact(pool: &PgPool, sandbox_id: SandboxId) -> TestResult {
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-            SET current_local_artifact_id = $2,
-                current_local_artifact_kind = 'full',
-                current_local_artifact_origin = 'suspend'
-          WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .bind(Uuid::now_v7())
-    .execute(pool)
+    let mut tx = pool.begin().await?;
+    pplx_space_sandbox_store::artifact_marker::set_current_local_artifact(
+        &mut *tx,
+        sandbox_id,
+        Some((LocalArtifactId::new(), ArtifactKind::Full)),
+        ArtifactOrigin::Suspend,
+    )
     .await?;
+    tx.commit().await?;
     Ok(())
 }
 
-/// Store `lifecycle` on a row and put `lifecycle_changed_at` back, so a writer
-/// whose other guards age the row sees the stored lifecycle as the only
-/// change. The trigger stamps the column only when the lifecycle moves, so
-/// the second write sticks.
+/// Store `lifecycle` on the row: a test construct for a lifecycle move, not
+/// a production transition. It marks the row `deleting`
+/// (`delete::mark_deleting`) and then puts `lifecycle` back
+/// (`delete::restore_lifecycle_from_deleting`), the two writes of a failed
+/// delete; but that compensation stores whatever it is given, and production
+/// only ever gives it the row's own pre-delete lifecycle. The `BEFORE UPDATE`
+/// triggers still run on both writes as on any lifecycle move: they re-stamp
+/// `lifecycle_changed_at`, and the move to `deleting` clears the restore
+/// lease, fork preservation, the evacuation marker and
+/// `command_ready_pending`, whatever lifecycle is put back.
+pub(crate) async fn relabel(
+    pool: &PgPool,
+    sandbox_id: SandboxId,
+    lifecycle: SandboxLifecycle,
+) -> TestResult {
+    let mut conn = pool.acquire().await?;
+    relabel_on(&mut conn, sandbox_id, lifecycle).await
+}
+
+/// [`relabel`] on `conn`, such as a writer's open transaction.
+pub(crate) async fn relabel_on(
+    conn: &mut PgConnection,
+    sandbox_id: SandboxId,
+    lifecycle: SandboxLifecycle,
+) -> TestResult {
+    mark_deleting(&mut *conn, sandbox_id).await?;
+    if !restore_lifecycle_from_deleting(&mut *conn, sandbox_id, lifecycle).await? {
+        return Err("the lifecycle put back matched no row".into());
+    }
+    Ok(())
+}
+
+/// Store `lifecycle`, a stored-lifecycle matrix row's value, on a row and
+/// put `lifecycle_changed_at` back
+/// (`matrix::stored_lifecycle_keeping_its_stamp`), so a writer whose other
+/// guards age the row sees the stored lifecycle as the only change. The
+/// trigger stamps the column only when the lifecycle moves, so the second
+/// write sticks.
 pub(crate) async fn relabel_keeping_lifecycle_age(
     pool: &PgPool,
     sandbox_id: SandboxId,
     lifecycle: &str,
 ) -> TestResult {
     let mut tx = pool.begin().await?;
-    let changed_at: String = sqlx::query_scalar(sql!(
-        "SELECT lifecycle_changed_at::text FROM sandboxes WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .fetch_one(&mut *tx)
-    .await?;
-    sqlx::query(sql!("UPDATE sandboxes SET lifecycle = $2 WHERE id = $1"))
-        .bind(sandbox_id)
-        .bind(lifecycle)
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query(sql!(
-        "UPDATE sandboxes SET lifecycle_changed_at = $2::timestamptz WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .bind(changed_at)
-    .execute(&mut *tx)
-    .await?;
+    let changed_at = pplx_space_sandbox_store::get(&mut *tx, sandbox_id)
+        .await?
+        .ok_or("the sandbox row is gone")?
+        .lifecycle_changed_at;
+    matrix::stored_lifecycle_keeping_its_stamp(&mut *tx, sandbox_id, lifecycle, changed_at).await?;
     tx.commit().await?;
     Ok(())
 }

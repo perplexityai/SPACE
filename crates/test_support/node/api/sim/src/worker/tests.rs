@@ -1,5 +1,5 @@
 use super::*;
-use pplx_space_common_core::types::MAX_ENV_VALUE_BYTES;
+use pplx_space_guest_process::MAX_ENV_VALUE_BYTES;
 use pplx_space_node_api_client::proto::worker_api_internal_server::WorkerApiInternal;
 use pplx_space_node_api_client::proto::worker_api_server::WorkerApi;
 use pplx_space_sbx_mgr_client::operations as ops;
@@ -53,6 +53,7 @@ fn test_create_request(sandbox_id: &str) -> sbx::CreateRequest {
         route_identity: None,
         disk_io_max_operations_per_sec: None,
         disk_io_max_bandwidth_mib_per_sec: None,
+        required_environment: None,
     }
 }
 
@@ -84,9 +85,7 @@ fn simulated_kubernetes_identity_fills_a_canonical_node_id() {
     let actual = sim_direct_route_identity("sim-node", Some(requested));
     assert_eq!(
         actual.current_node_id,
-        Some(
-            pplx_space_common_svc::types::k8s::space_k8s_node_id("sim-node", "worker").to_string()
-        )
+        Some(pplx_space_k8s_node_id::space_k8s_node_id("sim-node", "worker").to_string())
     );
 }
 
@@ -110,8 +109,10 @@ async fn create_then_state_then_start() {
         .into_inner();
     assert_eq!(state_resp.sandboxes.len(), 1);
     assert_eq!(
-        state_resp.sandboxes[0].observed_lifecycle().unwrap(),
-        sbx::SandboxLifecycleState::Creating
+        state_resp.sandboxes[0].observed_status().unwrap(),
+        pplx_space_sbx_mgr_client::lifecycle::ObservedStatus::Unowned(
+            sbx::SandboxLifecycleState::Creating
+        )
     );
     assert_eq!(state_resp.missing_ids, vec!["missing".to_string()]);
 
@@ -178,8 +179,10 @@ async fn stop_and_kill_reach_stopped() {
     assert_eq!(state_resp.sandboxes.len(), 2);
     for sandbox in state_resp.sandboxes {
         assert_eq!(
-            sandbox.observed_lifecycle().unwrap(),
-            sbx::SandboxLifecycleState::Stopped
+            sandbox.observed_status().unwrap(),
+            pplx_space_sbx_mgr_client::lifecycle::ObservedStatus::Unowned(
+                sbx::SandboxLifecycleState::Stopped
+            )
         );
     }
 }
@@ -909,9 +912,8 @@ async fn resident_kubernetes_wake_acknowledges_and_records_requested_identity() 
             } as i32
         );
         let mut expected = requested;
-        expected.current_node_id = Some(
-            pplx_space_common_svc::types::k8s::space_k8s_node_id("node-a", "worker").to_string(),
-        );
+        expected.current_node_id =
+            Some(pplx_space_k8s_node_id::space_k8s_node_id("node-a", "worker").to_string());
         assert_eq!(wake.route_identity, Some(expected.clone()));
         assert_eq!(
             state
@@ -922,6 +924,48 @@ async fn resident_kubernetes_wake_acknowledges_and_records_requested_identity() 
             expected.activation_attempt_id
         );
     }
+}
+
+/// The simulator records each internal Wake it receives with the transition
+/// it answered, so a test can tell a repeated Wake, which a resumed resident
+/// answers `Noop`, from a second activation; a refused Wake records `None`.
+#[tokio::test]
+async fn internal_wakes_are_recorded_with_their_transitions() {
+    let (_dir, svc, internal, state) = fresh_pair("node-a");
+    svc.create_sandbox(Request::new(test_create_request("sbx-counted")))
+        .await
+        .unwrap();
+    svc.start_sandbox(Request::new(start_request("sbx-counted")))
+        .await
+        .unwrap();
+    state
+        .transition("sbx-counted", &[status::RUNNING], status::PAUSED)
+        .await
+        .unwrap();
+    let wake = || {
+        internal.wake_sandbox(Request::new(sbx::WakeRequest {
+            implicit_wake_source: 0,
+            sandbox_id: "sbx-counted".into(),
+            blocking: true,
+            start_context: None,
+            target_state: 0,
+            runtime_upgrade: None,
+        }))
+    };
+    wake().await.unwrap();
+    wake().await.unwrap();
+    state.fail_next_wake("sbx-counted".into()).await;
+    wake().await.unwrap_err();
+
+    assert_eq!(
+        state.wakes("sbx-counted").await,
+        [
+            Some(sbx::WakeTransition::Resume),
+            Some(sbx::WakeTransition::Noop),
+            None
+        ]
+    );
+    assert!(state.wakes("sbx-never-woken").await.is_empty());
 }
 
 /// The activation attempt is persisted with the generations, so a later wake
@@ -1056,9 +1100,8 @@ async fn wake_policy_fences_only_resident_resume() {
                 blocking: true,
                 start_context: Some(sbx::WakeStartContext {
                     expected_execution_generation: expected,
-                    activation_auto_lifecycle: policy.then(|| {
-                        pplx_space_common_core::types::AutoLifecyclePolicy::disabled().into()
-                    }),
+                    activation_auto_lifecycle: policy
+                        .then(|| pplx_space_auto_lifecycle::AutoLifecyclePolicy::disabled().into()),
                     ..Default::default()
                 }),
                 ..Default::default()

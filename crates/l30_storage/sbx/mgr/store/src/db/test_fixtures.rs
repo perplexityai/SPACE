@@ -1,7 +1,20 @@
 //! Seeds and whole-database readers shared by the store's tests and
 //! sbx-mgr's other test suites, exposed through the `test-support` feature.
+//!
+//! The raw writes sbx-mgr's tests keep live in one module per reason the
+//! test writes the state itself: [`aged`] (time passing), [`crashed`] (a
+//! crash or race between production writes), [`other_release`] (another
+//! release's rows), [`matrix`] (one value varied across a sweep's cases) and
+//! [`corrupt`] (values no release writes, which a reader refuses, fails to
+//! decode, falls back on or reports). The path at a call site names the
+//! reason.
 use super::*;
 
+pub mod aged;
+pub mod corrupt;
+pub mod crashed;
+pub mod matrix;
+pub mod other_release;
 pub mod state_write_fixtures;
 
 /// [`complete_cleanup_episode_for_job`] outside a cleanup job.
@@ -33,11 +46,13 @@ pub fn update_runtime_fields(
 }
 
 /// Fence a runtime upgrade of a stopped or suspended `sandbox_id` to
-/// `target`, under a test authorization that accepts memory loss.
+/// `target`, ending in `target_state`, under a test authorization that
+/// accepts memory loss.
 pub fn fence_runtime_upgrade(
     conn: &Connection,
     sandbox_id: &str,
-    target: pplx_space_common_core::types::EnvironmentReference,
+    target: pplx_space_execution_spec::EnvironmentReference,
+    target_state: RuntimeUpgradeTargetState,
     checkpoint_dir_identity: Option<&str>,
 ) -> RuntimeUpgradeRecord {
     let sandbox = get_sandbox(conn, sandbox_id).unwrap().unwrap();
@@ -48,7 +63,7 @@ pub fn fence_runtime_upgrade(
             sandbox_id,
             observed: ObservedSandbox::of(&sandbox),
             target_environment: target,
-            target_state: RuntimeUpgradeTargetState::Started,
+            target_state,
             authorization: &RuntimeUpgradeAuthorization {
                 id: "block-e0".into(),
                 reason: "runtime advisory".into(),
@@ -59,6 +74,7 @@ pub fn fence_runtime_upgrade(
                 .execution_metadata
                 .as_ref()
                 .expect("the fixture's sandbox has a saved consumer"),
+            attempt_id: Some(&crate::db::new_runtime_upgrade_attempt_id()),
         },
     )
     .unwrap()
@@ -182,6 +198,75 @@ pub fn quarantine_claim_state(
     .unwrap()
 }
 
+/// One quarantine episode's retry bookkeeping as stored, `None` without an
+/// episode: the attempts recovery has claimed and the no-progress reason the
+/// last pass recorded. Production reads `last_error` only inside its own
+/// recovery statements (the scan, the claim, the no-progress record and the
+/// startup re-arm); no read verb returns it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QuarantineRetry {
+    pub attempt_count: i64,
+    pub last_error: Option<String>,
+}
+
+pub fn quarantine_retry(conn: &Connection, sandbox_id: SandboxId) -> Option<QuarantineRetry> {
+    conn.query_row(
+        "SELECT attempt_count, last_error FROM sandbox_quarantine_state WHERE sandbox_id = ?1",
+        params![sandbox_id.to_string()],
+        |row| {
+            Ok(QuarantineRetry {
+                attempt_count: row.get(0)?,
+                last_error: row.get(1)?,
+            })
+        },
+    )
+    .optional()
+    .unwrap()
+}
+
+/// What one quarantine episode records about itself, as stored, `None`
+/// without an episode. Production writes these columns. No read verb returns
+/// `source`, `reason_message` or `next_action`, and the reads that return
+/// `reason_code` trim or parse it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QuarantineAudit {
+    pub source: String,
+    pub reason_code: String,
+    pub reason_message: Option<String>,
+    pub next_action: String,
+}
+
+pub fn quarantine_audit(conn: &Connection, sandbox_id: SandboxId) -> Option<QuarantineAudit> {
+    conn.query_row(
+        "SELECT source, reason_code, reason_message, next_action
+           FROM sandbox_quarantine_state
+          WHERE sandbox_id = ?1",
+        params![sandbox_id.to_string()],
+        |row| {
+            Ok(QuarantineAudit {
+                source: row.get(0)?,
+                reason_code: row.get(1)?,
+                reason_message: row.get(2)?,
+                next_action: row.get(3)?,
+            })
+        },
+    )
+    .optional()
+    .unwrap()
+}
+
+/// Whether the row's node execution authority is retired, `None` without a
+/// row. Production decides on it only inside its own statements' predicates.
+pub fn node_execution_retired(conn: &Connection, sandbox_id: SandboxId) -> Option<bool> {
+    conn.query_row(
+        "SELECT node_execution_retired FROM sandboxes WHERE id = ?1",
+        params![sandbox_id.to_string()],
+        |row| row.get(0),
+    )
+    .optional()
+    .unwrap()
+}
+
 pub fn setup_quarantine_recovery_candidate(
     conn: &Connection,
 ) -> (SandboxId, QuarantineRecoveryCandidate) {
@@ -230,10 +315,10 @@ pub fn database_rows(conn: &Connection) -> std::collections::BTreeMap<String, Ve
 pub struct TestSandboxInsert {
     pub(crate) id: String,
     pub(crate) uuid8: String,
-    pub(crate) state: SandboxState,
+    pub(crate) state: crate::state::SandboxStatus,
     pub(crate) user: String,
     pub(crate) rootfs_size_mb: Option<u32>,
-    pub(crate) disk_io_limits: pplx_space_common_core::types::DiskIoLimits,
+    pub(crate) disk_io_limits: pplx_space_execution_spec::DiskIoLimits,
     pub(crate) pool_template: Option<String>,
     pub(crate) volume_encryption: bool,
     pub(crate) process_env: BTreeMap<String, String>,
@@ -248,12 +333,12 @@ impl TestSandboxInsert {
     pub(crate) fn new(
         id: impl Into<String>,
         uuid8: impl Into<String>,
-        state: SandboxState,
+        state: impl Into<crate::state::SandboxStatus>,
     ) -> Self {
         Self {
             id: id.into(),
             uuid8: uuid8.into(),
-            state,
+            state: state.into(),
             user: "user".to_string(),
             rootfs_size_mb: None,
             disk_io_limits: Default::default(),
@@ -277,7 +362,10 @@ impl TestSandboxInsert {
             guest_image: Default::default(),
             id: &self.id,
             uuid8,
-            state: self.state,
+            state: crate::db::InsertedStatus::try_from(self.state).expect(
+                "an insert stores a cleanup only over stopping; record a delete or suspend \
+             cleanup with its writer",
+            ),
             template: "seed",
             template_hash: Some("hash"),
             user,
@@ -311,11 +399,7 @@ pub fn record_quarantine_recovery_attempt(
     sandbox_id: SandboxId,
     reason: QuarantineRecoveryNoProgressReason,
 ) -> QuarantineRecoveryNoProgressOutcome {
-    conn.execute(
-        "UPDATE sandbox_quarantine_state SET next_action_after = NULL WHERE sandbox_id = ?1",
-        params![sandbox_id.to_string()],
-    )
-    .unwrap();
+    aged::quarantine_retry_due(conn, sandbox_id);
     let [candidate] = scan_quarantine_recovery_candidates(conn)
         .unwrap()
         .candidates

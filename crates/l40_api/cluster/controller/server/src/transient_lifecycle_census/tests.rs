@@ -1,15 +1,21 @@
-use pplx_space_common_core::types::{SandboxLifecycle, SubstrateKind};
+use pplx_space_accounts::{OrgId, UserId};
+use pplx_space_auto_lifecycle::AutoLifecyclePolicy;
+use pplx_space_execution_spec::DiskIoLimits;
+use pplx_space_node_model::SubstrateKind;
+use pplx_space_sandbox_model::{SandboxId, SandboxLifecycle};
+use pplx_space_sandbox_store::create::{SandboxCreate, insert_unplaced};
+use pplx_space_sandbox_test_fixtures::aged;
 
 use std::collections::BTreeMap;
 
-use pplx_space_common_core::sql;
+use crate::metrics::sandbox::transient_lifecycle::LifecycleAge;
 use pplx_space_db_test_fixtures::{SEED_ORG_ID, SEED_USER_ID, try_pg_test_db};
-use pplx_space_metrics::sandbox::transient_lifecycle::LifecycleAge;
-use pplx_space_metrics::test_capture::{CapturedValue, capture_values_guard};
+use pplx_space_metrics_emit::test_capture::{CapturedValue, capture_values_guard};
 use pplx_space_test_env::TestResult;
 use uuid::Uuid;
 
 use super::tick;
+use pplx_space_postgres_pool::Db;
 
 const ROWS: &str = "sandbox.transient_lifecycle.rows";
 const OLDEST: &str = "sandbox.transient_lifecycle.oldest_age_seconds";
@@ -30,22 +36,39 @@ async fn a_tick_reports_every_pair_from_the_rows() -> TestResult {
         let Some(db) = try_pg_test_db().await? else {
             return Ok(());
         };
-        sqlx::query(sql!(
-            "INSERT INTO sandboxes
-                (id, user_id, org_id, managed_by, lifecycle, template_id,
-                 network_policy_generation, lifecycle_changed_at)
-             VALUES ($1, $2, $3, $4, 'restoring', 'tmpl-census-test', 1,
-                     NOW() - INTERVAL '2 minutes')"
-        ))
-        .bind(Uuid::now_v7())
-        .bind(SEED_USER_ID)
-        .bind(SEED_ORG_ID)
-        .bind(SubstrateKind::Kubernetes)
-        .execute(&db.pool)
+        // A create from a snapshot starts the row in `restoring`, then two
+        // minutes pass.
+        let sandbox_id = SandboxId::new();
+        insert_unplaced(
+            &db.pool,
+            &SandboxCreate {
+                id: sandbox_id,
+                name: None,
+                user_id: UserId::from_uuid(SEED_USER_ID),
+                org_id: OrgId::from_uuid(SEED_ORG_ID),
+                managed_by: SubstrateKind::Kubernetes.as_str(),
+                template: "tmpl-census-test",
+                content_hash: "sha256:census",
+                vcpu: None,
+                memory_mib: None,
+                disk_mib: None,
+                disk_io_limits: DiskIoLimits::default(),
+                env: &BTreeMap::new(),
+                metadata: &BTreeMap::new(),
+                auto_lifecycle: &AutoLifecyclePolicy::default(),
+                network_policy_override_json: None,
+                egress_profiles: &[],
+                activating_client_id: None,
+            },
+            false,
+            Some(Uuid::now_v7()),
+            600,
+        )
         .await?;
+        aged::lifecycle_changed_two_minutes_ago(&db.pool, sandbox_id).await?;
 
         let capture = capture_values_guard();
-        tick(&db.pool).await?;
+        tick(&Db::from(db.pool.clone())).await?;
         let values = capture.finish();
 
         let mut rows = BTreeMap::new();
@@ -95,7 +118,7 @@ async fn a_failed_read_emits_nothing() -> TestResult {
         db.pool.close().await;
 
         let capture = capture_values_guard();
-        let result = tick(&db.pool).await;
+        let result = tick(&Db::from(db.pool.clone())).await;
         let values = capture.finish();
 
         assert!(result.is_err(), "a closed pool must fail the read");

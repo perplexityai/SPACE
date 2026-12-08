@@ -1,6 +1,6 @@
 use super::*;
-use pplx_space_common_svc::auth::{NodeApiAuthConfig, NodeApiAuthLayer, NodeRole};
 use pplx_space_node_api_client::proto::cluster_api_client::ClusterApiClient;
+use pplx_space_rpc_auth::{NodeApiAuthConfig, NodeApiAuthLayer, NodeRole};
 use tokio_stream::wrappers::TcpListenerStream;
 
 #[derive(Clone, Copy)]
@@ -28,6 +28,7 @@ async fn resolve(
         Lookup::Tag => {
             client
                 .find_template_release(authenticated(FindTemplateReleaseRequest {
+                    environment: None,
                     template_name: "prefetch-transition".into(),
                     runtime: "fc".into(),
                     tag: "latest".into(),
@@ -39,6 +40,7 @@ async fn resolve(
         Lookup::Hash => {
             client
                 .find_template_release_by_hash(authenticated(FindTemplateReleaseByHashRequest {
+                    environment: None,
                     template_name: "prefetch-transition".into(),
                     hash: hash.into(),
                     caller_org_id: org.map(|id| id.to_string()),
@@ -100,13 +102,21 @@ async fn prefetch_resolution_rechecks_cached_generic_after_privacy_transition(
     let generic = resolve(&mut client, lookup, &generic_hash, true, None).await?;
     assert_eq!(generic.template_visibility(), TemplateVisibility::Generic);
     let owner: OrgId = OrgId::from_uuid(SEEDED_ORG_ID);
-    sqlx::query(sql!(
-        "UPDATE templates SET visibility = 'org_specific', org_id = $2 WHERE name = $1"
-    ))
-    .bind("prefetch-transition")
-    .bind(owner.as_uuid())
-    .execute(&fixture.service.pool)
+    pplx_space_template_store::templates::update_visibility(
+        &fixture.db.pool,
+        "prefetch-transition",
+        pplx_space_template_model::TemplateVisibility::OrgSpecific,
+        Some(owner),
+    )
     .await?;
+    let stored =
+        pplx_space_template_store::templates::access(&fixture.db.pool, "prefetch-transition")
+            .await?
+            .ok_or("no such template")?;
+    (stored.visibility == pplx_space_template_model::TemplateVisibility::OrgSpecific.as_str()
+        && stored.org_id == Some(owner.as_uuid()))
+    .then_some(())
+    .ok_or("the template didn't turn org-specific")?;
     fixture
         .service
         .register_template_release(publisher_request(RegisterTemplateReleaseRequest {

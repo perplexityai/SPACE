@@ -1,7 +1,7 @@
 use axum::http::StatusCode;
 use http_body_util::BodyExt;
-use pplx_space_metrics::response::{ResponseKind, ResponseOrigin};
 use pplx_space_public_api::{PublicErrorCode, PublicErrorEnvelope};
+use pplx_space_public_api_http::metrics::{ResponseKind, ResponseOrigin};
 
 use super::{PublicApiError, database_error};
 
@@ -20,8 +20,10 @@ async fn renders_retryable(error: PublicApiError) -> bool {
 /// Under a role-level `lock_timeout` that wait aborts with `55P03`, and every
 /// database error on this surface used to become a 500 — telling an ECW client
 /// the request is broken when in fact the identical retry succeeds and lands on
-/// the committed idempotency record. Covers all three conversions, because each
-/// is reachable from a different handler.
+/// the committed idempotency record. Covers all four conversions, because each
+/// is reachable from a different handler. The admission and session-store
+/// errors go through the operation engine's copy of [`database_error`], so they
+/// must map exactly as api's own does.
 #[tokio::test(flavor = "current_thread")]
 async fn database_lock_contention_is_a_retryable_503_not_an_internal_error()
 -> pplx_space_test_env::TestResult {
@@ -34,18 +36,22 @@ async fn database_lock_contention_is_a_retryable_503_not_an_internal_error()
     for sqlstate in ["55P03", "40001", "40P01"] {
         let raised = || pplx_space_db_test_fixtures::raise_sqlstate(&db.pool, sqlstate);
 
-        let direct = database_error(raised().await);
+        let direct = database_error(pplx_space_postgres_pool::DbError::from(raised().await));
         let via_operation = PublicApiError::from(
-            crate::public_operations::PublicOperationStoreError::Sql(raised().await),
+            crate::public_operations::PublicOperationStoreError::Sql(raised().await.into()),
         );
         let via_session = PublicApiError::from(
-            crate::public_sessions::PublicSessionStoreError::Sql(raised().await),
+            crate::public_sessions::PublicSessionStoreError::Sql(raised().await.into()),
+        );
+        let via_admission = PublicApiError::from(
+            crate::public_operations::ResponseAdmissionError::Sql(raised().await.into()),
         );
 
         for (label, error) in [
-            ("sqlx::Error", direct),
+            ("DbError", direct),
             ("PublicOperationStoreError", via_operation),
             ("PublicSessionStoreError", via_session),
+            ("ResponseAdmissionError", via_admission),
         ] {
             let (status, origin, kind) = error.classification();
             assert_eq!(
@@ -64,14 +70,25 @@ async fn database_lock_contention_is_a_retryable_503_not_an_internal_error()
         }
     }
 
-    // A real conflict still reads as a real failure on all three paths.
+    // A real conflict still reads as a real failure on all four paths.
     for error in [
-        database_error(pplx_space_db_test_fixtures::raise_sqlstate(&db.pool, "23505").await),
-        PublicApiError::from(crate::public_operations::PublicOperationStoreError::Sql(
+        database_error(pplx_space_postgres_pool::DbError::from(
             pplx_space_db_test_fixtures::raise_sqlstate(&db.pool, "23505").await,
         )),
+        PublicApiError::from(crate::public_operations::PublicOperationStoreError::Sql(
+            pplx_space_db_test_fixtures::raise_sqlstate(&db.pool, "23505")
+                .await
+                .into(),
+        )),
         PublicApiError::from(crate::public_sessions::PublicSessionStoreError::Sql(
-            pplx_space_db_test_fixtures::raise_sqlstate(&db.pool, "23505").await,
+            pplx_space_db_test_fixtures::raise_sqlstate(&db.pool, "23505")
+                .await
+                .into(),
+        )),
+        PublicApiError::from(crate::public_operations::ResponseAdmissionError::Sql(
+            pplx_space_db_test_fixtures::raise_sqlstate(&db.pool, "23505")
+                .await
+                .into(),
         )),
     ] {
         assert_eq!(error.classification().0, StatusCode::INTERNAL_SERVER_ERROR);

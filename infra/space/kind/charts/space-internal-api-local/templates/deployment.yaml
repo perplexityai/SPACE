@@ -97,7 +97,7 @@ spec:
             # ClusterApi reviews callers' projected tokens with no static
             # fallback. The allowlists below name accounts in the pod's own
             # namespace, read from its ServiceAccount mount (auth_namespace,
-            # crates/libs/common/svc/src/auth/k8s.rs).
+            # crates/l40_api/rpc/auth/src/k8s.rs).
             - name: SPACE_K8S_TOKEN_AUTH_ENABLED
               value: "true"
             - name: SPACE_K8S_TOKEN_AUTH_STATIC_FALLBACK_ENABLED
@@ -113,6 +113,21 @@ spec:
               value: {{ join "," .Values.clusterApiAuth.systemPublishers | quote }}
             - name: SPACE_TEMPLATE_PUBLISH_TENANT_SERVICE_ACCOUNTS
               value: {{ join "," .Values.clusterApiAuth.tenantPublishers | quote }}
+            {{- /* Firewall rules delivery, rendered per key and only when set. */}}
+            {{- with .Values.clusterApiAuth.firewallRulesFetchServiceAccounts }}
+            - name: SPACE_CLUSTER_API_AUTH_FIREWALL_RULES_FETCH_SERVICE_ACCOUNTS
+              value: {{ join "," . | quote }}
+            {{- end }}
+            {{- with .Values.clusterApiAuth.firewallRulesReportServiceAccounts }}
+            - name: SPACE_CLUSTER_API_AUTH_FIREWALL_RULES_REPORT_SERVICE_ACCOUNTS
+              value: {{ join "," . | quote }}
+            {{- end }}
+            {{- with .Values.firewallRules }}
+            {{- if and (not (kindIs "invalid" .enrollmentEnabled)) (not (empty (toString .enrollmentEnabled))) }}
+            - name: SPACE_FIREWALL_RULES_ENROLLMENT_ENABLED
+              value: {{ .enrollmentEnabled | quote }}
+            {{- end }}
+            {{- end }}
             {{- with .Values.visibilityCache }}
             {{- /*
                  Rendered per key and only when set, so an unset value leaves the

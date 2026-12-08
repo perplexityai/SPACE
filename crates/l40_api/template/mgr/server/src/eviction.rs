@@ -1,7 +1,7 @@
 //! LRU eviction loop for the on-node template cache.
 //!
 //! The pure planner — the `(items, pinned, active, cfg) → candidates`
-//! decision — lives in [`pplx_space_common_lru_reaper`] and is shared
+//! decision — lives in [`pplx_space_lru_reaper`] and is shared
 //! with the snapshot-artifact reaper in sandbox-manager. This module
 //! owns the *template-specific* wrapper: reading `template_builds`,
 //! the UNION of `template_pinned_tags` and `template_pinned_releases`,
@@ -11,8 +11,9 @@
 //!
 //! ## Protected sets for templates
 //!
-//! A build `(name, content_hash)` is **not** evictable when any of
-//! these hold:
+//! A build `(name, content_hash, cache_partition)` is **not** evictable
+//! when any of these hold for its `(name, content_hash)` — the protected
+//! sets name rootfs digests, so they cover every cache partition of one:
 //!
 //! - It is in the `pinned` set (UNION of `template_pinned_tags` and
 //!   `template_pinned_releases` — the same source-of-truth tables the
@@ -42,20 +43,27 @@
 //!   handed out via `GetTemplate` before sandbox-manager's row
 //!   becomes visible to `sbx-mgr.List()`.
 //!
-//! See the crate-level docs of `pplx-space-common-lru-reaper` for the
+//! See the crate-level docs of `pplx-space-lru-reaper` for the
 //! full rationale on protected sets, headroom semantics, and the
 //! deterministic LRU tiebreak.
 
 use std::collections::HashSet;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
-use pplx_space_common_lru_reaper::{self as lru_reaper, EvictionInput};
-use rusqlite::{Connection, params};
+use pplx_space_lru_reaper::{self as lru_reaper, EvictionInput};
+use pplx_space_template_mgr_store::{builds, eviction, snapshots};
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
-pub(crate) use pplx_space_common_lru_reaper::EvictionConfig;
+use crate::db::{Connection, SharedConnection};
+
+pub(crate) use pplx_space_lru_reaper::EvictionConfig;
+
+use crate::db::TemplateCachePartition;
+
+/// Planner key: one cached build.
+type BuildKey = (String, String, TemplateCachePartition);
 
 /// Snapshot of one `template_builds` row plus its on-disk size,
 /// supplied to the planner. The planner does not read the DB itself.
@@ -63,6 +71,7 @@ pub(crate) use pplx_space_common_lru_reaper::EvictionConfig;
 pub(crate) struct BuildSnapshot {
     pub(crate) name: String,
     pub(crate) content_hash: String,
+    pub(crate) cache_partition: TemplateCachePartition,
     /// Sum of the on-disk artifacts for this build (rootfs + zstd +
     /// metadata + manifest + any per-`(vcpu, memory_mib)` snapshot
     /// pairs). Computed by the caller before invoking the planner.
@@ -81,6 +90,7 @@ pub(crate) struct BuildSnapshot {
 pub(crate) struct EvictionCandidate {
     pub(crate) name: String,
     pub(crate) content_hash: String,
+    pub(crate) cache_partition: TemplateCachePartition,
     pub(crate) size_bytes: u64,
 }
 
@@ -101,21 +111,35 @@ pub(crate) fn plan_evictions(
     warm_pool: &HashSet<(String, String)>,
     cfg: &EvictionConfig,
 ) -> Vec<EvictionCandidate> {
-    let inputs: Vec<EvictionInput<(String, String)>> = builds
+    let inputs: Vec<EvictionInput<BuildKey>> = builds
         .into_iter()
         .map(|b| EvictionInput {
-            key: (b.name, b.content_hash),
+            key: (b.name, b.content_hash, b.cache_partition),
             size_bytes: b.size_bytes,
             created_at_secs: b.created_at_secs,
             last_used_at_secs: b.last_used_at_secs,
         })
         .collect();
-    let pinned_union: HashSet<(String, String)> = pinned.union(warm_pool).cloned().collect();
-    lru_reaper::plan_evictions(inputs, &pinned_union, active, cfg)
+    // Protected sets name digests; lift them onto every cached partition of
+    // each protected digest.
+    let lift = |sets: &[&HashSet<(String, String)>]| -> HashSet<BuildKey> {
+        inputs
+            .iter()
+            .filter(|input| {
+                let digest = (input.key.0.clone(), input.key.1.clone());
+                sets.iter().any(|set| set.contains(&digest))
+            })
+            .map(|input| input.key.clone())
+            .collect()
+    };
+    let pinned_union = lift(&[pinned, warm_pool]);
+    let active = lift(&[active]);
+    lru_reaper::plan_evictions(inputs, &pinned_union, &active, cfg)
         .into_iter()
         .map(|c| EvictionCandidate {
             name: c.key.0,
             content_hash: c.key.1,
+            cache_partition: c.key.2,
             size_bytes: c.size_bytes,
         })
         .collect()
@@ -147,7 +171,7 @@ pub(crate) struct EvictionPlan {
 /// step. The lock is released before `disk_size_for` is called.
 struct PlanDbSnapshot {
     builds: Vec<crate::db::BuildEvictionRow>,
-    snapshot_dims: std::collections::HashMap<(String, String), Vec<(u32, u32)>>,
+    snapshot_dims: std::collections::HashMap<BuildKey, Vec<(u32, u32)>>,
     pinned: HashSet<(String, String)>,
 }
 
@@ -157,16 +181,20 @@ struct PlanDbSnapshot {
 /// connection lock is held for the duration of this call and is
 /// released as soon as it returns — `disk_size_for` runs under the
 /// caller's stackframe, NOT under the lock.
-fn read_plan_db_snapshot(conn: &Connection) -> rusqlite::Result<PlanDbSnapshot> {
+fn read_plan_db_snapshot(conn: &Connection) -> crate::db::Result<PlanDbSnapshot> {
     let builds = crate::db::list_eviction_candidates(conn)?;
-    let mut snapshot_dims: std::collections::HashMap<(String, String), Vec<(u32, u32)>> =
+    let mut snapshot_dims: std::collections::HashMap<BuildKey, Vec<(u32, u32)>> =
         std::collections::HashMap::with_capacity(builds.len());
     for b in &builds {
-        let dims: Vec<(u32, u32)> = crate::db::list_snapshots(conn, &b.name, &b.content_hash)?
-            .into_iter()
-            .map(|s| (s.vcpu, s.memory_mib))
-            .collect();
-        snapshot_dims.insert((b.name.clone(), b.content_hash.clone()), dims);
+        let dims: Vec<(u32, u32)> =
+            crate::db::list_snapshots(conn, &b.name, &b.content_hash, b.cache_partition)?
+                .into_iter()
+                .map(|s| (s.vcpu, s.memory_mib))
+                .collect();
+        snapshot_dims.insert(
+            (b.name.clone(), b.content_hash.clone(), b.cache_partition),
+            dims,
+        );
     }
     let pinned: HashSet<(String, String)> = crate::db::list_pinned_build_keys(conn)?
         .into_iter()
@@ -191,8 +219,8 @@ pub(crate) fn plan_from_db(
     active: &HashSet<(String, String)>,
     warm_pool: &HashSet<(String, String)>,
     cfg: &EvictionConfig,
-    disk_size_for: impl Fn(&str, &str, u64, &[(u32, u32)]) -> u64,
-) -> rusqlite::Result<EvictionPlan> {
+    disk_size_for: impl Fn(&str, &str, TemplateCachePartition, u64, &[(u32, u32)]) -> u64,
+) -> crate::db::Result<EvictionPlan> {
     let db_snapshot = read_plan_db_snapshot(conn)?;
     plan_from_snapshot(db_snapshot, active, warm_pool, cfg, disk_size_for)
 }
@@ -207,8 +235,8 @@ fn plan_from_snapshot(
     active: &HashSet<(String, String)>,
     warm_pool: &HashSet<(String, String)>,
     cfg: &EvictionConfig,
-    disk_size_for: impl Fn(&str, &str, u64, &[(u32, u32)]) -> u64,
-) -> rusqlite::Result<EvictionPlan> {
+    disk_size_for: impl Fn(&str, &str, TemplateCachePartition, u64, &[(u32, u32)]) -> u64,
+) -> crate::db::Result<EvictionPlan> {
     let PlanDbSnapshot {
         builds: builds_rows,
         snapshot_dims,
@@ -218,12 +246,19 @@ fn plan_from_snapshot(
     let builds: Vec<BuildSnapshot> = builds_rows
         .into_iter()
         .map(|r| {
-            let key = (r.name.clone(), r.content_hash.clone());
+            let key = (r.name.clone(), r.content_hash.clone(), r.cache_partition);
             let dims = snapshot_dims.get(&key).map(Vec::as_slice).unwrap_or(&[]);
-            let size = disk_size_for(&r.name, &r.content_hash, r.artifact_size_bytes, dims);
+            let size = disk_size_for(
+                &r.name,
+                &r.content_hash,
+                r.cache_partition,
+                r.artifact_size_bytes,
+                dims,
+            );
             BuildSnapshot {
                 name: r.name,
                 content_hash: r.content_hash,
+                cache_partition: r.cache_partition,
                 size_bytes: size,
                 created_at_secs: r.created_at_secs,
                 last_used_at_secs: r.last_used_at_secs,
@@ -286,7 +321,7 @@ enum PrecheckOutcome {
 ///      already deleted (concurrent manual `DeleteTemplateBuild`) or
 ///      already marked deleting (concurrent eviction tick we lost
 ///      a race to), the UPDATE affects 0 rows and we skip.
-///   3. After this txn commits, any concurrent `resolve_template`
+///   3. After this txn commits, any concurrent `resolve_template_build`
 ///      reader sees `state='deleting'` and treats the build as
 ///      not-resolvable — closing the GC-vs-sandbox-create race
 ///      where a sandbox could be issued against a build that was
@@ -301,7 +336,7 @@ fn execute_precheck(
     warm_pool: &HashSet<(String, String)>,
     candidate: &EvictionCandidate,
     touched_before_secs: Option<u64>,
-) -> rusqlite::Result<PrecheckOutcome> {
+) -> crate::db::Result<PrecheckOutcome> {
     let key = (candidate.name.clone(), candidate.content_hash.clone());
     if active.contains(&key) {
         return Ok(PrecheckOutcome::SkipActive);
@@ -309,17 +344,8 @@ fn execute_precheck(
     if warm_pool.contains(&key) {
         return Ok(PrecheckOutcome::SkipWarmPool);
     }
-    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
-    let pinned: i64 = tx.query_row(
-        "SELECT EXISTS(
-             SELECT 1 FROM template_pinned_tags WHERE name = ?1 AND content_hash = ?2
-             UNION ALL
-             SELECT 1 FROM template_pinned_releases WHERE name = ?1 AND content_hash = ?2
-         )",
-        params![candidate.name, candidate.content_hash],
-        |row| row.get(0),
-    )?;
-    if pinned != 0 {
+    let tx = crate::db::Transaction::immediate(conn)?;
+    if eviction::digest_is_pinned(&tx, &candidate.name, &candidate.content_hash)? {
         return Ok(PrecheckOutcome::SkipPinned);
     }
 
@@ -327,18 +353,14 @@ fn execute_precheck(
     // `state='ready'`. A zero-row UPDATE means the row was deleted
     // out from under us OR another path (manual delete, parallel
     // eviction) already grabbed it.
-    let updated = tx.execute(
-        "UPDATE template_builds SET state = 'deleting'
-         WHERE name = ?1 AND content_hash = ?2 AND state = 'ready'
-           AND (?3 IS NULL
-                OR MAX(CAST(created_at AS INTEGER), CAST(last_used_at AS INTEGER)) <= ?3)",
-        params![
-            candidate.name,
-            candidate.content_hash,
-            touched_before_secs.map(|secs| i64::try_from(secs).unwrap_or(i64::MAX)),
-        ],
+    let marked = eviction::mark_ready_build_deleting(
+        &tx,
+        &candidate.name,
+        &candidate.content_hash,
+        candidate.cache_partition,
+        touched_before_secs,
     )?;
-    if updated == 0 {
+    if !marked {
         return Ok(PrecheckOutcome::SkipRowMissing);
     }
 
@@ -346,21 +368,18 @@ fn execute_precheck(
     Ok(PrecheckOutcome::Proceed)
 }
 
-/// Finalize phase: delete the snapshot rows and the build row in a
-/// short IMMEDIATE txn. The disk delete has already completed; if a
-/// pin landed between phases the disk is gone and the next pull
-/// will re-materialize (pin's job is to keep the digest available,
-/// not to keep this exact row). Mirror the existing `delete_build`
-/// ordering: snapshots first (FK-bound) then the build row.
-fn execute_finalize(conn: &Connection, candidate: &EvictionCandidate) -> rusqlite::Result<()> {
-    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
-    tx.execute(
-        "DELETE FROM template_snapshots WHERE name = ?1 AND content_hash = ?2",
-        params![candidate.name, candidate.content_hash],
-    )?;
-    tx.execute(
-        "DELETE FROM template_builds WHERE name = ?1 AND content_hash = ?2",
-        params![candidate.name, candidate.content_hash],
+/// Finalize phase: delete the build's components, snapshots and row with
+/// `builds::delete_build` in one short IMMEDIATE txn. The disk delete has
+/// already completed; if a pin landed between phases the disk is gone and
+/// the next pull will re-materialize (pin's job is to keep the digest
+/// available, not to keep this exact row).
+fn execute_finalize(conn: &Connection, candidate: &EvictionCandidate) -> crate::db::Result<()> {
+    let tx = crate::db::Transaction::immediate(conn)?;
+    builds::delete_build(
+        &tx,
+        &candidate.name,
+        &candidate.content_hash,
+        candidate.cache_partition,
     )?;
     tx.commit()
 }
@@ -378,8 +397,8 @@ pub(crate) fn execute_one(
     active: &HashSet<(String, String)>,
     warm_pool: &HashSet<(String, String)>,
     candidate: &EvictionCandidate,
-    delete_disk: impl FnOnce(&str, &str) -> rusqlite::Result<()>,
-) -> rusqlite::Result<EvictionOutcome> {
+    delete_disk: impl FnOnce(&str, &str, TemplateCachePartition) -> crate::db::Result<()>,
+) -> crate::db::Result<EvictionOutcome> {
     match execute_precheck(conn, active, warm_pool, candidate, None)? {
         PrecheckOutcome::SkipPinned => return Ok(EvictionOutcome::SkippedPinnedAtExecute),
         PrecheckOutcome::SkipActive => return Ok(EvictionOutcome::SkippedActiveAtExecute),
@@ -387,7 +406,11 @@ pub(crate) fn execute_one(
         PrecheckOutcome::SkipRowMissing => return Ok(EvictionOutcome::SkippedRowMissing),
         PrecheckOutcome::Proceed => {}
     }
-    delete_disk(&candidate.name, &candidate.content_hash)?;
+    delete_disk(
+        &candidate.name,
+        &candidate.content_hash,
+        candidate.cache_partition,
+    )?;
     execute_finalize(conn, candidate)?;
     Ok(EvictionOutcome::Deleted)
 }
@@ -395,7 +418,7 @@ pub(crate) fn execute_one(
 /// Production execution path: pre-check txn → async disk delete
 /// (DB lock released) → finalize txn. The disk delete may take
 /// seconds on multi-GB rootfs+zstd; releasing the lock around it
-/// means other tokio tasks (prefetch writes, `resolve_template` on
+/// means other tokio tasks (prefetch writes, `resolve_template_build` on
 /// the sandbox-create hot path) keep making progress while we
 /// delete.
 ///
@@ -406,29 +429,29 @@ pub(crate) fn execute_one(
 /// next prefetch tick re-pulling. The row delete is monotonic;
 /// leaving it would orphan a row with no rootfs.
 pub(crate) async fn execute_one_async(
-    db: Arc<Mutex<Connection>>,
+    db: SharedConnection,
     active: HashSet<(String, String)>,
     warm_pool: HashSet<(String, String)>,
     candidate: EvictionCandidate,
     delete_disk: DeleteDiskFn,
-) -> rusqlite::Result<EvictionOutcome> {
+) -> crate::db::Result<EvictionOutcome> {
     execute_one_async_touched_before(db, active, warm_pool, candidate, delete_disk, None).await
 }
 
 /// [`execute_one_async`], with the pre-check's optional touch bound.
 async fn execute_one_async_touched_before(
-    db: Arc<Mutex<Connection>>,
+    db: SharedConnection,
     active: HashSet<(String, String)>,
     warm_pool: HashSet<(String, String)>,
     candidate: EvictionCandidate,
     delete_disk: DeleteDiskFn,
     touched_before_secs: Option<u64>,
-) -> rusqlite::Result<EvictionOutcome> {
+) -> crate::db::Result<EvictionOutcome> {
     // Phase 1: pre-check in a short locked region.
     let cand_for_precheck = candidate.clone();
     let active_for_precheck = active.clone();
     let warm_pool_for_precheck = warm_pool.clone();
-    let db_for_precheck = Arc::clone(&db);
+    let db_for_precheck = db.clone();
     let precheck = tokio::task::spawn_blocking(move || {
         let conn = db_for_precheck
             .lock()
@@ -443,9 +466,9 @@ async fn execute_one_async_touched_before(
     })
     .await
     .map_err(|e| {
-        rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::other(format!(
+        crate::db::Error::to_sql_conversion(std::io::Error::other(format!(
             "precheck spawn_blocking: {e}"
-        ))))
+        )))
     })??;
 
     match precheck {
@@ -460,11 +483,16 @@ async fn execute_one_async_touched_before(
     // potentially-slow step (multi-GB delete on EBS-backed storage)
     // — keeping the lock around it would block prefetch, sandbox-
     // create, and every other DB consumer for the duration.
-    delete_disk(&candidate.name, &candidate.content_hash).await?;
+    delete_disk(
+        &candidate.name,
+        &candidate.content_hash,
+        candidate.cache_partition,
+    )
+    .await?;
 
     // Phase 3: finalize in a short locked region.
     let cand_for_finalize = candidate.clone();
-    let db_for_finalize = Arc::clone(&db);
+    let db_for_finalize = db.clone();
     tokio::task::spawn_blocking(move || {
         let conn = db_for_finalize
             .lock()
@@ -473,9 +501,9 @@ async fn execute_one_async_touched_before(
     })
     .await
     .map_err(|e| {
-        rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::other(format!(
+        crate::db::Error::to_sql_conversion(std::io::Error::other(format!(
             "finalize spawn_blocking: {e}"
-        ))))
+        )))
     })??;
 
     Ok(EvictionOutcome::Deleted)
@@ -489,6 +517,11 @@ async fn execute_one_async_touched_before(
 /// it fetches its protected sets to the end of each tick, so its own
 /// evictions never overlap its repair pass, and a wait for the gate cannot
 /// age those sets.
+///
+/// Lock order: the gate, then a digest's claim, then the DB mutex. Each
+/// eviction tries its digest's claim without waiting and skips the build
+/// while it's held, so a gate holder never waits on a claim, and nothing that
+/// holds a claim waits for the gate.
 #[derive(Clone, Debug, Default)]
 pub struct EvictionGate(Arc<tokio::sync::Mutex<()>>);
 
@@ -502,12 +535,14 @@ impl EvictionGate {
     }
 }
 
-/// The disk side of an eviction outside the GC loop: how to delete a build's
-/// files, and how a repair pass tells whether they are still there.
+/// The side effects of an eviction outside the GC loop: how to delete a
+/// build's files, how a repair pass tells whether they are still there, and
+/// how to claim a build's digest for its eviction.
 #[derive(Clone)]
 pub(crate) struct EvictionDisk {
     pub(crate) delete: DeleteDiskFn,
     pub(crate) probe: ReaperDiskProbeFn,
+    pub(crate) claim: ClaimDigestFn,
 }
 
 /// What [`evict_idle_template`] did.
@@ -540,6 +575,8 @@ pub(crate) enum IdleTemplateKept {
     /// Its row was used, removed or claimed by another delete after the
     /// check, or a pull recorded a new build of the template meanwhile.
     Changed,
+    /// A pull, import, registration, compression or delete holds its digest.
+    Claimed,
 }
 
 impl std::fmt::Display for IdleTemplateKept {
@@ -550,6 +587,7 @@ impl std::fmt::Display for IdleTemplateKept {
             Self::Active => "a local sandbox uses a build",
             Self::WarmPool => "a warm pool targets a build",
             Self::Changed => "a build changed during the delete",
+            Self::Claimed => "a pull, registration or delete of a build is in progress",
         })
     }
 }
@@ -567,27 +605,27 @@ impl std::fmt::Display for IdleTemplateKept {
 /// delete fails is repaired before returning, as the GC's next tick would:
 /// back to `ready` when its artifacts are intact, dropped otherwise.
 pub(crate) async fn evict_idle_template(
-    db: Arc<Mutex<Connection>>,
+    db: SharedConnection,
     gate: &EvictionGate,
     name: &str,
     touched_before_secs: u64,
     active: HashSet<(String, String)>,
     warm_pool: HashSet<(String, String)>,
     disk: EvictionDisk,
-) -> rusqlite::Result<IdleTemplateEviction> {
+) -> crate::db::Result<IdleTemplateEviction> {
     // Held until the last build is finalized, so no repair pass sees this
     // eviction's `deleting` rows as abandoned.
     let Some(_evicting) = gate.try_hold() else {
         return Ok(IdleTemplateEviction::Busy);
     };
     let builds = {
-        let db = Arc::clone(&db);
+        let db = db.clone();
         let name = name.to_string();
         tokio::task::spawn_blocking(move || {
             let conn = db
                 .lock()
                 .map_err(|_| crate::db::mutex_poison_error("idle template eviction"))?;
-            Ok::<_, rusqlite::Error>(
+            Ok::<_, crate::db::Error>(
                 crate::db::list_eviction_candidates(&conn)?
                     .into_iter()
                     .filter(|build| build.name == name)
@@ -596,9 +634,9 @@ pub(crate) async fn evict_idle_template(
         })
         .await
         .map_err(|e| {
-            rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::other(format!(
+            crate::db::Error::to_sql_conversion(std::io::Error::other(format!(
                 "idle template eviction spawn_blocking: {e}"
-            ))))
+            )))
         })??
     };
     if builds.is_empty() {
@@ -619,10 +657,20 @@ pub(crate) async fn evict_idle_template(
         let candidate = EvictionCandidate {
             name: build.name,
             content_hash: build.content_hash,
+            cache_partition: build.cache_partition,
             size_bytes: build.artifact_size_bytes,
         };
+        // Held from before the `deleting` swap until the row is finalized,
+        // as the GC tick holds it, so a registration of the digest never
+        // overlaps the eviction.
+        let Some(_claim) = (disk.claim)(&candidate.name, &candidate.content_hash) else {
+            return Ok(IdleTemplateEviction::Kept {
+                evicted,
+                reason: IdleTemplateKept::Claimed,
+            });
+        };
         let outcome = execute_one_async_touched_before(
-            Arc::clone(&db),
+            db.clone(),
             active.clone(),
             warm_pool.clone(),
             candidate,
@@ -636,7 +684,7 @@ pub(crate) async fn evict_idle_template(
                 // Still holding the gate, so every `deleting` row is ours
                 // or abandoned. Don't leave this one for a GC loop that may
                 // be disabled.
-                reap_stuck_deleting(Arc::clone(&db), &disk.probe).await;
+                reap_stuck_deleting(db.clone(), &disk.probe).await;
                 return Err(error);
             }
         };
@@ -662,9 +710,9 @@ pub(crate) async fn evict_idle_template(
     })
     .await
     .map_err(|e| {
-        rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::other(format!(
+        crate::db::Error::to_sql_conversion(std::io::Error::other(format!(
             "idle template eviction spawn_blocking: {e}"
-        ))))
+        )))
     })??;
     Ok(if removed {
         IdleTemplateEviction::Evicted
@@ -682,15 +730,16 @@ pub(crate) async fn evict_idle_template(
 /// `(vcpu, memory_mib)` snapshot pairs the planner already read from
 /// `template_snapshots` — passed in so the closure does NOT need to
 /// hit the DB itself. Hitting the DB here would deadlock the
-/// non-reentrant `Arc<Mutex<Connection>>` the surrounding
+/// non-reentrant `SharedConnection` the surrounding
 /// `spawn_blocking` already holds.
-pub(crate) type DiskSizeFn = Arc<dyn Fn(&str, &str, u64, &[(u32, u32)]) -> u64 + Send + Sync>;
+pub(crate) type DiskSizeFn =
+    Arc<dyn Fn(&str, &str, TemplateCachePartition, u64, &[(u32, u32)]) -> u64 + Send + Sync>;
 
 /// Remove a build's on-disk artifacts. Returns a `Future` so the
 /// production closure (which RPCs to node-mgr for the btrfs subvol
 /// delete) can be called from `execute_one_async` *without* the DB
 /// lock held — that's the structural property the DB-lock-release
-/// fix depends on. The returned `rusqlite::Result` is a
+/// fix depends on. The returned `crate::db::Result` is a
 /// convenience carrier so the future plugs cleanly into
 /// `execute_one_async`; production wraps the underlying io::Error
 /// or RPC error inside a synthetic SQLITE_IOERR.
@@ -698,11 +747,24 @@ pub(crate) type DeleteDiskFn = Arc<
     dyn Fn(
             &str,
             &str,
+            TemplateCachePartition,
         )
-            -> std::pin::Pin<Box<dyn std::future::Future<Output = rusqlite::Result<()>> + Send>>
+            -> std::pin::Pin<Box<dyn std::future::Future<Output = crate::db::Result<()>> + Send>>
         + Send
         + Sync,
 >;
+
+/// A held digest claim (a `crate::volume::DigestClaim` in production). The
+/// digest goes when it's dropped.
+pub type DigestClaimGuard = Box<dyn Send>;
+
+/// Claim `(template, content_hash)` for one eviction without waiting, the way
+/// `VolumePuller::try_claim_digest` does: `None` while a pull, import,
+/// registration, compression, delete or recovery check holds the digest or
+/// `DeleteTemplate` holds its template. An eviction takes it before its
+/// `deleting` swap and holds it until the row is finalized, so it never
+/// overlaps the digest's other writers.
+pub type ClaimDigestFn = Arc<dyn Fn(&str, &str) -> Option<DigestClaimGuard> + Send + Sync>;
 
 /// Snapshot the set of `(template, content_hash)` pairs currently in
 /// use by any sandbox on this node. Returns `Err(_)` to short-circuit
@@ -738,9 +800,9 @@ pub(crate) enum ReaperDiskState {
     /// The digest dir is gone or `rootfs.ext4` is missing. Phase 2
     /// partially succeeded — contents wiped — but Phase 3 didn't
     /// commit (typically the post-cleanup `rmdir` on a btrfs subvol
-    /// root failed and surfaced as Err). The row is dropped; a future
-    /// `do_pull` re-fetches via the existing `digest_dir_existed`
-    /// path that re-uses the leftover subvol root.
+    /// root failed and surfaced as Err). The row is dropped; pulls
+    /// refuse a leftover dir without a row until a GC tick's rowless
+    /// check examines it and removes it, and then re-fetch the build.
     Missing,
 }
 
@@ -752,6 +814,7 @@ pub(crate) type ReaperDiskProbeFn = Arc<
     dyn Fn(
             &str,
             &str,
+            TemplateCachePartition,
         ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ReaperDiskState> + Send>>
         + Send
         + Sync,
@@ -769,10 +832,10 @@ pub(crate) type ReaperDiskProbeFn = Arc<
 /// - **Disk intact** ⇒ reset row to `'ready'`. The next planner pass
 ///   replans the build for eviction; if pins or sandboxes attached
 ///   while it was stuck, the planner's filters keep it alive.
-/// - **Disk missing** ⇒ drop the row. `resolve_template` reports
-///   NotFound; `do_pull` on the next access writes fresh bytes into
-///   the leftover btrfs subvol root via its existing
-///   `digest_dir_existed` adoption path.
+/// - **Disk missing** ⇒ drop the row. `resolve_template_build` reports
+///   NotFound. A pull refuses a leftover btrfs subvol root, which has
+///   no row, until a tick's rowless check examines it and removes it,
+///   then re-fetches the build.
 ///
 /// **Race safety:** called at the start of `gc_tick`, before any
 /// candidate enters `execute_precheck`. `execute_precheck`'s Phase 1 CAS
@@ -783,68 +846,50 @@ pub(crate) type ReaperDiskProbeFn = Arc<
 /// crash, not from an eviction still in flight. Tests model this
 /// directly by planting `'deleting'` before invoking `gc_tick`.
 pub(crate) async fn reap_stuck_deleting(
-    db: Arc<Mutex<Connection>>,
+    db: SharedConnection,
     reaper_probe: &ReaperDiskProbeFn,
 ) -> usize {
-    let db_for_query = Arc::clone(&db);
-    let stuck =
-        match tokio::task::spawn_blocking(move || -> rusqlite::Result<Vec<(String, String)>> {
-            let conn = db_for_query
-                .lock()
-                .map_err(|_| crate::db::mutex_poison_error("template GC reaper query"))?;
-            let mut stmt = conn.prepare(
-                "SELECT name, content_hash FROM template_builds WHERE state = 'deleting'",
-            )?;
-            let rows = stmt.query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            })?;
-            rows.collect()
-        })
-        .await
-        {
-            Ok(Ok(rows)) => rows,
-            Ok(Err(err)) => {
-                warn!(error = %err, "template GC reaper: select stuck rows failed");
-                return 0;
-            }
-            Err(join_err) => {
-                warn!(error = %join_err, "template GC reaper: select task panicked");
-                return 0;
-            }
-        };
+    let db_for_query = db.clone();
+    let stuck = match tokio::task::spawn_blocking(move || -> crate::db::Result<Vec<BuildKey>> {
+        let conn = db_for_query
+            .lock()
+            .map_err(|_| crate::db::mutex_poison_error("template GC reaper query"))?;
+        crate::db::list_deleting_builds(&conn)
+    })
+    .await
+    {
+        Ok(Ok(rows)) => rows,
+        Ok(Err(err)) => {
+            warn!(error = %err, "template GC reaper: select stuck rows failed");
+            return 0;
+        }
+        Err(join_err) => {
+            warn!(error = %join_err, "template GC reaper: select task panicked");
+            return 0;
+        }
+    };
 
     let mut handled = 0usize;
-    for (name, content_hash) in stuck {
-        let state = reaper_probe(&name, &content_hash).await;
-        let db_for_update = Arc::clone(&db);
+    for (name, content_hash, partition) in stuck {
+        let state = reaper_probe(&name, &content_hash, partition).await;
+        let db_for_update = db.clone();
         let n = name.clone();
         let h = content_hash.clone();
-        let update_result = tokio::task::spawn_blocking(move || -> rusqlite::Result<()> {
+        let update_result = tokio::task::spawn_blocking(move || -> crate::db::Result<()> {
             let conn = db_for_update
                 .lock()
                 .map_err(|_| crate::db::mutex_poison_error("template GC reaper update"))?;
             match state {
                 ReaperDiskState::Intact => {
-                    conn.execute(
-                        "UPDATE template_builds SET state = 'ready'
-                         WHERE name = ?1 AND content_hash = ?2 AND state = 'deleting'",
-                        params![n, h],
-                    )?;
+                    eviction::reaper_reset_deleting_build_to_ready(&conn, &n, &h, partition)?;
                 }
                 ReaperDiskState::Missing => {
-                    let tx = rusqlite::Transaction::new_unchecked(
-                        &conn,
-                        rusqlite::TransactionBehavior::Immediate,
-                    )?;
-                    tx.execute(
-                        "DELETE FROM template_snapshots WHERE name = ?1 AND content_hash = ?2",
-                        params![n, h],
-                    )?;
-                    tx.execute(
-                        "DELETE FROM template_builds
-                         WHERE name = ?1 AND content_hash = ?2 AND state = 'deleting'",
-                        params![n, h],
-                    )?;
+                    let tx = crate::db::Transaction::immediate(&conn)?;
+                    snapshots::delete_snapshots_for_build(&tx, &n, &h, partition)?;
+                    eviction::reaper_delete_deleting_build(&tx, &n, &h, partition)?;
+                    // Nothing cascades on the runtime connection; drop the
+                    // components only if the build row went.
+                    eviction::delete_components_of_absent_build(&tx, &n, &h, partition)?;
                     tx.commit()?;
                 }
             }
@@ -858,13 +903,14 @@ pub(crate) async fn reap_stuck_deleting(
                 info!(
                     template = %name,
                     content_hash = %content_hash,
+                    cache_partition = %partition,
                     resolution = match state {
                         ReaperDiskState::Intact => "reset_to_ready",
                         ReaperDiskState::Missing => "drop_row",
                     },
                     "template GC reaper: resolved stuck-deleting row",
                 );
-                pplx_space_metrics::template::gc_reaper_resolution(match state {
+                crate::metrics::gc_reaper_resolution(match state {
                     ReaperDiskState::Intact => "reset_to_ready",
                     ReaperDiskState::Missing => "drop_row",
                 });
@@ -898,7 +944,19 @@ pub(crate) async fn reap_stuck_deleting(
 /// touch `state='deleting'` row recovery.
 #[cfg(test)]
 pub(crate) fn noop_reaper_probe() -> ReaperDiskProbeFn {
-    Arc::new(|_, _| Box::pin(async { ReaperDiskState::Intact }))
+    Arc::new(|_, _, _| Box::pin(async { ReaperDiskState::Intact }))
+}
+
+/// Test stand-in for the digest claim: always granted.
+#[cfg(test)]
+pub(crate) fn grant_every_claim() -> ClaimDigestFn {
+    Arc::new(|_, _| Some(Box::new(())))
+}
+
+/// Test stand-in for the rowless-dir check: does nothing.
+#[cfg(test)]
+pub(crate) fn noop_reconcile_rowless() -> ReconcileRowlessFn {
+    Arc::new(|| Box::pin(async {}))
 }
 
 /// Test stand-in for the warm-pool protected-set fetcher: no warm
@@ -914,8 +972,8 @@ pub(crate) fn empty_warm_pool_fetch() -> FetchWarmPoolFn {
 /// Env vars are read once at daemon startup via [`GcConfig::from_env`]. The
 /// loop is enabled with a [`GcConfig::DEFAULT_BUDGET_BYTES`] cache budget;
 /// `SPACE_TEMPLATE_CACHE_BUDGET_BYTES` overrides the budget, and an explicit
-/// `0` disables the loop (it then spawns, logs once, and returns without ever
-/// reading from the DB or touching disk), as does a value that is not a byte
+/// `0` disables eviction (the loop then evicts nothing and only checks build
+/// dirs without a row on each tick), as does a value that is not a byte
 /// count (with a warning). The loop only reclaims once the node
 /// is over budget and never within the grace period.
 #[derive(Clone, Debug)]
@@ -929,7 +987,7 @@ pub struct GcConfig {
 
 impl GcConfig {
     pub(crate) const ENV_BUDGET: &'static str = "SPACE_TEMPLATE_CACHE_BUDGET_BYTES";
-    /// Test hooks (`pplx_space_common_core::env::test_hook`): compiled in only
+    /// Test hooks (`pplx_space_test_hooks::test_hook`): compiled in only
     /// with the `test-hooks` feature, so release binaries cannot shrink the
     /// GC timers. Smoke benches use them to make eviction observable.
     pub(crate) const ENV_INTERVAL_SECS: &'static str = "SPACE_TEMPLATE_GC_INTERVAL_SECS";
@@ -958,10 +1016,10 @@ impl GcConfig {
     const HEADROOM_FRACTION: f64 = 0.9;
 
     pub fn from_env() -> Self {
-        Self::from_environment(&pplx_space_common_core::env::ProcessEnvironment)
+        Self::from_environment(&pplx_space_env_vars::ProcessEnvironment)
     }
 
-    pub(crate) fn from_environment(env: &dyn pplx_space_common_core::env::Environment) -> Self {
+    pub(crate) fn from_environment(env: &dyn pplx_space_env_vars::Environment) -> Self {
         let budget = match env.var(Self::ENV_BUDGET).ok() {
             None => Some(Self::DEFAULT_BUDGET_BYTES),
             Some(raw) => match raw.trim().parse::<u64>() {
@@ -973,7 +1031,7 @@ impl GcConfig {
                     tracing::warn!(
                         env_var = Self::ENV_BUDGET,
                         value = %raw,
-                        "invalid template cache budget; template GC is disabled \
+                        "invalid template cache budget; template cache eviction is disabled \
                          (set a byte count, or unset the variable for the default)",
                     );
                     None
@@ -981,11 +1039,11 @@ impl GcConfig {
             },
         };
         let enabled = budget.is_some();
-        let interval_secs = pplx_space_common_core::env::test_hook(env, Self::ENV_INTERVAL_SECS)
+        let interval_secs = pplx_space_test_hooks::test_hook(env, Self::ENV_INTERVAL_SECS)
             .and_then(|s| s.parse::<u64>().ok())
             .filter(|n| *n > 0)
             .unwrap_or(Self::DEFAULT_INTERVAL_SECS);
-        let grace_secs = pplx_space_common_core::env::test_hook(env, Self::ENV_GRACE_SECS)
+        let grace_secs = pplx_space_test_hooks::test_hook(env, Self::ENV_GRACE_SECS)
             .and_then(|s| s.parse::<u64>().ok())
             .unwrap_or(Self::DEFAULT_GRACE_SECS);
         if enabled && grace_secs < Self::SAFETY_GRACE_FLOOR_SECS {
@@ -1018,6 +1076,8 @@ pub(crate) struct GcTickReport {
     pub(crate) skipped_active: usize,
     pub(crate) skipped_warm_pool: usize,
     pub(crate) skipped_row_missing: usize,
+    /// Candidates whose digest someone else held; a later tick retries them.
+    pub(crate) skipped_claimed: usize,
     pub(crate) errors: usize,
     pub(crate) bytes_before: u64,
     pub(crate) bytes_freed: u64,
@@ -1030,14 +1090,14 @@ pub(crate) enum GcTickError {
     #[error("plan spawn_blocking: {0}")]
     Task(#[source] tokio::task::JoinError),
     #[error("read_plan_db_snapshot: {0}")]
-    PlanSnapshot(#[source] rusqlite::Error),
+    PlanSnapshot(#[source] crate::db::Error),
     #[error("plan_from_snapshot: {0}")]
-    Plan(#[source] rusqlite::Error),
+    Plan(#[source] crate::db::Error),
 }
 
 impl GcTickError {
-    fn metric_reason(&self) -> pplx_space_metrics::template::TemplateGcTickFailure {
-        use pplx_space_metrics::template::TemplateGcTickFailure as Failure;
+    fn metric_reason(&self) -> crate::metrics::TemplateGcTickFailure {
+        use crate::metrics::TemplateGcTickFailure as Failure;
         match self {
             Self::Task(_) => Failure::Task,
             Self::PlanSnapshot(_) => Failure::PlanSnapshot,
@@ -1049,7 +1109,7 @@ impl GcTickError {
 /// Run one tick of the GC loop. Pure with respect to its callbacks —
 /// the only external side effects are whatever `disk_size_for` and
 /// `delete_disk_for` perform. The DB connection is shared via
-/// `Arc<Mutex<>>` so the SQL inside [`plan_from_db`] and
+/// a `SharedConnection` so the SQL inside [`plan_from_db`] and
 /// [`execute_one`] serializes against the rest of the daemon.
 ///
 /// The blocking work (DB reads, fs `metadata()` calls inside
@@ -1065,14 +1125,19 @@ impl GcTickError {
 /// Grace-period protection (via `cfg.grace`) is the real defense
 /// against the GC-vs-sandbox-create race; this snapshot is a
 /// best-effort additional filter.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the tick's protected sets plus one hook per side effect tests replace"
+)]
 pub(crate) async fn gc_tick(
-    db: Arc<Mutex<Connection>>,
+    db: SharedConnection,
     cfg: &GcConfig,
     active: HashSet<(String, String)>,
     warm_pool: HashSet<(String, String)>,
     disk_size_for: DiskSizeFn,
     delete_disk_for: DeleteDiskFn,
     reaper_probe: ReaperDiskProbeFn,
+    claim_digest: &ClaimDigestFn,
 ) -> Result<GcTickReport, GcTickError> {
     let now_secs = jiff::Timestamp::now().as_second().max(0).cast_unsigned();
     let evict_cfg = EvictionConfig {
@@ -1085,11 +1150,11 @@ pub(crate) async fn gc_tick(
     // Step 0: resolve any rows stuck in `state='deleting'` from a
     // prior tick whose Phase 2 errored. Bytes-intact rows go back to
     // `'ready'` so the planner can replan them this tick; bytes-missing
-    // rows are dropped so `resolve_template` stops 404'ing and
+    // rows are dropped so `resolve_template_build` stops 404'ing and
     // `do_pull` re-materializes on next access. Race-free: no Phase 1
     // CAS has run yet in this tick, so any `'deleting'` row here is
     // necessarily a leftover, not in-flight.
-    let reaped = reap_stuck_deleting(Arc::clone(&db), &reaper_probe).await;
+    let reaped = reap_stuck_deleting(db.clone(), &reaper_probe).await;
     if reaped > 0 {
         tracing::debug!(reaped, "template GC reaped stuck-deleting rows");
     }
@@ -1098,7 +1163,7 @@ pub(crate) async fn gc_tick(
     // union) under a single locked region. Released before
     // `disk_size_for` runs so the production closure can take the
     // same mutex without deadlocking.
-    let db_for_plan = Arc::clone(&db);
+    let db_for_plan = db.clone();
     let db_snapshot = tokio::task::spawn_blocking(move || {
         let conn = db_for_plan
             .lock()
@@ -1124,7 +1189,7 @@ pub(crate) async fn gc_tick(
             &active_for_plan,
             &warm_pool_for_plan,
             &evict_cfg_for_plan,
-            |n, h, fallback, dims| disk_size_clone(n, h, fallback, dims),
+            |n, h, partition, fallback, dims| disk_size_clone(n, h, partition, fallback, dims),
         )
     })
     .await
@@ -1138,23 +1203,47 @@ pub(crate) async fn gc_tick(
     };
 
     for candidate in plan.candidates {
-        let db_for_exec = Arc::clone(&db);
+        // The digest's claim, taken before the `deleting` swap and held
+        // through the disk delete and the finalize, so no registration,
+        // pull, import, compression or delete of the digest overlaps this
+        // eviction. It never waits: the tick holds the eviction gate, and a
+        // held digest is in use anyway, so a later tick retries it.
+        let Some(claim) = claim_digest(&candidate.name, &candidate.content_hash) else {
+            tracing::debug!(
+                template = %candidate.name,
+                content_hash = %candidate.content_hash,
+                cache_partition = %candidate.cache_partition,
+                "template GC: digest is held by a pull, registration or delete; skipping it this tick"
+            );
+            report.skipped_claimed += 1;
+            crate::metrics::gc_skipped("claimed");
+            continue;
+        };
+        let db_for_exec = db.clone();
         let active = active.clone();
         let warm_pool = warm_pool.clone();
         let cand = candidate.clone();
         let delete_disk = Arc::clone(&delete_disk_for);
-        // `execute_one_async` releases the DB lock around the disk
-        // delete. Wrap in
-        // `Ok(...)` to keep the existing 3-level match shape that
-        // the original `spawn_blocking` wrapper produced.
-        let outcome: Result<rusqlite::Result<EvictionOutcome>, String> =
-            Ok(execute_one_async(db_for_exec, active, warm_pool, cand, delete_disk).await);
+        // The eviction runs as its own task holding the claim, so a
+        // cancelled tick (shutdown) stops only this wait: the claim stays
+        // held until the delete and finalize finish, and no registration
+        // publishes the digest while its files are being removed.
+        // `execute_one_async` releases the DB lock around the disk delete.
+        let outcome: Result<crate::db::Result<EvictionOutcome>, String> =
+            tokio::spawn(async move {
+                let outcome =
+                    execute_one_async(db_for_exec, active, warm_pool, cand, delete_disk).await;
+                drop(claim);
+                outcome
+            })
+            .await
+            .map_err(|error| format!("eviction task: {error}"));
 
         match outcome {
             Ok(Ok(EvictionOutcome::Deleted)) => {
                 report.deleted += 1;
                 report.bytes_freed = report.bytes_freed.saturating_add(candidate.size_bytes);
-                pplx_space_metrics::template::gc_deleted(&candidate.name);
+                crate::metrics::gc_deleted(&candidate.name);
                 // Surface the deletion to the cluster immediately so
                 // scheduler template-presence labels don't stay stale
                 // until the next periodic node-state reconcile.
@@ -1162,39 +1251,41 @@ pub(crate) async fn gc_tick(
             }
             Ok(Ok(EvictionOutcome::SkippedPinnedAtExecute)) => {
                 report.skipped_pinned += 1;
-                pplx_space_metrics::template::gc_skipped("pinned_at_execute");
+                crate::metrics::gc_skipped("pinned_at_execute");
             }
             Ok(Ok(EvictionOutcome::SkippedActiveAtExecute)) => {
                 report.skipped_active += 1;
-                pplx_space_metrics::template::gc_skipped("active_at_execute");
+                crate::metrics::gc_skipped("active_at_execute");
             }
             Ok(Ok(EvictionOutcome::SkippedWarmPoolAtExecute)) => {
                 report.skipped_warm_pool += 1;
-                pplx_space_metrics::template::gc_skipped("warm_pool_at_execute");
+                crate::metrics::gc_skipped("warm_pool_at_execute");
             }
             Ok(Ok(EvictionOutcome::SkippedRowMissing)) => {
                 report.skipped_row_missing += 1;
-                pplx_space_metrics::template::gc_skipped("row_missing");
+                crate::metrics::gc_skipped("row_missing");
             }
             Ok(Err(err)) => {
                 warn!(
                     template = %candidate.name,
                     content_hash = %candidate.content_hash,
+                    cache_partition = %candidate.cache_partition,
                     error = %err,
                     "template GC: candidate delete failed"
                 );
                 report.errors += 1;
-                pplx_space_metrics::template::gc_skipped("error");
+                crate::metrics::gc_skipped("error");
             }
             Err(err) => {
                 warn!(
                     template = %candidate.name,
                     content_hash = %candidate.content_hash,
+                    cache_partition = %candidate.cache_partition,
                     error = %err,
                     "template GC: candidate delete task panicked"
                 );
                 report.errors += 1;
-                pplx_space_metrics::template::gc_skipped("error");
+                crate::metrics::gc_skipped("error");
             }
         }
     }
@@ -1223,7 +1314,17 @@ pub struct GcHooks {
     pub disk_size_for: DiskSizeFn,
     pub delete_disk_for: DeleteDiskFn,
     pub reaper_probe: ReaperDiskProbeFn,
+    /// Runs startup recovery's check on a bounded number of build dirs that
+    /// have no row, so a dir a reaper, a failed cleanup or a transient read
+    /// left behind doesn't block pulls of its build until the next restart.
+    pub reconcile_rowless: ReconcileRowlessFn,
+    /// Claims each candidate's digest for its eviction.
+    pub claim_digest: ClaimDigestFn,
 }
+
+/// Re-verifies build dirs without a row once per GC tick.
+pub type ReconcileRowlessFn =
+    Arc<dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync>;
 
 /// Drive the GC tick on a recurring interval until `shutdown` fires.
 /// The [`GcHooks`] closures handle every side effect (active-set and
@@ -1232,7 +1333,7 @@ pub struct GcHooks {
 /// type, or the cluster API client — the orchestration in `service.rs`
 /// plugs those in.
 pub async fn run_loop(
-    db: Arc<Mutex<Connection>>,
+    db: SharedConnection,
     cfg: GcConfig,
     shutdown: CancellationToken,
     hooks: GcHooks,
@@ -1244,13 +1345,26 @@ pub async fn run_loop(
         disk_size_for,
         delete_disk_for,
         reaper_probe,
+        reconcile_rowless,
+        claim_digest,
     } = hooks;
     if !cfg.enabled {
         info!(
             env_var = GcConfig::ENV_BUDGET,
-            "template eviction disabled (budget is zero); loop exiting",
+            "template eviction disabled (budget is zero); checking only build dirs without a row",
         );
-        return;
+        // Pulls refuse a build dir without a row, so its check runs on the
+        // same interval even with eviction off.
+        loop {
+            tokio::select! {
+                biased;
+                _ = shutdown.cancelled() => return,
+                () = reconcile_rowless() => {}
+            }
+            if wait_or_shutdown(cfg.interval, &shutdown).await {
+                return;
+            }
+        }
     }
 
     info!(
@@ -1262,6 +1376,17 @@ pub async fn run_loop(
     );
 
     loop {
+        // Rowless build dirs first, before the eviction gate and the
+        // protected sets. The check needs neither: it acts only on a digest
+        // without a row, under that digest's claim, and eviction acts only on
+        // builds with one. So an unavailable sandbox-manager doesn't stop it,
+        // and its hashing doesn't hold off `DeleteIdleTemplate` or startup
+        // recovery's repair of `deleting` rows.
+        tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => return,
+            () = reconcile_rowless() => {}
+        }
         let tick_started = std::time::Instant::now();
         // Held from before the protected sets are fetched until the tick
         // ends, so a wait for an idle eviction cannot leave the tick acting
@@ -1296,8 +1421,8 @@ pub async fn run_loop(
                         error = %err,
                         "template GC: skipping tick because active-sandbox snapshot is unavailable",
                     );
-                    pplx_space_metrics::template::gc_tick(
-                        Err(pplx_space_metrics::template::TemplateGcTickFailure::ActiveSetUnavailable),
+                    crate::metrics::gc_tick(
+                        Err(crate::metrics::TemplateGcTickFailure::ActiveSetUnavailable),
                         tick_started,
                         0,
                         0,
@@ -1328,8 +1453,8 @@ pub async fn run_loop(
                         error = %err,
                         "template GC: skipping tick because warm-pool protected set is unavailable",
                     );
-                    pplx_space_metrics::template::gc_tick(
-                        Err(pplx_space_metrics::template::TemplateGcTickFailure::WarmPoolUnavailable),
+                    crate::metrics::gc_tick(
+                        Err(crate::metrics::TemplateGcTickFailure::WarmPoolUnavailable),
                         tick_started,
                         0,
                         0,
@@ -1354,13 +1479,14 @@ pub async fn run_loop(
             biased;
             _ = shutdown.cancelled() => return,
             result = gc_tick(
-                Arc::clone(&db),
+                db.clone(),
                 &cfg,
                 active,
                 warm_pool,
                 Arc::clone(&disk_size_for),
                 Arc::clone(&delete_disk_for),
                 Arc::clone(&reaper_probe),
+                &claim_digest,
             ) => result,
         };
         drop(evicting);
@@ -1373,12 +1499,13 @@ pub async fn run_loop(
                     skipped_active = report.skipped_active,
                     skipped_warm_pool = report.skipped_warm_pool,
                     skipped_row_missing = report.skipped_row_missing,
+                    skipped_claimed = report.skipped_claimed,
                     errors = report.errors,
                     bytes_before = report.bytes_before,
                     bytes_freed = report.bytes_freed,
                     "template GC tick complete",
                 );
-                pplx_space_metrics::template::gc_tick(
+                crate::metrics::gc_tick(
                     Ok(()),
                     tick_started,
                     report.bytes_before,
@@ -1388,13 +1515,7 @@ pub async fn run_loop(
             }
             Err(err) => {
                 warn!(error = %err, "template GC tick failed");
-                pplx_space_metrics::template::gc_tick(
-                    Err(err.metric_reason()),
-                    tick_started,
-                    0,
-                    0,
-                    0,
-                );
+                crate::metrics::gc_tick(Err(err.metric_reason()), tick_started, 0, 0, 0);
             }
         }
 

@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use anyhow::Context as _;
 use clap::Parser;
-use pplx_space_common_core::host::linux::paths::{
+use pplx_space_host_layout::paths::{
     VOLUME_MANAGER_DB, VOLUME_MANAGER_SOCKET, VOLUME_MANAGER_STAGING_DIR,
 };
 use pplx_space_volmgr::executor::{
@@ -114,8 +114,9 @@ struct Cli {
     #[arg(long, default_value_t = DEFAULT_SERVER_DRAIN_TIMEOUT_SECS)]
     server_drain_timeout_secs: u64,
 
-    /// How long to wait for outstanding transfers before the gRPC server stops, in seconds.
-    /// Interrupted transfers remain persisted and are re-queued on startup.
+    /// How long running transfers may take to finish after SIGTERM before the gRPC server
+    /// stops, in seconds. Transfers not started by then, and interrupted ones, remain
+    /// persisted and are re-queued on startup.
     #[arg(long, default_value_t = DEFAULT_TRANSFER_DRAIN_TIMEOUT_SECS)]
     drain_timeout_secs: u64,
 
@@ -190,7 +191,7 @@ fn snapshot_upload_mode(
 
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
-    pplx_space_common_svc::tokio_runtime::build_multi_thread_runtime()
+    pplx_space_tokio_runtime::build_multi_thread_runtime()
         .context("failed to configure volume-manager Tokio runtime")?
         .block_on(async {
             if cli.check_volume_credentials {
@@ -199,10 +200,10 @@ fn main() -> anyhow::Result<()> {
                     .context("credential probe timed out")?;
             }
             let config = cli.try_into()?;
-            let telemetry = pplx_space_common_svc::init_service(SERVICE_NAME)?;
-            let shutdown_token = pplx_space_common_svc::shutdown_token();
+            let telemetry = pplx_space_service_host::init_service(SERVICE_NAME)?;
+            let shutdown_token = pplx_space_service_lifecycle::shutdown::shutdown_token();
             let result = pplx_space_volmgr::run(config, shutdown_token).await;
-            pplx_space_common_svc::shutdown_telemetry(telemetry).await;
+            pplx_space_service_host::shutdown_telemetry(telemetry).await;
             Ok(result?)
         })
 }

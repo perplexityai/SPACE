@@ -5,12 +5,12 @@ use crate::db::{Connection, Error, Result};
 use rusqlite::OptionalExtension as _;
 use rusqlite::types::Type;
 
-use pplx_space_common_core::sql;
+use pplx_space_sql_locator::sql;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SandboxGuestHealthRow {
     pub id: String,
-    pub state: crate::state::SandboxState,
+    pub state: crate::state::SandboxStatus,
     pub template_content_hash: Option<String>,
 }
 
@@ -22,18 +22,13 @@ struct SandboxStateParseError {
 
 db_private_outside_tests! {
     fn list_guest_health_rows(conn: &Connection) -> Result<Vec<SandboxGuestHealthRow>> {
-        let mut stmt = conn.prepare(sql!("SELECT id, state, template_hash FROM sandboxes"))?;
+        let mut stmt = conn.prepare(sql!(
+            "SELECT id, state, template_hash, cleanup_state FROM sandboxes"
+        ))?;
         let rows = stmt.query_map([], |row| {
             let state_value = row.get::<_, String>(1)?;
-            let state = state_value
-                .parse::<crate::state::SandboxState>()
-                .map_err(|_| {
-                    rusqlite::Error::FromSqlConversionFailure(
-                        1,
-                        Type::Text,
-                        Box::new(SandboxStateParseError { value: state_value }),
-                    )
-                })?;
+            let cleanup_value = row.get::<_, Option<String>>(3)?;
+            let state = status_from_columns(1, state_value, cleanup_value)?;
             Ok(SandboxGuestHealthRow {
                 id: row.get(0)?,
                 state,
@@ -44,23 +39,45 @@ db_private_outside_tests! {
     }
 }
 
-/// One sandbox's `state` label, `None` without a row.
-pub(crate) type StateLabelRead = Result<Option<String>>;
+/// The status the `state` and `cleanup_state` text names, or a conversion
+/// error that quotes both.
+fn status_from_columns(
+    column: usize,
+    state: String,
+    cleanup: Option<String>,
+) -> rusqlite::Result<crate::state::SandboxStatus> {
+    crate::state::SandboxStatus::from_columns(&state, cleanup.as_deref()).ok_or_else(|| {
+        rusqlite::Error::FromSqlConversionFailure(
+            column,
+            Type::Text,
+            Box::new(SandboxStateParseError {
+                value: format!("{state}, cleanup {cleanup:?}"),
+            }),
+        )
+    })
+}
+
+/// One sandbox's status, `None` without a row.
+pub(crate) type StatusRead = Result<Option<crate::state::SandboxStatus>>;
 
 db_private_outside_tests! {
-    /// The `state` label of each of `sandbox_ids` through one prepared
-    /// statement, `None` for a sandbox without a row. Only preparing the
-    /// statement fails the whole lookup; each id's read fails on its own.
-    fn state_labels_for_ids<'a>(
+    /// The status of each of `sandbox_ids` through one prepared statement,
+    /// `None` for a sandbox without a row. Only preparing the statement fails
+    /// the whole lookup; each id's read fails on its own, as does a row whose
+    /// columns name no status.
+    fn statuses_for_ids<'a>(
         conn: &Connection,
         sandbox_ids: &'a [String],
-    ) -> Result<Vec<(&'a String, StateLabelRead)>> {
-        let mut statement = conn.prepare("SELECT state FROM sandboxes WHERE id = ?1")?;
+    ) -> Result<Vec<(&'a String, StatusRead)>> {
+        let mut statement =
+            conn.prepare("SELECT state, cleanup_state FROM sandboxes WHERE id = ?1")?;
         Ok(sandbox_ids
             .iter()
             .map(|sandbox_id| {
                 let label = statement
-                    .query_row([sandbox_id], |row| row.get::<_, String>(0))
+                    .query_row([sandbox_id], |row| {
+                        status_from_columns(0, row.get(0)?, row.get(1)?)
+                    })
                     .optional()
                     .map_err(Error::from);
                 (sandbox_id, label)

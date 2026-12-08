@@ -6,12 +6,13 @@ use tokio_util::sync::CancellationToken;
 use super::backend::BackendError;
 use super::*;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct FakeBackend {
     caches_ready: bool,
     nodes: Option<Vec<NodeLabelState>>,
     pods: Vec<ServicePod>,
-    writes: Mutex<Vec<(String, NodeServicesReady)>>,
+    writes: std::sync::Arc<Mutex<Vec<(String, NodeServicesReady)>>>,
+    write_notify: std::sync::Arc<tokio::sync::Notify>,
     fail_writes: bool,
 }
 
@@ -21,7 +22,8 @@ impl FakeBackend {
             caches_ready: true,
             nodes: Some(nodes),
             pods,
-            writes: Mutex::new(Vec::new()),
+            writes: std::sync::Arc::new(Mutex::new(Vec::new())),
+            write_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
             fail_writes: false,
         }
     }
@@ -58,6 +60,7 @@ impl ReadinessBackend for FakeBackend {
             .lock()
             .expect("writes lock")
             .push((node_name.to_string(), desired));
+        self.write_notify.notify_one();
         Ok(())
     }
 }
@@ -90,14 +93,25 @@ fn live_config() -> ReconcilerConfig {
     }
 }
 
-/// Plan with the default (component-derived) fail-open threshold.
+/// Plan with the component-derived fail-open threshold for [`both_components`].
 fn plan_for_test(nodes: &[NodeLabelState], pods: &[ServicePod]) -> LabelPlan {
+    let components = both_components();
     plan_label_changes(
         nodes,
         pods,
-        &both_components(),
-        ReconcilerConfig::default().max_not_ready_fraction,
+        &components,
+        default_max_not_ready_fraction(components.len()),
     )
+}
+
+async fn run_tick(backend: &impl ReadinessBackend, config: &ReconcilerConfig) {
+    reconcile_once(
+        backend,
+        config,
+        &mut FairnessCursor::default(),
+        &CancellationToken::new(),
+    )
+    .await;
 }
 
 #[test]
@@ -138,6 +152,70 @@ fn node_missing_a_component_pod_is_not_ready() {
         vec![NodeLabelChange {
             node_name: "worker-a".to_string(),
             desired: NodeServicesReady::NotReady,
+        }]
+    );
+}
+
+/// Every default worker daemon participates in sandbox create readiness, so
+/// missing any single default component — including surge-rolled daemons such
+/// as sandbox-manager, node-manager, or template-manager — must mark the node
+/// not-ready even while the other five serve.
+#[test]
+fn default_components_hold_a_node_missing_any_daemon_not_ready() {
+    let config = ReconcilerConfig::default();
+    let expected_components = [
+        NodeLocalComponent::NodeCtl,
+        NodeLocalComponent::VolumeManager,
+        NodeLocalComponent::SandboxManager,
+        NodeLocalComponent::NodeManager,
+        NodeLocalComponent::NodeApi,
+        NodeLocalComponent::TemplateManager,
+    ];
+    assert_eq!(config.components, expected_components);
+
+    let nodes = vec![node("worker-a", Some("true"))];
+
+    for missing in expected_components {
+        let pods: Vec<ServicePod> = expected_components
+            .iter()
+            .copied()
+            .filter(|component| *component != missing)
+            .map(|component| pod("worker-a", component))
+            .collect();
+
+        let plan = plan_label_changes(
+            &nodes,
+            &pods,
+            &config.components,
+            config.max_not_ready_fraction,
+        );
+
+        assert_eq!(
+            plan.changes,
+            vec![NodeLabelChange {
+                node_name: "worker-a".to_string(),
+                desired: NodeServicesReady::NotReady,
+            }],
+            "missing {missing:?} must mark worker-a NotReady"
+        );
+    }
+
+    let all_pods: Vec<ServicePod> = expected_components
+        .iter()
+        .copied()
+        .map(|component| pod("worker-a", component))
+        .collect();
+    let ready_plan = plan_label_changes(
+        &[node("worker-a", Some("false"))],
+        &all_pods,
+        &config.components,
+        config.max_not_ready_fraction,
+    );
+    assert_eq!(
+        ready_plan.changes,
+        vec![NodeLabelChange {
+            node_name: "worker-a".to_string(),
+            desired: NodeServicesReady::Ready,
         }]
     );
 }
@@ -195,19 +273,23 @@ fn already_correct_labels_produce_no_writes() {
 
 #[tokio::test]
 async fn live_run_patches_changed_nodes_only() {
+    let config = live_config();
+    let mut pods = vec![pod("worker-a", NodeLocalComponent::NodeCtl)];
+    pods.extend(
+        config
+            .components
+            .iter()
+            .map(|component| pod("worker-b", *component)),
+    );
     let backend = FakeBackend::new(
         vec![
             node("worker-a", Some("true")),
             node("worker-b", Some("false")),
         ],
-        vec![
-            pod("worker-a", NodeLocalComponent::NodeCtl),
-            pod("worker-b", NodeLocalComponent::NodeCtl),
-            pod("worker-b", NodeLocalComponent::VolumeManager),
-        ],
+        pods,
     );
 
-    reconcile_once(&backend, &live_config(), &mut FairnessCursor::default()).await;
+    run_tick(&backend, &config).await;
 
     assert_eq!(
         backend.writes(),
@@ -227,7 +309,7 @@ async fn cold_pod_cache_skips_the_tick() {
         ..FakeBackend::new(vec![node("worker-a", Some("true"))], Vec::new())
     };
 
-    reconcile_once(&backend, &live_config(), &mut FairnessCursor::default()).await;
+    run_tick(&backend, &live_config()).await;
 
     assert!(backend.writes().is_empty());
 }
@@ -239,7 +321,7 @@ async fn cold_node_cache_skips_the_tick() {
         ..FakeBackend::new(Vec::new(), Vec::new())
     };
 
-    reconcile_once(&backend, &live_config(), &mut FairnessCursor::default()).await;
+    run_tick(&backend, &live_config()).await;
 
     assert!(backend.writes().is_empty());
 }
@@ -255,7 +337,7 @@ async fn per_tick_write_bound_defers_the_remainder() {
         ..live_config()
     };
 
-    reconcile_once(&backend, &config, &mut FairnessCursor::default()).await;
+    run_tick(&backend, &config).await;
 
     assert_eq!(backend.writes().len(), 2);
 }
@@ -275,7 +357,7 @@ async fn write_failures_do_not_abort_the_tick() {
 
     // Completing without panicking is the assertion: one node's failed patch
     // must not strand the rest of the fleet on stale labels.
-    reconcile_once(&backend, &live_config(), &mut FairnessCursor::default()).await;
+    run_tick(&backend, &live_config()).await;
 
     assert!(backend.writes().is_empty());
 }
@@ -346,7 +428,7 @@ async fn slow_label_writes_are_bounded_and_deferred() {
     // Completes at all — rather than hanging for the kube client's own
     // multi-minute deadline — because every write is timeout-bounded.
     let started = tokio::time::Instant::now();
-    reconcile_once(&backend, &config, &mut FairnessCursor::default()).await;
+    run_tick(&backend, &config).await;
     let elapsed = started.elapsed();
 
     // All four wedged writes start together (concurrency 8), so the tick costs
@@ -420,7 +502,7 @@ async fn a_write_starting_near_the_deadline_cannot_overrun_the_tick() {
     };
 
     let started = tokio::time::Instant::now();
-    reconcile_once(&backend, &config, &mut FairnessCursor::default()).await;
+    run_tick(&backend, &config).await;
     let elapsed = started.elapsed();
 
     assert!(
@@ -485,7 +567,7 @@ async fn a_wedged_node_does_not_starve_the_rest_of_the_fleet() {
     // Three ticks. `worker-0` eats each tick it leads, so a cursor-less loop
     // would attempt only `worker-0`, three times over.
     for _ in 0..3 {
-        reconcile_once(&backend, &config, &mut cursor).await;
+        reconcile_once(&backend, &config, &mut cursor, &CancellationToken::new()).await;
     }
 
     let attempts = backend.attempts.lock().expect("attempts lock").clone();
@@ -526,17 +608,44 @@ fn fairness_cursor_rotation_survives_a_shrinking_fleet() {
     assert!(empty.is_empty());
 }
 
-#[tokio::test]
-async fn disabled_reconciler_parks_until_shutdown() {
-    let shutdown = CancellationToken::new();
+#[tokio::test(start_paused = true)]
+async fn default_live_config_starts_and_reconciles_without_tripping_startup_guard() {
     let config = ReconcilerConfig::default();
     assert!(!config.enabled);
+    assert_eq!(config.components.len(), 6);
+    assert!((config.max_not_ready_fraction - MAX_NOT_READY_FRACTION_CEILING).abs() < f64::EPSILON);
 
+    let all_pods: Vec<ServicePod> = config
+        .components
+        .iter()
+        .map(|component| pod("worker-a", *component))
+        .collect();
+
+    // Disabled config parks without publishing until shutdown cancels.
+    let disabled_backend = FakeBackend::new(vec![node("worker-a", None)], all_pods.clone());
+    let disabled_shutdown = CancellationToken::new();
+    let disabled_handle = tokio::spawn({
+        let backend = disabled_backend.clone();
+        let shutdown = disabled_shutdown.clone();
+        let config = config.clone();
+        async move { run_with_backend(backend, config, shutdown).await }
+    });
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    assert!(disabled_backend.writes().is_empty());
+    disabled_shutdown.cancel();
+    disabled_handle
+        .await
+        .expect("disabled reconciler task should exit cleanly");
+
+    let shutdown = CancellationToken::new();
+    let backend = FakeBackend::new(vec![node("worker-a", None)], all_pods.clone());
     let handle = tokio::spawn({
+        let backend = backend.clone();
         let shutdown = shutdown.clone();
+        let config = config.clone();
         async move {
             run_with_backend(
-                FakeBackend::new(Vec::new(), Vec::new()),
+                backend,
                 ReconcilerConfig {
                     enabled: true,
                     ..config
@@ -546,8 +655,47 @@ async fn disabled_reconciler_parks_until_shutdown() {
             .await
         }
     });
+    tokio::time::timeout(Duration::from_secs(1), backend.write_notify.notified())
+        .await
+        .expect("run_with_backend should pass startup validation and execute initial tick");
+    assert_eq!(
+        backend.writes(),
+        vec![("worker-a".to_string(), NodeServicesReady::Ready)]
+    );
     shutdown.cancel();
     handle.await.expect("reconciler task should exit cleanly");
+
+    // Outside the [0.50, 0.50] valid rollout band for 6 components, startup validation must refuse to publish.
+    for invalid_fraction in [0.49, 0.51, f64::NAN] {
+        let rejected_backend = FakeBackend::new(vec![node("worker-a", None)], all_pods.clone());
+        let rejected_shutdown = CancellationToken::new();
+        let rejected_handle = tokio::spawn({
+            let backend = rejected_backend.clone();
+            let shutdown = rejected_shutdown.clone();
+            let config = config.clone();
+            async move {
+                run_with_backend(
+                    backend,
+                    ReconcilerConfig {
+                        enabled: true,
+                        max_not_ready_fraction: invalid_fraction,
+                        ..config
+                    },
+                    shutdown,
+                )
+                .await
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(
+            rejected_backend.writes().is_empty(),
+            "fraction {invalid_fraction} must be rejected before initial tick"
+        );
+        rejected_shutdown.cancel();
+        rejected_handle
+            .await
+            .expect("rejected reconciler task should exit cleanly");
+    }
 }
 
 /// A fleet where more nodes read not-ready than concurrent DaemonSet waves can
@@ -623,6 +771,253 @@ fn a_routine_concurrent_rollout_does_not_fail_open() {
     );
 }
 
+/// Kubernetes rounds each rollout wave's 10% budget up to whole nodes, so on 11
+/// workers two watched components (`node-ctl` and `volume-manager`) may each
+/// take two at once. Two disjoint waves leave 4 of 11 workers (36.4%) not-ready
+/// — above the two-component 35% fractional threshold — and that is still a
+/// rollout to publish rather than a reason to fail open, whereas a fifth
+/// degraded worker exceeds the 4-node rollout bound and fails open.
+#[test]
+fn rounded_up_rollout_budgets_do_not_fail_open() {
+    let components = both_components();
+    let max_not_ready_fraction = default_max_not_ready_fraction(components.len());
+    let nodes: Vec<NodeLabelState> = (0..11)
+        .map(|index| node(&format!("worker-{index}"), Some("true")))
+        .collect();
+    // Workers 0-3 each miss one component, two workers per rounded 10% wave.
+    let pods: Vec<ServicePod> = (0..11)
+        .flat_map(|index| {
+            let name = format!("worker-{index}");
+            let missing = (index < 4).then(|| components[index / 2]);
+            components
+                .iter()
+                .filter(move |component| Some(**component) != missing)
+                .map(move |component| pod(&name, *component))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+
+    let plan = plan_label_changes(&nodes, &pods, &components, max_not_ready_fraction);
+
+    assert!(
+        !plan.failed_open,
+        "two rounded-up 10% waves on 11 workers are a rollout"
+    );
+    assert_eq!(plan.not_ready, 4);
+    assert_eq!(plan.changes.len(), 4);
+    assert!(
+        plan.changes
+            .iter()
+            .all(|change| change.desired == NodeServicesReady::NotReady)
+    );
+
+    // Drop a fifth worker: 5/11 exceeds both the 35% fractional threshold and
+    // the 4-node two-component rollout bound.
+    let wider_outage_pods: Vec<ServicePod> = pods
+        .into_iter()
+        .filter(|service_pod| {
+            !(service_pod.node_name == "worker-4"
+                && service_pod.component == NodeLocalComponent::NodeCtl)
+        })
+        .collect();
+    let failed_open_plan = plan_label_changes(
+        &nodes,
+        &wider_outage_pods,
+        &components,
+        max_not_ready_fraction,
+    );
+    assert!(failed_open_plan.failed_open);
+    assert_eq!(failed_open_plan.not_ready, 5);
+}
+
+/// With all 6 worker DaemonSets watched (`max_not_ready_fraction = 0.50`),
+/// concurrent rollout waves may mark up to half the fleet `NotReady`, while
+/// strictly more than half (`> 50%`) fails open and clears stale `false`
+/// labels back to `Ready` across even and odd fleet sizes.
+#[test]
+fn concurrent_rollout_waves_stay_active_up_to_half_the_fleet_and_fail_open_past_it() {
+    let config = ReconcilerConfig::default();
+    let fleet_pods = |fleet_size: usize, degraded: usize| -> Vec<ServicePod> {
+        (0..fleet_size)
+            .flat_map(|i| {
+                let name = format!("worker-{i}");
+                let missing =
+                    (i < degraded).then(|| config.components[i % config.components.len()]);
+                config
+                    .components
+                    .iter()
+                    .filter(move |c| Some(**c) != missing)
+                    .map(move |c| pod(&name, *c))
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    };
+
+    for fleet_size in [10usize, 11usize, 20usize] {
+        let half = fleet_size / 2;
+        let nodes: Vec<NodeLabelState> = (0..fleet_size)
+            .map(|i| node(&format!("worker-{i}"), Some("true")))
+            .collect();
+        for active_waves in [half - 1, half] {
+            let plan = plan_label_changes(
+                &nodes,
+                &fleet_pods(fleet_size, active_waves),
+                &config.components,
+                config.max_not_ready_fraction,
+            );
+            assert!(!plan.failed_open, "{active_waves}/{fleet_size}");
+            assert_eq!(plan.not_ready, active_waves);
+            assert_eq!(plan.changes.len(), active_waves);
+            assert!(
+                plan.changes
+                    .iter()
+                    .all(|c| c.desired == NodeServicesReady::NotReady)
+            );
+        }
+
+        let majority = half + 1;
+        let stale_false_nodes: Vec<NodeLabelState> = (0..fleet_size)
+            .map(|i| {
+                let current = if i < majority { "false" } else { "true" };
+                node(&format!("worker-{i}"), Some(current))
+            })
+            .collect();
+        let failed_open_plan = plan_label_changes(
+            &stale_false_nodes,
+            &fleet_pods(fleet_size, majority),
+            &config.components,
+            config.max_not_ready_fraction,
+        );
+        assert!(failed_open_plan.failed_open, "{majority}/{fleet_size}");
+        assert_eq!(failed_open_plan.not_ready, majority);
+        assert_eq!(failed_open_plan.changes.len(), majority);
+        assert!(
+            failed_open_plan
+                .changes
+                .iter()
+                .all(|c| c.desired == NodeServicesReady::Ready)
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_cancels_in_flight_label_writes_without_waiting_for_write_timeout() {
+    #[derive(Clone)]
+    struct BlockingWriteBackend {
+        started: std::sync::Arc<tokio::sync::Notify>,
+        placement_calls: std::sync::Arc<Mutex<usize>>,
+        verdict_checks: std::sync::Arc<Mutex<Vec<String>>>,
+        attempts: std::sync::Arc<Mutex<Vec<String>>>,
+    }
+
+    impl ReadinessBackend for BlockingWriteBackend {
+        fn caches_ready(&self) -> bool {
+            true
+        }
+
+        fn placement_nodes(&self) -> Option<Vec<NodeLabelState>> {
+            *self.placement_calls.lock().expect("placement_calls lock") += 1;
+            Some(
+                (0..3)
+                    .map(|i| node(&format!("worker-{i}"), Some("true")))
+                    .collect(),
+            )
+        }
+
+        fn serving_pods(&self) -> Vec<ServicePod> {
+            Vec::new()
+        }
+
+        fn verdict_now(
+            &self,
+            node_name: &str,
+            _components: &[NodeLocalComponent],
+        ) -> NodeServicesReady {
+            self.verdict_checks
+                .lock()
+                .expect("verdict_checks lock")
+                .push(node_name.to_string());
+            NodeServicesReady::NotReady
+        }
+
+        async fn set_label(
+            &self,
+            node_name: &str,
+            _desired: NodeServicesReady,
+        ) -> Result<(), BackendError> {
+            self.attempts
+                .lock()
+                .expect("attempts lock")
+                .push(node_name.to_string());
+            self.started.notify_one();
+            tokio::time::sleep(Duration::from_secs(600)).await;
+            Ok(())
+        }
+    }
+
+    let backend = BlockingWriteBackend {
+        started: std::sync::Arc::new(tokio::sync::Notify::new()),
+        placement_calls: std::sync::Arc::new(Mutex::new(0)),
+        verdict_checks: std::sync::Arc::new(Mutex::new(Vec::new())),
+        attempts: std::sync::Arc::new(Mutex::new(Vec::new())),
+    };
+    let shutdown = CancellationToken::new();
+    let started_at = tokio::time::Instant::now();
+
+    let task = {
+        let backend = backend.clone();
+        let shutdown = shutdown.clone();
+        tokio::spawn(async move {
+            run_with_backend(
+                backend,
+                ReconcilerConfig {
+                    write_concurrency: 1,
+                    ..live_config()
+                },
+                shutdown,
+            )
+            .await;
+        })
+    };
+
+    backend.started.notified().await;
+    shutdown.cancel();
+    task.await.expect("run_with_backend joins cleanly");
+    assert!(
+        started_at.elapsed() < Duration::from_secs(1),
+        "shutdown should cancel an in-flight label patch immediately"
+    );
+    assert_eq!(
+        backend
+            .verdict_checks
+            .lock()
+            .expect("verdict_checks lock")
+            .as_slice(),
+        &["worker-0"],
+        "queued writes must exit before verdict_now once shutdown is cancelled"
+    );
+    assert_eq!(
+        backend.attempts.lock().expect("attempts lock").as_slice(),
+        &["worker-0"],
+        "remaining queued writes must be skipped once shutdown is cancelled"
+    );
+
+    let placement_before = *backend
+        .placement_calls
+        .lock()
+        .expect("placement_calls lock");
+    let mut cursor = FairnessCursor::default();
+    reconcile_once(&backend, &live_config(), &mut cursor, &shutdown).await;
+    assert_eq!(
+        *backend
+            .placement_calls
+            .lock()
+            .expect("placement_calls lock"),
+        placement_before,
+        "a pre-cancelled tick must return before reading placement_nodes"
+    );
+}
+
 /// The threshold has to widen with the component list: Helm doesn't serialize
 /// DaemonSet updates, so N watched components can leave ~10·N% not-ready at
 /// once. A fixed threshold would make every rollout fail open once the list
@@ -630,16 +1025,18 @@ fn a_routine_concurrent_rollout_does_not_fail_open() {
 #[test]
 fn fail_open_threshold_scales_with_the_component_count() {
     let two = default_max_not_ready_fraction(2);
+    let five = default_max_not_ready_fraction(5);
     let six = default_max_not_ready_fraction(6);
     assert!(
-        two > 2.0 * DAEMONSET_MAX_UNAVAILABLE_FRACTION,
+        two > 2.0 * DAEMONSET_WAVE_FRACTION,
         "two 10% waves ({}) must fit under the two-component threshold ({two})",
-        2.0 * DAEMONSET_MAX_UNAVAILABLE_FRACTION
+        2.0 * DAEMONSET_WAVE_FRACTION
     );
     assert!(
-        six > two,
+        five > two,
         "more components must allow a wider not-ready band"
     );
+    assert!((five - MAX_NOT_READY_FRACTION_CEILING).abs() < f64::EPSILON);
     assert!(
         six <= MAX_NOT_READY_FRACTION_CEILING,
         "past half the fleet the signal is not describing a rollout"
@@ -718,7 +1115,7 @@ async fn a_verdict_that_changed_since_planning_is_not_published() {
         writes: Mutex::new(Vec::new()),
     };
 
-    reconcile_once(&backend, &live_config(), &mut FairnessCursor::default()).await;
+    run_tick(&backend, &live_config()).await;
 
     assert!(
         backend.writes.lock().expect("writes lock").is_empty(),
@@ -860,7 +1257,7 @@ mod pod_classification {
             metadata: kube::api::ObjectMeta {
                 name: Some("worker-a".to_string()),
                 labels: Some(std::collections::BTreeMap::from([(
-                    pplx_space_common_core::kubernetes::NODE_SERVICES_READY_LABEL.to_string(),
+                    pplx_space_sandbox_pod::NODE_SERVICES_READY_LABEL.to_string(),
                     "false".to_string(),
                 )])),
                 ..Default::default()
@@ -881,7 +1278,7 @@ mod pod_classification {
         let selector = component_selector(&ReconcilerConfig::default());
         assert_eq!(
             selector,
-            "app.kubernetes.io/component in (node-ctl,volume-manager)"
+            "app.kubernetes.io/component in (node-ctl,volume-manager,sandbox-manager,node-manager,node-api,template-manager)"
         );
     }
 }
@@ -890,11 +1287,11 @@ mod pod_classification {
 fn label_values_match_the_published_vocabulary() {
     assert_eq!(
         NodeServicesReady::Ready.as_str(),
-        pplx_space_common_core::kubernetes::NODE_SERVICES_READY_VALUE
+        pplx_space_sandbox_pod::NODE_SERVICES_READY_VALUE
     );
     assert_eq!(
         NodeServicesReady::NotReady.as_str(),
-        pplx_space_common_core::kubernetes::NODE_SERVICES_NOT_READY_VALUE
+        pplx_space_sandbox_pod::NODE_SERVICES_NOT_READY_VALUE
     );
     assert_eq!(
         node_label_apply("worker-a", NodeServicesReady::NotReady),

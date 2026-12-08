@@ -8,29 +8,28 @@
 //!    over TCP with SPACE internal bearer auth) for the release
 //!    matching the requested full digest or tag (default `latest`). Tenant
 //!    requests require an org authorization acknowledgement from ClusterApi.
-//! 2. Disk recovery: a prior cache-miss pull whose caller's future got
-//!    dropped may have left a complete artifact set in the digest dir
-//!    (`metadata.json`, `manifest.json`, `rootfs.ext4.zst`,
-//!    `rootfs.ext4`) without ever landing a DB row. [`try_recover_from_disk`]
-//!    re-registers the row and returns; if any file is missing we fall
-//!    through to the pull path.
+//! 2. Refusing a build dir that's already on disk without a DB row in the
+//!    partition the release lands in, which the pull learns from the
+//!    release's manifest first: one startup recovery dropped the row of over
+//!    a read that can clear, or one a pull stopped before registering. The
+//!    pull neither adopts nor writes into it: it fails retryably, and the GC
+//!    tick's rowless check or the next startup verifies the dir from
+//!    scratch. A dir without a row in another partition doesn't block it.
 //! 3. Issuing three synchronous `PullFile` RPCs against the on-node
 //!    `space-volume-manager` daemon — one each for `metadata.json`,
 //!    `manifest.json`, and `rootfs.ext4.zst`. Volume-manager handles
 //!    credmgr token exchange and the actual S3 GETs; template-manager
 //!    never talks to S3 directly. The three pulls run in parallel and
 //!    write directly into the digest dir — vol-mgr's per-file
-//!    `.partial → rename` provides per-file atomicity, and vol-mgr's
-//!    skip-if-present elides any re-download of files already on disk
-//!    from a prior partial attempt.
+//!    `.partial → rename` provides per-file atomicity.
 //! 4. Materializing local `rootfs.ext4` in expanded runtime shape via
-//!    [`crate::rootfs_zstd::decompress_rootfs`] (process-unique tmp
+//!    `crate::rootfs_zstd::decompress_rootfs` (process-unique tmp
 //!    filename + atomic rename, so two overlapping decompresses from a
 //!    cancellation race can't corrupt each other) and verifying its
 //!    digest against the resolved release `hash`. Mismatch is the only
 //!    hard failure on this path.
 //! 5. Atomically rewriting `manifest.json` with normalized fields (via
-//!    [`write_file_atomic`]) and inserting a `ready` build row in
+//!    `write_file_atomic`) and inserting a `ready` build row in
 //!    SQLite.
 //!
 //! There is no staging dir. A process-local flight map coalesces
@@ -59,26 +58,30 @@
 //!   addressing.
 
 use crate::rootfs_backing::RootfsBackingPolicy;
-use pplx_space_common_svc::template_lookup::TemplateLookupScope;
+use pplx_space_template_mgr_client::lookup_scope::TemplateLookupScope;
 use std::collections::HashMap;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use pplx_space_common_core::host::linux::paths::{
-    TEMPLATE_CACHE_DIR_MODE, TEMPLATE_CACHE_FILE_MODE, normalize_template_cache_tree,
-    set_template_cache_permissions,
-};
-use pplx_space_common_core::types::{
-    ContentHash, OrgId, StorageUri, SubjectId, TEMPLATE_ROOTFS_FILE, TemplateName,
-    ZSTD_FILENAME_SUFFIX,
-};
-use pplx_space_common_svc::bootstrap::GrpcClientTrace;
+use pplx_space_accounts::OrgId;
+use pplx_space_artifact_model::{StorageUri, TEMPLATE_ROOTFS_FILE};
+use pplx_space_common_grpc::GrpcClientTrace;
+use pplx_space_content_digest::ContentHash;
+use pplx_space_execution_spec::EnvironmentReference;
+use pplx_space_host_layout::paths::{TEMPLATE_CACHE_DIR_MODE, TEMPLATE_CACHE_FILE_MODE};
 use pplx_space_node_api_client::cluster::connect_from_env as connect_cluster_api_from_env;
 use pplx_space_node_api_client::proto::{
     FindTemplateReleaseByHashRequest, FindTemplateReleaseRequest,
     ListLatestTemplateReleasesRequest, TemplateVisibility,
 };
+use pplx_space_subject_model::SubjectId;
+use pplx_space_template_cache_permissions::{
+    normalize_template_cache_tree, set_template_cache_permissions,
+};
+use pplx_space_template_manifest::ZSTD_FILENAME_SUFFIX;
+use pplx_space_template_model::{TemplateCachePartition, TemplateName};
 use pplx_space_volmgr_client::{
     RESTORE_PRIORITY, VOLMGR_SOCKET, VolumeManagerClient,
     proto::{ExistingFilePolicy, PullFileRequest, SnapshotArtifact},
@@ -95,12 +98,12 @@ use tracing::{Instrument as _, debug, info, warn};
 /// the bare `Channel`.
 type VolmgrClient = VolumeManagerClient<GrpcClientTrace<Channel>>;
 
-const TEMPLATE_DIR: &str = pplx_space_common_core::host::linux::paths::TEMPLATE_DIR;
+const TEMPLATE_DIR: &str = pplx_space_host_layout::paths::TEMPLATE_DIR;
 
 /// Default runtime passed to `FindTemplateRelease`. The cluster API accepts
 /// both full names and aliases, but the release column currently stores the
 /// legacy Firecracker alias `fc`, so this caller sends the stored spelling.
-pub(crate) const DEFAULT_RUNTIME: &str = pplx_space_common_core::types::RUNTIME_FIRECRACKER_ALIAS;
+pub(crate) const DEFAULT_RUNTIME: &str = pplx_space_execution_spec::RUNTIME_FIRECRACKER_ALIAS;
 
 fn lock_or_recover<'a, T>(mutex: &'a Mutex<T>, context: &'static str) -> MutexGuard<'a, T> {
     match mutex.lock() {
@@ -121,7 +124,7 @@ fn lock_or_recover<'a, T>(mutex: &'a Mutex<T>, context: &'static str) -> MutexGu
 /// new caller forces a compile-time decision about which bucket it
 /// falls into. Keep the variant set small — this is a
 /// cardinality-bounded metric dimension, not free-form.
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum PullTrigger {
     /// A user-facing request hit the local-miss path and is waiting on
     /// the pull. Latency here is what the caller experiences.
@@ -228,6 +231,13 @@ pub enum PullFailure {
     ManifestCompressedDigestMissing,
     #[error("template execution metadata is invalid")]
     ExecutionMetadataInvalid,
+    /// The release's cache partition holds the digest's build bound to
+    /// another partition: one bound to another environment, which startup
+    /// recovery adopted in place from the pre-partition layout, or a row of
+    /// another partition whose stored metadata doesn't parse, which reads as
+    /// legacy. The pull keeps that build and writes nothing.
+    #[error("the release's cache partition holds the digest's build bound to another partition")]
+    PartitionHeldByAnotherEnvironment,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -262,6 +272,7 @@ impl PullFailure {
             Self::ManifestDigestMissing => "manifest_digest_missing",
             Self::ManifestCompressedDigestMissing => "manifest_compressed_digest_missing",
             Self::ExecutionMetadataInvalid => "execution_metadata_invalid",
+            Self::PartitionHeldByAnotherEnvironment => "partition_held_by_another_environment",
         }
     }
 
@@ -269,9 +280,9 @@ impl PullFailure {
         match self {
             Self::ClusterMetadataMissing | Self::StorageObjectMissing => PullFailureClass::Missing,
             Self::InvalidTemplateName => PullFailureClass::InvalidInput,
-            Self::NoStorageLocations | Self::TemplateNotGeneric => {
-                PullFailureClass::FailedPrecondition
-            }
+            Self::NoStorageLocations
+            | Self::TemplateNotGeneric
+            | Self::PartitionHeldByAnotherEnvironment => PullFailureClass::FailedPrecondition,
             Self::ClusterMetadataInvalid
             | Self::InvalidContentHash
             | Self::NoUsableStorageLocations
@@ -335,6 +346,14 @@ pub enum PullOutcome {
 /// content_hash)`, after tag/hash lookup, so all callers that need the same
 /// digest wait on one materialization task. Entries are removed on task
 /// completion or drop; this is not a cache.
+///
+/// The map is also the digest claim: registration, imports, background rootfs
+/// compression, `DeleteTemplateBuild`, startup recovery's per-dir pass and the
+/// GC tick's rowless check hold a `DigestClaim` in it while they write or
+/// remove the digest's dirs and rows, and `DeleteTemplate` holds one for the
+/// whole template, so no two of them, and no pull, hold the same digest at
+/// once. Eviction coordinates through the eviction gate and the row's
+/// `deleting` state instead.
 #[derive(Clone, Default)]
 pub struct VolumePuller {
     pub(crate) backing_policy: RootfsBackingPolicy,
@@ -346,7 +365,7 @@ pub struct VolumePuller {
     /// `None` (the test constructor), failures stay warn-and-continue —
     /// tests don't need a worker because they aren't asserting recovery.
     background_worker: Option<
-        pplx_space_common_jobs::BackgroundWorker<
+        pplx_space_template_mgr_store::jobs::JobWorker<
             crate::background_jobs::TemplateBackgroundExecutor,
         >,
     >,
@@ -361,7 +380,7 @@ impl VolumePuller {
     /// background worker. Used by `TemplateManagerService::new`; tests
     /// use [`Self::new`] and rely on the no-op fallback path.
     pub fn new_with_background_worker(
-        background_worker: pplx_space_common_jobs::BackgroundWorker<
+        background_worker: pplx_space_template_mgr_store::jobs::JobWorker<
             crate::background_jobs::TemplateBackgroundExecutor,
         >,
     ) -> Self {
@@ -394,22 +413,15 @@ impl VolumePuller {
     /// (e.g., gRPC deadline exceeded), the resolved pull task continues
     /// and other callers for the same `(template, hash)` keep waiting on
     /// the shared flight. If the task itself is aborted or the process
-    /// exits, the next `GetTemplate` recovers from whatever is on disk:
-    ///
-    /// - All commit artifacts present (`metadata.json`, `manifest.json`,
-    ///   `rootfs.ext4.zst`, `rootfs.ext4`) → recovery upserts the DB row
-    ///   and returns.
-    /// - Some source files present, no decompressed rootfs → vol-mgr's
-    ///   skip-if-present short-circuits the re-pulls and we just
-    ///   decompress + commit.
-    /// - Nothing or a partial set on disk → fresh pull.
+    /// exits, the build dir it left has no row: later pulls refuse it
+    /// retryably until the GC tick's rowless check, or the next startup,
+    /// verifies it and restores its row or removes it.
     ///
     /// This keeps caller cancellation from multiplying rootfs
-    /// decompressions while preserving the recover-from-disk behavior for
-    /// process death.
+    /// decompressions.
     pub async fn pull(
         &self,
-        db: Arc<std::sync::Mutex<rusqlite::Connection>>,
+        db: crate::db::SharedConnection,
         name: &str,
         req_hash: &str,
         req_tag: &str,
@@ -417,51 +429,69 @@ impl VolumePuller {
     ) -> PullOutcome {
         self.pull_in_scope(
             db,
-            name,
-            req_hash,
-            req_tag,
-            trigger,
+            PullSpec {
+                name,
+                req_hash,
+                req_tag,
+                trigger,
+                required: None,
+                environment: None,
+            },
             Some(TemplateLookupScope::Cluster),
         )
         .await
     }
 
+    /// [`Self::pull`] of the release of `req_hash` bound to `environment`: a
+    /// twin, or the release itself when it's bound there. The lookup names
+    /// the environment, the release's own metadata decides its partition,
+    /// which must be `environment`'s, and the build lands only there. A
+    /// cluster that applied the selector and found no release bound there is
+    /// `ClusterMetadataMissing`: nothing to warm. One that didn't apply it,
+    /// as one that predates twins doesn't, is `ClusterMetadataUnavailable`.
+    pub(crate) async fn pull_in_environment(
+        &self,
+        db: crate::db::SharedConnection,
+        name: &str,
+        req_hash: &str,
+        environment: EnvironmentReference,
+        trigger: PullTrigger,
+    ) -> PullOutcome {
+        let spec = PullSpec {
+            name,
+            req_hash,
+            req_tag: "",
+            trigger,
+            required: None,
+            environment: Some(environment),
+        };
+        self.pull_in_scope(db, spec, Some(TemplateLookupScope::Cluster))
+            .await
+    }
+
     #[tracing::instrument(
         skip_all,
         fields(
-            template = name,
-            trigger = trigger.as_tag(),
-            req_hash = req_hash,
-            req_tag = req_tag,
+            template = spec.name,
+            trigger = spec.trigger.as_tag(),
+            req_hash = spec.req_hash,
+            req_tag = spec.req_tag,
+            environment = ?spec.environment,
             content_hash = tracing::field::Empty,
         )
     )]
     pub(crate) async fn pull_in_scope(
         &self,
-        db: Arc<std::sync::Mutex<rusqlite::Connection>>,
-        name: &str,
-        req_hash: &str,
-        req_tag: &str,
-        trigger: PullTrigger,
+        db: crate::db::SharedConnection,
+        spec: PullSpec<'_>,
         scope: Option<TemplateLookupScope>,
     ) -> PullOutcome {
         let started = Instant::now();
-        let base_tags = pull_metric_tags(name, req_hash, req_tag, trigger);
+        let base_tags = pull_metric_tags(spec.name, spec.req_hash, spec.req_tag, spec.trigger);
         let mut path_taken = PullPath::FreshPull;
-
-        let spec = PullSpec {
-            name,
-            req_hash,
-            req_tag,
-            trigger,
-        };
         let outcome = pull_inner(self, db, spec, &base_tags, &mut path_taken, scope).await;
 
-        pplx_space_metrics::template::pull_duration(
-            &base_tags,
-            outcome_label(&outcome, path_taken),
-            started,
-        );
+        crate::metrics::pull_duration(&base_tags, outcome_label(&outcome, path_taken), started);
 
         outcome
     }
@@ -477,7 +507,7 @@ impl VolumePuller {
     /// no `cluster_metadata_*` outcomes and no `template.pull.find_release_ms`.
     pub(crate) async fn materialize_release(
         &self,
-        db: Arc<std::sync::Mutex<rusqlite::Connection>>,
+        db: crate::db::SharedConnection,
         spec: PullSpec<'_>,
         resolve_elapsed: Duration,
         release: ResolvedRelease,
@@ -493,37 +523,54 @@ impl VolumePuller {
                 release.hash,
                 release.storage_uris,
                 &tags,
+                PullTarget::of(&spec, release.environment),
             )
             .await;
         let outcome = result.outcome.into_outcome();
 
-        pplx_space_metrics::template::pull_duration(
-            &tags,
-            outcome_label(&outcome, result.path),
-            started,
-        );
+        crate::metrics::pull_duration(&tags, outcome_label(&outcome, result.path), started);
 
         outcome
     }
 
     async fn pull_resolved(
         &self,
-        db: Arc<std::sync::Mutex<rusqlite::Connection>>,
+        db: crate::db::SharedConnection,
         name: String,
         resolved_hash: String,
         storage_uris: Vec<String>,
         base_tags: &[String],
+        target: PullTarget,
     ) -> PullTaskResult {
-        let key = PullKey::new(name.clone(), resolved_hash.clone());
+        let PullTarget {
+            required,
+            environment,
+            served_environment,
+        } = target;
+        // One flight per partition a pull of a release bound to an
+        // environment writes, and one per digest for every other pull: those
+        // pull the one release, which lands where its manifest says. A caller
+        // that requires a partition and joins a flight whose owner checked
+        // another requirement and found the digest cached goes round again,
+        // as the owner if nobody else has started a flight, so its own fast
+        // path decides. Joiners requiring the owner's partition take its
+        // answer.
+        let partition = environment_partition(environment);
+        let key = PullKey::in_partition(name.clone(), resolved_hash.clone(), partition);
         loop {
             let (flight, started) = self.start_or_join_flight(key.clone());
+            // Only a pull of the same partition answers for this one: another
+            // partition's, or one whose manifest picks its partition, may
+            // materialize a build this caller didn't ask for. Such a holder
+            // is waited out like a claim, and the pull retried.
+            let shares_result = !flight.claim && flight.key.as_ref() == Some(&key);
             if started {
                 let guard = PullFlightGuard::new(
                     key.clone(),
                     Arc::clone(&flight),
                     Arc::clone(&self.in_flight),
                 );
-                let db = Arc::clone(&db);
+                let db = db.clone();
                 let name = name.clone();
                 let resolved_hash = resolved_hash.clone();
                 let storage_uris = storage_uris.clone();
@@ -536,17 +583,35 @@ impl VolumePuller {
                     async move {
                         let (outcome, path_taken) = pull_resolved_owner(
                             db,
-                            &name,
-                            &resolved_hash,
-                            &storage_uris,
+                            OwnedPull {
+                                name: &name,
+                                resolved_hash: &resolved_hash,
+                                storage_uris: &storage_uris,
+                                required,
+                                environment,
+                                served_environment,
+                            },
                             &base_tags,
                             background_worker.as_ref(),
                             backing_policy,
                         )
                         .await;
-                        guard.finish(PullTaskResult::new(&outcome, path_taken));
+                        guard.finish(PullTaskResult::new(&outcome, path_taken, required));
                     }
                     .in_current_span(),
+                );
+            } else if flight.claim {
+                info!(
+                    template = %name,
+                    content_hash = %resolved_hash,
+                    "waiting for a digest claim before pulling"
+                );
+            } else if !shares_result {
+                info!(
+                    template = %name,
+                    content_hash = %resolved_hash,
+                    cache_partition = ?partition,
+                    "waiting for another cache partition's pull of the digest"
                 );
             } else {
                 info!(
@@ -557,30 +622,173 @@ impl VolumePuller {
             }
 
             match flight.wait_for_result().await {
+                Some(_) if !started && !shares_result => {
+                    debug!(
+                        template = %name,
+                        content_hash = %resolved_hash,
+                        "another cache partition's pull ended; retrying this one"
+                    );
+                    // A finished pull reports its result just before it
+                    // leaves the map; yield rather than spin through that.
+                    tokio::task::yield_now().await;
+                }
+                Some(result)
+                    if !started
+                        && result.path == PullPath::DbHit
+                        && result.required != required
+                        && required.is_some_and(|partition| {
+                            !local_build_bound_to_exists(&db, &name, &resolved_hash, partition)
+                        }) =>
+                {
+                    debug!(
+                        template = %name,
+                        content_hash = %resolved_hash,
+                        "joined pull found another partition's build; retrying for the required one"
+                    );
+                    // A finished flight reports its result just before it
+                    // leaves the map, as in `claim_digest`.
+                    tokio::task::yield_now().await;
+                }
                 Some(mut result) => {
                     if !started && result.mark_coalesced_if_materialized() {
-                        pplx_space_metrics::template::pull_coalesced(base_tags);
+                        crate::metrics::pull_coalesced(base_tags);
                     }
                     return result;
+                }
+                // A claim always ends without a result; a pull only when its
+                // owner task died.
+                None if flight.claim => {
+                    debug!(
+                        template = %name,
+                        content_hash = %resolved_hash,
+                        "digest claim released; retrying the pull"
+                    );
                 }
                 None => {
                     warn!(
                         template = %name,
                         content_hash = %resolved_hash,
-                        "in-flight template pull ended without a result; retrying as owner"
+                        "in-flight template pull ended without a result; retrying"
                     );
                 }
             }
         }
     }
 
+    /// Whether a pull or a digest [`DigestClaim`] has `(name, content_hash)`'s
+    /// own entry, and so may own a build dir that has no row yet. A claim of
+    /// the whole template doesn't count; [`Self::try_claim_digest`] still
+    /// refuses under one.
+    pub(crate) fn is_claimed(&self, name: &str, content_hash: &str) -> bool {
+        lock_or_recover(&self.in_flight, "template pull in-flight map")
+            .keys()
+            .any(|held| held.name == name && held.content_hash.as_deref() == Some(content_hash))
+    }
+
+    /// Claim `(name, content_hash)` the way a pull does, for work that must
+    /// not overlap one, such as deleting the digest's dirs. `None` while a
+    /// pull or another claim holds it. A pull that starts meanwhile waits for
+    /// the claim to go and then retries, as the owner or joined to another
+    /// pull that got there first.
+    pub(crate) fn try_claim_digest(&self, name: &str, content_hash: &str) -> Option<DigestClaim> {
+        self.claim_or_holder(PullKey::new(name, content_hash)).ok()
+    }
+
+    /// Claim every digest of template `name` at once, for `DeleteTemplate`.
+    /// `None` while a pull or a claim holds any of its digests, or the
+    /// template. While it's held, pulls and claims of any of the template's
+    /// digests, including ones not yet on disk, wait for it to go.
+    pub(crate) fn try_claim_template(&self, name: &str) -> Option<DigestClaim> {
+        self.claim_or_holder(PullKey::template(name)).ok()
+    }
+
+    /// [`Self::try_claim_digest`], waiting for the current holder to let go
+    /// instead of giving up.
+    pub(crate) async fn claim_digest(&self, name: &str, content_hash: &str) -> DigestClaim {
+        let key = PullKey::new(name, content_hash);
+        loop {
+            match self.claim_or_holder(key.clone()) {
+                Ok(claim) => return claim,
+                // Returns once the holder finishes or lets go. A finished
+                // pull reports its result just before it leaves the map, so
+                // yield between retries rather than spin hot through that
+                // window.
+                Err(holder) => {
+                    holder.wait_for_result().await;
+                    tokio::task::yield_now().await;
+                }
+            }
+        }
+    }
+
+    fn claim_or_holder(&self, key: PullKey) -> Result<DigestClaim, Arc<InFlightPull>> {
+        let (flight, started) = self.start_or_join_flight_as(key.clone(), true);
+        if !started {
+            return Err(flight);
+        }
+        Ok(DigestClaim {
+            _guard: PullFlightGuard::new(key, flight, Arc::clone(&self.in_flight)),
+        })
+    }
+
+    /// Wait until no pull or claim holds `partition`'s pull of the digest:
+    /// one of the same partition, one whose manifest picks its partition (as
+    /// an environment-less pull's does), a claim, or the template's. A
+    /// prefetch pull waits here before taking a pull permit, so it doesn't
+    /// hold one while another pull of the digest runs.
+    pub(crate) async fn wait_for_digest_flights(
+        &self,
+        name: &str,
+        content_hash: &str,
+        partition: Option<TemplateCachePartition>,
+    ) {
+        let key = PullKey::in_partition(name, content_hash, partition);
+        loop {
+            let holder = {
+                let in_flight = lock_or_recover(&self.in_flight, "template pull in-flight map");
+                in_flight
+                    .iter()
+                    .find(|(held, _)| key.is_held_by(held))
+                    .map(|(_, flight)| Arc::clone(flight))
+            };
+            let Some(holder) = holder else {
+                return;
+            };
+            holder.wait_for_result().await;
+            // A finished flight reports its result just before it leaves the
+            // map; yield rather than spin through that.
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// Join whatever holds `key`, or start a flight that owns it. A digest is
+    /// held by its own entry or by its template's; a template, by its own
+    /// entry or by any of its digests'.
     fn start_or_join_flight(&self, key: PullKey) -> (Arc<InFlightPull>, bool) {
+        self.start_or_join_flight_as(key, false)
+    }
+
+    /// [`Self::start_or_join_flight`], marking a started flight as a claim
+    /// when `claim` is set.
+    fn start_or_join_flight_as(&self, key: PullKey, claim: bool) -> (Arc<InFlightPull>, bool) {
         let mut in_flight = lock_or_recover(&self.in_flight, "template pull in-flight map");
-        if let Some(existing) = in_flight.get(&key) {
+        // The exact key first, so a caller of one partition joins that
+        // partition's pull rather than waiting on another that also holds it.
+        let holder = in_flight.get(&key).or_else(|| {
+            in_flight
+                .iter()
+                .find(|(held, _)| key.is_held_by(held))
+                .map(|(_, flight)| flight)
+        });
+        if let Some(existing) = holder {
             return (Arc::clone(existing), false);
         }
 
-        let flight = Arc::new(InFlightPull::new());
+        let flight = Arc::new(InFlightPull {
+            claim,
+            key: Some(key.clone()),
+            ..InFlightPull::default()
+        });
         in_flight.insert(key, Arc::clone(&flight));
         (flight, true)
     }
@@ -589,14 +797,61 @@ impl VolumePuller {
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct PullKey {
     name: String,
-    content_hash: String,
+    /// `None` keys the whole template, for `DeleteTemplate`.
+    content_hash: Option<String>,
+    /// The one cache partition a pull of a release bound to an environment
+    /// writes. `None` holds every partition of the digest: a claim, or a
+    /// pull whose partition its manifest decides.
+    partition: Option<TemplateCachePartition>,
 }
 
 impl PullKey {
     fn new(name: impl Into<String>, content_hash: impl Into<String>) -> Self {
         Self {
             name: name.into(),
-            content_hash: content_hash.into(),
+            content_hash: Some(content_hash.into()),
+            partition: None,
+        }
+    }
+
+    /// The key of a pull of the digest that writes only `partition`, or, with
+    /// `None`, whichever partition its manifest decides.
+    fn in_partition(
+        name: impl Into<String>,
+        content_hash: impl Into<String>,
+        partition: Option<TemplateCachePartition>,
+    ) -> Self {
+        Self {
+            partition,
+            ..Self::new(name, content_hash)
+        }
+    }
+
+    fn template(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            content_hash: None,
+            partition: None,
+        }
+    }
+
+    /// Whether a flight holding `held` keeps one under `self` from starting.
+    /// A template holds, and is held by, each of its digests; a digest's
+    /// flight holds another of the digest unless both write one partition
+    /// and the partitions differ, as a release's pull and its twin's do.
+    fn is_held_by(&self, held: &Self) -> bool {
+        if held.name != self.name {
+            return false;
+        }
+        match (&self.content_hash, &held.content_hash) {
+            (None, _) | (_, None) => true,
+            (Some(mine), Some(theirs)) => {
+                mine == theirs
+                    && match (self.partition, held.partition) {
+                        (Some(mine), Some(theirs)) => mine == theirs,
+                        _ => true,
+                    }
+            }
         }
     }
 }
@@ -605,13 +860,22 @@ impl PullKey {
 struct PullTaskResult {
     outcome: PullOutcomeSnapshot,
     path: PullPath,
+    /// The partition the owner's caller required ([`PullSpec::required`]),
+    /// which its fast path checked: a joiner that requires the same one
+    /// takes the owner's answer rather than probe again.
+    required: Option<TemplateCachePartition>,
 }
 
 impl PullTaskResult {
-    fn new(outcome: &PullOutcome, path: PullPath) -> Self {
+    fn new(
+        outcome: &PullOutcome,
+        path: PullPath,
+        required: Option<TemplateCachePartition>,
+    ) -> Self {
         Self {
             outcome: PullOutcomeSnapshot::from(outcome),
             path,
+            required,
         }
     }
 
@@ -673,13 +937,14 @@ impl From<&PullOutcome> for PullOutcomeSnapshot {
 struct InFlightPull {
     notify: Notify,
     state: Mutex<InFlightPullState>,
+    /// A [`DigestClaim`], which ends without a result, rather than a pull.
+    claim: bool,
+    /// The flight's own key: a caller shares a pull's result only when it
+    /// asked for the same partition.
+    key: Option<PullKey>,
 }
 
 impl InFlightPull {
-    fn new() -> Self {
-        Self::default()
-    }
-
     async fn wait_for_result(&self) -> Option<PullTaskResult> {
         loop {
             let mut notified = std::pin::pin!(self.notify.notified());
@@ -702,6 +967,14 @@ impl InFlightPull {
 struct InFlightPullState {
     result: Option<PullTaskResult>,
     released: bool,
+}
+
+/// A digest's claim in the pull in-flight map, from
+/// [`VolumePuller::try_claim_digest`] or [`VolumePuller::claim_digest`], or a
+/// whole template's, from [`VolumePuller::try_claim_template`]. Held until
+/// dropped.
+pub(crate) struct DigestClaim {
+    _guard: PullFlightGuard,
 }
 
 struct PullFlightGuard {
@@ -768,8 +1041,6 @@ impl Drop for PullFlightGuard {
 enum PullPath {
     /// Pulled fresh from object storage (cluster API → vol-mgr).
     FreshPull,
-    /// Filesystem already had the artifacts; just re-registered the DB row.
-    Recovered,
     /// DB row was present from a prior call — no work needed.
     DbHit,
     /// Another caller already owned the same resolved digest pull.
@@ -787,11 +1058,23 @@ pub(crate) struct PullSpec<'a> {
     pub(crate) req_hash: &'a str,
     pub(crate) req_tag: &'a str,
     pub(crate) trigger: PullTrigger,
+    /// The partition a lookup requires the build in
+    /// (`GetTemplateRequest.environment_required`): the owner's fast path
+    /// then skips the pull only for a build bound to it, so a digest held
+    /// under another environment is still pulled. Without [`Self::environment`]
+    /// the release's manifest still decides where the build lands.
+    pub(crate) required: Option<TemplateCachePartition>,
+    /// The environment the release must be bound to; `None` takes the
+    /// release a lookup without one resolves, in whichever partition its
+    /// metadata binds. A pull naming one requires that environment's
+    /// partition, whatever [`Self::required`] says. See
+    /// [`VolumePuller::pull_in_environment`].
+    pub(crate) environment: Option<EnvironmentReference>,
 }
 
 async fn pull_inner(
     puller: &VolumePuller,
-    db: Arc<std::sync::Mutex<rusqlite::Connection>>,
+    db: crate::db::SharedConnection,
     spec: PullSpec<'_>,
     base_tags: &[String],
     path_taken: &mut PullPath,
@@ -804,10 +1087,10 @@ async fn pull_inner(
         Err(FindReleaseError::NotFound) => {
             return PullOutcome::ClassifiedFailure(PullFailure::ClusterMetadataMissing);
         }
-        Err(FindReleaseError::Unavailable) => {
+        Err(FindReleaseError::Unavailable | FindReleaseError::SelectorIgnored { .. }) => {
             return PullOutcome::ClassifiedFailure(PullFailure::ClusterMetadataUnavailable);
         }
-        Err(FindReleaseError::InvalidResponse) => {
+        Err(FindReleaseError::InvalidResponse | FindReleaseError::InvalidBinding { .. }) => {
             return PullOutcome::ClassifiedFailure(PullFailure::ClusterMetadataInvalid);
         }
         Err(FindReleaseError::Status(status)) => {
@@ -835,6 +1118,7 @@ async fn pull_inner(
     let ResolvedRelease {
         hash: resolved_hash,
         storage_uris,
+        environment: served_environment,
         ..
     } = release;
 
@@ -851,7 +1135,14 @@ async fn pull_inner(
     );
 
     let result = puller
-        .pull_resolved(db, name.to_string(), resolved_hash, storage_uris, base_tags)
+        .pull_resolved(
+            db,
+            name.to_string(),
+            resolved_hash,
+            storage_uris,
+            base_tags,
+            PullTarget::of(&spec, served_environment),
+        )
         .await;
     *path_taken = result.path;
     result.outcome.into_outcome()
@@ -876,14 +1167,13 @@ fn pull_metric_tags(
     req_tag: &str,
     trigger: PullTrigger,
 ) -> Vec<String> {
-    pplx_space_metrics::template::request_tags(name, req_hash, req_tag, trigger.as_tag())
+    crate::metrics::request_tags(name, req_hash, req_tag, trigger.as_tag())
 }
 
 fn outcome_label(outcome: &PullOutcome, path: PullPath) -> &'static str {
     match outcome {
         PullOutcome::Materialized => match path {
             PullPath::FreshPull => "materialized",
-            PullPath::Recovered => "recovered",
             PullPath::DbHit => "db_hit",
             PullPath::Coalesced => "coalesced",
         },
@@ -895,27 +1185,204 @@ fn outcome_label(outcome: &PullOutcome, path: PullPath) -> &'static str {
 }
 
 fn record_phase(base_tags: &[String], phase: &'static str, result: &'static str, started: Instant) {
-    pplx_space_metrics::template::pull_s3_phase(base_tags, phase, result, started);
+    crate::metrics::pull_s3_phase(base_tags, phase, result, started);
 }
 
-async fn pull_resolved_owner(
-    db: Arc<std::sync::Mutex<rusqlite::Connection>>,
+/// Why a pull refuses a build dir that's on disk without a catalog row.
+fn rowless_build_dir_refusal(
     name: &str,
-    resolved_hash: &str,
-    storage_uris: &[String],
+    content_hash: &str,
+    partition: TemplateCachePartition,
+) -> String {
+    format!(
+        "template {name} build {content_hash} is on disk without a catalog row \
+         in cache partition {partition}; retry after template-manager verifies it"
+    )
+}
+
+/// Why a pull refuses to write the build of `content_hash` in `partition`
+/// under `template_root`: its build dir exists already, or whether it does
+/// can't be told. Called once the pull has probed the release's partition,
+/// so a dir of the digest in any other partition, such as a twin recovery
+/// keeps without a row, neither blocks the pull nor is touched by it.
+///
+/// A dir on disk without a row isn't this pull's: startup recovery may have
+/// dropped its row over a read that can clear, or a pull may have stopped
+/// before writing its row. Adopting it would serve bytes nobody verified,
+/// and pulling into it would delete an installed build when the write fails.
+/// The GC tick's rowless check, or the next startup, verifies it from
+/// scratch; the pull refuses retryably until then.
+fn probed_partition_refusal(
+    template_root: &Path,
+    name: &str,
+    content_hash: &str,
+    partition: TemplateCachePartition,
+) -> Option<String> {
+    let dir = template_root
+        .join(name)
+        .join(partition.build_dir_name(content_hash));
+    match dir.try_exists() {
+        Ok(false) => None,
+        Ok(true) => Some(rowless_build_dir_refusal(name, content_hash, partition)),
+        Err(error) => Some(format!(
+            "could not check build dir {} of template {name}: {error}",
+            dir.display()
+        )),
+    }
+}
+
+/// Refuses a pull, retryably, while a build of the digest is mid-eviction
+/// (`state='deleting'`): its row still counts as present and its dir is the
+/// one being deleted.
+async fn refuse_pull_during_eviction(
+    db: &crate::db::SharedConnection,
+    name: &str,
+    content_hash: &str,
+) -> Result<(), PullError> {
+    let n = name.to_string();
+    let h = content_hash.to_string();
+    let db_for_check = db.clone();
+    let is_deleting = tokio::task::spawn_blocking(move || {
+        let conn = db_for_check
+            .lock()
+            .map_err(|_| crate::db::Error::io_failure("template DB mutex poisoned".to_string()))?;
+        crate::db::is_build_marked_deleting(&conn, &n, &h)
+    })
+    .await
+    .map_err(|err| {
+        warn!(error = %err, "is_build_marked_deleting spawn_blocking panicked");
+        PullError::Failure(PullFailure::LocalDatabaseUnavailable)
+    })?
+    .map_err(|err| {
+        warn!(error = %err, "is_build_marked_deleting failed");
+        PullError::Failure(PullFailure::LocalDatabaseUnavailable)
+    })?;
+    if is_deleting {
+        info!(
+            template = name,
+            content_hash,
+            "refusing pull: build is in state='deleting' (mid-eviction); retry after eviction completes"
+        );
+        return Err(PullError::Failure(PullFailure::EvictionInProgress));
+    }
+    Ok(())
+}
+
+/// Which build of a resolved digest a pull is for: [`PullSpec::required`] and
+/// [`PullSpec::environment`].
+#[derive(Clone, Copy, Debug, Default)]
+struct PullTarget {
+    required: Option<TemplateCachePartition>,
+    environment: Option<EnvironmentReference>,
+    /// [`ResolvedPull::served_environment`].
+    served_environment: Option<EnvironmentReference>,
+}
+
+impl PullTarget {
+    /// `served` is the environment the cluster reports the resolved release
+    /// bound to.
+    fn of(spec: &PullSpec<'_>, served: Option<EnvironmentReference>) -> Self {
+        Self {
+            required: spec.required,
+            environment: spec.environment,
+            served_environment: spec.environment.and(served),
+        }
+    }
+}
+
+/// The resolved digest a flight's owner pulls, and the partition its caller
+/// requires the build in ([`PullSpec::required`]).
+struct OwnedPull<'a> {
+    name: &'a str,
+    resolved_hash: &'a str,
+    storage_uris: &'a [String],
+    required: Option<TemplateCachePartition>,
+    /// The environment the release is bound to, when the lookup named one
+    /// ([`PullSpec::environment`]).
+    environment: Option<EnvironmentReference>,
+    /// [`ResolvedPull::served_environment`].
+    served_environment: Option<EnvironmentReference>,
+}
+
+/// The release one pull owner materializes: a digest and, for a release a
+/// lookup named an environment for, that environment.
+#[derive(Clone, Copy)]
+struct ResolvedPull<'a> {
+    name: &'a str,
+    content_hash: &'a str,
+    environment: Option<EnvironmentReference>,
+    /// For a lookup that named an environment, the one the cluster reports
+    /// the release it served bound to: the requested one, or none for an
+    /// unbound release of an environment cached in the legacy partition. It
+    /// picks which `metadata.json` is the served release's own.
+    served_environment: Option<EnvironmentReference>,
+}
+
+impl ResolvedPull<'_> {
+    /// The one partition the pull writes, when its lookup named an
+    /// environment; otherwise its manifest decides.
+    fn partition(&self) -> Option<TemplateCachePartition> {
+        environment_partition(self.environment)
+    }
+}
+
+/// The cache partition of builds bound to `environment`, when there is one.
+fn environment_partition(
+    environment: Option<EnvironmentReference>,
+) -> Option<TemplateCachePartition> {
+    environment.map(|environment| {
+        pplx_space_execution_catalog::catalog::template_cache_partition(Some(environment))
+    })
+}
+
+/// The owner's work for one resolved digest.
+async fn pull_resolved_owner(
+    db: crate::db::SharedConnection,
+    pull: OwnedPull<'_>,
     base_tags: &[String],
     background_worker: Option<
-        &pplx_space_common_jobs::BackgroundWorker<
+        &pplx_space_template_mgr_store::jobs::JobWorker<
             crate::background_jobs::TemplateBackgroundExecutor,
         >,
     >,
     backing_policy: RootfsBackingPolicy,
 ) -> (PullOutcome, PullPath) {
+    let OwnedPull {
+        name,
+        resolved_hash,
+        storage_uris,
+        required,
+        environment,
+        served_environment,
+    } = pull;
+    let pull = ResolvedPull {
+        name,
+        content_hash: resolved_hash,
+        environment,
+        served_environment,
+    };
+    // A pull naming an environment requires its partition.
+    let required = pull.partition().or(required);
+    // A build of this digest mid-eviction refuses the pull, retryably,
+    // before the fast path: its row still counts as present, and its dir is
+    // the one being deleted. `do_pull` checks again for an eviction that
+    // starts in between.
+    if let Err(PullError::Failure(failure)) =
+        refuse_pull_during_eviction(&db, name, resolved_hash).await
+    {
+        return (PullOutcome::ClassifiedFailure(failure), PullPath::FreshPull);
+    }
+
     // DB fast-path: a prior call (or startup recovery) already committed
     // this build. This check intentionally runs inside the owner task too:
     // a caller may have won the flight after another caller finished between
-    // its first local miss and the flight-map insert.
-    if local_build_exists(&db, name, resolved_hash) {
+    // its first local miss and the flight-map insert. A pull that requires a
+    // partition takes it only for a build bound to that partition.
+    let present = match required {
+        None => local_build_exists(&db, name, resolved_hash),
+        Some(partition) => local_build_bound_to_exists(&db, name, resolved_hash, partition),
+    };
+    if present {
         info!(
             template = name,
             content_hash = %resolved_hash,
@@ -924,20 +1391,14 @@ async fn pull_resolved_owner(
         return (PullOutcome::Materialized, PullPath::DbHit);
     }
 
-    // Disk recovery: a prior cache-miss pull (possibly one whose caller
-    // was cancelled) may have left a complete artifact set in the digest
-    // dir without finishing the DB upsert. Re-register from disk.
-    if try_recover_from_disk(&db, name, resolved_hash).await {
-        return (PullOutcome::Materialized, PullPath::Recovered);
-    }
-
-    // Fresh pull. Vol-mgr deduplicates concurrent PullFile calls server-side,
-    // and its skip-if-present check elides re-downloads of files already on
-    // disk from a prior incomplete attempt.
+    // A build dir on disk without a row refuses the pull only in the
+    // partition the release lands in, which the pull learns from its
+    // manifest; `try_pull_from` checks once it has probed it.
+    // Fresh pull. Vol-mgr deduplicates concurrent PullFile calls server-side.
+    let mut path = PullPath::FreshPull;
     let outcome = match do_pull(
         db,
-        name,
-        resolved_hash,
+        pull,
         storage_uris,
         base_tags,
         background_worker,
@@ -945,7 +1406,16 @@ async fn pull_resolved_owner(
     )
     .await
     {
-        Ok(()) => PullOutcome::Materialized,
+        Ok(PullWrite::Written) => PullOutcome::Materialized,
+        // Nothing was pulled: the release's partition already held its
+        // build, bound to it, which a pull that required another partition
+        // finds past the fast path. Reported as
+        // the fast path's hit, so metrics and a required pull that joined
+        // this one see that nothing was pulled.
+        Ok(PullWrite::AlreadyPresent) => {
+            path = PullPath::DbHit;
+            PullOutcome::Materialized
+        }
         Err(PullError::Failure(failure)) => PullOutcome::ClassifiedFailure(failure),
         Err(PullError::Retryable(status)) => PullOutcome::Retryable(status),
         Err(PullError::Failed(status)) => PullOutcome::DownstreamFailure {
@@ -958,7 +1428,7 @@ async fn pull_resolved_owner(
             )))
         }
     };
-    (outcome, PullPath::FreshPull)
+    (outcome, path)
 }
 
 /// Connects to the cluster-role node-api and asks
@@ -974,25 +1444,69 @@ async fn find_release(
         req_hash,
         req_tag,
         trigger,
+        required: _,
+        environment,
     } = spec;
     let generic_only = trigger.is_prefetch();
-    let result =
-        find_release_with_requirement(name, req_hash, req_tag, None, generic_only, scope).await;
+    let result = find_pull_release(trigger, environment, req_hash, |environment| {
+        find_release_with_requirement(
+            ReleaseLookup {
+                name,
+                req_hash,
+                req_tag,
+                environment,
+            },
+            None,
+            generic_only,
+            scope,
+        )
+    })
+    .await;
     let result_label = match &result {
         Ok(_) => "ok",
         Err(FindReleaseError::NotFound) => "not_found",
         Err(
             FindReleaseError::Unavailable
+            | FindReleaseError::SelectorIgnored { .. }
             | FindReleaseError::InvalidResponse
+            | FindReleaseError::InvalidBinding { .. }
             | FindReleaseError::Status(_),
         ) => "error",
     };
-    pplx_space_metrics::template::pull_find_release(base_tags, result_label, started);
+    crate::metrics::pull_find_release(base_tags, result_label, started);
     // Propagate the ResolvedRelease (hash + storage URIs + template
     // visibility) as-is; pull_inner reads `.visibility` for the prefetch
     // final-resolve gate and destructures the rest. FindReleaseError is
     // returned unchanged for the caller to classify.
     result
+}
+
+/// The release a pull resolves with `lookup`. An on-demand pull naming an
+/// environment asks again without a selector when the cluster ignores it, and
+/// falls back to its digest's unbound release, as
+/// [`find_release_in_environment`] does for the authorized lookup, so a
+/// create or a pool's environment write requiring an environment that a
+/// release registered before releases recorded their binding is bound to
+/// by its manifest still finds it; see
+/// [`find_bound_release_or_unbound_digest`]. Prefetch doesn't: the
+/// environment-less passes warm unbound releases, and an unbound release
+/// whose build lands in another partition would be probed again on every
+/// tick.
+async fn find_pull_release<F, Fut>(
+    trigger: PullTrigger,
+    environment: Option<EnvironmentReference>,
+    req_hash: &str,
+    lookup: F,
+) -> Result<ResolvedRelease, FindReleaseError>
+where
+    F: Fn(Option<EnvironmentReference>) -> Fut,
+    Fut: std::future::Future<Output = Result<ResolvedRelease, FindReleaseError>>,
+{
+    if trigger.is_prefetch() {
+        lookup(environment).await
+    } else {
+        find_bound_release_or_unbound_digest(environment, req_hash, lookup).await
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -1001,8 +1515,22 @@ pub(crate) enum FindReleaseError {
     NotFound,
     #[error("cluster metadata service is unavailable")]
     Unavailable,
+    /// The cluster didn't apply the lookup's environment selector, as one
+    /// that predates it doesn't, and the lookup doesn't take such an answer.
+    /// `org_specific` keeps the answer's visibility verdict, which doesn't
+    /// depend on the selector: prefetch flushes the template's pins on it.
+    #[error("cluster didn't apply the environment selector")]
+    SelectorIgnored { org_specific: bool },
     #[error("cluster metadata service returned an invalid release")]
     InvalidResponse,
+    /// The release served to a lookup naming an environment reports a
+    /// binding that doesn't parse: an invalid response, as with
+    /// `InvalidResponse`, except that `org_specific` keeps the answer's
+    /// visibility verdict, which doesn't depend on the binding. Prefetch
+    /// flushes the template's pins on it, as the latest-N pass does for a
+    /// malformed entry (`latest_releases_from`).
+    #[error("cluster metadata service returned an invalid release binding")]
+    InvalidBinding { org_specific: bool },
     #[error("cluster metadata lookup failed: {0}")]
     Status(#[source] Status),
 }
@@ -1021,6 +1549,9 @@ pub(crate) struct ResolvedRelease {
     pub(crate) hash: String,
     pub(crate) storage_uris: Vec<String>,
     pub(crate) visibility: TemplateVisibility,
+    /// The environment the cluster reports the release bound to; `None` for
+    /// an unbound release and from clusters that predate twins.
+    pub(crate) environment: Option<EnvironmentReference>,
 }
 
 pub(crate) async fn find_release_inner(
@@ -1046,17 +1577,134 @@ pub(crate) async fn find_release_in_scope(
     caller_org: Option<OrgId>,
     scope: Option<TemplateLookupScope>,
 ) -> Result<ResolvedRelease, FindReleaseError> {
-    find_release_with_requirement(name, req_hash, req_tag, caller_org, false, scope).await
+    find_release_in_environment(name, req_hash, req_tag, caller_org, scope, None).await
 }
 
-async fn find_release_with_requirement(
+/// [`find_release_in_scope`] of the release bound to `environment`, a twin
+/// or the release itself, when one is named; see
+/// [`find_bound_release_or_unbound_digest`].
+pub(crate) async fn find_release_in_environment(
     name: &str,
     req_hash: &str,
     req_tag: &str,
     caller_org: Option<OrgId>,
+    scope: Option<TemplateLookupScope>,
+    environment: Option<EnvironmentReference>,
+) -> Result<ResolvedRelease, FindReleaseError> {
+    find_bound_release_or_unbound_digest(environment, req_hash, |environment| {
+        find_release_with_requirement(
+            ReleaseLookup {
+                name,
+                req_hash,
+                req_tag,
+                environment,
+            },
+            caller_org,
+            false,
+            scope,
+        )
+    })
+    .await
+}
+
+/// `lookup` of the release bound to `environment`. When the cluster doesn't
+/// apply the selector (`SelectorIgnored`), as one that predates twins
+/// doesn't, its answer isn't used: the lookup asks again without one, by
+/// digest or tag, and takes that answer only if its release is unbound, so
+/// the pull's partition check decides as it did before twins, or bound to the
+/// environment. One bound elsewhere isn't the environment's, so it's
+/// `NotFound`.
+///
+/// Otherwise it falls back, for a digest
+/// the cluster has no release bound there for, to that digest's unbound
+/// release. The cluster's selector matches an unbound release only for an
+/// environment cached in the legacy partition, but an unbound release's build
+/// can still be bound to another one by its own manifest, as a release
+/// registered before releases recorded their binding is: its holders report
+/// that environment, so a lookup requiring it names it. The fallback's
+/// release is served with no binding, so the pull's partition check decides, as it did before twins: a build that
+/// lands in the environment's partition is pulled there, and any other is
+/// `NotFound`. A release bound to another environment isn't the
+/// environment's, so it stays `NotFound`.
+///
+/// A twin bound to the environment with no storage location falls back the
+/// same way, since such an original may hold the only copy of the build. The
+/// twin stays the answer unless the fallback finds an unbound release that
+/// has a location: a node holding the twin's build still takes it from its
+/// cache, which the pull checks by partition, not by the served release.
+///
+/// `lookup` is a plain closure returning a future rather than an async
+/// closure: the gRPC handler's future must be `Send`, which the compiler
+/// can't yet prove through an async closure's higher-ranked future.
+async fn find_bound_release_or_unbound_digest<F, Fut>(
+    environment: Option<EnvironmentReference>,
+    req_hash: &str,
+    lookup: F,
+) -> Result<ResolvedRelease, FindReleaseError>
+where
+    F: Fn(Option<EnvironmentReference>) -> Fut,
+    Fut: std::future::Future<Output = Result<ResolvedRelease, FindReleaseError>>,
+{
+    let found = lookup(environment).await;
+    let Some(requested) = environment else {
+        return found;
+    };
+    if let Err(FindReleaseError::SelectorIgnored { .. }) = found {
+        let release = lookup(None).await?;
+        return match release.environment {
+            Some(bound) if bound != requested => Err(FindReleaseError::NotFound),
+            _ => Ok(release),
+        };
+    }
+    if req_hash.is_empty() {
+        return found;
+    }
+    match found {
+        Err(FindReleaseError::NotFound) => {}
+        // `twin` is moved into the arm, and the `if` guard only borrows it,
+        // so a location-less twin can still be returned below by value.
+        Ok(twin) if twin.environment.is_some() && twin.storage_uris.is_empty() => {
+            return match lookup(None).await {
+                Ok(original)
+                    if original.environment.is_none() && !original.storage_uris.is_empty() =>
+                {
+                    Ok(original)
+                }
+                _ => Ok(twin),
+            };
+        }
+        found => return found,
+    }
+    let release = lookup(None).await?;
+    if release.environment.is_some() {
+        return Err(FindReleaseError::NotFound);
+    }
+    Ok(release)
+}
+
+/// What a cluster release lookup selects: a release by digest or tag and,
+/// optionally, the one of its hash bound to an environment.
+#[derive(Clone, Copy)]
+struct ReleaseLookup<'a> {
+    name: &'a str,
+    req_hash: &'a str,
+    req_tag: &'a str,
+    environment: Option<EnvironmentReference>,
+}
+
+async fn find_release_with_requirement(
+    lookup: ReleaseLookup<'_>,
+    caller_org: Option<OrgId>,
     generic_only: bool,
     scope: Option<TemplateLookupScope>,
 ) -> Result<ResolvedRelease, FindReleaseError> {
+    let ReleaseLookup {
+        name,
+        req_hash,
+        req_tag,
+        environment,
+        ..
+    } = lookup;
     let mut client = connect_cluster_api_from_env().await.map_err(|error| {
         warn!(error = %error, "cluster api connect failed");
         FindReleaseError::Unavailable
@@ -1072,6 +1720,7 @@ async fn find_release_with_requirement(
     let resp = if !req_hash.is_empty() {
         let hash = req_hash.to_string();
         let mut request = tonic::Request::new(FindTemplateReleaseByHashRequest {
+            environment: environment.map(|environment| environment.to_string()),
             generic_only,
             caller_org_id: caller_org.map(|org| org.to_string()),
             template_name: name.to_string(),
@@ -1103,6 +1752,7 @@ async fn find_release_with_requirement(
     } else {
         let tag = lookup_tag(req_tag);
         let mut request = tonic::Request::new(FindTemplateReleaseRequest {
+            environment: environment.map(|environment| environment.to_string()),
             generic_only,
             caller_org_id: caller_org.map(|org| org.to_string()),
             template_name: name.to_string(),
@@ -1131,16 +1781,21 @@ async fn find_release_with_requirement(
             .map_err(FindReleaseError::Status)?;
     }
     let resp = resp.into_inner();
-    parse_release_response(name, req_hash, caller_org, generic_only, resp)
+    parse_release_response(lookup, caller_org, generic_only, resp)
 }
 
 fn parse_release_response(
-    name: &str,
-    req_hash: &str,
+    lookup: ReleaseLookup<'_>,
     caller_org: Option<OrgId>,
     generic_only: bool,
     resp: pplx_space_node_api_client::proto::FindTemplateReleaseResponse,
 ) -> Result<ResolvedRelease, FindReleaseError> {
+    let ReleaseLookup {
+        name,
+        req_hash,
+        environment: requested_environment,
+        ..
+    } = lookup;
     // Read the enum accessor before destructuring `resp.release` — taking
     // the release out of the struct is a partial move, after which `resp`
     // can no longer be borrowed as a whole.
@@ -1150,6 +1805,7 @@ fn parse_release_response(
         return Err(FindReleaseError::InvalidResponse);
     }
     let visibility = resp.template_visibility();
+    let selector_applied = resp.environment_applied;
     let release = match resp.release {
         Some(r) => r,
         None => {
@@ -1167,6 +1823,57 @@ fn parse_release_response(
     {
         return Err(FindReleaseError::InvalidResponse);
     }
+    // The reported binding, read only where it's trusted. One that doesn't
+    // parse is an invalid response: an environment-less lookup can't tell it
+    // from no binding, and the digest fallback
+    // (`find_bound_release_or_unbound_digest`) takes only an unbound release.
+    // The closure borrows `release` and the borrow ends at its last call.
+    let reported = || {
+        release
+            .environment
+            .as_deref()
+            .map(str::parse::<EnvironmentReference>)
+            .transpose()
+            .map_err(|_| FindReleaseError::InvalidResponse)
+    };
+    let environment = match requested_environment {
+        // A lookup naming an environment can use only a release bound to it.
+        Some(_) if selector_applied => {
+            let environment = reported().map_err(|_| FindReleaseError::InvalidBinding {
+                org_specific: visibility == TemplateVisibility::OrgSpecific,
+            })?;
+            if !serves_requested_environment(requested_environment, environment) {
+                debug!(
+                    template = name,
+                    hash = %release.hash,
+                    requested = ?requested_environment,
+                    served = ?environment,
+                    "cluster served no release bound to the requested environment"
+                );
+                return Err(FindReleaseError::NotFound);
+            }
+            environment
+        }
+        // The cluster ignored the selector, as one that predates twins does,
+        // so nothing in its answer is used, storage locations included: it
+        // may be another environment's release. Prefetch reads this as
+        // unknown, never "nothing is bound there", so it warms nothing and,
+        // unless the answer says the template is org-specific, holds the
+        // lookup's pins for the grace period (`ENVIRONMENT_PIN_GRACE`) before
+        // they age out; an on-demand pull asks again without a selector
+        // (`find_bound_release_or_unbound_digest`).
+        Some(_) => {
+            debug!(
+                template = name,
+                requested = ?requested_environment,
+                "cluster didn't apply the environment selector"
+            );
+            return Err(FindReleaseError::SelectorIgnored {
+                org_specific: visibility == TemplateVisibility::OrgSpecific,
+            });
+        }
+        None => reported()?,
+    };
     let storage_uris: Vec<String> = resp
         .storage_locations
         .into_iter()
@@ -1184,6 +1891,7 @@ fn parse_release_response(
         hash: hash.to_string(),
         storage_uris,
         visibility,
+        environment,
     })
 }
 
@@ -1262,25 +1970,27 @@ fn finish_pull_failures(classified: PullFailure, downstream_status: Option<Statu
 }
 
 async fn do_pull(
-    db: Arc<std::sync::Mutex<rusqlite::Connection>>,
-    name: &str,
-    content_hash: &str,
+    db: crate::db::SharedConnection,
+    pull: ResolvedPull<'_>,
     storage_uris: &[String],
     base_tags: &[String],
     background_worker: Option<
-        &pplx_space_common_jobs::BackgroundWorker<
+        &pplx_space_template_mgr_store::jobs::JobWorker<
             crate::background_jobs::TemplateBackgroundExecutor,
         >,
     >,
     backing_policy: RootfsBackingPolicy,
-) -> Result<(), PullError> {
+) -> Result<PullWrite, PullError> {
+    let ResolvedPull {
+        name, content_hash, ..
+    } = pull;
     // Validate name + hash once — both are URI-independent.
-    pplx_space_common_core::types::TemplateName::parse(name.to_string()).map_err(|err| {
+    pplx_space_template_model::TemplateName::parse(name.to_string()).map_err(|err| {
         warn!(error = %err, name, "invalid template name; volume pull skipped");
         PullError::Failure(PullFailure::InvalidTemplateName)
     })?;
     if content_hash
-        .parse::<pplx_space_common_core::types::ContentHash>()
+        .parse::<pplx_space_content_digest::ContentHash>()
         .is_err()
     {
         warn!(content_hash, "release hash is not a valid ContentHash");
@@ -1298,36 +2008,8 @@ async fn do_pull(
     //
     // The caller's `GetTemplate` handler surfaces this as retryable
     // `Unavailable`. Retrying after eviction completes succeeds: the row is
-    // gone, `resolve_template` misses, and the next pull starts cleanly.
-    let n = name.to_string();
-    let h = content_hash.to_string();
-    let db_for_check = Arc::clone(&db);
-    let is_deleting = tokio::task::spawn_blocking(move || {
-        let conn = db_for_check.lock().map_err(|_| {
-            rusqlite::Error::SqliteFailure(
-                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_IOERR),
-                Some("template DB mutex poisoned".to_string()),
-            )
-        })?;
-        crate::db::is_build_marked_deleting(&conn, &n, &h)
-    })
-    .await
-    .map_err(|err| {
-        warn!(error = %err, "is_build_marked_deleting spawn_blocking panicked");
-        PullError::Failure(PullFailure::LocalDatabaseUnavailable)
-    })?
-    .map_err(|err| {
-        warn!(error = %err, "is_build_marked_deleting failed");
-        PullError::Failure(PullFailure::LocalDatabaseUnavailable)
-    })?;
-    if is_deleting {
-        info!(
-            template = name,
-            content_hash,
-            "refusing pull: build is in state='deleting' (mid-eviction); retry after eviction completes"
-        );
-        return Err(PullError::Failure(PullFailure::EvictionInProgress));
-    }
+    // gone, `resolve_template_build` misses, and the next pull starts cleanly.
+    refuse_pull_during_eviction(&db, name, content_hash).await?;
 
     if storage_uris.is_empty() {
         debug!(
@@ -1338,15 +2020,61 @@ async fn do_pull(
         return Err(PullError::Failure(PullFailure::NoStorageLocations));
     }
 
-    // Iterate every parseable storage_location so replication / failover
-    // entries get a real chance. A failure on URI[0] falls through to URI[1],
-    // except for admission rejection and hash mismatch. HashMismatch is fatal
-    // because it means the cluster metadata disagrees with content-addressed
-    // bytes; trying further URIs would mask that corruption.
+    let cleanup = PullCleanupSlot::default();
+    // `move` copies the references (and `pull`, which is `Copy`) into the
+    // closure, so each attempt's future owns what it borrows rather than
+    // borrowing from the closure, which an `FnMut` can't lend out.
+    let (db, cleanup_slot) = (&db, &cleanup);
+    let result = pull_from_locations(storage_uris, &cleanup, move |parts| {
+        let db = db.clone();
+        async move {
+            try_pull_from(
+                db,
+                pull,
+                &parts,
+                base_tags,
+                background_worker,
+                backing_policy,
+                cleanup_slot,
+            )
+            .await
+        }
+    })
+    .await;
+    // On every exit, including an early one: the owner releases the digest
+    // when this returns, and a retry that takes it must not meet the failed
+    // attempt's dir mid-delete.
+    cleanup.finish().await;
+    result
+}
+
+/// Pull from each parseable storage location in turn, with `attempt`, until
+/// one succeeds or a failure ends the pull.
+///
+/// Iterate every parseable storage_location so replication / failover
+/// entries get a real chance. A failure on URI[0] falls through to URI[1],
+/// except for hash mismatch, a retryable failure, and a cache partition held
+/// by another environment's build. HashMismatch is fatal because it means the
+/// cluster metadata disagrees with content-addressed bytes; trying further
+/// URIs would mask that corruption. The held partition is a local conflict:
+/// every location's copy of the digest lands in the same partition, so a
+/// later location can only fail differently, and would hide the conflict
+/// behind its own failure (a missing manifest's `NotFound`, say).
+async fn pull_from_locations<Attempt>(
+    storage_uris: &[String],
+    cleanup: &PullCleanupSlot,
+    mut attempt: impl FnMut(StorageUri) -> Attempt,
+) -> Result<PullWrite, PullError>
+where
+    Attempt: Future<Output = Result<PullWrite, PullError>>,
+{
     let mut tried_any = false;
     let mut last_failure = PullFailure::NoUsableStorageLocations;
     let mut last_downstream_status = None;
     for uri in storage_uris {
+        // A failed attempt's build dir must be gone before the next one
+        // starts: a pull refuses a build dir that exists when it starts.
+        cleanup.finish().await;
         let parts = match StorageUri::parse(uri) {
             Ok(p) => p,
             Err(err) => {
@@ -1355,22 +2083,15 @@ async fn do_pull(
             }
         };
         tried_any = true;
-        match try_pull_from(
-            Arc::clone(&db),
-            name,
-            content_hash,
-            &parts,
-            base_tags,
-            background_worker,
-            backing_policy,
-        )
-        .await
-        {
-            Ok(()) => return Ok(()),
+        match attempt(parts).await {
+            Ok(written) => return Ok(written),
             Err(PullError::HashMismatch { expected, actual }) => {
                 return Err(PullError::HashMismatch { expected, actual });
             }
             Err(error @ PullError::Retryable(_)) => return Err(error),
+            Err(error @ PullError::Failure(PullFailure::PartitionHeldByAnotherEnvironment)) => {
+                return Err(error);
+            }
             Err(PullError::Failed(status)) => {
                 warn!(
                     uri = %uri,
@@ -1400,19 +2121,423 @@ async fn do_pull(
     Err(finish_pull_failures(last_failure, last_downstream_status))
 }
 
+/// Cache partition of the environment a build is bound to; see
+/// [`crate::service::effective_environment`].
+fn manifest_partition(
+    manifest: &pplx_space_template_manifest::TemplateManifest,
+    metadata: &pplx_space_template_manifest::TemplateMetadata,
+) -> Result<TemplateCachePartition, PullFailure> {
+    let environment = crate::service::effective_environment(manifest, metadata)
+        .map_err(|_| PullFailure::ExecutionMetadataInvalid)?;
+    Ok(pplx_space_execution_catalog::catalog::template_cache_partition(environment))
+}
+
+/// Learn the cache partition of a release by reading its manifest into a
+/// transient sibling dir before any build dir exists. Startup recovery reaps
+/// the sibling if this process dies first. The binding can come from
+/// metadata.json, so both are read; their bytes are returned so the pull
+/// doesn't fetch them again.
+async fn probe_release_partition(
+    client: &VolmgrClient,
+    subject: &SubjectId,
+    parts: &StorageUri,
+    pull: ResolvedPull<'_>,
+    base_tags: &[String],
+) -> Result<ProbedRelease, PullError> {
+    let ResolvedPull {
+        name,
+        content_hash,
+        environment,
+        served_environment,
+    } = pull;
+    let probe_dir = PathBuf::from(format!(
+        "{TEMPLATE_DIR}/{name}/{}",
+        partition_probe_dir_name(content_hash, uuid::Uuid::now_v7())
+    ));
+    let _probe_guard = ProbeDirGuard(probe_dir.clone());
+    if let Err(err) = tokio::fs::create_dir(&probe_dir).await {
+        warn!(error = %err, template = name, content_hash, dir = %probe_dir.display(), "create partition probe dir failed");
+        return Err(PullError::Failure(PullFailure::LocalStorageUnavailable));
+    }
+    if let Err(err) = set_template_cache_permissions(&probe_dir, TEMPLATE_CACHE_DIR_MODE) {
+        warn!(error = %err, template = name, content_hash, dir = %probe_dir.display(), "set partition probe dir permissions failed");
+        return Err(PullError::Failure(PullFailure::LocalStorageUnavailable));
+    }
+    let manifest_path = probe_dir.join("manifest.json");
+    let metadata_path = probe_dir.join("metadata.json");
+    // Await both even when one fails: volume-manager keeps a started job
+    // running after its waiter drops, and one still writing when the probe
+    // guard removes the dir would leave it behind. A job that outlives its
+    // own failed RPC can still do that; startup reaps the probe dir.
+    let (pulled_manifest, pulled_metadata) = tokio::join!(
+        pull_one(
+            client.clone(),
+            subject,
+            build_object_uri(parts, "manifest.json"),
+            manifest_path.display().to_string(),
+            PullOptions::control("manifest"),
+            base_tags,
+        ),
+        pull_one(
+            client.clone(),
+            subject,
+            build_object_uri(parts, "metadata.json"),
+            metadata_path.display().to_string(),
+            PullOptions::control("metadata"),
+            base_tags,
+        ),
+    );
+    for pulled in [pulled_manifest?, pulled_metadata?] {
+        crate::metrics::pull_s3_bytes(base_tags, Some(&parts.region), pulled);
+    }
+    let read = async |path: &Path| {
+        tokio::fs::read(path).await.map_err(|err| {
+            warn!(error = %err, template = name, content_hash, path = %path.display(), "read partition probe file failed");
+            PullError::Failure(PullFailure::LocalStorageUnavailable)
+        })
+    };
+    let manifest_bytes = read(&manifest_path).await?;
+    let mut metadata_bytes = read(&metadata_path).await?;
+    // The partition, the twin check and a partition miss all read the shared
+    // files leniently, so refuse them here as the full pull would, before
+    // any of them can answer for a corrupt release.
+    read_shared_documents(&manifest_bytes, &metadata_bytes).map_err(|failure| {
+        warn!(
+            template = name,
+            content_hash,
+            reason = failure.metric_reason(),
+            "partition probe found unreadable or inconsistent shared files"
+        );
+        PullError::Failure(failure)
+    })?;
+    // A release served bound to an environment whose shared files bind it
+    // elsewhere is that environment's twin: it shares its original's
+    // hash-addressed manifest and `metadata.json`, and carries its own
+    // metadata under `environments/<environment>/metadata.json`. Only then is
+    // that key read, so a release without one is never asked for it: object
+    // storage can answer a missing key with AccessDenied rather than
+    // NotFound. The local manifest takes the twin's binding, which the rest
+    // of the pull and the build's row record; the file digests, and so the
+    // content hash, are untouched.
+    let manifest_bytes = match served_environment {
+        Some(served) if is_twin_of_shared_files(&manifest_bytes, &metadata_bytes, served) => {
+            let twin_metadata_path = probe_dir.join("environment-metadata.json");
+            let pulled = pull_one(
+                client.clone(),
+                subject,
+                build_object_uri(
+                    parts,
+                    &pplx_space_artifact_model::template_environment_metadata_relative_key(served),
+                ),
+                twin_metadata_path.display().to_string(),
+                PullOptions::control("metadata"),
+                base_tags,
+            )
+            .await?;
+            crate::metrics::pull_s3_bytes(base_tags, Some(&parts.region), pulled);
+            let twin_metadata = read(&twin_metadata_path).await?;
+            let bound = bind_manifest_to_metadata(&manifest_bytes, &metadata_bytes, &twin_metadata)
+                .map_err(|failure| {
+                warn!(
+                    template = name,
+                    content_hash,
+                    reason = failure.metric_reason(),
+                    "a twin's metadata doesn't bind an environment that can cold-boot its shared build"
+                );
+                PullError::Failure(failure)
+            })?;
+            metadata_bytes = twin_metadata;
+            bound
+        }
+        _ => manifest_bytes,
+    };
+    let partition = release_partition(&manifest_bytes, &metadata_bytes).map_err(|failure| {
+        warn!(
+            template = name,
+            content_hash,
+            reason = failure.metric_reason(),
+            "partition probe could not read the release binding"
+        );
+        PullError::Failure(failure)
+    })?;
+    // A lookup that named an environment has to land in its partition, or
+    // the build would go where nothing asked for it. A release the cluster
+    // reported bound to the environment that lands elsewhere is inconsistent
+    // metadata; one it reported with no environment just isn't the release
+    // bound there, as when a cluster API that predates twins answers with
+    // the original, so the lookup finds nothing.
+    if let Some(expected) = pull.partition()
+        && partition != expected
+    {
+        warn!(
+            template = name,
+            content_hash,
+            requested = ?environment,
+            served = ?served_environment,
+            cache_partition = %partition,
+            "release metadata binds another environment than the lookup asked for"
+        );
+        return Err(PullError::Failure(if served_environment.is_some() {
+            PullFailure::ExecutionMetadataInvalid
+        } else {
+            PullFailure::ClusterMetadataMissing
+        }));
+    }
+    Ok(ProbedRelease {
+        partition,
+        manifest: manifest_bytes,
+        metadata: metadata_bytes,
+    })
+}
+
+/// A release's shared `manifest.json` and `metadata.json`, read as the
+/// full pull reads them (`service::validate_guest_documents` and
+/// `service::normalize_template_manifest`).
+struct SharedDocuments {
+    manifest: pplx_space_template_manifest::TemplateManifest,
+    metadata: pplx_space_template_manifest::TemplateMetadata,
+    manifest_execution: Option<pplx_space_execution_spec::ExecutionMetadata>,
+    metadata_execution: Option<pplx_space_execution_spec::ExecutionMetadata>,
+}
+
+/// Reads a release's shared files, refusing them as the full pull would: a
+/// manifest that doesn't parse or whose execution fails its schema is
+/// `ManifestMalformed`. Metadata that doesn't parse, whose execution fails
+/// its schema, that disagrees with the manifest on the execution, or that
+/// fails the original's guest-document checks
+/// (`service::validate_guest_documents`, and no metadata guest image) is
+/// `ExecutionMetadataInvalid`, whether or not the manifest is bound. Empty
+/// metadata is no metadata, as the full pull and startup recovery read it.
+/// The partition probe runs it before anything reads the files leniently,
+/// so a corrupt release never answers as a partition miss, and a twin's
+/// rebind runs it before replacing both documents' executions would hide
+/// a fault. The executions are cloned, so the result owns everything and
+/// borrows nothing from the caller's bytes.
+fn read_shared_documents(
+    manifest_bytes: &[u8],
+    metadata_bytes: &[u8],
+) -> Result<SharedDocuments, PullFailure> {
+    use pplx_space_template_manifest::{TemplateManifest, TemplateMetadata};
+    let manifest: TemplateManifest =
+        serde_json::from_slice(manifest_bytes).map_err(|_| PullFailure::ManifestMalformed)?;
+    let metadata: TemplateMetadata = if metadata_bytes.is_empty() {
+        TemplateMetadata::default()
+    } else {
+        serde_json::from_slice(metadata_bytes).map_err(|_| PullFailure::ExecutionMetadataInvalid)?
+    };
+    let manifest_execution = manifest
+        .execution_metadata()
+        .map_err(|_| PullFailure::ManifestMalformed)?
+        .cloned();
+    let metadata_execution = metadata
+        .execution_metadata()
+        .map_err(|_| PullFailure::ExecutionMetadataInvalid)?
+        .cloned();
+    if let (Some(manifest_execution), Some(metadata_execution)) =
+        (&manifest_execution, &metadata_execution)
+        && manifest_execution != metadata_execution
+    {
+        return Err(PullFailure::ExecutionMetadataInvalid);
+    }
+    // The guest contracts, refused exactly as the original's own pull
+    // (`try_pull_from`) refuses them, so a twin's rebind, which replaces both
+    // documents' guest contract, can't hide a difference and materialize a
+    // twin of a release whose own pull fails.
+    crate::service::validate_guest_documents(metadata_bytes, manifest_bytes)
+        .map_err(|_| PullFailure::ExecutionMetadataInvalid)?;
+    if metadata.guest_image.is_some() {
+        return Err(PullFailure::ExecutionMetadataInvalid);
+    }
+    Ok(SharedDocuments {
+        manifest,
+        metadata,
+        manifest_execution,
+        metadata_execution,
+    })
+}
+
+/// Whether a release the cluster served bound to `served` is a twin of the
+/// build whose shared `manifest.json` and `metadata.json` these are: their
+/// binding doesn't land in `served`'s partition. An original bound there, or
+/// an unbound release the initial environment's partition holds, isn't, and
+/// neither are shared files that don't parse: the pull refuses those as
+/// malformed rather than reading an environment key that may not exist.
+fn is_twin_of_shared_files(
+    manifest_bytes: &[u8],
+    metadata_bytes: &[u8],
+    served: EnvironmentReference,
+) -> bool {
+    release_partition(manifest_bytes, metadata_bytes).is_ok_and(|partition| {
+        partition != pplx_space_execution_catalog::catalog::template_cache_partition(Some(served))
+    })
+}
+
+/// A twin's local manifest: the shared manifest's artifacts, with the twin
+/// metadata's execution and guest image. The shared files stay as
+/// published, and the rebind happens only in the build this node writes.
+///
+/// A twin boots its original's rootfs under another environment, so that
+/// environment must take the shared build as a cold-boot source, as a create
+/// selecting it checks: the twin's environment comes from the node catalog,
+/// its definition checks the twin's execution, and then the shared build's
+/// own execution as the source (the manifest's, else the shared metadata's,
+/// else, for an unbound build, the initial environment's for the
+/// architecture the build's row records, as the catalog reads unbound
+/// metadata, which is also what an unbound execution with no boot
+/// components the catalog reads as initial stands for). Unreadable shared
+/// metadata fails closed. A twin metadata with
+/// no binding, one naming an environment the catalog doesn't know or not
+/// matching its definition, or one whose environment can't cold-boot the
+/// shared build is `ExecutionMetadataInvalid`.
+fn bind_manifest_to_metadata(
+    manifest_bytes: &[u8],
+    shared_metadata_bytes: &[u8],
+    twin_metadata_bytes: &[u8],
+) -> Result<Vec<u8>, PullFailure> {
+    use pplx_space_execution_catalog::catalog::CompiledEnvironment;
+    use pplx_space_template_manifest::TemplateMetadata;
+    let SharedDocuments {
+        mut manifest,
+        metadata: shared,
+        manifest_execution,
+        metadata_execution: shared_execution,
+    } = read_shared_documents(manifest_bytes, shared_metadata_bytes)?;
+    let twin: TemplateMetadata = serde_json::from_slice(twin_metadata_bytes)
+        .map_err(|_| PullFailure::ExecutionMetadataInvalid)?;
+    let execution = twin
+        .execution_metadata()
+        .ok()
+        .flatten()
+        .filter(|execution| execution.environment().is_some())
+        .ok_or(PullFailure::ExecutionMetadataInvalid)?
+        .clone();
+    let source = match manifest_execution.or(shared_execution) {
+        Some(execution) => execution,
+        None => {
+            let architecture = crate::service::template_arch(&shared, &manifest)
+                .parse::<pplx_space_cpu_arch::Arch>()
+                .map_err(|_| PullFailure::ExecutionMetadataInvalid)?;
+            CompiledEnvironment::cached_for_architecture(architecture)
+                .map_err(|_| PullFailure::ExecutionMetadataInvalid)?
+                .iter()
+                .find(|entry| entry.is_initial())
+                .ok_or(PullFailure::ExecutionMetadataInvalid)?
+                .definition()
+                .execution_requirements()
+                .map_err(|_| PullFailure::ExecutionMetadataInvalid)?
+        }
+    };
+    let source = cold_boot_source_requirements(source)?;
+    let catalog = CompiledEnvironment::cached_for_architecture(execution.guest().architecture)
+        .map_err(|_| PullFailure::ExecutionMetadataInvalid)?;
+    let inv_err = |_| PullFailure::ExecutionMetadataInvalid;
+    let target = CompiledEnvironment::of_execution(catalog, &execution)
+        .ok_or(PullFailure::ExecutionMetadataInvalid)?;
+    target
+        .definition()
+        .check_execution(&execution)
+        .map_err(inv_err)?;
+    let expected = target.cold_boot_execution(&source).map_err(inv_err)?;
+    let key = |c: &pplx_space_execution_spec::ArtifactComponentMetadata| {
+        (c.kind, c.role.clone(), c.digest, c.format.clone())
+    };
+    let got_k = execution.components().iter().map(key);
+    if !got_k.eq(expected.components().iter().map(key)) {
+        return Err(PullFailure::ExecutionMetadataInvalid);
+    }
+    manifest.set_execution_metadata(execution);
+    manifest.set_guest_image(twin.guest_image);
+    serde_json::to_vec(&manifest).map_err(|_| PullFailure::ManifestMalformed)
+}
+
+/// The execution a twin's environment checks as its cold-boot source. An
+/// unbound one the node catalog reads as the initial environment's, as a
+/// build from a template without execution metadata records (its runtime
+/// and guest, no boot components), stands for that environment's full
+/// requirements, as an absent one does: compared as is, its missing
+/// components would refuse every twin of it.
+fn cold_boot_source_requirements(
+    source: pplx_space_execution_spec::ExecutionMetadata,
+) -> Result<pplx_space_execution_spec::ExecutionMetadata, PullFailure> {
+    use pplx_space_execution_catalog::catalog::CompiledEnvironment;
+    if source.environment().is_some() {
+        return Ok(source);
+    }
+    let catalog = CompiledEnvironment::cached_for_architecture(source.guest().architecture)
+        .map_err(|_| PullFailure::ExecutionMetadataInvalid)?;
+    match CompiledEnvironment::of_execution(catalog, &source) {
+        Some(entry) if entry.is_initial() => entry
+            .definition()
+            .execution_requirements()
+            .map_err(|_| PullFailure::ExecutionMetadataInvalid),
+        _ => Ok(source),
+    }
+}
+
+/// Cache partition of a release from its manifest and metadata bytes. The
+/// pull itself reads metadata leniently, so this does too.
+fn release_partition(
+    manifest_bytes: &[u8],
+    metadata_bytes: &[u8],
+) -> Result<TemplateCachePartition, PullFailure> {
+    let manifest: pplx_space_template_manifest::TemplateManifest =
+        serde_json::from_slice(manifest_bytes).map_err(|_| PullFailure::ManifestMalformed)?;
+    let metadata: pplx_space_template_manifest::TemplateMetadata =
+        serde_json::from_slice(metadata_bytes).unwrap_or_default();
+    manifest_partition(&manifest, &metadata)
+}
+
+/// What [`probe_release_partition`] learned about a release.
+struct ProbedRelease {
+    partition: TemplateCachePartition,
+    manifest: Vec<u8>,
+    metadata: Vec<u8>,
+}
+
+/// A probe dir's name: a transient sibling, never a build dir
+/// (`is_import_staging_dir`). One a crashed process left is reaped before the
+/// socket binds (`clean_transient_dirs_before_serving`), never while a pull
+/// can own it.
+fn partition_probe_dir_name(content_hash: &str, id: uuid::Uuid) -> String {
+    format!("{content_hash}.importing.partition-probe.{id}")
+}
+
+/// Removes a partition probe dir however the probe ends.
+struct ProbeDirGuard(PathBuf);
+
+impl Drop for ProbeDirGuard {
+    fn drop(&mut self) {
+        // `create_dir` can fail before the dir exists, so a missing dir is
+        // the normal case. Any other failure leaves it until startup's
+        // transient sweep reaps it.
+        match std::fs::remove_dir_all(&self.0) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => warn!(
+                dir = %self.0.display(),
+                %error,
+                "could not remove a partition probe dir; startup removes it"
+            ),
+        }
+    }
+}
+
 async fn try_pull_from(
-    db: Arc<std::sync::Mutex<rusqlite::Connection>>,
-    name: &str,
-    content_hash: &str,
+    db: crate::db::SharedConnection,
+    pull: ResolvedPull<'_>,
     parts: &StorageUri,
     base_tags: &[String],
     background_worker: Option<
-        &pplx_space_common_jobs::BackgroundWorker<
+        &pplx_space_template_mgr_store::jobs::JobWorker<
             crate::background_jobs::TemplateBackgroundExecutor,
         >,
     >,
     backing_policy: RootfsBackingPolicy,
-) -> Result<(), PullError> {
+    cleanup: &PullCleanupSlot,
+) -> Result<PullWrite, PullError> {
+    let ResolvedPull {
+        name, content_hash, ..
+    } = pull;
     // Parse the template name into the typed identity that becomes the
     // SubjectId we hand to volume-manager. This is also the *only* boundary
     // parse we need on the local-input side; credmgr-side identity (AWS STS
@@ -1436,10 +2561,8 @@ async fn try_pull_from(
 
     // Write directly into the content-addressed digest dir. No staging dir:
     // vol-mgr's per-file `.partial → rename` gives us per-file atomicity, the
-    // digest dir is named by `content_hash` (so a stale dir from a prior
-    // partial attempt can't be confused for a different build), and the next
-    // GetTemplate's recovery picks up wherever we left off if our caller's
-    // future is dropped.
+    // digest dir is named by `content_hash`, and a pull refuses a dir it
+    // didn't create, so a stale dir from a prior attempt is never adopted.
     let name_dir = format!("{TEMPLATE_DIR}/{name}");
     if let Err(err) = tokio::fs::create_dir_all(&name_dir).await {
         warn!(error = %err, template = name, content_hash, dir = %name_dir, "create name dir failed; falling through");
@@ -1450,54 +2573,6 @@ async fn try_pull_from(
         warn!(error = %err, template = name, content_hash, dir = %name_dir, "set name dir permissions failed; falling through");
         return Err(PullError::Failure(PullFailure::LocalStorageUnavailable));
     }
-    let digest_dir = format!("{TEMPLATE_DIR}/{name}/{content_hash}");
-    let digest_dir_existed = Path::new(&digest_dir).exists();
-    // Arm the cleanup guard before any subvolume create / file write
-    // touches the digest dir. Any error path below — including the
-    // create_subvolume fallback's plain-dir path, vol-mgr connect
-    // failure, manifest parse failure, hash mismatch, and atomic write
-    // failure — drops the guard, which wipes the dir so the next
-    // caller's `digest_dir_existed` adoption can't pick up partial
-    // bytes. Disarmed below right before the final `Ok(())` once the
-    // sqlite upsert has committed.
-    let cleanup_guard = PullCleanupGuard::new(name, content_hash, &digest_dir);
-    if !digest_dir_existed {
-        // Create the digest dir as a btrfs subvolume via node-manager.
-        // The ioctl requires CAP_SYS_ADMIN, so delegate to privileged
-        // node-manager. An unprivileged direct call would return EPERM and
-        // fall back to a plain directory, breaking btrfs-send's subvolume
-        // precondition. Non-btrfs hosts still fall back to plain mkdir.
-        match crate::btrfs_via_nodemgr::create_template_subvolume(name, content_hash).await {
-            Ok(_path) => {
-                tracing::debug!(
-                    template = name,
-                    content_hash,
-                    dir = %digest_dir,
-                    "on-demand pull: digest dir created as btrfs subvolume (via nodemgr)"
-                );
-            }
-            Err(err) => {
-                tracing::info!(
-                    template = name,
-                    content_hash,
-                    dir = %digest_dir,
-                    error = %err,
-                    "on-demand pull: nodemgr btrfs subvolume create failed; falling back to plain directory"
-                );
-                if let Err(err) = tokio::fs::create_dir_all(&digest_dir).await {
-                    warn!(error = %err, template = name, content_hash, dir = %digest_dir, "create digest dir failed; falling through");
-                    return Err(PullError::Failure(PullFailure::LocalStorageUnavailable));
-                }
-            }
-        }
-    }
-    if let Err(err) =
-        set_template_cache_permissions(Path::new(&digest_dir), TEMPLATE_CACHE_DIR_MODE)
-    {
-        warn!(error = %err, template = name, content_hash, dir = %digest_dir, "set digest dir permissions failed; falling through");
-        return Err(PullError::Failure(PullFailure::LocalStorageUnavailable));
-    }
-
     // Connect to volume-manager once; clone the client per parallel pull.
     // Tonic's generated client requires &mut self for each call, so a clone
     // per concurrent call is the cheapest way to fan out three RPCs.
@@ -1514,31 +2589,109 @@ async fn try_pull_from(
             PullError::Failure(PullFailure::VolumeManagerUnavailable)
         })?;
 
+    // The build lands in the partition of the environment the release's
+    // manifest binds; read it before choosing the build dir.
+    let ProbedRelease {
+        partition,
+        manifest: probed_manifest,
+        metadata: probed_metadata,
+    } = probe_release_partition(&client, &subject, parts, pull, base_tags).await?;
+    let digest_dir = pplx_space_artifact_model::template_build_dir(name, content_hash, partition);
+    match probed_partition_action(&db, Path::new(TEMPLATE_DIR), name, content_hash, partition)? {
+        ProbedPartition::Present => {
+            info!(
+                template = name,
+                content_hash,
+                cache_partition = %partition,
+                "the release's build is already in its cache partition; no pull needed"
+            );
+            return Ok(PullWrite::AlreadyPresent);
+        }
+        ProbedPartition::HeldByAnotherEnvironment(bound) => {
+            warn!(
+                template = name,
+                content_hash,
+                cache_partition = %partition,
+                bound_partition = %bound,
+                dir = %digest_dir,
+                "the release's cache partition holds the digest's build bound to another partition; keeping it"
+            );
+            return Err(PullError::Failure(
+                PullFailure::PartitionHeldByAnotherEnvironment,
+            ));
+        }
+        ProbedPartition::Refuse(refusal) => {
+            warn!(
+                template = name,
+                content_hash,
+                cache_partition = %partition,
+                dir = %digest_dir,
+                %refusal,
+                "refusing the pull until template-manager verifies the build dir"
+            );
+            return Err(PullError::Retryable(Status::unavailable(refusal)));
+        }
+        ProbedPartition::Pull => {}
+    }
+    // Arm the cleanup guard before any subvolume create / file write
+    // touches the digest dir. Any error path below — including the
+    // create_subvolume fallback's plain-dir path, manifest parse failure,
+    // hash mismatch, and atomic write failure — drops the guard, which
+    // wipes the dir this pull created so a later pull starts clean.
+    // Disarmed below right before the final `Ok(())` once the sqlite upsert
+    // has committed.
+    let cleanup_guard = PullCleanupGuard::new(name, content_hash, &digest_dir, cleanup);
+    // Create the digest dir as a btrfs subvolume via node-manager.
+    // The ioctl requires CAP_SYS_ADMIN, so delegate to privileged
+    // node-manager. An unprivileged direct call would return EPERM and
+    // fall back to a plain directory, breaking btrfs-send's subvolume
+    // precondition. Non-btrfs hosts still fall back to plain mkdir.
+    match crate::btrfs_via_nodemgr::create_template_subvolume(name, content_hash, partition).await {
+        Ok(_path) => {
+            tracing::debug!(
+                template = name,
+                content_hash,
+                dir = %digest_dir,
+                "on-demand pull: digest dir created as btrfs subvolume (via nodemgr)"
+            );
+        }
+        Err(err) => {
+            tracing::info!(
+                template = name,
+                content_hash,
+                dir = %digest_dir,
+                error = %err,
+                "on-demand pull: nodemgr btrfs subvolume create failed; falling back to plain directory"
+            );
+            if let Err(err) = tokio::fs::create_dir_all(&digest_dir).await {
+                warn!(error = %err, template = name, content_hash, dir = %digest_dir, "create digest dir failed; falling through");
+                return Err(PullError::Failure(PullFailure::LocalStorageUnavailable));
+            }
+        }
+    }
+    if let Err(err) =
+        set_template_cache_permissions(Path::new(&digest_dir), TEMPLATE_CACHE_DIR_MODE)
+    {
+        warn!(error = %err, template = name, content_hash, dir = %digest_dir, "set digest dir permissions failed; falling through");
+        return Err(PullError::Failure(PullFailure::LocalStorageUnavailable));
+    }
+
     let metadata_path = format!("{digest_dir}/metadata.json");
     let manifest_path = format!("{digest_dir}/manifest.json");
 
-    // 1. Pull metadata.json + manifest.json in parallel. These are tiny
-    //    (sub-kB) and unconditional — every build has both, and they're
-    //    not listed in `manifest.files` (the manifest can't list itself).
-    let metadata_fut = pull_one(
-        client.clone(),
-        &subject,
-        build_object_uri(parts, "metadata.json"),
-        metadata_path.clone(),
-        PullOptions::control("metadata"),
-        base_tags,
-    );
-    let manifest_fut = pull_one(
-        client.clone(),
-        &subject,
-        build_object_uri(parts, "manifest.json"),
-        manifest_path.clone(),
-        PullOptions::control("manifest"),
-        base_tags,
-    );
-    let (meta_bytes, man_bytes) = tokio::try_join!(metadata_fut, manifest_fut)?;
-    pplx_space_metrics::template::pull_s3_bytes(base_tags, Some(&parts.region), meta_bytes);
-    pplx_space_metrics::template::pull_s3_bytes(base_tags, Some(&parts.region), man_bytes);
+    // 1. Write metadata.json + manifest.json. These are tiny (sub-kB) and
+    //    unconditional — every build has both, and they're not listed in
+    //    `manifest.files` (the manifest can't list itself). The partition
+    //    probe already fetched both, so the pull reuses its bytes.
+    for (path, bytes) in [
+        (&metadata_path, &probed_metadata),
+        (&manifest_path, &probed_manifest),
+    ] {
+        write_file_atomic(Path::new(path), bytes).await.map_err(|err| {
+            warn!(error = %err, template = name, content_hash, path = %path, "write probed release file failed");
+            PullError::Failure(PullFailure::LocalStorageUnavailable)
+        })?;
+    }
 
     // 2. Read + parse the manifest from disk so the rest of `do_pull`
     //    decides what to pull based on what the manifest actually
@@ -1575,9 +2728,8 @@ async fn try_pull_from(
     // surfaces as `manifest_parse_failed` instead of silently
     // collapsing to an empty `TemplateManifest::default()` (which would
     // then hit the `manifest_empty` branch below, masking the real
-    // failure mode from logs + metrics). Mirrors the recovery path's
-    // parse handling.
-    let parsed_manifest: pplx_space_common_core::types::TemplateManifest =
+    // failure mode from logs + metrics).
+    let parsed_manifest: pplx_space_template_manifest::TemplateManifest =
         match serde_json::from_slice(&manifest_bytes) {
             Ok(m) => m,
             Err(err) => {
@@ -1640,11 +2792,10 @@ async fn try_pull_from(
         "vol-mgr pull plan resolved from manifest"
     );
 
-    // 4. Parallel-pull every entry in the plan. `try_join_all` mirrors
-    //    the previous `try_join!`'s short-circuit semantics: the first
-    //    failure aborts the join and the remaining pulls keep running on
-    //    vol-mgr's side (vol-mgr's `BackgroundWorker` doesn't observe our
-    //    cancellation).
+    // 4. Parallel-pull every entry in the plan, awaiting every one before
+    //    acting on a failure: vol-mgr's `BackgroundWorker` doesn't observe
+    //    a dropped waiter, so a pull still running after the cleanup guard
+    //    removed the dir would write it back without a row.
     let pull_futs: Vec<_> = pull_plan
         .iter()
         .map(|entry| {
@@ -1658,9 +2809,12 @@ async fn try_pull_from(
             )
         })
         .collect();
-    let pull_bytes = futures_util::future::try_join_all(pull_futs).await?;
+    let pull_bytes = futures_util::future::join_all(pull_futs)
+        .await
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()?;
     for bytes in &pull_bytes {
-        pplx_space_metrics::template::pull_s3_bytes(base_tags, Some(&parts.region), *bytes);
+        crate::metrics::pull_s3_bytes(base_tags, Some(&parts.region), *bytes);
     }
     let manifest_wire_bytes: u64 = pull_bytes.iter().sum();
     info!(
@@ -1709,11 +2863,9 @@ async fn try_pull_from(
         );
         // `decompress_rootfs` has already atomically renamed the (verified-
         // hash-wrong) bytes onto rootfs.ext4. Without cleanup, the next
-        // GetTemplate for this `(name, content_hash)` would see all four
-        // artifacts present, treat the dir as an orphaned-but-valid build,
-        // and silently upsert a `state=ready` DB row pointing at
-        // unverified bytes. Wipe the dir so recovery declines and a fresh
-        // pull is forced.
+        // startup recovery would hash the dir, reject it and remove it,
+        // and pulls of this `(name, content_hash)` would be refused until
+        // then. Wipe the dir so the next pull starts clean.
         cleanup_digest_dir_after_hash_mismatch(name, content_hash, Path::new(&digest_dir)).await;
         return Err(PullError::HashMismatch {
             expected: content_hash.to_string(),
@@ -1744,7 +2896,7 @@ async fn try_pull_from(
         PullError::Failure(PullFailure::ExecutionMetadataInvalid)
     })?;
     let manifest_json = serde_json::to_string_pretty(&manifest).unwrap_or_default();
-    // Atomic write: stream to a process-unique sibling tmp file and rename
+    // Atomic write: stream to a uniquely named sibling tmp file and rename
     // onto manifest.json. Two concurrent decompresses produce byte-identical
     // bytes here, and `rename` is atomic, so either writer wins safely.
     if let Err(err) = write_file_atomic(Path::new(&manifest_path), manifest_json.as_bytes()).await {
@@ -1759,7 +2911,7 @@ async fn try_pull_from(
     }
     let build_date = manifest.build_date.clone();
     let runtime = if manifest.runtime.is_empty() {
-        pplx_space_common_core::types::RUNTIME_FIRECRACKER_ALIAS.to_string()
+        pplx_space_execution_spec::RUNTIME_FIRECRACKER_ALIAS.to_string()
     } else {
         manifest.runtime.clone()
     };
@@ -1804,7 +2956,8 @@ async fn try_pull_from(
     // portability. Any other status surfaces as a warn — the
     // template lands as state=ready regardless (the codec is
     // best-effort).
-    match crate::btrfs_via_nodemgr::finalize_template_subvolume(name, content_hash).await {
+    match crate::btrfs_via_nodemgr::finalize_template_subvolume(name, content_hash, partition).await
+    {
         Ok(received_uuid) => tracing::debug!(
             template = name,
             content_hash,
@@ -1837,18 +2990,16 @@ async fn try_pull_from(
             // `FailedPrecondition` from a future attempt resolves as
             // permanent (digest dir is genuinely not a subvolume),
             // anything else stays retriable. Idempotent: dedup_key is
-            // `{name}@{content_hash}`, so concurrent pulls of the
+            // `{name}@{build_dir_name}`, so concurrent pulls of the
             // same build coalesce to one in-flight job. Best-effort
             // submission — if the worker isn't wired (tests) or
             // submit fails, we still commit state='ready' so the Full
             // codec is unblocked.
             if let Some(worker) = background_worker {
-                let payload = crate::background_jobs::StampPayload {
-                    name: name.to_string(),
-                    content_hash: content_hash.to_string(),
-                };
-                let subject = format!("template:{name}@{content_hash}");
+                let payload =
+                    crate::background_jobs::StampPayload::new(name, content_hash, partition);
                 let dedup = payload.dedup_key();
+                let subject = format!("template:{dedup}");
                 match worker.submit_json(
                     crate::background_jobs::STAMP_JOB_KIND,
                     &payload,
@@ -1877,20 +3028,18 @@ async fn try_pull_from(
     // this is the only remaining commit step.
     let n = name.to_string();
     let h = content_hash.to_string();
-    let db_for_mark = Arc::clone(&db);
+    let db_for_mark = db.clone();
     let phase_started = Instant::now();
     let upsert = tokio::task::spawn_blocking(move || {
-        let conn = db.lock().map_err(|_| {
-            rusqlite::Error::SqliteFailure(
-                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_IOERR),
-                Some("template DB mutex poisoned".to_string()),
-            )
-        })?;
+        let conn = db
+            .lock()
+            .map_err(|_| crate::db::Error::io_failure("template DB mutex poisoned".to_string()))?;
         crate::db::upsert_build(
             &conn,
             &crate::db::BuildUpsert {
                 name: &n,
                 content_hash: &h,
+                cache_partition: partition,
                 build_date: &build_date,
                 manifest_json: &manifest_json,
                 runtime: &runtime,
@@ -1914,7 +3063,7 @@ async fn try_pull_from(
             );
             crate::node_state_sync::mark_template_dirty(&db_for_mark, name);
             cleanup_guard.disarm();
-            Ok(())
+            Ok(PullWrite::Written)
         }
         Ok(Err(err)) => {
             record_phase(base_tags, "db_upsert", "error", phase_started);
@@ -1939,295 +3088,11 @@ async fn try_pull_from(
     }
 }
 
-/// Re-register a digest dir whose artifacts are already on disk but whose
-/// DB row is missing — the typical residue of a cancelled GetTemplate whose
-/// caller dropped after the local commit work finished but before the upsert
-/// landed.
-///
-/// All four artifacts (`metadata.json`, `manifest.json`, `rootfs.ext4.zst`,
-/// `rootfs.ext4`) must be present; an absent set falls through to the regular
-/// pull path, which re-uses any already-downloaded files via vol-mgr's
-/// skip-if-present check and decompresses as needed.
-///
-/// We trust the `rootfs.ext4` bytes without re-hashing because of two
-/// invariants:
-///
-/// 1. **Verify-before-rename in [`crate::rootfs_zstd::decompress_rootfs`].**
-///    The decompressor streams into a sibling tmp file and only renames
-///    onto `rootfs.ext4` once it has verified the full digest over the
-///    decoded bytes; the caller (`try_pull_from`) compares that hash against
-///    the resolved release hash and rejects on mismatch. A file at
-///    `rootfs.ext4` therefore reflects bytes that passed verification.
-/// 2. **Content-addressed dir naming.** `digest_dir` ends in `<content_hash>`,
-///    so a stray file from a different build can't end up here under normal
-///    operation — there is no path by which a wrong-hash rootfs lands at
-///    this exact spot.
-///
-/// **If either invariant is ever broken** (e.g. someone removes the verify
-/// step in `decompress_rootfs`, or an operator manually drops a file into a
-/// digest dir), recovery will silently re-register the wrong bytes. The
-/// defense-in-depth fix would be a digest check of `rootfs.ext4` on every
-/// recovery, but that's a multi-second cost on a 1 GB rootfs for a cold
-/// path. We accept the trust on the basis that the invariants are local to
-/// this crate.
-async fn try_recover_from_disk(
-    db: &Arc<Mutex<rusqlite::Connection>>,
-    name: &str,
-    content_hash: &str,
-) -> bool {
-    let digest_dir = format!("{TEMPLATE_DIR}/{name}/{content_hash}");
-    match recover_from_digest_dir(db, name, content_hash, Path::new(&digest_dir)).await {
-        Ok(rootfs_size) => {
-            info!(
-                template = name,
-                content_hash,
-                dir = %digest_dir,
-                rootfs_size,
-                "recovered template build from disk; DB row re-registered"
-            );
-            crate::node_state_sync::mark_template_dirty(db, name);
-            true
-        }
-        Err(reason) => {
-            // Expected outcomes (missing file, parse fail) log inside the
-            // helper; nothing more to say here.
-            tracing::debug!(
-                template = name,
-                content_hash,
-                dir = %digest_dir,
-                reason,
-                "disk recovery did not apply"
-            );
-            false
-        }
-    }
-}
-
-/// Side-effect-isolated core of [`try_recover_from_disk`]: reads the digest
-/// dir, normalizes the manifest, atomically rewrites it, and upserts the DB
-/// row. Returns the rootfs size on success (for logging by the wrapper), or
-/// a short reason string when the digest dir doesn't qualify for recovery.
-///
-/// Split out from `try_recover_from_disk` so tests can drive it with a
-/// `tempfile::tempdir()` and an `Connection::open_in_memory()` DB —
-/// proving the "if files are on disk but DB row is missing, the next
-/// caller commits the DB row" half of the cancellation-safety contract.
-/// External side effects (the `mark_template_dirty` enqueue) stay in the
-/// wrapper so this function is fully self-contained.
-async fn recover_from_digest_dir(
-    db: &Arc<Mutex<rusqlite::Connection>>,
-    name: &str,
-    content_hash: &str,
-    digest_dir: &Path,
-) -> Result<u64, &'static str> {
-    let metadata_path = digest_dir.join("metadata.json");
-    let manifest_path = digest_dir.join("manifest.json");
-
-    // Read metadata + manifest first; recovery is manifest-driven, so we
-    // can't decide what other files to check for until we know what the
-    // manifest declares.
-    let metadata_bytes = tokio::fs::read(&metadata_path)
-        .await
-        .map_err(|_| "metadata_missing")?;
-    let manifest_bytes = tokio::fs::read(&manifest_path)
-        .await
-        .map_err(|_| "manifest_missing")?;
-
-    let manifest: pplx_space_common_core::types::TemplateManifest =
-        match serde_json::from_slice(&manifest_bytes) {
-            Ok(v) => v,
-            Err(err) => {
-                warn!(
-                    error = %err,
-                    template = name,
-                    content_hash,
-                    path = %manifest_path.display(),
-                    "manifest parse failed during recovery; falling through to fresh pull"
-                );
-                return Err("manifest_parse_failed");
-            }
-        };
-    // Same path-injection defense as the pull path. The on-disk
-    // manifest is whatever the last writer left (potentially the raw
-    // S3 object from an interrupted pull), so we cannot assume it's
-    // already been validated.
-    if let Err(err) = manifest.validate_filenames() {
-        warn!(
-            template = name,
-            content_hash,
-            error = %err,
-            "manifest filename validation rejected the on-disk manifest during recovery"
-        );
-        return Err("manifest_unsafe_filename");
-    }
-
-    // The bootable artifact is always required (it's what the VM boots
-    // off, regardless of what the manifest's `files` map happens to
-    // contain). Fall back to the canonical `rootfs.ext4` filename when
-    // the manifest doesn't declare a bootable artifact — common for
-    // the raw, pre-normalized manifests vol-mgr writes mid-pull.
-    let rootfs_filename = if manifest.bootable_artifact.is_empty() {
-        TEMPLATE_ROOTFS_FILE
-    } else {
-        manifest.bootable_artifact.as_str()
-    };
-    let rootfs_path = digest_dir.join(rootfs_filename);
-    let rootfs_meta = tokio::fs::metadata(&rootfs_path)
-        .await
-        .map_err(|_| "rootfs_missing")?;
-    if !rootfs_meta.is_file() {
-        return Err("rootfs_not_a_file");
-    }
-
-    // Every other file the manifest declares must also be on disk. Vol-
-    // mgr's per-file atomic rename means a present file is whole, so
-    // existence is a sufficient liveness check.
-    //
-    // Manifest-driven: a legacy template that only lists `rootfs.ext4`
-    // recovers without a `.zst` on disk; a new-format template that
-    // lists both still requires both. Skips the bootable artifact since
-    // it's already validated above.
-    for key in manifest.files.keys() {
-        if key == rootfs_filename {
-            continue;
-        }
-        let path = digest_dir.join(key);
-        let meta = tokio::fs::metadata(&path).await.map_err(|_| {
-            // `&'static str` reason; concrete missing key goes to the
-            // tracing event in the wrapper, not the return value.
-            "manifest_file_missing"
-        })?;
-        if !meta.is_file() {
-            return Err("manifest_file_not_a_file");
-        }
-    }
-    let metadata: pplx_space_common_core::types::TemplateMetadata =
-        match serde_json::from_slice(&metadata_bytes) {
-            Ok(v) => v,
-            Err(err) => {
-                warn!(
-                    error = %err,
-                    template = name,
-                    content_hash,
-                    path = %metadata_path.display(),
-                    "metadata parse failed during recovery; falling through to fresh pull"
-                );
-                return Err("metadata_parse_failed");
-            }
-        };
-    let rootfs_size = rootfs_meta.len();
-
-    // Re-normalize the manifest before commit: the on-disk manifest may be
-    // the raw object vol-mgr wrote, not yet patched by
-    // `normalize_template_manifest`, if a previous attempt was cancelled
-    // between rootfs.ext4 rename and the atomic manifest re-write. Without
-    // this, recovery would store an unnormalized manifest with `state=ready`
-    // and downstream readers would see a missing `content_hash`,
-    // `bootable_artifact`, and `files` entries.
-    //
-    // We pass `None` for the compressed_rootfs entry: we don't have
-    // decompress stats here and re-hashing the .zst on every cold recovery
-    // would dominate the cost. Downstream tolerates the missing files entry
-    // for rootfs.ext4.zst on recovered builds.
-    let normalized = crate::service::normalize_template_manifest(
-        manifest,
-        name,
-        content_hash,
-        &metadata,
-        rootfs_size,
-        None,
-    )
-    .map_err(|error| {
-        warn!(
-            template = name,
-            content_hash,
-            %error,
-            "recovered template execution metadata validation failed"
-        );
-        "execution_metadata_invalid"
-    })?;
-    let manifest_json = serde_json::to_string_pretty(&normalized).unwrap_or_default();
-
-    // Rewrite the on-disk manifest atomically so subsequent recoveries (or
-    // any other reader of the digest dir) see the normalized form too.
-    // Failure here is non-fatal — we still have the in-memory normalized
-    // copy for the DB upsert.
-    if let Err(err) = write_file_atomic(&manifest_path, manifest_json.as_bytes()).await {
-        warn!(
-            error = %err,
-            template = name,
-            content_hash,
-            path = %manifest_path.display(),
-            "atomic rewrite of recovered manifest failed; proceeding with DB upsert anyway"
-        );
-    }
-
-    let build_date = normalized.build_date.clone();
-    let runtime = if normalized.runtime.is_empty() {
-        pplx_space_common_core::types::RUNTIME_FIRECRACKER_ALIAS.to_string()
-    } else {
-        normalized.runtime.clone()
-    };
-    let arch = arch_from(&metadata, &normalized);
-
-    let n = name.to_string();
-    let h = content_hash.to_string();
-    let db_for_upsert = Arc::clone(db);
-    let upsert = tokio::task::spawn_blocking(move || {
-        let conn = db_for_upsert.lock().map_err(|_| {
-            rusqlite::Error::SqliteFailure(
-                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_IOERR),
-                Some("template DB mutex poisoned".to_string()),
-            )
-        })?;
-        crate::db::upsert_build(
-            &conn,
-            &crate::db::BuildUpsert {
-                name: &n,
-                content_hash: &h,
-                build_date: &build_date,
-                manifest_json: &manifest_json,
-                runtime: &runtime,
-                arch: &arch,
-                artifact_size_bytes: rootfs_size,
-                state: "ready",
-            },
-        )
-    })
-    .await;
-
-    match upsert {
-        Ok(Ok(())) => Ok(rootfs_size),
-        Ok(Err(err)) => {
-            warn!(
-                error = %err,
-                template = name,
-                content_hash,
-                "DB upsert_build failed during recovery; falling through to fresh pull"
-            );
-            Err("db_upsert_failed")
-        }
-        Err(err) => {
-            warn!(
-                error = %err,
-                template = name,
-                content_hash,
-                "spawn_blocking for DB upsert_build panicked during recovery"
-            );
-            Err("db_upsert_panicked")
-        }
-    }
-}
-
 /// Local sync fallback for the privileged delete RPC. Production
 /// callers go through nodemgr's `BtrfsDeleteTemplateSubvolume`
 /// because tmplmgr no longer has `CAP_SYS_ADMIN` to delete RO
 /// subvolumes locally. This helper is the fallback used when the RPC
-/// errors transiently: on a plain-dir digest it wipes the artifact
-/// files, which is enough to disarm recovery
-/// (`recover_from_digest_dir` requires the manifest-declared files to
-/// be present, so removing `rootfs.ext4` alone is enough) even when
-/// the empty subvolume root persists.
+/// errors transiently: on a plain-dir digest it wipes the dir.
 ///
 /// Subvolume-aware order:
 ///  1. If RO (a prior install ran far enough to flip it), clear the
@@ -2240,20 +3105,20 @@ pub(crate) fn cleanup_digest_dir_sync(digest_dir: &Path) -> std::io::Result<()> 
     if !digest_dir.exists() {
         return Ok(());
     }
-    if pplx_space_common_core::host::btrfs::is_subvolume(digest_dir) {
+    if pplx_space_btrfs::is_subvolume(digest_dir) {
         // The RO clear is what makes both delete attempts below
         // possible on an installed (read-only) build; a refusal here
         // means the `remove_dir_all` fallthrough will EROFS, so record
         // it — otherwise that EROFS is indistinguishable from the
         // pre-subvolume-aware bug this path fixed.
-        if let Err(err) = pplx_space_common_core::host::btrfs::set_readonly(digest_dir, false) {
+        if let Err(err) = pplx_space_btrfs::set_readonly(digest_dir, false) {
             warn!(
                 dir = %digest_dir.display(),
                 %err,
                 "clearing subvolume read-only flag failed ahead of local delete"
             );
         }
-        if pplx_space_common_core::host::btrfs::delete_subvolume_if_present(digest_dir).is_ok() {
+        if pplx_space_btrfs::delete_subvolume_if_present(digest_dir).is_ok() {
             return Ok(());
         }
     }
@@ -2271,35 +3136,60 @@ async fn cleanup_digest_dir_local_fallback(digest_dir: PathBuf) -> std::io::Resu
 }
 
 async fn cleanup_digest_dir_after_hash_mismatch(name: &str, content_hash: &str, digest_dir: &Path) {
-    match crate::btrfs_via_nodemgr::delete_template_subvolume(name, content_hash).await {
+    remove_build_dir(name, content_hash, digest_dir, "hash_mismatch").await;
+}
+
+/// Cache partition of a build dir, read from its name.
+fn digest_dir_partition(digest_dir: &Path) -> Option<TemplateCachePartition> {
+    let name = digest_dir.file_name()?.to_str()?;
+    TemplateCachePartition::parse_build_dir_name(name).map(|(_, partition)| partition)
+}
+
+/// Delete a build dir through node-manager. The partition comes from the dir
+/// name so callers can't send the delete to a sibling partition's build.
+async fn delete_digest_dir_via_nodemgr(
+    name: &str,
+    content_hash: &str,
+    digest_dir: &Path,
+) -> Result<(), String> {
+    let partition = digest_dir_partition(digest_dir)
+        .ok_or_else(|| format!("{} is not a build dir", digest_dir.display()))?;
+    crate::btrfs_via_nodemgr::delete_template_subvolume(name, content_hash, partition)
+        .await
+        .map_err(|err| err.to_string())
+}
+
+/// Remove a build dir this pull created: through node-manager, the
+/// privileged delete path, falling back to a local delete when the RPC
+/// fails. Even when the subvolume delete EPERMs (production tmplmgr is
+/// non-root), the local recursive removal still wipes the dir's contents.
+/// A subvolume root it can't remove stays without a row, and pulls refuse
+/// it until the GC tick's rowless check removes it.
+async fn remove_build_dir(name: &str, content_hash: &str, dir: &Path, reason: &'static str) {
+    match delete_digest_dir_via_nodemgr(name, content_hash, dir).await {
         Ok(()) => {
-            info!(
-                dir = %digest_dir.display(),
-                reason = "hash_mismatch",
-                "removed digest dir to prevent recovery from adopting bad bytes (via nodemgr)"
-            );
+            info!(dir = %dir.display(), reason, "removed digest dir (via nodemgr)");
             return;
         }
         Err(err) => warn!(
             error = %err,
-            dir = %digest_dir.display(),
-            "nodemgr delete_template_subvolume failed after hash mismatch; trying local fallback"
+            dir = %dir.display(),
+            reason,
+            "nodemgr delete_template_subvolume failed; trying local fallback"
         ),
     }
-    // Local fallback: even if the privileged subvolume-delete path
-    // EPERMs (production tmplmgr is non-root), the recursive
-    // file-removal still wipes the artifact files so the next call's
-    // recovery cannot mistake unverified bytes for a ready build.
-    if let Err(err) = cleanup_digest_dir_local_fallback(digest_dir.to_path_buf()).await {
+    if let Err(err) = cleanup_digest_dir_local_fallback(dir.to_path_buf()).await {
         warn!(
             error = %err,
-            dir = %digest_dir.display(),
-            "local fallback cleanup also failed after hash mismatch; recovery may adopt bad bytes on the next call"
+            dir = %dir.display(),
+            reason,
+            "local fallback cleanup also failed; \
+             pulls of the build are refused until the GC tick's rowless check verifies the dir"
         );
     } else {
         info!(
-            dir = %digest_dir.display(),
-            reason = "hash_mismatch",
+            dir = %dir.display(),
+            reason,
             "removed digest dir via local fallback after nodemgr RPC failed"
         );
     }
@@ -2312,29 +3202,73 @@ async fn cleanup_digest_dir_after_hash_mismatch(name: &str, content_hash: &str, 
 /// connect, metadata + manifest fetch, hash verify, manifest rewrite,
 /// permission normalization, …, sqlite upsert. Without a guard, any
 /// `return Err` between subvolume create and the final upsert leaks an
-/// empty subvolume that the next retry adopts via `digest_dir_existed`,
-/// permanently blocking a clean install of that `(name, content_hash)`.
+/// empty subvolume, which later pulls refuse as a dir without a row until
+/// the GC tick's rowless check removes it, blocking a clean install of that
+/// `(name, content_hash)` meanwhile.
 ///
 /// The guard is armed at digest-dir creation and explicitly
 /// [`Self::disarm`]ed right before `pull_inner` returns `Ok(())`. On any
 /// other exit path, Drop spawns an async `BtrfsDeleteTemplateSubvolume`
-/// RPC against node-manager — fire-and-forget on the calling tokio
-/// runtime. Drop itself is sync (Rust requirement) so it can't await;
-/// the spawn means the cleanup runs eventually unless the runtime is
-/// already shutting down, in which case the next pull's recovery
-/// catches up via `cleanup_digest_dir_after_hash_mismatch`.
+/// RPC against node-manager on the calling tokio runtime and leaves its
+/// handle in the attempt's [`PullCleanupSlot`], which `do_pull` waits on.
+/// Drop itself is sync (Rust requirement) so it can't await. If the
+/// runtime is already shutting down, the GC tick's rowless check, or the
+/// next startup's recovery, rejects the incomplete dir and removes it.
 struct PullCleanupGuard {
     name: String,
     content_hash: String,
     digest_dir: Option<PathBuf>,
+    slot: PullCleanupSlot,
+    remove: PullDirRemoval,
+}
+
+/// Removes a failed pull's build dir, given its template, hash and path.
+type PullDirRemoval =
+    fn(String, String, PathBuf) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
+
+/// How a failed pull removes the build dir it created; see
+/// [`remove_build_dir`].
+fn remove_failed_pull_dir(
+    name: String,
+    content_hash: String,
+    dir: PathBuf,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+    Box::pin(async move { remove_build_dir(&name, &content_hash, &dir, "pull_failed").await })
+}
+
+/// Where a [`PullCleanupGuard`] leaves the cleanup it spawns, so the next
+/// storage location's attempt can wait for the dir to go first.
+#[derive(Clone, Default)]
+struct PullCleanupSlot(Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>);
+
+impl PullCleanupSlot {
+    /// Wait for the cleanup a failed attempt spawned, if any.
+    async fn finish(&self) {
+        let pending = lock_or_recover(&self.0, "pull cleanup slot").take();
+        if let Some(pending) = pending
+            && let Err(error) = pending.await
+        {
+            // The cleanup's own failures are logged where they happen; a
+            // panicked task reports nothing else, and its rowless dir keeps
+            // refusing pulls until the GC tick verifies it.
+            warn!(%error, "pull cleanup task failed");
+        }
+    }
 }
 
 impl PullCleanupGuard {
-    fn new(name: &str, content_hash: &str, digest_dir: impl Into<PathBuf>) -> Self {
+    fn new(
+        name: &str,
+        content_hash: &str,
+        digest_dir: impl Into<PathBuf>,
+        slot: &PullCleanupSlot,
+    ) -> Self {
         Self {
             name: name.to_string(),
             content_hash: content_hash.to_string(),
             digest_dir: Some(digest_dir.into()),
+            slot: slot.clone(),
+            remove: remove_failed_pull_dir,
         }
     }
 
@@ -2353,74 +3287,107 @@ impl Drop for PullCleanupGuard {
         let content_hash = std::mem::take(&mut self.content_hash);
 
         // Cleanup goes through node-manager (the privileged delete
-        // path). Drop must be sync, so we spawn a fire-and-forget
-        // task on the current tokio runtime. If no runtime is
-        // available (Drop fired outside an async context — shouldn't
-        // happen during pull_inner, but be defensive), the next
-        // pull's hash-mismatch / recovery cleanup catches up.
+        // path). Drop must be sync, so we spawn a task on the current
+        // tokio runtime and leave its handle in the slot. If no runtime
+        // is available (Drop fired outside an async context — shouldn't
+        // happen during pull_inner, but be defensive), the GC tick's
+        // rowless check catches up.
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
             warn!(
                 dir = %dir.display(),
                 template = %name,
                 content_hash = %content_hash,
                 "PullCleanupGuard fired outside a tokio runtime; partial \
-                 digest dir may remain until the next recovery pass picks it up"
+                 digest dir may remain until the GC tick's rowless check removes it"
             );
             return;
         };
-        handle.spawn(async move {
-            match crate::btrfs_via_nodemgr::delete_template_subvolume(&name, &content_hash).await {
-                Ok(()) => {
-                    info!(
-                        dir = %dir.display(),
-                        reason = "pull_failed",
-                        "removed digest dir on pull failure (via nodemgr)"
-                    );
-                    return;
-                }
-                Err(err) => warn!(
-                    error = %err,
-                    dir = %dir.display(),
-                    "nodemgr delete_template_subvolume failed on pull failure; trying local fallback"
-                ),
-            }
-            // Same fallback as `cleanup_digest_dir_after_hash_mismatch`:
-            // wipe the artifact files locally so the next pull's
-            // recovery doesn't adopt partial bytes when the nodemgr
-            // RPC is transiently unavailable.
-            if let Err(err) = cleanup_digest_dir_local_fallback(dir.clone()).await {
-                warn!(
-                    error = %err,
-                    dir = %dir.display(),
-                    "local fallback cleanup also failed on pull failure; \
-                     recovery may adopt partial bytes on the next call"
-                );
-            } else {
-                info!(
-                    dir = %dir.display(),
-                    reason = "pull_failed",
-                    "removed digest dir via local fallback after nodemgr RPC failed"
-                );
-            }
-        });
+        let cleanup = handle.spawn((self.remove)(name, content_hash, dir));
+        *lock_or_recover(&self.slot.0, "pull cleanup slot") = Some(cleanup);
     }
 }
 
-/// Stream `contents` to a process-unique sibling tmp file and atomically
+/// Stream `contents` to a uniquely named sibling tmp file and atomically
 /// rename onto `path`. Two concurrent writers — possible when a cancelled
 /// future's `spawn_blocking` is still running and a fresh caller arrives —
 /// write to distinct tmp files; whichever rename lands last defines the
 /// final bytes. Used for the normalized `manifest.json` write, where both
 /// writers produce identical content so either is correct.
 async fn write_file_atomic(path: &Path, contents: &[u8]) -> std::io::Result<()> {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let pid = std::process::id();
-    let file_name = path.file_name().and_then(|s| s.to_str()).unwrap_or("write");
-    let tmp = path.with_file_name(format!("{file_name}.{pid}-{n}.tmp"));
-    tokio::fs::write(&tmp, contents).await?;
-    tokio::fs::rename(&tmp, path).await
+    let (Some(parent), Some(file_name)) = (path.parent(), path.file_name()) else {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    };
+    let parent = parent.to_path_buf();
+    let file_name = file_name.to_os_string();
+    let contents = contents.to_vec();
+    tokio::task::spawn_blocking(move || {
+        let prefix = format!("{}.", file_name.to_string_lossy());
+        replace_file_unsynced(
+            &parent,
+            &file_name,
+            pplx_space_atomic_file::WriteOptions::unique(&prefix, ".tmp"),
+            &contents,
+        )
+        .map_err(ReplaceFileError::into_io)
+    })
+    .await
+    .map_err(|_| std::io::Error::other("background task failed"))?
+}
+
+/// The step of [`replace_file_unsynced`] that failed.
+#[derive(Debug)]
+pub(crate) enum ReplaceFileError {
+    /// A name was refused, or opening the parent, creating the temporary file
+    /// or writing it failed; the destination is unchanged.
+    Write(io::Error),
+    /// Renaming the temporary file over the destination; the destination is
+    /// unchanged.
+    Rename(io::Error),
+}
+
+impl ReplaceFileError {
+    pub(crate) fn into_io(self) -> io::Error {
+        match self {
+            Self::Write(error) | Self::Rename(error) => error,
+        }
+    }
+}
+
+/// Replaces `name` in `parent` (`.` when empty) with `contents`, staged in a
+/// temporary file named by `temporary` and created with mode `0o666` less the
+/// umask. Nothing is synced. A failed write or rename removes the temporary
+/// file, best effort.
+pub(crate) fn replace_file_unsynced(
+    parent: &Path,
+    name: &std::ffi::OsStr,
+    temporary: pplx_space_atomic_file::WriteOptions<'_>,
+    contents: &[u8],
+) -> Result<(), ReplaceFileError> {
+    use pplx_space_atomic_file::AtomicWriteError as Failed;
+    use std::io::Write as _;
+    let parent = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
+    let directory = std::fs::File::open(parent).map_err(ReplaceFileError::Write)?;
+    pplx_space_atomic_file::write_at_with(
+        &directory,
+        name,
+        temporary.mode(0o666),
+        pplx_space_atomic_file::Durability::Ephemeral,
+        |mut file| file.write_all(contents),
+    )
+    .map(drop)
+    .map_err(|failure| match failure {
+        Failed::InvalidTemporaryName | Failed::InvalidName => ReplaceFileError::Write(
+            io::Error::new(io::ErrorKind::InvalidInput, failure.to_string()),
+        ),
+        Failed::CreateTemporary(errno) => ReplaceFileError::Write(io::Error::from(errno)),
+        Failed::Write(error) | Failed::SyncFile(error) => ReplaceFileError::Write(error),
+        Failed::Rename(errno) => ReplaceFileError::Rename(io::Error::from(errno)),
+        Failed::SyncDirectory(error) => ReplaceFileError::Rename(error),
+    })
 }
 
 /// Percent-encode the characters that would break our query parser if they
@@ -2627,7 +3594,7 @@ async fn pull_one(
 /// sibling) also come through unchanged; we decompress to produce the
 /// uncompressed file regardless.
 fn build_manifest_pull_plan(
-    manifest: &pplx_space_common_core::types::TemplateManifest,
+    manifest: &pplx_space_template_manifest::TemplateManifest,
     storage: &StorageUri,
     digest_dir: &str,
 ) -> Vec<ManifestPullEntry> {
@@ -2715,7 +3682,7 @@ struct DecompressTarget {
 }
 
 fn build_decompress_targets(
-    manifest: &pplx_space_common_core::types::TemplateManifest,
+    manifest: &pplx_space_template_manifest::TemplateManifest,
     digest_dir: &str,
 ) -> Vec<DecompressTarget> {
     let mut targets = Vec::new();
@@ -2774,7 +3741,7 @@ fn check_manifest_digests_for_target(
 
 #[tracing::instrument(skip_all, err)]
 async fn materialize_rootfs(
-    manifest: &pplx_space_common_core::types::TemplateManifest,
+    manifest: &pplx_space_template_manifest::TemplateManifest,
     digest_dir: &str,
     rootfs_filename: &str,
     base_tags: &[String],
@@ -2875,8 +3842,7 @@ async fn materialize_rootfs(
                 actual,
             })) => {
                 // The decoder left nothing at the output path; wipe the
-                // rest of the digest dir so recovery cannot adopt the
-                // other pulled artifacts around the missing rootfs.
+                // rest of the digest dir so the next pull starts clean.
                 let phase = decompress_phase(target, rootfs_filename);
                 record_phase(base_tags, phase, "expanded_digest_mismatch", phase_started);
                 warn!(
@@ -2960,7 +3926,7 @@ async fn materialize_rootfs(
     // for the bootable rootfs, so the pull plan downloaded the rootfs
     // directly. Stream-hash it using the release identity.
     let algorithm = content_hash
-        .parse::<pplx_space_common_core::types::Digest>()
+        .parse::<pplx_space_content_digest::Digest>()
         .map_err(|error| PullError::Failed(tonic::Status::invalid_argument(error.to_string())))?
         .algorithm();
     let hash_source = rootfs_path.to_string();
@@ -3031,8 +3997,101 @@ fn decompress_phase(target: &DecompressTarget, rootfs_filename: &str) -> &'stati
     }
 }
 
+/// Whether the node holds a ready build of the digest bound to
+/// `partition` ([`crate::db::find_ready_build_bound_to`]). A DB error reads
+/// as absent, so the pull goes ahead, as [`local_build_exists`] does.
+pub(crate) fn local_build_bound_to_exists(
+    db: &crate::db::SharedConnection,
+    name: &str,
+    content_hash: &str,
+    partition: TemplateCachePartition,
+) -> bool {
+    let Ok(conn) = db.lock() else {
+        return false;
+    };
+    crate::db::find_ready_build_bound_to(&conn, name, content_hash, partition)
+        .is_ok_and(|build| build.is_some())
+}
+
+/// What a pull that found no error left on the node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PullWrite {
+    /// It wrote the release's build and its row.
+    Written,
+    /// The release's partition already held the build
+    /// ([`ProbedPartition::Present`]), so it wrote nothing.
+    AlreadyPresent,
+}
+
+/// What a pull does once it has probed the partition its release lands in.
+#[derive(Debug, PartialEq, Eq)]
+enum ProbedPartition {
+    /// The partition has a row of the digest bound to it: the release's
+    /// build is on the node already. A pull that required another partition
+    /// gets here past the owner's fast path; the caller's own lookup then
+    /// decides.
+    Present,
+    /// The partition has a row of the digest bound to the carried partition
+    /// instead. Only the legacy partition holds one: startup recovery adopts
+    /// a pre-partition build bound to another environment in place. (A row
+    /// of another partition whose stored metadata doesn't parse reads as
+    /// unbound, so it lands here bound to the legacy partition.) Its dir
+    /// is the one the release would land in, so the release's build can't be
+    /// written there, and the row isn't the release's build either, as a
+    /// lookup of the release's partition skips it. The pull fails rather
+    /// than report a hit that lookup can't find, and keeps the adopted build.
+    HeldByAnotherEnvironment(TemplateCachePartition),
+    /// The partition has the digest's build dir but no row
+    /// ([`probed_partition_refusal`]); the pull refuses retryably.
+    Refuse(String),
+    /// Nothing of the digest is in the partition; the pull writes it.
+    Pull,
+}
+
+/// [`ProbedPartition`] for the release of `content_hash` landing in
+/// `partition` under `template_root`. A pull never writes into, or deletes,
+/// a build dir it didn't create, and dirs of other partitions are left alone.
+/// The row read is one indexed query under the lock, as in
+/// [`local_build_exists`].
+fn probed_partition_action(
+    db: &crate::db::SharedConnection,
+    template_root: &Path,
+    name: &str,
+    content_hash: &str,
+    partition: TemplateCachePartition,
+) -> Result<ProbedPartition, PullError> {
+    let row = db
+        .lock()
+        .map_err(|_| "template DB mutex poisoned".to_string())
+        .and_then(|conn| {
+            crate::db::get_build(&conn, name, content_hash, partition)
+                .map_err(|error| error.to_string())
+        })
+        .map_err(|error| {
+            warn!(template = name, content_hash, %error, "checking the release's partition failed");
+            PullError::Failure(PullFailure::LocalDatabaseUnavailable)
+        })?;
+    if let Some(row) = row {
+        // A row counts as the release's build only when it's bound to the
+        // partition, as the caller's lookup reads it.
+        let bound = row.bound_partition();
+        return Ok(if bound == partition {
+            ProbedPartition::Present
+        } else {
+            ProbedPartition::HeldByAnotherEnvironment(bound)
+        });
+    }
+    Ok(
+        match probed_partition_refusal(template_root, name, content_hash, partition) {
+            Some(refusal) => ProbedPartition::Refuse(refusal),
+            None => ProbedPartition::Pull,
+        },
+    )
+}
+
+/// Whether a build row exists for the digest in any cache partition.
 pub(crate) fn local_build_exists(
-    db: &Arc<std::sync::Mutex<rusqlite::Connection>>,
+    db: &crate::db::SharedConnection,
     name: &str,
     content_hash: &str,
 ) -> bool {
@@ -3043,7 +4102,7 @@ pub(crate) fn local_build_exists(
         );
         return false;
     };
-    matches!(crate::db::get_build(&conn, name, content_hash), Ok(Some(_)))
+    crate::db::build_exists(&conn, name, content_hash).unwrap_or(false)
 }
 
 /// Resolution outcome for a single `(template_name, tag)` lookup used
@@ -3057,9 +4116,21 @@ pub(crate) enum TagResolveOutcome {
         /// the release. The prefetch loop only warms `Generic`
         /// templates; see the visibility gate in `prefetch::tick`.
         visibility: TemplateVisibility,
+        /// The environment the cluster reports the release bound to;
+        /// `None` for an unbound release.
+        environment: Option<EnvironmentReference>,
     },
     Unresolved,
     Error,
+    /// The cluster didn't apply the environment selector: what's bound to
+    /// the environment is unknown. `org_specific` keeps the answer's
+    /// visibility verdict, which doesn't depend on the selector.
+    SelectorIgnored {
+        org_specific: bool,
+    },
+    /// The answer's release can't be used, as its binding doesn't parse,
+    /// but its visibility verdict says the template is org-specific.
+    InvalidOrgSpecific,
 }
 
 /// Resolve `(template_name, tag) → artifact_digest` via
@@ -3074,15 +4145,51 @@ pub(crate) enum TagResolveOutcome {
 /// double-counting under both `template.pull.find_release_ms` and the
 /// prefetch metric would muddy on-demand find-release latency.
 pub(crate) async fn resolve_tag(template_name: &str, tag: &str) -> TagResolveOutcome {
-    match find_release_inner(template_name, "", tag, None).await {
+    resolve_tag_in(template_name, tag, None).await
+}
+
+/// [`resolve_tag`] for the release of the tag's hash bound to `environment`,
+/// a twin or the tagged release itself. `Unresolved` when none is; `Error`
+/// from a cluster that didn't apply the selector, as one that predates twins
+/// doesn't.
+pub(crate) async fn resolve_tag_in(
+    template_name: &str,
+    tag: &str,
+    environment: Option<EnvironmentReference>,
+) -> TagResolveOutcome {
+    let lookup = ReleaseLookup {
+        name: template_name,
+        req_hash: "",
+        req_tag: tag,
+        environment,
+    };
+    tag_resolve_outcome(
+        find_release_with_requirement(lookup, None, false, Some(TemplateLookupScope::Cluster))
+            .await,
+    )
+}
+
+/// The [`TagResolveOutcome`] of a scoped tag lookup's answer.
+fn tag_resolve_outcome(found: Result<ResolvedRelease, FindReleaseError>) -> TagResolveOutcome {
+    match found {
         Ok(release) => TagResolveOutcome::Resolved {
             hash: release.hash,
             visibility: release.visibility,
+            environment: release.environment,
         },
         Err(FindReleaseError::NotFound) => TagResolveOutcome::Unresolved,
+        Err(FindReleaseError::SelectorIgnored { org_specific }) => {
+            TagResolveOutcome::SelectorIgnored { org_specific }
+        }
+        Err(FindReleaseError::InvalidBinding { org_specific: true }) => {
+            TagResolveOutcome::InvalidOrgSpecific
+        }
         Err(
             FindReleaseError::Unavailable
             | FindReleaseError::InvalidResponse
+            | FindReleaseError::InvalidBinding {
+                org_specific: false,
+            }
             | FindReleaseError::Status(_),
         ) => TagResolveOutcome::Error,
     }
@@ -3099,6 +4206,40 @@ pub(crate) struct LatestRelease {
     pub(crate) release_id: String,
     pub(crate) content_hash: String,
     pub(crate) created_at: String,
+    /// The environment the cluster reports the release bound to; `None`
+    /// for an unbound release.
+    pub(crate) environment: Option<EnvironmentReference>,
+}
+
+/// Whether a latest-releases entry, from a cluster that applied the
+/// selector, is one a lookup for `requested` can use; see
+/// [`serves_requested_environment`].
+fn latest_entry_serves(requested: Option<EnvironmentReference>, served: Option<&str>) -> bool {
+    match served.map(str::parse::<EnvironmentReference>).transpose() {
+        Ok(served) => serves_requested_environment(requested, served),
+        // A binding that doesn't parse names no environment a lookup asked for.
+        Err(_) => requested.is_none(),
+    }
+}
+
+/// Whether a release the cluster reports bound to `served`, having applied
+/// the selector, is one a lookup for `requested` can use: any, when the
+/// lookup named no environment; otherwise one bound to it, or an unbound one
+/// when the environment's builds are cached in the legacy partition, as the
+/// initial environment's are. That's the cluster's own selector rule: nodes
+/// keep an unbound build and one bound to the initial environment in the
+/// same partition. A release bound elsewhere isn't the one asked for.
+fn serves_requested_environment(
+    requested: Option<EnvironmentReference>,
+    served: Option<EnvironmentReference>,
+) -> bool {
+    requested.is_none_or(|requested| match served {
+        Some(served) => served == requested,
+        None => {
+            pplx_space_execution_catalog::catalog::template_cache_partition(Some(requested))
+                == TemplateCachePartition::Legacy
+        }
+    })
 }
 
 pub(crate) enum LatestReleasesOutcome {
@@ -3121,6 +4262,12 @@ pub(crate) enum LatestReleasesOutcome {
     /// counted as `resolve_error` and skipped without touching the
     /// pin table for this template.
     Error,
+    /// The lookup named an environment and the cluster didn't apply the
+    /// selector (`environment_applied`), as one that predates twins doesn't:
+    /// what's bound there is unknown. `org_specific` keeps the answer's
+    /// visibility verdict, from the response or any entry, which doesn't
+    /// depend on the selector.
+    SelectorIgnored { org_specific: bool },
 }
 
 /// Fold two visibility reports for the *same* template into the most
@@ -3161,6 +4308,16 @@ pub(crate) fn combine_response_visibility(
 /// tick emits its own per-template counter and we don't want this
 /// path to skew on-demand find-release latency.
 pub(crate) async fn list_latest_releases(template_name: &str, limit: u32) -> LatestReleasesOutcome {
+    list_latest_releases_in(template_name, limit, None).await
+}
+
+/// [`list_latest_releases`] of the releases bound to `environment`; see
+/// [`latest_entry_serves`].
+pub(crate) async fn list_latest_releases_in(
+    template_name: &str,
+    limit: u32,
+    environment: Option<EnvironmentReference>,
+) -> LatestReleasesOutcome {
     let mut client = match connect_cluster_api_from_env().await {
         Ok(client) => client,
         Err(error) => {
@@ -3171,6 +4328,7 @@ pub(crate) async fn list_latest_releases(template_name: &str, limit: u32) -> Lat
 
     let resp = match client
         .list_latest_template_releases(ListLatestTemplateReleasesRequest {
+            environment: environment.map(|environment| environment.to_string()),
             template_name: template_name.to_string(),
             runtime: DEFAULT_RUNTIME.to_string(),
             limit,
@@ -3188,38 +4346,120 @@ pub(crate) async fn list_latest_releases(template_name: &str, limit: u32) -> Lat
             return LatestReleasesOutcome::Error;
         }
     };
+    latest_releases_from(template_name, environment, resp)
+}
 
-    let response_visibility = resp.template_visibility();
+/// What a `ListLatestTemplateReleases` answer says for `environment`. Each
+/// release's hash is its canonical `sha256:<hex>` spelling, which the pull
+/// stores its build under, so a pin and a cache check of a hash the cluster
+/// spelled bare still name that build. An entry with no release, or whose
+/// hash doesn't parse, is skipped. For a lookup naming an environment, such
+/// an entry, or one whose binding doesn't parse, makes the answer an `Error`,
+/// as a malformed answer is for a tag lookup: skipping it could leave a list
+/// read as nothing bound there, and prefetch would drop the pin of a release
+/// that is. An org-specific verdict, from the response or any entry, still
+/// stands over a malformed entry, with no releases.
+fn latest_releases_from(
+    template_name: &str,
+    environment: Option<EnvironmentReference>,
+    resp: pplx_space_node_api_client::proto::ListLatestTemplateReleasesResponse,
+) -> LatestReleasesOutcome {
+    // Folded over every entry before any is read, so an entry that ends
+    // the read early can't hide a later entry's org-specific verdict, and an
+    // ignored selector doesn't hide one either.
+    let visibility = combine_response_visibility(
+        resp.template_visibility(),
+        resp.entries
+            .iter()
+            .map(|entry| entry.template_visibility())
+            .reduce(fold_visibility),
+    );
+    // A cluster that didn't apply the selector, as one that predates twins
+    // doesn't, can list any release of each hash: its answer is unknown, not
+    // "nothing bound there".
+    if environment.is_some() && !resp.environment_applied {
+        debug!(
+            template = template_name,
+            requested = ?environment,
+            "ListLatestTemplateReleases didn't apply the environment selector",
+        );
+        return LatestReleasesOutcome::SelectorIgnored {
+            org_specific: visibility == TemplateVisibility::OrgSpecific,
+        };
+    }
+    // A malformed entry fails a lookup naming an environment, unless the
+    // answer is org-specific: that verdict needs no release, and prefetch
+    // flushes the template's pins on it.
+    let malformed = || {
+        if visibility == TemplateVisibility::OrgSpecific {
+            LatestReleasesOutcome::Resolved {
+                visibility,
+                releases: Vec::new(),
+            }
+        } else {
+            LatestReleasesOutcome::Error
+        }
+    };
     let mut releases = Vec::with_capacity(resp.entries.len());
-    let mut entry_fold: Option<TemplateVisibility> = None;
     for entry in resp.entries {
-        let entry_visibility = entry.template_visibility();
-        entry_fold = Some(match entry_fold {
-            Some(folded) => fold_visibility(folded, entry_visibility),
-            None => entry_visibility,
-        });
         let Some(release) = entry.release else {
             warn!(
                 template = template_name,
-                "ListLatestTemplateReleases entry missing release; skipping",
+                "ListLatestTemplateReleases entry missing release",
             );
+            if environment.is_some() {
+                return malformed();
+            }
             continue;
         };
-        if release.hash.is_empty() {
+        let Ok(content_hash) = release.hash.parse::<ContentHash>() else {
             warn!(
                 template = template_name,
-                "ListLatestTemplateReleases entry has empty hash; skipping",
+                hash = %release.hash,
+                "ListLatestTemplateReleases entry has no valid hash",
+            );
+            if environment.is_some() {
+                return malformed();
+            }
+            continue;
+        };
+        if environment.is_some()
+            && release
+                .environment
+                .as_deref()
+                .is_some_and(|served| served.parse::<EnvironmentReference>().is_err())
+        {
+            warn!(
+                template = template_name,
+                hash = %release.hash,
+                served = ?release.environment,
+                "ListLatestTemplateReleases entry has no valid environment binding",
+            );
+            return malformed();
+        }
+        if !latest_entry_serves(environment, release.environment.as_deref()) {
+            debug!(
+                template = template_name,
+                hash = %release.hash,
+                requested = ?environment,
+                served = ?release.environment,
+                "ListLatestTemplateReleases entry isn't bound to the requested environment; skipping",
             );
             continue;
         }
         releases.push(LatestRelease {
             release_id: release.id,
-            content_hash: release.hash,
+            content_hash: content_hash.to_string(),
             created_at: release.created_at,
+            // Checked to parse above when an environment was asked for.
+            environment: release
+                .environment
+                .as_deref()
+                .and_then(|served| served.parse().ok()),
         });
     }
     LatestReleasesOutcome::Resolved {
-        visibility: combine_response_visibility(response_visibility, entry_fold),
+        visibility,
         releases,
     }
 }
@@ -3231,8 +4471,8 @@ pub(crate) async fn list_latest_releases(template_name: &str, limit: u32) -> Lat
 /// path doesn't need to reach into the service module's privacy
 /// surface, but the behavior matches.
 fn arch_from(
-    metadata: &pplx_space_common_core::types::TemplateMetadata,
-    manifest: &pplx_space_common_core::types::TemplateManifest,
+    metadata: &pplx_space_template_manifest::TemplateMetadata,
+    manifest: &pplx_space_template_manifest::TemplateManifest,
 ) -> String {
     if let Some(a) = metadata.arch.as_deref().filter(|s| !s.is_empty()) {
         return a.to_string();

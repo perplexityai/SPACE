@@ -1,8 +1,7 @@
 use super::*;
 use crate::service::tests::service_tests::insert_test_sandbox;
-use pplx_space_common_core::host::linux::identities::users;
-use pplx_space_common_svc::PeerIdentity;
-use pplx_space_template_mgr_client::proto::TemplateFullInfo;
+use pplx_space_host_layout::identities::users;
+use pplx_space_uds_peer_auth::PeerIdentity;
 
 fn peer_request<T>(message: T, peer: Option<PeerIdentity>) -> Request<T> {
     let mut request = Request::new(message);
@@ -16,7 +15,7 @@ fn root_peer() -> PeerIdentity {
     PeerIdentity::new(0, 0, None)
 }
 
-fn service_peer(user: &pplx_space_common_core::host::linux::identities::LinuxUser) -> PeerIdentity {
+fn service_peer(user: &pplx_space_host_layout::identities::LinuxUser) -> PeerIdentity {
     PeerIdentity::new(user.uid, user.primary_group.gid, None)
 }
 
@@ -73,7 +72,7 @@ async fn legacy_delete_after_durable_delete_does_not_dispatch_node_cleanup() {
     // The shim observed a live sandbox before durable deletion completed.
     assert_eq!(
         service.lookup_sandbox(&id).unwrap().state,
-        SandboxState::Started
+        SandboxStatus::from(SandboxState::Started)
     );
     {
         let db = service.db.lock().unwrap();
@@ -149,6 +148,7 @@ async fn delete_of_rowless_disk_sandbox_is_not_reported_deleted() {
                     sandbox_id: id.clone(),
                     template_filter: None,
                     blocking,
+                    discard_retained_filesystem_reason: None,
                 },
                 Some(root_peer()),
             ))
@@ -171,7 +171,7 @@ fn create_refused_before_template_lookup() -> CreateRequest {
     CreateRequest {
         template: "seed".into(),
         owner: "root@local".into(),
-        runtime: pplx_space_common_core::types::RUNTIME_FIRECRACKER_ALIAS.into(),
+        runtime: pplx_space_execution_spec::RUNTIME_FIRECRACKER_ALIAS.into(),
         boot_mode: BootMode::Cold as i32,
         sandbox_id: Some(SandboxId::new().to_string()),
         auto_lifecycle: Some(Default::default()),
@@ -348,13 +348,13 @@ impl CleanupFixture {
         std::os::unix::fs::symlink(self.run_dir.path(), sandbox_dir.join("fc.pid")).unwrap();
     }
 
-    fn state(&self, id: &str) -> Option<SandboxState> {
+    fn state(&self, id: &str) -> Option<SandboxStatus> {
         crate::db::get_sandbox(&self.service.db_conn().unwrap(), id)
             .unwrap()
             .map(|row| row.state)
     }
 
-    fn active_cleanup_job(&self, id: &str) -> Option<pplx_space_common_core::types::JobId> {
+    fn active_cleanup_job(&self, id: &str) -> Option<pplx_space_accounts::JobId> {
         pplx_space_common_jobs::db::find_active_job(
             self.service.db_conn().unwrap().raw(),
             crate::db::cleanup_jobs::KIND,
@@ -373,7 +373,7 @@ impl CleanupFixture {
 
     /// The sandbox kept `state` and gained no cleanup work or publication.
     fn assert_untouched(&self, id: &str, state: SandboxState, context: &str) {
-        assert_eq!(self.state(id), Some(state), "{context}");
+        assert_eq!(self.state(id), Some(state.into()), "{context}");
         assert!(
             crate::db::cleanup_episode(&self.service.db_conn().unwrap(), id)
                 .unwrap()
@@ -428,6 +428,7 @@ impl CleanupRpc {
                             sandbox_id: sandbox_id.to_owned(),
                             template_filter,
                             blocking,
+                            discard_retained_filesystem_reason: None,
                         },
                         peer,
                     ))
@@ -439,9 +440,9 @@ impl CleanupRpc {
     }
 
     /// Where a completed cleanup leaves the row.
-    fn completed_state(self) -> Option<SandboxState> {
+    fn completed_state(self) -> Option<SandboxStatus> {
         match self {
-            Self::Stop => Some(SandboxState::Stopped),
+            Self::Stop => Some(SandboxState::Stopped.into()),
             Self::Delete => None,
         }
     }
@@ -463,7 +464,7 @@ fn insert_owned_sandbox(conn: &crate::db::Connection, id: &str, owner: &str) {
             guest_image: Default::default(),
             id,
             uuid8: &SandboxRuntimeLabel::from_sandbox_id(sandbox_id),
-            state: SandboxState::Started,
+            state: SandboxState::Started.into(),
             template: "seed",
             template_hash: Some("hash"),
             user: &SandboxOwner::parse(owner.to_owned()).unwrap(),
@@ -695,6 +696,7 @@ async fn nonblocking_cleanup_returns_once_admitted_and_honors_skip_node_publish(
                                     sandbox_id: id.clone(),
                                     template_filter: None,
                                     blocking: false,
+                                    discard_retained_filesystem_reason: None,
                                 },
                             ))
                             .await
@@ -708,7 +710,11 @@ async fn nonblocking_cleanup_returns_once_admitted_and_honors_skip_node_publish(
             let ids = within_cleanup_wait(&context, call).await;
 
             assert_eq!(ids, vec![id.clone()], "{context}");
-            assert_eq!(fixture.state(&id), Some(rpc.admitted_state()), "{context}");
+            assert_eq!(
+                fixture.state(&id),
+                Some(rpc.admitted_state().into()),
+                "{context}"
+            );
             let job = fixture
                 .active_cleanup_job(&id)
                 .unwrap_or_else(|| panic!("{context}: admitted cleanup is durable"));
@@ -808,13 +814,13 @@ fn auto_lifecycle_expectation(
 ) -> crate::auto_lifecycle_delete_receipts::AutoLifecycleDeleteExpectation {
     crate::auto_lifecycle_delete_receipts::AutoLifecycleDeleteExpectation {
         policy_fingerprint:
-            pplx_space_common_svc::types::AutoLifecyclePolicyFingerprint::for_policy(policy),
+            pplx_space_auto_lifecycle_receipt::AutoLifecyclePolicyFingerprint::for_policy(policy),
         authority: crate::db::PolicyAuthority::Cluster,
     }
 }
 
 fn access_idle_delete_policy(at: u64) -> AutoLifecyclePolicy {
-    use pplx_space_common_core::types::{
+    use pplx_space_auto_lifecycle::{
         AutoLifecycleConditionSet, AutoLifecycleConditionSetId, AutoLifecycleStage,
     };
     AutoLifecyclePolicy {
@@ -895,17 +901,15 @@ async fn auto_lifecycle_delete_requires_one_canonical_id_and_the_expected_policy
         crate::db::update_space_api_route_identity(
             &conn,
             sandbox_id,
-            &pplx_space_common_core::types::SpaceApiRouteIdentity {
-                route_generation: Some(
-                    pplx_space_common_core::types::RouteGeneration::new(7).unwrap(),
-                ),
-                current_node_id: Some(pplx_space_common_core::types::NodeId::new()),
+            &pplx_space_sandbox_model::SpaceApiRouteIdentity {
+                route_generation: Some(pplx_space_sandbox_model::RouteGeneration::new(7).unwrap()),
+                current_node_id: Some(pplx_space_accounts::NodeId::new()),
                 execution_generation: Some(ExecutionGeneration::new(7).unwrap()),
                 activation_attempt_id: Some(
-                    pplx_space_common_core::types::SandboxActivationAttemptId::new(),
+                    pplx_space_sandbox_model::SandboxActivationAttemptId::new(),
                 ),
                 substrate_kind: Some(NodeManagedBy::Kubernetes),
-                pod_uid: Some(pplx_space_common_core::types::PodUid::parse("pod-uid-7").unwrap()),
+                pod_uid: Some(pplx_space_k8s_ids::PodUid::parse("pod-uid-7").unwrap()),
                 ..Default::default()
             },
             crate::auto_lifecycle_delete_receipts::RouteIdentityProvenance::ClusterFenced,
@@ -925,6 +929,7 @@ async fn auto_lifecycle_delete_requires_one_canonical_id_and_the_expected_policy
                     sandbox_id: selector,
                     template_filter: case.template_filter.map(str::to_owned),
                     blocking: true,
+                    discard_retained_filesystem_reason: None,
                 },
                 Some(root_peer()),
             ),
@@ -986,7 +991,7 @@ fn insert_armed_pool_clone(
             guest_image: Default::default(),
             id: &id.to_string(),
             uuid8: &SandboxRuntimeLabel::from_sandbox_id(id),
-            state: SandboxState::Creating,
+            state: SandboxState::Creating.into(),
             template: "seed",
             template_hash: Some("sha256:test"),
             user: &SandboxOwner::parse(owner.to_owned()).unwrap(),
@@ -1120,10 +1125,10 @@ async fn delete_of_a_pool_clone_disposal_requires_an_operator_after_quarantine()
                     &conn,
                     &id,
                     SandboxState::Creating,
-                    pplx_space_common_core::types::SandboxQuarantineSource::SbxManager,
+                    pplx_space_sandbox_model::SandboxQuarantineSource::SbxManager,
                     SandboxQuarantineReasonCode::CreateInterrupted,
                     "operator hold during publication",
-                    pplx_space_common_core::types::SandboxQuarantineNextAction::RequiresOperatorAttention,
+                    pplx_space_sandbox_model::SandboxQuarantineNextAction::RequiresOperatorAttention,
                 )
                 .unwrap()
             );
@@ -1155,6 +1160,7 @@ async fn delete_of_a_pool_clone_disposal_requires_an_operator_after_quarantine()
                     sandbox_id: id.clone(),
                     template_filter: None,
                     blocking: case.blocking,
+                    discard_retained_filesystem_reason: None,
                 },
                 Some(peer),
             ),
@@ -1173,7 +1179,7 @@ async fn delete_of_a_pool_clone_disposal_requires_an_operator_after_quarantine()
                 let error = result.unwrap_err();
                 assert_eq!(error.code(), code, "{}: {error}", case.name);
                 assert!(error.message().contains(message), "{}: {error}", case.name);
-                assert_eq!(fixture.state(&id), Some(held_state), "{}", case.name);
+                assert_eq!(fixture.state(&id), Some(held_state.into()), "{}", case.name);
                 assert_eq!(episode.requested_at, None, "{}", case.name);
                 assert!(fixture.active_cleanup_job(&id).is_none(), "{}", case.name);
             }
@@ -1199,96 +1205,6 @@ async fn delete_of_a_pool_clone_disposal_requires_an_operator_after_quarantine()
     }
 }
 
-#[test]
-fn template_catalog_preserves_owner_identity_with_corrupt_supplemental_metadata() {
-    let cache = tempfile::tempdir().unwrap();
-    let hash = format!("sha256:{}", "a".repeat(64));
-    let directory = cache.path().join("seed").join(&hash);
-    std::fs::create_dir_all(&directory).unwrap();
-    std::fs::write(directory.join("metadata.json"), b"not json").unwrap();
-    let templates = project_template_catalog(
-        vec![TemplateFullInfo {
-            name: "seed".into(),
-            content_hash: Some(hash.clone()),
-            built_at: Some("2026-09-18".into()),
-            artifact_size_bytes: Some(42),
-            ..Default::default()
-        }],
-        cache.path(),
-    )
-    .unwrap();
-    assert_eq!(templates.len(), 1);
-    assert_eq!(templates[0].id, "seed");
-    assert_eq!(templates[0].sha256, hash);
-    assert_eq!(templates[0].built_at, "2026-09-18");
-    assert_eq!(templates[0].size_bytes, 42);
-    assert!(templates[0].description.is_empty());
-    assert!(templates[0].base.is_empty());
-    assert!(templates[0].spaced_version.is_empty());
-}
-
-#[test]
-fn template_catalog_selects_latest_owned_build_independent_of_cache_or_input_order() {
-    let cache = tempfile::tempdir().unwrap();
-    let hash = |digit: char| format!("sha256:{}", digit.to_string().repeat(64));
-    let build = |name: &str, day: &str, digit: char| TemplateFullInfo {
-        name: name.into(),
-        built_at: Some(day.into()),
-        content_hash: Some(hash(digit)),
-        artifact_size_bytes: Some(42),
-        ..Default::default()
-    };
-    let selected = cache.path().join("alpha").join(hash('b'));
-    std::fs::create_dir_all(&selected).unwrap();
-    std::fs::write(
-        selected.join("metadata.json"),
-        br#"{"description":"selected","built_at":"wrong","spaced_version":"v1"}"#,
-    )
-    .unwrap();
-    let unowned = cache.path().join("unowned").join(hash('f'));
-    std::fs::create_dir_all(&unowned).unwrap();
-    std::fs::write(unowned.join("rootfs.ext4"), b"leftover").unwrap();
-    let builds = vec![
-        build("alpha", "2026-09-01", 'a'),
-        build("alpha", "2026-09-02", 'b'),
-        build("zeta", "2026-09-01", 'c'),
-    ];
-    let expected = project_template_catalog(builds.clone(), cache.path()).unwrap();
-    let reversed =
-        project_template_catalog(builds.into_iter().rev().collect(), cache.path()).unwrap();
-    assert_eq!(expected, reversed);
-    assert_eq!(expected.len(), 2);
-    assert_eq!(expected[0].sha256, hash('b'));
-    assert_eq!(expected[0].description, "selected");
-    assert_eq!(expected[0].built_at, "2026-09-02");
-    assert_eq!(expected[0].size_bytes, 42);
-    assert_eq!(expected[0].spaced_version, "v1");
-    // Owner-listed uncached builds remain visible without forcing a download.
-    assert_eq!(expected[1].id, "zeta");
-    assert!(expected[1].description.is_empty());
-}
-
-#[test]
-fn template_catalog_rejects_invalid_owner_identity_before_reading_paths() {
-    for (name, digest) in [
-        ("../escape", Some(format!("sha256:{}", "a".repeat(64)))),
-        ("valid", None),
-        ("valid", Some("../escape".into())),
-    ] {
-        let build = TemplateFullInfo {
-            name: name.into(),
-            content_hash: digest,
-            ..Default::default()
-        };
-        assert_eq!(
-            project_template_catalog(vec![build], std::path::Path::new("/unused"))
-                .unwrap_err()
-                .code(),
-            tonic::Code::DataLoss
-        );
-    }
-}
-
 #[tokio::test]
 async fn delete_removes_a_quarantine_whose_automatic_recovery_stopped() {
     if !enter_isolated_test_process() {
@@ -1308,11 +1224,7 @@ async fn delete_removes_a_quarantine_whose_automatic_recovery_stopped() {
         );
     }
     // Due by its retry time and still not offered: recovery stopped.
-    conn.execute(
-        "UPDATE sandbox_quarantine_state SET next_action_after = NULL WHERE sandbox_id = ?1",
-        crate::db::fixture::params![id],
-    )
-    .unwrap();
+    crate::db::test_fixtures::aged::quarantine_retry_due(&conn, sandbox_id);
     assert!(
         crate::db::scan_quarantine_recovery_candidates(&conn)
             .unwrap()

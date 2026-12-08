@@ -31,15 +31,16 @@
 //!
 //! A converged tick writes nothing and logs nothing, so liveness rides on
 //! [`publish_metrics`] rather than on the log line. See
-//! `pplx_space_metrics::node_group_mirror` for what each series means.
+//! `crate::metrics::node_group_mirror` for what each series means.
 
 use std::collections::HashMap;
+use std::mem::DropGuard;
 use std::sync::Arc;
 use std::time::Duration;
 
 use pplx_space_api::controllers::substrate::kubernetes::KubernetesSubstrate;
-use pplx_space_common_core::kubernetes::NODE_GROUP_LABEL;
-use pplx_space_common_core::types::NodeGroupId;
+use pplx_space_node_model::NodeGroupId;
+use pplx_space_sandbox_pod::SANDBOX_NODE_GROUP_LABEL;
 use sqlx::PgPool;
 use tokio_util::sync::CancellationToken;
 
@@ -183,8 +184,8 @@ enum MirrorError {
 }
 
 impl MirrorError {
-    fn kind(&self) -> pplx_space_metrics::node_group_mirror::TickErrorKind {
-        use pplx_space_metrics::node_group_mirror::TickErrorKind;
+    fn kind(&self) -> crate::metrics::node_group_mirror::TickErrorKind {
+        use crate::metrics::node_group_mirror::TickErrorKind;
         match self {
             Self::Kube(_) | Self::ListTimedOut => TickErrorKind::List,
             Self::Db(_) | Self::QueryTimedOut(_) => TickErrorKind::Query,
@@ -278,7 +279,7 @@ async fn run_loop<B: MirrorBackend>(
 
 /// Publish one tick's result.
 ///
-/// Two invariants, both load-bearing; `pplx_space_metrics::node_group_mirror`
+/// Two invariants, both load-bearing; `crate::metrics::node_group_mirror`
 /// carries the reasoning behind each.
 ///
 /// 1. **Every** successful tick books `tick_completed`, no-ops included.
@@ -301,7 +302,7 @@ async fn run_loop<B: MirrorBackend>(
 /// arm would need `MirrorError` to carry the partial outcome; until something
 /// needs it, one rule is easier to keep true than two.
 fn publish_metrics(result: &Result<MirrorOutcome, MirrorError>) {
-    use pplx_space_metrics::node_group_mirror as m;
+    use crate::metrics::node_group_mirror as m;
 
     match result {
         Ok(outcome) => {
@@ -401,7 +402,7 @@ async fn list_labeled_nodes(
             let node_group = node
                 .metadata
                 .labels
-                .and_then(|mut labels| labels.remove(NODE_GROUP_LABEL));
+                .and_then(|mut labels| labels.remove(SANDBOX_NODE_GROUP_LABEL));
             Some(ObservedNode { name, node_group })
         })
         .collect())
@@ -640,35 +641,10 @@ async fn write_mirror(
 /// back through a release ping with no time limit, holding its pool slot for
 /// as long as a connection that stopped answering takes to fail.
 async fn load_node_groups(pool: &PgPool) -> Result<HashMap<String, NodeGroupId>, MirrorError> {
-    let mut conn = CloseUnlessReleased(Some(pool.acquire().await?));
-    let groups = store::group_ids_by_name(&mut **conn.get()).await?;
-    conn.release();
+    let mut conn = DropGuard::new(pool.acquire().await?, |mut conn| conn.close_on_drop());
+    let groups = store::group_ids_by_name(&mut **conn).await?;
+    drop(DropGuard::dismiss(conn));
     Ok(groups)
-}
-
-/// A pooled connection that is closed when dropped, unless [`Self::release`]
-/// hands it back to the pool first.
-struct CloseUnlessReleased(Option<sqlx::pool::PoolConnection<sqlx::Postgres>>);
-
-impl CloseUnlessReleased {
-    fn get(&mut self) -> &mut sqlx::pool::PoolConnection<sqlx::Postgres> {
-        self.0
-            .as_mut()
-            .expect("the connection is held until release or drop")
-    }
-
-    /// Return the connection to the pool as usual.
-    fn release(mut self) {
-        drop(self.0.take());
-    }
-}
-
-impl Drop for CloseUnlessReleased {
-    fn drop(&mut self) {
-        if let Some(conn) = self.0.as_mut() {
-            conn.close_on_drop();
-        }
-    }
 }
 
 mod store;

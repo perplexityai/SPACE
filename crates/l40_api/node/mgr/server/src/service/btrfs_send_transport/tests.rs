@@ -1,6 +1,6 @@
 use super::*;
 use crate::btrfs;
-use pplx_space_common_svc::PeerIdentity;
+use pplx_space_uds_peer_auth::PeerIdentity;
 use tokio_util::sync::CancellationToken;
 
 fn authorized<T>(message: T) -> Request<T> {
@@ -38,8 +38,7 @@ async fn durable_lease_survives_producer_removal_and_cancelled_grpc_reader() {
     let expected = vec![42; 4 * 1024 * 1024];
     std::fs::write(root.join("instance/rootfs.ext4"), &expected).unwrap();
     let sandbox = Uuid::now_v7().to_string();
-    let sandbox_path =
-        Path::new(pplx_space_common_core::host::linux::paths::SANDBOX_CACHE_DIR).join(&sandbox);
+    let sandbox_path = Path::new(pplx_space_host_layout::paths::SANDBOX_CACHE_DIR).join(&sandbox);
     std::fs::create_dir(&sandbox_path).unwrap();
     let artifact = sandbox_path.join("snapshot");
     std::fs::create_dir(&artifact).unwrap();
@@ -186,7 +185,7 @@ async fn durable_lease_survives_producer_removal_and_cancelled_grpc_reader() {
 fn a_restarted_send_is_refused_as_retriable_and_counted() {
     const STREAM: &[u8] = include_bytes!("../../fixtures/btrfs_send_v1.stream");
     let restarted = [&STREAM[..STREAM.len() / 2], STREAM].concat();
-    let capture = pplx_space_metrics::test_capture::capture_counters_guard();
+    let capture = pplx_space_metrics_emit::test_capture::capture_counters_guard();
     let mut framing = framing::SendStreamFraming::new();
     let status = framing
         .feed(&restarted)

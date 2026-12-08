@@ -40,7 +40,7 @@ async fn periodic_inventory_progresses_in_pages_without_treating_other_pages_as_
                 .unwrap()
                 .unwrap()
                 .state,
-            SandboxState::Stopped
+            SandboxStatus::from(SandboxState::Stopped)
         );
         assert!(cache.path().join(id.to_string()).is_dir());
     }
@@ -118,9 +118,51 @@ async fn periodic_inventory_names_only_rowless_cache_directories_for_inspection(
     );
 }
 
+#[tokio::test]
+async fn periodic_inventory_reclaims_upload_metadata_staging_once_no_upload_needs_it() {
+    let cache = tempfile::tempdir().unwrap();
+    let runtime = tempfile::tempdir().unwrap();
+    let conn = crate::db::test_conn();
+    let stage = |sandbox: SandboxId| {
+        let dir = crate::snapshot_upload::deferred_metadata_staging_dir(
+            &cache.path().join(sandbox.to_string()).join("snapshot"),
+            &sandbox.to_string(),
+            &uuid::Uuid::now_v7().to_string(),
+        )
+        .unwrap();
+        std::fs::create_dir(&dir).unwrap();
+        dir
+    };
+    let (ended, uploading) = (SandboxId::new(), SandboxId::new());
+    let (ended_staging, uploading_staging) = (stage(ended), stage(uploading));
+    pplx_space_common_jobs::db::insert_job(
+        conn.raw(),
+        pplx_space_common_jobs::db::InsertJob {
+            job_id: &pplx_space_accounts::JobId::new(),
+            kind: crate::snapshot_upload_jobs::SNAPSHOT_UPLOAD_JOB_KIND,
+            payload: "{}",
+            subject_id: Some(&uploading.to_string()),
+            dedup_key: None,
+            max_attempts: 1,
+            traceparent: None,
+            priority: pplx_space_common_jobs::JobPriority::default(),
+        },
+    )
+    .unwrap();
+    let service = SandboxManagerService::for_test(conn);
+    // Neither directory is a sandbox's cache directory, so neither is an
+    // orphan candidate.
+    reconcile_one_periodic_page(
+        &service,
+        SandboxInventoryPaths::new(cache.path(), runtime.path()),
+    );
+    assert!(!ended_staging.exists());
+    assert!(uploading_staging.is_dir());
+}
+
 /// Discovers and reconciles one periodic page. The tests that use it create no
-/// cache directories, so the page has no orphan candidates whose retained
-/// sources would need inspecting.
+/// sandbox cache directories, so the page has no orphan candidates whose
+/// retained sources would need inspecting.
 fn reconcile_one_periodic_page(service: &SandboxManagerService, paths: SandboxInventoryPaths<'_>) {
     let batch = service
         .discover_periodic_inventory_in(
@@ -146,7 +188,7 @@ async fn orphan_quarantine_survives_inventory_once_its_runtime_is_gone() {
     std::os::unix::fs::symlink(cache.path(), sandbox_run_dir.join("fc.pid")).unwrap();
     let conn = crate::db::test_conn();
     let receiver = ExecutionFence::new(
-        pplx_space_common_core::types::SandboxActivationAttemptId::new(),
+        pplx_space_sandbox_model::SandboxActivationAttemptId::new(),
         None,
     );
     // A live runtime without a cache root is materialized for a cleanup that
@@ -176,7 +218,7 @@ async fn orphan_quarantine_survives_inventory_once_its_runtime_is_gone() {
     let held = crate::db::get_sandbox(&conn, &id.to_string())
         .unwrap()
         .unwrap();
-    assert_eq!(held.state, SandboxState::Quarantined);
+    assert_eq!(held.state, SandboxStatus::from(SandboxState::Quarantined));
     assert!(held.cleanup_completion.is_none());
     assert!(
         crate::db::cleanup_episode(&conn, &id.to_string())
@@ -212,30 +254,33 @@ async fn orphan_quarantine_survives_inventory_once_its_runtime_is_gone() {
 
 /// Whether a row with no cache root, runtime directory or durable cleanup
 /// owner survives an inventory pass.
-fn kept_without_local_evidence(state: SandboxState) -> bool {
-    match state {
+fn kept_without_local_evidence(state: SandboxStatus) -> bool {
+    match state.unowned() {
         // These states may legitimately exist before, or after, the cache root.
-        SandboxState::Creating
-        | SandboxState::Created
-        | SandboxState::Suspended
-        | SandboxState::Restoring
-        | SandboxState::CleanupRequired
-        | SandboxState::CleanupFailed => true,
+        Some(
+            SandboxState::Creating
+            | SandboxState::Created
+            | SandboxState::Suspended
+            | SandboxState::Restoring,
+        )
+        | None => true,
         // An in-flight stop or delete owns the row's removal.
-        SandboxState::Stopping | SandboxState::Deleting => true,
+        Some(SandboxState::Stopping | SandboxState::Deleting) => true,
         // Only an explicit disposition (cluster-deleted eviction, on-node
         // Delete, or quarantine recovery) releases a quarantine hold.
-        SandboxState::Quarantined => true,
+        Some(SandboxState::Quarantined) => true,
         // Every other state requires local evidence: the row is stale.
-        SandboxState::Starting
-        | SandboxState::Started
-        | SandboxState::Stopped
-        | SandboxState::Pausing
-        | SandboxState::Paused
-        | SandboxState::Resuming
-        | SandboxState::Checkpointing
-        | SandboxState::Suspending
-        | SandboxState::Failed => false,
+        Some(
+            SandboxState::Starting
+            | SandboxState::Started
+            | SandboxState::Stopped
+            | SandboxState::Pausing
+            | SandboxState::Paused
+            | SandboxState::Resuming
+            | SandboxState::Checkpointing
+            | SandboxState::Suspending
+            | SandboxState::Failed,
+        ) => false,
     }
 }
 
@@ -246,7 +291,7 @@ async fn startup_and_periodic_inventory_remove_only_rows_whose_state_requires_lo
     let paths = SandboxInventoryPaths::new(cache.path(), runtime.path());
     for periodic in [false, true] {
         let conn = crate::db::test_conn();
-        let rows = SandboxState::all()
+        let rows = SandboxStatus::sweep()
             .into_iter()
             .map(|state| {
                 let id = SandboxId::new();
@@ -263,7 +308,7 @@ async fn startup_and_periodic_inventory_remove_only_rows_whose_state_requires_lo
         let expected_removed = rows
             .iter()
             .filter(|(state, _)| !kept_without_local_evidence(*state))
-            .map(|(state, _)| state.as_str())
+            .map(|(state, _)| state.legacy_label())
             .collect::<BTreeSet<_>>();
         assert!(!expected_removed.is_empty());
 
@@ -293,7 +338,7 @@ async fn startup_and_periodic_inventory_remove_only_rows_whose_state_requires_lo
         let removed_or_published = rows
             .iter()
             .filter(|(_, id)| removed_or_published.contains(id))
-            .map(|(state, _)| state.as_str())
+            .map(|(state, _)| state.legacy_label())
             .collect::<BTreeSet<_>>();
         assert_eq!(removed_or_published, expected_removed, "{entry} pass");
         let conn = service.db_conn().unwrap();

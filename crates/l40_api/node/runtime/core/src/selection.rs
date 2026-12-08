@@ -4,10 +4,10 @@
 use crate::runtime_inventory::{
     ExecutionSelectionMode, ResolvedExecutionEnvironment, RuntimeInventory,
 };
-use pplx_space_common_core::types::*;
 use pplx_space_execution_common::environment::{
     EnvironmentBindingError, EnvironmentDefinition, EnvironmentRequirementsError,
 };
+use pplx_space_execution_spec::{BootProfile, ExecutionMetadata, RuntimeBinding, RuntimeKind};
 
 mod policy;
 pub use policy::{
@@ -99,7 +99,7 @@ pub fn select<'a>(
             || source.guest != spec.guest
             || source.backend != spec.backend
             || source.isolation != spec.isolation
-            || source.boot != spec.boot
+            || !boot_compatible(intent, &source.boot, &spec.boot)
         {
             continue;
         }
@@ -108,7 +108,9 @@ pub fn select<'a>(
         {
             continue;
         }
-        let requested = entry.definition().execution_requirements()?;
+        let Ok(requested) = entry.cold_boot_execution(execution) else {
+            continue;
+        };
         let mut resolved =
             match inventory.resolve(Some(&requested), requested.runtime().kind, intent.mode()) {
                 Ok(resolved) => resolved,
@@ -134,7 +136,11 @@ pub fn select<'a>(
         if source_reference == entry.definition().reference() {
             return Ok((entry.definition(), resolved));
         }
-        candidates.push((entry.runtime_ordering_key(), entry.definition(), resolved));
+        candidates.push((
+            (entry.runtime_ordering_key(), source.boot == spec.boot),
+            entry.definition(),
+            resolved,
+        ));
     }
     candidates.sort_by_key(|candidate| std::cmp::Reverse(candidate.0));
     if let [first, second, ..] = candidates.as_slice()
@@ -151,6 +157,30 @@ pub fn select<'a>(
             unavailable
                 .map(SelectionError::Unavailable)
                 .unwrap_or(SelectionError::NoEligibleEnvironment)
+        })
+}
+
+fn boot_compatible(intent: CompatibleSelection<'_>, src: &BootProfile, cand: &BootProfile) -> bool {
+    if src == cand || !matches!(intent, CompatibleSelection::ColdBoot { .. }) {
+        return src == cand;
+    }
+    let (
+        BootProfile::ArtifactsV1 {
+            contract: lc,
+            artifacts: la,
+        },
+        BootProfile::ArtifactsV1 {
+            contract: rc,
+            artifacts: ra,
+        },
+    ) = (src, cand)
+    else {
+        return false;
+    };
+    lc == rc
+        && la.len() == ra.len()
+        && la.iter().zip(ra).all(|(a, b)| {
+            (a.role(), a.format(), a.component().kind) == (b.role(), b.format(), b.component().kind)
         })
 }
 

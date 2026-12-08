@@ -1,12 +1,12 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 
+use crate::metrics::TcpConnectionFault;
 use hickory_resolver::proto::op::Message;
-use pplx_space_metrics::gateway::TcpConnectionFault;
 use pplx_space_net_common::DomainName;
 use tracing::{debug, error, info};
 
-use crate::tcp_proxy::{RelayFault, RelaySide};
+use crate::tcp_proxy::{RelayFault, RelaySide, relay_fault_metric};
 
 /// Diagnostic logging for failed egress to configured domains. A DNS query
 /// matches by its query name and a TCP flow by its TLS SNI, so plaintext and
@@ -59,12 +59,12 @@ impl KnownEgressState {
         let destination = destination.as_str();
         let original_dst_port = original_dst.port();
         let label = fault
-            .map_or(TcpConnectionFault::RelayIo, RelayFault::metric)
+            .map_or(TcpConnectionFault::RelayIo, relay_fault_metric)
             .as_str();
         match fault.map(RelayFault::side) {
             // Clients routinely reset connections they are done with, so a
             // guest-leg failure usually says little about the destination.
-            Some(RelaySide::Guest) => debug!(
+            Some(RelaySide::Downstream) => debug!(
                 sandbox_id,
                 original_dst_port,
                 destination,
@@ -75,7 +75,7 @@ impl KnownEgressState {
             ),
             // The relay fails only through a leg, so a missing fault is
             // unexpected; it stays at the level that keeps it visible.
-            Some(RelaySide::Origin) | None => info!(
+            Some(RelaySide::Upstream) | None => info!(
                 sandbox_id,
                 original_dst_port,
                 destination,

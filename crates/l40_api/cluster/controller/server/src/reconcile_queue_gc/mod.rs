@@ -17,12 +17,13 @@
 //!   and which heartbeat can't reliably detect (many live k8s nodes carry a
 //!   `NULL` heartbeat).
 
-use pplx_space_common_core::types::NodeId;
+use pplx_space_accounts::NodeId;
 
 use std::sync::Arc;
 use std::time::Duration;
 
-use pplx_space_metrics::reconcile::{QueueGcClass, QueueGcDetector, QueueGcMode, QueueGcResult};
+use crate::metrics::reconcile::{QueueGcClass, QueueGcDetector, QueueGcMode, QueueGcResult};
+use pplx_space_postgres_pool::DbError;
 use tokio_util::sync::CancellationToken;
 
 use crate::env_config;
@@ -71,10 +72,10 @@ impl ReconcilerConfig {
     /// EC2-detector instance config, read from `SPACE_RECONCILE_QUEUE_GC_*`.
     /// Owns the dead-letter pass.
     pub fn from_env_ec2() -> Self {
-        Self::from_environment_ec2(&pplx_space_common_core::env::ProcessEnvironment)
+        Self::from_environment_ec2(&pplx_space_env_vars::ProcessEnvironment)
     }
 
-    pub(crate) fn from_environment_ec2(env: &dyn pplx_space_common_core::env::Environment) -> Self {
+    pub(crate) fn from_environment_ec2(env: &dyn pplx_space_env_vars::Environment) -> Self {
         let config = env_config::EnvConfig(env);
         Self {
             enabled: config.truthy_default("SPACE_RECONCILE_QUEUE_GC_ENABLED", false),
@@ -95,12 +96,10 @@ impl ReconcilerConfig {
     /// `SPACE_GONE_NODE_QUEUE_GC_*`. Does not run the dead-letter pass (the EC2
     /// instance owns it).
     pub fn from_env_kube() -> Self {
-        Self::from_environment_kube(&pplx_space_common_core::env::ProcessEnvironment)
+        Self::from_environment_kube(&pplx_space_env_vars::ProcessEnvironment)
     }
 
-    pub(crate) fn from_environment_kube(
-        env: &dyn pplx_space_common_core::env::Environment,
-    ) -> Self {
+    pub(crate) fn from_environment_kube(env: &dyn pplx_space_env_vars::Environment) -> Self {
         let config = env_config::EnvConfig(env);
         Self {
             enabled: config.destructive_gate("SPACE_GONE_NODE_QUEUE_GC_ENABLED"),
@@ -160,14 +159,14 @@ pub trait QueueGcSink: Send + Sync + 'static {
         &self,
         retention: Duration,
         limit: u32,
-    ) -> impl std::future::Future<Output = Result<PruneCounts, sqlx::Error>> + Send;
+    ) -> impl std::future::Future<Output = Result<PruneCounts, DbError>> + Send;
 
     fn list_gone_candidates(
         &self,
         retention: Duration,
         limit: u32,
         after: Option<NodeId>,
-    ) -> impl std::future::Future<Output = Result<Vec<GoneCandidate>, sqlx::Error>> + Send;
+    ) -> impl std::future::Future<Output = Result<Vec<GoneCandidate>, DbError>> + Send;
 
     fn evaluate_gone_node(
         &self,
@@ -177,7 +176,7 @@ pub trait QueueGcSink: Send + Sync + 'static {
         claim_active_grace: Duration,
         limit: u32,
         mode: QueueGcMode,
-    ) -> impl std::future::Future<Output = Result<GoneNodeEvaluation, sqlx::Error>> + Send;
+    ) -> impl std::future::Future<Output = Result<GoneNodeEvaluation, DbError>> + Send;
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -404,21 +403,21 @@ impl<S: QueueGcSink, D: GoneDetector> Reconciler<S, D> {
 }
 
 fn emit_tick_metrics(report: &TickReport, detector: QueueGcDetector, mode: QueueGcMode) {
-    pplx_space_metrics::reconcile::queue_gc_pruned(
+    crate::metrics::reconcile::queue_gc_pruned(
         QueueGcClass::Dead,
         detector,
         mode,
         report.dead_deleted,
     );
-    pplx_space_metrics::reconcile::queue_gc_pruned(
+    crate::metrics::reconcile::queue_gc_pruned(
         QueueGcClass::GoneLive,
         detector,
         mode,
         report.gone_live_deleted,
     );
-    pplx_space_metrics::reconcile::queue_gc_eligible(detector, mode, report.gone_live_eligible);
-    pplx_space_metrics::reconcile::queue_gc_gone_nodes(detector, mode, report.gone_nodes);
-    pplx_space_metrics::reconcile::queue_gc_tick(report.result(), detector);
+    crate::metrics::reconcile::queue_gc_eligible(detector, mode, report.gone_live_eligible);
+    crate::metrics::reconcile::queue_gc_gone_nodes(detector, mode, report.gone_nodes);
+    crate::metrics::reconcile::queue_gc_tick(report.result(), detector);
 }
 
 pub async fn run<S: QueueGcSink, D: GoneDetector>(

@@ -95,32 +95,33 @@ enum Expected {
 
 /// The generic guard that refuses a `pausing`, `started` or `paused` write
 /// over `found`, as the generic guards' message names it, or `None` when
-/// only the from-set refuses. Written out per state from #372's `PLAIN` grid for a
-/// row with no cleanup intent or episode, not derived from the writer.
-fn guard_refusal(found: SandboxState) -> Option<&'static str> {
-    match found {
-        SandboxState::Stopping
-        | SandboxState::Deleting
-        | SandboxState::CleanupRequired
-        | SandboxState::CleanupFailed => Some("superseded_by_cleanup_episode"),
-        SandboxState::Quarantined => Some("blocked_by_quarantine"),
-        SandboxState::Creating
-        | SandboxState::Created
-        | SandboxState::Starting
-        | SandboxState::Started
-        | SandboxState::Stopped
-        | SandboxState::Pausing
-        | SandboxState::Paused
-        | SandboxState::Resuming
-        | SandboxState::Checkpointing
-        | SandboxState::Suspending
-        | SandboxState::Suspended
-        | SandboxState::Restoring
-        | SandboxState::Failed => None,
+/// only the from-set refuses. Written out per status for a row with no cleanup
+/// intent or episode, not derived from the writer.
+fn guard_refusal(found: SandboxStatus) -> Option<&'static str> {
+    match found.unowned() {
+        Some(SandboxState::Stopping | SandboxState::Deleting) | None => {
+            Some("superseded_by_cleanup_episode")
+        }
+        Some(SandboxState::Quarantined) => Some("blocked_by_quarantine"),
+        Some(
+            SandboxState::Creating
+            | SandboxState::Created
+            | SandboxState::Starting
+            | SandboxState::Started
+            | SandboxState::Stopped
+            | SandboxState::Pausing
+            | SandboxState::Paused
+            | SandboxState::Resuming
+            | SandboxState::Checkpointing
+            | SandboxState::Suspending
+            | SandboxState::Suspended
+            | SandboxState::Restoring
+            | SandboxState::Failed,
+        ) => None,
     }
 }
 
-fn rejected(context: &str, found: SandboxState) -> Expected {
+fn rejected(context: &str, found: SandboxStatus) -> Expected {
     Expected::Rejected(match guard_refusal(found) {
         Some(outcome) => format!("{context}: sandbox state write was not applied: {outcome}"),
         None => format!("{context}: sandbox state write was superseded: sandbox is {found}"),
@@ -130,25 +131,30 @@ fn rejected(context: &str, found: SandboxState) -> Expected {
 /// Suspend's answer when the exit's write finds the row in `found`. Only the
 /// state the auto-pause expects there is written: `started` at the begin, and
 /// its own `pausing` after it.
-fn expected(exit: Exit, found: SandboxState) -> Expected {
+fn expected(exit: Exit, found: SandboxStatus) -> Expected {
     match exit {
-        Exit::Begin if found == SandboxState::Started => Expected::RolledBack,
+        Exit::Begin if found.is_unowned(SandboxState::Started) => Expected::RolledBack,
         Exit::Begin => rejected("begin checkpoint pause", found),
-        Exit::Rollback if found == SandboxState::Pausing => Expected::RolledBack,
+        Exit::Rollback if found.is_unowned(SandboxState::Pausing) => Expected::RolledBack,
         Exit::Rollback => Expected::PreparationFailed,
-        Exit::Complete if found == SandboxState::Pausing => Expected::Paused,
+        Exit::Complete if found.is_unowned(SandboxState::Pausing) => Expected::Paused,
         Exit::Complete => rejected("complete checkpoint pause", found),
     }
 }
 
 /// Move the row to `state` with no other column changed, and install the
 /// tripwire. The state the auto-pause left at the exit is left as it is.
-fn interleave(conn: &crate::db::Connection, id: &str, exit: Exit, state: SandboxState) -> Snapshot {
+fn interleave(
+    conn: &crate::db::Connection,
+    id: &str,
+    exit: Exit,
+    state: SandboxStatus,
+) -> Snapshot {
     let left = match exit {
         Exit::Begin => SandboxState::Started,
         Exit::Rollback | Exit::Complete => SandboxState::Pausing,
     };
-    if state != left {
+    if !state.is_unowned(left) {
         force_state(conn, id, state);
     }
     conn.execute_batch(&format!(
@@ -162,19 +168,18 @@ fn interleave(conn: &crate::db::Connection, id: &str, exit: Exit, state: Sandbox
 
 /// Suspend a `started` sandbox, moving its row to `state` at the exit's
 /// interleaving, and check the answer and the database.
-async fn check_suspend(exit: Exit, state: SandboxState) {
+async fn check_suspend(exit: Exit, state: SandboxStatus) {
     let case = format!("{exit:?}, {state:?}");
     let scratch = tempfile::tempdir().unwrap();
     let conn = crate::db::test_conn();
     let id = SandboxId::new().to_string();
-    crate::service::tests::service_tests::insert_test_sandbox(&conn, &id, SandboxState::Started);
     // An encrypted volume skips suspend's plaintext-COW probe of the host
     // cache directory.
-    conn.execute(
-        "UPDATE sandboxes SET volume_encryption = 1 WHERE id = ?1",
-        [&id],
-    )
-    .unwrap();
+    crate::service::reconcile::tests::insert_encrypted_test_sandbox(
+        &conn,
+        &id,
+        SandboxState::Started,
+    );
     let node_manager = FakeNodeManager::default()
         .unary("PauseSandbox", |_: PauseSandboxRequest| {
             Ok(PauseSandboxResponse {})
@@ -269,7 +274,11 @@ async fn check_suspend(exit: Exit, state: SandboxState) {
         let status = result.expect_err(&case);
         match expected {
             Expected::RolledBack => {
-                assert_eq!(row.state, SandboxState::Started, "{case}");
+                assert_eq!(
+                    row.state,
+                    SandboxStatus::from(SandboxState::Started),
+                    "{case}"
+                );
                 assert_eq!(status.code(), tonic::Code::Internal, "{case}: {status:?}");
                 assert!(
                     status
@@ -289,7 +298,11 @@ async fn check_suspend(exit: Exit, state: SandboxState) {
                 );
             }
             Expected::Paused => {
-                assert_eq!(row.state, SandboxState::Paused, "{case}");
+                assert_eq!(
+                    row.state,
+                    SandboxStatus::from(SandboxState::Paused),
+                    "{case}"
+                );
                 assert_eq!(status.code(), tonic::Code::Internal, "{case}: {status:?}");
                 assert_eq!(status.message(), format!("db error: {TRIPWIRE}"), "{case}");
             }
@@ -322,7 +335,111 @@ async fn check_suspend(exit: Exit, state: SandboxState) {
 async fn suspend_auto_pause_writes_only_over_the_state_it_expects(
     #[values(Exit::Begin, Exit::Rollback, Exit::Complete)] exit: Exit,
 ) {
-    for state in SandboxState::all() {
+    for state in SandboxStatus::sweep() {
         check_suspend(exit, state).await;
+    }
+}
+
+#[tokio::test]
+async fn cancelled_suspend_keeps_preparation_owned_but_never_detaches_lock_waiters() {
+    for blocking in [false, true] {
+        let scratch = tempfile::tempdir().unwrap();
+        let conn = crate::db::test_conn();
+        let id = SandboxId::new().to_string();
+        crate::service::reconcile::tests::insert_encrypted_test_sandbox(
+            &conn,
+            &id,
+            SandboxState::Started,
+        );
+        let node = FakeNodeManager::default().serve();
+        let gate = Arc::new(GatedConnect {
+            entered: tokio::sync::Notify::new(),
+            release: tokio::sync::Semaphore::new(0),
+            client: node.connector().lazy(),
+        });
+        let service = SandboxManagerService::new_with_options(
+            conn,
+            SandboxManagerServiceOptions {
+                node_manager: NodeManagerConnector::new(gate.clone()),
+                ..SandboxManagerServiceOptions::for_test_in(scratch.path())
+            },
+        );
+        let preparation_calls = Arc::new(AtomicUsize::new(0));
+        let prepare: GuestPreparation = {
+            let preparation_calls = Arc::clone(&preparation_calls);
+            Arc::new(move |_| {
+                preparation_calls.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async {
+                    Err(GuestFlushError::Guest(Status::unavailable(
+                        "synthetic preparation refusal",
+                    )))
+                })
+            })
+        };
+        let call = || {
+            let (service, id, prepare) = (service.clone(), id.clone(), prepare.clone());
+            tokio::spawn(GUEST_PREPARATION.scope(prepare, async move {
+                service
+                    .suspend(internal_request(SuspendRequest {
+                        sandbox_id: id,
+                        blocking,
+                        format: 0,
+                    }))
+                    .await
+            }))
+        };
+        let initial_tasks = service.task_tracker.len();
+        let waiting = service.auto_lifecycle.wake_lock(&id).lock_owned().await;
+        let request = call();
+        tokio::task::yield_now().await;
+        request.abort();
+        let _ = request.await;
+        drop(waiting);
+        assert_eq!(
+            service.task_tracker.len(),
+            initial_tasks,
+            "cancelled lock wait must not spawn work"
+        );
+        assert_eq!(preparation_calls.load(Ordering::SeqCst), 0);
+
+        let request = call();
+        tokio::time::timeout(WAIT, gate.entered.notified())
+            .await
+            .unwrap();
+        request.abort();
+        let _ = request.await;
+        service
+            .auto_lifecycle
+            .wake_lock(&id)
+            .try_lock_owned()
+            .unwrap_err();
+        assert!(
+            service
+                .write_gate
+                .try_lock_for_read(&id, crate::service::write_gate::Reader::Test)
+                .is_none()
+        );
+        gate.release.add_permits(1);
+        // Preparation still completes its rollback after the response is gone.
+        let _settled =
+            tokio::time::timeout(WAIT, service.auto_lifecycle.wake_lock(&id).lock_owned())
+                .await
+                .unwrap();
+        assert_eq!(
+            preparation_calls.load(Ordering::SeqCst),
+            1,
+            "owned work must reach guest preparation before settling its rollback"
+        );
+        assert!(
+            service
+                .lookup_sandbox(&id)
+                .unwrap()
+                .state
+                .is_unowned(SandboxState::Started)
+        );
+        assert!(
+            node.calls().is_empty(),
+            "preparation refusal must precede capture"
+        );
     }
 }

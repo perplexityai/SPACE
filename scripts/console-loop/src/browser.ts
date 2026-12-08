@@ -17,6 +17,61 @@ export interface Ctx {
   shared: Record<string, string>;
 }
 
+// Every IPv4 address outside 127.0.0.0/8 in `text` as 127.0.0.<its last
+// octet>, so distinct hosts stay distinct.
+export function loopbackAddresses(text: string): string {
+  return text.replace(/\b(\d{1,3})\.\d{1,3}\.\d{1,3}\.(\d{1,3})\b/g, (address, first, last) => (first === '127' ? address : `127.0.0.${last}`));
+}
+
+// With --loopback-hosts: the JSON responses to the page's /admin/ and /api/
+// requests reach it with their IPv4 literals rewritten by `loopbackAddresses`
+// (a Kind node's address among them). Nothing else is: a hostname, an IPv6
+// address, any other response or an event stream reaches the screenshots and
+// videos as it is. A redirect is handed to the page unfollowed, as the
+// console would get it.
+export async function showLoopbackHostsOnly(context: BrowserContext): Promise<void> {
+  await context.route((url) => /^\/(admin|api)\//.test(url.pathname), async (route) => {
+    if ((route.request().headers().accept ?? '').includes('text/event-stream')) return route.fallback();
+    const response = await route.fetch({ maxRedirects: 0 });
+    if (!(response.headers()['content-type'] ?? '').includes('json')) return route.fulfill({ response });
+    return route.fulfill({ response, body: loopbackAddresses(await response.text()) });
+  });
+}
+
+// A button on the page: its visible text, whitespace collapsed, and its
+// accessible name. An icon inside a button lends the name its label, so the
+// name of a button showing "Check v2 drain readiness" is "eye Check v2 drain readiness".
+export interface ButtonCandidate {
+  text: string;
+  name: string;
+}
+
+// The index of the one button `label` names: by its visible text, or by its
+// whole accessible name, either exactly, so a label never picks a longer
+// button that only starts with it. Null when no button matches; an error
+// when more than one does, since clicking the first would be a guess.
+export function clickTarget(buttons: ButtonCandidate[], label: string): number | null {
+  const wanted = label.trim().replace(/\s+/g, ' ');
+  const matches = buttons.flatMap((button, index) => (button.text === wanted || button.name === wanted ? [index] : []));
+  if (matches.length > 1) {
+    throw new Error(`--click ${JSON.stringify(label)} matches ${matches.length} buttons: ${matches.map((i) => JSON.stringify(buttons[i].text || buttons[i].name)).join(', ')}`);
+  }
+  return matches.length ? matches[0] : null;
+}
+
+// The page's visible buttons as `clickTarget` reads them.
+export async function buttonCandidates(page: Page): Promise<{ locator: Locator; candidate: ButtonCandidate }[]> {
+  const found = [];
+  for (const locator of await page.getByRole('button').all()) {
+    const text = (await locator.innerText().catch(() => '')).trim().replace(/\s+/g, ' ');
+    const snapshot = await locator.ariaSnapshotJSON({ depth: 1 }).catch(() => null);
+    const node = Array.isArray(snapshot) ? snapshot[0] : null;
+    const name = node && typeof node === 'object' && !Array.isArray(node) && typeof node.name === 'string' ? node.name : text;
+    found.push({ locator, candidate: { text, name } });
+  }
+  return found;
+}
+
 export async function newContext(
   browser: Browser,
   { viewport = { width: 1440, height: 900 }, videoDir }: { viewport?: { width: number; height: number }; videoDir?: string } = {},
@@ -102,25 +157,35 @@ export async function confirmPopover(page: Page, okName?: RegExp): Promise<void>
   await button.click();
 }
 
-// An admin API call from the page, with the console's own session.
-export async function adminFetch(page: Page, method: string, apiPath: string, body?: unknown): Promise<{ status: number; json: any }> {
-  return page.evaluate(async ({ method, apiPath, body }) => {
+// An admin API call from the page, with the console's own session. With
+// `timeoutMs`, a call that has not answered by then is aborted and reads as
+// status 0, so a poll's deadline holds.
+export async function adminFetch(
+  page: Page, method: string, apiPath: string, body?: unknown, { timeoutMs }: { timeoutMs?: number } = {},
+): Promise<{ status: number; json: any }> {
+  return page.evaluate(async ({ method, apiPath, body, timeoutMs }) => {
     const token = localStorage.getItem('token');
-    const response = await fetch(apiPath, {
-      method,
-      headers: {
-        'content-type': 'application/json',
-        ...(token ? { authorization: `Bearer ${token}` } : {}),
-        ...(method !== 'GET' ? { 'idempotency-key': crypto.randomUUID() } : {}),
-      },
-      body: body === undefined ? undefined : JSON.stringify(body),
-      redirect: 'error',
-    });
-    const raw = await response.text();
-    let json: unknown = null;
-    try { json = JSON.parse(raw); } catch { /* not JSON */ }
-    return { status: response.status, json };
-  }, { method, apiPath, body });
+    try {
+      const response = await fetch(apiPath, {
+        method,
+        headers: {
+          'content-type': 'application/json',
+          ...(token ? { authorization: `Bearer ${token}` } : {}),
+          ...(method !== 'GET' ? { 'idempotency-key': crypto.randomUUID() } : {}),
+        },
+        body: body === undefined ? undefined : JSON.stringify(body),
+        redirect: 'error',
+        signal: timeoutMs === undefined ? undefined : AbortSignal.timeout(Math.max(1, timeoutMs)),
+      });
+      const raw = await response.text();
+      let json: unknown = null;
+      try { json = JSON.parse(raw); } catch { /* not JSON */ }
+      return { status: response.status, json };
+    } catch (err) {
+      if (timeoutMs !== undefined && err instanceof DOMException && err.name === 'TimeoutError') return { status: 0, json: null };
+      throw err;
+    }
+  }, { method, apiPath, body, timeoutMs });
 }
 
 export async function signIn(c: Ctx, email: string, password: string): Promise<void> {
@@ -137,7 +202,7 @@ export async function waitForStatus(c: Ctx, id: string, want: string[], timeoutM
   const deadline = Date.now() + timeoutMs;
   let last = '';
   while (Date.now() < deadline) {
-    const response = await adminFetch(c.page, 'GET', `/admin/api/v1/sandboxes/${id}`);
+    const response = await adminFetch(c.page, 'GET', `/admin/api/v1/sandboxes/${id}`, undefined, { timeoutMs: Math.min(15_000, deadline - Date.now()) });
     last = response.json?.status ?? `http ${response.status}`;
     if (want.includes(last)) return last;
     await c.page.waitForTimeout(2000);

@@ -27,13 +27,8 @@
 
 ## Tests
 
-Follow "Privileged tests and the CI host" in `docs/rust/space-conventions.md`.
-
 - `run` and its policy loader dial the production host-control socket; give
   the code under test its own `PolicyLoader`.
 - A test must not reach the relay's marked dial (`SO_MARK` needs a
   capability); pass a test connector where the code takes one, as host-bound
   HTTP does.
-
-Module moves change log targets: see "Log targets" in
-`docs/rust/space-conventions.md`.

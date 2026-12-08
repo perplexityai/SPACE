@@ -20,10 +20,10 @@ not automatic proof that the document is stale. Localized `AGENTS.md` files add
 constraints for their subtrees.
 
 Every workspace crate has a layer. A new or moved crate lives in its layer's
-directory under `crates/`, whose `AGENTS.md` says what belongs there; crates
-that predate those directories are listed in `[rules.layers.unmoved]` until
-they move. archcheck's `layers` rule (`crates/tools/archcheck/README.md`)
-enforces placement and dependency direction.
+directory under `crates/`, whose `AGENTS.md` says what belongs there and what
+it may depend on; `crates/AGENTS.md` says how to choose the layer. archcheck's
+`layers` rule (`cargo arch`, `crates/tools/archcheck/README.md`) enforces
+placement and dependency direction.
 
 Repository skills live under `.agents/plugins/pplx-space/skills/` and are
 exposed through `.agents/skills/` and `.claude/skills/`. Load a skill only when
@@ -40,6 +40,20 @@ its description matches the task.
   transition exceptions.
 - Existing validators and CI guards are the enforcement source. Do not restate
   their implementation in agent instructions.
+
+## Mixed-version safety
+
+Assume old and new versions coexist during deploys and rollbacks. For schema,
+protocol, metric, recovery, or automatic-behavior changes, explain in the PR
+how both versions remain compatible, including persisted and in-flight state,
+and what rollback actually executes or requires. Add focused compatibility
+evidence; current-version tests and the existence of down SQL are not enough.
+
+Do not remove compatibility until prerequisite releases are deployed and the
+rollback target no longer needs it. Merged is not deployed; prerequisites in
+the same release do not count. If that cannot be verified, stop and request
+maintainer confirmation before recommending merge. Stage new customer-affecting
+automation behind a default-off switch unless a maintainer approves otherwise.
 
 ## Public-safe reproductions
 
@@ -72,8 +86,9 @@ text; keep deployment-specific values in private caller configuration.
 Treat live SPACE infrastructure as production-sensitive. Prefer read-only
 inspection and normal reconciliation. Destructive operations require explicit
 approval from a cluster administrator who understands the exact target, blast
-radius, rollback, and verification plan. The `space-infrastructure` skill owns
-the execution requirements.
+radius, rollback, and verification plan. The `space-infrastructure` skill,
+when the deployment supplies it, or the deployment's administration runbook
+otherwise, owns the execution requirements.
 
 ## Completion boundary
 

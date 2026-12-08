@@ -28,6 +28,10 @@ pub enum BeginActivationError {
     },
     #[error(transparent)]
     RuntimeUpgrade(#[from] RuntimeUpgradeFenceError),
+    /// The activation expected the sandbox on an earlier node execution;
+    /// another activation ran since.
+    #[error("sandbox was activated by another execution since this activation was decided")]
+    ExecutionChanged,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -173,10 +177,14 @@ pub fn update_state_superseding_activation_in_transaction(
               WHERE sandbox_id = ?1 AND cleanup_id = ?2",
             params![id, episode.id.to_string()],
         )?;
+        // A cleanup-owned row keeps its cleanup state until the admission
+        // write below, so it moves to `stopping`, the teardown transition
+        // that allows no intent; its combined status is unchanged.
         conn.execute(
             "UPDATE sandboxes
                 SET cleanup_completion = NULL,
-                    cleanup_keep_filesystem = NULL
+                    cleanup_keep_filesystem = NULL,
+                    state = CASE WHEN cleanup_state IS NULL THEN state ELSE 'stopping' END
               WHERE id = ?1
                 AND cleanup_completion = ?2
                 AND cleanup_keep_filesystem = ?3",
@@ -212,6 +220,10 @@ pub struct ActivationRouteAdmission<'a> {
     /// The runtime upgrade this activation is the cold boot of. Only the
     /// upgrade fencing the sandbox, in its `booting` phase, passes the fence.
     pub runtime_upgrade: Option<RuntimeUpgradeOperationId>,
+    /// The node execution the caller decided this activation on, checked in
+    /// the claim's transaction: `Some` refuses a sandbox another activation
+    /// has moved to another execution since.
+    pub expected_node_execution: Option<Option<SandboxActivationAttemptId>>,
 }
 
 /// Claim the caller-observed sandbox state for activation.
@@ -246,6 +258,11 @@ pub fn begin_activation_with_route_evidence(
         return Ok(None);
     }
     admit_past_runtime_upgrade_fence(&tx, id, route_admission.runtime_upgrade)??;
+    if let Some(expected) = route_admission.expected_node_execution
+        && get_sandbox(&tx, id)?.is_some_and(|row| row.node_execution_id != expected)
+    {
+        return Err(BeginActivationError::ExecutionChanged);
+    }
     let keep_filesystem = true;
     // Only activation authorizes node allocation. Filesystem-only staging keeps
     // an unbound request identity and must not become an allocation predecessor.
@@ -389,7 +406,7 @@ pub fn mark_teardown_suspend_backup_permanently_failed(
          SET failure_reason = ?1,
              updated_at = ?2
          WHERE id = ?3
-           AND state = 'suspending'
+           AND unowned_state = 'suspending'
            AND current_local_artifact_id = ?4
            AND (failure_reason IS NULL OR failure_reason != ?1)",
         params![reason, now()?, id, staged_artifact.to_string()],
@@ -432,7 +449,7 @@ pub fn clear_teardown_suspend_backup_permanently_failed(
          SET failure_reason = NULL,
              updated_at = ?1
          WHERE id = ?2
-           AND state IN ('suspending', 'suspended')
+           AND unowned_state IN ('suspending', 'suspended')
            AND current_local_artifact_id = ?3
            AND failure_reason = ?4",
         params![now()?, id, staged_artifact.to_string(), marker],
@@ -443,7 +460,7 @@ pub fn clear_teardown_suspend_backup_permanently_failed(
         "SELECT EXISTS (
              SELECT 1 FROM sandboxes
              WHERE id = ?1
-               AND state IN ('suspending', 'suspended')
+               AND unowned_state IN ('suspending', 'suspended')
                AND current_local_artifact_id = ?2
          )",
         params![id, staged_artifact.to_string()],
@@ -536,7 +553,7 @@ pub fn complete_resident_wake_operation(
     let tx = immediate_transaction(conn)?;
     let row = get_sandbox(&tx, id)?.ok_or(ActivationOperationError::MissingSandbox)?;
     let actual = &row.space_api_route_identity;
-    if row.state != target {
+    if !row.state.is_unowned(target) {
         return Err(ActivationOperationError::InvalidTarget);
     }
     if cleanup_episode(&tx, id)?.is_some() {
@@ -554,8 +571,8 @@ pub fn complete_resident_wake_operation(
     let generation = route
         .execution_generation
         .ok_or(ActivationOperationError::RouteMismatch)?;
-    let target =
-        activation_completed_target(target).ok_or(ActivationOperationError::InvalidTarget)?;
+    let target = activation_completed_target(target.into())
+        .ok_or(ActivationOperationError::InvalidTarget)?;
     let previous: (Option<i64>, Option<String>, Option<String>, Option<String>) = tx.query_row(
         "SELECT transition_receipt_execution_generation, transition_receipt_activation_attempt_id,
                 transition_receipt_kind, transition_receipt_target_state
@@ -605,8 +622,8 @@ pub fn complete_resident_wake_operation(
     tx.commit().map_err(Into::into)
 }
 
-fn activation_completed_target(state: SandboxState) -> Option<SandboxTransitionTargetState> {
-    match state {
+fn activation_completed_target(state: SandboxStatus) -> Option<SandboxTransitionTargetState> {
+    match state.unowned()? {
         SandboxState::Created => Some(SandboxTransitionTargetState::Created),
         SandboxState::Started => Some(SandboxTransitionTargetState::Started),
         SandboxState::Paused => Some(SandboxTransitionTargetState::Paused),
@@ -622,8 +639,9 @@ fn persist_activation_completed_receipt(
     tx: &Transaction<'_>,
     sandbox_id: &str,
     cleanup_id: SandboxCleanupEpisodeId,
-    target_state: SandboxState,
+    target_state: impl Into<SandboxStatus>,
 ) -> Result<()> {
+    let target_state = target_state.into();
     let Some(episode) = cleanup_episode(tx, sandbox_id)?.filter(|episode| episode.id == cleanup_id)
     else {
         return Ok(());
@@ -775,9 +793,8 @@ pub fn complete_create(
     )?;
     if changed == 1 {
         if publish_activation_completion {
-            let target_state = get_sandbox(&tx, id)?
-                .map(|row| row.state)
-                .unwrap_or(SandboxState::Created);
+            let target_state =
+                get_sandbox(&tx, id)?.map_or(SandboxState::Created.into(), |row| row.state);
             persist_activation_completed_receipt(&tx, id, cleanup_id, target_state)?;
         }
         tx.execute(
@@ -847,7 +864,7 @@ pub fn mark_restore_succeeded(
         emit_sandbox_state_event(
             id,
             SandboxEventType::RestoreCompleted,
-            Some(SandboxState::Restoring.as_str()),
+            Some(Ok(SandboxState::Restoring.into())),
             "restore_succeeded",
             "mark_restore_succeeded",
             final_state,
@@ -881,10 +898,12 @@ fn arm_auto_lifecycle_after_activation(conn: &Connection, id: &str) -> Result<()
     Ok(())
 }
 
-pub fn begin_suspend(conn: &Connection, id: &str) -> Result<bool> {
+pub fn begin_suspend(conn: &Connection, id: &str, artifact_id: LocalArtifactId) -> Result<bool> {
     let changed = conn.execute(
         "UPDATE sandboxes
          SET state = 'suspending',
+             suspend_attempt_artifact_id = ?3,
+             suspend_attempt_started_at = ?1,
              restore_origin = NULL,
              restore_phase = NULL,
              restore_storage_uri = NULL,
@@ -902,7 +921,7 @@ pub fn begin_suspend(conn: &Connection, id: &str) -> Result<bool> {
              updated_at = ?1
          WHERE id = ?2 AND state = 'paused'
            AND cleanup_completion IS NULL AND cleanup_keep_filesystem IS NULL",
-        params![now()?, id],
+        params![now()?, id, artifact_id.to_string()],
     )?;
     Ok(changed == 1)
 }
@@ -911,6 +930,7 @@ pub fn begin_teardown_suspend(
     conn: &Connection,
     id: &str,
     execution_generation: ExecutionGeneration,
+    artifact_id: LocalArtifactId,
 ) -> Result<SupersededTeardownGeneration> {
     let tx = immediate_transaction(conn)?;
     let claim = ensure_teardown_suspend_operation(&tx, id, execution_generation)?;
@@ -918,6 +938,8 @@ pub fn begin_teardown_suspend(
     let changed = tx.execute(
         "UPDATE sandboxes
          SET state = 'suspending',
+             suspend_attempt_artifact_id = ?3,
+             suspend_attempt_started_at = ?1,
              restore_origin = NULL,
              restore_phase = NULL,
              restore_storage_uri = NULL,
@@ -935,7 +957,7 @@ pub fn begin_teardown_suspend(
              updated_at = ?1
          WHERE id = ?2
            AND state = 'paused'",
-        params![now()?, id],
+        params![now()?, id, artifact_id.to_string()],
     )?;
     if changed != 1 {
         return Err(Error::no_rows());
@@ -963,7 +985,7 @@ pub fn rollback_suspending_to_paused(conn: &Connection, id: &str) -> Result<bool
              state_changed_at = CASE WHEN state != 'paused' THEN ?1 ELSE state_changed_at END,
              updated_at = ?1
          WHERE id = ?2
-           AND state = 'suspending'",
+           AND unowned_state = 'suspending'",
         params![now()?, id],
     )?;
     Ok(changed == 1)
@@ -985,8 +1007,8 @@ pub fn mark_suspending_quarantined(
     )
 }
 
-#[cfg(any(test, feature = "test-support"))]
-pub fn mark_starting_quarantined(
+#[cfg(test)]
+pub(crate) fn mark_starting_quarantined(
     conn: &Connection,
     id: &str,
     reason_code: SandboxQuarantineReasonCode,
@@ -1004,7 +1026,7 @@ pub fn mark_starting_quarantined(
 }
 
 #[cfg(any(test, feature = "test-support"))]
-pub fn mark_restoring_quarantined(
+pub(crate) fn mark_restoring_quarantined(
     conn: &Connection,
     id: &str,
     reason_code: SandboxQuarantineReasonCode,
@@ -1021,13 +1043,13 @@ pub fn mark_restoring_quarantined(
     )
 }
 
-#[cfg(any(test, feature = "test-support"))]
-pub fn rollback_starting(conn: &Connection, id: &str, state: SandboxState) -> Result<bool> {
+#[cfg(test)]
+pub(crate) fn rollback_starting(conn: &Connection, id: &str, state: SandboxState) -> Result<bool> {
     rollback_activation_state(conn, id, SandboxState::Starting, state)
 }
 
-#[cfg(any(test, feature = "test-support"))]
-pub fn rollback_restoring(conn: &Connection, id: &str, state: SandboxState) -> Result<bool> {
+#[cfg(test)]
+pub(crate) fn rollback_restoring(conn: &Connection, id: &str, state: SandboxState) -> Result<bool> {
     rollback_activation_state(conn, id, SandboxState::Restoring, state)
 }
 

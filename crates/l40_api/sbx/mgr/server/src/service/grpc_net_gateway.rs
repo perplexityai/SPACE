@@ -15,13 +15,17 @@
 //! point. In-flight guest connections through the old gateway drop; that is
 //! the accepted cost of cycling and why nothing cycles automatically.
 
+use std::time::Duration;
+
 use pplx_space_events::{
     SandboxEventDetails, SandboxEventSource, SandboxEventTrigger, SandboxEventType,
     emit_sandbox_event,
 };
+use pplx_space_node_mgr_client::proto::StopProcessRequest;
+use tonic::{Request, Response, Status};
 
 use super::tail_support::connect_node;
-use super::*;
+use super::{ALLOW_SANDBOX_OPERATOR, SandboxManagerService};
 use crate::proto::{CycleNetGatewayRequest, CycleNetGatewayResponse};
 
 /// Bounded waits for the old gateway to exit: after SIGTERM, then after the
@@ -42,6 +46,9 @@ enum NetGatewayKillOutcome {
     Sigterm,
     Sigkill,
     OldProcessAlreadyGone,
+    /// The runtime supervisor stopped the old gateway while launching its
+    /// replacement on the old gateway's listening sockets.
+    Replaced,
 }
 
 impl NetGatewayKillOutcome {
@@ -50,6 +57,7 @@ impl NetGatewayKillOutcome {
             Self::Sigterm => "sigterm",
             Self::Sigkill => "sigkill",
             Self::OldProcessAlreadyGone => "old_process_already_gone",
+            Self::Replaced => "replaced",
         }
     }
 }
@@ -109,8 +117,8 @@ impl SandboxManagerService {
             base_details(),
         );
         let fail = |error: String| {
-            pplx_space_metrics::sandbox::worker::net_gateway_cycle(
-                pplx_space_metrics::sandbox::worker::NetGatewayCycleResult::Error,
+            crate::metrics::sandbox::worker::net_gateway_cycle(
+                crate::metrics::sandbox::worker::NetGatewayCycleResult::Error,
             );
             emit_sandbox_event(
                 &id,
@@ -121,6 +129,82 @@ impl SandboxManagerService {
             Status::internal(error)
         };
 
+        let (new_pid, inherited_sockets, kill_outcome) = self
+            .replace_or_relaunch_netgtw(&sandbox, uid, old_pid, req.hand_over_sockets)
+            .await
+            .map_err(fail)?;
+
+        crate::metrics::sandbox::worker::net_gateway_cycle(
+            crate::metrics::sandbox::worker::NetGatewayCycleResult::Ok,
+        );
+        emit_sandbox_event(
+            &id,
+            SandboxEventType::NetGatewayCycleCompleted,
+            SandboxEventSource::SbxManager,
+            base_details()
+                .pid(new_pid.to_string())
+                .result(kill_outcome.as_str()),
+        );
+
+        Ok(Response::new(CycleNetGatewayResponse {
+            old_pid,
+            new_pid,
+            old_build_git_sha,
+            inherited_sockets,
+        }))
+    }
+
+    /// Cycle the gateway, returning its replacement's pid, the sockets it
+    /// took over and how the old one ended. With handover, one node-manager
+    /// launch replaces the old gateway and passes its listening sockets on.
+    /// Any other answer falls back to stopping and relaunching it: a node
+    /// that predates the handover returns the old pid, or refuses a gateway
+    /// without launch evidence, and a handover can fail after the old
+    /// gateway stopped. The fallback converges whether the old gateway is
+    /// still running, already gone, or replaced.
+    async fn replace_or_relaunch_netgtw(
+        &self,
+        sandbox: &crate::db::SandboxRow,
+        uid: u32,
+        old_pid: u32,
+        hand_over_sockets: bool,
+    ) -> Result<(u32, u32, NetGatewayKillOutcome), String> {
+        let id = &sandbox.id;
+        if hand_over_sockets {
+            match self.watchdog.replace_netgtw(id, uid, old_pid).await {
+                Ok(replaced) if replaced.pid != old_pid => {
+                    return Ok((
+                        replaced.pid,
+                        replaced.inherited_sockets,
+                        NetGatewayKillOutcome::Replaced,
+                    ));
+                }
+                Ok(_) => tracing::info!(
+                    sandbox_id = %id,
+                    old_pid,
+                    "node cannot hand net-gateway sockets over; stopping and relaunching it"
+                ),
+                Err(error) => tracing::warn!(
+                    sandbox_id = %id,
+                    old_pid,
+                    %error,
+                    "net-gateway handover failed; stopping and relaunching it"
+                ),
+            }
+        }
+        let (new_pid, kill_outcome) = self.stop_and_relaunch_netgtw(sandbox, uid, old_pid).await?;
+        Ok((new_pid, 0, kill_outcome))
+    }
+
+    /// Cycle by stopping the old gateway, then launching one that binds
+    /// fresh sockets: what every node supports.
+    async fn stop_and_relaunch_netgtw(
+        &self,
+        sandbox: &crate::db::SandboxRow,
+        uid: u32,
+        old_pid: u32,
+    ) -> Result<(u32, NetGatewayKillOutcome), String> {
+        let id = sandbox.id.clone();
         // Kill the old gateway through node-manager: SIGTERM with a bounded
         // wait, then SIGKILL. The explicit pid matters — node-manager's
         // fallback pid is whichever sidecar launched most recently.
@@ -131,7 +215,7 @@ impl SandboxManagerService {
         // gateway or recovers the watchdog's already-live replacement.
         let mut node_client = connect_node(&self.node_manager)
             .await
-            .map_err(|error| fail(format!("cannot connect to node-manager: {error}")))?;
+            .map_err(|error| format!("cannot connect to node-manager: {error}"))?;
         let term_signalled = node_client
             .stop_process(StopProcessRequest {
                 execution_fence: sandbox.node_execution_fence(),
@@ -140,7 +224,7 @@ impl SandboxManagerService {
                 pid: Some(old_pid),
             })
             .await
-            .map_err(|error| fail(format!("stop net-gateway (SIGTERM) failed: {error}")))?
+            .map_err(|error| format!("stop net-gateway (SIGTERM) failed: {error}"))?
             .get_ref()
             .success;
         let mut kill_outcome = if term_signalled {
@@ -157,7 +241,7 @@ impl SandboxManagerService {
                     pid: Some(old_pid),
                 })
                 .await
-                .map_err(|error| fail(format!("stop net-gateway (SIGKILL) failed: {error}")))?
+                .map_err(|error| format!("stop net-gateway (SIGKILL) failed: {error}"))?
                 .get_ref()
                 .success;
             kill_outcome = if kill_signalled {
@@ -170,7 +254,7 @@ impl SandboxManagerService {
             // wrong on the node. An unsignalled (already-gone) pid with a
             // live symlink means the watchdog already relaunched — converge.
             if kill_signalled && !wait_for_netgtw_death(&id, NETGTW_CYCLE_KILL_GRACE).await {
-                return Err(fail("net-gateway did not exit after SIGKILL".to_string()));
+                return Err("net-gateway did not exit after SIGKILL".to_string());
             }
         }
 
@@ -184,25 +268,9 @@ impl SandboxManagerService {
             .watchdog
             .relaunch_netgtw(&id, uid)
             .await
-            .map_err(|error| fail(format!("relaunch net-gateway failed: {error}")))?;
+            .map_err(|error| format!("relaunch net-gateway failed: {error}"))?;
 
-        pplx_space_metrics::sandbox::worker::net_gateway_cycle(
-            pplx_space_metrics::sandbox::worker::NetGatewayCycleResult::Ok,
-        );
-        emit_sandbox_event(
-            &id,
-            SandboxEventType::NetGatewayCycleCompleted,
-            SandboxEventSource::SbxManager,
-            base_details()
-                .pid(new_pid.to_string())
-                .result(kill_outcome.as_str()),
-        );
-
-        Ok(Response::new(CycleNetGatewayResponse {
-            old_pid,
-            new_pid,
-            old_build_git_sha,
-        }))
+        Ok((new_pid, kill_outcome))
     }
 }
 
@@ -218,3 +286,6 @@ async fn wait_for_netgtw_death(sandbox_id: &str, grace: Duration) -> bool {
     }
     true
 }
+
+#[cfg(test)]
+mod tests;

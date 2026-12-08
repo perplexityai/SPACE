@@ -12,24 +12,26 @@ workspace = true
 
 [features]
 default = []
-# Forwarded by the binary; the library owns the service body that is traced.
-otel = ["pplx-space-common-svc/otel"]
-datadog = ["otel", "pplx-space-common-svc/datadog"]
+# Turn on telemetry for this crate's own tests, such as the sparse-accounting
+# benchmark, through the service-host dev-dependency. `space-volmgr-svc`
+# enables service-host's features itself.
+otel = ["pplx-space-service-host/otel"]
+datadog = ["otel", "pplx-space-service-host/datadog"]
 # Deprecated for one release; use otel and datadog.
 datadog-otel = ["otel", "datadog"]
 
 [dependencies]
 async-trait = { workspace = true }
-dashmap = { workspace = true }
 futures-util = { workspace = true }
 nix = { workspace = true, features = ["time"] }
-rusqlite = { workspace = true }
+pplx-space-artifact-model = { workspace = true }
+pplx-space-byok-model = { workspace = true, features = ["serde"] }
+pplx-space-subject-model = { workspace = true, features = ["serde"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
-sqlx = { workspace = true, features = ["macros", "migrate"] }
 thiserror = { workspace = true }
-uuid = { workspace = true, features = ["v7"] }
+uuid = { workspace = true, features = ["serde", "v7"] }
 zeroize = { workspace = true }
 zstd = { workspace = true }
 tokio = { workspace = true, features = ["fs", "macros", "net", "process", "rt", "signal", "sync", "time"] }
@@ -39,16 +41,33 @@ tonic = { workspace = true }
 tracing = { workspace = true }
 
 # internal
-pplx-space-common-core = { workspace = true, features = ["serde", "rusqlite"] }
-pplx-space-common-io = { workspace = true, features = ["reflink"] }
-pplx-space-common-jobs = { workspace = true }
-pplx-space-common-svc = { workspace = true }
-pplx-space-sqlite = { workspace = true }
+pplx-space-accounts = { workspace = true, features = ["serde"] }
+pplx-space-sandbox-model = { workspace = true }
+pplx-space-host-layout = { workspace = true }
+pplx-space-host-linux = { workspace = true }
+pplx-space-keyed-lock = { workspace = true }
+pplx-space-node-disk-admission = { workspace = true }
+pplx-space-common-grpc = { workspace = true }
+pplx-space-cpu-admission = { workspace = true }
+pplx-space-aes-gcm-stream = { workspace = true }
+pplx-space-reflink = { workspace = true }
+pplx-space-sparse-file = { workspace = true, features = ["sparse-read"] }
+pplx-space-grpc-rate-limiter = { workspace = true }
+pplx-space-grpc-server = { workspace = true }
+pplx-space-local-health = { workspace = true }
+pplx-space-page-cache = { workspace = true }
+pplx-space-service-mutex = { workspace = true }
+pplx-space-sandbox-grpc = { workspace = true }
+pplx-space-snapshot-model = { workspace = true, features = ["serde"] }
 pplx-space-credmgr-client = { workspace = true }
-pplx-space-metrics = { workspace = true }
+pplx-space-metrics-emit = { workspace = true }
 pplx-space-object-store = { workspace = true }
+pplx-space-uds-peer-auth = { workspace = true }
+pplx-space-unix-socket-bind = { workspace = true }
 pplx-space-volmgr-client = { workspace = true }
+pplx-space-volmgr-store = { workspace = true }
 pplx-space-node-mgr-client = { workspace = true }
+pplx-space-zstd-stream = { workspace = true }
 tempfile = { workspace = true }
 
 [dev-dependencies]
@@ -56,10 +75,22 @@ insta = { workspace = true }
 axum = { workspace = true }
 bytes = { workspace = true }
 pplx-space-common-grpc = { workspace = true }
+# The tests seed and inspect the jobs table directly and run standalone
+# workers; production reaches both only through pplx-space-volmgr-store.
+pplx-space-common-jobs = { workspace = true }
+pplx-space-cpu-admission = { workspace = true, features = ["test-support"] }
+pplx-space-volmgr-store = { workspace = true, features = ["test-support"] }
+pplx-space-zstd-stream = { workspace = true, features = ["test-support"] }
+rusqlite = { workspace = true }
+pplx-space-service-host = { workspace = true }
 pplx-space-test-env = { workspace = true }
 rstest = { workspace = true }
+http = { workspace = true }
 tonic-health = { workspace = true }
+tonic-prost = { workspace = true }
+tower = { workspace = true, features = ["util"] }
 tracing-subscriber = { workspace = true }
 # `test-util` enables `#[tokio::test(start_paused = true)]` so the codec
 # admission tests can assert a blocked acquire without real-time sleeps.
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
+# `io-util` reads the hard-exit child's stdout in the run tests.
+tokio = { workspace = true, features = ["io-util", "macros", "rt-multi-thread", "test-util"] }

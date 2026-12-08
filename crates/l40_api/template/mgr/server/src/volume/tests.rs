@@ -1,4 +1,5 @@
 pub(crate) mod catalog;
+mod environments;
 
 use super::*;
 use pplx_space_node_api_client::proto::{FindTemplateReleaseResponse, TemplateRelease};
@@ -30,6 +31,17 @@ fn authorized_release_fixture() -> AuthorizedReleaseFixture {
     }
 }
 
+/// A lookup of `base` by digest, or by tag when `hash` is empty, naming no
+/// environment.
+fn lookup(hash: &str) -> ReleaseLookup<'_> {
+    ReleaseLookup {
+        name: "base",
+        req_hash: hash,
+        req_tag: "",
+        environment: None,
+    }
+}
+
 #[rstest::rstest]
 fn scoped_release_response_must_acknowledge_the_org_and_exact_release(
     authorized_release_fixture: AuthorizedReleaseFixture,
@@ -40,7 +52,7 @@ fn scoped_release_response_must_acknowledge_the_org_and_exact_release(
         response: valid,
     } = authorized_release_fixture;
     assert_eq!(
-        parse_release_response("base", &hash, Some(org), false, valid.clone())
+        parse_release_response(lookup(&hash), Some(org), false, valid.clone())
             .unwrap()
             .hash,
         hash
@@ -49,7 +61,7 @@ fn scoped_release_response_must_acknowledge_the_org_and_exact_release(
     legacy_response.authorized_org_id = None;
     for requested_hash in ["", hash.as_str()] {
         let release =
-            parse_release_response("base", requested_hash, None, false, legacy_response.clone())
+            parse_release_response(lookup(requested_hash), None, false, legacy_response.clone())
                 .expect("unscoped callers accept releases from an older ClusterApi");
         assert_eq!(release.hash, hash);
     }
@@ -57,11 +69,11 @@ fn scoped_release_response_must_acknowledge_the_org_and_exact_release(
     let mut generic = legacy_response.clone();
     generic.template_visibility = TemplateVisibility::Generic.into();
     assert!(matches!(
-        parse_release_response("base", &hash, None, true, generic.clone()),
+        parse_release_response(lookup(&hash), None, true, generic.clone()),
         Err(FindReleaseError::InvalidResponse)
     ));
     generic.generic_authorized = true;
-    parse_release_response("base", &hash, None, true, generic)
+    parse_release_response(lookup(&hash), None, true, generic)
         .expect("generic-only catalog acknowledgement permits prefetch");
 
     for mutation in 0..6 {
@@ -76,12 +88,12 @@ fn scoped_release_response_must_acknowledge_the_org_and_exact_release(
             _ => unreachable!(),
         }
         assert!(matches!(
-            parse_release_response("base", &hash, Some(org), false, response),
+            parse_release_response(lookup(&hash), Some(org), false, response),
             Err(FindReleaseError::InvalidResponse)
         ));
     }
 }
-use pplx_space_common_core::types::TEMPLATE_ROOTFS_ZSTD_FILE;
+use pplx_space_artifact_model::TEMPLATE_ROOTFS_ZSTD_FILE;
 
 #[test]
 fn volmgr_admission_rejection_is_retryable() {
@@ -205,8 +217,6 @@ fn lookup_tag_returns_req_tag_or_default() {
 /// is in place).
 #[tokio::test]
 async fn do_pull_aborts_early_when_build_is_marked_deleting() {
-    use std::sync::Mutex;
-
     let conn = crate::db::test_conn();
     let hash = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     crate::db::upsert_build(
@@ -214,6 +224,7 @@ async fn do_pull_aborts_early_when_build_is_marked_deleting() {
         &crate::db::BuildUpsert {
             name: "seed",
             content_hash: hash,
+            cache_partition: crate::db::TemplateCachePartition::Legacy,
             build_date: "2026-01-01T00:00:00Z",
             manifest_json: "{}",
             runtime: "fc",
@@ -224,12 +235,13 @@ async fn do_pull_aborts_early_when_build_is_marked_deleting() {
     )
     .unwrap();
     // Eviction Phase 1: flip to deleting.
-    conn.execute(
-        "UPDATE template_builds SET state = 'deleting' WHERE name = ?1 AND content_hash = ?2",
-        rusqlite::params!["seed", hash],
-    )
-    .unwrap();
-    let db = Arc::new(Mutex::new(conn));
+    crate::db::mark_build_deleting_for_test(
+        &conn,
+        "seed",
+        hash,
+        crate::db::TemplateCachePartition::Legacy,
+    );
+    let db = crate::db::SharedConnection::new(conn);
 
     // `storage_uris` is empty; the early-abort check fires
     // before the storage-iteration loop so an empty list is
@@ -238,8 +250,12 @@ async fn do_pull_aborts_early_when_build_is_marked_deleting() {
     // different reason.
     let outcome = do_pull(
         db,
-        "seed",
-        hash,
+        ResolvedPull {
+            name: "seed",
+            content_hash: hash,
+            environment: None,
+            served_environment: None,
+        },
         &[],
         &[],
         None,
@@ -256,16 +272,18 @@ async fn do_pull_aborts_early_when_build_is_marked_deleting() {
 
 #[tokio::test]
 async fn do_pull_treats_empty_storage_locations_as_local_only_uncached() {
-    use std::sync::Mutex;
-
     let conn = crate::db::test_conn();
-    let db = Arc::new(Mutex::new(conn));
+    let db = crate::db::SharedConnection::new(conn);
     let hash = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
     let outcome = do_pull(
         db,
-        "seed",
-        hash,
+        ResolvedPull {
+            name: "seed",
+            content_hash: hash,
+            environment: None,
+            served_environment: None,
+        },
         &[],
         &[],
         None,
@@ -285,7 +303,7 @@ async fn do_pull_treats_empty_storage_locations_as_local_only_uncached() {
 async fn pull_flight_publishes_result_to_waiters_and_cleans_map() {
     let puller = VolumePuller::new();
     let key = PullKey::new("app-runtime", "sha256:test");
-    let flight = Arc::new(InFlightPull::new());
+    let flight = Arc::new(InFlightPull::default());
     puller
         .in_flight
         .lock()
@@ -300,6 +318,7 @@ async fn pull_flight_publishes_result_to_waiters_and_cleans_map() {
     guard.finish(PullTaskResult {
         outcome: PullOutcomeSnapshot::Materialized,
         path: PullPath::FreshPull,
+        required: None,
     });
 
     let result = tokio::time::timeout(std::time::Duration::from_secs(1), waiter)
@@ -319,7 +338,7 @@ async fn pull_flight_publishes_result_to_waiters_and_cleans_map() {
 async fn pull_flight_drop_notifies_waiters_without_result() {
     let puller = VolumePuller::new();
     let key = PullKey::new("app-runtime", "sha256:test");
-    let flight = Arc::new(InFlightPull::new());
+    let flight = Arc::new(InFlightPull::default());
     puller
         .in_flight
         .lock()
@@ -358,6 +377,7 @@ fn coalesced_materialized_result_is_tagged_and_counted() {
     let mut result = PullTaskResult {
         outcome: PullOutcomeSnapshot::Materialized,
         path: PullPath::FreshPull,
+        required: None,
     };
 
     assert!(result.mark_coalesced_if_materialized());
@@ -377,6 +397,7 @@ fn coalesced_non_materialized_result_keeps_owner_path() {
         let mut result = PullTaskResult {
             outcome,
             path: PullPath::FreshPull,
+            required: None,
         };
 
         assert!(!result.mark_coalesced_if_materialized());
@@ -522,243 +543,9 @@ async fn populate_orphaned_digest_dir(digest_dir: &Path) {
     .unwrap();
 }
 
-#[tokio::test]
-async fn cancelled_request_leaves_recoverable_state_for_next_caller() {
-    // The user-facing contract of the recovery design: if a previous
-    // GetTemplate caller's future was dropped right before the DB
-    // upsert, the disk artifacts they wrote are sufficient for the
-    // NEXT GetTemplate to register the build without re-downloading
-    // or re-decompressing anything. This test stands in for the
-    // hard-to-fixture "vol-mgr finished the pull, our spawn_blocking
-    // finished the decompress, caller's future was then dropped"
-    // sequence by constructing the resulting on-disk shape directly
-    // and calling the recovery helper.
-
-    // Fresh in-memory DB with the production schema.
-    let conn = crate::db::test_conn();
-    let db = Arc::new(Mutex::new(conn));
-
-    // Build the post-cancel disk state.
-    let tmp = tempfile::tempdir().unwrap();
-    let digest_dir = tmp.path();
-    populate_orphaned_digest_dir(digest_dir).await;
-
-    let name = "seed";
-    let content_hash = "sha256:cancellation-residue";
-
-    // Sanity: nothing in the DB yet.
-    assert!(
-        crate::db::get_build(&db.lock().unwrap(), name, content_hash)
-            .unwrap()
-            .is_none(),
-        "precondition: cancelled caller never wrote the row"
-    );
-
-    // The "next GetTemplate" calls recovery.
-    let rootfs_size = recover_from_digest_dir(&db, name, content_hash, digest_dir)
-        .await
-        .expect("orphaned digest dir must recover");
-    assert_eq!(
-        rootfs_size,
-        b"decompressed rootfs bytes (test fixture)".len() as u64
-    );
-
-    // The DB row is now present and the manifest is normalized — even
-    // though the on-disk manifest the cancelled caller left behind was
-    // the raw vol-mgr-pulled object.
-    let row = crate::db::get_build(&db.lock().unwrap(), name, content_hash)
-        .unwrap()
-        .expect("recovery must commit the row");
-    assert_eq!(row.state, "ready");
-    assert_eq!(row.artifact_size_bytes, rootfs_size);
-    let stored: serde_json::Value = serde_json::from_str(&row.manifest_json).unwrap();
-    assert_eq!(stored["name"], name);
-    assert_eq!(stored["content_hash"], content_hash);
-    assert_eq!(stored["bootable_artifact"], TEMPLATE_ROOTFS_FILE);
-    assert_eq!(
-        stored["files"][TEMPLATE_ROOTFS_FILE]["digest"], content_hash,
-        "normalize_template_manifest must have run on the recovered manifest"
-    );
-
-    // The on-disk manifest was also rewritten atomically so a future
-    // recovery (or any other reader of the digest dir) sees the
-    // normalized form.
-    let on_disk = tokio::fs::read_to_string(digest_dir.join("manifest.json"))
-        .await
-        .unwrap();
-    let on_disk: serde_json::Value = serde_json::from_str(&on_disk).unwrap();
-    assert_eq!(on_disk["content_hash"], content_hash);
-    assert_eq!(on_disk["bootable_artifact"], TEMPLATE_ROOTFS_FILE);
-}
-
-#[tokio::test]
-async fn partial_disk_state_does_not_recover() {
-    // Mid-pull cancellation that interrupts BEFORE the decompress
-    // completes leaves a digest dir without rootfs.ext4 — recovery
-    // MUST decline so the caller falls through to the normal pull
-    // path, which uses vol-mgr's skip-if-present to elide re-downloads
-    // and runs the missing decompress.
-
-    let conn = crate::db::test_conn();
-    let db = Arc::new(Mutex::new(conn));
-
-    let tmp = tempfile::tempdir().unwrap();
-    let digest_dir = tmp.path();
-    // Three source files present, but NO rootfs.ext4 — the residue of
-    // a pull that was cancelled after the downloads finished but
-    // before decompress ran.
-    tokio::fs::write(digest_dir.join("metadata.json"), b"{}")
-        .await
-        .unwrap();
-    tokio::fs::write(digest_dir.join("manifest.json"), b"{}")
-        .await
-        .unwrap();
-    tokio::fs::write(digest_dir.join(TEMPLATE_ROOTFS_ZSTD_FILE), b"zstd")
-        .await
-        .unwrap();
-
-    let outcome = recover_from_digest_dir(&db, "seed", "sha256:partial", digest_dir).await;
-    assert!(
-        outcome.is_err(),
-        "recovery must decline when rootfs.ext4 is absent"
-    );
-    assert!(
-        crate::db::get_build(&db.lock().unwrap(), "seed", "sha256:partial")
-            .unwrap()
-            .is_none(),
-        "DB row must not be created on partial-state recovery"
-    );
-}
-
-#[tokio::test]
-async fn recovery_accepts_legacy_manifest_without_zst_on_disk() {
-    // Legacy templates published before the zstd format only carry
-    // `rootfs.ext4` in `manifest.files`. After a successful pull the
-    // digest dir likewise has no `rootfs.ext4.zst`. Manifest-driven
-    // recovery must honor that and accept the directory even though
-    // the compressed sibling is absent on disk.
-
-    let conn = crate::db::test_conn();
-    let db = Arc::new(Mutex::new(conn));
-
-    let tmp = tempfile::tempdir().unwrap();
-    let digest_dir = tmp.path();
-    let content_hash = "sha256:legacy-recovery";
-
-    // Legacy on-disk shape: metadata + manifest listing only
-    // rootfs.ext4 + the rootfs itself. No .zst sibling.
-    tokio::fs::write(digest_dir.join("metadata.json"), br#"{"arch":"aarch64"}"#)
-        .await
-        .unwrap();
-    let legacy_manifest = format!(
-        r#"{{
-            "name": "seed",
-            "content_hash": "{content_hash}",
-            "build_date": "2026-05-12T19:10:53+00:00",
-            "runtime": "fc",
-            "arch": "x86_64",
-            "config": {{}},
-            "bootable_artifact": "rootfs.ext4",
-            "files": {{
-                "rootfs.ext4": {{ "digest": "{content_hash}", "size": 470163456 }}
-            }}
-        }}"#
-    );
-    tokio::fs::write(digest_dir.join("manifest.json"), legacy_manifest.as_bytes())
-        .await
-        .unwrap();
-    tokio::fs::write(
-        digest_dir.join(TEMPLATE_ROOTFS_FILE),
-        b"legacy rootfs bytes (test fixture)",
-    )
-    .await
-    .unwrap();
-    // Deliberately no rootfs.ext4.zst.
-
-    let rootfs_size = recover_from_digest_dir(&db, "seed", content_hash, digest_dir)
-        .await
-        .expect("legacy on-disk shape must recover without a .zst sibling");
-    assert_eq!(
-        rootfs_size,
-        b"legacy rootfs bytes (test fixture)".len() as u64
-    );
-
-    let row = crate::db::get_build(&db.lock().unwrap(), "seed", content_hash)
-        .unwrap()
-        .expect("legacy recovery must commit the row");
-    assert_eq!(row.state, "ready");
-    let stored: serde_json::Value = serde_json::from_str(&row.manifest_json).unwrap();
-    assert!(
-        stored["files"].get(TEMPLATE_ROOTFS_ZSTD_FILE).is_none(),
-        "normalized manifest must not invent a .zst entry the legacy template never had"
-    );
-}
-
-#[tokio::test]
-async fn recovery_declines_when_manifest_requires_zst_but_disk_lacks_it() {
-    // Inverse of the legacy case: when the manifest declares both
-    // rootfs.ext4 AND rootfs.ext4.zst (new format), recovery must
-    // require both on disk. A residue with the .zst sibling missing
-    // means the pull was interrupted before vol-mgr finished
-    // writing it; recovery must decline so the next caller's pull
-    // path re-fetches whatever's missing.
-
-    let conn = crate::db::test_conn();
-    let db = Arc::new(Mutex::new(conn));
-
-    let tmp = tempfile::tempdir().unwrap();
-    let digest_dir = tmp.path();
-    let content_hash = "sha256:new-format-partial";
-
-    tokio::fs::write(digest_dir.join("metadata.json"), br#"{"arch":"x86_64"}"#)
-        .await
-        .unwrap();
-    let new_format_manifest = format!(
-        r#"{{
-            "name": "seed",
-            "content_hash": "{content_hash}",
-            "build_date": "2026-05-19T19:28:29+00:00",
-            "runtime": "fc",
-            "arch": "x86_64",
-            "config": {{}},
-            "bootable_artifact": "rootfs.ext4",
-            "files": {{
-                "rootfs.ext4":     {{ "digest": "{content_hash}", "size": 474472448 }},
-                "rootfs.ext4.zst": {{
-                    "digest": "sha256:abcdef",
-                    "size": 118171754,
-                    "compression": {{ "codec": "zstd", "level": 3 }}
-                }}
-            }}
-        }}"#
-    );
-    tokio::fs::write(
-        digest_dir.join("manifest.json"),
-        new_format_manifest.as_bytes(),
-    )
-    .await
-    .unwrap();
-    tokio::fs::write(digest_dir.join(TEMPLATE_ROOTFS_FILE), b"rootfs bytes")
-        .await
-        .unwrap();
-    // No rootfs.ext4.zst — the manifest demands it, recovery must decline.
-
-    let outcome = recover_from_digest_dir(&db, "seed", content_hash, digest_dir).await;
-    assert!(
-        outcome.is_err(),
-        "manifest-listed file missing on disk must abort recovery"
-    );
-    assert!(
-        crate::db::get_build(&db.lock().unwrap(), "seed", content_hash)
-            .unwrap()
-            .is_none(),
-        "DB row must not be created when a manifest-listed file is missing"
-    );
-}
-
 #[test]
 fn build_manifest_pull_plan_dedups_zst_pair() {
-    use pplx_space_common_core::types::{
+    use pplx_space_template_manifest::{
         TemplateManifest, TemplateManifestCompression, TemplateManifestFile,
     };
 
@@ -834,7 +621,7 @@ fn build_manifest_pull_plan_handles_multiple_files_and_pairs() {
     // rootfs, the pull plan must (a) include every standalone file
     // and (b) apply the dedup rule to every `(X, X.zst)` pair, not
     // just the rootfs pair.
-    use pplx_space_common_core::types::{
+    use pplx_space_template_manifest::{
         TemplateManifest, TemplateManifestCompression, TemplateManifestFile,
     };
 
@@ -931,7 +718,7 @@ fn build_decompress_targets_pairs_every_zst_with_its_sibling() {
     // Symmetric to `build_manifest_pull_plan_handles_multiple_files_and_pairs`:
     // every `.zst` whose sibling is in the manifest becomes one
     // decompress target, regardless of whether it's the rootfs.
-    use pplx_space_common_core::types::{
+    use pplx_space_template_manifest::{
         TemplateManifest, TemplateManifestCompression, TemplateManifestFile,
     };
 
@@ -1092,11 +879,11 @@ fn recovery_normalizes_manifest_before_db_commit() {
     // `bootable_artifact`, `files["rootfs.ext4"]`). The fix re-runs
     // normalization on recovery so the DB row carries the same shape
     // a fresh pull would have committed.
-    let raw_manifest = pplx_space_common_core::types::TemplateManifest {
+    let raw_manifest = pplx_space_template_manifest::TemplateManifest {
         runtime: "fc".to_string(),
         ..Default::default()
     };
-    let metadata = pplx_space_common_core::types::TemplateMetadata {
+    let metadata = pplx_space_template_manifest::TemplateMetadata {
         arch: Some("aarch64".to_string()),
         ..Default::default()
     };
@@ -1160,11 +947,11 @@ fn normalize_patches_explicit_null_config_to_empty_object() {
     // `Value::Null`; without the null→{} patch the round-trip would
     // re-emit `"config": null` and the seed-register on-disk shape
     // would drift from the pre-typing one.
-    let raw_manifest = pplx_space_common_core::types::TemplateManifest {
+    let raw_manifest = pplx_space_template_manifest::TemplateManifest {
         config: serde_json::Value::Null,
         ..Default::default()
     };
-    let metadata = pplx_space_common_core::types::TemplateMetadata::default();
+    let metadata = pplx_space_template_manifest::TemplateMetadata::default();
     let normalized = crate::service::normalize_template_manifest(
         raw_manifest,
         "seed",
@@ -1183,9 +970,10 @@ fn normalize_patches_explicit_null_config_to_empty_object() {
 
 #[test]
 fn normalize_rejects_conflicting_execution_metadata() {
-    use pplx_space_common_core::types::{
-        Arch, ExecutionMetadata, GuestOperatingSystem, GuestPlatform, RuntimeIdentity, RuntimeKind,
-        RuntimeVersion,
+    use pplx_space_cpu_arch::Arch;
+    use pplx_space_execution_spec::RuntimeVersion;
+    use pplx_space_execution_spec::{
+        ExecutionMetadata, GuestOperatingSystem, GuestPlatform, RuntimeIdentity, RuntimeKind,
     };
 
     let metadata_execution = ExecutionMetadata::initial_firecracker(Arch::Aarch64, vec![]);
@@ -1202,10 +990,10 @@ fn normalize_rejects_conflicting_execution_metadata() {
         vec![],
     )
     .unwrap();
-    let mut raw_manifest = pplx_space_common_core::types::TemplateManifest::default();
+    let mut raw_manifest = pplx_space_template_manifest::TemplateManifest::default();
     raw_manifest.set_execution_metadata(manifest_execution);
-    let metadata = pplx_space_common_core::types::TemplateMetadata {
-        schema_version: Some(pplx_space_common_core::types::TEMPLATE_METADATA_SCHEMA_VERSION),
+    let metadata = pplx_space_template_manifest::TemplateMetadata {
+        schema_version: Some(pplx_space_template_manifest::TEMPLATE_METADATA_SCHEMA_VERSION),
         execution: Some(metadata_execution),
         arch: Some("aarch64".to_string()),
         ..Default::default()
@@ -1228,22 +1016,17 @@ fn normalize_rejects_conflicting_execution_metadata() {
 }
 
 #[tokio::test]
-async fn hash_mismatch_cleanup_removes_digest_dir_so_recovery_declines() {
+async fn hash_mismatch_cleanup_removes_digest_dir() {
     // Hash mismatch is the cluster-metadata-vs-S3 inconsistency signal.
     // The bad bytes have already been atomically renamed onto
-    // rootfs.ext4 by `decompress_rootfs` before we hash-verify, so if
-    // we leave the digest dir intact, the NEXT GetTemplate for this
-    // `(name, content_hash)` will hit `try_recover_from_disk`, find
-    // all four artifacts, and silently upsert a `state=ready` row
-    // pointing at unverified bytes. The cleanup MUST clear the dir
-    // before returning `HashMismatch`.
-
-    let conn = crate::db::test_conn();
-    let db = Arc::new(Mutex::new(conn));
-
+    // rootfs.ext4 by `decompress_rootfs` before we hash-verify, so the
+    // cleanup MUST clear the dir before returning `HashMismatch`: a dir
+    // left without a row blocks every later pull of the build until
+    // startup recovery drops it.
     let tmp = tempfile::tempdir().unwrap();
-    let digest_dir = tmp.path();
-    populate_orphaned_digest_dir(digest_dir).await;
+    let digest_dir = tmp.path().join("digest");
+    tokio::fs::create_dir_all(&digest_dir).await.unwrap();
+    populate_orphaned_digest_dir(&digest_dir).await;
     assert!(digest_dir.join(TEMPLATE_ROOTFS_FILE).exists());
 
     // Simulate the cleanup that runs on hash mismatch in
@@ -1252,43 +1035,151 @@ async fn hash_mismatch_cleanup_removes_digest_dir_so_recovery_declines() {
     // sync helper is what nodemgr's handler effectively runs
     // on the privileged side and is what we exercise here in
     // tests (no nodemgr running in this unit-test context).
-    cleanup_digest_dir_sync(digest_dir).unwrap();
+    cleanup_digest_dir_sync(&digest_dir).unwrap();
 
-    // Recovery MUST decline now — the bad rootfs.ext4 is gone.
-    let outcome = recover_from_digest_dir(&db, "seed", "sha256:mismatched", digest_dir).await;
-    assert!(
-        outcome.is_err(),
-        "post-mismatch recovery must decline; otherwise bad bytes get committed to DB"
-    );
-    assert!(
-        crate::db::get_build(&db.lock().unwrap(), "seed", "sha256:mismatched")
-            .unwrap()
-            .is_none(),
-        "no DB row may be created from a hash-mismatched pull"
-    );
+    assert!(!digest_dir.exists());
 }
 
-// PullCleanupGuard unit tests were removed when the cleanup
-// path moved to node-manager: Drop now spawns an async
-// `BtrfsDeleteTemplateSubvolume` RPC, which can't usefully be
-// tested without a running nodemgr. The on-disk-cleanup
-// behavior the old tests covered is exercised by the typed
-// `local.template_cache_lru_eviction_reclaims` smoke on kind
-// against a real nodemgr.
+/// A failed storage location's build dir is gone before the next location's
+/// attempt starts, since a pull refuses a build dir that exists when it
+/// starts. The cleanup the guard spawns lands in the attempt's slot and the
+/// failover loop waits for it. With no node-manager here, the guard removes
+/// the dir locally, as its fallback does.
+#[tokio::test(flavor = "current_thread")]
+async fn a_failed_location_s_cleanup_finishes_before_the_next_attempt() {
+    let tmp = tempfile::tempdir().unwrap();
+    let content_hash = format!("sha256:{}", "e".repeat(64));
+    let digest_dir = tmp.path().join("seed").join(&content_hash);
+    tokio::fs::create_dir_all(&digest_dir).await.unwrap();
+    populate_orphaned_digest_dir(&digest_dir).await;
+    let slot = PullCleanupSlot::default();
+
+    let mut guard = PullCleanupGuard::new("seed", &content_hash, &digest_dir, &slot);
+    guard.remove = |_, _, dir| {
+        Box::pin(async move {
+            cleanup_digest_dir_local_fallback(dir).await.unwrap();
+        })
+    };
+    drop(guard);
+    slot.finish().await;
+
+    assert!(!digest_dir.exists());
+    // Nothing left to wait for.
+    slot.finish().await;
+}
+
+/// A build dir on disk without a catalog row, laid out under `root` in
+/// `partition` as recovery keeps one.
+async fn place_rowless_build_dir(
+    root: &Path,
+    content_hash: &str,
+    partition: &TemplateCachePartition,
+) -> PathBuf {
+    let dir = root
+        .join("seed")
+        .join(partition.build_dir_name(content_hash));
+    tokio::fs::create_dir_all(&dir).await.unwrap();
+    for file in ["manifest.json", "metadata.json", TEMPLATE_ROOTFS_FILE] {
+        tokio::fs::write(dir.join(file), b"kept").await.unwrap();
+    }
+    dir
+}
+
+async fn assert_untouched(dir: &Path) {
+    for file in ["manifest.json", "metadata.json", TEMPLATE_ROOTFS_FILE] {
+        assert_eq!(tokio::fs::read(dir.join(file)).await.unwrap(), b"kept");
+    }
+}
+
+/// The manifest of a release bound to `partition`'s environment, or an
+/// unbound one for the legacy partition, as the partition probe reads it.
+fn probed_manifest(partition: &TemplateCachePartition) -> Vec<u8> {
+    use pplx_space_cpu_arch::Arch;
+    use pplx_space_execution_spec::ExecutionMetadata;
+    use pplx_space_template_manifest::TemplateManifest;
+    let mut manifest = TemplateManifest::default();
+    if let Some(environment) = partition.environment() {
+        manifest.set_execution_metadata(
+            ExecutionMetadata::initial_firecracker(Arch::X86_64, vec![])
+                .with_environment(environment),
+        );
+    }
+    serde_json::to_vec(&manifest).unwrap()
+}
+
+/// A pull whose release probes to the partition of a build dir that's on
+/// disk without a catalog row refuses retryably and leaves the dir as it
+/// found it: it neither adopts the dir nor downloads into it, whichever
+/// partition that is.
+#[rstest::rstest]
+#[case::legacy(false)]
+#[case::twin(true)]
+#[tokio::test]
+async fn a_pull_refuses_a_rowless_build_dir_and_deletes_nothing(#[case] twin: bool) {
+    use pplx_space_content_digest::Digest;
+    use pplx_space_execution_spec::EnvironmentReference;
+    let root = tempfile::tempdir().unwrap();
+    let content_hash = format!("sha256:{}", "c".repeat(64));
+    let partition = if twin {
+        TemplateCachePartition::Environment(EnvironmentReference::new(Digest::sha256([2; 32])))
+    } else {
+        TemplateCachePartition::Legacy
+    };
+    let dir = place_rowless_build_dir(root.path(), &content_hash, &partition).await;
+
+    let probed = release_partition(&probed_manifest(&partition), b"{}").unwrap();
+    assert_eq!(probed, partition);
+    let refusal = probed_partition_refusal(root.path(), "seed", &content_hash, probed)
+        .expect("the pull refuses its own partition's rowless dir");
+
+    assert_eq!(
+        refusal,
+        rowless_build_dir_refusal("seed", &content_hash, partition)
+    );
+    assert_untouched(&dir).await;
+}
+
+/// The probe-time refusal is scoped to the probed partition: a build dir
+/// without a row in another partition of the digest, such as a twin recovery
+/// keeps rowless because it can't read its manifest, doesn't refuse a pull
+/// that probes to the legacy partition. Driving the whole pull past that check
+/// needs a volume manager, which these tests don't serve.
+#[tokio::test]
+async fn a_rowless_dir_in_another_partition_does_not_block_a_pull() {
+    use pplx_space_content_digest::Digest;
+    use pplx_space_execution_spec::EnvironmentReference;
+    let root = tempfile::tempdir().unwrap();
+    let content_hash = format!("sha256:{}", "d".repeat(64));
+    let twin =
+        TemplateCachePartition::Environment(EnvironmentReference::new(Digest::sha256([2; 32])));
+    place_rowless_build_dir(root.path(), &content_hash, &twin).await;
+
+    let probed =
+        release_partition(&probed_manifest(&TemplateCachePartition::Legacy), b"{}").unwrap();
+    assert_eq!(probed, TemplateCachePartition::Legacy);
+    assert_eq!(
+        probed_partition_refusal(root.path(), "seed", &content_hash, probed),
+        None
+    );
+    assert_eq!(
+        probed_partition_refusal(root.path(), "seed", &content_hash, twin),
+        Some(rowless_build_dir_refusal("seed", &content_hash, twin))
+    );
+}
 
 /// A credential that can write the artifact prefix can replace the compressed
 /// rootfs and keep the manifest's declared expanded digest equal to the
 /// release hash. The bytes that would boot must be rehashed and refused, and
-/// they must never reach the rootfs path: disk recovery adopts whatever sits
-/// there, so a refusal that published first would still be recoverable.
+/// they must never reach the rootfs path, where a refusal that published
+/// first would leave unverified bytes at the path sandboxes boot from.
 #[rstest::rstest]
-#[case(pplx_space_common_core::types::HashAlg::Sha256)]
-#[case(pplx_space_common_core::types::HashAlg::Blake3)]
+#[case(pplx_space_content_digest::HashAlg::Sha256)]
+#[case(pplx_space_content_digest::HashAlg::Blake3)]
 #[tokio::test(start_paused = true)]
 async fn materialize_rootfs_rejects_decoded_bytes_that_disagree_with_the_release_hash(
-    #[case] algorithm: pplx_space_common_core::types::HashAlg,
+    #[case] algorithm: pplx_space_content_digest::HashAlg,
 ) {
-    use pplx_space_common_core::types::{
+    use pplx_space_template_manifest::{
         TemplateManifest, TemplateManifestCompression, TemplateManifestFile,
     };
 
@@ -1359,7 +1250,7 @@ async fn materialize_rootfs_rejects_decoded_bytes_that_disagree_with_the_release
     }
     assert!(
         !rootfs_path.exists(),
-        "replaced bytes must not be published at the rootfs path, or recovery could adopt them"
+        "replaced bytes must not be published at the rootfs path"
     );
 }
 
@@ -1368,7 +1259,7 @@ async fn materialize_rootfs_rejects_decoded_bytes_that_disagree_with_the_release
 #[case::compressed(true)]
 #[tokio::test]
 async fn materialize_blake3_release(#[case] compressed: bool) {
-    use pplx_space_common_core::types::{TemplateManifest, TemplateManifestFile, TemplateMetadata};
+    use pplx_space_template_manifest::{TemplateManifest, TemplateManifestFile, TemplateMetadata};
     let directory = tempfile::tempdir().unwrap();
     let rootfs = directory.path().join(TEMPLATE_ROOTFS_FILE);
     std::fs::write(&rootfs, b"abc").unwrap();
@@ -1415,4 +1306,486 @@ async fn materialize_blake3_release(#[case] compressed: bool) {
             compression: None,
         }
     );
+}
+
+/// A pull that arrives while the digest is claimed waits for the claim to go
+/// and then runs as the owner.
+#[tokio::test]
+async fn a_pull_waits_for_a_digest_claim_then_runs() {
+    let puller = VolumePuller::new();
+    let content_hash = format!("sha256:{}", "d".repeat(64));
+    let claim = puller
+        .try_claim_digest("claim-wait-test", &content_hash)
+        .unwrap();
+    let pull = tokio::spawn({
+        let puller = puller.clone();
+        let content_hash = content_hash.clone();
+        async move {
+            puller
+                .pull_resolved(
+                    crate::db::SharedConnection::new(crate::db::test_conn()),
+                    "claim-wait-test".to_string(),
+                    content_hash,
+                    Vec::new(),
+                    &[],
+                    PullTarget::default(),
+                )
+                .await
+        }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(!pull.is_finished(), "the pull must wait for the claim");
+    assert!(
+        puller
+            .try_claim_digest("claim-wait-test", &content_hash)
+            .is_none()
+    );
+
+    drop(claim);
+    let result = tokio::time::timeout(std::time::Duration::from_secs(5), pull)
+        .await
+        .expect("the pull runs once the claim goes")
+        .unwrap();
+
+    // It ran as the owner: with no storage locations it fails, rather than
+    // reporting a result it waited on.
+    assert!(!result.outcome.is_materialized());
+    assert!(!puller.is_claimed("claim-wait-test", &content_hash));
+}
+
+/// A template's claim holds every digest of the template, including ones
+/// nothing has claimed yet, and waits for none: it's refused while any digest
+/// of the template is held. Other templates are unaffected.
+#[tokio::test]
+async fn a_template_claim_holds_every_digest_of_the_template() {
+    let puller = VolumePuller::new();
+    let hash = format!("sha256:{}", "e".repeat(64));
+    let other_hash = format!("sha256:{}", "f".repeat(64));
+
+    let digest = puller.try_claim_digest("seed", &hash).unwrap();
+    assert!(puller.try_claim_template("seed").is_none());
+    assert!(puller.try_claim_template("other").is_some());
+    drop(digest);
+
+    let template = puller.try_claim_template("seed").unwrap();
+    assert!(puller.try_claim_digest("seed", &other_hash).is_none());
+    assert!(puller.try_claim_template("seed").is_none());
+    assert!(puller.try_claim_digest("other", &hash).is_some());
+    let waiter = tokio::spawn({
+        let puller = puller.clone();
+        let hash = hash.clone();
+        async move { puller.claim_digest("seed", &hash).await }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(
+        !waiter.is_finished(),
+        "a digest claim must wait for its template's"
+    );
+
+    drop(template);
+    let claim = tokio::time::timeout(std::time::Duration::from_secs(5), waiter)
+        .await
+        .expect("the digest claim goes through once the template's goes")
+        .unwrap();
+    assert!(puller.is_claimed("seed", &hash));
+    drop(claim);
+    assert!(puller.try_claim_template("seed").is_some());
+}
+
+#[test]
+fn digest_dir_partition_reads_build_dirs_only() {
+    let hash = format!("sha256:{}", "7".repeat(64));
+    let twin =
+        TemplateCachePartition::Environment(pplx_space_execution_spec::EnvironmentReference::new(
+            pplx_space_content_digest::Digest::sha256([2; 32]),
+        ));
+    assert_eq!(
+        digest_dir_partition(&Path::new("/t/seed").join(&hash)),
+        Some(TemplateCachePartition::Legacy)
+    );
+    assert_eq!(
+        digest_dir_partition(&Path::new("/t/seed").join(twin.build_dir_name(&hash))),
+        Some(twin)
+    );
+    // Transient siblings aren't builds; their delete must not target one.
+    assert_eq!(
+        digest_dir_partition(&Path::new("/t/seed").join(format!("{hash}.importing.x"))),
+        None
+    );
+}
+
+/// A partition probe dir is a transient sibling the pre-serving cleanup reaps, never
+/// a build dir a lookup or recovery could adopt.
+#[test]
+fn partition_probe_dirs_are_reaped_staging_dirs_not_builds() {
+    let hash = format!("sha256:{}", "a".repeat(64));
+    let probe = partition_probe_dir_name(&hash, uuid::Uuid::now_v7());
+    assert!(crate::service::is_import_staging_dir(&probe), "{probe}");
+    assert!(
+        TemplateCachePartition::parse_build_dir_name(&probe).is_none(),
+        "{probe}"
+    );
+}
+
+/// A pull files a release under the binding its manifest carries, else the
+/// one its metadata carries, as registration does.
+#[test]
+fn release_partition_reads_the_manifest_then_the_metadata_binding() {
+    use pplx_space_content_digest::Digest;
+    use pplx_space_cpu_arch::Arch;
+    use pplx_space_execution_spec::{EnvironmentReference, ExecutionMetadata};
+    use pplx_space_template_manifest::{TemplateManifest, TemplateMetadata};
+    let environment = EnvironmentReference::new(Digest::sha256([2; 32]));
+    let twin = TemplateCachePartition::Environment(environment);
+    let bound =
+        ExecutionMetadata::initial_firecracker(Arch::X86_64, vec![]).with_environment(environment);
+    let mut bound_manifest = TemplateManifest::default();
+    bound_manifest.set_execution_metadata(bound.clone());
+    let mut bound_metadata = TemplateMetadata::default();
+    bound_metadata.set_execution_metadata(bound);
+
+    let unbound_manifest = serde_json::to_vec(&TemplateManifest::default()).unwrap();
+    let bound_manifest = serde_json::to_vec(&bound_manifest).unwrap();
+    let bound_metadata = serde_json::to_vec(&bound_metadata).unwrap();
+    assert_eq!(release_partition(&bound_manifest, b"{}"), Ok(twin));
+    assert_eq!(
+        release_partition(&unbound_manifest, &bound_metadata),
+        Ok(twin)
+    );
+    assert_eq!(
+        release_partition(&unbound_manifest, b"not json"),
+        Ok(TemplateCachePartition::Legacy)
+    );
+    assert_eq!(
+        release_partition(b"not json", &bound_metadata),
+        Err(PullFailure::ManifestMalformed)
+    );
+}
+
+/// A digest mid-eviction refuses the pull before the DB fast path, which
+/// would otherwise count the doomed row as present and report a pull that
+/// left nothing to serve.
+#[tokio::test]
+async fn pull_refuses_retryably_before_counting_a_row_mid_eviction() {
+    let conn = crate::db::test_conn();
+    let hash = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    crate::db::upsert_build(
+        &conn,
+        &crate::db::BuildUpsert {
+            name: "seed",
+            content_hash: hash,
+            cache_partition: crate::db::TemplateCachePartition::Legacy,
+            build_date: "2026-01-01T00:00:00Z",
+            manifest_json: "{}",
+            runtime: "fc",
+            arch: "aarch64",
+            artifact_size_bytes: 100,
+            state: "ready",
+        },
+    )
+    .unwrap();
+    crate::db::mark_build_deleting_for_test(
+        &conn,
+        "seed",
+        hash,
+        crate::db::TemplateCachePartition::Legacy,
+    );
+
+    let (outcome, _) = pull_resolved_owner(
+        crate::db::SharedConnection::new(conn),
+        OwnedPull {
+            name: "seed",
+            resolved_hash: hash,
+            storage_uris: &[],
+            required: None,
+            environment: None,
+            served_environment: None,
+        },
+        &[],
+        None,
+        RootfsBackingPolicy::Inherit,
+    )
+    .await;
+
+    assert!(
+        matches!(
+            outcome,
+            PullOutcome::ClassifiedFailure(PullFailure::EvictionInProgress)
+        ),
+        "{outcome:?}"
+    );
+}
+
+/// A DB holding the legacy-partition build of `hash`, unbound.
+fn db_with_legacy_build(hash: &str) -> crate::db::SharedConnection {
+    db_with_legacy_build_bound_to(hash, None)
+}
+
+/// A DB holding the legacy-partition build of `hash` bound to `environment`,
+/// or unbound. One bound to a non-initial environment is a build startup
+/// recovery adopted in place.
+fn db_with_legacy_build_bound_to(
+    hash: &str,
+    environment: Option<pplx_space_execution_spec::EnvironmentReference>,
+) -> crate::db::SharedConnection {
+    use pplx_space_cpu_arch::Arch;
+    use pplx_space_execution_spec::ExecutionMetadata;
+    use pplx_space_template_manifest::TemplateManifest;
+    let mut manifest = TemplateManifest::default();
+    if let Some(environment) = environment {
+        manifest.set_execution_metadata(
+            ExecutionMetadata::initial_firecracker(Arch::X86_64, vec![])
+                .with_environment(environment),
+        );
+    }
+    let manifest_json = serde_json::to_string(&manifest).unwrap();
+    let conn = crate::db::test_conn();
+    crate::db::upsert_build(
+        &conn,
+        &crate::db::BuildUpsert {
+            name: "seed",
+            content_hash: hash,
+            cache_partition: TemplateCachePartition::Legacy,
+            build_date: "2026-01-01T00:00:00Z",
+            manifest_json: &manifest_json,
+            runtime: "fc",
+            arch: "x86_64",
+            artifact_size_bytes: 100,
+            state: "ready",
+        },
+    )
+    .unwrap();
+    crate::db::SharedConnection::new(conn)
+}
+
+fn twin_partition() -> TemplateCachePartition {
+    use pplx_space_content_digest::Digest;
+    use pplx_space_execution_spec::EnvironmentReference;
+    TemplateCachePartition::Environment(EnvironmentReference::new(Digest::sha256([2; 32])))
+}
+
+/// The owner's fast path skips a pull when the node holds the digest: any
+/// build of it for a pull that requires no partition, and only one bound to
+/// the required partition for one that does. With no storage locations, a
+/// pull that gets past the fast path fails.
+#[rstest::rstest]
+#[case::unrequired(None, true)]
+#[case::legacy_required(Some(TemplateCachePartition::Legacy), true)]
+#[case::twin_required(Some(twin_partition()), false)]
+#[tokio::test]
+async fn a_required_pull_takes_the_fast_path_only_for_the_required_partition_s_build(
+    #[case] required: Option<TemplateCachePartition>,
+    #[case] fast_path: bool,
+) {
+    let hash = format!("sha256:{}", "b".repeat(64));
+    let result = VolumePuller::new()
+        .pull_resolved(
+            db_with_legacy_build(&hash),
+            "seed".to_string(),
+            hash,
+            Vec::new(),
+            &[],
+            PullTarget {
+                required,
+                environment: None,
+                served_environment: None,
+            },
+        )
+        .await;
+    assert_eq!(result.outcome.is_materialized(), fast_path);
+}
+
+/// Once a pull has probed where its release lands: a row there means the
+/// release's build is already on the node, which a pull that required another
+/// partition reaches past the fast path; a dir there without a row refuses
+/// the pull; and an empty partition is pulled into.
+#[tokio::test]
+async fn a_probed_partition_is_present_refused_or_pulled_into() {
+    let root = tempfile::tempdir().unwrap();
+    let hash = format!("sha256:{}", "a".repeat(64));
+    let db = db_with_legacy_build(&hash);
+    let action = |partition| probed_partition_action(&db, root.path(), "seed", &hash, partition);
+
+    assert_eq!(
+        action(TemplateCachePartition::Legacy).unwrap(),
+        ProbedPartition::Present
+    );
+    assert_eq!(action(twin_partition()).unwrap(), ProbedPartition::Pull);
+    place_rowless_build_dir(root.path(), &hash, &twin_partition()).await;
+    assert_eq!(
+        action(twin_partition()).unwrap(),
+        ProbedPartition::Refuse(rowless_build_dir_refusal("seed", &hash, twin_partition()))
+    );
+}
+
+/// The legacy partition's row of the digest is the release's build only when
+/// it's bound there: unbound, or bound to the initial environment. A build
+/// bound to another environment, as startup recovery adopts in place, holds
+/// the dir the release would land in, so the probe reports it rather than a
+/// hit that a lookup of the legacy partition wouldn't find.
+#[rstest::rstest]
+#[case::unbound(None, ProbedPartition::Present)]
+#[case::initial_environment(
+    Some(pplx_space_execution_catalog::catalog::initial_environment_reference()),
+    ProbedPartition::Present
+)]
+#[case::adopted(
+    twin_partition().environment(),
+    ProbedPartition::HeldByAnotherEnvironment(twin_partition())
+)]
+fn a_legacy_row_is_present_only_when_bound_to_the_legacy_partition(
+    #[case] environment: Option<pplx_space_execution_spec::EnvironmentReference>,
+    #[case] expected: ProbedPartition,
+) {
+    let root = tempfile::tempdir().unwrap();
+    let hash = format!("sha256:{}", "c".repeat(64));
+    let db = db_with_legacy_build_bound_to(&hash, environment);
+    assert_eq!(
+        probed_partition_action(
+            &db,
+            root.path(),
+            "seed",
+            &hash,
+            TemplateCachePartition::Legacy
+        )
+        .unwrap(),
+        expected
+    );
+}
+
+/// A cache partition held by another environment's build ends the pull at
+/// the location that found it: every location's copy of the digest lands in
+/// that partition, so the next one could only hide the conflict behind its
+/// own failure, a missing manifest's here. Other failures still fall through
+/// to the next location.
+#[tokio::test]
+async fn a_held_partition_ends_the_pull_at_the_location_that_found_it() {
+    let uris = [
+        "s3://bucket/first?region=us-east-1".to_string(),
+        "s3://bucket/second?region=us-east-1".to_string(),
+    ];
+    // Each location's outcome, in order, and how many were tried.
+    let pull = async |outcomes: [Result<PullWrite, PullFailure>; 2]| {
+        let mut outcomes = outcomes.into_iter();
+        let mut tried = 0;
+        let result = pull_from_locations(&uris, &PullCleanupSlot::default(), |_| {
+            tried += 1;
+            std::future::ready(outcomes.next().unwrap().map_err(PullError::Failure))
+        })
+        .await;
+        (result, tried)
+    };
+
+    let (result, tried) = pull([
+        Err(PullFailure::PartitionHeldByAnotherEnvironment),
+        Err(PullFailure::StorageObjectMissing),
+    ])
+    .await;
+    assert!(
+        matches!(
+            result,
+            Err(PullError::Failure(
+                PullFailure::PartitionHeldByAnotherEnvironment
+            ))
+        ),
+        "{result:?}"
+    );
+    assert_eq!(tried, 1);
+
+    let (result, tried) = pull([
+        Err(PullFailure::StorageObjectMissing),
+        Ok(PullWrite::AlreadyPresent),
+    ])
+    .await;
+    assert!(
+        matches!(result, Ok(PullWrite::AlreadyPresent)),
+        "{result:?}"
+    );
+    assert_eq!(tried, 2);
+}
+
+/// A pull that requires a partition and joins a flight whose owner found the
+/// digest cached elsewhere goes round again rather than take that answer,
+/// and pulls as the owner: with no storage locations here, that pull fails.
+/// The join is established by polling the pull while the test holds the
+/// flight, not by waiting.
+/// A pull that requires nothing, or the partition the owner's caller
+/// required, takes the owner's answer, as a coalesced pull, which shows it
+/// joined the flight: concurrent required creates of one digest probe once.
+#[rstest::rstest]
+#[case::required(None, Some(twin_partition()), false, PullPath::FreshPull)]
+#[case::unrequired(None, None, true, PullPath::Coalesced)]
+#[case::same_requirement(
+    Some(twin_partition()),
+    Some(twin_partition()),
+    true,
+    PullPath::Coalesced
+)]
+#[tokio::test]
+async fn a_required_pull_retries_after_joining_another_partition_s_fast_path(
+    #[case] owner_required: Option<TemplateCachePartition>,
+    #[case] required: Option<TemplateCachePartition>,
+    #[case] takes_owner_answer: bool,
+    #[case] path: PullPath,
+) {
+    let puller = VolumePuller::new();
+    let hash = format!("sha256:{}", "9".repeat(64));
+    let key = PullKey::new("seed", hash.clone());
+    let (flight, started) = puller.start_or_join_flight(key.clone());
+    assert!(started);
+    let owner = PullFlightGuard::new(key, flight, Arc::clone(&puller.in_flight));
+    let mut joined = Box::pin(puller.pull_resolved(
+        db_with_legacy_build(&hash),
+        "seed".to_string(),
+        hash.clone(),
+        Vec::new(),
+        &[],
+        PullTarget {
+            required,
+            environment: None,
+            served_environment: None,
+        },
+    ));
+    // One poll runs the pull to its first wait. The test holds the digest's
+    // flight, so the pull can only join it, and pending there is the join.
+    // Its notification is enabled before the state is read, so the later
+    // await sees `finish` whichever waker this poll registered.
+    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(
+        joined.as_mut().poll(&mut context).is_pending(),
+        "the pull waits on the owner's flight"
+    );
+
+    owner.finish(PullTaskResult::new(
+        &PullOutcome::Materialized,
+        PullPath::DbHit,
+        owner_required,
+    ));
+    let result = tokio::time::timeout(std::time::Duration::from_secs(5), joined)
+        .await
+        .expect("the joined pull finishes");
+    assert_eq!(result.outcome.is_materialized(), takes_owner_answer);
+    assert_eq!(result.path, path);
+}
+
+#[tokio::test]
+async fn write_file_atomic_replaces_contents_with_the_mode_a_plain_write_gives() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("manifest.json");
+    std::fs::write(&path, b"old").unwrap();
+
+    write_file_atomic(&path, b"new").await.unwrap();
+
+    assert_eq!(std::fs::read(&path).unwrap(), b"new");
+    let reference = dir.path().join("reference");
+    std::fs::write(&reference, b"").unwrap();
+    assert_eq!(mode(&path), mode(&reference));
+    let mut names: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["manifest.json", "reference"]);
 }

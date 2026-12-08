@@ -3,7 +3,8 @@
 //! Startup and periodic repair stay in `recovery`; this module owns activation
 //! request parsing, placement and memory-policy resolution, and launch sequencing.
 
-use pplx_space_common_core::types::{LocalArtifactId, RateLimiter, TokenBucket};
+use pplx_space_execution_spec::{RateLimiter, TokenBucket};
+use pplx_space_snapshot_model::LocalArtifactId;
 
 use super::activation_support::{
     ActivationFailureStage, IdentityFreeDirectActivationAuthority, NodeIdentitySource,
@@ -48,6 +49,7 @@ use super::validation::{
     TemplateRuntimeDefaults, optional_positive_or_default,
     reject_incompatible_template_spaced_compatibility,
 };
+use super::write_gate::{DrainCompatible, UnlockedWriter};
 use super::{
     CACHE_DIR, DEFAULT_BLOCKING_READY_TIMEOUT_SECS, RUN_DIR, RouteStreamEpochIdentity,
     SandboxManagerService,
@@ -55,23 +57,24 @@ use super::{
 use crate::{
     db::CleanupCompletion,
     proto::{StartRequest, StartResponse},
-    state::SandboxState,
+    state::{SandboxState, SandboxStatus, SandboxStatusEventDetails},
 };
-use pplx_space_common_core::types::{
-    SandboxCleanupEpisodeId, SandboxId, SandboxOwnerKind, SandboxQuarantineReasonCode,
-    SpaceApiRouteIdentity, StorageUri,
-};
+use pplx_space_accounts::SandboxOwnerKind;
+use pplx_space_artifact_model::StorageUri;
 use pplx_space_events::{
     SandboxEventDetails, SandboxEventSource, SandboxEventTrigger, SandboxEventType,
     emit_sandbox_event,
 };
-use pplx_space_metrics::sandbox::admission::AdmissionPermitOutcome;
 use pplx_space_node_mgr_client::{
     NodeManagerGrpcClient,
     proto::{
         AllocateRequest, LaunchSandboxRequest, NetworkPoolStatusRequest, PrepareSandboxRequest,
         ReleaseRequest,
     },
+};
+use pplx_space_sandbox_metrics::admission::AdmissionPermitOutcome;
+use pplx_space_sandbox_model::{
+    SandboxCleanupEpisodeId, SandboxId, SandboxQuarantineReasonCode, SpaceApiRouteIdentity,
 };
 use std::sync::Arc;
 use std::time::Duration;
@@ -93,9 +96,8 @@ fn resolve_missing_checkpoint_restore_route_identity(
 }
 
 struct StartSandboxContext {
-    activation_auto_lifecycle: Option<pplx_space_common_core::types::AutoLifecyclePolicy>,
-    operation_activation_attempt_id:
-        Option<pplx_space_common_core::types::SandboxActivationAttemptId>,
+    activation_auto_lifecycle: Option<pplx_space_auto_lifecycle::AutoLifecyclePolicy>,
+    operation_activation_attempt_id: Option<pplx_space_sandbox_model::SandboxActivationAttemptId>,
     checkpoint: String,
     suspend_restore_storage_uri: Option<String>,
     restore_placement: SuspendRestorePlacement,
@@ -111,8 +113,8 @@ struct StartSandboxContext {
     restore_target: CrossNodeRestoreTarget,
     req_vcpu: Option<u32>,
     req_memory_mib: Option<u32>,
-    execution_generation: Option<pplx_space_common_core::types::ExecutionGeneration>,
-    space_api_route_identity: pplx_space_common_core::types::SpaceApiRouteIdentity,
+    execution_generation: Option<pplx_space_sandbox_model::ExecutionGeneration>,
+    space_api_route_identity: pplx_space_sandbox_model::SpaceApiRouteIdentity,
     route_identity_provenance: crate::auto_lifecycle_delete_receipts::RouteIdentityProvenance,
     open_activation_claim_eligible: bool,
     restore_artifact_as_new: Option<RestoreArtifactAsNewContext>,
@@ -120,6 +122,21 @@ struct StartSandboxContext {
     /// Set only by the runtime upgrade operation, never from the wire: this
     /// cold boot is that upgrade's, and may pass its activation fence.
     runtime_upgrade: Option<crate::db::RuntimeUpgradeOperationId>,
+    /// Set only by the runtime upgrade operation, never from the wire; see
+    /// [`StartAdmission::expected_node_execution`].
+    expected_node_execution: Option<Option<pplx_space_sandbox_model::SandboxActivationAttemptId>>,
+}
+
+/// What a `Start` from inside sandbox-manager may claim beyond the wire
+/// request, decided by its caller and checked in the activation's claim.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct StartAdmission {
+    /// This cold boot is the runtime upgrade's, and may pass its fence.
+    pub(super) runtime_upgrade: Option<crate::db::RuntimeUpgradeOperationId>,
+    /// The node execution the caller decided to start the sandbox on. The
+    /// claim refuses a sandbox another activation moved off it since.
+    pub(super) expected_node_execution:
+        Option<Option<pplx_space_sandbox_model::SandboxActivationAttemptId>>,
 }
 
 struct StartSandboxLookup {
@@ -169,7 +186,7 @@ impl DeferredRestoreStart {
         if self.emitted.replace(true) {
             return;
         }
-        pplx_space_metrics::snapshot::restore_started(self.kind, self.codec, encrypted);
+        crate::metrics::snapshot::restore_started(self.kind, self.codec, encrypted);
     }
 }
 
@@ -197,9 +214,9 @@ impl DeferredRestoreStart {
 /// whose expectation disagrees with the artifact its own URI resolved to.
 fn verify_stopped_materialization(
     sandbox: &crate::db::SandboxRow,
-    expected: pplx_space_common_core::types::LocalArtifactId,
+    expected: pplx_space_snapshot_model::LocalArtifactId,
 ) -> Result<(), Status> {
-    if sandbox.state != SandboxState::Stopped {
+    if !sandbox.state.is_unowned(SandboxState::Stopped) {
         return Err(Status::failed_precondition(format!(
             "cannot materialize sandbox {} as stopped while local state is {}",
             sandbox.id, sandbox.state
@@ -237,14 +254,17 @@ fn verify_stopped_materialization(
 
 fn interrupted_restore_action(
     checkpoint: &str,
-    state: SandboxState,
+    state: impl Into<SandboxStatus>,
     cleanup_completion: Option<crate::db::CleanupCompletion>,
     restore_artifact_as_new: bool,
 ) -> InterruptedRestoreAction {
+    let state = state.into();
     let suspend_restore = checkpoint == SUSPEND_CHECKPOINT
-        && (matches!(state, SandboxState::Suspended | SandboxState::Restoring)
-            || cleanup_completion == Some(crate::db::CleanupCompletion::MarkSuspended));
-    if restore_artifact_as_new && state == SandboxState::Restoring {
+        && (matches!(
+            state.unowned(),
+            Some(SandboxState::Suspended | SandboxState::Restoring)
+        ) || cleanup_completion == Some(crate::db::CleanupCompletion::MarkSuspended));
+    if restore_artifact_as_new && state.is_unowned(SandboxState::Restoring) {
         InterruptedRestoreAction::RematerializeArtifact
     } else if suspend_restore {
         InterruptedRestoreAction::ResumeSuspendCheckpoint
@@ -344,7 +364,7 @@ impl StartSandboxContext {
         let expected_local_artifact_id = req
             .expected_local_artifact_id
             .as_deref()
-            .map(str::parse::<pplx_space_common_core::types::LocalArtifactId>)
+            .map(str::parse::<pplx_space_snapshot_model::LocalArtifactId>)
             .transpose()
             .map_err(|error| {
                 Status::invalid_argument(format!("invalid expected_local_artifact_id: {error}"))
@@ -416,6 +436,7 @@ impl StartSandboxContext {
             restore_artifact_as_new,
             identity_free_direct_authority: IdentityFreeDirectActivationAuthority::Denied,
             runtime_upgrade: None,
+            expected_node_execution: None,
         })
     }
 }
@@ -555,14 +576,14 @@ pub(super) struct ResolvedSandboxMemoryPolicy {
 
 async fn prepare_suspend_restore_dir(
     service: &SandboxManagerService,
-    owner: &pplx_space_common_core::types::SandboxOwner,
+    owner: &pplx_space_accounts::SandboxOwner,
     sandbox_id: String,
     storage_uri: Option<String>,
-    execution_generation: Option<pplx_space_common_core::types::ExecutionGeneration>,
-    activation_attempt_id: Option<pplx_space_common_core::types::SandboxActivationAttemptId>,
+    execution_generation: Option<pplx_space_sandbox_model::ExecutionGeneration>,
+    activation_attempt_id: Option<pplx_space_sandbox_model::SandboxActivationAttemptId>,
 ) -> Result<crate::snapshot_restore::RestorePrepared, crate::snapshot_restore::RestoreError> {
     let retire_scope = |
-        transfer_scope_id: pplx_space_common_core::types::TransferScopeId,
+        transfer_scope_id: pplx_space_snapshot_model::TransferScopeId,
     | -> Result<(), crate::snapshot_restore::RestoreError> {
         let db = service.db.lock().map_err(|_| {
             crate::snapshot_restore::RestoreError::Other(
@@ -959,10 +980,7 @@ impl SandboxManagerService {
         &self,
         sandbox: &crate::db::SandboxRow,
     ) -> Result<Option<SandboxCleanupEpisodeId>, Status> {
-        if !matches!(
-            sandbox.state,
-            SandboxState::CleanupRequired | SandboxState::CleanupFailed
-        ) {
+        if !sandbox.state.is_cleanup_owned() {
             return Ok(None);
         }
         let db = self
@@ -994,7 +1012,7 @@ impl SandboxManagerService {
     fn materialized_stopped_response(
         &self,
         sandbox: &crate::db::SandboxRow,
-        expected: pplx_space_common_core::types::LocalArtifactId,
+        expected: pplx_space_snapshot_model::LocalArtifactId,
     ) -> Result<Response<StartResponse>, Status> {
         tracing::Span::current().record(
             "start_execution_path",
@@ -1068,7 +1086,7 @@ impl SandboxManagerService {
 
         let original_not_found = Status::not_found(format!("sandbox not found: {sandbox_id}"));
         let cross_node_started_at = std::time::Instant::now();
-        let cross_node_codec_at_start = pplx_space_metrics::snapshot::CODEC_FULL;
+        let cross_node_codec_at_start = crate::metrics::snapshot::CODEC_FULL;
         // The `started` sample is deferred rather than emitted here. This
         // function runs precisely when the local row is absent, so the
         // encryption stamp is unknown until the restore repopulates it —
@@ -1099,7 +1117,7 @@ impl SandboxManagerService {
                     let observed_encrypted =
                         super::recovery_cross_node::encrypted_from_staged_sidecar(sandbox_id);
                     cross_node_start.emit(observed_encrypted);
-                    pplx_space_metrics::snapshot::restore_failed(
+                    crate::metrics::snapshot::restore_failed(
                         "cross_node",
                         cross_node_codec_at_start,
                         observed_encrypted,
@@ -1115,7 +1133,7 @@ impl SandboxManagerService {
                 })?;
                 let codec = codec_from_local_sidecar(&sandbox);
                 cross_node_start.emit(sandbox.volume_encryption);
-                pplx_space_metrics::snapshot::restore_completed(
+                crate::metrics::snapshot::restore_completed(
                     "cross_node",
                     codec,
                     sandbox.volume_encryption,
@@ -1141,7 +1159,7 @@ impl SandboxManagerService {
                 let observed_encrypted =
                     super::recovery_cross_node::encrypted_from_staged_sidecar(sandbox_id);
                 cross_node_start.emit(observed_encrypted);
-                pplx_space_metrics::snapshot::restore_failed(
+                crate::metrics::snapshot::restore_failed(
                     "cross_node",
                     cross_node_codec_at_start,
                     observed_encrypted,
@@ -1160,7 +1178,7 @@ impl SandboxManagerService {
                 let observed_encrypted =
                     super::recovery_cross_node::encrypted_from_staged_sidecar(sandbox_id);
                 cross_node_start.emit(observed_encrypted);
-                pplx_space_metrics::snapshot::restore_failed(
+                crate::metrics::snapshot::restore_failed(
                     "cross_node",
                     cross_node_codec_at_start,
                     observed_encrypted,
@@ -1179,7 +1197,7 @@ impl SandboxManagerService {
                 let observed_encrypted =
                     super::recovery_cross_node::encrypted_from_staged_sidecar(sandbox_id);
                 cross_node_start.emit(observed_encrypted);
-                pplx_space_metrics::snapshot::restore_failed(
+                crate::metrics::snapshot::restore_failed(
                     "cross_node",
                     cross_node_codec_at_start,
                     observed_encrypted,
@@ -1193,7 +1211,7 @@ impl SandboxManagerService {
                 let observed_encrypted =
                     super::recovery_cross_node::encrypted_from_staged_sidecar(sandbox_id);
                 cross_node_start.emit(observed_encrypted);
-                pplx_space_metrics::snapshot::restore_failed(
+                crate::metrics::snapshot::restore_failed(
                     "cross_node",
                     cross_node_codec_at_start,
                     observed_encrypted,
@@ -1207,7 +1225,7 @@ impl SandboxManagerService {
                 let observed_encrypted =
                     super::recovery_cross_node::encrypted_from_staged_sidecar(sandbox_id);
                 cross_node_start.emit(observed_encrypted);
-                pplx_space_metrics::snapshot::restore_failed(
+                crate::metrics::snapshot::restore_failed(
                     "cross_node",
                     cross_node_codec_at_start,
                     observed_encrypted,
@@ -1226,7 +1244,7 @@ impl SandboxManagerService {
                 let observed_encrypted =
                     super::recovery_cross_node::encrypted_from_staged_sidecar(sandbox_id);
                 cross_node_start.emit(observed_encrypted);
-                pplx_space_metrics::snapshot::restore_stage_failed(
+                crate::metrics::snapshot::restore_stage_failed(
                     "cross_node",
                     cross_node_codec_at_start,
                     observed_encrypted,
@@ -1247,26 +1265,179 @@ impl SandboxManagerService {
         }
     }
 
+    /// Refuse a staging `Start` that [`Self::stage_missing_checkpoint`] would
+    /// refuse for a sandbox absent from this node: a malformed request, such
+    /// as one with a malformed storage URI, or a route identity the stage
+    /// couldn't admit without a row, bound to another sandbox, naming another
+    /// node or missing. While the row is still here, the identity must also
+    /// pass it, including its retained generation. A caller about to remove
+    /// the sandbox's row checks it first, so a stage that can't follow, or an
+    /// activation the row would refuse, removes nothing.
+    ///
+    /// Returns the open activation claim the request names against the row,
+    /// as an activation of it would build it: the evidence
+    /// [`Self::refuse_retired_activation_retry`] needs to tell a retried
+    /// activation from a first one, which removing the row erases.
+    pub(super) fn validate_staging_start(
+        &self,
+        req: &StartRequest,
+    ) -> Result<Option<crate::db::route_activation_claims::OpenRouteActivationClaim>, Status> {
+        let ctx = StartSandboxContext::from_request(req)?;
+        let requested = ctx.space_api_route_identity;
+        let against_row =
+            self.resolve_runtime_activation_identity(&req.sandbox_id, requested.clone(), false)?;
+        let identity = self.resolve_rowless_activation_identity(&req.sandbox_id, requested)?;
+        let sandbox_id = req
+            .sandbox_id
+            .parse::<SandboxId>()
+            .map_err(|error| Status::invalid_argument(format!("invalid sandbox id: {error}")))?;
+        resolve_missing_checkpoint_restore_route_identity(sandbox_id, identity)?;
+        Ok(super::activation_support::open_route_activation_claim(
+            &against_row.identity,
+            ctx.route_identity_provenance,
+            against_row.open_activation_claim_eligible,
+        ))
+    }
+
     /// Stage a sandbox absent from this node from its suspend checkpoint, and
     /// leave its row suspended without launching anything. A Wake that runs a
     /// runtime upgrade boots the staged disk by cold start instead of loading
     /// the checkpoint, which may belong to a runtime that must not execute.
-    /// A sandbox already on this node, in any state, is left to the upgrade,
-    /// which checks its checkpoint against the one it was decided from.
+    /// A stage interrupted after adopting the row is resumed. A sandbox
+    /// already on this node in any other state is left to the upgrade, which
+    /// checks its checkpoint against the one it was decided from.
+    ///
+    /// A new stage is the upgrade's admission, so a node known sealed refuses
+    /// it before it stages anything
+    /// ([`super::write_gate::NodeWriter::UpgradeStage`]); one admitted before
+    /// the seal counts in flight until it returns, and the upgrade's fence
+    /// decides again under the artifact lock. The resume of an interrupted
+    /// stage is admitted sealed too, since a drain already waits on its row.
     pub(super) async fn stage_missing_checkpoint(&self, req: StartRequest) -> Result<(), Status> {
         let mut start_ctx = StartSandboxContext::from_request(&req)?;
         match self.resolve_start_sandbox_target(&req.sandbox_id, &start_ctx, false)? {
+            // A stage interrupted after adopting the row: finish it, as a
+            // restore's retry would, and still launch nothing.
+            StartSandboxTarget::Local(lookup)
+                if lookup.sandbox.state.is_unowned(SandboxState::Restoring) =>
+            {
+                let sandbox_id = lookup.sandbox.id.clone();
+                let _artifact_guard = wait_for_activation_admission(
+                    &sandbox_id,
+                    self.write_gate
+                        .lock(&sandbox_id, DrainCompatible::StageResume),
+                )
+                .await?;
+                self.refuse_unretired_runtime_upgrade(&sandbox_id)?;
+                let staging_lock = self.auto_lifecycle.staging_lock(&sandbox_id);
+                if staging_lock.try_lock().is_err() {
+                    return Err(Status::unavailable(format!(
+                        "sandbox {sandbox_id} restore staging is in progress; retry"
+                    )));
+                }
+                let sandbox = self.lookup_sandbox(&sandbox_id)?;
+                // A stage or restore finished while this waited for the
+                // artifact lock; the upgrade decides what the row it left
+                // means.
+                if !sandbox.state.is_unowned(SandboxState::Restoring) {
+                    return Ok(());
+                }
+                let runtime_live = (self.sandbox_runtime_live)(&sandbox.id);
+                match checkpoint_restore_retry_action(&sandbox, SandboxState::Started, runtime_live)
+                {
+                    CheckpointRestoreRetryAction::ResumeRestoring => {
+                        Box::pin(self.resume_interrupted_stage(&sandbox, &mut start_ctx))
+                            .await
+                            .map(drop)
+                    }
+                    // Only a restore's own retry, or the transient-lifecycle
+                    // sweep, retires one with runtime, pin or cleanup
+                    // evidence; an upgrade never boots it, and retries once
+                    // it's retired.
+                    _ => Err(Status::unavailable(format!(
+                        "sandbox {sandbox_id} holds an interrupted restore that must be retired \
+                         before it can be upgraded; retry"
+                    ))),
+                }
+            }
             // Another activation created the row since the caller looked.
             StartSandboxTarget::Local(_) => Ok(()),
-            StartSandboxTarget::MissingCheckpointRestore { sandbox_id } => self
-                .materialize_missing_checkpoint_restore(&sandbox_id, &mut start_ctx)
-                .instrument(tracing::info_span!(
-                    "sbxmgr.start.runtime_upgrade_stage",
-                    sandbox_id = %sandbox_id
-                ))
-                .await
-                .map(drop),
+            StartSandboxTarget::MissingCheckpointRestore { sandbox_id } => {
+                // Counted until the stage returns: it adopts the row only
+                // once it has pulled the metadata, so until then a drain has
+                // no row to find.
+                let _stage = self
+                    .write_gate
+                    .admit(&sandbox_id, UnlockedWriter::UpgradeStage)?;
+                self.materialize_missing_checkpoint_restore(&sandbox_id, &mut start_ctx)
+                    .instrument(tracing::info_span!(
+                        "sbxmgr.start.runtime_upgrade_stage",
+                        sandbox_id = %sandbox_id
+                    ))
+                    .await
+                    .map(drop)
+            }
         }
+    }
+
+    /// Resume a retryable cross-node restore that adopted its row and was
+    /// interrupted before finalizing it, leaving the row `restoring`. The
+    /// caller holds the sandbox's artifact lock and has peeked its staging
+    /// lock. Returns where the stage came from; launches nothing.
+    async fn resume_interrupted_stage(
+        &self,
+        sandbox: &crate::db::SandboxRow,
+        ctx: &mut StartSandboxContext,
+    ) -> Result<super::recovery_cross_node::CrossNodeRestoreProvenance, Status> {
+        self.resolve_start_context_route_identity(sandbox, ctx)?;
+        let provenance = start_stage(
+            "restore.cross_node.retry_stage",
+            &sandbox.id,
+            self.run_cross_node_restore(CrossNodeRestoreRequest {
+                sandbox_id: &sandbox.id,
+                storage_uri: ctx.suspend_restore_storage_uri.as_deref(),
+                execution_generation: ctx.execution_generation,
+                activation_attempt_id: ctx.space_api_route_identity.activation_attempt_id,
+                recovery: None,
+                restore_artifact_as_new: ctx.restore_artifact_as_new.as_ref(),
+                target: ctx.restore_target,
+                // Zero, not the orphan path's budget: the caller already
+                // peeked the staging lock non-blockingly and answered
+                // `unavailable`, so waiting here would add a stall the caller
+                // did not have before.
+                staging_admission: CrossNodeRestoreStagingAdmission::WaitAtMost(
+                    std::time::Duration::ZERO,
+                ),
+            }),
+        )
+        .await
+        .map_err(|error| match error {
+            crate::snapshot_restore::RestoreError::AdmissionRejected(status) => status,
+            error @ crate::snapshot_restore::RestoreError::RootfsPolicy(..) => {
+                Status::failed_precondition(error.to_string())
+            }
+            error @ crate::snapshot_restore::RestoreError::RestoreOperationBusy { .. } => {
+                Status::unavailable(error.to_string())
+            }
+            error @ crate::snapshot_restore::RestoreError::CanonicalRootConflict { .. } => {
+                Status::failed_precondition(error.to_string())
+            }
+            // A caller that named the wrong artifact cannot be helped by
+            // retrying: `UNAVAILABLE` would have it retry the same refused
+            // restore on every attempt, forever.
+            error if error.is_stopped_materialization_refusal() => {
+                Status::failed_precondition(error.to_string())
+            }
+            other => Status::unavailable(format!(
+                "resume interrupted cross-node restore staging failed: {other}"
+            )),
+        })?;
+        provenance.ok_or_else(|| {
+            Status::unavailable(format!(
+                "sandbox {} restore staging ownership changed; retry",
+                sandbox.id
+            ))
+        })
     }
 
     async fn restore_suspended_checkpoint_start(
@@ -1286,12 +1457,15 @@ impl SandboxManagerService {
                 SandboxStartExecutionPath::CheckpointRestore.as_str(),
             );
         }
-        let artifact_lock = self.auto_lifecycle.artifact_lock(&sandbox.id);
         let mut artifact_guard = Some(
             start_stage(
                 "restore.artifact_lock_wait",
                 &sandbox.id,
-                wait_for_activation_admission(&sandbox.id, artifact_lock.lock()),
+                wait_for_activation_admission(
+                    &sandbox.id,
+                    self.write_gate
+                        .lock_for_activation(&sandbox.id, ActivationAdmissionKind::Restore),
+                ),
             )
             .await?,
         );
@@ -1302,7 +1476,7 @@ impl SandboxManagerService {
         let mut sandbox = self.lookup_sandbox(&sandbox.id)?;
         let mut remote_stage_completed = false;
 
-        if sandbox.state == SandboxState::Restoring {
+        if sandbox.state.is_unowned(SandboxState::Restoring) {
             let staging_lock = self.auto_lifecycle.staging_lock(&sandbox.id);
             if staging_lock.try_lock().is_err() {
                 return Err(Status::unavailable(format!(
@@ -1314,57 +1488,7 @@ impl SandboxManagerService {
             let runtime_live = (self.sandbox_runtime_live)(&sandbox.id);
             match checkpoint_restore_retry_action(&sandbox, target_state, runtime_live) {
                 CheckpointRestoreRetryAction::ResumeRestoring => {
-                    self.resolve_start_context_route_identity(&sandbox, ctx)?;
-                    let provenance = start_stage(
-                        "restore.cross_node.retry_stage",
-                        &sandbox.id,
-                        self.run_cross_node_restore(CrossNodeRestoreRequest {
-                            sandbox_id: &sandbox.id,
-                            storage_uri: ctx.suspend_restore_storage_uri.as_deref(),
-                            execution_generation: ctx.execution_generation,
-                            activation_attempt_id: ctx
-                                .space_api_route_identity
-                                .activation_attempt_id,
-                            recovery: None,
-                            restore_artifact_as_new: ctx.restore_artifact_as_new.as_ref(),
-                            target: ctx.restore_target,
-                            // Zero, not the orphan path's budget: this handler
-                            // already peeked the staging lock non-blockingly a few
-                            // lines up and answered `unavailable`, so waiting here
-                            // would add a stall the caller did not have before.
-                            staging_admission: CrossNodeRestoreStagingAdmission::WaitAtMost(
-                                std::time::Duration::ZERO,
-                            ),
-                        }),
-                    )
-                    .await
-                    .map_err(|error| match error {
-                        crate::snapshot_restore::RestoreError::AdmissionRejected(status) => status,
-                        error @ crate::snapshot_restore::RestoreError::RootfsPolicy(..) => {
-                            Status::failed_precondition(error.to_string())
-                        }
-                        error @ crate::snapshot_restore::RestoreError::RestoreOperationBusy {
-                            ..
-                        } => Status::unavailable(error.to_string()),
-                        error @ crate::snapshot_restore::RestoreError::CanonicalRootConflict {
-                            ..
-                        } => Status::failed_precondition(error.to_string()),
-                        // A caller that named the wrong artifact cannot be
-                        // helped by retrying: `UNAVAILABLE` would have it retry
-                        // the same refused restore on every attempt, forever.
-                        error if error.is_stopped_materialization_refusal() => {
-                            Status::failed_precondition(error.to_string())
-                        }
-                        other => Status::unavailable(format!(
-                            "resume interrupted cross-node restore staging failed: {other}"
-                        )),
-                    })?;
-                    let provenance = provenance.ok_or_else(|| {
-                        Status::unavailable(format!(
-                            "sandbox {} restore staging ownership changed; retry",
-                            sandbox.id
-                        ))
-                    })?;
+                    let provenance = self.resume_interrupted_stage(&sandbox, ctx).await?;
                     restored_snapshot.storage_uri = Some(provenance.storage_uri);
                     restored_snapshot.local_artifact_id = provenance.local_artifact_id;
                     remote_stage_completed = true;
@@ -1399,7 +1523,7 @@ impl SandboxManagerService {
                         })?
                     };
                     if !retired {
-                        pplx_space_metrics::snapshot::restore_retry_preserved_cleanup_intent();
+                        crate::metrics::snapshot::restore_retry_preserved_cleanup_intent();
                     }
                     sandbox = self.lookup_sandbox(&sandbox.id)?;
                 }
@@ -1414,10 +1538,7 @@ impl SandboxManagerService {
         }
 
         if sandbox.cleanup_completion == Some(crate::db::CleanupCompletion::MarkSuspended) {
-            if !matches!(
-                sandbox.state,
-                SandboxState::CleanupRequired | SandboxState::CleanupFailed
-            ) {
+            if !sandbox.state.is_cleanup_owned() {
                 let cleanup_reason = sandbox.failure_reason.clone().unwrap_or_else(|| {
                     "restore requires completion of pending runtime retirement".to_string()
                 });
@@ -1464,8 +1585,14 @@ impl SandboxManagerService {
                 )
                 .await?;
             }
-            artifact_guard =
-                Some(wait_for_activation_admission(&sandbox.id, artifact_lock.lock()).await?);
+            artifact_guard = Some(
+                wait_for_activation_admission(
+                    &sandbox.id,
+                    self.write_gate
+                        .lock_for_activation(&sandbox.id, ActivationAdmissionKind::Restore),
+                )
+                .await?,
+            );
             sandbox = self.lookup_sandbox(&sandbox.id)?;
         }
         let _artifact_guard = artifact_guard;
@@ -1494,7 +1621,7 @@ impl SandboxManagerService {
             return self.materialized_stopped_response(&sandbox, expected);
         }
 
-        if sandbox.state != SandboxState::Suspended {
+        if !sandbox.state.is_unowned(SandboxState::Suspended) {
             return Err(Status::failed_precondition(format!(
                 "cannot restore sandbox {} while local state is {}; expected suspended",
                 sandbox.id, sandbox.state
@@ -1544,7 +1671,7 @@ impl SandboxManagerService {
                 &sandbox.id,
                 stage_remote_suspend_restore_if_needed(
                     &sandbox.id,
-                    std::path::Path::new(CACHE_DIR),
+                    self.cache_root(),
                     ctx.restore_placement,
                     ctx.suspend_restore_storage_uri.as_deref(),
                     &mut restored_snapshot,
@@ -1593,7 +1720,7 @@ impl SandboxManagerService {
         };
         let restore_started_at = std::time::Instant::now();
         let codec = codec_from_local_sidecar(&sandbox);
-        pplx_space_metrics::snapshot::restore_started("in_place", codec, sandbox.volume_encryption);
+        crate::metrics::snapshot::restore_started("in_place", codec, sandbox.volume_encryption);
         // Placement alone cannot distinguish a local checkpoint from a remote
         // snapshot staged on the same node. Record provenance after staging;
         // this span measures checkpoint resume, not the preceding transfer.
@@ -1616,6 +1743,7 @@ impl SandboxManagerService {
                 route_identity_provenance: ctx.route_identity_provenance,
                 open_activation_claim_eligible: ctx.open_activation_claim_eligible,
                 restored_snapshot,
+                expected_node_execution: ctx.expected_node_execution,
             })
             .instrument(resume_span.clone())
             .await;
@@ -1625,23 +1753,33 @@ impl SandboxManagerService {
         );
         drop(resume_span);
 
-        if let Some(lease) = restore_lease
-            && let Err(error) = lease.release()
-        {
-            tracing::warn!(
-                sandbox_id = %sandbox.id,
-                %error,
-                "failed to release restore lease after start_from_checkpoint; row may be stuck in 'restoring' until manual intervention",
-            );
+        if let Some(lease) = restore_lease {
+            if result.is_ok() {
+                if let Err(error) = lease.release() {
+                    tracing::warn!(
+                        sandbox_id = %sandbox.id,
+                        %error,
+                        "failed to release restore lease after start_from_checkpoint; row may be stuck in 'restoring' until manual intervention",
+                    );
+                }
+            } else {
+                // Touch only when `start_from_checkpoint` returns `Ok`. A
+                // refused or failed restore drops the lease, which returns
+                // the artifact to `ready` without resetting the reaper's idle
+                // clock, even one that loaded the snapshot before it failed.
+                // A non-blocking restore returns `Ok` once the VM has loaded
+                // its snapshot, so a later finalizer failure keeps the touch.
+                drop(lease);
+            }
         }
         match &result {
-            Ok(_) => pplx_space_metrics::snapshot::restore_completed(
+            Ok(_) => crate::metrics::snapshot::restore_completed(
                 "in_place",
                 codec,
                 sandbox.volume_encryption,
                 restore_started_at,
             ),
-            Err(status) => pplx_space_metrics::snapshot::restore_failed(
+            Err(status) => crate::metrics::snapshot::restore_failed(
                 "in_place",
                 codec,
                 sandbox.volume_encryption,
@@ -1672,11 +1810,20 @@ impl SandboxManagerService {
             &sandbox.id,
             wait_for_activation_admission(
                 &sandbox.id,
-                self.auto_lifecycle.artifact_lock(&sandbox.id).lock_owned(),
+                self.write_gate
+                    .lock_for_activation(&sandbox.id, ActivationAdmissionKind::Restore),
             ),
         )
         .await?;
         self.refuse_unretired_runtime_upgrade(&sandbox.id)?;
+        // The staging below moves a stopped row onto a restaged checkpoint
+        // before the restore's activation admission. A sealed node refuses
+        // that activation, so it refuses the warm start here, under the
+        // artifact lock and before anything is staged or written: the row
+        // stays as it was, stopped with its pin, which a v2 drain reports
+        // pending.
+        self.write_gate
+            .check_activation(ActivationAdmissionKind::Restore, &sandbox.id)?;
         tracing::Span::current().record(
             "start_execution_path",
             SandboxStartExecutionPath::WarmSnapshot.as_str(),
@@ -1686,12 +1833,15 @@ impl SandboxManagerService {
         let vmstate_path = snapshot_dir.join("vmstate");
 
         if !vmstate_path.exists() {
+            // Prefer the base snapshot of the sandbox's own environment's
+            // build; see `sandbox_template_preference`.
             let resolved_template = resolve_template_paths_for_start(
                 self.template_resolver.as_ref(),
                 pplx_space_template_mgr_client::proto::TemplateRef {
                     name: sandbox.template.clone(),
                     content_hash: sandbox.template_hash.clone(),
                     tag: None,
+                    environment: super::create_support::sandbox_template_preference(sandbox),
                 },
                 sandbox,
             )
@@ -1729,7 +1879,7 @@ impl SandboxManagerService {
             let execution = match sandbox.execution_metadata.as_ref() {
                 Some(execution) => execution,
                 None => {
-                    legacy = pplx_space_common_core::types::ExecutionMetadata::initial_firecracker(
+                    legacy = pplx_space_execution_spec::ExecutionMetadata::initial_firecracker(
                         super::tail_support::host_architecture()
                             .map_err(|error| Status::failed_precondition(error.to_string()))?,
                         vec![],
@@ -1769,7 +1919,7 @@ impl SandboxManagerService {
             .map_err(|e| Status::internal(format!("reflink snapshot.base: {e}")))?;
         }
 
-        if sandbox.state != SandboxState::Suspended {
+        if !sandbox.state.is_unowned(SandboxState::Suspended) {
             let db = self.db_conn()?;
             write_warm_start_restaged(&db, &sandbox.id)?;
         }
@@ -1795,6 +1945,7 @@ impl SandboxManagerService {
                     storage_uri: ctx.suspend_restore_storage_uri.clone(),
                     local_artifact_id: None,
                 },
+                expected_node_execution: ctx.expected_node_execution,
             })
             .await?;
         Ok(Some(response))
@@ -1833,7 +1984,7 @@ impl SandboxManagerService {
             req,
             restrict_to_template_manager_owned,
             identity_free_direct_authority,
-            None,
+            StartAdmission::default(),
         ))
         .await
     }
@@ -1843,8 +1994,12 @@ impl SandboxManagerService {
         req: StartRequest,
         restrict_to_template_manager_owned: bool,
         identity_free_direct_authority: IdentityFreeDirectActivationAuthority,
-        runtime_upgrade: Option<crate::db::RuntimeUpgradeOperationId>,
+        admission: StartAdmission,
     ) -> Result<Response<StartResponse>, Status> {
+        let StartAdmission {
+            runtime_upgrade,
+            expected_node_execution,
+        } = admission;
         let sandbox_id = &req.sandbox_id;
         let mut start_ctx = StartSandboxContext::from_request(&req)?;
         start_ctx.identity_free_direct_authority = identity_free_direct_authority;
@@ -1859,6 +2014,7 @@ impl SandboxManagerService {
             ));
         }
         start_ctx.runtime_upgrade = runtime_upgrade;
+        start_ctx.expected_node_execution = expected_node_execution;
         let req_vcpu = start_ctx.req_vcpu;
         let req_memory_mib = start_ctx.req_memory_mib;
         let checkpoint = start_ctx.checkpoint.clone();
@@ -1913,6 +2069,9 @@ impl SandboxManagerService {
                 .await?;
         }
         let sandbox = start_lookup.sandbox;
+        if !sandbox.state.is_unowned(SandboxState::Started) {
+            self.guest_auto_updates.activation(&sandbox.id);
+        }
         if let Some(policy) = &start_ctx.activation_auto_lifecycle {
             let runtime = sandbox
                 .runtime
@@ -1964,7 +2123,7 @@ impl SandboxManagerService {
         // from the second boundary rather than launching — refusing here
         // instead would strand the row, because nothing else drives it.
         if let CrossNodeRestoreTarget::StoppedDiskArtifact { expected } = start_ctx.restore_target
-            && sandbox.state != SandboxState::Restoring
+            && !sandbox.state.is_unowned(SandboxState::Restoring)
         {
             // The same route-identity resolution every restore path applies
             // before it acts — the requested node and activation-claim checks —
@@ -2038,7 +2197,7 @@ impl SandboxManagerService {
             )));
         }
 
-        if sandbox.state == SandboxState::Failed {
+        if sandbox.state.is_unowned(SandboxState::Failed) {
             return Err(Status::failed_precondition(
                 "Failed sandbox requires explicit deletion before cold start",
             ));
@@ -2097,8 +2256,7 @@ impl SandboxManagerService {
 
         let id = &sandbox.id;
         let activation_admission_permit = self
-            .activation_admission_limiter
-            .acquire(ActivationAdmissionKind::Cold, id)
+            .admit_vm_activation(ActivationAdmissionKind::Cold, id)
             .await?;
         if let Err(error) = sandbox.state.transition(SandboxState::Starting) {
             activation_admission_permit.finish(AdmissionPermitOutcome::Failed);
@@ -2145,7 +2303,7 @@ impl SandboxManagerService {
             crate::db::begin_activation_with_route_evidence(
                 &db,
                 id,
-                sandbox.state,
+                sandbox.state.lifecycle(),
                 crate::db::ActivationKind::ColdStart,
                 start_ctx.execution_generation,
                 start_ctx.space_api_route_identity.activation_attempt_id,
@@ -2158,6 +2316,7 @@ impl SandboxManagerService {
                     ),
                     open_claim: open_route_activation.as_ref(),
                     runtime_upgrade: start_ctx.runtime_upgrade,
+                    expected_node_execution: start_ctx.expected_node_execution,
                 },
             )
             .map_err(|error| {
@@ -2188,7 +2347,7 @@ impl SandboxManagerService {
                     .trigger(SandboxEventTrigger::System)
                     .operation("cold_activation")
                     .reason("start_entry_cas_lost")
-                    .with_from_state(sandbox.state.to_string())
+                    .with_from_status(sandbox.state)
                     .target_state(SandboxState::Starting.to_string())
                     .rows_affected("0"),
             );
@@ -2217,7 +2376,7 @@ impl SandboxManagerService {
                 return Err(error);
             }
         };
-        activation_cleanup.admit(activation_admission_permit);
+        activation_cleanup.admit_activation(activation_admission_permit);
         let mut node_client = start_stage_timeout(
             "fresh.connect_node_mgr",
             START_NODE_METADATA_TIMEOUT,
@@ -2308,6 +2467,11 @@ impl SandboxManagerService {
                 ))
             })?
             .into_inner();
+        self.external_addresses.record(
+            id,
+            &start_ctx.space_api_route_identity,
+            alloc.external_address.as_deref(),
+        );
         let sbx_uid = alloc.sandbox_uid;
         if sbx_uid < 10000 {
             // No VM, sidecar, cgroup, or filesystem work has been launched yet.
@@ -2321,19 +2485,23 @@ impl SandboxManagerService {
                 })
                 .await;
             let db = self.db_conn()?;
-            let restored_state =
-                match crate::db::rollback_starting_episode(&db, id, sandbox.state, cleanup_id) {
-                    Ok(restored_state) => restored_state,
-                    Err(error) => {
-                        tracing::warn!(
-                            sandbox_id = %id,
-                            state = ?sandbox.state,
-                            %error,
-                            "failed to restore sandbox state after invalid sandbox uid"
-                        );
-                        false
-                    }
-                };
+            let restored_state = match crate::db::rollback_starting_episode(
+                &db,
+                id,
+                sandbox.state.lifecycle(),
+                cleanup_id,
+            ) {
+                Ok(restored_state) => restored_state,
+                Err(error) => {
+                    tracing::warn!(
+                        sandbox_id = %id,
+                        state = ?sandbox.state,
+                        %error,
+                        "failed to restore sandbox state after invalid sandbox uid"
+                    );
+                    false
+                }
+            };
             if release_result.is_ok() && restored_state {
                 activation_cleanup.complete_handled_failure();
             } else {
@@ -2362,9 +2530,9 @@ impl SandboxManagerService {
         })?;
         let boot = pplx_space_node_runtime_core::boot::GuestBoot {
             guest: prepare_source.execution.guest(),
-            cpus: pplx_space_common_core::types::VcpuCount::try_from_u32(vcpu).map_err(
-                |error| activation_cleanup.failure(Status::invalid_argument(error.to_string())),
-            )?,
+            cpus: pplx_space_execution_spec::VcpuCount::try_from_u32(vcpu).map_err(|error| {
+                activation_cleanup.failure(Status::invalid_argument(error.to_string()))
+            })?,
             memory_mib: std::num::NonZeroU64::new(u64::from(mem_mib)).ok_or_else(|| {
                 activation_cleanup
                     .failure(Status::invalid_argument("guest memory must be positive"))
@@ -2434,11 +2602,11 @@ impl SandboxManagerService {
                     metadata_json: super::tail_support::activation_metadata_json(
                         &sandbox,
                         Some(
-                            pplx_space_common_core::types::VcpuCount::try_from_u32(vcpu)
+                            pplx_space_execution_spec::VcpuCount::try_from_u32(vcpu)
                                 .map_err(|error| Status::invalid_argument(error.to_string()))?,
                         ),
                         Some(
-                            pplx_space_common_core::types::MemorySize::mib(u64::from(mem_mib))
+                            pplx_space_byte_size::MemorySize::mib(u64::from(mem_mib))
                                 .map_err(|error| Status::invalid_argument(error.to_string()))?,
                         ),
                     )?,
@@ -2461,7 +2629,7 @@ impl SandboxManagerService {
         // DHCP guests also need the persisted image contract so the gateway's
         // atomic ruleset includes the DHCP exception on its first launch.
         let (network_contract_ready, wait_for_network_contract) = if sandbox.guest_image.network()
-            == pplx_space_common_core::types::guest_image::GuestNetwork::SlotDhcpV1
+            == pplx_space_execution_spec::guest_image::GuestNetwork::SlotDhcpV1
         {
             let (sender, receiver) = tokio::sync::oneshot::channel();
             (Some(sender), Some(receiver))
@@ -2483,6 +2651,9 @@ impl SandboxManagerService {
             start_ctx.space_api_route_identity.clone(),
         );
         let route_identity = normalized_route_identity.identity;
+        let defer_endpoint_proof =
+            super::spaced_bridge::endpoint_proof_after_readiness_for(&sandbox, &route_identity)
+                .map_err(|error| activation_cleanup.failure(error))?;
         let netgtw_route_identity = route_identity.clone();
         let netgtw_db = self.db.clone();
         let netgtw_launch_config =
@@ -2537,7 +2708,7 @@ impl SandboxManagerService {
                 )
             })?;
             let resolved_execution_metadata =
-                pplx_space_common_core::types::ExecutionMetadata::try_from(&resolved_execution)
+                pplx_space_execution_spec::ExecutionMetadata::try_from(&resolved_execution)
                     .map_err(|error| Status::internal(error.to_string()))?;
             super::validation::require_environment_acknowledgement(
                 &prepare_source.execution,
@@ -2574,7 +2745,12 @@ impl SandboxManagerService {
         // — a device-layout choice, not an encryption decision.
         let rootfs_block_device_path = if sandbox.volume_encryption {
             match crate::rootfs_encryption::prepare_encrypted_rootfs(
+                self.cache_root(),
                 id,
+                crate::rootfs_encryption::PinnedCheckpoint::of(
+                    &sandbox,
+                    self.staged_checkpoint_disk,
+                ),
                 execution_fence,
                 None,
                 &self.node_manager,
@@ -2786,7 +2962,12 @@ impl SandboxManagerService {
                 return Err(e);
             }
         };
-        let endpoint_proof = if let Some(spaced_host_resp) = &spaced_host_resp {
+        // Windows recreates the CH listener during viosock initialization.
+        // Readiness publishes its proof before Started, including nonblocking
+        // starts; serving paths cannot capture a premature proof while Starting.
+        let endpoint_proof = if defer_endpoint_proof {
+            None
+        } else if let Some(spaced_host_resp) = &spaced_host_resp {
             match activation_endpoint_proof_requirement(
                 &route_identity,
                 sandbox.pool_template.as_deref(),
@@ -2969,7 +3150,7 @@ impl SandboxManagerService {
     pub(super) fn rootfs_rate_limiter(
         &self,
         is_builder: bool,
-        limits: pplx_space_common_core::types::DiskIoLimits,
+        limits: pplx_space_execution_spec::DiskIoLimits,
     ) -> Option<RateLimiter> {
         (!is_builder).then(|| RateLimiter::for_disk(limits, self.config.disk_io_burst_secs()))
     }

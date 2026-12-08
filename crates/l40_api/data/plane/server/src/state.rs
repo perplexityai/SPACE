@@ -1,4 +1,4 @@
-use pplx_space_common_core::types::SandboxId;
+use pplx_space_sandbox_model::SandboxId;
 
 use std::error::Error as _;
 use std::str::FromStr;
@@ -6,12 +6,13 @@ use std::sync::Mutex;
 use std::sync::atomic::AtomicU64;
 use std::time::{Duration as StdDuration, SystemTime, UNIX_EPOCH};
 
-use pplx_space_common_core::types::SpaceApiRouteIdentity;
-use pplx_space_common_svc::space_api_route::SpaceApiRoutePurpose as CommonSpaceApiRoutePurpose;
-use pplx_space_common_svc::space_api_route_ed25519::{
-    SpaceApiRouteEd25519Token, decode_unverified_space_api_route_ed25519_claims,
+use pplx_space_api_route::SpaceApiRoutePurpose as CommonSpaceApiRoutePurpose;
+use pplx_space_api_route::{
+    ed25519::SpaceApiRouteEd25519Token, ed25519::decode_unverified_space_api_route_ed25519_claims,
 };
+use pplx_space_keyed_lock::{KeyedLock, OwnedKeyedLockGuard};
 use pplx_space_node_api_client::proto::SpaceApiRouteToken as ProtoSpaceApiRouteToken;
+use pplx_space_sandbox_model::SpaceApiRouteIdentity;
 
 use super::*;
 
@@ -144,10 +145,7 @@ pub(super) fn parse_proto_space_api_route_token(
     match decode_proto_space_api_route_token(route_source, token) {
         Ok(token) => Some(token),
         Err(error) => {
-            pplx_space_metrics::data_plane::space_api_route_token_dropped(
-                route_source,
-                error.metric_reason(),
-            );
+            crate::metrics::space_api_route_token_dropped(route_source, error.metric_reason());
             tracing::warn!(%error, "dropping unrefreshable SPACE API route token");
             None
         }
@@ -192,7 +190,7 @@ fn space_api_route_token_expiry_instant(
 
 fn validate_unverified_space_api_route_ed25519_claims(
     route_source: SpaceApiRouteTokenRouteSource,
-    claims: &pplx_space_common_svc::space_api_route_ed25519::SpaceApiRouteEd25519Claims,
+    claims: &pplx_space_api_route::ed25519::SpaceApiRouteEd25519Claims,
 ) -> Result<(), ProtoSpaceApiRouteTokenError> {
     let purpose_is_valid = match route_source {
         SpaceApiRouteTokenRouteSource::DataPlaneSession => matches!(
@@ -218,6 +216,8 @@ fn validate_unverified_space_api_route_ed25519_claims(
 
 pub(super) struct BackendChannelPool {
     pub(super) pool_size: usize,
+    /// How each pooled channel connects and keeps its connection alive.
+    endpoint_config: pplx_space_node_api_client::NodeApiEndpointConfig,
     /// Endpoint entries are bounded by node-api endpoints, not sandbox route cache keys.
     /// Transport failures reset an endpoint; route-cache churn must not evict channels.
     pub(super) channels: DashMap<String, Arc<BackendChannelPoolEntry>>,
@@ -253,10 +253,21 @@ impl BackendChannelPoolEntry {
 
 impl BackendChannelPool {
     pub(super) fn new(pool_size: usize) -> Self {
+        Self::with_endpoint_config(
+            pool_size,
+            pplx_space_node_api_client::NodeApiEndpointConfig::default(),
+        )
+    }
+
+    pub(super) fn with_endpoint_config(
+        pool_size: usize,
+        endpoint_config: pplx_space_node_api_client::NodeApiEndpointConfig,
+    ) -> Self {
         let pool_size = pool_size.max(1);
-        pplx_space_metrics::data_plane::backend_channel_pool_size(pool_size);
+        crate::metrics::backend_channel_pool_size(pool_size);
         Self {
             pool_size,
+            endpoint_config,
             channels: DashMap::new(),
             last_idle_sweep: Mutex::new(tokio::time::Instant::now()),
         }
@@ -291,7 +302,7 @@ impl BackendChannelPool {
             entry
         } else {
             let entry = Arc::new(BackendChannelPoolEntry::new(
-                build_backend_channels(&cache_key, self.pool_size).await?,
+                build_backend_channels(&cache_key, self.pool_size, self.endpoint_config).await?,
                 now,
             ));
             let entry = self
@@ -321,7 +332,7 @@ impl BackendChannelPool {
                     )
                     .is_some()
                 {
-                    pplx_space_metrics::data_plane::backend_channel_pool_entries(self.len());
+                    crate::metrics::backend_channel_pool_entries(self.len());
                 }
             })
     }
@@ -420,7 +431,7 @@ pub(super) fn reset_ecw_backend_channel_on_transport_status(
     let removed = state
         .backend_channels
         .forget_endpoint(&route.backend_endpoint);
-    pplx_space_metrics::data_plane::backend_channel_reset("ecw", reason.as_str());
+    crate::metrics::backend_channel_reset("ecw", reason.as_str());
     tracing::debug!(
         operation,
         sandbox_id = %route.sandbox_id,
@@ -462,23 +473,23 @@ pub(super) enum BackendChannelPoolError {
 pub(super) async fn build_backend_channels(
     endpoint: &str,
     pool_size: usize,
+    config: pplx_space_node_api_client::NodeApiEndpointConfig,
 ) -> Result<Vec<Channel>, pplx_space_common_grpc::internal_transport::TransportError> {
-    // Each pooled channel carries calls for many sandboxes on one connection.
-    let endpoint = pplx_space_node_api_client::configure_node_api_endpoint(
-        Endpoint::from_shared(normalize_backend_endpoint(endpoint)?)?,
-        pplx_space_node_api_client::NodeApiEndpointConfig::default(),
-    )
-    .initial_connection_window_size(
-        pplx_space_node_api_client::MULTIPLEXED_CONNECTION_WINDOW_BYTES,
+    // Each pooled channel carries calls for many sandboxes on one connection,
+    // kept per endpoint. On Kubernetes an endpoint is a sandbox pod's
+    // address, which a later pod can be given once this one is gone.
+    let endpoint = pplx_space_node_api_client::configure_kept_node_api_endpoint(
+        pplx_space_node_api_client::configure_node_api_endpoint(
+            Endpoint::from_shared(normalize_backend_endpoint(endpoint)?)?,
+            config,
+        ),
     );
     let endpoint = pplx_space_common_grpc::internal_transport::client_connect_endpoint(
         pplx_space_common_grpc::internal_transport::Service::NodeApi,
         endpoint,
     )
     .await?;
-    Ok((0..pool_size)
-        .map(|_| endpoint.clone().connect_lazy())
-        .collect())
+    Ok(Vec::from_fn(pool_size, |_| endpoint.clone().connect_lazy()))
 }
 
 fn normalize_backend_endpoint(endpoint: &str) -> Result<String, tonic::transport::Error> {
@@ -916,7 +927,7 @@ pub(super) struct RouteCache {
     /// stale route performs one authoritative resolve between them instead of
     /// one each. Shared by the ECW and native surfaces, keyed by ECW cache key
     /// and native session prefix respectively.
-    refresh_locks: DashMap<String, Arc<tokio::sync::Mutex<()>>>,
+    refresh_locks: Arc<KeyedLock<String>>,
 }
 
 impl Default for RouteCache {
@@ -928,7 +939,7 @@ impl Default for RouteCache {
             last_native_sweep: Mutex::new(tokio::time::Instant::now()),
             last_ecw_sweep: Mutex::new(tokio::time::Instant::now()),
             next_cache_epoch: AtomicU64::new(1),
-            refresh_locks: DashMap::new(),
+            refresh_locks: Arc::default(),
         }
     }
 }
@@ -1179,23 +1190,8 @@ impl RouteCache {
             .is_some()
     }
 
-    pub(super) async fn acquire_refresh_slot(&self, key: &str) -> RouteRefreshSlot<'_> {
-        let lock = self
-            .refresh_locks
-            .entry(key.to_string())
-            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-            .clone();
-        let mut slot = RouteRefreshSlot {
-            cache: self,
-            key: key.to_string(),
-            lock: Some(lock),
-            guard: None,
-        };
-        let guard = Arc::clone(slot.lock.as_ref().expect("refresh slot owns its lock"))
-            .lock_owned()
-            .await;
-        slot.guard = Some(guard);
-        slot
+    pub(super) async fn acquire_refresh_slot(&self, key: &str) -> OwnedKeyedLockGuard<String> {
+        self.refresh_locks.owned_gate(key.to_string()).lock().await
     }
 
     #[cfg(test)]
@@ -1272,23 +1268,6 @@ impl RouteCache {
             },
         )
         .map(|entry| entry.value)
-    }
-}
-
-pub(super) struct RouteRefreshSlot<'a> {
-    cache: &'a RouteCache,
-    key: String,
-    lock: Option<Arc<tokio::sync::Mutex<()>>>,
-    guard: Option<tokio::sync::OwnedMutexGuard<()>>,
-}
-
-impl Drop for RouteRefreshSlot<'_> {
-    fn drop(&mut self) {
-        self.guard.take();
-        self.lock.take();
-        self.cache
-            .refresh_locks
-            .remove_if(&self.key, |_, lock| Arc::strong_count(lock) == 1);
     }
 }
 
@@ -1464,21 +1443,29 @@ pub(super) fn host_without_port(host: &str) -> &str {
 #[derive(Debug)]
 pub(super) enum AttachError {
     BadRequest(&'static str),
+    Unauthorized(&'static str),
 }
 
 impl IntoResponse for AttachError {
     fn into_response(self) -> Response {
-        let (status, message) = match self {
-            Self::BadRequest(message) => (StatusCode::BAD_REQUEST, message),
-        };
-        data_plane_http_error(
-            status,
-            DataPlaneHttpErrorCode::InvalidRequest,
-            message,
-            false,
-            ResponseOrigin::Client,
-            ResponseKind::Validation,
-        )
+        match self {
+            Self::BadRequest(message) => data_plane_http_error(
+                StatusCode::BAD_REQUEST,
+                DataPlaneHttpErrorCode::InvalidRequest,
+                message,
+                false,
+                ResponseOrigin::Client,
+                ResponseKind::Validation,
+            ),
+            Self::Unauthorized(message) => data_plane_http_error(
+                StatusCode::UNAUTHORIZED,
+                DataPlaneHttpErrorCode::Unauthorized,
+                message,
+                false,
+                ResponseOrigin::Client,
+                ResponseKind::Auth,
+            ),
+        }
     }
 }
 
@@ -1520,7 +1507,7 @@ impl IntoResponse for ProxyError {
                     RouteResolutionError::Unauthenticated => (
                         StatusCode::UNAUTHORIZED,
                         DataPlaneHttpErrorCode::Unauthorized,
-                        "invalid or expired data-plane token",
+                        crate::native::INVALID_TOKEN_MESSAGE,
                         origin,
                         kind,
                     ),
@@ -1580,11 +1567,13 @@ impl IntoResponse for ProxyError {
         observe_data_plane_http_error(status, origin, kind);
         (
             status,
-            Json(DataPlaneHttpError {
-                code,
-                message: message.to_string(),
-                retryable,
-                details: Vec::new(),
+            Json(DataPlaneHttpErrorEnvelope {
+                error: DataPlaneHttpError {
+                    code,
+                    message: message.to_string(),
+                    retryable,
+                    details: Vec::new(),
+                },
             }),
         )
             .into_response()
@@ -1595,6 +1584,7 @@ impl From<AttachError> for ProxyError {
     fn from(error: AttachError) -> Self {
         match error {
             AttachError::BadRequest(message) => Self::BadRequest(message),
+            AttachError::Unauthorized(message) => Self::Unauthorized(message),
         }
     }
 }
@@ -1925,7 +1915,7 @@ impl EcwProxyError {
 
 impl IntoResponse for EcwProxyError {
     fn into_response(self) -> Response {
-        pplx_space_metrics::data_plane::response(
+        crate::metrics::response(
             ResponseSurface::Ecw,
             self.origin,
             self.kind,
@@ -1964,6 +1954,14 @@ impl IntoResponse for EcwProxyError {
     }
 }
 
+/// Caps attached streams in total, per org and per sandbox, and counts them
+/// per kind. Permits from `try_acquire_label` count only toward the total and
+/// their kind. Each counter in `by_org` and `by_sandbox` equals the number of
+/// permits for its key that have not yet released it, plus any acquisition in
+/// progress that has counted against it and not yet rolled back. Every such
+/// permit holds the counter that is in the map. Once every permit for a key
+/// has finished dropping and no acquisition for that key is in progress, the
+/// key has no entry.
 pub(super) struct AttachedStreamLimiter {
     pub(super) max_attached: usize,
     pub(super) max_per_org: usize,
@@ -2002,35 +2000,29 @@ impl AttachedStreamLimiter {
             .clone();
         let kind_count = kind_counter.fetch_add(1, Ordering::AcqRel) + 1;
 
+        // Each scoped entry is released before the next map is touched, and
+        // a refusal is rolled back only after its entry is released.
         let org_key = attached.org_id;
-        let org_counter = self
-            .by_org
-            .entry(org_key)
-            .or_insert_with(|| Arc::new(AtomicUsize::new(0)))
-            .clone();
-        if !try_increment_bounded(&org_counter, self.max_per_org) {
+        let Some(org_counter) = try_increment_entry(&self.by_org, org_key, self.max_per_org) else {
             decrement_counter(&kind_counter);
             decrement_counter(&self.total);
             return Err(AttachedStreamLimit::Org);
-        }
+        };
 
         let sandbox_key = attached.sandbox_id;
-        let sandbox_counter = self
-            .by_sandbox
-            .entry(sandbox_key)
-            .or_insert_with(|| Arc::new(AtomicUsize::new(0)))
-            .clone();
-        if !try_increment_bounded(&sandbox_counter, self.max_per_sandbox) {
+        let Some(sandbox_counter) =
+            try_increment_entry(&self.by_sandbox, sandbox_key, self.max_per_sandbox)
+        else {
             if decrement_counter(&org_counter) == 0 {
                 remove_zero_counter(&self.by_org, &org_key, &org_counter);
             }
             decrement_counter(&kind_counter);
             decrement_counter(&self.total);
             return Err(AttachedStreamLimit::Sandbox);
-        }
+        };
 
-        pplx_space_metrics::data_plane::stream_active("all", self.total.load(Ordering::Acquire));
-        pplx_space_metrics::data_plane::stream_active(kind, kind_count);
+        crate::metrics::stream_active("all", self.total.load(Ordering::Acquire));
+        crate::metrics::stream_active(kind, kind_count);
 
         Ok(AttachedStreamPermit {
             limiter: Arc::clone(self),
@@ -2054,8 +2046,8 @@ impl AttachedStreamLimiter {
             .or_insert_with(|| Arc::new(AtomicUsize::new(0)))
             .clone();
         let kind_count = kind_counter.fetch_add(1, Ordering::AcqRel) + 1;
-        pplx_space_metrics::data_plane::stream_active("all", self.total.load(Ordering::Acquire));
-        pplx_space_metrics::data_plane::stream_active(kind, kind_count);
+        crate::metrics::stream_active("all", self.total.load(Ordering::Acquire));
+        crate::metrics::stream_active(kind, kind_count);
 
         Ok(AttachedStreamPermit {
             limiter: Arc::clone(self),
@@ -2153,8 +2145,8 @@ impl Drop for AttachedStreamPermit {
         {
             remove_zero_counter(&self.limiter.by_sandbox, key, counter);
         }
-        pplx_space_metrics::data_plane::stream_active("all", total);
-        pplx_space_metrics::data_plane::stream_active(self.kind, kind_count);
+        crate::metrics::stream_active("all", total);
+        crate::metrics::stream_active(self.kind, kind_count);
     }
 }
 
@@ -2189,17 +2181,36 @@ impl AttachedStreamLimit {
     }
 }
 
-pub(super) fn try_increment_bounded(counter: &AtomicUsize, max: usize) -> bool {
-    loop {
-        let current = counter.load(Ordering::Acquire);
-        if current >= max {
-            return false;
+/// Increments `key`'s counter in `counters` if it is below `max`, inserting a
+/// counter at 1 for a vacant key, and returns that counter. Returns `None` and
+/// leaves the map unchanged at the cap.
+pub(super) fn try_increment_entry<K>(
+    counters: &DashMap<K, Arc<AtomicUsize>>,
+    key: K,
+    max: usize,
+) -> Option<Arc<AtomicUsize>>
+where
+    K: Eq + std::hash::Hash,
+{
+    // The entry holds the shard lock until the match ends. Every increment
+    // happens under that lock, so a plain load then fetch_add is enough: a
+    // drop can only lower the count in between.
+    match counters.entry(key) {
+        dashmap::mapref::entry::Entry::Occupied(entry) => {
+            let counter = entry.get();
+            if counter.load(Ordering::Acquire) >= max {
+                return None;
+            }
+            counter.fetch_add(1, Ordering::AcqRel);
+            Some(Arc::clone(counter))
         }
-        if counter
-            .compare_exchange(current, current + 1, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
-            return true;
+        dashmap::mapref::entry::Entry::Vacant(entry) => {
+            if max == 0 {
+                return None;
+            }
+            Some(Arc::clone(
+                entry.insert(Arc::new(AtomicUsize::new(1))).value(),
+            ))
         }
     }
 }
@@ -2270,6 +2281,10 @@ impl Drop for NativeSessionAttachPermit {
     }
 }
 
+/// Caps the WebSocket upgrades from one source IP that have not yet
+/// authenticated. Every live guard's counter is the one in `counts` for its
+/// IP, and that counter equals the number of live guards for the IP. Once
+/// every guard for an IP has finished dropping, the IP has no entry.
 pub(super) struct UnauthenticatedUpgradeLimiter {
     pub(super) cap_per_ip: usize,
     pub(super) counts: DashMap<IpAddr, Arc<AtomicUsize>>,
@@ -2287,16 +2302,9 @@ impl UnauthenticatedUpgradeLimiter {
         self: &Arc<Self>,
         ip: IpAddr,
     ) -> Result<UnauthenticatedUpgradeGuard, ()> {
-        let counter = self
-            .counts
-            .entry(ip)
-            .or_insert_with(|| Arc::new(AtomicUsize::new(0)))
-            .clone();
-        let previous = counter.fetch_add(1, Ordering::AcqRel);
-        if previous >= self.cap_per_ip {
-            counter.fetch_sub(1, Ordering::AcqRel);
+        let Some(counter) = try_increment_entry(&self.counts, ip, self.cap_per_ip) else {
             return Err(());
-        }
+        };
         Ok(UnauthenticatedUpgradeGuard {
             limiter: Arc::clone(self),
             ip,
@@ -2313,8 +2321,11 @@ pub(super) struct UnauthenticatedUpgradeGuard {
 
 impl Drop for UnauthenticatedUpgradeGuard {
     fn drop(&mut self) {
+        // A registration may have reused the counter since it reached 0, or
+        // a later guard may own the entry now: remove only this guard's
+        // counter, and only while it is still 0.
         if decrement_counter(&self.counter) == 0 {
-            self.limiter.counts.remove(&self.ip);
+            remove_zero_counter(&self.limiter.counts, &self.ip, &self.counter);
         }
     }
 }

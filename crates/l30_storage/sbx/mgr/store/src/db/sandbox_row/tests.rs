@@ -8,13 +8,13 @@ fn projection_order_does_not_change_values_or_corrupt_column_diagnostics() {
     let id = SandboxId::new().to_string();
     let runtime_label = SandboxRuntimeLabel::parse("abcdef12").unwrap();
     let owner = SandboxOwner::parse("row-owner").unwrap();
-    let image = pplx_space_common_core::types::guest_image::GuestImageContract::new(
-        pplx_space_common_core::types::guest_image::GuestDiskLayout::OpaqueRawDisk,
-        pplx_space_common_core::types::guest_image::GuestReadiness::TcpService {
+    let image = pplx_space_execution_spec::guest_image::GuestImageContract::new(
+        pplx_space_execution_spec::guest_image::GuestDiskLayout::OpaqueRawDisk,
+        pplx_space_execution_spec::guest_image::GuestReadiness::TcpService {
             port: std::num::NonZeroU16::new(3389).unwrap(),
         },
-        pplx_space_common_core::types::guest_image::GuestNetwork::SlotDhcpV1,
-        pplx_space_common_core::types::guest_image::GuestAgent::Absent,
+        pplx_space_execution_spec::guest_image::GuestNetwork::SlotDhcpV1,
+        pplx_space_execution_spec::guest_image::GuestAgent::Absent,
     )
     .unwrap();
     let env = BTreeMap::from([("KEY".to_owned(), "value".to_owned())]);
@@ -24,7 +24,7 @@ fn projection_order_does_not_change_values_or_corrupt_column_diagnostics() {
             guest_image: image,
             id: &id,
             uuid8: &runtime_label,
-            state: SandboxState::Stopped,
+            state: SandboxState::Stopped.into(),
             template: "row-template",
             template_hash: Some("row-template-hash"),
             user: &owner,
@@ -49,7 +49,7 @@ fn projection_order_does_not_change_values_or_corrupt_column_diagnostics() {
     let mut statement = conn
         .prepare(
             "SELECT process_env_json, network_policy_generation, rootfs_size_mb,
-                    state, uuid8, user, template, template_hash, runtime,
+                    state, cleanup_state, uuid8, user, template, template_hash, runtime,
                     uid, slot, guest_cid, pid, spaced_host_pid, netgtw_pid,
                     vsock_uds_path, api_socket_path, created_at, updated_at,
                     snapshots_enabled, pool_template, guest_uptime_secs,
@@ -73,7 +73,7 @@ fn projection_order_does_not_change_values_or_corrupt_column_diagnostics() {
     assert_eq!(row.guest_image, image);
     assert_eq!(row.id, id);
     assert_eq!(row.uuid8, runtime_label);
-    assert_eq!(row.state, SandboxState::Stopped);
+    assert_eq!(row.state, SandboxStatus::from(SandboxState::Stopped));
     assert_eq!(row.user, owner);
     assert_eq!(row.template, "row-template");
     assert_eq!(row.template_hash.as_deref(), Some("row-template-hash"));
@@ -111,7 +111,7 @@ fn absent_or_malformed_counters_fail_closed_instead_of_decoding_zero() {
             guest_image: Default::default(),
             id: &id,
             uuid8: &SandboxRuntimeLabel::parse("abcdef12").unwrap(),
-            state: SandboxState::Stopped,
+            state: SandboxState::Stopped.into(),
             template: "row-template",
             template_hash: None,
             user: &SandboxOwner::parse("row-owner").unwrap(),
@@ -180,7 +180,7 @@ fn absent_or_malformed_counters_fail_closed_instead_of_decoding_zero() {
 /// projection.
 fn sandbox_projection(conn: &Connection, omitted: Option<&str>) -> String {
     let mut statement = conn
-        .prepare("SELECT name FROM pragma_table_info('sandboxes')")
+        .prepare("SELECT name FROM pragma_table_xinfo('sandboxes')")
         .unwrap();
     let all = statement
         .query_map([], |row| row.get::<_, String>(0))

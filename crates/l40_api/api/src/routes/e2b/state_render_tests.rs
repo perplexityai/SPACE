@@ -2,7 +2,8 @@
 //! lifecycle and every status a node can publish for it.
 //!
 //! Each row inserts a sandbox row and, unless the observation is absent, its
-//! `sandbox_observed_states` record, then reads it the way each surface does:
+//! `sandbox_observed_states` record, published by the row's route node or by
+//! another node, then reads it the way each surface does:
 //! the admin response and the ECW get, connect, timeout and refresh paths
 //! through `tracked_response`, the ECW list through `cached_sandbox_response`,
 //! and the native `GET /v1/sandboxes/{id}` through `read_public_sandbox`. The
@@ -14,10 +15,12 @@ use std::sync::Arc;
 
 use axum::response::IntoResponse;
 use futures_util::StreamExt as _;
-use pplx_space_common_core::types::{NodeId, OrgId, SandboxId};
-use pplx_space_db_test_fixtures::{SEED_ORG_ID, SEED_USER_ID, pg_test_db_with_max_connections};
-use pplx_space_placement::{StoredSandboxLifecycle, test_support::NON_CANONICAL_ROWS};
+use pplx_space_accounts::{NodeId, OrgId};
+use pplx_space_db_test_fixtures::{SEED_ORG_ID, pg_test_db_with_max_connections};
+use pplx_space_postgres_pool::{Db, Executor as _};
 use pplx_space_public_api::SandboxConditionType;
+use pplx_space_sandbox_model::SandboxId;
+use pplx_space_sandbox_store::{StoredSandboxLifecycle, test_support::NON_CANONICAL_ROWS};
 use pplx_space_test_env::TestResult;
 use sqlx::PgPool;
 
@@ -30,7 +33,9 @@ use crate::{
     controllers::sandbox::fetch_sandbox, e2b::schema::SandboxStateE2b, routes::AppState,
     routes::public::sandboxes::read_public_sandbox,
 };
-use pplx_space_common_svc::ecw_credential::EcwCredentialKeyring;
+use pplx_space_ecw_credential::EcwCredentialKeyring;
+use pplx_space_node_model::{NodeManagedBy, NodeRole};
+use pplx_space_node_registration_store::direct::registry::RegistryNodeWrite;
 
 /// A padded terminal value, which the CHECK-less `sandboxes.lifecycle` column
 /// can hold alongside `NON_CANONICAL_ROWS`.
@@ -59,17 +64,16 @@ const NODE_STATUSES: &[&str] = &[
     "failed",
 ];
 
-/// Statuses no node publishes today: padded or mixed case, unknown, empty and
-/// whitespace-only.
-const ODD_STATUSES: &[&str] = &[
-    " Paused ",
-    "SUSPENDED",
-    "Stopped",
-    "FAILED",
-    "lost",
-    "",
-    "   ",
-];
+/// Statuses no node publishes today that the publication still stores as
+/// sent: upper or mixed case, which readers fold, and text that names no
+/// lifecycle, which the publication keeps as unrecognized. A padded or blank
+/// status never reaches the table: the publication trims it and stores a
+/// blank one as NULL.
+const ODD_STATUSES: &[&str] = &["SUSPENDED", "Stopped", "FAILED", "lost"];
+
+/// Statuses a node other than the row's route node still reports, such as
+/// the node a sandbox left or was lost on.
+const OTHER_NODE_STATUSES: &[&str] = &["started", "paused", "failed"];
 
 #[derive(Clone, Copy)]
 enum Observed {
@@ -78,6 +82,8 @@ enum Observed {
     /// A record whose `status` is NULL.
     NullStatus,
     Status(&'static str),
+    /// A record published by a node other than the row's route node.
+    OtherNode(&'static str),
 }
 
 impl Observed {
@@ -86,6 +92,7 @@ impl Observed {
             Self::Absent => "absent".to_string(),
             Self::NullStatus => "null".to_string(),
             Self::Status(status) => format!("{status:?}"),
+            Self::OtherNode(status) => format!("other {status:?}"),
         }
     }
 }
@@ -104,6 +111,7 @@ fn observations() -> Vec<Observed> {
         .into_iter()
         .chain(NODE_STATUSES.iter().copied().map(Observed::Status))
         .chain(ODD_STATUSES.iter().copied().map(Observed::Status))
+        .chain(OTHER_NODE_STATUSES.iter().copied().map(Observed::OtherNode))
         .collect()
 }
 
@@ -119,50 +127,44 @@ fn optional(value: Option<&str>) -> String {
 }
 
 async fn insert_node(pool: &PgPool, node_id: NodeId) -> TestResult {
-    sqlx::query(
-        "INSERT INTO nodes (id, address, role, managed_by, state)
-         VALUES ($1, '127.0.0.1', 'worker', 'space', 'registered')",
+    pplx_space_node_registration_store::direct::registry::register_node(
+        pool,
+        node_id,
+        &RegistryNodeWrite {
+            address: Some("127.0.0.1"),
+            role: NodeRole::Worker,
+            managed_by: NodeManagedBy::Space,
+            state: Some("registered"),
+            stamp_heartbeat: false,
+        },
     )
-    .bind(node_id)
-    .execute(pool)
     .await?;
     Ok(())
 }
 
 async fn insert_row(
-    pool: &PgPool,
+    pool: &Db,
     sandbox_id: SandboxId,
-    node_id: NodeId,
+    [node_id, other_node_id]: [NodeId; 2],
     stored: &str,
     observed: Observed,
 ) -> TestResult {
-    sqlx::query(
-        "INSERT INTO sandboxes (
-             id, user_id, org_id, managed_by, lifecycle, placement,
-             active_node_id, template_id, content_hash, network_policy_generation
-         )
-         VALUES ($1, $2, $3, 'space', $4, 'on_node', $5, 'seed', 'hash-seed', 1)",
-    )
-    .bind(sandbox_id)
-    .bind(SEED_USER_ID)
-    .bind(SEED_ORG_ID)
-    .bind(stored)
-    .bind(node_id)
-    .execute(pool)
-    .await?;
-    let status = match observed {
+    pplx_space_sandbox_test_fixtures::matrix::direct_row_on_node(pool, sandbox_id, node_id, stored)
+        .await?;
+    let (observed_node_id, status) = match observed {
         Observed::Absent => return Ok(()),
-        Observed::NullStatus => None,
-        Observed::Status(status) => Some(status),
+        Observed::NullStatus => (node_id, None),
+        Observed::Status(status) => (node_id, Some(status)),
+        Observed::OtherNode(status) => (other_node_id, Some(status)),
     };
     sqlx::query(
         "INSERT INTO sandbox_observed_states (sandbox_id, node_id, status, template)
          VALUES ($1, $2, $3, 'seed')",
     )
     .bind(sandbox_id)
-    .bind(node_id)
+    .bind(observed_node_id)
     .bind(status)
-    .execute(pool)
+    .execute(pool.into_sqlx())
     .await?;
     Ok(())
 }
@@ -241,7 +243,7 @@ async fn render_row(
 }
 
 /// The tables [`each_surface_renders_stored_lifecycle_and_observed_status`]
-/// deals its rows into: one per `shard` value it runs. Each holds about 25
+/// deals its rows into: one per `shard` value it runs. Each holds about 23
 /// rows, under a second on a loaded CI runner.
 const SHARDS: usize = 24;
 
@@ -269,8 +271,10 @@ async fn each_surface_renders_stored_lifecycle_and_observed_status(
         let keyring = Arc::new(EcwCredentialKeyring::from_current_key_for_test(
             b"state-render-table-key",
         ));
-        let node_id = NodeId::new();
-        insert_node(&db.pool, node_id).await?;
+        let nodes = [NodeId::new(), NodeId::new()];
+        for node_id in nodes {
+            insert_node(&db.pool, node_id).await?;
+        }
 
         let rows = stored_lifecycles()
             .into_iter()
@@ -287,7 +291,7 @@ async fn each_surface_renders_stored_lifecycle_and_observed_status(
                 let keyring = keyring.clone();
                 tokio::spawn(async move {
                     let sandbox_id = SandboxId::new();
-                    insert_row(&state.pool, sandbox_id, node_id, &stored, observed).await?;
+                    insert_row(&state.pool, sandbox_id, nodes, &stored, observed).await?;
                     let rendered = render_row(&state, &keyring, sandbox_id).await?;
                     TestResult::Ok(format!(
                         "stored={stored:<16} observed={:<20} {rendered}",

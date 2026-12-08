@@ -72,7 +72,7 @@ pub fn pin_suspended_artifact_for_cleanup(
     upsert_suspend_local_artifact(&tx, id, local_artifact_id, local_path)?;
     let changed = tx.execute(
         "UPDATE sandboxes
-         SET state = 'cleanup_required',
+         SET cleanup_state = 'required',
              current_local_artifact_id = ?1,
              current_local_artifact_kind = ?2,
              current_local_artifact_origin = ?3,
@@ -81,12 +81,12 @@ pub fn pin_suspended_artifact_for_cleanup(
              cleanup_keep_filesystem = TRUE,
              failure_reason = NULL,
              state_changed_at = CASE
-                 WHEN state != 'cleanup_required' THEN ?5
+                 WHEN cleanup_state IS NOT 'required' THEN ?5
                  ELSE state_changed_at
              END,
              updated_at = ?5
          WHERE id = ?6
-           AND state = 'suspending'",
+           AND unowned_state = 'suspending'",
         params![
             local_artifact_id.to_string(),
             ArtifactKind::Full.as_str(),
@@ -101,6 +101,59 @@ pub fn pin_suspended_artifact_for_cleanup(
     }
     tx.commit()?;
     Ok(())
+}
+
+/// Roll back only the admitted published capture and its execution. The caller
+/// holds wake, artifact and cleanup fences and has confirmed a live plaintext VM.
+/// Publication retired the predecessor; the new artifact must remain pinned.
+pub fn rollback_published_suspend_to_paused(
+    conn: &Connection,
+    expected: &SandboxRow,
+    artifact: LocalArtifactId,
+    path: &str,
+) -> Result<bool> {
+    let tx = immediate_transaction(conn)?;
+    let changed = tx.execute(
+        "UPDATE sandboxes
+         SET state = 'paused',
+             current_local_artifact_id = ?1,
+             current_local_artifact_kind = 'full',
+             current_local_artifact_origin = 'suspend',
+             suspend_predecessor_artifact_id = NULL,
+             failure_reason = NULL,
+             state_changed_at = ?2, updated_at = ?2
+         WHERE id = ?3 AND unowned_state = 'suspending'
+           AND suspend_attempt_artifact_id = ?1
+           AND uuid8 = ?4 AND node_execution_id IS ?5
+           AND space_api_route_execution_generation IS ?6
+           AND current_local_artifact_id IS NULL
+           AND suspend_predecessor_artifact_id IS ?7
+           AND cleanup_completion IS NULL AND cleanup_keep_filesystem IS NULL",
+        params![
+            artifact.to_string(),
+            now()?,
+            expected.id,
+            expected.uuid8.as_str(),
+            expected.node_execution_id.map(|id| id.to_string()),
+            expected
+                .space_api_route_identity
+                .execution_generation
+                .map(|g| g.get()),
+            expected
+                .current_local_artifact_id
+                .filter(|_| {
+                    expected.current_local_artifact_kind == Some(ArtifactKind::Full)
+                        && expected.current_local_artifact_origin == Some(ArtifactOrigin::Suspend)
+                })
+                .map(|id| id.to_string())
+        ],
+    )?;
+    if changed == 0 {
+        return Ok(false);
+    }
+    upsert_suspend_local_artifact(&tx, &expected.id, artifact, path)?;
+    tx.commit()?;
+    Ok(true)
 }
 
 pub fn adopt_suspended_local_artifact(
@@ -596,6 +649,7 @@ pub fn publish_stopped_artifact(
     let changed = tx.execute(
         "UPDATE sandboxes
          SET state = 'stopped',
+             cleanup_state = NULL,
              current_local_artifact_id = ?1,
              current_local_artifact_kind = ?2,
              current_local_artifact_origin = ?3,
@@ -623,9 +677,9 @@ pub fn publish_stopped_artifact(
              updated_at = ?4
          WHERE id = ?5
            AND (
-               state = 'stopping'
+               unowned_state = 'stopping'
                OR (
-                   state IN ('cleanup_required', 'cleanup_failed')
+                   cleanup_state IS NOT NULL
                    AND cleanup_completion = 'mark_stopped'
                )
                OR (
@@ -725,16 +779,14 @@ pub fn drop_stopped_artifact_pin(conn: &Connection, id: &str) -> Result<bool> {
 /// unknown capture time is reported as absent, never guessed. Read under the
 /// same lock of sbx-mgr's single connection as the sandbox row, so no writer
 /// moves the pin in between.
-pub fn pinned_local_artifact_created_at(
+pub(crate) fn pinned_local_artifact_created_at(
     conn: &Connection,
     sandbox_ids: &[String],
 ) -> Result<HashMap<String, timestamps::EpochSeconds>> {
     if sandbox_ids.is_empty() {
         return Ok(HashMap::new());
     }
-    let placeholders = std::iter::repeat_n("?", sandbox_ids.len())
-        .collect::<Vec<_>>()
-        .join(", ");
+    let placeholders = crate::db::sql_placeholders(sandbox_ids.len());
     let query = format!(
         "SELECT s.id, la.created_at
          FROM sandboxes s

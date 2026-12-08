@@ -12,7 +12,7 @@ impl TemplateManagerService {
 
         let requested_shape = optional_pool_shape(req.vcpu, req.memory_mib)?;
         let (existing_pool, settings, runtime_defaults, build) = {
-            let db = Arc::clone(&self.db);
+            let db = self.db.clone();
             let template = req.template.clone();
             tokio::task::spawn_blocking(move || {
                 let conn = db
@@ -23,7 +23,13 @@ impl TemplateManagerService {
                 let build = crate::pool_manager::pool_build(&conn, &template)?;
                 let runtime_defaults = build
                     .as_ref()
-                    .map(|build| template_runtime_defaults(&template, &build.content_hash))
+                    .map(|build| {
+                        template_runtime_defaults(
+                            &template,
+                            &build.content_hash,
+                            build.cache_partition,
+                        )
+                    })
                     .unwrap_or_default();
                 Ok::<_, crate::pool_manager::PoolError>((
                     existing_pool,
@@ -85,7 +91,7 @@ impl TemplateManagerService {
 
         // Snapshot boot requires a snapshot to exist for this template's latest build
         if boot_mode == "snapshot" {
-            let db = Arc::clone(&self.db);
+            let db = self.db.clone();
             let t = req.template.clone();
             let has_snapshot = tokio::task::spawn_blocking(move || {
                 let conn = db.lock().map_err(|_| {
@@ -94,8 +100,17 @@ impl TemplateManagerService {
                 let Some(build) = build else {
                     return Ok::<_, Status>(None);
                 };
-                crate::db::get_snapshot(&conn, &t, &build.content_hash, vcpu, memory_mib)
-                    .map_err(|e| Status::internal(format!("db get_snapshot: {e}")))
+                crate::db::get_snapshot(
+                    &conn,
+                    crate::db::SnapshotKey {
+                        name: &t,
+                        content_hash: &build.content_hash,
+                        cache_partition: build.cache_partition,
+                        vcpu,
+                        memory_mib,
+                    },
+                )
+                .map_err(|e| Status::internal(format!("db get_snapshot: {e}")))
             })
             .await
             .map_err(|e| Status::internal(format!("spawn_blocking: {e}")))??;
@@ -115,7 +130,7 @@ impl TemplateManagerService {
                 && pool.memory_mib == memory_mib
         });
         if !unchanged {
-            let db = Arc::clone(&self.db);
+            let db = self.db.clone();
             let template = req.template.clone();
             let boot_mode = boot_mode.clone();
             tokio::task::spawn_blocking(move || {
@@ -145,7 +160,7 @@ impl TemplateManagerService {
         validate_template_name(&req.template)?;
 
         {
-            let db = Arc::clone(&self.db);
+            let db = self.db.clone();
             let template = req.template.clone();
             tokio::task::spawn_blocking(move || {
                 let conn = db
@@ -182,6 +197,7 @@ impl TemplateManagerService {
                             sandbox_id: sbx.sandbox_id.clone(),
                             template_filter: None,
                             blocking: true,
+                            discard_retained_filesystem_reason: None,
                         })
                         .await;
                     deleted_sandbox_ids.push(sbx.sandbox_id);
@@ -214,7 +230,7 @@ impl TemplateManagerService {
         }
 
         let pools = {
-            let db = Arc::clone(&self.db);
+            let db = self.db.clone();
             let template = template.map(str::to_string);
             tokio::task::spawn_blocking(move || {
                 let conn = db
@@ -239,7 +255,7 @@ impl TemplateManagerService {
 
         for sandbox in &sbx_sandboxes {
             sandbox
-                .observed_lifecycle()
+                .observed_status()
                 .map_err(|error| Status::internal(error.to_string()))?;
         }
 
@@ -251,7 +267,7 @@ impl TemplateManagerService {
                     .filter(|s| s.pool_template.as_deref() == Some(p.template.as_str()))
                     .collect();
                 let current_count =
-                    u32::try_from(pool_sbxs.iter().filter(|s| s.observed_lifecycle().is_ok_and(|state| state == pplx_space_sbx_mgr_client::proto::SandboxLifecycleState::Paused)).count())
+                    u32::try_from(pool_sbxs.iter().filter(|s| s.observed_status().is_ok_and(|state| state.is_unowned(pplx_space_sbx_mgr_client::proto::SandboxLifecycleState::Paused))).count())
                         .map_err(|_| {
                             Status::internal(format!(
                                 "pool '{}' has too many paused sandboxes to report",
@@ -262,10 +278,10 @@ impl TemplateManagerService {
                     pool_sbxs
                         .iter()
                         .filter(|s| {
-                            s.observed_lifecycle().is_ok_and(|state| state == pplx_space_sbx_mgr_client::proto::SandboxLifecycleState::Creating)
-                                || s.observed_lifecycle().is_ok_and(|state| state == pplx_space_sbx_mgr_client::proto::SandboxLifecycleState::Created)
-                                || s.observed_lifecycle().is_ok_and(|state| state == pplx_space_sbx_mgr_client::proto::SandboxLifecycleState::Starting)
-                                || s.observed_lifecycle().is_ok_and(|state| state == pplx_space_sbx_mgr_client::proto::SandboxLifecycleState::Pausing)
+                            s.observed_status().is_ok_and(|state| state.is_unowned(pplx_space_sbx_mgr_client::proto::SandboxLifecycleState::Creating))
+                                || s.observed_status().is_ok_and(|state| state.is_unowned(pplx_space_sbx_mgr_client::proto::SandboxLifecycleState::Created))
+                                || s.observed_status().is_ok_and(|state| state.is_unowned(pplx_space_sbx_mgr_client::proto::SandboxLifecycleState::Starting))
+                                || s.observed_status().is_ok_and(|state| state.is_unowned(pplx_space_sbx_mgr_client::proto::SandboxLifecycleState::Pausing))
                         })
                         .count(),
                 )

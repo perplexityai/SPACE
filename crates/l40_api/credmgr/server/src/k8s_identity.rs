@@ -19,16 +19,17 @@
 //! longer requires (or inspects) a *client* certificate. Identity moved from
 //! the client cert SAN to the projected token.
 //!
-//! The machinery here (bounded positive/negative verdict cache, single-flight
-//! collapse of concurrent same-token reviews, a token-bucket rate limit and a
-//! concurrency cap on apiserver calls) mirrors the node-api TokenReview path
-//! so a spray of distinct JWT-shaped garbage cannot translate 1:1 into
-//! apiserver QPS.
+//! This module keeps the review loop and a concurrency cap on apiserver
+//! calls. The bounded positive/negative verdict cache, the in-flight claim
+//! that collapses concurrent same-token reviews and the token-bucket rate
+//! limit come from `pplx-space-token-review`, which the node-api TokenReview
+//! path also uses. Together they make sure a spray of distinct JWT-shaped
+//! garbage cannot translate 1:1 into apiserver QPS.
 
 use std::collections::{HashMap, hash_map::Entry};
 use std::net::IpAddr;
 use std::path::Path;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::{Engine, engine::general_purpose};
@@ -40,12 +41,14 @@ use kube::runtime::{
     reflector::{self, ObjectRef, Store},
     watcher,
 };
-use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 use tonic::Status;
 
-use pplx_space_common_core::types::{PodName, PodUid};
-use pplx_space_common_svc::sql::node_registration::registered_node;
+use pplx_space_k8s_ids::{PodName, PodUid};
+use pplx_space_node_registration_store::registered_node;
+use pplx_space_postgres_pool::Db;
+use pplx_space_token_review::cache::{InFlightState, Lookup, TokenCacheKey, TokenReviewCache};
+use pplx_space_token_review::rate_limit::ReviewRateLimiter;
 
 use crate::auth::{ClientService, K8sIdentity, K8sNodeIdentity};
 
@@ -248,37 +251,47 @@ fn allowed_service_names() -> Vec<String> {
 pub struct CredmgrTokenReviewer {
     reviews: kube::Api<TokenReview>,
     config: Arc<K8sAuthConfig>,
-    cache: Arc<Mutex<HashMap<TokenCacheKey, CachedReview>>>,
-    in_flight: Arc<Mutex<HashMap<TokenCacheKey, Vec<tokio::sync::oneshot::Sender<()>>>>>,
+    cache: Arc<TokenReviewCache<CachedReviewResult>>,
     review_limiter: Arc<tokio::sync::Semaphore>,
     rate_limiter: Arc<ReviewRateLimiter>,
     pods: Store<Pod>,
-    database_pool: sqlx::PgPool,
+    database_pool: Db,
 }
 
 impl CredmgrTokenReviewer {
     pub(crate) fn new(
         config: K8sAuthConfig,
         client: kube::Client,
-        database_pool: sqlx::PgPool,
+        database_pool: Db,
         shutdown: CancellationToken,
     ) -> Self {
-        let review_limiter = Arc::new(tokio::sync::Semaphore::new(config.max_inflight_reviews));
-        let rate_limiter = Arc::new(ReviewRateLimiter::new(config.review_rate_per_sec));
         let pod_api = kube::Api::namespaced(client.clone(), config.namespace());
         let (pods, writer) = reflector::store();
-        pplx_space_common_svc::kube_client::spawn_reflector(
+        pplx_space_kube_client::spawn_reflector(
             "credential-manager caller pods",
             writer,
             pod_api,
             watcher::Config::default(),
             shutdown,
         );
+        Self::from_parts(config, kube::Api::all(client), pods, database_pool)
+    }
+
+    /// Builds the verdict cache and the review limits from `config` around an
+    /// existing Pod store.
+    fn from_parts(
+        config: K8sAuthConfig,
+        reviews: kube::Api<TokenReview>,
+        pods: Store<Pod>,
+        database_pool: Db,
+    ) -> Self {
+        let review_limiter = Arc::new(tokio::sync::Semaphore::new(config.max_inflight_reviews));
+        let rate_limiter = Arc::new(ReviewRateLimiter::new(config.review_rate_per_sec));
+        let cache = Arc::new(TokenReviewCache::new(config.cache_max_entries));
         Self {
-            reviews: kube::Api::all(client),
+            reviews,
             config: Arc::new(config),
-            cache: Arc::new(Mutex::new(HashMap::new())),
-            in_flight: Arc::new(Mutex::new(HashMap::new())),
+            cache,
             review_limiter,
             rate_limiter,
             pods,
@@ -357,7 +370,7 @@ impl CredmgrTokenReviewer {
         peer: Option<IpAddr>,
     ) {
         let result_tag = if result.is_ok() { "allow" } else { "deny" };
-        pplx_space_metrics::credmgr::pod_authorization(check, result_tag);
+        crate::metrics::pod_authorization(check, result_tag);
         if let Err(error) = result {
             tracing::warn!(check, result = result_tag,
                 reason = error.message(), pod_uid = %caller.pod().pod_uid(),
@@ -367,16 +380,13 @@ impl CredmgrTokenReviewer {
     }
 
     async fn review_token_identity(&self, token: &str) -> Result<K8sIdentity, Status> {
-        let key = TokenCacheKey {
-            token_digest: token_digest(token),
-            audience: self.config.audience.clone(),
-        };
+        let key = TokenCacheKey::new(token, &self.config.audience);
 
         let _claim = loop {
             if let Some(cached) = self.cached_result(&key) {
                 return self.resolve_cached(cached);
             }
-            match self.join_in_flight_or_claim(&key) {
+            match self.cache.join_in_flight_or_claim(&key) {
                 InFlightState::Claimed(claim) => {
                     if let Some(cached) = self.cached_result(&key) {
                         return self.resolve_cached(cached);
@@ -384,20 +394,20 @@ impl CredmgrTokenReviewer {
                     break claim;
                 }
                 InFlightState::Waiting(waiter) => {
-                    pplx_space_metrics::auth::token_review_cache("in_flight_wait");
+                    pplx_space_rpc_auth::metrics::token_review_cache("in_flight_wait");
                     let _ = waiter.await;
                     continue;
                 }
             }
         };
 
-        pplx_space_metrics::auth::token_review_cache("miss");
+        pplx_space_rpc_auth::metrics::token_review_cache("miss");
         // Rate-limit + bound concurrency on actual apiserver reviews. Single-
         // flight already collapsed same-token concurrency, so this gates the
         // distinct-token spray vector. Shedding here is retryable backpressure,
         // not a verdict, so it is never cached.
         if !self.rate_limiter.try_acquire() {
-            pplx_space_metrics::auth::token_review_cache("rate_limited");
+            pplx_space_rpc_auth::metrics::token_review_cache("rate_limited");
             self.deny_metric("token_review_rate_limited");
             tracing::warn!(
                 audience = self.config.audience,
@@ -408,7 +418,7 @@ impl CredmgrTokenReviewer {
         let _permit = match self.review_limiter.try_acquire() {
             Ok(permit) => permit,
             Err(_) => {
-                pplx_space_metrics::auth::token_review_cache("limiter_wait");
+                pplx_space_rpc_auth::metrics::token_review_cache("limiter_wait");
                 match tokio::time::timeout(
                     self.config.review_timeout,
                     self.review_limiter.acquire(),
@@ -418,7 +428,7 @@ impl CredmgrTokenReviewer {
                     Ok(Ok(permit)) => permit,
                     Ok(Err(_)) => unreachable!("token review semaphore is never closed"),
                     Err(_elapsed) => {
-                        pplx_space_metrics::auth::token_review_cache("limiter_timeout");
+                        pplx_space_rpc_auth::metrics::token_review_cache("limiter_timeout");
                         self.deny_metric("token_review_overloaded");
                         tracing::warn!(
                             audience = self.config.audience,
@@ -513,19 +523,19 @@ impl CredmgrTokenReviewer {
             audience = self.config.audience,
             "credmgr accepted a projected ServiceAccount token"
         );
-        pplx_space_metrics::auth::decision("k8s", AUTH_SURFACE, "allow", "ok");
+        pplx_space_rpc_auth::metrics::decision("k8s", AUTH_SURFACE, "allow", "ok");
         Ok(identity)
     }
 
     fn resolve_cached(&self, cached: CachedReviewResult) -> Result<K8sIdentity, Status> {
         match cached {
             CachedReviewResult::Accepted { identity } => {
-                pplx_space_metrics::auth::token_review_cache("hit_authenticated");
-                pplx_space_metrics::auth::decision("k8s", AUTH_SURFACE, "allow", "ok");
+                pplx_space_rpc_auth::metrics::token_review_cache("hit_authenticated");
+                pplx_space_rpc_auth::metrics::decision("k8s", AUTH_SURFACE, "allow", "ok");
                 Ok(identity)
             }
             CachedReviewResult::Rejected { reason } => {
-                pplx_space_metrics::auth::token_review_cache("hit_deny");
+                pplx_space_rpc_auth::metrics::token_review_cache("hit_deny");
                 self.deny_metric(reason.as_str());
                 Err(reason.to_status())
             }
@@ -533,55 +543,29 @@ impl CredmgrTokenReviewer {
     }
 
     fn deny_metric(&self, reason: &str) {
-        pplx_space_metrics::auth::decision("k8s", AUTH_SURFACE, "deny", reason);
+        pplx_space_rpc_auth::metrics::decision("k8s", AUTH_SURFACE, "deny", reason);
     }
 
     fn cached_result(&self, key: &TokenCacheKey) -> Option<CachedReviewResult> {
-        let now = Instant::now();
-        let mut cache = lock_or_recover(&self.cache);
-        match cache.get(key) {
-            Some(cached) if cached.expires_at > now => Some(cached.result.clone()),
-            Some(_) => {
-                cache.remove(key);
-                pplx_space_metrics::auth::token_review_cache("evict_expired");
+        match self.cache.lookup(key, Instant::now()) {
+            Lookup::Live(result) => Some(result),
+            Lookup::Expired => {
+                pplx_space_rpc_auth::metrics::token_review_cache("evict_expired");
                 None
             }
-            None => None,
-        }
-    }
-
-    fn join_in_flight_or_claim(&self, key: &TokenCacheKey) -> InFlightState {
-        let mut in_flight = lock_or_recover(&self.in_flight);
-        match in_flight.entry(key.clone()) {
-            Entry::Occupied(mut entry) => {
-                let (tx, rx) = tokio::sync::oneshot::channel();
-                entry.get_mut().push(tx);
-                InFlightState::Waiting(rx)
-            }
-            Entry::Vacant(entry) => {
-                entry.insert(Vec::new());
-                InFlightState::Claimed(InFlightClaim {
-                    key: key.clone(),
-                    in_flight: Arc::clone(&self.in_flight),
-                })
-            }
+            Lookup::Absent => None,
         }
     }
 
     fn cache_result(&self, key: TokenCacheKey, result: CachedReviewResult, expires_at: Instant) {
-        let mut cache = lock_or_recover(&self.cache);
-        let (tag, evicted_capacity) = cache_review_result(
-            &mut cache,
-            key,
-            result,
-            expires_at,
-            Instant::now(),
-            self.config.cache_max_entries,
-        );
-        if evicted_capacity {
-            pplx_space_metrics::auth::token_review_cache("evict_capacity");
+        let tag = match &result {
+            CachedReviewResult::Accepted { .. } => "insert_authenticated",
+            CachedReviewResult::Rejected { .. } => "insert_deny",
+        };
+        if self.cache.insert(key, result, expires_at, Instant::now()) {
+            pplx_space_rpc_auth::metrics::token_review_cache("evict_capacity");
         }
-        pplx_space_metrics::auth::token_review_cache(tag);
+        pplx_space_rpc_auth::metrics::token_review_cache(tag);
     }
 
     async fn review_token(&self, token: &str) -> Result<ReviewedToken, ReviewFailure> {
@@ -615,89 +599,6 @@ impl CredmgrTokenReviewer {
         };
         validate_token_review_status(response.status, &self.config.audience)
     }
-}
-
-enum InFlightState {
-    Claimed(InFlightClaim),
-    Waiting(tokio::sync::oneshot::Receiver<()>),
-}
-
-struct InFlightClaim {
-    key: TokenCacheKey,
-    in_flight: Arc<Mutex<HashMap<TokenCacheKey, Vec<tokio::sync::oneshot::Sender<()>>>>>,
-}
-
-impl Drop for InFlightClaim {
-    fn drop(&mut self) {
-        let waiters = lock_or_recover(&self.in_flight)
-            .remove(&self.key)
-            .unwrap_or_default();
-        for waiter in waiters {
-            let _ = waiter.send(());
-        }
-    }
-}
-
-/// Token-bucket rate limiter for apiserver TokenReview calls. The concurrency
-/// semaphore bounds simultaneous reviews but not their rate (fast reviews free
-/// permits immediately); this caps per-second rate with an equal burst.
-struct ReviewRateLimiter {
-    state: Mutex<RateLimiterState>,
-    refill_per_sec: f64,
-    burst: f64,
-}
-
-struct RateLimiterState {
-    tokens: f64,
-    last_refill: Instant,
-}
-
-impl ReviewRateLimiter {
-    fn new(rate_per_sec: u64) -> Self {
-        let burst = rate_per_sec.max(1) as f64;
-        Self {
-            state: Mutex::new(RateLimiterState {
-                tokens: burst,
-                last_refill: Instant::now(),
-            }),
-            refill_per_sec: burst,
-            burst,
-        }
-    }
-
-    fn try_acquire(&self) -> bool {
-        self.try_acquire_at(Instant::now())
-    }
-
-    fn try_acquire_at(&self, now: Instant) -> bool {
-        let mut state = lock_or_recover(&self.state);
-        // `now` is captured before the lock; clamp both directions so a stale
-        // snapshot from a late-winning thread neither over-refills here nor
-        // regresses `last_refill` (which would over-mint on the next call).
-        let elapsed = now
-            .saturating_duration_since(state.last_refill)
-            .as_secs_f64();
-        state.tokens = (state.tokens + elapsed * self.refill_per_sec).min(self.burst);
-        state.last_refill = state.last_refill.max(now);
-        if state.tokens >= 1.0 {
-            state.tokens -= 1.0;
-            true
-        } else {
-            false
-        }
-    }
-}
-
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-struct TokenCacheKey {
-    token_digest: [u8; 32],
-    audience: String,
-}
-
-#[derive(Clone, Debug)]
-struct CachedReview {
-    result: CachedReviewResult,
-    expires_at: Instant,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -753,52 +654,6 @@ impl RejectReason {
             | Self::MissingNodeBinding => Status::unauthenticated("token validation failed"),
         }
     }
-}
-
-fn prune_cache(cache: &mut HashMap<TokenCacheKey, CachedReview>, now: Instant, max_entries: usize) {
-    if max_entries == 0 {
-        cache.clear();
-        return;
-    }
-    cache.retain(|_, cached| cached.expires_at > now);
-}
-
-fn cache_review_result(
-    cache: &mut HashMap<TokenCacheKey, CachedReview>,
-    key: TokenCacheKey,
-    result: CachedReviewResult,
-    expires_at: Instant,
-    now: Instant,
-    max_entries: usize,
-) -> (&'static str, bool) {
-    let tag = match &result {
-        CachedReviewResult::Accepted { .. } => "insert_authenticated",
-        CachedReviewResult::Rejected { .. } => "insert_deny",
-    };
-    if max_entries == 0 {
-        cache.clear();
-        return (tag, false);
-    }
-    prune_cache(cache, now, max_entries);
-    // Capacity eviction is O(N), bounded by cache_max_entries. Keep the cap
-    // modest; a materially larger cache should use a real LRU structure
-    // instead of stretching this scan.
-    let evicted_capacity = if cache.len() >= max_entries {
-        if let Some(evict_key) = cache
-            .iter()
-            .min_by_key(|(_, cached)| cached.expires_at)
-            .map(|(key, _)| key.clone())
-        {
-            cache.remove(&evict_key);
-            true
-        } else {
-            false
-        }
-    } else {
-        false
-    };
-    cache.insert(key, CachedReview { result, expires_at });
-    (tag, evicted_capacity)
 }
 
 fn accepted_token_cache_expiry(
@@ -952,24 +807,12 @@ fn normalize_ip(ip: IpAddr) -> IpAddr {
     }
 }
 
-fn token_digest(token: &str) -> [u8; 32] {
-    let mut hasher = Sha256::new();
-    hasher.update(token.as_bytes());
-    hasher.finalize().into()
-}
-
 fn service_account_username(namespace: &str, name: &str) -> String {
     if name.starts_with("system:serviceaccount:") {
         name.to_owned()
     } else {
         format!("system:serviceaccount:{namespace}:{name}")
     }
-}
-
-fn lock_or_recover<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 fn env_bool(name: &str) -> bool {

@@ -6,16 +6,14 @@
 //! fingerprint and `AUTO_LIFECYCLE_DELETE_COMPLETION_BATCH_SIZE`. The other
 //! `AUTO_LIFECYCLE_DELETE_COMPLETION_*` constants bound only the internal API.
 //!
-//! It is its own crate so that both sides can share the receipt contract
-//! without depending on `pplx-space-common-svc`. `pplx-space-common-svc`
-//! re-exports it as `types::auto_lifecycle`.
+//! It is its own crate so that both sides can share the receipt contract.
 
 use std::{fmt, str::FromStr, time::Duration};
 
-use pplx_space_common_core::types::{
+use pplx_space_auto_lifecycle::{
     AutoLifecycleConditionSet, AutoLifecyclePolicy, AutoLifecycleStage, AutoLifecycleWakePolicy,
-    Digest, DigestParseError,
 };
+use pplx_space_content_digest::{Digest, DigestParseError};
 use sha2::{Digest as _, Sha256};
 
 const AUTO_LIFECYCLE_POLICY_FINGERPRINT_VERSION: &str = "v1";

@@ -18,7 +18,8 @@ use axum::{
     response::IntoResponse,
 };
 use pplx_space_build_mgr_client::proto::{self as build_proto, BuildState};
-use pplx_space_common_core::types::{RuntimeKind, TemplateName, TemplateTag, TemplateVisibility};
+use pplx_space_execution_spec::RuntimeKind;
+use pplx_space_template_model::{TemplateName, TemplateTag, TemplateVisibility};
 use serde::Deserialize;
 use uuid::Uuid;
 
@@ -378,6 +379,7 @@ pub async fn start_build(
     state
         .template_controller
         .submit_template_build(TemplateBuildSubmission {
+            environment: None,
             target: TemplateBuildTarget::Organization(template_name),
             client_build_id: Some(build_id),
             recipe,

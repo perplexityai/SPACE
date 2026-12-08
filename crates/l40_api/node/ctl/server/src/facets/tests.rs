@@ -16,7 +16,7 @@ async fn sandbox_state_batches_preserve_the_census_or_fail_without_partial_outpu
         let mut calls = 0;
         let response = fetch_sandbox_state_batches(&ids, |batch| {
             calls += 1;
-            assert!(batch.len() <= pplx_space_common_core::inventory::READ_BATCH_ITEMS);
+            assert!(batch.len() <= pplx_space_rpc_contracts::inventory::READ_BATCH_ITEMS);
             std::future::ready(if fail_second && calls == 2 {
                 Err(tonic::Status::unavailable("injected middle-batch failure"))
             } else {
@@ -561,7 +561,7 @@ fn terminal_bridge_error() -> SandboxPortExposureApplyError {
     // sbx-manager marks the guest-unreachable precondition terminal; the
     // marker (not the bare code) is what completes the ref.
     SandboxPortExposureApplyError::Bridge(OpenLoopbackBridgeError::Rpc(
-        pplx_space_common_grpc::mark_desired_state_apply_terminal(
+        pplx_space_rpc_status_protocol::mark_desired_state_apply_terminal(
             tonic::Status::failed_precondition(
                 "sandbox is failed; the guest is not reachable for loopback bridge operations",
             ),
@@ -879,7 +879,7 @@ fn local_desired_state_apply_classifies_terminal_codes() {
     assert!(
         LocalDesiredStateApplyError::Rpc {
             operation: LocalDesiredStateRpc::SetAutoLifecyclePolicy,
-            status: pplx_space_common_grpc::mark_desired_state_apply_terminal(
+            status: pplx_space_rpc_status_protocol::mark_desired_state_apply_terminal(
                 tonic::Status::failed_precondition(
                     "cannot update auto lifecycle while sandbox is failed",
                 ),
@@ -924,7 +924,7 @@ fn terminal_local_desired_state_apply_completes_ref() {
     handle_local_desired_state_apply(
         Err(LocalDesiredStateApplyError::Rpc {
             operation: LocalDesiredStateRpc::SetAutoLifecyclePolicy,
-            status: pplx_space_common_grpc::mark_desired_state_apply_terminal(
+            status: pplx_space_rpc_status_protocol::mark_desired_state_apply_terminal(
                 tonic::Status::failed_precondition(
                     "cannot update auto lifecycle while sandbox is failed",
                 ),
@@ -1148,8 +1148,8 @@ fn sandbox_policy_apply_filter_applies_on_stale_gateway_state() {
 #[test]
 fn published_sandbox_state_uses_batched_enrichment() {
     let execution: pplx_space_execution_common::proto::ExecutionMetadata =
-        (&pplx_space_common_core::types::ExecutionMetadata::initial_firecracker(
-            pplx_space_common_core::types::Arch::Aarch64,
+        (&pplx_space_execution_spec::ExecutionMetadata::initial_firecracker(
+            pplx_space_cpu_arch::Arch::Aarch64,
             vec![],
         ))
             .into();
@@ -1190,6 +1190,10 @@ fn published_sandbox_state_uses_batched_enrichment() {
             }),
             last_command_at: Some(prost_types::Timestamp {
                 seconds: 20,
+                nanos: 0,
+            }),
+            next_auto_event_at: Some(prost_types::Timestamp {
+                seconds: 40,
                 nanos: 0,
             }),
             ..Default::default()
@@ -1271,6 +1275,13 @@ fn published_sandbox_state_uses_batched_enrichment() {
             nanos: 0,
         })
     );
+    assert_eq!(
+        state.next_auto_event_at,
+        Some(prost_types::Timestamp {
+            seconds: 40,
+            nanos: 0,
+        })
+    );
 }
 
 #[test]
@@ -1317,6 +1328,43 @@ fn missing_or_unknown_lifecycle_preserves_cluster_state() {
         );
         assert_eq!(publication.state_degraded, degraded);
         assert!(publication.present);
+    }
+}
+
+/// The control plane still reads a cleanup-owned row's status as
+/// `cleanup_required` or `cleanup_failed`, whichever teardown transition
+/// sandbox-manager publishes it under.
+#[test]
+fn a_cleanup_owned_row_publishes_its_cleanup_status() {
+    use pplx_space_sbx_mgr_client::proto::{
+        SandboxCleanup, SandboxCleanupState, SandboxLifecycleState,
+    };
+    for (cleanup, expected) in [
+        (SandboxCleanupState::Required, "cleanup_required"),
+        (SandboxCleanupState::Failed, "cleanup_failed"),
+    ] {
+        for lifecycle in [
+            SandboxLifecycleState::Stopping,
+            SandboxLifecycleState::Deleting,
+            SandboxLifecycleState::Suspending,
+        ] {
+            let sandbox = SandboxInfo {
+                sandbox_id: TEST_SANDBOX_ID.to_string(),
+                lifecycle: Some(lifecycle as i32),
+                cleanup: Some(SandboxCleanup {
+                    state: cleanup as i32,
+                    ..SandboxCleanup::default()
+                }),
+                ..Default::default()
+            };
+            let publication = published_sandbox_state(&sandbox, None, None, Vec::new());
+            assert_eq!(
+                publication.status.as_deref(),
+                Some(expected),
+                "{lifecycle:?}"
+            );
+            assert!(!publication.state_degraded);
+        }
     }
 }
 
@@ -1695,7 +1743,7 @@ async fn publish_status_from(target: PublishTarget) -> tonic::Status {
             Ok(request)
         });
     let mut client = pplx_space_node_api_client::proto::cluster_api_client::ClusterApiClient::new(
-        pplx_space_common_svc::bootstrap::wrap_grpc_client_channel(channel),
+        pplx_space_common_grpc::trace_grpc_client_transport(channel),
     );
     client
         .publish_node_state(PublishNodeStateRequest::default())
@@ -1766,4 +1814,111 @@ async fn publish_statuses_from_a_real_channel_retry_only_transport_failures() {
         }
     }
     assert!(misclassified.is_empty(), "{misclassified:#?}");
+}
+
+#[test]
+fn template_publication_prefers_each_name_s_legacy_build() {
+    use pplx_space_content_digest::Digest;
+    use pplx_space_execution_spec::EnvironmentReference;
+    let initial =
+        || Some(pplx_space_execution_catalog::catalog::initial_environment_reference().to_string());
+    let other = || Some(EnvironmentReference::new(Digest::sha256([2; 32])).to_string());
+    // Each build carries the partition its row is in: another environment's
+    // build is in that environment's partition, the rest in the legacy one.
+    let listed = |name: &str, hash: u8, environment: Option<String>| {
+        let cache_partition = if environment == other() {
+            other()
+        } else {
+            Some(String::new())
+        };
+        pplx_space_template_mgr_client::proto::TemplateFullInfo {
+            name: name.into(),
+            content_hash: Some(Digest::blake3([hash; 32]).to_string()),
+            execution: Some(pplx_space_execution_common::proto::ExecutionMetadata {
+                environment,
+                ..Default::default()
+            }),
+            cache_partition,
+            ..Default::default()
+        }
+    };
+    let published = |templates| {
+        local_state::published_template_builds(templates)
+            .into_iter()
+            .map(|(name, template)| (name, (template.content_hash.unwrap(), template.execution)))
+            .collect::<Vec<_>>()
+    };
+    let unbound = pplx_space_template_mgr_client::proto::TemplateFullInfo {
+        execution: None,
+        ..listed("unbound", 4, None)
+    };
+
+    assert_eq!(
+        published(vec![
+            // A twin listed either side of its legacy sibling loses.
+            listed("twins", 1, other()),
+            listed("twins", 1, initial()),
+            listed("twins", 1, other()),
+            // Only another environment's build: publish it.
+            listed("bound", 3, other()),
+            unbound.clone(),
+            // The last listed legacy build wins, as before partitions.
+            listed("latest", 5, None),
+            listed("latest", 6, None),
+            // An adopted build is bound to another environment but filed in
+            // the legacy partition: it beats a twin listed after it.
+            pplx_space_template_mgr_client::proto::TemplateFullInfo {
+                cache_partition: Some(String::new()),
+                ..listed("adopted", 7, other())
+            },
+            listed("adopted", 7, other()),
+            // A template-manager without partitions names none: legacy.
+            pplx_space_template_mgr_client::proto::TemplateFullInfo {
+                cache_partition: None,
+                ..listed("older", 8, other())
+            },
+            listed("older", 8, other()),
+        ]),
+        vec![
+            (
+                "adopted".into(),
+                (
+                    Digest::blake3([7; 32]).to_string(),
+                    listed("", 0, other()).execution
+                )
+            ),
+            (
+                "bound".into(),
+                (
+                    Digest::blake3([3; 32]).to_string(),
+                    listed("", 0, other()).execution
+                )
+            ),
+            (
+                "latest".into(),
+                (
+                    Digest::blake3([6; 32]).to_string(),
+                    listed("", 0, None).execution
+                )
+            ),
+            (
+                "older".into(),
+                (
+                    Digest::blake3([8; 32]).to_string(),
+                    listed("", 0, other()).execution
+                )
+            ),
+            (
+                "twins".into(),
+                (
+                    Digest::blake3([1; 32]).to_string(),
+                    listed("", 0, initial()).execution
+                )
+            ),
+            (
+                "unbound".into(),
+                (Digest::blake3([4; 32]).to_string(), None)
+            ),
+        ]
+    );
 }

@@ -2,7 +2,6 @@ use super::activation_support::{
     IdentityFreeDirectActivationAuthority, internal_request, sandbox_event_trigger,
     space_api_route_identity_to_wire, wake_target_state_from_proto,
 };
-use super::cache_cleanup::{ReconcileSource, cleanup_orphaned_dirs};
 use super::cleanup::{AsyncCleanupRequest, SynchronousCleanupRequest};
 use super::cleanup_support::{CleanupCompletion, CleanupLockTryResult};
 use super::create_support::*;
@@ -17,7 +16,8 @@ use super::validation::{
 use super::*;
 
 use pplx_space_events::{
-    SandboxEventDetails, SandboxEventSource, SandboxEventType, emit_sandbox_event,
+    SandboxEventDetails, SandboxEventSource, SandboxEventTrigger, SandboxEventType,
+    emit_sandbox_event,
 };
 use pplx_space_node_mgr_client::proto::{
     GetDiskUsageRequest as NodeGetDiskUsageRequest,
@@ -31,12 +31,16 @@ fn sandbox_list_element(row: &crate::db::SandboxListRow) -> SandboxListElement {
     SandboxListElement {
         sandbox_id: row.id.clone(),
         template: Some(row.template.clone()),
-        lifecycle: Some(crate::proto::SandboxLifecycleState::from(row.state) as i32),
+        lifecycle: Some(crate::proto::SandboxLifecycleState::from(row.state.lifecycle()) as i32),
         image_hash: row.template_hash.clone(),
         pool_template: row.pool_template.clone(),
         runtime: Some(row.runtime.clone()),
         created_at: Some(row.created_at.clone()),
         owner: Some(row.user.to_string()),
+        cleanup: super::grpc_state_snapshot::cleanup_observation(
+            super::grpc_state_snapshot::cleanup_owner(row.state),
+            row.cleanup_completion,
+        ),
     }
 }
 
@@ -44,7 +48,7 @@ fn sandbox_list_element(row: &crate::db::SandboxListRow) -> SandboxListElement {
 const MAX_LIST_PAGE_TOKEN_BYTES: usize = 256;
 
 /// List page size when the request leaves `page_size` unset (zero).
-const DEFAULT_LIST_PAGE_SIZE: usize = pplx_space_common_core::inventory::READ_BATCH_ITEMS;
+const DEFAULT_LIST_PAGE_SIZE: usize = pplx_space_rpc_contracts::inventory::READ_BATCH_ITEMS;
 
 /// Assemble one List page within the encoded budget. A page that fits
 /// continues where the store's page did; one the budget splits continues after
@@ -56,7 +60,7 @@ fn list_page_response(
     template_manager_peer: bool,
 ) -> Result<Response<ListResponse>, Status> {
     use crate::db::inventory_read::ListPageRow;
-    use pplx_space_common_core::inventory::{InventoryLimitExceeded, MAX_ENCODED_BYTES};
+    use pplx_space_rpc_contracts::inventory::{InventoryLimitExceeded, MAX_ENCODED_BYTES};
 
     // Leave room for the cursor field beside the elements.
     let element_budget = MAX_ENCODED_BYTES - (MAX_LIST_PAGE_TOKEN_BYTES + 8);
@@ -81,23 +85,39 @@ fn list_page_response(
                     crate::db::describe_error(error)
                 )));
             }
-            ListPageRow::Undecodable { id, state, error } => {
+            ListPageRow::Undecodable {
+                id,
+                lifecycle,
+                cleanup_state,
+                error,
+            } => {
                 tracing::warn!(
                     sandbox_id = %id,
                     error = %crate::db::describe_error(error),
                     "listing sandbox identity after a row decode failure"
                 );
+                // The lifecycle and cleanup read apart from the fields that
+                // failed, so they publish as a decoded row's would; only the
+                // cleanup's completion is unknown.
+                let status = match (lifecycle.as_deref(), cleanup_state.as_ref()) {
+                    (Some(lifecycle), Ok(cleanup)) => {
+                        SandboxStatus::from_columns(lifecycle, cleanup.as_deref())
+                    }
+                    _ => None,
+                };
+                let published = status.map(|status| status.lifecycle());
                 SandboxListElement {
                     sandbox_id: id.clone(),
-                    lifecycle: Some(
-                        state
-                            .as_deref()
-                            .and_then(|state| {
-                                crate::proto::SandboxLifecycleState::from_label(state).ok()
-                            })
-                            .unwrap_or(crate::proto::SandboxLifecycleState::Unspecified)
-                            as i32,
-                    ),
+                    lifecycle: Some(published.map_or(
+                        crate::proto::SandboxLifecycleState::Unspecified,
+                        crate::proto::SandboxLifecycleState::from,
+                    ) as i32),
+                    cleanup: status.and_then(|status| {
+                        super::grpc_state_snapshot::cleanup_observation(
+                            super::grpc_state_snapshot::cleanup_owner(status),
+                            None,
+                        )
+                    }),
                     ..SandboxListElement::default()
                 }
             }
@@ -162,16 +182,17 @@ impl SandboxManagerService {
     }
 
     /// Resolve and verify the exact environment within 30 seconds, including connect.
-    async fn resolve_create_environment(
+    pub(super) async fn resolve_create_environment(
         &self,
-        reference: pplx_space_common_core::types::EnvironmentReference,
+        reference: pplx_space_execution_spec::EnvironmentReference,
+        boot_component: Option<&pplx_space_execution_spec::ArtifactComponentMetadata>,
     ) -> Result<pplx_space_node_mgr_client::environment_selection::SelectedEnvironment, Status>
     {
         tokio::time::timeout(std::time::Duration::from_secs(30), async {
             let mut node = connect_node(&self.node_manager)
                 .await
                 .map_err(|error| Status::unavailable(error.to_string()))?;
-            super::environment_selection::resolve_exact(&mut node, reference).await
+            super::environment_selection::resolve_exact(&mut node, reference, boot_component).await
         })
         .await
         .map_err(|_| Status::deadline_exceeded("environment admission timed out"))?
@@ -184,13 +205,19 @@ impl SandboxManagerService {
         let peer = self.authorize_peer(&request, "Create", ALLOW_SANDBOX_OPERATOR_OR_TMPLMGR)?;
         let mut request = request;
         let environment = super::validation::normalize_environment_input(request.get_mut())?;
+        let required_environment =
+            super::validation::required_environment(request.get_ref(), environment)?;
         let span = tracing::info_span!("sbxmgr.create", template = %request.get_ref().template);
         let publish_node_state = !should_skip_node_publish(&request);
         let mut result = async move {
             let req = request.get_ref();
             let sandbox_owner = Self::authorize_create_sandbox_owner(&peer, req)?;
+            // A selected or required environment names the runtime, which
+            // the create fills in once it knows the environment's binding.
             let (requested_boot_mode, requested_id) = if environment.is_some() {
                 super::validation::validate_selected_create_fields(req)?;
+                validate_create_request_fields(req)?
+            } else if required_environment.is_some() {
                 validate_create_request_fields(req)?
             } else {
                 validate_create_request(req)?
@@ -208,17 +235,14 @@ impl SandboxManagerService {
                         .map_err(|error| Status::invalid_argument(error.to_string()))?;
                 require_local_authority_peer(peer.principal(), authority)?;
             }
-            let verified = if let Some(reference) = environment {
-                let selected = self.resolve_create_environment(reference).await?;
-                let pplx_space_common_core::types::RuntimeBinding::ManagedRelease(release) = &selected.definition.descriptor().spec().runtime;
-                request.get_mut().runtime = release.runtime.kind.alias().to_owned();
-                Some(selected)
-            } else { None };
+            let preflight = match environment {
+                Some(r) => Some(self.preflight_create_env(r, &mut request.get_mut().runtime).await?),
+                None => None,
+            };
             let req = request.get_ref();
             let template = &req.template;
-            let runtime = &req.runtime;
 
-            use pplx_space_common_svc::template_lookup::TemplateLookupScope;
+            use pplx_space_template_mgr_client::lookup_scope::TemplateLookupScope;
             let mut scope = template_lookup_scope(&sandbox_owner, req.sandbox_id.as_deref())?;
             if peer.principal() == UdsPeerPrincipal::Service(user_names::SPACE_NODEAPI) {
                 scope = match (scope, TemplateLookupScope::from_request(&request)?) {
@@ -227,7 +251,7 @@ impl SandboxManagerService {
                     (scope @ TemplateLookupScope::Sandbox { .. }, Some(TemplateLookupScope::Cluster)) => scope,
                     (_, Some(scope @ (TemplateLookupScope::Node(_) | TemplateLookupScope::Cluster))) => scope,
                     (scope, None) => {
-                        pplx_space_metrics::auth::template_lookup_compatibility("missing_scope");
+                        pplx_space_template_mgr_client::lookup_scope::metrics::template_lookup_compatibility("missing_scope");
                         scope
                     }
                     _ => return Err(Status::permission_denied("invalid remote template caller scope")),
@@ -236,21 +260,39 @@ impl SandboxManagerService {
 
             // Resolve template to content-addressed paths via template-manager.
             // If caller pinned a content_hash, use it; otherwise resolve newest.
-            let mut resolved_template = resolve_template_paths(
+            // A selected or required environment prefers its own build of the
+            // rootfs, so a twin bound to it boots instead of its sibling;
+            // otherwise any compatible build of the digest is checked below.
+            let mut resolved_template = super::create_support::resolve_template_paths_requiring(
                 self.template_resolver.as_ref(),
                 pplx_space_template_mgr_client::proto::TemplateRef {
                     name: template.to_string(),
                     content_hash: req.content_hash.clone(),
                     tag: None,
+                    environment: environment
+                        .or(required_environment)
+                        .map(|reference| reference.to_string()),
                 },
                 scope,
+                required_environment.is_some(),
             )
             .await?;
-            if let Some(selected) = &verified {
-                selected.definition.check_cold_boot_source(&resolved_template.execution)
-                    .map_err(|error| Status::failed_precondition(error.to_string()))?;
-                resolved_template.execution = selected.execution.clone();
+            if let Some(required) = required_environment {
+                super::validation::require_environment_partition(
+                    required,
+                    &resolved_template.execution,
+                )?;
+                let runtime = resolved_template.execution.runtime().kind;
+                require_lifecycle_adapter(runtime)?;
+                request.get_mut().runtime = runtime.alias().to_owned();
             }
+            if let Some(p) = preflight {
+                let rt = &mut request.get_mut().runtime;
+                self.finish_create_env(p, rt, &mut resolved_template.execution).await?;
+            }
+            let req = request.get_ref();
+            let template = &req.template;
+            let runtime = &req.runtime;
             super::validation::validate_environment_create(
                 req, environment, &resolved_template.execution,
             )?;
@@ -400,6 +442,7 @@ impl SandboxManagerService {
                         volume_encryption: req.volume_encryption,
                         auto_lifecycle: &auto_lifecycle,
                         environment,
+                        required_environment,
                     };
                     let auto_lifecycle_changed =
                         requested_sandbox_create_auto_lifecycle_changed(&existing, &requested);
@@ -412,10 +455,7 @@ impl SandboxManagerService {
                         )));
                     }
 
-                    if matches!(
-                        existing.state,
-                        SandboxState::CleanupRequired | SandboxState::CleanupFailed
-                    ) {
+                    if existing.state.is_cleanup_owned() {
                         return Err(Status::unavailable(format!(
                             "requested sandbox {} is still completing activation cleanup; retry",
                             existing.id
@@ -450,10 +490,7 @@ impl SandboxManagerService {
                                     mismatches.join(", ")
                                 )));
                             }
-                            if matches!(
-                                existing.state,
-                                SandboxState::CleanupRequired | SandboxState::CleanupFailed
-                            ) {
+                            if existing.state.is_cleanup_owned() {
                                 return Err(Status::unavailable(format!(
                                     "requested sandbox {} is still completing activation cleanup; retry",
                                     existing.id
@@ -564,16 +601,19 @@ impl SandboxManagerService {
         &self,
         request: Request<StartRequest>,
     ) -> Result<Response<StartResponse>, Status> {
-        self.start_with_runtime_upgrade(request, None).await
+        self.start_with_runtime_upgrade(request, super::start::StartAdmission::default())
+            .await
     }
 
-    /// [`Self::start`] as the cold boot of `runtime_upgrade`, which may pass
-    /// that upgrade's activation fence. The caller's authorization is checked
-    /// exactly as for any Start.
+    /// [`Self::start`] with what sandbox-manager's own caller may claim
+    /// beyond the wire request: the cold boot of a runtime upgrade, which may
+    /// pass that upgrade's activation fence, or the node execution the start
+    /// was decided on. The caller's authorization is checked exactly as for
+    /// any Start.
     pub(super) async fn start_with_runtime_upgrade(
         &self,
         request: Request<StartRequest>,
-        runtime_upgrade: Option<crate::db::RuntimeUpgradeOperationId>,
+        admission: super::start::StartAdmission,
     ) -> Result<Response<StartResponse>, Status> {
         let peer = self.authorize_peer(&request, "Start", ALLOW_SANDBOX_OPERATOR_OR_TMPLMGR)?;
         let req = request.get_ref().clone();
@@ -650,7 +690,7 @@ impl SandboxManagerService {
                 req,
                 restrict_to_template_manager_owned,
                 identity_free_direct_authority,
-                runtime_upgrade,
+                admission,
             )
             .await
         }
@@ -673,12 +713,19 @@ impl SandboxManagerService {
         &self,
         request: Request<StopRequest>,
     ) -> Result<Response<StopResponse>, Status> {
-        let peer = self.authorize_peer(&request, "Stop", ALLOW_SANDBOX_OPERATOR_OR_TMPLMGR)?;
-        let _request_permit = self.cleanup_request_permit().await?;
+        // Mark every refusal before admission: `Unavailable` alone can't tell
+        // one from a connection that dropped after admission.
+        use pplx_space_sbx_mgr_client::stop_not_admitted_status as not_admitted;
+        let peer = self
+            .authorize_peer(&request, "Stop", ALLOW_SANDBOX_OPERATOR_OR_TMPLMGR)
+            .map_err(not_admitted)?;
+        let _request_permit = self.cleanup_request_permit().await.map_err(not_admitted)?;
         let publish_node_state = !should_skip_node_publish(&request);
         let req = request.get_ref();
         let requested_id = req.sandbox_id.parse::<SandboxId>().map_err(|error| {
-            Status::invalid_argument(format!("Stop requires one exact sandbox UUID: {error}"))
+            not_admitted(Status::invalid_argument(format!(
+                "Stop requires one exact sandbox UUID: {error}"
+            )))
         })?;
         let template_filter = req.template_filter.as_deref().filter(|s| !s.is_empty());
         let blocking = req.blocking;
@@ -691,7 +738,8 @@ impl SandboxManagerService {
                 Self::is_template_manager_peer(&peer),
                 true,
             )
-            .await?;
+            .await
+            .map_err(not_admitted)?;
 
         let mut stopped_ids: Vec<String> = Vec::new();
         if let Some((id, runtime_label)) = &to_stop {
@@ -705,7 +753,8 @@ impl SandboxManagerService {
                 SandboxEventSource::SbxManager,
                 details,
             );
-            let (sandbox_id, uuid8) = Self::cleanup_identity(id, runtime_label.as_ref())?;
+            let (sandbox_id, uuid8) =
+                Self::cleanup_identity(id, runtime_label.as_ref()).map_err(not_admitted)?;
             let completion = CleanupCompletion::MarkStopped;
             // Admission decides from the state it supersedes, under its fence.
             let guest_flush = if immediate_kill {
@@ -723,7 +772,7 @@ impl SandboxManagerService {
                     Self::is_template_manager_peer(&peer),
                 )
                 .await
-                .map_err(|error| error.into_status())?;
+                .map_err(|error| not_admitted(error.into_status()))?;
 
             // Stop sidecar monitoring and snapshot scheduling
             self.watchdog.remove_sandbox(id).await;
@@ -826,6 +875,25 @@ impl SandboxManagerService {
                 "auto-lifecycle delete requires a canonical sandbox id",
             ));
         }
+        let discard = match req.discard_retained_filesystem_reason.as_deref() {
+            Some(raw) => {
+                self.authorize_peer(
+                    &request,
+                    "Delete.discard_retained_filesystem",
+                    ALLOW_RETAINED_FILESYSTEM_DISCARD,
+                )?;
+                if expectation.is_some() || template_filter.is_some() {
+                    return Err(Status::invalid_argument(
+                        "a discard delete names one sandbox and takes no template filter",
+                    ));
+                }
+                Some(
+                    super::retained_filesystem_discard::DiscardReason::parse(raw)
+                        .map_err(|error| Status::invalid_argument(error.to_string()))?,
+                )
+            }
+            None => None,
+        };
 
         let to_delete = self
             .resolve_lifecycle_target(
@@ -836,6 +904,13 @@ impl SandboxManagerService {
             )
             .await?;
 
+        if discard.is_some() && to_delete.is_none() {
+            // A discard names the row the operator inspected; one that isn't
+            // here is the wrong target, not a delete that already happened.
+            return Err(Status::not_found(format!(
+                "no sandbox {requested_id} on this node to discard"
+            )));
+        }
         let mut deleted_ids: Vec<String> = Vec::new();
 
         for (id, runtime_label) in to_delete.iter() {
@@ -852,12 +927,18 @@ impl SandboxManagerService {
                     .filter(|episode| episode.completion == CleanupCompletion::DeletePoolClone);
                 let quarantined = episode.is_some()
                     && crate::db::read::sandbox_view(&db, id)
-                        .current_state_label()
+                        .current_status()
                         .map_err(|e| Status::internal(format!("read clone disposal state: {e}")))?
-                        .as_deref()
-                        == Some(SandboxState::Quarantined.as_str());
+                        .and_then(Result::ok)
+                        .is_some_and(|status| status.is_unowned(SandboxState::Quarantined));
                 (episode, quarantined)
             };
+            if discard.is_some() && clone_disposal.is_some() {
+                return Err(
+                    super::cleanup::CleanupAdmissionError::DiscardNotApplicable { sandbox_id }
+                        .into_status(),
+                );
+            }
             if let Some(episode) = clone_disposal {
                 if episode.requested_at.is_none() && !quarantined {
                     return Err(Status::failed_precondition(
@@ -919,12 +1000,27 @@ impl SandboxManagerService {
                 continue;
             }
             let completion = CleanupCompletion::DeleteRow;
-            let admission = match expectation {
-                Some(expectation) => {
+            if let Some(reason) = &discard {
+                // Logged before admission: admission commits the row's
+                // `deleting` state, which startup recovery finishes as a
+                // delete after a restart, so the reason is on record first.
+                tracing::warn!(
+                    sandbox_id = %sandbox_id,
+                    discard_reason = %reason,
+                    "operator discard delete requested: erasing a retained filesystem that may \
+                     be the sandbox's only copy, if admitted"
+                );
+            }
+            let admission = match (expectation, &discard) {
+                (Some(expectation), _) => {
                     self.admit_auto_lifecycle_delete(sandbox_id, expectation)
                         .await
                 }
-                None => {
+                (None, Some(_)) => {
+                    self.admit_retained_filesystem_discard(sandbox_id, !blocking)
+                        .await
+                }
+                (None, None) => {
                     self.admit_selected_cleanup(
                         sandbox_id,
                         completion,
@@ -937,6 +1033,17 @@ impl SandboxManagerService {
                 }
             }
             .map_err(super::cleanup::CleanupAdmissionError::into_status)?;
+            if let Some(reason) = &discard {
+                emit_sandbox_event(
+                    id,
+                    SandboxEventType::DeleteRequested,
+                    SandboxEventSource::SbxManager,
+                    SandboxEventDetails::default()
+                        .trigger(SandboxEventTrigger::User)
+                        .operation(super::retained_filesystem_discard::DISCARD_OPERATION)
+                        .reason(reason.as_str()),
+                );
+            }
 
             // Admission owns the authoritative lifecycle row under the
             // per-sandbox cleanup lock. Monitoring is removed only after that
@@ -1021,7 +1128,7 @@ impl SandboxManagerService {
             0 => DEFAULT_LIST_PAGE_SIZE,
             size => usize::try_from(size)
                 .unwrap_or(usize::MAX)
-                .min(pplx_space_common_core::inventory::MAX_ITEMS),
+                .min(pplx_space_rpc_contracts::inventory::MAX_ITEMS),
         };
         let scope = if pool_members_only {
             crate::db::inventory_read::ListPageScope::PoolMembers
@@ -1085,7 +1192,7 @@ impl SandboxManagerService {
         }
 
         let mut response = GetDiskUsageResponse::default();
-        for batch in sandbox_ids.chunks(pplx_space_common_core::inventory::READ_BATCH_ITEMS) {
+        for batch in sandbox_ids.chunks(pplx_space_rpc_contracts::inventory::READ_BATCH_ITEMS) {
             let batch = self.disk_usage_batch(batch.to_vec()).await?;
             response.usage_bytes.extend(batch.usage_bytes);
             response.missing_ids.extend(batch.missing_ids);
@@ -1159,141 +1266,14 @@ impl SandboxManagerService {
             missing_ids,
         })
     }
-
-    pub(super) async fn cleanup(
-        &self,
-        request: Request<CleanupRequest>,
-    ) -> Result<Response<CleanupResponse>, Status> {
-        self.authorize_peer(&request, "Cleanup", ALLOW_SANDBOX_OPERATOR)?;
-        self.retire_rowless_restore_transfer_scopes().await;
-        let service = self.clone();
-        let cleaned_ids = tokio::task::spawn_blocking(move || {
-            let inventory_report = service
-                .reconcile_sandbox_inventory(ReconcileSource::Cleanup)
-                .map_err(|error| Status::internal(format!("cleanup inventory: {error}")))?;
-            let mut cleaned_ids = inventory_report
-                .changed_ids()
-                .into_iter()
-                .map(String::from)
-                .collect::<Vec<_>>();
-            cleaned_ids.extend(cleanup_orphaned_dirs(ReconcileSource::Cleanup));
-            Ok::<_, Status>(cleaned_ids)
-        })
-        .await
-        .map_err(|error| Status::internal(format!("cleanup blocking task failed: {error}")))??;
-
-        self.ensure_cleanup_executor();
-
-        Ok(Response::new(CleanupResponse { cleaned_ids }))
-    }
-
-    pub(super) async fn list_templates(
-        &self,
-        request: Request<ListTemplatesRequest>,
-    ) -> Result<Response<ListTemplatesResponse>, Status> {
-        self.authorize_peer(&request, "ListTemplates", ALLOW_SANDBOX_OBSERVER)?;
-        let mut client = pplx_space_template_mgr_client::lazy();
-        let catalog = tokio::time::timeout(
-            // Catalog reads do not materialize artifacts and must not inherit
-            // GetTemplate's cold-download budget. Includes lazy connection.
-            std::time::Duration::from_secs(5),
-            client.list_templates(
-                pplx_space_template_mgr_client::proto::ListTemplatesRequest::default(),
-            ),
-        )
-        .await
-        .map_err(|_| Status::deadline_exceeded("template catalog lookup timed out"))??
-        .into_inner();
-        let templates = tokio::task::spawn_blocking(move || {
-            project_template_catalog(catalog.templates, std::path::Path::new(TEMPLATE_DIR))
-        })
-        .await
-        .map_err(|error| {
-            Status::internal(format!("template catalog projection failed: {error}"))
-        })??;
-        Ok(Response::new(ListTemplatesResponse { templates }))
-    }
-}
-
-/// The template owner selects eligible builds. Cache directories only supplement
-/// display metadata; leftovers and partially downloaded builds are not a catalog.
-fn project_template_catalog(
-    builds: Vec<pplx_space_template_mgr_client::proto::TemplateFullInfo>,
-    template_dir: &std::path::Path,
-) -> Result<Vec<TemplateInfo>, Status> {
-    let mut latest = std::collections::BTreeMap::<
-        String,
-        pplx_space_template_mgr_client::proto::TemplateFullInfo,
-    >::new();
-    for build in builds {
-        pplx_space_common_core::types::TemplateName::parse(&build.name).map_err(|error| {
-            Status::data_loss(format!("invalid template catalog name: {error}"))
-        })?;
-        let hash = build.content_hash.as_deref().ok_or_else(|| {
-            Status::data_loss(format!(
-                "template catalog build {} has no digest",
-                build.name
-            ))
-        })?;
-        hash.parse::<pplx_space_common_core::types::ContentHash>()
-            .map_err(|error| {
-                Status::data_loss(format!("invalid template catalog digest: {error}"))
-            })?;
-        // Match the owner's latest-build ordering. A digest breaks equal-date
-        // ties deterministically instead of depending on filesystem iteration.
-        let replace = latest.get(&build.name).is_none_or(|current| {
-            (&build.built_at, &build.content_hash) > (&current.built_at, &current.content_hash)
-        });
-        if replace {
-            latest.insert(build.name.clone(), build);
-        }
-    }
-    latest
-        .into_values()
-        .map(|build| {
-            let hash = build.content_hash.unwrap_or_default();
-            let path = template_dir
-                .join(&build.name)
-                .join(&hash)
-                .join("metadata.json");
-            let metadata: serde_json::Value = match std::fs::read(&path) {
-                Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|error| {
-                    tracing::warn!(path = %path.display(), %error, "ignoring malformed supplemental template metadata");
-                    serde_json::Value::Null
-                }),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    serde_json::Value::Null
-                }
-                Err(error) => {
-                    tracing::warn!(path = %path.display(), %error, "supplemental template metadata unavailable");
-                    serde_json::Value::Null
-                }
-            };
-            let text = |key| {
-                metadata
-                    .get(key)
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("")
-                    .to_string()
-            };
-            Ok(TemplateInfo {
-                id: build.name,
-                description: text("description"),
-                base: text("base"),
-                built_at: build.built_at.unwrap_or_default(),
-                size_bytes: build.artifact_size_bytes.unwrap_or_default(),
-                sha256: hash,
-                spaced_version: text("spaced_version"),
-                spaced_compatibility_family: text("spaced_compatibility_family"),
-            })
-        })
-        .collect()
 }
 
 #[cfg(test)]
 mod create_after_lookup_tests;
 #[cfg(test)]
 mod create_environment_tests;
+#[cfg(test)]
+mod create_required_environment_tests;
 #[cfg(test)]
 mod create_template_lookup_tests;
 #[cfg(test)]

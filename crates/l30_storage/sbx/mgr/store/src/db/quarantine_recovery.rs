@@ -4,10 +4,10 @@ use super::*;
 
 /// Which recovery an eligible episode's evidence admits.
 ///
-/// Node-local, so it lives here rather than in common-core beside the other
+/// Node-local, so it lives here rather than in pplx-space-sandbox-model beside the other
 /// quarantine vocabularies: it is never persisted, never on the wire, has one
 /// reader, and carries a `LocalArtifactId` that only this node's SQLite knows.
-/// `QuarantineRecoveryNoProgressReason` is re-exported from common-core for the
+/// `QuarantineRecoveryNoProgressReason` is re-exported from pplx-space-sandbox-model for the
 /// opposite reason — its rendered form is written into
 /// `sandbox_quarantine_state.last_error`.
 ///
@@ -1387,7 +1387,7 @@ pub fn publish_orphan_quarantine_recovered_artifact(
     emit_sandbox_state_event(
         &sandbox_id_string,
         SandboxEventType::QuarantineRecovered,
-        Some(SandboxState::Quarantined.as_str()),
+        Some(Ok(SandboxState::Quarantined.into())),
         reason_code.as_str(),
         "publish_orphan_quarantine_recovered_artifact",
         SandboxState::Suspended,
@@ -1467,13 +1467,14 @@ pub fn adopt_quarantine_cleanup_episode(
     let generation = execution_generation.get();
     let adopt_sql = format!(
         "UPDATE sandboxes
-            SET state = 'cleanup_required',
+            SET state = 'stopping',
+                cleanup_state = 'required',
                 cleanup_completion = 'mark_suspended',
                 cleanup_keep_filesystem = TRUE,
                 space_api_route_execution_generation = :generation,
                 failure_reason = :message,
                 state_changed_at = CASE
-                    WHEN state != 'cleanup_required' THEN :timestamp
+                    WHEN cleanup_state IS NOT 'required' THEN :timestamp
                     ELSE state_changed_at
                 END,
                 updated_at = :timestamp
@@ -1563,10 +1564,10 @@ pub fn adopt_quarantine_cleanup_episode(
     emit_sandbox_state_event(
         &sandbox_id,
         SandboxEventType::CleanupRequested,
-        Some(SandboxState::Quarantined.as_str()),
+        Some(Ok(SandboxState::Quarantined.into())),
         candidate.reason_code.as_str(),
         "adopt_quarantine_cleanup_episode",
-        SandboxState::CleanupRequired,
+        SandboxStatus::owned(Teardown::Stopping, CleanupState::Required),
         Some(message),
     );
     Ok(QuarantineAdoptionOutcome::Adopted)

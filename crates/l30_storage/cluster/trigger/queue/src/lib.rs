@@ -1,17 +1,33 @@
-use pplx_space_common_core::sql;
+use pplx_space_sql_locator::sql;
 use std::collections::{BTreeSet, HashSet};
 
-use pplx_space_common_core::types::NodeId;
-use pplx_space_common_core::types::{NodeManagedBy, NodeRole as SpaceNodeRole, SubstrateKind};
-use pplx_space_common_svc::types::{
+use pplx_space_accounts::NodeId;
+use pplx_space_node_model::{NodeManagedBy, NodeRole as SpaceNodeRole, SubstrateKind};
+use pplx_space_postgres_pool::{Db, DbError, Executor, Tx};
+use pplx_space_state_reconciliation::{
     RECONCILE_REASON_MAX_CHARS, ReconcileReason,
     normalize_reconcile_reason as normalize_shared_reconcile_reason,
 };
-use sqlx::{FromRow, PgPool};
+use sqlx::FromRow;
 use time::OffsetDateTime;
 
+mod depth;
+mod lag;
+mod metrics;
+pub mod queue_gc;
 mod reconcile_refs;
-pub use reconcile_refs::{QueuedReconcileRefs, QueuedRefConflict, queue_node_reconcile_refs};
+pub mod ref_claims;
+pub mod signal;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support;
+pub use depth::{
+    ReconcileQueueDepth, ReconcileQueueStaleClaims, TriggerQueueDepth, reconcile_queue_depth,
+    reconcile_queue_stale_claims, trigger_queue_depth,
+};
+pub use lag::{ReconcileQueueLag, reconcile_queue_lag};
+pub use reconcile_refs::{
+    QueuedReconcileRefs, QueuedRefConflict, claimed_ref_attempts, queue_node_reconcile_refs,
+};
 
 const TRIGGER_CLAIM_STALE_SECS: i64 = 60;
 const TRIGGER_MAX_ATTEMPTS: i32 = 16;
@@ -20,7 +36,9 @@ const TRIGGER_FAILURE_BACKOFF_MAX_SECS: i32 = 60;
 #[derive(Debug, Clone, FromRow)]
 struct ClaimedStateReconciliationTriggerRow {
     node_id: NodeId,
-    reasons: Vec<ReconcileReason>,
+    /// Text, not the enum, so a value a newer build added doesn't fail the
+    /// decode, and with it the whole claim batch.
+    reasons: Vec<String>,
     diagnostic_reason: String,
 }
 
@@ -52,39 +70,97 @@ pub struct TriggerTargets {
 }
 
 pub async fn enqueue_triggers(
-    pool: &PgPool,
+    executor: impl Executor<'_>,
     node_ids: impl IntoIterator<Item = NodeId>,
     reason: ReconcileReason,
-) -> Result<u64, sqlx::Error> {
+) -> Result<u64, DbError> {
     let node_ids = normalized_node_ids(node_ids);
     if node_ids.is_empty() {
         return Ok(0);
     }
-    enqueue_triggers_on(pool, &node_ids, reason).await
+    Ok(
+        enqueue_triggers_on(executor, &node_ids, reason, Held::Revive)
+            .await?
+            .queued,
+    )
 }
 
-pub async fn enqueue_triggers_tx(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+/// The caller must pass its open transaction.
+pub async fn enqueue_triggers_tx<C>(
+    tx: &mut C,
     node_ids: impl IntoIterator<Item = NodeId>,
     reason: ReconcileReason,
-) -> Result<u64, sqlx::Error> {
+) -> Result<u64, DbError>
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
     let node_ids = normalized_node_ids(node_ids);
     if node_ids.is_empty() {
         return Ok(0);
     }
-    enqueue_triggers_on(&mut **tx, &node_ids, reason).await
+    Ok(enqueue_triggers_on(tx, &node_ids, reason, Held::Revive)
+        .await?
+        .queued)
 }
 
-pub async fn enqueue_triggers_conn(
-    conn: &mut sqlx::PgConnection,
+/// What [`enqueue_unless_held_tx`] did with each node.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Enqueued {
+    pub queued: u64,
+    /// Nodes whose trigger [`wakeup_held_tx`] would call held, left as they
+    /// were.
+    pub held: u64,
+}
+
+/// [`enqueue_triggers_tx`], leaving a held trigger row (see
+/// [`wakeup_held_tx`]) as it is: never revived, its backoff never reset and,
+/// claimed, its failure never voided. Its row is locked all the same. For a
+/// caller that judged a node unheld, since a row it found missing may be
+/// inserted held before this runs. The caller must pass its open
+/// transaction.
+pub async fn enqueue_unless_held_tx<C>(
+    tx: &mut C,
     node_ids: impl IntoIterator<Item = NodeId>,
     reason: ReconcileReason,
-) -> Result<u64, sqlx::Error> {
+) -> Result<Enqueued, DbError>
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
     let node_ids = normalized_node_ids(node_ids);
     if node_ids.is_empty() {
-        return Ok(0);
+        return Ok(Enqueued::default());
     }
-    enqueue_triggers_on(&mut *conn, &node_ids, reason).await
+    enqueue_triggers_on(tx, &node_ids, reason, Held::Keep).await
+}
+
+/// Whether `node_id`'s trigger is held back: dead-lettered, or backing off
+/// after a failed attempt, claimed or not. The row stays locked `FOR UPDATE`
+/// until `tx` ends, so the answer holds until then, and a wakeup that follows
+/// in the same transaction upserts it without a stronger lock; under a shared
+/// lock, two transactions upgrading it would deadlock. A node with no trigger
+/// row isn't held, and nothing is locked. The caller must pass its open
+/// transaction.
+pub async fn wakeup_held_tx<C>(tx: &mut C, node_id: NodeId) -> Result<bool, DbError>
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
+    let held = sqlx::query_scalar::<_, bool>(sql!(
+        "SELECT dead_at IS NOT NULL OR attempts > 0
+         FROM node_reconcile_triggers
+         WHERE node_id = $1
+         FOR UPDATE"
+    ))
+    .bind(node_id)
+    .fetch_optional(tx.into_sqlx())
+    .await?;
+    Ok(held.unwrap_or(false))
+}
+
+/// Whether an enqueue updates a held trigger row.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Held {
+    Revive,
+    Keep,
 }
 
 fn normalized_node_ids(node_ids: impl IntoIterator<Item = NodeId>) -> Vec<NodeId> {
@@ -92,16 +168,14 @@ fn normalized_node_ids(node_ids: impl IntoIterator<Item = NodeId>) -> Vec<NodeId
     node_ids.into_iter().collect::<Vec<_>>()
 }
 
-async fn enqueue_triggers_on<'e, E>(
-    executor: E,
+async fn enqueue_triggers_on(
+    executor: impl Executor<'_>,
     node_ids: &[NodeId],
     reason: ReconcileReason,
-) -> Result<u64, sqlx::Error>
-where
-    E: sqlx::Executor<'e, Database = sqlx::Postgres>,
-{
+    held: Held,
+) -> Result<Enqueued, DbError> {
     let diagnostic_reason = reason.as_str();
-    let (queued, rejected) = sqlx::query_as::<_, (i64, i64)>(sql!(
+    let (queued, eligible, rejected) = sqlx::query_as::<_, (i64, i64, i64)>(sql!(
         "WITH input AS (
              SELECT DISTINCT node_id
              FROM UNNEST($1::UUID[]) AS input(node_id)
@@ -125,6 +199,14 @@ where
              FROM eligible
              CROSS JOIN counts
              WHERE counts.requested = counts.eligible
+             -- Each row is inserted, or its existing trigger row locked and
+             -- updated, in this SELECT's output order. Without ORDER BY that
+             -- order is the plan's: a generic plan of this prepared statement
+             -- can scan `nodes` where a custom plan walks `input`, and a hash
+             -- DISTINCT or the join can reorder the sorted ids bound as $1.
+             -- Two enqueues over overlapping nodes could then lock them in
+             -- opposite orders and deadlock.
+             ORDER BY eligible.node_id
              ON CONFLICT (node_id) DO UPDATE
              SET generation = node_reconcile_triggers.generation + 1,
                  reasons = CASE
@@ -157,10 +239,15 @@ where
                  dead_at = NULL,
                  dead_reason = '',
                  updated_at = NOW()
+             -- A row the update skips is still locked.
+             WHERE NOT $7
+                OR (node_reconcile_triggers.dead_at IS NULL
+                    AND node_reconcile_triggers.attempts = 0)
              RETURNING node_id
          )
          SELECT
              (SELECT COUNT(*)::BIGINT FROM upserted) AS queued,
+             (SELECT eligible FROM counts) AS eligible,
              (SELECT requested - eligible FROM counts) AS rejected"
     ))
     .bind(node_ids)
@@ -169,20 +256,24 @@ where
     .bind(RECONCILE_REASON_MAX_CHARS as i32)
     .bind(SpaceNodeRole::Worker)
     .bind(SpaceNodeRole::Builder)
-    .fetch_one(executor)
+    .bind(held == Held::Keep)
+    .fetch_one(executor.into_sqlx())
     .await?;
     if rejected > 0 {
-        return Err(sqlx::Error::Protocol(format!(
+        return Err(DbError::from(sqlx::Error::Protocol(format!(
             "state reconciliation triggers can only target worker or builder nodes; rejected {rejected} node(s)"
-        )));
+        ))));
     }
-    Ok(queued.cast_unsigned())
+    Ok(Enqueued {
+        queued: queued.cast_unsigned(),
+        held: (eligible - queued).cast_unsigned(),
+    })
 }
 
 pub async fn claim_triggers(
-    pool: &PgPool,
+    executor: impl Executor<'_>,
     limit: u32,
-) -> Result<StateReconciliationTriggerClaim, sqlx::Error> {
+) -> Result<StateReconciliationTriggerClaim, DbError> {
     let claim_token = format!("state-reconcile-trigger-{}", uuid::Uuid::now_v7());
     let rows = sqlx::query_as::<_, ClaimedStateReconciliationTriggerRow>(sql!(
         "WITH picked AS (
@@ -206,13 +297,13 @@ pub async fn claim_triggers(
          FROM picked
          WHERE t.node_id = picked.node_id
          RETURNING t.node_id,
-                   t.reasons AS reasons,
+                   t.reasons::TEXT[] AS reasons,
                    t.reason AS diagnostic_reason"
     ))
     .bind(i64::from(limit))
     .bind(TRIGGER_CLAIM_STALE_SECS)
     .bind(&claim_token)
-    .fetch_all(pool)
+    .fetch_all(executor.into_sqlx())
     .await?;
     let triggers = rows
         .into_iter()
@@ -230,10 +321,10 @@ pub async fn claim_triggers(
 }
 
 pub async fn fetch_trigger_targets(
-    pool: &PgPool,
+    executor: impl Executor<'_>,
     node_ids: &[NodeId],
     live_node_names: Option<&HashSet<String>>,
-) -> Result<TriggerTargets, sqlx::Error> {
+) -> Result<TriggerTargets, DbError> {
     let targets = sqlx::query_as::<_, TriggerTargetRow>(sql!(
         "SELECT n.id,
                 n.role,
@@ -251,7 +342,7 @@ pub async fn fetch_trigger_targets(
     .bind(SpaceNodeRole::Worker)
     .bind(SpaceNodeRole::Builder)
     .bind(SubstrateKind::Space)
-    .fetch_all(pool)
+    .fetch_all(executor.into_sqlx())
     .await?;
     // An empty warm snapshot means membership is unknown, not that every node
     // left: a real SPACE cluster always has nodes, so empty almost certainly
@@ -285,12 +376,12 @@ pub async fn fetch_trigger_targets(
 }
 
 pub async fn complete_claim(
-    pool: &PgPool,
+    db: &Db,
     claim_token: &str,
     succeeded: &[NodeId],
     failed: &[(NodeId, String)],
-) -> Result<(), sqlx::Error> {
-    let mut tx = pool.begin().await?;
+) -> Result<(), DbError> {
+    let mut tx = db.begin().await?;
     let mut release_node_ids = Vec::with_capacity(succeeded.len() + failed.len());
     release_node_ids.extend_from_slice(succeeded);
     release_node_ids.extend(failed.iter().map(|(node_id, _)| *node_id));
@@ -304,7 +395,7 @@ pub async fn complete_claim(
         ))
         .bind(succeeded)
         .bind(claim_token)
-        .execute(&mut *tx)
+        .execute(Executor::into_sqlx(&mut tx))
         .await?;
     }
 
@@ -358,23 +449,24 @@ pub async fn complete_claim(
         .bind(claim_token)
         .bind(TRIGGER_FAILURE_BACKOFF_MAX_SECS)
         .bind(TRIGGER_MAX_ATTEMPTS)
-        .fetch_one(&mut *tx)
+        .fetch_one(Executor::into_sqlx(&mut tx))
         .await?
     };
 
     release_refreshed_trigger_claims(&mut tx, &release_node_ids, claim_token).await?;
     tx.commit().await?;
     for _ in 0..u64::try_from(dead_lettered).unwrap_or(0) {
-        pplx_space_metrics::reconcile::trigger_dead_letter();
+        metrics::trigger_dead_letter();
     }
     Ok(())
 }
 
+/// Runs on the pool, so each dead-letter it counts has committed.
 pub async fn dead_letter_claim(
-    pool: &PgPool,
+    db: &Db,
     claim_token: &str,
     failed: &[(NodeId, String)],
-) -> Result<(), sqlx::Error> {
+) -> Result<(), DbError> {
     if failed.is_empty() {
         return Ok(());
     }
@@ -414,20 +506,20 @@ pub async fn dead_letter_claim(
     .bind(&failed_errors)
     .bind(claim_token)
     .bind(TRIGGER_MAX_ATTEMPTS)
-    .fetch_one(pool)
+    .fetch_one(db.into_sqlx())
     .await?;
 
     for _ in 0..u64::try_from(dead_lettered).unwrap_or(0) {
-        pplx_space_metrics::reconcile::trigger_dead_letter();
+        metrics::trigger_dead_letter();
     }
     Ok(())
 }
 
 pub async fn sweep_dead_triggers(
-    pool: &PgPool,
+    executor: impl Executor<'_>,
     older_than_secs: i64,
     limit: i64,
-) -> Result<u64, sqlx::Error> {
+) -> Result<u64, DbError> {
     let result = sqlx::query(sql!(
         "WITH picked AS (
              SELECT node_id
@@ -443,17 +535,33 @@ pub async fn sweep_dead_triggers(
     ))
     .bind(older_than_secs)
     .bind(limit)
-    .execute(pool)
+    .execute(executor.into_sqlx())
     .await?;
     Ok(result.rows_affected())
 }
 
+pub async fn release_claim(
+    executor: impl Executor<'_>,
+    claim_token: &str,
+    node_ids: &[NodeId],
+) -> Result<(), DbError> {
+    release_trigger_claims(executor, node_ids, claim_token).await
+}
+
 async fn release_refreshed_trigger_claims(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tx: &mut Tx<'_>,
     node_ids: &[NodeId],
     claim_token: &str,
-) -> Result<(), sqlx::Error> {
-    if node_ids.is_empty() {
+) -> Result<(), DbError> {
+    release_trigger_claims(&mut *tx, node_ids, claim_token).await
+}
+
+async fn release_trigger_claims(
+    executor: impl Executor<'_>,
+    node_ids: &[NodeId],
+    claim_token: &str,
+) -> Result<(), DbError> {
+    if node_ids.is_empty() || claim_token.is_empty() {
         return Ok(());
     }
 
@@ -469,7 +577,7 @@ async fn release_refreshed_trigger_claims(
     ))
     .bind(node_ids)
     .bind(claim_token)
-    .execute(&mut **tx)
+    .execute(executor.into_sqlx())
     .await?;
     Ok(())
 }
@@ -511,9 +619,9 @@ struct QueuedTriggerRow {
 /// The queued triggers of `node_ids`, at most one per node. A node with
 /// nothing queued has no entry.
 pub async fn queued_triggers(
-    executor: impl sqlx::PgExecutor<'_>,
+    executor: impl Executor<'_>,
     node_ids: &[NodeId],
-) -> Result<Vec<QueuedTrigger>, sqlx::Error> {
+) -> Result<Vec<QueuedTrigger>, DbError> {
     let rows = sqlx::query_as::<_, QueuedTriggerRow>(sql!(
         "SELECT node_id,
                 reasons::TEXT[] AS reasons,
@@ -530,7 +638,7 @@ pub async fn queued_triggers(
          ORDER BY node_id"
     ))
     .bind(node_ids)
-    .fetch_all(executor)
+    .fetch_all(executor.into_sqlx())
     .await?;
     Ok(rows
         .into_iter()
@@ -558,17 +666,19 @@ pub async fn queued_triggers(
         .collect())
 }
 
-pub fn normalize_trigger_reason(reason: &str) -> String {
+fn normalize_trigger_reason(reason: &str) -> String {
     normalize_shared_reconcile_reason(reason)
 }
 
-fn coalesced_reasons(
-    raw_reasons: Vec<ReconcileReason>,
-    diagnostic_reason: &str,
-) -> Vec<ReconcileReason> {
+/// Each reason of `raw_reasons` this build knows, once, in order; a value a
+/// newer build added is dropped. With none left, the reasons the diagnostic
+/// text names, as for a row from before the array, and a trigger with none
+/// still fires with that text.
+fn coalesced_reasons(raw_reasons: Vec<String>, diagnostic_reason: &str) -> Vec<ReconcileReason> {
     let mut seen = BTreeSet::new();
     let reasons = raw_reasons
-        .into_iter()
+        .iter()
+        .filter_map(|reason| ReconcileReason::parse(reason))
         .filter(|reason| seen.insert(*reason))
         .collect::<Vec<_>>();
     if reasons.is_empty() {

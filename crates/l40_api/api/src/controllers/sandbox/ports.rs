@@ -1,47 +1,46 @@
-use super::*;
-use crate::controllers::db_contention_error;
-use pplx_space_common_core::sql;
-use pplx_space_common_core::types::{MAX_SANDBOX_PORT_EXPOSURES, SandboxId};
-use pplx_space_common_svc::space_api_route_ed25519::{
-    SpaceApiRouteEd25519Authority, insert_space_api_route_ed25519_token,
+use super::DEFAULT_BLOCKING_WAIT_TIMEOUT;
+use super::guest_access::GuestAccess;
+use crate::controllers::substrate::{ExecutionActivityKind, SubstrateAdapter};
+use crate::controllers::{ControllerError, db_contention_error};
+use crate::metrics::sandbox::api::SandboxApiMetricIdentity;
+use crate::models::{Sandbox, SandboxPortExposure, SandboxPortProtocol, SandboxPortVisibility};
+use crate::reconcile_queue::{
+    ReconcileRef, enqueue_sandbox_reconcile_and_trigger, enqueue_sandbox_reconcile_and_trigger_tx,
 };
-use pplx_space_common_svc::types::ReconcileReason;
+use pplx_space_accounts::NodeId;
+use pplx_space_api_route::{
+    ed25519::SpaceApiRouteEd25519Authority, ed25519::insert_space_api_route_ed25519_token,
+};
 use pplx_space_events::{SandboxEvent, SandboxEventDetails, SandboxEventSource, SandboxEventType};
+use pplx_space_node_mgr_client::proto::{AllowPortRequest, ExposePortRequest, NetworkProtocol};
+use pplx_space_postgres_pool::Db;
+use pplx_space_sandbox_model::{MAX_SANDBOX_PORT_EXPOSURES, SandboxId};
+use pplx_space_state_reconciliation::ReconcileReason;
+use pplx_space_substrate::fetch_sandbox;
+use std::time::Duration;
 
-impl SandboxController {
+pub(super) const SANDBOX_PORT_APPLY_APPLIED: &str = "applied";
+pub(super) const SANDBOX_PORT_DESIRED_OPEN: &str = "open";
+const SANDBOX_PORT_BRIDGE_DIRECT: &str = "direct";
+const SANDBOX_PORT_BRIDGE_LOOPBACK_FORWARDED: &str = "loopback_forwarded";
+const SANDBOX_PORT_OBSERVATION_FRESHNESS_SECS: i64 = 60;
+const SANDBOX_PORT_PROXY_FAILURE_BRIDGE_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+
+impl GuestAccess<'_> {
     pub async fn list_sandbox_port_exposures(
         &self,
-        pool: &PgPool,
+        db: &Db,
         sandbox: &Sandbox,
     ) -> Result<Vec<SandboxPortExposure>, ControllerError> {
-        sqlx::query_as::<_, SandboxPortExposure>(sql!(
-            "SELECT sandbox_id,
-                    protocol,
-                    guest_port,
-                    visibility,
-                    source,
-                    desired_state,
-                    apply_state,
-                    last_applied_node_id,
-                    last_error,
-                    last_bridge_status,
-                    last_applied_bridge_generation,
-                    last_observed_at,
-                    created_at,
-                    updated_at
-             FROM sandbox_port_exposures
-             WHERE sandbox_id = $1
-             ORDER BY guest_port ASC, protocol ASC"
-        ))
-        .bind(sandbox.id)
-        .fetch_all(pool)
-        .await
-        .map_err(|err| db_contention_error("failed to list sandbox port exposures", &err))
+        pplx_space_sandbox_store::port_exposures::list(db, sandbox.id)
+            .await
+            .map(|exposures| exposures.into_iter().map(Into::into).collect())
+            .map_err(|err| db_contention_error("failed to list sandbox port exposures", &err))
     }
 
     pub async fn open_sandbox_port(
         &self,
-        pool: &PgPool,
+        db: &Db,
         sandbox: &Sandbox,
         port: u16,
         protocol: Option<SandboxPortProtocol>,
@@ -64,7 +63,7 @@ impl SandboxController {
             SandboxEventSource::Api,
         )
         .emit_with(event_details());
-        let mut tx = pool.begin().await.map_err(|err| {
+        let mut tx = db.begin().await.map_err(|err| {
             let error = "failed to begin sandbox port exposure update";
             let mapped = db_contention_error(error, &err);
             // Same rule as the upsert and commit arms below: a lost race
@@ -83,44 +82,32 @@ impl SandboxController {
         // Serialize admission per sandbox so concurrent API and internal ECW
         // opens cannot both observe the last free slot. Existing desired-open
         // rows remain idempotent and do not consume another slot.
-        let locked_sandbox = sqlx::query_scalar::<_, Uuid>(sql!(
-            "SELECT id FROM sandboxes WHERE id = $1 FOR UPDATE"
-        ))
-        .bind(sandbox.id)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(|err| db_contention_error("failed to lock sandbox for port admission", &err))?;
+        // Allow foreign-key checks while this transaction waits on reconciliation.
+        let locked_sandbox =
+            pplx_space_sandbox_store::row_locks::lock_id_no_key_update(&mut tx, sandbox.id)
+                .await
+                .map_err(|err| {
+                    db_contention_error("failed to lock sandbox for port admission", &err)
+                })?;
         if locked_sandbox.is_none() {
             return Err(ControllerError::not_found("Sandbox"));
         }
-        let already_open = sqlx::query_scalar::<_, bool>(sql!(
-            "SELECT EXISTS (
-                 SELECT 1 FROM sandbox_port_exposures
-                 WHERE sandbox_id = $1
-                   AND protocol = $2
-                   AND guest_port = $3
-                   AND desired_state = 'open'
-             )"
-        ))
-        .bind(sandbox.id)
-        .bind(protocol)
-        .bind(port as i32)
-        .fetch_one(&mut *tx)
+        let already_open = pplx_space_sandbox_store::port_exposures::open_exists(
+            &mut tx,
+            sandbox.id,
+            protocol,
+            port as i32,
+        )
         .await
         .map_err(|err| {
             db_contention_error("failed to check existing sandbox port exposure", &err)
         })?;
-        let other_open_ports = sqlx::query_scalar::<_, i64>(sql!(
-            "SELECT COUNT(*)
-             FROM sandbox_port_exposures
-             WHERE sandbox_id = $1
-               AND desired_state = 'open'
-               AND NOT (protocol = $2 AND guest_port = $3)"
-        ))
-        .bind(sandbox.id)
-        .bind(protocol)
-        .bind(port as i32)
-        .fetch_one(&mut *tx)
+        let other_open_ports = pplx_space_sandbox_store::port_exposures::count_other_open(
+            &mut tx,
+            sandbox.id,
+            protocol,
+            port as i32,
+        )
         .await
         .map_err(|err| db_contention_error("failed to count sandbox port exposures", &err))?;
         if let Err(error) = enforce_sandbox_port_exposure_capacity(other_open_ports, already_open) {
@@ -132,48 +119,16 @@ impl SandboxController {
             .emit_with(event_details().error(error.to_string()));
             return Err(error);
         }
-        let exposure = sqlx::query_as::<_, SandboxPortExposure>(sql!(
-            "INSERT INTO sandbox_port_exposures (
-                 sandbox_id,
-                 protocol,
-                 guest_port,
-                 visibility,
-                 source,
-                 desired_state,
-                 apply_state,
-                 last_applied_node_id,
-                 last_error
-             )
-             VALUES ($1, $2, $3, $4, $5, 'open', 'pending', NULL, NULL)
-             ON CONFLICT (sandbox_id, protocol, guest_port) DO UPDATE
-             SET visibility = EXCLUDED.visibility,
-                 source = EXCLUDED.source,
-                 desired_state = 'open',
-                 apply_state = 'pending',
-                 last_error = NULL,
-                 updated_at = NOW()
-             RETURNING sandbox_id,
-                       protocol,
-                       guest_port,
-                       visibility,
-                       source,
-                       desired_state,
-                       apply_state,
-                       last_applied_node_id,
-                       last_error,
-                       last_bridge_status,
-                       last_applied_bridge_generation,
-                       last_observed_at,
-                       created_at,
-                       updated_at"
-        ))
-        .bind(sandbox.id)
-        .bind(protocol)
-        .bind(port as i32)
-        .bind(visibility)
-        .bind(source)
-        .fetch_one(&mut *tx)
+        let exposure = pplx_space_sandbox_store::port_exposures::upsert_open(
+            &mut tx,
+            sandbox.id,
+            protocol,
+            port as i32,
+            visibility,
+            source,
+        )
         .await
+        .map(SandboxPortExposure::from)
         .map_err(|err| {
             let error = "failed to persist sandbox port exposure";
             // This upsert blocks on any uncommitted writer of the same
@@ -253,37 +208,17 @@ impl SandboxController {
 
     pub async fn ensure_sandbox_port_exposure(
         &self,
-        pool: &PgPool,
+        db: &Db,
         sandbox: &Sandbox,
         port: u16,
         source: &str,
     ) -> Result<SandboxPortExposure, ControllerError> {
         let port = validate_sandbox_port(port)?;
-        let existing = sqlx::query_as::<_, SandboxPortExposure>(sql!(
-            "SELECT sandbox_id,
-                    protocol,
-                    guest_port,
-                    visibility,
-                    source,
-                    desired_state,
-                    apply_state,
-                    last_applied_node_id,
-                    last_error,
-                    last_bridge_status,
-                    last_applied_bridge_generation,
-                    last_observed_at,
-                    created_at,
-                    updated_at
-             FROM sandbox_port_exposures
-             WHERE sandbox_id = $1
-               AND protocol = 'tcp'
-               AND guest_port = $2"
-        ))
-        .bind(sandbox.id)
-        .bind(port as i32)
-        .fetch_optional(pool)
-        .await
-        .map_err(|err| db_contention_error("failed to load sandbox port exposure", &err))?;
+        let existing =
+            pplx_space_sandbox_store::port_exposures::get_tcp(db, sandbox.id, port as i32)
+                .await
+                .map(|exposure| exposure.map(SandboxPortExposure::from))
+                .map_err(|err| db_contention_error("failed to load sandbox port exposure", &err))?;
 
         if let Some(exposure) = existing
             && exposure.desired_state == SANDBOX_PORT_DESIRED_OPEN
@@ -292,12 +227,13 @@ impl SandboxController {
                 return Ok(exposure);
             }
             return self
-                .reconcile_sandbox_port_exposure(pool, sandbox, exposure)
+                .lifecycle
+                .reconcile_sandbox_port_exposure(db, sandbox, exposure)
                 .await;
         }
 
         self.open_sandbox_port(
-            pool,
+            db,
             sandbox,
             port,
             Some(SandboxPortProtocol::Tcp),
@@ -309,17 +245,17 @@ impl SandboxController {
 
     pub async fn ensure_sandbox_port_exposure_applied(
         &self,
-        pool: &PgPool,
+        db: &Db,
         sandbox: &Sandbox,
         port: u16,
         source: &str,
     ) -> Result<SandboxPortExposure, ControllerError> {
         let port = validate_sandbox_port(port)?;
         let exposure = self
-            .ensure_sandbox_port_exposure(pool, sandbox, port, source)
+            .ensure_sandbox_port_exposure(db, sandbox, port, source)
             .await?;
 
-        let sandbox = fetch_sandbox(pool, sandbox.id)
+        let sandbox = fetch_sandbox(db, sandbox.id)
             .await
             .map_err(|err| db_contention_error("failed to refresh sandbox", &err))?
             .ok_or_else(|| ControllerError::not_found("Sandbox"))?;
@@ -332,8 +268,14 @@ impl SandboxController {
             ControllerError::conflict("sandbox has no active node for port exposure")
         })?;
 
+        super::lifecycle::user_admission::admit_user_lifecycle(
+            sandbox.id,
+            super::lifecycle::user_admission::UserLifecycleRequest::Action(
+                super::lifecycle::SandboxAction::ImplicitWake(ExecutionActivityKind::Access),
+            ),
+        );
         super::lifecycle::ensure_access_path_not_blocked_by_drain(
-            pool,
+            db,
             &sandbox,
             super::lifecycle::SandboxAction::OpenPort,
         )
@@ -343,17 +285,20 @@ impl SandboxController {
         // which restores/recreates it — charge the cluster activation limiter
         // for that implicit wake (no-op for a live sandbox with a ready pod,
         // which returns early above).
-        super::lifecycle::charge_implicit_access_activation(
-            self.cluster_admission.as_ref(),
-            &sandbox,
-            ExecutionActivityKind::Access,
-        )
-        .await?;
+        let live = crate::client_live_cap::LiveHandoff::new(
+            super::lifecycle::charge_implicit_access_activation(
+                self.lifecycle.cluster_admission.as_ref(),
+                &sandbox,
+                ExecutionActivityKind::Access,
+            )
+            .await?,
+        );
 
-        match self.apply_open_sandbox_port(&sandbox, port).await {
+        match self.apply_open_sandbox_port(&sandbox, port, &live).await {
             Ok(observation) => {
+                live.keep();
                 let exposure = mark_sandbox_port_exposure_applied(
-                    pool,
+                    db,
                     sandbox.id,
                     port,
                     active_node_id,
@@ -379,13 +324,13 @@ impl SandboxController {
             }
             Err(error) => {
                 if let Ok(Some(current)) =
-                    load_tcp_sandbox_port_exposure(pool, sandbox.id, port).await
+                    load_tcp_sandbox_port_exposure(db, sandbox.id, port).await
                     && sandbox_port_exposure_ready_on_node(&current, Some(active_node_id))
                 {
                     return Ok(current);
                 }
                 mark_sandbox_port_exposure_failed(
-                    pool,
+                    db,
                     sandbox.id,
                     port,
                     active_node_id,
@@ -410,55 +355,48 @@ impl SandboxController {
                     SandboxEventSource::Api,
                 )
                 .emit_with(details);
-                Err(error.error)
+                Err(*error.error)
             }
         }
     }
 
     pub async fn invalidate_sandbox_port_exposure_after_proxy_failure(
         &self,
-        pool: &PgPool,
+        db: &Db,
         sandbox_id: SandboxId,
         port: u16,
         reason: &str,
     ) -> Result<(), ControllerError> {
         let port = validate_sandbox_port(port)?;
-        let mut tx = pool.begin().await.map_err(|err| {
+        let mut tx = db.begin().await.map_err(|err| {
             db_contention_error("failed to begin port exposure invalidation", &err)
         })?;
-        let result = sqlx::query(sql!(
-            "UPDATE sandbox_port_exposures
-             SET apply_state = 'pending',
-                 last_applied_node_id = NULL,
-                 last_error = $3,
-                 last_bridge_status = NULL,
-                 last_applied_bridge_generation = NULL,
-                 last_observed_at = NULL,
-                 updated_at = NOW()
-             WHERE sandbox_id = $1
-               AND protocol = 'tcp'
-               AND guest_port = $2
-               AND desired_state = 'open'"
-        ))
-        .bind(sandbox_id)
-        .bind(port as i32)
-        .bind(reason)
-        .execute(&mut *tx)
-        .await
-        .map_err(|err| db_contention_error("failed to invalidate sandbox port exposure", &err))?;
-
-        let invalidated = result.rows_affected() > 0;
+        let invalidated =
+            pplx_space_sandbox_store::port_exposures::invalidate_open_tcp_exposure_after_proxy_failure(
+                &mut tx,
+                sandbox_id,
+                port as i32,
+                reason,
+            )
+            .await
+            .map_err(|err| {
+                db_contention_error(
+                    "failed to invalidate sandbox port exposure",
+                    &err,
+                )
+            })?;
 
         tx.commit().await.map_err(|error| {
             db_contention_error("failed to commit port exposure invalidation", &error)
         })?;
 
         if invalidated {
-            let controller = self.clone();
-            let pool = pool.clone();
+            let lifecycle = self.lifecycle.clone();
+            let route_ed25519_authority = self.route_ed25519_authority.clone();
+            let db = db.clone();
             tokio::spawn(async move {
-                controller
-                    .recover_loopback_bridge_after_proxy_failure(pool, sandbox_id, port)
+                GuestAccess::new(&lifecycle, &route_ed25519_authority)
+                    .recover_loopback_bridge_after_proxy_failure(db, sandbox_id, port)
                     .await;
             });
         }
@@ -468,13 +406,13 @@ impl SandboxController {
 
     async fn recover_loopback_bridge_after_proxy_failure(
         &self,
-        pool: PgPool,
+        db: Db,
         sandbox_id: SandboxId,
         port: u16,
     ) {
         match tokio::time::timeout(
             SANDBOX_PORT_PROXY_FAILURE_BRIDGE_CLOSE_TIMEOUT,
-            self.close_loopback_bridge_after_proxy_failure(&pool, sandbox_id, port),
+            self.close_loopback_bridge_after_proxy_failure(&db, sandbox_id, port),
         )
         .await
         {
@@ -490,7 +428,7 @@ impl SandboxController {
         }
 
         if let Err(error) = enqueue_sandbox_reconcile_and_trigger(
-            &pool,
+            &db,
             sandbox_id,
             &[ReconcileRef::sandbox_desired_state(sandbox_id)],
             ReconcileReason::SandboxPortExposureUpdated,
@@ -508,11 +446,11 @@ impl SandboxController {
 
     async fn close_loopback_bridge_after_proxy_failure(
         &self,
-        pool: &PgPool,
+        db: &Db,
         sandbox_id: SandboxId,
         port: u16,
     ) {
-        let sandbox = match fetch_sandbox(pool, sandbox_id).await {
+        let sandbox = match fetch_sandbox(db, sandbox_id).await {
             Ok(Some(sandbox)) => sandbox,
             Ok(None) => {
                 tracing::debug!(
@@ -543,7 +481,12 @@ impl SandboxController {
             return;
         }
 
-        let mut client = match self.substrate.reachable_runtime_client(sandbox_id).await {
+        let mut client = match self
+            .lifecycle
+            .substrate
+            .reachable_runtime_client(sandbox_id)
+            .await
+        {
             Ok(Some(client)) => client,
             Ok(None) => {
                 tracing::debug!(
@@ -608,20 +551,26 @@ impl SandboxController {
         }
     }
 
+    /// `live`: the live-cap reservation this request holds for waking a
+    /// dormant sandbox, if any.
     async fn apply_open_sandbox_port(
         &self,
         sandbox: &Sandbox,
         port: u16,
+        live: &crate::client_live_cap::LiveHandoff,
     ) -> Result<SandboxPortExposureApplyObservation, SandboxPortExposureApplyError> {
         let mut client = self
+            .lifecycle
             .substrate
             .access_runtime_client(
                 SandboxApiMetricIdentity::native("ports"),
                 sandbox,
                 ExecutionActivityKind::Access,
                 DEFAULT_BLOCKING_WAIT_TIMEOUT,
-                crate::controllers::substrate::RecoveryCharge::enforce(
-                    self.cluster_admission.as_ref(),
+                super::lifecycle::implicit_activation_charge(
+                    self.lifecycle.cluster_admission.as_ref(),
+                    sandbox,
+                    live,
                 ),
             )
             .await?;
@@ -744,7 +693,7 @@ impl SandboxController {
 
     pub async fn close_sandbox_port(
         &self,
-        pool: &PgPool,
+        db: &Db,
         sandbox: &Sandbox,
         port: u16,
         protocol: Option<SandboxPortProtocol>,
@@ -762,7 +711,7 @@ impl SandboxController {
             SandboxEventSource::Api,
         )
         .emit_with(event_details());
-        let mut tx = pool.begin().await.map_err(|err| {
+        let mut tx = db.begin().await.map_err(|err| {
             let error = "failed to begin sandbox port exposure update";
             let mapped = db_contention_error(error, &err);
             // Same rule as the upsert and commit arms below: a lost race
@@ -781,54 +730,23 @@ impl SandboxController {
         // Keep the same sandbox-row-first lock order as open admission. The
         // reconcile enqueue below also locks this row, so updating the port
         // row first would permit an open/close deadlock.
-        let locked_sandbox = sqlx::query_scalar::<_, Uuid>(sql!(
-            "SELECT id FROM sandboxes WHERE id = $1 FOR UPDATE"
-        ))
-        .bind(sandbox.id)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(|err| db_contention_error("failed to lock sandbox for port close", &err))?;
+        let locked_sandbox =
+            pplx_space_sandbox_store::row_locks::lock_id_no_key_update(&mut tx, sandbox.id)
+                .await
+                .map_err(|err| {
+                    db_contention_error("failed to lock sandbox for port close", &err)
+                })?;
         if locked_sandbox.is_none() {
             return Err(ControllerError::not_found("Sandbox"));
         }
-        let exposure = sqlx::query_as::<_, SandboxPortExposure>(sql!(
-            "INSERT INTO sandbox_port_exposures (
-                 sandbox_id,
-                 protocol,
-                 guest_port,
-                 visibility,
-                 source,
-                 desired_state,
-                 apply_state,
-                 last_applied_node_id,
-                 last_error
-             )
-             VALUES ($1, $2, $3, 'private', 'api', 'closed', 'pending', NULL, NULL)
-             ON CONFLICT (sandbox_id, protocol, guest_port) DO UPDATE
-             SET desired_state = 'closed',
-                 apply_state = 'pending',
-                 last_error = NULL,
-                 updated_at = NOW()
-             RETURNING sandbox_id,
-                       protocol,
-                       guest_port,
-                       visibility,
-                       source,
-                       desired_state,
-                       apply_state,
-                       last_applied_node_id,
-                       last_error,
-                       last_bridge_status,
-                       last_applied_bridge_generation,
-                       last_observed_at,
-                       created_at,
-                       updated_at"
-        ))
-        .bind(sandbox.id)
-        .bind(protocol)
-        .bind(port as i32)
-        .fetch_one(&mut *tx)
+        let exposure = pplx_space_sandbox_store::port_exposures::upsert_closed(
+            &mut tx,
+            sandbox.id,
+            protocol,
+            port as i32,
+        )
         .await
+        .map(SandboxPortExposure::from)
         .map_err(|err| {
             let error = "failed to persist sandbox port exposure";
             // This upsert blocks on any uncommitted writer of the same
@@ -905,86 +823,6 @@ impl SandboxController {
         .emit_with(event_details().result("desired_closed"));
         Ok(exposure)
     }
-
-    async fn reconcile_sandbox_port_exposure(
-        &self,
-        pool: &PgPool,
-        _sandbox: &Sandbox,
-        exposure: SandboxPortExposure,
-    ) -> Result<SandboxPortExposure, ControllerError> {
-        enqueue_sandbox_reconcile_and_trigger(
-            pool,
-            exposure.sandbox_id,
-            &[ReconcileRef::sandbox_desired_state(exposure.sandbox_id)],
-            ReconcileReason::SandboxPortExposureUpdated,
-        )
-        .await
-        .map_err(|error| {
-            tracing::warn!(
-                sandbox_id = %exposure.sandbox_id,
-                %error,
-                "failed to enqueue sandbox port exposure reconciliation"
-            );
-            db_contention_error(
-                "failed to enqueue sandbox port exposure reconciliation",
-                &error,
-            )
-        })?;
-        Ok(exposure)
-    }
-
-    pub(super) async fn reconcile_open_sandbox_port_exposures_best_effort(
-        &self,
-        pool: &PgPool,
-        sandbox_id: SandboxId,
-    ) {
-        let Ok(Some(sandbox)) = fetch_sandbox(pool, sandbox_id).await else {
-            return;
-        };
-        let Ok(exposures) = sqlx::query_as::<_, SandboxPortExposure>(sql!(
-            "SELECT sandbox_id,
-                    protocol,
-                    guest_port,
-                    visibility,
-                    source,
-                    desired_state,
-                    apply_state,
-                    last_applied_node_id,
-                    last_error,
-                    last_bridge_status,
-                    last_applied_bridge_generation,
-                    last_observed_at,
-                    created_at,
-                    updated_at
-             FROM sandbox_port_exposures
-             WHERE sandbox_id = $1
-               AND desired_state = 'open'
-             ORDER BY guest_port ASC, protocol ASC"
-        ))
-        .bind(sandbox_id)
-        .fetch_all(pool)
-        .await
-        else {
-            tracing::warn!(
-                sandbox_id = %sandbox_id,
-                "failed to load sandbox port exposures for reconciliation"
-            );
-            return;
-        };
-
-        for exposure in exposures {
-            if let Err(error) = self
-                .reconcile_sandbox_port_exposure(pool, &sandbox, exposure)
-                .await
-            {
-                tracing::warn!(
-                    sandbox_id = %sandbox_id,
-                    %error,
-                    "failed to reconcile sandbox port exposure"
-                );
-            }
-        }
-    }
 }
 
 pub(super) fn enforce_sandbox_port_exposure_capacity(
@@ -1046,4 +884,150 @@ fn loopback_bridge_request<T>(
         )?;
     }
     Ok(request)
+}
+
+fn normalize_sandbox_port_protocol(protocol: Option<SandboxPortProtocol>) -> &'static str {
+    protocol.unwrap_or_default().as_str()
+}
+
+fn normalize_sandbox_port_visibility(visibility: Option<SandboxPortVisibility>) -> &'static str {
+    visibility.unwrap_or_default().as_str()
+}
+
+fn validate_sandbox_port(port: u16) -> Result<u16, ControllerError> {
+    if port == 0 {
+        return Err(ControllerError::bad_request("port must be 1-65535"));
+    }
+    Ok(port)
+}
+
+async fn load_tcp_sandbox_port_exposure(
+    db: &Db,
+    sandbox_id: SandboxId,
+    port: u16,
+) -> Result<Option<SandboxPortExposure>, ControllerError> {
+    pplx_space_sandbox_store::port_exposures::get_tcp(db, sandbox_id, port as i32)
+        .await
+        .map(|exposure| exposure.map(SandboxPortExposure::from))
+        .map_err(|err| db_contention_error("failed to load sandbox port exposure", &err))
+}
+
+async fn mark_sandbox_port_exposure_applied(
+    db: &Db,
+    sandbox_id: SandboxId,
+    port: u16,
+    active_node_id: NodeId,
+    observation: &SandboxPortExposureApplyObservation,
+) -> Result<SandboxPortExposure, ControllerError> {
+    pplx_space_sandbox_store::port_exposures::mark_applied(
+        db,
+        sandbox_id,
+        port as i32,
+        active_node_id,
+        observation.as_bridge_observation(),
+    )
+    .await
+    .map_err(|err| db_contention_error("failed to mark sandbox port exposure applied", &err))?
+    .map(SandboxPortExposure::from)
+    .ok_or_else(|| ControllerError::conflict("sandbox port exposure is no longer open"))
+}
+
+async fn mark_sandbox_port_exposure_failed(
+    db: &Db,
+    sandbox_id: SandboxId,
+    port: u16,
+    active_node_id: NodeId,
+    error: &ControllerError,
+    observation: Option<&SandboxPortExposureApplyObservation>,
+) {
+    let error_message = error.to_string();
+    if let Err(update_error) = pplx_space_sandbox_store::port_exposures::mark_failed(
+        db,
+        sandbox_id,
+        port as i32,
+        active_node_id,
+        &error_message,
+        observation.map(SandboxPortExposureApplyObservation::as_bridge_observation),
+        SANDBOX_PORT_OBSERVATION_FRESHNESS_SECS,
+    )
+    .await
+    {
+        tracing::warn!(
+            sandbox_id = %sandbox_id,
+            port,
+            error = %update_error,
+            "failed to mark sandbox port exposure failed"
+        );
+    }
+}
+
+#[derive(Debug, Clone)]
+struct SandboxPortExposureApplyObservation {
+    bridge_status: &'static str,
+    service_generation: Option<String>,
+}
+
+impl SandboxPortExposureApplyObservation {
+    fn as_bridge_observation(
+        &self,
+    ) -> pplx_space_sandbox_store::port_exposures::BridgeObservation<'_> {
+        pplx_space_sandbox_store::port_exposures::BridgeObservation {
+            bridge_status: self.bridge_status,
+            service_generation: self.service_generation.as_deref(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct SandboxPortExposureApplyError {
+    // Boxed: with the observation beside it, an inline `ControllerError`
+    // makes this the large `Err` that `clippy::result_large_err` refuses.
+    error: Box<ControllerError>,
+    observation: Option<SandboxPortExposureApplyObservation>,
+}
+
+impl SandboxPortExposureApplyError {
+    fn new(
+        error: ControllerError,
+        observation: Option<SandboxPortExposureApplyObservation>,
+    ) -> Self {
+        Self {
+            error: Box::new(error),
+            observation,
+        }
+    }
+}
+
+impl From<ControllerError> for SandboxPortExposureApplyError {
+    fn from(error: ControllerError) -> Self {
+        Self::new(error, None)
+    }
+}
+
+impl From<tonic::Status> for SandboxPortExposureApplyError {
+    fn from(status: tonic::Status) -> Self {
+        ControllerError::from(status).into()
+    }
+}
+
+pub(super) fn sandbox_port_exposure_ready_on_node(
+    exposure: &SandboxPortExposure,
+    node_id: Option<NodeId>,
+) -> bool {
+    node_id.is_some()
+        && exposure.apply_state == SANDBOX_PORT_APPLY_APPLIED
+        && exposure.last_applied_node_id == node_id
+        && matches!(
+            exposure.last_bridge_status.as_deref(),
+            Some(SANDBOX_PORT_BRIDGE_DIRECT | SANDBOX_PORT_BRIDGE_LOOPBACK_FORWARDED)
+        )
+        && exposure
+            .last_observed_at
+            .is_some_and(sandbox_port_observation_is_fresh)
+}
+
+fn sandbox_port_observation_is_fresh(observed_at: time::OffsetDateTime) -> bool {
+    observed_at
+        >= time::OffsetDateTime::now_utc()
+            - time::Duration::seconds(SANDBOX_PORT_OBSERVATION_FRESHNESS_SECS)
 }

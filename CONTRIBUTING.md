@@ -121,13 +121,30 @@ can see only this repository:
 - Before you mark the pull request ready for review, check each claim, commit,
   and result in the description against the current head.
 
-Pull CI runs the Kind/Firecracker smoke only when a pull request changes a
-path in [ci/kind-pull-paths.txt](ci/kind-pull-paths.txt). On a draft it is
-deferred, and the required `space-pull-ci` check fails until it runs. It runs
-when you mark the pull request ready for review, and on every push while it
-stays ready; converting it back to a draft defers it again. To run it on a
-draft, someone with triage access adds the `kind-smoke` label, and it runs
-from the next push.
+Without the `kind-smoke` label, Pull CI runs the Kind/Firecracker smoke only
+when a pull request changes a path in
+[ci/kind-pull-paths.txt](ci/kind-pull-paths.txt) or
+[ci/kind-placement-paths.txt](ci/kind-placement-paths.txt). Test-only Rust
+files under `crates/` do not select it: `tests.rs`, `*_tests.rs`, `.rs` files
+under a `tests/` or `benches/` directory, insta `.snap` snapshots, and the test
+helpers `*_test_fixture.rs`, `*_test_fixtures.rs`, `*_test_support.rs` and the
+`#[cfg(test)]` `test_fixtures.rs` modules the lists name. A change to
+`#[cfg(test)]` code inside any other file those lists select still selects it.
+On a draft it is deferred, and the required `space-pull-ci` check fails until
+it runs. It runs when you mark the pull request ready for review, and on every
+push while it stays ready; converting it back to a draft defers it again. To
+run it on a draft, or on a pull request whose paths do not select it, someone
+with triage access adds the `kind-smoke` label, and it runs from the next push.
+A run that starts with the label requires the smoke to pass, and a re-run keeps
+the labels its run started with: after removing the label, push again.
+
+Pull CI and the merge queue also skip any other check the change cannot
+affect: a console-only change runs no Rust or Python checks, and a
+documentation change no Rust checks. Each check's scope in
+[ci/check-scopes/](ci/check-scopes/README.md) lists the paths it never reads
+(for the Go shim and the admin console, the only paths they read). A skipped
+check passes, and its log says why. Main CI runs every check after the merge,
+except archcheck, which runs only for pull requests and merge groups.
 
 Run `cargo arch` to check the repository structure rules in
 [ARCHITECTURE.toml](ARCHITECTURE.toml); [archcheck](crates/tools/archcheck/README.md)

@@ -1,9 +1,9 @@
-use crate::clients::BackendClients;
+use crate::clients::{BackendClients, SbxConnection};
 use crate::node_ctl;
 use crate::proto::worker_api_internal_server::WorkerApiInternal;
 use crate::proto::worker_api_server::WorkerApi;
 use crate::proto::{TriggerStateReconciliationRequest, TriggerStateReconciliationResponse};
-use crate::restart_handoff::RpcReplaySafety;
+use crate::restart_handoff::{PEER_RESTART_RETRY_POLICY, RpcReplaySafety};
 use crate::uds_per_sandbox_limiter::{SandboxBudget, UdsPerSandboxLimiter, UdsPerSandboxPermit};
 use std::future::Future;
 use std::pin::Pin;
@@ -11,16 +11,17 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use futures_util::{Stream, StreamExt};
-use pplx_space_common_core::types::SandboxId;
-use pplx_space_common_grpc::{fwd_retry, record_sandbox_id};
-use pplx_space_common_svc::auth::{
-    NetworkPolicyMutationAuthority, NodeApiAuthenticatedCaller, WaitReadyLifecycleAuthority,
-};
-use pplx_space_common_svc::space_api_route::{
+use pplx_space_api_route::{
     SpaceApiBridgeCallerPolicy, WaitReadyCallPurpose, set_space_api_bridge_caller_policy,
     space_api_route_capability_presence, take_wait_ready_call_purpose, wait_ready_call_purpose,
 };
+use pplx_space_common_grpc::{GrpcRetryContext, fwd_retry};
 use pplx_space_node_mgr_client::{CacheDiskSchedulingEffect, NodeResourceStatusReader};
+use pplx_space_rpc_auth::{
+    NetworkPolicyMutationAuthority, NodeApiAuthenticatedCaller, WaitReadyLifecycleAuthority,
+};
+use pplx_space_sandbox_grpc::record_sandbox_id;
+use pplx_space_sandbox_model::SandboxId;
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 use tonic::{Request, Response, Status};
@@ -31,6 +32,7 @@ pub struct WorkerApiService {
     service_port_ingress_limiter: UdsPerSandboxLimiter,
     resource_status_reader: NodeResourceStatusReader,
     shutdown_token: CancellationToken,
+    open_stream_drain_token: CancellationToken,
 }
 
 /// Reject policy-bearing requests from callers node-api did not classify as the
@@ -63,6 +65,39 @@ fn check_policy_mutation_authority(
     }
 }
 
+/// The node drain's authority: the control plane's, which a policy mutation
+/// also needs, refused with a denial that names `rpc`.
+fn require_node_drain_authority<T>(request: &Request<T>, rpc: &str) -> Result<(), Status> {
+    require_policy_mutation_authority(request).map_err(|_| {
+        Status::permission_denied(format!(
+            "caller is not authorized to call {rpc}: only the control plane drains a node"
+        ))
+    })
+}
+
+// Durable-artifact copies refuse a caller node-api denied control-plane
+// authority and, like the policy RPCs, forward when no authentication layer
+// runs. Snapshots of the current sandbox do not require this grant.
+fn check_snapshot_source_authority(
+    request: &pplx_space_sbx_mgr_client::proto::CreateSnapshotRequest,
+    authority: Option<NetworkPolicyMutationAuthority>,
+) -> Result<(), Status> {
+    use pplx_space_sbx_mgr_client::proto::create_snapshot_source::Source;
+    if matches!(
+        request
+            .source
+            .as_ref()
+            .and_then(|source| source.source.as_ref()),
+        Some(Source::DurableArtifact(_))
+    ) && authority == Some(NetworkPolicyMutationAuthority::Denied)
+    {
+        return Err(Status::permission_denied(
+            "durable artifact copy requires control-plane authority",
+        ));
+    }
+    Ok(())
+}
+
 fn classify_wait_ready_caller<T>(request: &Request<T>) -> SpaceApiBridgeCallerPolicy {
     classify_wait_ready_policy(
         request
@@ -89,7 +124,7 @@ fn prepare_wait_ready_forward<T>(request: &mut Request<T>) {
     let policy = classify_wait_ready_caller(request);
     let route_token = space_api_route_capability_presence(request.metadata());
     take_wait_ready_call_purpose(request.metadata_mut());
-    pplx_space_metrics::auth::node_api_wait_ready_policy(policy.as_str(), route_token.as_str());
+    crate::metrics::auth::node_api_wait_ready_policy(policy.as_str(), route_token.as_str());
     set_space_api_bridge_caller_policy(request.metadata_mut(), policy);
 }
 
@@ -120,7 +155,15 @@ impl WorkerApiService {
             service_port_ingress_limiter: shared_service_port_ingress_limiter(),
             resource_status_reader,
             shutdown_token,
+            open_stream_drain_token: CancellationToken::new(),
         }
+    }
+
+    /// End the open-ended streams (file watches and process event streams)
+    /// once `token` is cancelled, so they cannot hold node-api's drain open.
+    pub fn with_open_stream_drain_token(mut self, token: CancellationToken) -> Self {
+        self.open_stream_drain_token = token;
+        self
     }
 
     /// The served `WorkerApi`. A reset `SpacedWrite` body is an interrupted
@@ -233,8 +276,9 @@ impl WorkerApiService {
         crate::restart_handoff::call_with_restart_handoff(
             method,
             safety,
+            SbxConnection::Control,
             request,
-            self.clients.sbx(),
+            &self.clients,
             call,
         )
         .await
@@ -243,6 +287,7 @@ impl WorkerApiService {
     async fn limited_sbx_unary<Req, Resp, F, Fut>(
         &self,
         budget: SandboxBudget,
+        safety: RpcReplaySafety,
         method: &'static str,
         request: Request<Req>,
         call: F,
@@ -261,9 +306,10 @@ impl WorkerApiService {
             .await?;
         crate::restart_handoff::call_with_restart_handoff(
             method,
-            RpcReplaySafety::RequiresProof,
+            safety,
+            SbxConnection::Control,
             request,
-            self.clients.sbx(),
+            &self.clients,
             call,
         )
         .await
@@ -284,14 +330,73 @@ impl WorkerApiService {
     {
         let sandbox_id = request.get_ref().sandbox_id().to_owned();
         record_sandbox_id(&tracing::Span::current(), &sandbox_id);
-        let client = self.clients.sbx();
         let permit = self.acquire_sbx_permit(method, &sandbox_id).await?;
         let response = crate::restart_handoff::call_with_restart_handoff(
             method,
             RpcReplaySafety::RequiresProof,
+            SbxConnection::Streams,
             request,
-            client,
+            &self.clients,
             call,
+        )
+        .await?;
+        Ok(response.map(|stream| guard_stream(stream, permit)))
+    }
+
+    /// [`Self::limited_sbx_server_stream`] for a stream with no natural end.
+    /// Once the open-stream drain token is cancelled the stream ends with the
+    /// drain status, which callers answer by reconnecting.
+    async fn open_ended_sbx_server_stream<Req, Item, S, F, Fut>(
+        &self,
+        method: &'static str,
+        request: Request<Req>,
+        call: F,
+    ) -> Result<Response<PinnedResponseStream<Item>>, Status>
+    where
+        Req: SandboxScopedRequest + Clone + Send + Sync + 'static,
+        Item: Send + 'static,
+        S: Stream<Item = Result<Item, Status>> + Send + 'static,
+        F: Fn(pplx_space_sbx_mgr_client::SandboxManagerGrpcClient, Request<Req>) -> Fut + Send,
+        Fut: Future<Output = Result<Response<S>, Status>> + Send,
+    {
+        let drain = self.open_stream_drain_token.clone();
+        let response = self
+            .limited_sbx_server_stream(method, request, call)
+            .await?;
+        Ok(response.map(|stream| end_stream_on_drain(stream, drain)))
+    }
+
+    /// A guest read stream, replayed across a handoff until it delivers its
+    /// first item and never after.
+    async fn limited_sbx_read_stream<Req, Item, S, F, Fut>(
+        &self,
+        method: &'static str,
+        request: Request<Req>,
+        call: F,
+    ) -> Result<Response<PinnedResponseStream<Item>>, Status>
+    where
+        Req: SandboxScopedRequest + Clone + Send + Sync + 'static,
+        Item: Send + 'static,
+        S: Stream<Item = Result<Item, Status>> + Send + 'static,
+        F: Fn(pplx_space_sbx_mgr_client::SandboxManagerGrpcClient, Request<Req>) -> Fut
+            + Send
+            + Sync,
+        Fut: Future<Output = Result<Response<S>, Status>> + Send,
+    {
+        let sandbox_id = request.get_ref().sandbox_id().to_owned();
+        record_sandbox_id(&tracing::Span::current(), &sandbox_id);
+        let permit = self.acquire_sbx_permit(method, &sandbox_id).await?;
+        let call = &call;
+        let response = crate::restart_handoff::call_with_restart_handoff(
+            method,
+            RpcReplaySafety::ReadOnly,
+            SbxConnection::Streams,
+            request,
+            &self.clients,
+            |client, request| async move {
+                let response = call(client, request).await?;
+                crate::restart_handoff::hold_first_item(RpcReplaySafety::ReadOnly, response).await
+            },
         )
         .await?;
         Ok(response.map(|stream| guard_stream(stream, permit)))
@@ -326,6 +431,30 @@ where
         let _ = &held_permit;
         item
     }))
+}
+
+fn end_stream_on_drain<T: Send + 'static>(
+    stream: PinnedResponseStream<T>,
+    drain: CancellationToken,
+) -> PinnedResponseStream<T> {
+    pin_stream(futures_util::stream::unfold(
+        Some((stream, drain)),
+        |state| async move {
+            let (mut stream, drain) = state?;
+            tokio::select! {
+                // Checked first: a backend that always has another event
+                // ready would otherwise keep the stream open.
+                biased;
+                () = drain.cancelled() => Some((
+                    Err(Status::unavailable(
+                        pplx_space_node_api_client::NODE_API_DRAINING_MESSAGE,
+                    )),
+                    None,
+                )),
+                item = stream.next() => item.map(|item| (item, Some((stream, drain)))),
+            }
+        },
+    ))
 }
 
 fn pin_stream<T, S>(stream: S) -> PinnedResponseStream<T>
@@ -398,6 +527,8 @@ sandbox_scoped_requests!(
     pplx_space_sbx_mgr_client::proto::PauseRequest,
     pplx_space_sbx_mgr_client::proto::ResumeRequest,
     pplx_space_sbx_mgr_client::proto::WakeRequest,
+    pplx_space_sbx_mgr_client::proto::GetRuntimeUpgradeRequest,
+    pplx_space_sbx_mgr_client::proto::AbandonRuntimeUpgradeRequest,
     pplx_space_sbx_mgr_client::proto::CreateSnapshotRequest,
     pplx_space_sbx_mgr_client::proto::SuspendRequest,
     pplx_space_sbx_mgr_client::proto::PrepareTeardownSuspendRequest,
@@ -450,6 +581,7 @@ macro_rules! fwd_sbx {
         $service
             .limited_sbx_unary(
                 SandboxBudget::Shared,
+                RpcReplaySafety::RequiresProof,
                 $method,
                 $req,
                 |mut client, request| async move { client.$rpc(request).await },
@@ -458,14 +590,36 @@ macro_rules! fwd_sbx {
     };
 }
 
-// Only for SpacedKillProcess, SpacedSendSignal and SpacedListProcesses (which
-// also backs single-process reads): they stop or inspect a sandbox's processes,
-// so they take reserved permits that streams and other calls cannot use up.
+// For guest reads that sandbox-manager keeps serving while it drains: they
+// wake the sandbox if needed and read guest state, so a replay answers the
+// same question again. Sandbox-manager interrupts reads still in flight when
+// it hands the socket over, so these replay that interruption once on the
+// successor instead of failing the caller. They may wake the sandbox and
+// refresh its activity clock, as a client's retry would. Never use this for a
+// call that changes or consumes state its caller can observe.
+macro_rules! fwd_sbx_guest_read {
+    ($service:expr, $budget:expr, $method:literal, $rpc:ident, $req:expr) => {
+        $service
+            .limited_sbx_unary(
+                $budget,
+                RpcReplaySafety::ReadOnly,
+                $method,
+                $req,
+                |mut client, request| async move { client.$rpc(request).await },
+            )
+            .await
+    };
+}
+
+// Only for SpacedKillProcess and SpacedSendSignal: they stop a sandbox's
+// processes, so they take reserved permits that streams and other calls
+// cannot use up.
 macro_rules! fwd_sbx_reserved {
     ($service:expr, $method:literal, $rpc:ident, $req:expr) => {
         $service
             .limited_sbx_unary(
                 SandboxBudget::Reserved,
+                RpcReplaySafety::RequiresProof,
                 $method,
                 $req,
                 |mut client, request| async move { client.$rpc(request).await },
@@ -508,13 +662,28 @@ macro_rules! fwd_sbx_read {
     };
 }
 
+// Guest read streams that answer at once: a directory listing and a file
+// read. They are replayed like guest reads while they have delivered nothing,
+// so a handoff that ends one before its first item reaches the successor.
+// Never use this for a stream whose first item may take long to arrive, such
+// as a watch or a process's output: the caller would see nothing until then.
+macro_rules! fwd_sbx_read_stream {
+    ($service:expr, $method:literal, $rpc:ident, $req:expr) => {
+        $service
+            .limited_sbx_read_stream($method, $req, |mut client, request| async move {
+                client.$rpc(request).await
+            })
+            .await
+    };
+}
+
 // Forward in the caller's task: a caller that disconnects then drops the
 // sandbox-manager call, which is how an abandoned process start is cancelled.
 // Spawning the forward into an owned task would break that chain.
-macro_rules! fwd_sbx_stream {
+macro_rules! fwd_sbx_open_stream {
     ($service:expr, $method:literal, $rpc:ident, $req:expr) => {
         $service
-            .limited_sbx_server_stream($method, $req, |mut client, request| async move {
+            .open_ended_sbx_server_stream($method, $req, |mut client, request| async move {
                 client.$rpc(request).await
             })
             .await
@@ -525,11 +694,75 @@ fn allow_port_request_params(req: &pplx_space_node_mgr_client::proto::AllowPortR
     let protocol = pplx_space_node_mgr_client::proto::NetworkProtocol::try_from(req.protocol)
         .map(|protocol| protocol.as_str_name().to_ascii_lowercase())
         .unwrap_or_else(|_| req.protocol.to_string());
-    pplx_space_common_svc::format_grpc_request_params([
+    pplx_space_grpc_server::format_grpc_request_params([
         ("sandbox_id", req.sandbox_id.clone()),
         ("port", req.port.to_string()),
         ("protocol", protocol),
     ])
+}
+
+/// True when `status` is what a restarting node-manager produces: the client
+/// failed to dial it or lost the connection mid-call, or the draining
+/// predecessor refused the call.
+fn is_node_manager_restart(status: &Status) -> bool {
+    pplx_space_common_grpc::is_client_transport_failure(status)
+        || (status.code() == tonic::Code::Unavailable
+            && status.message() == pplx_space_node_mgr_client::SHUTTING_DOWN_MESSAGE)
+}
+
+/// Forward a port-exposure RPC to node-manager, waiting out its restart.
+///
+/// node-manager surges: on SIGTERM the predecessor stops accepting and
+/// drains, and it releases the service mutex only once its drain ends; only
+/// then does the successor finish starting and bind the socket, so dials in
+/// between are refused and calls on the old connection are cut.
+/// [`DEFAULT_DRAIN_TIMEOUT`] is when the predecessor escalates, not a bound:
+/// it can keep the mutex until it is killed. [`PEER_RESTART_RETRY_POLICY`]
+/// covers a drain that finishes within [`DEFAULT_DRAIN_TIMEOUT`], plus about
+/// 5 s for the successor to start. Its `max_elapsed` also bounds the attempt
+/// in flight, and a caller's `grpc-timeout` can only shorten the wait.
+///
+/// Only for `AllowPort` and `ExposePort`: each answers success when its rule
+/// is already installed, so replaying an attempt whose connection was cut
+/// after it may have run is safe. Any other answer, `Unavailable` included,
+/// goes back to the caller after one attempt.
+///
+/// [`DEFAULT_DRAIN_TIMEOUT`]: pplx_space_service_lifecycle::DEFAULT_DRAIN_TIMEOUT
+async fn forward_port_rpc_through_node_manager_restart<Req, Resp, F, Fut>(
+    command: &'static str,
+    request: Request<Req>,
+    mut call: F,
+) -> Result<Response<Resp>, Status>
+where
+    Req: Clone,
+    F: FnMut(Request<Req>) -> Fut,
+    Fut: Future<Output = Result<Response<Resp>, Status>>,
+{
+    let metadata = request.metadata().clone();
+    let message = request.into_inner();
+    let context = GrpcRetryContext::with_timeout(PEER_RESTART_RETRY_POLICY.max_elapsed)
+        .with_grpc_timeout_metadata(&metadata);
+    // The helper retries its standard statuses whatever the predicate says,
+    // so an answer that must not be retried leaves it as `Ok`.
+    pplx_space_common_grpc::retry_grpc_status_with_context_if(
+        "node-manager",
+        command,
+        PEER_RESTART_RETRY_POLICY,
+        context,
+        is_node_manager_restart,
+        || {
+            let mut request = Request::new(message.clone());
+            *request.metadata_mut() = metadata.clone();
+            let response = call(request);
+            async move {
+                match response.await {
+                    Err(status) if is_node_manager_restart(&status) => Err(status),
+                    response => Ok(response),
+                }
+            }
+        },
+    )
+    .await?
 }
 
 fn reject_public_netns_path(rpc: &'static str, netns_path: &Option<String>) -> Result<(), Status> {
@@ -685,6 +918,12 @@ impl WorkerApi for WorkerApiService {
         &self,
         r: Request<pplx_space_sbx_mgr_client::proto::CreateSnapshotRequest>,
     ) -> Result<Response<pplx_space_sbx_mgr_client::proto::CreateSnapshotResponse>, Status> {
+        check_snapshot_source_authority(
+            r.get_ref(),
+            r.extensions()
+                .get::<NodeApiAuthenticatedCaller>()
+                .map(NodeApiAuthenticatedCaller::network_policy_authority),
+        )?;
         fwd_sbx!(self, "CreateSandboxSnapshot", create_snapshot, r)
     }
 
@@ -768,13 +1007,13 @@ impl WorkerApi for WorkerApiService {
         r: Request<pplx_space_sbx_mgr_client::proto::SpacedGetStatusRequest>,
     ) -> Result<Response<pplx_space_sbx_mgr_client::proto::SpacedGetStatusResponse>, Status> {
         let sandbox_id = r.get_ref().sandbox_id.clone();
-        let client = self.clients.sbx();
         self.limited_sbx_operation("SpacedGetStatus", &sandbox_id, move || {
             crate::restart_handoff::call_with_restart_handoff(
                 "SpacedGetStatus",
                 RpcReplaySafety::ReadOnly,
+                SbxConnection::Control,
                 r,
-                client,
+                &self.clients,
                 |mut client, request| async move { client.spaced_get_status(request).await },
             )
         })
@@ -787,13 +1026,13 @@ impl WorkerApi for WorkerApiService {
     ) -> Result<Response<pplx_space_sbx_mgr_client::proto::SpacedWaitReadyResponse>, Status> {
         prepare_wait_ready_forward(&mut r);
         let sandbox_id = r.get_ref().sandbox_id.clone();
-        let client = self.clients.sbx();
         self.limited_sbx_operation("SpacedWaitReady", &sandbox_id, move || {
             crate::restart_handoff::call_with_restart_handoff(
                 "SpacedWaitReady",
                 RpcReplaySafety::ReadOnly,
+                SbxConnection::Control,
                 r,
-                client,
+                &self.clients,
                 |mut client, request| async move { client.spaced_wait_ready(request).await },
             )
         })
@@ -804,32 +1043,33 @@ impl WorkerApi for WorkerApiService {
         &self,
         r: Request<pplx_space_sbx_mgr_client::proto::SpacedStatRequest>,
     ) -> Result<Response<pplx_space_sbx_mgr_client::proto::SpacedStatResponse>, Status> {
-        fwd_sbx!(self, "SpacedStat", spaced_stat, r)
+        fwd_sbx_guest_read!(self, SandboxBudget::Shared, "SpacedStat", spaced_stat, r)
     }
 
     async fn spaced_list(
         &self,
         r: Request<pplx_space_sbx_mgr_client::proto::SpacedListRequest>,
     ) -> Result<Response<Self::SpacedListStream>, Status> {
-        fwd_sbx_stream!(self, "SpacedList", spaced_list, r)
+        fwd_sbx_read_stream!(self, "SpacedList", spaced_list, r)
     }
 
     async fn spaced_read(
         &self,
         r: Request<pplx_space_sbx_mgr_client::proto::SpacedReadRequest>,
     ) -> Result<Response<Self::SpacedReadStream>, Status> {
-        fwd_sbx_stream!(self, "SpacedRead", spaced_read, r)
+        fwd_sbx_read_stream!(self, "SpacedRead", spaced_read, r)
     }
 
     // Client-streaming: the request body is consumed as it streams and
     // cannot be rebuilt, so a restart-drain marker cannot be replayed here.
-    // It surfaces to the caller, which owns any retry of the whole stream.
+    // It surfaces to the caller, which owns any retry of the whole stream. A
+    // dial that failed before the call was sent carries the same marker, so
+    // the caller resends it as well.
     async fn spaced_write(
         &self,
         r: Request<tonic::Streaming<pplx_space_sbx_mgr_client::proto::SpacedWriteRequest>>,
     ) -> Result<Response<pplx_space_sbx_mgr_client::proto::SpacedWriteResponse>, Status> {
-        let metadata =
-            pplx_space_common_svc::space_api_route::space_api_route_token_metadata(r.metadata());
+        let metadata = pplx_space_api_route::space_api_route_token_metadata(r.metadata());
         let node_permit = self
             .uds_per_sandbox_limiter
             .acquire_node("SpacedWrite")
@@ -845,7 +1085,8 @@ impl WorkerApi for WorkerApiService {
             .uds_per_sandbox_limiter
             .acquire_with_node("SpacedWrite", &sandbox_id, node_permit)
             .await?;
-        let mut client = self.clients.sbx();
+        let mut client = crate::restart_handoff::sbx_streams_for_write(&self.clients).await?;
+        let clients = self.clients.clone();
         crate::client_stream::forward(
             input,
             Some(first),
@@ -861,7 +1102,14 @@ impl WorkerApi for WorkerApiService {
             move |stream| async move {
                 let mut request = Request::new(stream);
                 *request.metadata_mut() = metadata;
-                client.spaced_write(request).await
+                let result = client
+                    .spaced_write(request)
+                    .await
+                    .map_err(crate::restart_handoff::mark_unsent_for_successor);
+                if let Err(status) = &result {
+                    crate::restart_handoff::note_write_refusal(&clients, status);
+                }
+                result
             },
         )
         .await
@@ -899,7 +1147,7 @@ impl WorkerApi for WorkerApiService {
         &self,
         r: Request<pplx_space_sbx_mgr_client::proto::SpacedWatchRequest>,
     ) -> Result<Response<Self::SpacedWatchStream>, Status> {
-        fwd_sbx_stream!(self, "SpacedWatch", spaced_watch, r)
+        fwd_sbx_open_stream!(self, "SpacedWatch", spaced_watch, r)
     }
 
     async fn spaced_create_watcher(
@@ -915,8 +1163,9 @@ impl WorkerApi for WorkerApiService {
         r: Request<pplx_space_sbx_mgr_client::proto::SpacedNormalizeWatchRootRequest>,
     ) -> Result<Response<pplx_space_sbx_mgr_client::proto::SpacedNormalizeWatchRootResponse>, Status>
     {
-        fwd_sbx!(
+        fwd_sbx_guest_read!(
             self,
+            SandboxBudget::Shared,
             "SpacedNormalizeWatchRoot",
             spaced_normalize_watch_root,
             r
@@ -970,21 +1219,27 @@ impl WorkerApi for WorkerApiService {
         r: Request<pplx_space_sbx_mgr_client::proto::SpacedGetModifiedFilesRequest>,
     ) -> Result<Response<pplx_space_sbx_mgr_client::proto::SpacedGetModifiedFilesResponse>, Status>
     {
-        fwd_sbx!(self, "SpacedGetModifiedFiles", spaced_get_modified_files, r)
+        fwd_sbx_guest_read!(
+            self,
+            SandboxBudget::Shared,
+            "SpacedGetModifiedFiles",
+            spaced_get_modified_files,
+            r
+        )
     }
 
     async fn spaced_start_process(
         &self,
         r: Request<pplx_space_sbx_mgr_client::proto::SpacedStartProcessRequest>,
     ) -> Result<Response<Self::SpacedStartProcessStream>, Status> {
-        fwd_sbx_stream!(self, "SpacedStartProcess", spaced_start_process, r)
+        fwd_sbx_open_stream!(self, "SpacedStartProcess", spaced_start_process, r)
     }
 
     async fn spaced_connect_process(
         &self,
         r: Request<pplx_space_sbx_mgr_client::proto::SpacedConnectProcessRequest>,
     ) -> Result<Response<Self::SpacedConnectProcessStream>, Status> {
-        fwd_sbx_stream!(self, "SpacedConnectProcess", spaced_connect_process, r)
+        fwd_sbx_open_stream!(self, "SpacedConnectProcess", spaced_connect_process, r)
     }
 
     async fn spaced_list_processes(
@@ -992,7 +1247,13 @@ impl WorkerApi for WorkerApiService {
         r: Request<pplx_space_sbx_mgr_client::proto::SpacedListProcessesRequest>,
     ) -> Result<Response<pplx_space_sbx_mgr_client::proto::SpacedListProcessesResponse>, Status>
     {
-        fwd_sbx_reserved!(self, "SpacedListProcesses", spaced_list_processes, r)
+        fwd_sbx_guest_read!(
+            self,
+            SandboxBudget::Reserved,
+            "SpacedListProcesses",
+            spaced_list_processes,
+            r
+        )
     }
 
     async fn spaced_send_signal(
@@ -1060,8 +1321,7 @@ impl WorkerApi for WorkerApiService {
         &self,
         r: Request<tonic::Streaming<ServicePortIngressFrame>>,
     ) -> Result<Response<Self::ServicePortIngressStream>, Status> {
-        let mut metadata =
-            pplx_space_common_svc::space_api_route::space_api_route_token_metadata(r.metadata());
+        let mut metadata = pplx_space_api_route::space_api_route_token_metadata(r.metadata());
         // Temporary rollout opt-in; remove after completion framing is universal.
         if let Some(value) = r
             .metadata()
@@ -1088,7 +1348,7 @@ impl WorkerApi for WorkerApiService {
                     .sandbox_id
                     .parse::<SandboxId>()
                     .map_err(|_| Status::invalid_argument("sandbox_id is invalid"))?,
-                pplx_space_common_core::types::GuestPort::try_from_u16(
+                pplx_space_network_roles::GuestPort::try_from_u16(
                     u16::try_from(start.port)
                         .map_err(|_| Status::invalid_argument("service port out of range"))?,
                 )
@@ -1100,7 +1360,7 @@ impl WorkerApi for WorkerApiService {
                 ));
             }
         };
-        let trace_context = pplx_space_common_grpc::SandboxTraceContext::new(sandbox_id, port);
+        let trace_context = pplx_space_sandbox_grpc::SandboxTraceContext::new(sandbox_id, port);
         trace_context.record(&tracing::Span::current());
         let sandbox_id_string = sandbox_id.to_string();
         let ingress_permit = self
@@ -1114,11 +1374,15 @@ impl WorkerApi for WorkerApiService {
         let request_stream = tokio_stream::iter(std::iter::once(first)).chain(rest);
         let mut request = Request::new(request_stream);
         *request.metadata_mut() = metadata;
-        request.extensions_mut().insert(trace_context);
+        trace_context.mark(&mut request);
         // Bidirectional stream: frames are consumed as they arrive and cannot
         // be rebuilt, so a restart-drain marker at establishment is not
         // replayed; the ingress caller owns reconnecting the whole stream.
-        let response = self.clients.sbx().service_port_ingress(request).await?;
+        let response = self
+            .clients
+            .sbx_streams()
+            .service_port_ingress(request)
+            .await?;
         Ok(response.map(|stream| guard_stream(stream, ingress_permit)))
     }
 
@@ -1146,7 +1410,7 @@ impl WorkerApi for WorkerApiService {
         r: Request<pplx_space_template_mgr_client::proto::DeleteTemplateRequest>,
     ) -> Result<Response<pplx_space_template_mgr_client::proto::DeleteTemplateResponse>, Status>
     {
-        pplx_space_common_svc::auth::template::require_template_mutation_authority(&r)?;
+        pplx_space_rpc_auth::template::require_template_mutation_authority(&r)?;
         fwd!(self.clients.tmpl(), delete_template, r)
     }
 
@@ -1155,7 +1419,7 @@ impl WorkerApi for WorkerApiService {
         r: Request<pplx_space_template_mgr_client::proto::DeleteTemplateBuildRequest>,
     ) -> Result<Response<pplx_space_template_mgr_client::proto::DeleteTemplateBuildResponse>, Status>
     {
-        pplx_space_common_svc::auth::template::require_template_mutation_authority(&r)?;
+        pplx_space_rpc_auth::template::require_template_mutation_authority(&r)?;
         fwd!(self.clients.tmpl(), delete_template_build, r)
     }
 
@@ -1165,7 +1429,12 @@ impl WorkerApi for WorkerApiService {
         &self,
         r: Request<pplx_space_node_mgr_client::proto::ExposePortRequest>,
     ) -> Result<Response<pplx_space_node_mgr_client::proto::ExposePortResponse>, Status> {
-        fwd!(self.clients.node(), expose_port, r)
+        let client = self.clients.node();
+        forward_port_rpc_through_node_manager_restart("expose_port", r, |request| {
+            let mut client = client.clone();
+            async move { client.expose_port(request).await }
+        })
+        .await
     }
 
     async fn allow_port(
@@ -1173,10 +1442,15 @@ impl WorkerApi for WorkerApiService {
         r: Request<pplx_space_node_mgr_client::proto::AllowPortRequest>,
     ) -> Result<Response<pplx_space_node_mgr_client::proto::AllowPortResponse>, Status> {
         let request_params = allow_port_request_params(r.get_ref());
-        pplx_space_common_svc::record_safe_grpc_request_params(&request_params);
-        let result = self.clients.node().allow_port(r).await;
+        pplx_space_grpc_server::record_safe_grpc_request_params(&request_params);
+        let client = self.clients.node();
+        let result = forward_port_rpc_through_node_manager_restart("allow_port", r, |request| {
+            let mut client = client.clone();
+            async move { client.allow_port(request).await }
+        })
+        .await;
         if let Err(status) = &result {
-            pplx_space_common_svc::log_failed_grpc_request_params(status, &request_params);
+            pplx_space_grpc_server::log_failed_grpc_request_params(status, &request_params);
         }
         result
     }
@@ -1197,7 +1471,7 @@ impl WorkerApi for WorkerApiService {
         &self,
         mut r: Request<crate::proto::PullTemplateRequest>,
     ) -> Result<Response<crate::proto::PullTemplateResponse>, Status> {
-        pplx_space_common_svc::auth::template_transfer::require_template_transfer_authority(&r)?;
+        pplx_space_rpc_auth::template_transfer::require_template_transfer_authority(&r)?;
         let scope = crate::template_lookup::bind_caller_scope(&mut r)?;
         let req = r.into_inner();
         let resp = crate::transfer::pull_template(&mut self.clients.tmpl(), &req, scope).await?;
@@ -1212,7 +1486,7 @@ impl WorkerApi for WorkerApiService {
         r: Request<pplx_space_template_mgr_client::proto::ExportTemplateRequest>,
     ) -> Result<Response<Self::NodeExportTemplateStream>, Status> {
         let mut r = r;
-        pplx_space_common_svc::auth::template_transfer::prepare_template_export(&mut r)?;
+        pplx_space_rpc_auth::template_transfer::prepare_template_export(&mut r)?;
         Ok(self.clients.tmpl().export_template(r).await?)
     }
 
@@ -1300,6 +1574,58 @@ impl WorkerApiInternal for WorkerApiService {
             require_policy_mutation_authority(&r)?;
         }
         fwd_sbx!(self, "InternalWakeSandbox", wake, r)
+    }
+
+    async fn get_runtime_upgrade(
+        &self,
+        r: Request<pplx_space_sbx_mgr_client::proto::GetRuntimeUpgradeRequest>,
+    ) -> Result<Response<pplx_space_sbx_mgr_client::proto::GetRuntimeUpgradeResponse>, Status> {
+        // Read-only, but only the control plane drives runtime upgrades, so
+        // it takes the authority a Wake carrying one does.
+        record_sandbox_id(&tracing::Span::current(), &r.get_ref().sandbox_id);
+        require_policy_mutation_authority(&r)?;
+        fwd_sbx!(self, "GetRuntimeUpgrade", get_runtime_upgrade, r)
+    }
+
+    async fn abandon_runtime_upgrade(
+        &self,
+        r: Request<pplx_space_sbx_mgr_client::proto::AbandonRuntimeUpgradeRequest>,
+    ) -> Result<Response<pplx_space_sbx_mgr_client::proto::AbandonRuntimeUpgradeResponse>, Status>
+    {
+        // Only the control plane drives runtime upgrades, so it takes the
+        // authority a Wake carrying one does.
+        record_sandbox_id(&tracing::Span::current(), &r.get_ref().sandbox_id);
+        require_policy_mutation_authority(&r)?;
+        fwd_sbx!(self, "AbandonRuntimeUpgrade", abandon_runtime_upgrade, r)
+    }
+
+    async fn drain_node(
+        &self,
+        r: Request<pplx_space_sbx_mgr_client::proto::DrainNodeRequest>,
+    ) -> Result<Response<pplx_space_sbx_mgr_client::proto::DrainNodeResponse>, Status> {
+        // Seals the node and evacuates it: only the control plane drains.
+        require_node_drain_authority(&r, "DrainNode")?;
+        // Node-wide, so it takes no sandbox's permit; it changes the node's
+        // seal, so it is replayed only with proof it never reached
+        // sandbox-manager.
+        self.sbx_unary_with_handoff(
+            "DrainNode",
+            RpcReplaySafety::RequiresProof,
+            r,
+            |mut client, request| async move { client.drain_node(request).await },
+        )
+        .await
+    }
+
+    async fn preview_drain_node(
+        &self,
+        r: Request<pplx_space_sbx_mgr_client::proto::PreviewDrainNodeRequest>,
+    ) -> Result<Response<pplx_space_sbx_mgr_client::proto::PreviewDrainNodeResponse>, Status> {
+        // Changes nothing, but answers what a drain would find on the whole
+        // node, so it takes the drain's authority. Node-wide, so it takes no
+        // sandbox's permit; it only reads, so it replays as a read.
+        require_node_drain_authority(&r, "PreviewDrainNode")?;
+        fwd_sbx_read!(self, "PreviewDrainNode", preview_drain_node, r)
     }
 }
 

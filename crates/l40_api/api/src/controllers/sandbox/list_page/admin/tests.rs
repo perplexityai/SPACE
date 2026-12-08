@@ -1,7 +1,19 @@
 use std::collections::BTreeMap;
 
-use pplx_space_common_core::types::{NodeId, SubstrateKind};
-use pplx_space_db_test_fixtures::{TestDbResult, insert_ready_worker_node, pg_test_db};
+use pplx_space_accounts::NodeId;
+use pplx_space_accounts_store::{NewOrganization, NewUser, UserRole, organizations, users};
+use pplx_space_db_test_fixtures::{TestDbResult, insert_pool_slot_receipt, pg_test_db};
+use pplx_space_direct_store::route_identities;
+use pplx_space_net_common::NetworkPolicyV1;
+use pplx_space_node_model::{NodeManagedBy, SubstrateKind};
+use pplx_space_node_test_fixtures::insert_ready_worker_node;
+use pplx_space_sandbox_model::{
+    ExecutionGeneration, RouteGeneration, SandboxActivationAttemptId, SandboxRouteIdentity,
+};
+use pplx_space_sql_locator::sql;
+use pplx_space_template_model::{TemplateDesiredState, TemplateId, TemplateVisibility};
+use pplx_space_template_store::templates::{self, NewTemplate};
+use sqlx::PgPool;
 use time::Duration;
 
 use super::*;
@@ -17,28 +29,35 @@ pub(crate) struct Owner {
 
 pub(crate) async fn seed_org(pool: &PgPool) -> TestDbResult<OrgId> {
     let id = Uuid::now_v7();
-    sqlx::query(sql!(
-        "INSERT INTO organizations (id, name, slug, byok_enabled)
-         VALUES ($1, $2, $3, false)"
-    ))
-    .bind(id)
-    .bind(format!("Org {id}"))
-    .bind(format!("org-{}", id.simple()))
-    .execute(pool)
+    let org = organizations::create_organization(
+        pool,
+        NewOrganization {
+            id: OrgId::from_uuid(id),
+            name: format!("Org {id}"),
+            slug: format!("org-{}", id.simple()),
+            parent_id: None,
+            theme_primary: None,
+            theme_secondary: None,
+            logo_url: None,
+        },
+    )
     .await?;
-    Ok(OrgId::from_uuid(id))
+    Ok(org.id)
 }
 
 pub(crate) async fn seed_user(pool: &PgPool, org_id: OrgId) -> TestDbResult<Owner> {
     let user_id = UserId::new();
-    sqlx::query(sql!(
-        "INSERT INTO users (id, email, password_hash, display_name, org_id, role)
-         VALUES ($1, $2, 'synthetic-password-hash', 'Sandbox list tests', $3, 'member')"
-    ))
-    .bind(user_id)
-    .bind(format!("{user_id}@example.invalid"))
-    .bind(org_id)
-    .execute(pool)
+    users::create_user(
+        pool,
+        NewUser {
+            id: user_id,
+            email: format!("{user_id}@example.invalid"),
+            password_hash: "synthetic-password-hash".to_owned(),
+            display_name: "Sandbox list tests".to_owned(),
+            org_id,
+            role: UserRole::Member,
+        },
+    )
     .await?;
     Ok(Owner { org_id, user_id })
 }
@@ -57,6 +76,8 @@ pub(crate) struct SeedSandbox {
     pub(crate) template: Option<&'static str>,
     pub(crate) active_node_id: Option<NodeId>,
     pub(crate) created_at: Option<OffsetDateTime>,
+    /// Kubernetes unless set.
+    pub(crate) managed_by: Option<SubstrateKind>,
 }
 
 pub(crate) async fn seed_sandbox(
@@ -77,7 +98,7 @@ pub(crate) async fn seed_sandbox(
     .bind(seed.name)
     .bind(owner.user_id)
     .bind(owner.org_id)
-    .bind(SubstrateKind::Kubernetes)
+    .bind(seed.managed_by.unwrap_or(SubstrateKind::Kubernetes))
     .bind(seed.lifecycle)
     .bind(seed.template)
     .bind(seed.active_node_id)
@@ -131,9 +152,15 @@ async fn page(
     filter: &AdminSandboxFilter,
     after: Option<SandboxPageCursor>,
     limit: u32,
-) -> Result<ListPage<Sandbox>, sqlx::Error> {
+) -> Result<ListPage<Sandbox>, pplx_space_postgres_pool::DbError> {
     controller(pool)
-        .admin_sandbox_page(pool, filter, after, limit, PageBudget::Bounded)
+        .admin_sandbox_page(
+            &Db::from(pool.clone()),
+            filter,
+            after,
+            limit,
+            PageBudget::Bounded,
+        )
         .await
 }
 
@@ -142,30 +169,42 @@ async fn listed_ids(pool: &PgPool, filter: &AdminSandboxFilter) -> TestDbResult<
     Ok(page.rows.iter().map(|sandbox| sandbox.id).collect())
 }
 
-/// The legacy unpaged list's IDs, which run their own statement.
+/// The legacy unpaged list, which runs its own statement.
+async fn unpaged(pool: &PgPool, filter: &AdminSandboxFilter) -> TestDbResult<ListPage<Sandbox>> {
+    Ok(controller(pool)
+        .admin_sandbox_page(
+            &Db::from(pool.clone()),
+            filter,
+            None,
+            100,
+            PageBudget::Unbounded,
+        )
+        .await?)
+}
+
+/// The legacy unpaged list's IDs.
 async fn unpaged_ids(pool: &PgPool, filter: &AdminSandboxFilter) -> TestDbResult<Vec<SandboxId>> {
-    let page = controller(pool)
-        .admin_sandbox_page(pool, filter, None, 100, PageBudget::Unbounded)
-        .await?;
+    let page = unpaged(pool, filter).await?;
     Ok(page.rows.iter().map(|sandbox| sandbox.id).collect())
 }
 
 /// A current Direct route for `sandbox_id`, on `node_id`.
 async fn seed_route(pool: &PgPool, sandbox_id: SandboxId, node_id: NodeId) -> TestDbResult<()> {
-    sqlx::query(sql!(
-        "INSERT INTO sandbox_direct_route_identities (
-             sandbox_id, route_generation, current_node_id, substrate_kind,
-             execution_generation, activation_attempt_id
-         )
-         VALUES ($1, 1, $2, $3, 1, $4)"
-    ))
-    .bind(sandbox_id)
-    .bind(node_id)
-    .bind(SubstrateKind::Space)
-    .bind(Uuid::now_v7())
-    .execute(pool)
-    .await?;
-    Ok(())
+    let identity = SandboxRouteIdentity::try_new(
+        sandbox_id,
+        RouteGeneration::INITIAL,
+        node_id,
+        NodeManagedBy::Space,
+        ExecutionGeneration::new(1).expect("first execution generation"),
+        SandboxActivationAttemptId::new(),
+        None,
+    )?;
+    let mut conn = pool.acquire().await?;
+    if route_identities::accept_receipt(&mut *conn, &identity).await? {
+        Ok(())
+    } else {
+        Err("a sandbox with no stored route accepts its first".into())
+    }
 }
 
 fn base_time() -> OffsetDateTime {
@@ -234,39 +273,46 @@ async fn the_first_page_is_the_list_from_before_paging() -> TestDbResult<()> {
     let db = pg_test_db().await?;
     let first = seed_owner(&db.pool).await?;
     let second = seed_owner(&db.pool).await?;
+    let mut seeded = Vec::new();
     for (index, owner) in [first, second, first, second, first]
         .into_iter()
         .enumerate()
     {
-        seed_sandbox(
+        let created_at = base_time() - Duration::seconds(index as i64 / 2);
+        let id = seed_sandbox(
             &db.pool,
             owner,
             SeedSandbox {
-                created_at: Some(base_time() - Duration::seconds(index as i64 / 2)),
+                created_at: Some(created_at),
                 ..SeedSandbox::default()
             },
         )
         .await?;
+        seeded.push((created_at, id.as_uuid(), owner.org_id));
     }
+    // The route's statement before paging: the org's rows (every row without
+    // one), newest `created_at` first and then the highest id, up to `limit`.
+    seeded.sort_unstable_by_key(|(created_at, id, _)| std::cmp::Reverse((*created_at, *id)));
     for org_id in [None, Some(first.org_id), Some(second.org_id)] {
         for limit in [1, 3, 1000] {
-            let legacy: Vec<SandboxId> = sqlx::query_scalar(sql!(
-                "SELECT s.id
-                 FROM sandboxes s
-                 WHERE ($2::uuid IS NULL OR s.org_id = $2)
-                 ORDER BY s.created_at DESC, s.id DESC
-                 LIMIT $1"
-            ))
-            .bind(i64::from(limit))
-            .bind(org_id)
-            .fetch_all(&db.pool)
-            .await?;
+            let legacy: Vec<SandboxId> = seeded
+                .iter()
+                .filter(|(_, _, row_org)| org_id.is_none_or(|org_id| org_id == *row_org))
+                .take(limit as usize)
+                .map(|(_, id, _)| SandboxId::from_uuid(*id))
+                .collect();
             let filter = AdminSandboxFilter {
                 org_id,
                 ..AdminSandboxFilter::default()
             };
             let listed = controller(&db.pool)
-                .admin_sandbox_page(&db.pool, &filter, None, limit, PageBudget::Unbounded)
+                .admin_sandbox_page(
+                    &Db::from(db.pool.clone()),
+                    &filter,
+                    None,
+                    limit,
+                    PageBudget::Unbounded,
+                )
                 .await?;
             let listed = listed
                 .rows
@@ -304,6 +350,7 @@ async fn each_filter_returns_exactly_its_rows() -> TestDbResult<()> {
                 template: Some("py"),
                 active_node_id: Some(node_one),
                 created_at: Some(at(0)),
+                managed_by: None,
             },
         ),
         (
@@ -313,8 +360,9 @@ async fn each_filter_returns_exactly_its_rows() -> TestDbResult<()> {
                 name: Some("alpha-two"),
                 lifecycle: Some("paused"),
                 template: Some("py"),
-                active_node_id: Some(node_two),
+                active_node_id: Some(node_one),
                 created_at: Some(at(1)),
+                managed_by: None,
             },
         ),
         (
@@ -326,6 +374,7 @@ async fn each_filter_returns_exactly_its_rows() -> TestDbResult<()> {
                 template: Some("node"),
                 active_node_id: None,
                 created_at: Some(at(2)),
+                managed_by: None,
             },
         ),
         (
@@ -337,6 +386,7 @@ async fn each_filter_returns_exactly_its_rows() -> TestDbResult<()> {
                 template: Some("py"),
                 active_node_id: None,
                 created_at: Some(at(3)),
+                managed_by: None,
             },
         ),
         (
@@ -348,6 +398,7 @@ async fn each_filter_returns_exactly_its_rows() -> TestDbResult<()> {
                 template: None,
                 active_node_id: Some(node_one),
                 created_at: Some(at(4)),
+                managed_by: None,
             },
         ),
         (
@@ -355,10 +406,11 @@ async fn each_filter_returns_exactly_its_rows() -> TestDbResult<()> {
             SeedSandbox {
                 id: Some(fixed_id("50000000-0000-7000-8000-000000000000")),
                 name: Some("Alpha-caps"),
-                lifecycle: Some("cleanup_required"),
+                lifecycle: Some("stopped"),
                 template: Some("node"),
                 active_node_id: Some(node_two),
                 created_at: Some(at(5)),
+                managed_by: None,
             },
         ),
     ];
@@ -374,7 +426,8 @@ async fn each_filter_returns_exactly_its_rows() -> TestDbResult<()> {
                 .collect(),
         )
     };
-    let search = |prefix: &str| Some(SandboxSearch::new(prefix.to_string()));
+    let prefix = |prefix: &str| Some(SandboxPrefix::new(prefix.to_string()));
+    let search = |text: &str| SandboxSearch::new(text).expect("a search");
     let template = |name: &str| Some(TemplateName::parse(name).expect("template name"));
     let cases: Vec<(&str, AdminSandboxFilter, &[usize])> = vec![
         (
@@ -407,9 +460,9 @@ async fn each_filter_returns_exactly_its_rows() -> TestDbResult<()> {
             &[1, 2],
         ),
         (
-            "tombstones",
+            "a tombstone and a live lifecycle",
             AdminSandboxFilter {
-                lifecycles: lifecycles(&["deleted", "cleanup_required"]),
+                lifecycles: lifecycles(&["deleted", "stopped"]),
                 ..AdminSandboxFilter::default()
             },
             &[3, 5],
@@ -428,7 +481,7 @@ async fn each_filter_returns_exactly_its_rows() -> TestDbResult<()> {
                 node: Some(NodeAssignment::Node(node_one)),
                 ..AdminSandboxFilter::default()
             },
-            &[0, 4],
+            &[0, 1, 4],
         ),
         (
             "assigned",
@@ -482,7 +535,7 @@ async fn each_filter_returns_exactly_its_rows() -> TestDbResult<()> {
         (
             "name prefix is case-sensitive",
             AdminSandboxFilter {
-                search: search("alpha"),
+                prefix: prefix("alpha"),
                 ..AdminSandboxFilter::default()
             },
             &[0, 1],
@@ -490,7 +543,7 @@ async fn each_filter_returns_exactly_its_rows() -> TestDbResult<()> {
         (
             "public id prefix",
             AdminSandboxFilter {
-                search: search("sbx_2abc"),
+                prefix: prefix("sbx_2abc"),
                 ..AdminSandboxFilter::default()
             },
             &[2],
@@ -498,7 +551,7 @@ async fn each_filter_returns_exactly_its_rows() -> TestDbResult<()> {
         (
             "dashed id prefix in upper case",
             AdminSandboxFilter {
-                search: search("2ABC0000-00"),
+                prefix: prefix("2ABC0000-00"),
                 ..AdminSandboxFilter::default()
             },
             &[2],
@@ -506,7 +559,7 @@ async fn each_filter_returns_exactly_its_rows() -> TestDbResult<()> {
         (
             "undashed id prefix",
             AdminSandboxFilter {
-                search: search("100000000000700080000000000000"),
+                prefix: prefix("100000000000700080000000000000"),
                 ..AdminSandboxFilter::default()
             },
             &[0, 1],
@@ -514,7 +567,7 @@ async fn each_filter_returns_exactly_its_rows() -> TestDbResult<()> {
         (
             "whole id",
             AdminSandboxFilter {
-                search: search("10000000-0000-7000-8000-000000000001"),
+                prefix: prefix("10000000-0000-7000-8000-000000000001"),
                 ..AdminSandboxFilter::default()
             },
             &[1],
@@ -522,18 +575,147 @@ async fn each_filter_returns_exactly_its_rows() -> TestDbResult<()> {
         (
             "no match",
             AdminSandboxFilter {
-                search: search("zeta"),
+                prefix: prefix("zeta"),
                 ..AdminSandboxFilter::default()
             },
             &[],
         ),
-        // Without its node filter each combined case lists rows 0 and 3, so
-        // the node filter decides the result.
+        (
+            "search for the console's label, the ID's last eight digits",
+            AdminSandboxFilter {
+                search: search("00000001"),
+                ..AdminSandboxFilter::default()
+            },
+            &[1],
+        ),
+        (
+            "search for a dashed ID suffix in upper case behind SBX_",
+            AdminSandboxFilter {
+                search: search("SBX_8000-000000000001"),
+                ..AdminSandboxFilter::default()
+            },
+            &[1],
+        ),
+        (
+            "search for four digits, the shortest ID suffix",
+            AdminSandboxFilter {
+                search: search("0000"),
+                ..AdminSandboxFilter::default()
+            },
+            &[0, 2, 3, 4, 5],
+        ),
+        (
+            "search matches the start of an ID too, without its dashes",
+            AdminSandboxFilter {
+                search: search("2ABC00000000"),
+                ..AdminSandboxFilter::default()
+            },
+            &[2],
+        ),
+        (
+            "search for an ID start of eight digits behind sbx_",
+            AdminSandboxFilter {
+                search: search("sbx_10000000"),
+                ..AdminSandboxFilter::default()
+            },
+            &[0, 1],
+        ),
+        (
+            "search for an ID start of seven digits, too few to span less than days",
+            AdminSandboxFilter {
+                search: search("sbx_1000000"),
+                ..AdminSandboxFilter::default()
+            },
+            &[],
+        ),
+        (
+            "search for an eight-digit ID start with dashes",
+            AdminSandboxFilter {
+                search: search("2ABC-0000"),
+                ..AdminSandboxFilter::default()
+            },
+            &[2],
+        ),
+        (
+            "search for a seven-digit ID start with dashes",
+            AdminSandboxFilter {
+                search: search("2ABC-000"),
+                ..AdminSandboxFilter::default()
+            },
+            &[],
+        ),
+        (
+            "search is trimmed",
+            AdminSandboxFilter {
+                search: search("  2abc0000  "),
+                ..AdminSandboxFilter::default()
+            },
+            &[2],
+        ),
+        (
+            "search with a template",
+            AdminSandboxFilter {
+                search: search("0000"),
+                template: template("node"),
+                ..AdminSandboxFilter::default()
+            },
+            &[2, 5],
+        ),
+        (
+            "search with a user",
+            AdminSandboxFilter {
+                search: search("0000"),
+                user_id: Some(first_user.user_id),
+                ..AdminSandboxFilter::default()
+            },
+            &[0, 3],
+        ),
+        (
+            "search with a node",
+            AdminSandboxFilter {
+                search: search("0000"),
+                node: Some(NodeAssignment::Node(node_one)),
+                ..AdminSandboxFilter::default()
+            },
+            &[0, 4],
+        ),
+        (
+            "search for unassigned sandboxes",
+            AdminSandboxFilter {
+                search: search("0000"),
+                node: Some(NodeAssignment::Unassigned),
+                ..AdminSandboxFilter::default()
+            },
+            &[2, 3],
+        ),
+        (
+            "search and a name prefix both apply",
+            AdminSandboxFilter {
+                search: search("sbx_10000000"),
+                prefix: prefix("alpha-t"),
+                ..AdminSandboxFilter::default()
+            },
+            &[1],
+        ),
+        (
+            "search with another filter",
+            AdminSandboxFilter {
+                search: search("0000"),
+                lifecycles: lifecycles(&["started", "paused"]),
+                ..AdminSandboxFilter::default()
+            },
+            &[0, 4],
+        ),
+        // Without its node filter the unassigned case lists rows 0, 1 and 3,
+        // and the on-a-node case rows 1 and 3, so the node filter decides each
+        // result. On a node `created_after` decides it too (rows 0 and 1
+        // without it), so a statement that binds it in another timestamp's
+        // place lists other rows.
         (
             "combined, unassigned",
             AdminSandboxFilter {
                 org_id: Some(first_org),
-                lifecycles: lifecycles(&["started", "deleted"]),
+                lifecycles: lifecycles(&["started", "paused", "deleted"]),
                 template: template("py"),
                 node: Some(NodeAssignment::Unassigned),
                 user_id: Some(first_user.user_id),
@@ -545,13 +727,14 @@ async fn each_filter_returns_exactly_its_rows() -> TestDbResult<()> {
             "combined, on a node",
             AdminSandboxFilter {
                 org_id: Some(first_org),
-                lifecycles: lifecycles(&["started", "deleted"]),
+                lifecycles: lifecycles(&["started", "paused", "deleted"]),
                 template: template("py"),
                 node: Some(NodeAssignment::Node(node_one)),
                 user_id: Some(first_user.user_id),
+                created_after: Some(at(0)),
                 ..AdminSandboxFilter::default()
             },
-            &[0],
+            &[1],
         ),
     ];
     for (case, filter, expected) in cases {
@@ -573,7 +756,9 @@ async fn each_filter_returns_exactly_its_rows() -> TestDbResult<()> {
 /// The node filters match the node the response reports: a sandbox with a
 /// current Direct route is on its route's node, whatever its row's
 /// `active_node_id` says, and any other sandbox is on its row's node. Paging
-/// keeps them, cursor and all.
+/// keeps them, cursor and all. An ID search runs its own pair of statements,
+/// which write the node filters out again, so each case runs once more with
+/// a search every seeded ID matches.
 #[tokio::test]
 async fn the_node_filters_match_the_node_the_response_reports() -> TestDbResult<()> {
     let db = pg_test_db().await?;
@@ -596,17 +781,17 @@ async fn the_node_filters_match_the_node_the_response_reports() -> TestDbResult<
             &db.pool,
             owner,
             SeedSandbox {
+                // Every ID ends in the digits the search below asks for.
+                id: Some(fixed_id(&format!(
+                    "{minutes:08x}-0000-7000-8000-00000000c0de"
+                ))),
                 active_node_id,
                 created_at: Some(at(minutes)),
+                managed_by: Some(substrate),
                 ..SeedSandbox::default()
             },
         )
         .await?;
-        sqlx::query(sql!("UPDATE sandboxes SET managed_by = $2 WHERE id = $1"))
-            .bind(sandbox_id)
-            .bind(substrate)
-            .execute(&db.pool)
-            .await?;
         if let Some(route_node) = route {
             seed_route(&db.pool, sandbox_id, route_node).await?;
         }
@@ -614,10 +799,14 @@ async fn the_node_filters_match_the_node_the_response_reports() -> TestDbResult<
     }
     let newest_first =
         |indexes: &[usize]| indexes.iter().rev().map(|i| ids[*i]).collect::<Vec<_>>();
-    let filter = |node| AdminSandboxFilter {
+    let org = |search: &Option<SandboxSearch>| AdminSandboxFilter {
         org_id: Some(owner.org_id),
-        node: Some(node),
+        search: search.clone(),
         ..AdminSandboxFilter::default()
+    };
+    let filter = |node, search: &Option<SandboxSearch>| AdminSandboxFilter {
+        node: Some(node),
+        ..org(search)
     };
     let cases = [
         (
@@ -641,109 +830,83 @@ async fn the_node_filters_match_the_node_the_response_reports() -> TestDbResult<
             newest_first(&[4, 5]),
         ),
     ];
-    let everything = page(
-        &db.pool,
-        &AdminSandboxFilter {
-            org_id: Some(owner.org_id),
-            ..AdminSandboxFilter::default()
-        },
-        None,
-        100,
-    )
-    .await?;
-    for (label, node, expected) in cases {
-        let listed = page(&db.pool, &filter(node), None, 100).await?;
-        assert_eq!(
-            listed
+    let search = SandboxSearch::new("c0de").expect("a search");
+    for search in [None, search] {
+        let searched = if search.is_some() {
+            ", with a search"
+        } else {
+            ""
+        };
+        let everything = page(&db.pool, &org(&search), None, 100).await?;
+        let everything_unpaged = unpaged(&db.pool, &org(&search)).await?;
+        for (label, node, expected) in cases.clone() {
+            let listed = page(&db.pool, &filter(node, &search), None, 100).await?;
+            assert_eq!(
+                listed
+                    .rows
+                    .iter()
+                    .map(|sandbox| sandbox.id)
+                    .collect::<Vec<_>>(),
+                expected,
+                "{label}{searched}"
+            );
+
+            // The independent oracle: the response's own `active_node_id`. Each
+            // statement's listed rows report what the filter asks for, and no
+            // other seeded row does.
+            let reports = |sandbox: &Sandbox| match node {
+                NodeAssignment::Node(node_id) => sandbox.active_node_id == Some(node_id),
+                NodeAssignment::Assigned => sandbox.active_node_id.is_some(),
+                NodeAssignment::Unassigned => sandbox.active_node_id.is_none(),
+            };
+            let unpaged_listed = unpaged(&db.pool, &filter(node, &search)).await?;
+            for (statement, listed, everything) in [
+                ("page", &listed, &everything),
+                ("unpaged list", &unpaged_listed, &everything_unpaged),
+            ] {
+                assert!(
+                    listed.rows.iter().all(reports),
+                    "{label}{searched}: every {statement} row's response reports it"
+                );
+                let reported = everything
+                    .rows
+                    .iter()
+                    .filter(|sandbox| reports(sandbox))
+                    .map(|sandbox| sandbox.id)
+                    .collect::<Vec<_>>();
+                assert_eq!(
+                    reported, expected,
+                    "{label}{searched}: the {statement} response reports it of no other row"
+                );
+            }
+
+            // One row a page, the cursor carrying the filter's position.
+            let mut walked = Vec::new();
+            let mut after = None;
+            loop {
+                let one = page(&db.pool, &filter(node, &search), after, 1).await?;
+                walked.extend(one.rows.iter().map(|sandbox| sandbox.id));
+                match (one.has_more, one.rows.last()) {
+                    (true, Some(last)) => after = Some(cursor_after(last)),
+                    _ => break,
+                }
+            }
+            assert_eq!(
+                walked, expected,
+                "{label}{searched}: walked a row at a time"
+            );
+
+            // The unpaged list runs its own statement with the same filters.
+            let unpaged = unpaged_listed
                 .rows
                 .iter()
-                .map(|sandbox| sandbox.id)
-                .collect::<Vec<_>>(),
-            expected,
-            "{label}"
-        );
-        if let NodeAssignment::Node(node_id) = node {
-            // The independent oracle: the response's own `active_node_id`.
-            let reported = everything
-                .rows
-                .iter()
-                .filter(|sandbox| sandbox.active_node_id == Some(node_id))
                 .map(|sandbox| sandbox.id)
                 .collect::<Vec<_>>();
-            assert_eq!(
-                reported, expected,
-                "{label}: the response reports that node"
-            );
+            assert_eq!(unpaged, expected, "{label}{searched}: unpaged list");
         }
-
-        // One row a page, the cursor carrying the filter's position.
-        let mut walked = Vec::new();
-        let mut after = None;
-        loop {
-            let one = page(&db.pool, &filter(node), after, 1).await?;
-            walked.extend(one.rows.iter().map(|sandbox| sandbox.id));
-            match (one.has_more, one.rows.last()) {
-                (true, Some(last)) => after = Some(cursor_after(last)),
-                _ => break,
-            }
-        }
-        assert_eq!(walked, expected, "{label}: walked a row at a time");
-
-        // The unpaged list runs its own statement with the same filters.
-        let unpaged = unpaged_ids(&db.pool, &filter(node)).await?;
-        assert_eq!(unpaged, expected, "{label}: unpaged list");
     }
-    // Never NULL, so negated it keeps the sandboxes on no node (4 and 5).
-    let off_route_node: Vec<SandboxId> = sqlx::query_scalar(sqlx::AssertSqlSafe(sql!(format!(
-        "SELECT s.id FROM sandboxes s WHERE s.org_id = $1 AND NOT {}
-         ORDER BY s.created_at DESC",
-        reported_on_node("s", "$2")
-    ))))
-    .bind(owner.org_id)
-    .bind(route_node)
-    .fetch_all(&db.pool)
-    .await?;
-    assert_eq!(off_route_node, newest_first(&[0, 3, 4, 5, 6]));
     db.pool.close().await;
     Ok(())
-}
-
-/// The filter takes every value `sandboxes.lifecycle` holds, as the stored
-/// vocabulary normalizes it, and nothing else.
-#[test]
-fn the_lifecycle_filter_takes_exactly_the_stored_lifecycles() {
-    for stored in pplx_space_placement::StoredSandboxLifecycle::all() {
-        let value = stored.as_str();
-        for spelling in [
-            value.to_string(),
-            format!(" {} ", value.to_ascii_uppercase()),
-        ] {
-            assert_eq!(
-                spelling
-                    .parse::<AdminStoredLifecycle>()
-                    .map(AdminStoredLifecycle::as_str),
-                Ok(value),
-                "{spelling:?}"
-            );
-            assert_eq!(
-                spelling.parse::<pplx_space_placement::StoredSandboxLifecycle>(),
-                Ok(*stored),
-                "{spelling:?}"
-            );
-        }
-    }
-    for unknown in ["", "delete", "cleanup-required", "live"] {
-        assert!(
-            unknown.parse::<AdminStoredLifecycle>().is_err(),
-            "{unknown:?}"
-        );
-        assert!(
-            unknown
-                .parse::<pplx_space_placement::StoredSandboxLifecycle>()
-                .is_err(),
-            "{unknown:?}"
-        );
-    }
 }
 
 #[test]
@@ -787,6 +950,177 @@ fn an_id_prefix_is_the_range_of_ids_it_starts() {
     for (prefix, expected) in cases {
         assert_eq!(id_prefix_range(prefix), expected, "{prefix:?}");
     }
+}
+
+/// A search is an ID's hex digits, trimmed: 4 to 32 of them after an
+/// optional `sbx_` in either case, with any dashes. Anything else, a name
+/// included, is refused.
+#[test]
+fn a_search_takes_only_an_ids_hex_digits() {
+    for blank in ["", "   "] {
+        assert_eq!(SandboxSearch::new(blank), Ok(None), "{blank:?}");
+    }
+    let longest = "f".repeat(32);
+    for accepted in [
+        "0a1b",
+        " 0a1b ",
+        "SBX_0a1b",
+        "sbx_0A-1B",
+        "0a1b2c3d",
+        &longest,
+    ] {
+        assert!(
+            matches!(SandboxSearch::new(accepted), Ok(Some(_))),
+            "{accepted:?}"
+        );
+    }
+    let too_long = "f".repeat(33);
+    for refused in [
+        // Three digits, one too few for an ID's end.
+        "0a1",
+        "sbx_0a1",
+        "beta",
+        "alpha-one",
+        "worker 0a1b",
+        "0a1g",
+        "sbx_",
+        "----",
+        "sbx-0a1b",
+        "\u{10FFFF}0a1b",
+        &too_long,
+    ] {
+        assert_eq!(
+            SandboxSearch::new(refused),
+            Err(NotAnIdSearch),
+            "{refused:?}"
+        );
+    }
+}
+
+#[test]
+fn an_id_search_is_the_ranges_its_hex_digits_start_and_end() {
+    let suffix = |low: &str, high: &str| (low.to_string(), high.to_string());
+    let prefix = |low: &str, high: &str| Some((fixed_id(low), fixed_id(high)));
+    let cases = [
+        (
+            "0a1b2c3d",
+            suffix("d3c2b1a0", "d3c2b1a1"),
+            prefix(
+                "0a1b2c3d-0000-0000-0000-000000000000",
+                "0a1b2c3d-ffff-ffff-ffff-ffffffffffff",
+            ),
+        ),
+        ("9ABC", suffix("cba9", "cba:"), None),
+        ("SBX_00-0f", suffix("f000", "f001"), None),
+        ("e2e-1", suffix("1e2e", "1e2f"), None),
+        ("0a1b2c3", suffix("3c2b1a0", "3c2b1a1"), None),
+        (
+            "SBX_0a1b-2c3d",
+            suffix("d3c2b1a0", "d3c2b1a1"),
+            prefix(
+                "0a1b2c3d-0000-0000-0000-000000000000",
+                "0a1b2c3d-ffff-ffff-ffff-ffffffffffff",
+            ),
+        ),
+        (
+            "0123abcd-ef01-2345-6789-abcdef012345",
+            suffix(
+                "543210fedcba9876543210fedcba3210",
+                "543210fedcba9876543210fedcba3211",
+            ),
+            prefix(
+                "0123abcd-ef01-2345-6789-abcdef012345",
+                "0123abcd-ef01-2345-6789-abcdef012345",
+            ),
+        ),
+    ];
+    for (text, expected_suffix, expected_prefix) in cases {
+        let search = SandboxSearch::new(text).expect("valid").expect("a search");
+        let (suffix_low, suffix_high) = search.ids.id_suffix();
+        assert_eq!(
+            (suffix_low.to_string(), suffix_high.to_string()),
+            expected_suffix,
+            "{text:?} suffix"
+        );
+        assert_eq!(search.ids.id_prefix(), expected_prefix, "{text:?} prefix");
+    }
+}
+
+/// A list walked a page at a time with the cursor returns its unpaged rows,
+/// once each and in order, with or without a search. At page sizes 1, 2 and
+/// 3 the rows that share a `created_at` fall on different pages, so a cursor
+/// that compared `created_at` alone would skip or repeat them.
+#[tokio::test]
+async fn a_list_walks_by_cursor_to_its_unpaged_rows() -> TestDbResult<()> {
+    let db = pg_test_db().await?;
+    let owner = seed_owner(&db.pool).await?;
+    let at = |minutes: i64| base_time() + Duration::minutes(minutes);
+    // The searched rows' IDs end in `c0ffee00`; the others' do not.
+    for (index, (minute, searched)) in [
+        (0, true),
+        (1, false),
+        (1, true),
+        (1, true),
+        (1, true),
+        (2, true),
+        (3, false),
+        (4, true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let tail = if searched {
+            "0000c0ffee00"
+        } else {
+            "000000000000"
+        };
+        seed_sandbox(
+            &db.pool,
+            owner,
+            SeedSandbox {
+                id: Some(fixed_id(&format!("{index:08x}-0000-7000-8000-{tail}"))),
+                created_at: Some(at(minute)),
+                ..SeedSandbox::default()
+            },
+        )
+        .await?;
+    }
+    let filters = [
+        (
+            "search",
+            AdminSandboxFilter {
+                search: SandboxSearch::new("c0ffee00").expect("valid"),
+                ..AdminSandboxFilter::default()
+            },
+        ),
+        (
+            "no search",
+            AdminSandboxFilter {
+                org_id: Some(owner.org_id),
+                ..AdminSandboxFilter::default()
+            },
+        ),
+    ];
+    for (label, filter) in filters {
+        let unpaged = unpaged_ids(&db.pool, &filter).await?;
+        let expected_rows = if label == "search" { 6 } else { 8 };
+        assert_eq!(unpaged.len(), expected_rows, "{label}");
+        for limit in [1, 2, 3] {
+            let mut walked = Vec::new();
+            let mut after = None;
+            loop {
+                let page = page(&db.pool, &filter, after, limit).await?;
+                walked.extend(page.rows.iter().map(|sandbox| sandbox.id));
+                if !page.has_more {
+                    break;
+                }
+                after = page.rows.last().map(cursor_after);
+            }
+            assert_eq!(walked, unpaged, "{label}, {limit} a page");
+        }
+    }
+    db.pool.close().await;
+    Ok(())
 }
 
 type Bucket = (
@@ -842,19 +1176,32 @@ async fn the_count_is_the_tally_of_the_full_list() -> TestDbResult<()> {
     let other = seed_owner(&db.pool).await?;
     let node_id = NodeId::new();
     insert_ready_worker_node(&db.pool, node_id).await?;
-    sqlx::query(sql!(
-        "INSERT INTO templates (id, name) VALUES ($1, 'inventoried')"
-    ))
-    .bind(Uuid::now_v7())
-    .execute(&db.pool)
+    templates::insert_if_absent(
+        &db.pool,
+        NewTemplate {
+            id: TemplateId::new(),
+            name: "inventoried",
+            description: None,
+            org_id: None,
+            visibility: TemplateVisibility::Generic,
+            network_policy: &NetworkPolicyV1::default(),
+            desired_state: TemplateDesiredState::Present,
+        },
+    )
+    .await?
+    .ok_or("the template name is free")?;
+    let published = pplx_space_node_template_inventory_store::upsert_published_templates(
+        &db.pool,
+        node_id,
+        &serde_json::json!([{
+            "template_name": "inventoried",
+            "content_hash": "sha256:inventoried",
+        }]),
+    )
     .await?;
-    sqlx::query(sql!(
-        "INSERT INTO node_template_inventory (node_id, template_name, content_hash)
-         VALUES ($1, 'inventoried', 'sha256:inventoried')"
-    ))
-    .bind(node_id)
-    .execute(&db.pool)
-    .await?;
+    if published.len() != 1 {
+        return Err("the inventory takes the template's build".into());
+    }
     let started = |spaced_version| SeedObservation {
         status: Some("started"),
         spaced_version,
@@ -900,12 +1247,7 @@ async fn the_count_is_the_tally_of_the_full_list() -> TestDbResult<()> {
         // `started`, so the console's tally counts it, and so must the count.
         (owner, Some("py"), "deleted", Some(started(Some("1.2.0")))),
         // The node's status wins over the stored lifecycle, as in the list.
-        (
-            owner,
-            Some("py"),
-            "cleanup_required",
-            Some(started(Some("1.2.0"))),
-        ),
+        (owner, Some("py"), "stopped", Some(started(Some("1.2.0")))),
         (
             owner,
             Some("py"),
@@ -950,6 +1292,32 @@ async fn the_count_is_the_tally_of_the_full_list() -> TestDbResult<()> {
         SeedObservation::default(),
     )
     .await?;
+    // A Kubernetes warm-pool slot: its node reports no pool membership, but a
+    // slot reserves its ID.
+    let k8s_slot = SandboxId::new();
+    seed_observation(
+        &db.pool,
+        k8s_slot,
+        node_id,
+        SeedObservation {
+            template: Some("k8s-pooled"),
+            ..started(Some("1.2.0"))
+        },
+    )
+    .await?;
+    insert_pool_slot_receipt(&db.pool, k8s_slot, "ready").await?;
+    // The receipt's slot belongs to the pool config the fixture made for it,
+    // the only one of its template.
+    let receipt_template = format!("pool-receipt-{}", k8s_slot.as_uuid().simple());
+    let k8s_pool = pplx_space_cluster_pool::WarmPoolStore::new(pplx_space_postgres_pool::Db::from(
+        db.pool.clone(),
+    ))
+    .list_configs_with_counts()
+    .await?
+    .into_iter()
+    .find(|config| config.template_name == receipt_template)
+    .ok_or("the receipt's pool config exists")?
+    .id;
 
     let controller = controller(&db.pool);
     for org_id in [None, Some(owner.org_id), Some(other.org_id)] {
@@ -958,20 +1326,45 @@ async fn the_count_is_the_tally_of_the_full_list() -> TestDbResult<()> {
             ..AdminSandboxFilter::default()
         };
         let listed = controller
-            .admin_sandbox_page(&db.pool, &filter, None, 1000, PageBudget::Unbounded)
+            .admin_sandbox_page(
+                &Db::from(db.pool.clone()),
+                &filter,
+                None,
+                1000,
+                PageBudget::Unbounded,
+            )
             .await?;
         let responses = controller
-            .list_responses(&db.pool, &listed.rows, filter.is_unfiltered())
+            .list_responses(
+                &Db::from(db.pool.clone()),
+                &listed.rows,
+                filter.is_unfiltered(),
+            )
             .await
             .map_err(|error| format!("{error:?}"))?;
         let counts = controller
-            .admin_spaced_version_counts(&db.pool, org_id)
+            .admin_spaced_version_counts(&Db::from(db.pool.clone()), org_id)
             .await
             .map_err(|error| format!("{error:?}"))?;
         assert_eq!(counted(&counts), tally(&responses), "org {org_id:?}");
+        if org_id.is_none() {
+            let slot = responses
+                .iter()
+                .find(|response| response.id == k8s_slot)
+                .ok_or("the unscoped list carries the Kubernetes pool slot")?;
+            assert_eq!(slot.resource_type, SandboxResourceType::PoolSlot);
+            assert_eq!(slot.pool_id, Some(k8s_pool));
+            let pooled = responses
+                .iter()
+                .filter(|response| response.resource_type == SandboxResourceType::PoolSlot)
+                .filter(|response| response.id != k8s_slot)
+                .collect::<Vec<_>>();
+            assert_eq!(pooled.len(), 1, "the Direct pool slot");
+            assert_eq!(pooled[0].pool_id, None, "a Direct pool has no ID");
+        }
     }
     let everywhere = controller
-        .admin_spaced_version_counts(&db.pool, None)
+        .admin_spaced_version_counts(&Db::from(db.pool.clone()), None)
         .await
         .map_err(|error| format!("{error:?}"))?;
     let has = |template: &str, resource_type| {
@@ -981,6 +1374,7 @@ async fn the_count_is_the_tally_of_the_full_list() -> TestDbResult<()> {
     };
     assert!(has("inventoried", SandboxResourceType::Sandbox));
     assert!(has("pooled", SandboxResourceType::PoolSlot));
+    assert!(has("k8s-pooled", SandboxResourceType::PoolSlot));
     assert!(
         everywhere
             .iter()

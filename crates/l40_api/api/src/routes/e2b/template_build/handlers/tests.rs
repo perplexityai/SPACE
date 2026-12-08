@@ -194,14 +194,16 @@ async fn template_build_store_errors_are_classified_and_never_echoed()
     };
 
     for sqlstate in ["55P03", "40001", "40P01"] {
-        let raw = pplx_space_db_test_fixtures::raise_sqlstate(&db.pool, sqlstate).await;
-        // The bare-sqlx wrapper borrows, so it goes first and the same raised
+        let raw = pplx_space_postgres_pool::DbError::from(
+            pplx_space_db_test_fixtures::raise_sqlstate(&db.pool, sqlstate).await,
+        );
+        // The bare-`DbError` wrapper borrows, so it goes first and the same raised
         // error then moves into the store variant — one round trip, not two.
         let via_sql = super::super::template_build_sql_error("record template build blob", &raw);
         assert_eq!(
             via_sql.status,
             StatusCode::SERVICE_UNAVAILABLE,
-            "{sqlstate} through the bare-sqlx wrapper"
+            "{sqlstate} through the bare-DbError wrapper"
         );
 
         let via_store = super::super::template_build_store_error(
@@ -221,7 +223,7 @@ async fn template_build_store_errors_are_classified_and_never_echoed()
     let rendered = raw.to_string();
     let failure = super::super::template_build_store_error(
         "record template build spec",
-        TemplateBuildJobsStoreError::Storage(raw),
+        TemplateBuildJobsStoreError::Storage(raw.into()),
     );
     assert_eq!(failure.status_for_test(), StatusCode::INTERNAL_SERVER_ERROR);
     let body = failure.to_string();

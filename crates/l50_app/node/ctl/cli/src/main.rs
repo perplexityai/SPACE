@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use anyhow::{Result, anyhow};
 use clap::{Parser, Subcommand};
 use comfy_table::{Cell, Table, presets::UTF8_FULL};
-use pplx_space_common_core::types::{SimpleDurationParseError, parse_simple_duration_secs};
+use pplx_space_durations::{SimpleDurationParseError, parse_simple_duration_secs};
 use pplx_space_node_api_client::proto::node_ctl_client::NodeCtlClient;
 use pplx_space_node_api_client::proto::{
     FacetControllerState, FacetDirection, FacetQueueItem, FacetRef, FacetSyncOverride,
@@ -26,7 +26,7 @@ struct Cli {
     #[arg(short = 'v', long = "version", action = clap::ArgAction::Version)]
     _version: (),
 
-    #[arg(long, default_value = pplx_space_common_core::host::linux::paths::NODE_CTL_SOCKET)]
+    #[arg(long, default_value = pplx_space_host_layout::paths::NODE_CTL_SOCKET)]
     socket: PathBuf,
 
     #[command(subcommand)]
@@ -308,15 +308,9 @@ async fn handle_facet_command(
 
 async fn connect(path: PathBuf) -> Result<NodeCtlClient<Channel>> {
     let socket_path = path.display().to_string();
-    let channel = tonic::transport::Endpoint::try_from("http://[::]:50051")
-        .expect("static endpoint URI is valid")
-        .connect_with_connector(tower::service_fn(move |_| {
-            let path = path.clone();
-            async move {
-                let stream = tokio::net::UnixStream::connect(path).await?;
-                Ok::<_, std::io::Error>(hyper_util::rt::TokioIo::new(stream))
-            }
-        }))
+    let endpoint = tonic::transport::Endpoint::try_from("http://[::]:50051")
+        .expect("static endpoint URI is valid");
+    let channel = pplx_space_common_grpc::connect_uds_endpoint(&path, endpoint)
         .await
         .map_err(|error| {
             if error_chain_has_io_kind(&error, std::io::ErrorKind::PermissionDenied) {

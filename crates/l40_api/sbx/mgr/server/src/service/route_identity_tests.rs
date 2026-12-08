@@ -11,21 +11,29 @@ use super::{
     SandboxManagerServiceOptions, SandboxState, SpacedRpc,
 };
 use crate::auto_lifecycle_delete_receipts::RouteIdentityProvenance;
+use crate::state::{CleanupState, SandboxStatus};
 use aws_lc_rs::rand::SystemRandom;
 use aws_lc_rs::signature::Ed25519KeyPair;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use pplx_space_common_core::types::{
-    AutoLifecycleConditionSet, AutoLifecycleConditionSetId, AutoLifecycleIdleAction,
-    AutoLifecyclePolicy, AutoLifecycleStage, CLUSTER_ID_ENV, ClusterId, ExecutionGeneration,
-    NodeId, NodeManagedBy, PodUid, RouteGeneration, SandboxActivationAttemptId, SandboxId,
-    SandboxOwner, SandboxRouteIdentity, SandboxRuntimeLabel, SpaceApiRouteIdentity,
+use pplx_space_accounts::{NodeId, SandboxOwner};
+use pplx_space_api_route::{
+    ed25519::SPACE_API_ROUTE_ED25519_VERIFICATION_BUNDLE_ENV,
+    ed25519::SPACE_API_ROUTE_ED25519_VERIFICATION_BUNDLE_PATH_ENV,
+    ed25519::SpaceApiRouteEd25519Claims, ed25519::SpaceApiRouteEd25519Issuer,
+    ed25519::SpaceApiRouteEd25519KeyId, ed25519::SpaceApiRouteEd25519Signer,
+    ed25519::insert_space_api_route_ed25519_token,
 };
-use pplx_space_common_svc::space_api_route_ed25519::{
-    SPACE_API_ROUTE_ED25519_VERIFICATION_BUNDLE_ENV,
-    SPACE_API_ROUTE_ED25519_VERIFICATION_BUNDLE_PATH_ENV, SpaceApiRouteEd25519Claims,
-    SpaceApiRouteEd25519Issuer, SpaceApiRouteEd25519KeyId, SpaceApiRouteEd25519Signer,
-    insert_space_api_route_ed25519_token,
+use pplx_space_auto_lifecycle::{
+    AutoLifecycleConditionSet, AutoLifecycleConditionSetId, AutoLifecycleIdleAction,
+    AutoLifecyclePolicy, AutoLifecycleStage,
+};
+use pplx_space_cluster_id::{CLUSTER_ID_ENV, ClusterId};
+use pplx_space_k8s_ids::PodUid;
+use pplx_space_node_model::NodeManagedBy;
+use pplx_space_sandbox_model::{
+    ExecutionGeneration, RouteGeneration, SandboxActivationAttemptId, SandboxId,
+    SandboxRouteIdentity, SandboxRuntimeLabel, SpaceApiRouteIdentity,
 };
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
@@ -114,7 +122,7 @@ fn insert_sandbox(
             guest_image: Default::default(),
             id: &sandbox_id.to_string(),
             uuid8: &SandboxRuntimeLabel::from_sandbox_id(sandbox_id),
-            state,
+            state: state.into(),
             template: "seed",
             template_hash: Some("hash"),
             user: &SandboxOwner::parse("user").unwrap(),
@@ -320,12 +328,12 @@ async fn identity_equal_adoption_does_not_overwrite_an_owned_execution() {
                     &conn,
                     crate::auto_lifecycle_delete_receipts::AutoLifecycleDeleteReceipt {
                         receipt_id:
-                            pplx_space_common_core::types::AutoLifecycleDeleteReceiptId::generate(),
+                            pplx_space_sandbox_model::AutoLifecycleDeleteReceiptId::generate(),
                         sandbox_id,
                         execution_generation: identity.execution_generation.unwrap(),
                         route_activation_id: identity.activation_attempt_id.unwrap(),
                         policy_fingerprint:
-                            pplx_space_common_svc::types::AutoLifecyclePolicyFingerprint::for_policy(
+                            pplx_space_auto_lifecycle_receipt::AutoLifecyclePolicyFingerprint::for_policy(
                                 &AutoLifecyclePolicy::disabled(),
                             ),
                     },
@@ -351,7 +359,7 @@ async fn identity_equal_adoption_does_not_overwrite_an_owned_execution() {
         );
         let row = service.lookup_sandbox(&id).unwrap();
         assert_eq!(row.space_api_route_identity, identity, "{owner:?}");
-        assert_eq!(row.state, expected_state, "{owner:?}");
+        assert_eq!(row.state, SandboxStatus::from(expected_state), "{owner:?}");
         service.shut_down().await;
     }
 }
@@ -557,9 +565,24 @@ async fn route_verification_bundle_refresh_installs_only_forward_updates() {
 /// execution differs from the one the request names. Callers forward the
 /// message (Direct implicit wake turns `FailedPrecondition` into an HTTP 409
 /// body), so it is pinned with the code.
-fn expected_resume_refusal(state: SandboxState) -> (Code, &'static str) {
+fn expected_resume_refusal(state: SandboxStatus) -> (Code, &'static str) {
     use SandboxState::*;
-    match state {
+    match state.cleanup() {
+        Some(CleanupState::Required) => {
+            return (
+                Code::FailedPrecondition,
+                "cannot resume: sandbox is stopping, cleanup required, not paused",
+            );
+        }
+        Some(CleanupState::Failed) => {
+            return (
+                Code::FailedPrecondition,
+                "cannot resume: sandbox is stopping, cleanup failed, not paused",
+            );
+        }
+        None => {}
+    }
+    match state.lifecycle() {
         Paused => (
             Code::FailedPrecondition,
             "resident execution changed before resume",
@@ -579,14 +602,6 @@ fn expected_resume_refusal(state: SandboxState) -> (Code, &'static str) {
         Suspended => (
             Code::FailedPrecondition,
             "cannot resume: sandbox is suspended, not paused",
-        ),
-        CleanupRequired => (
-            Code::FailedPrecondition,
-            "cannot resume: sandbox is cleanup_required, not paused",
-        ),
-        CleanupFailed => (
-            Code::FailedPrecondition,
-            "cannot resume: sandbox is cleanup_failed, not paused",
         ),
         Quarantined => (
             Code::FailedPrecondition,
@@ -659,7 +674,14 @@ async fn resident_resume_refusal_status_for_every_state() {
     assert_eq!(error.message(), format!("sandbox not found: {missing}"));
     service.shut_down().await;
 
-    for state in SandboxState::all() {
+    for state in SandboxState::all()
+        .into_iter()
+        .map(SandboxStatus::from)
+        .chain([
+            SandboxStatus::CLEANUP_REQUIRED,
+            SandboxStatus::CLEANUP_FAILED,
+        ])
+    {
         let conn = crate::db::test_conn();
         let sandbox_id = SandboxId::new();
         // A warm-pool member has no network identity, so the pre-wake policy
@@ -683,11 +705,11 @@ async fn resident_resume_refusal_status_for_every_state() {
             RouteIdentityProvenance::Unfenced,
         )
         .unwrap();
-        conn.execute(
-            "UPDATE sandboxes SET state = ?1 WHERE id = ?2",
-            crate::db::fixture::params![state.as_str(), sandbox_id.to_string()],
-        )
-        .unwrap();
+        crate::db::test_fixtures::state_write_fixtures::write_status(
+            &conn,
+            &sandbox_id.to_string(),
+            state,
+        );
         let service = RouteTestService::new(conn);
 
         let error = service

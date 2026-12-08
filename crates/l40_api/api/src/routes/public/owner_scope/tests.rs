@@ -4,10 +4,11 @@ use axum::{
     body::Body,
     http::{Method, StatusCode},
 };
-use pplx_space_common_core::sql;
-use pplx_space_common_core::types::OrgId;
+use pplx_space_accounts::OrgId;
 use pplx_space_db_test_fixtures::{SEED_ORG_ID, SEED_USER_ID, TestDb, TestDbResult, pg_test_db};
 use pplx_space_public_api::OperationId;
+use pplx_space_public_operation_store::operations;
+use pplx_space_sql_locator::sql;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use tower::ServiceExt;
@@ -38,7 +39,7 @@ async fn fixture() -> TestDbResult<Fixture> {
     let mut state = AppState::from_pool(db.pool.clone()).await?;
     // The sweeps below cover every mounted operation, hidden ones included.
     state.native_hidden_operations =
-        crate::routes::public::hidden_operations::HiddenOperationsGate::all_orgs();
+        crate::routes::hidden_operations::HiddenOperationsGate::all_orgs();
     state.federated_identity = crate::federated_identity::FederatedIdentityConfig {
         enabled: true,
         policy: crate::federated_identity::FederatedIdentityPolicy::parse(
@@ -133,23 +134,142 @@ async fn create(fixture: &Fixture, org: &str, subject: &str) -> TestDbResult<Val
     Ok(response)
 }
 
+/// Record the sandbox of the admitted create `response` as started, owned by
+/// the create's actor in its org: the create's insert, then its finalize on
+/// a Direct node.
 async fn seed_target(fixture: &Fixture, response: &Value) -> TestDbResult<PublicSandboxId> {
     let sandbox_id: PublicSandboxId = response["sandbox_id"].as_str().unwrap().parse()?;
     let operation_id: OperationId = response["operation_id"].as_str().unwrap().parse()?;
-    sqlx::query(sql!(
-        "INSERT INTO sandboxes (id, user_id, org_id, lifecycle, network_policy_override_json,
-             network_policy_generation)
-         SELECT $1, actor_user_id, org_id, 'started', $3, 1
-         FROM public_operations WHERE operation_id = $2"
-    ))
-    .bind(sandbox_id.as_uuid())
-    .bind(operation_id.as_uuid())
-    .bind(sqlx::types::Json(
-        pplx_space_net_common::NetworkPolicyV1::default(),
-    ))
-    .execute(&fixture.db.pool)
+    let pool = &fixture.db.pool;
+    let operation = operations::fetch_admin(pool, operation_id)
+        .await?
+        .ok_or("the create is recorded")?
+        .operation;
+    let id = pplx_space_sandbox_model::SandboxId::from(sandbox_id);
+    pplx_space_sandbox_store::insert_unplaced(
+        pool,
+        &pplx_space_sandbox_store::SandboxCreate {
+            id,
+            name: None,
+            user_id: operation.actor_user_id.ok_or("the create has an actor")?,
+            org_id: operation.org_id,
+            managed_by: "space",
+            template: "seed",
+            content_hash: "hash-seed",
+            vcpu: None,
+            memory_mib: None,
+            disk_mib: None,
+            disk_io_limits: pplx_space_execution_spec::DiskIoLimits::default(),
+            env: &std::collections::BTreeMap::new(),
+            metadata: &std::collections::BTreeMap::new(),
+            auto_lifecycle: &pplx_space_auto_lifecycle::AutoLifecyclePolicy::default(),
+            network_policy_override_json: Some(&serde_json::to_value(
+                pplx_space_net_common::NetworkPolicyV1::default(),
+            )?),
+            egress_profiles: &[],
+            activating_client_id: None,
+        },
+        false,
+        None,
+        0,
+    )
     .await?;
+    let node = pplx_space_accounts::NodeId::new();
+    pplx_space_node_registration_store::direct::registry::register_node(
+        pool,
+        node,
+        &pplx_space_node_registration_store::direct::registry::RegistryNodeWrite {
+            address: Some("127.0.0.1"),
+            role: pplx_space_node_model::NodeRole::Worker,
+            managed_by: pplx_space_node_model::NodeManagedBy::Space,
+            state: Some("registered"),
+            stamp_heartbeat: false,
+        },
+    )
+    .await?;
+    if !pplx_space_sandbox_store::create::finalize_created(
+        pool,
+        id,
+        "started",
+        "on_node",
+        Some(node),
+        true,
+        None,
+    )
+    .await?
+    {
+        return Err("the create's finalize was refused".into());
+    }
     Ok(sandbox_id)
+}
+
+/// A native API key in `org_id` with no creator, as a key outlives the user
+/// who made it (`api_keys.created_by` is `ON DELETE SET NULL`).
+async fn creatorless_api_key(
+    pool: &sqlx::PgPool,
+    org_id: OrgId,
+    name: &str,
+    key: &str,
+) -> TestDbResult<()> {
+    use pplx_space_accounts_store::{ApiSurface, CreateApiKey, NewUser, UserRole, api_keys, users};
+    let creator = pplx_space_accounts::UserId::new();
+    users::create_user(
+        pool,
+        NewUser {
+            id: creator,
+            email: format!("{name}-{creator}@space.invalid"),
+            password_hash: "unused".to_string(),
+            display_name: "Key Creator".to_string(),
+            org_id,
+            role: UserRole::Member,
+        },
+    )
+    .await?;
+    api_keys::create_api_key(
+        pool,
+        CreateApiKey {
+            id: pplx_space_accounts::ApiKeyId::from_uuid(Uuid::now_v7()),
+            org_id,
+            name,
+            key_hash: &crate::auth::hash_token(key),
+            created_by: creator,
+            allowed_surfaces: &[ApiSurface::Native],
+        },
+    )
+    .await?;
+    users::delete_user(pool, creator)
+        .await?
+        .then_some(())
+        .ok_or("the key's creator is deleted")?;
+    Ok(())
+}
+
+/// The org `sandbox_id` is recorded in.
+async fn sandbox_org(fixture: &Fixture, sandbox_id: PublicSandboxId) -> TestDbResult<OrgId> {
+    Ok(
+        pplx_space_sandbox_store::get(&fixture.db.pool, sandbox_id.into())
+            .await?
+            .ok_or("the sandbox is recorded")?
+            .org_id,
+    )
+}
+
+/// The owner grant stored for `sandbox_id`, as the credential provider's
+/// lookup reads it: that lookup prefers the sandbox's own live grant.
+async fn owner_grant(fixture: &Fixture, sandbox_id: PublicSandboxId) -> TestDbResult<Vec<u8>> {
+    let grant = pplx_space_federated_grant_store::live_federated_grant_prefer_sandbox(
+        &fixture.db.pool,
+        sandbox_org(fixture, sandbox_id).await?,
+        pplx_space_federated_identity::DEFAULT_FEDERATED_GRANT_AUDIENCE,
+        pplx_space_federated_identity::FEDERATED_OWNER_GRANT_PURPOSE,
+        sandbox_id.into(),
+    )
+    .await?
+    .ok_or("the org has a live grant")?;
+    if grant.sandbox_id != sandbox_id.into() {
+        return Err(format!("sandbox {sandbox_id} has no live grant of its own").into());
+    }
+    Ok(grant.grant_blob)
 }
 
 #[tokio::test]
@@ -164,25 +284,28 @@ async fn native_admission_records_effective_owner_and_scopes_replay_and_polling(
     assert_ne!(first["operation_id"], second["operation_id"]);
     assert_ne!(first["operation_id"], third["operation_id"]);
     let operation_id: OperationId = first["operation_id"].as_str().unwrap().parse()?;
-    let (org_id, actor_id, subject, payload): (OrgId, Uuid, String, sqlx::types::Json<Value>) =
-        sqlx::query_as(sql!(
-            "SELECT op.org_id, op.actor_user_id, u.upstream_subject_id, op.payload_json
-             FROM public_operations op JOIN users u ON u.id = op.actor_user_id
-             WHERE op.operation_id = $1"
-        ))
-        .bind(operation_id.as_uuid())
-        .fetch_one(&fixture.db.pool)
-        .await?;
+    let operation = operations::fetch_admin(&fixture.db.pool, operation_id)
+        .await?
+        .ok_or("the create is recorded")?
+        .operation;
+    let (org_id, actor_id) = (
+        operation.org_id,
+        operation.actor_user_id.ok_or("the create has an actor")?,
+    );
+    // The user the policy's issuer maps the asserted owner to.
+    let subject_user = pplx_space_accounts_store::organizations::federated_organization_user(
+        &fixture.db.pool,
+        "test-issuer",
+        ORG,
+        "101",
+    )
+    .await?
+    .ok_or("subject 101 of the asserted org is a user")?
+    .user;
     assert_ne!(org_id, OrgId::from_uuid(SEED_ORG_ID));
-    assert_ne!(actor_id, SEED_USER_ID);
-    assert_eq!(subject, "101");
-    let stored: crate::public_sandbox_operations::CreateSandboxOperationPayload =
-        serde_json::from_value(payload.0)?;
-    let (owner, grant) = stored.federated_create.as_ref().unwrap().restore()?;
-    assert_eq!(owner.org_id.as_str(), ORG);
-    assert_eq!(owner.subject_id.as_str(), "101");
-    assert_eq!(grant.as_bytes(), GRANT.as_bytes());
-    assert!(!format!("{stored:?}").contains(GRANT));
+    assert_ne!(actor_id.as_uuid(), SEED_USER_ID);
+    assert_eq!(subject_user.id, actor_id);
+    // The owner polls the create while it is still queued.
     for suffix in ["", "/events"] {
         let path = format!("/v1/operations/{operation_id}{suffix}");
         let (status, _) = send(
@@ -203,6 +326,27 @@ async fn native_admission_records_effective_owner_and_scopes_replay_and_polling(
             assert_eq!(status, StatusCode::NOT_FOUND);
         }
     }
+    // Then the dispatcher's claim reads the payload the create runs from.
+    let claim = PublicOperationStore::new(fixture.db.pool.clone())
+        .claim_operations(crate::public_operations::ClaimPublicOperations {
+            limits: crate::public_operations::ClaimLimits::any(3),
+            claim_stale_after: std::time::Duration::from_secs(60),
+            claimable_kinds: &[pplx_space_public_api::OperationKind::CreateSandbox],
+        })
+        .await?;
+    let payload = claim
+        .operations
+        .into_iter()
+        .find(|claimed| claimed.id == operation_id)
+        .ok_or("the create is due for a claim")?
+        .payload;
+    let stored: crate::public_sandbox_operations::CreateSandboxOperationPayload =
+        serde_json::from_value(payload)?;
+    let (owner, grant) = stored.federated_create.as_ref().unwrap().restore()?;
+    assert_eq!(owner.org_id.as_str(), ORG);
+    assert_eq!(owner.subject_id.as_str(), "101");
+    assert_eq!(grant.as_bytes(), GRANT.as_bytes());
+    assert!(!format!("{stored:?}").contains(GRANT));
     Ok(())
 }
 
@@ -252,9 +396,10 @@ async fn deleted_sandbox_replay_is_authorized_by_its_retained_operation(
         })
         .await?;
     assert_eq!(claim.operations[0].id, operation_id);
-    sqlx::query(sql!("DELETE FROM sandboxes WHERE id = $1"))
-        .bind(sandbox_id.as_uuid())
-        .execute(&fixture.db.pool)
+    // The row goes while the delete is claimed. `delete_failed_create` is the
+    // store's plain row delete (`DELETE FROM sandboxes WHERE id = $1`, no
+    // lifecycle guard); no create failed here.
+    pplx_space_sandbox_store::create::delete_failed_create(&fixture.db.pool, sandbox_id.into())
         .await?;
     assert!(
         store
@@ -317,7 +462,7 @@ async fn deleted_sandbox_replay_is_authorized_by_its_retained_operation(
             Method::DELETE,
             format!(
                 "/v1/sandboxes/{}",
-                PublicSandboxId::from(pplx_space_common_core::types::SandboxId::new())
+                PublicSandboxId::from(pplx_space_sandbox_model::SandboxId::new())
             ),
             owner.clone(),
         ),
@@ -340,9 +485,19 @@ async fn native_create_requires_grant_before_enqueue() -> TestDbResult<()> {
     )
     .await?;
     assert_eq!(status, StatusCode::FORBIDDEN);
-    let count: i64 = sqlx::query_scalar(sql!("SELECT COUNT(*) FROM public_operations"))
-        .fetch_one(&fixture.db.pool)
-        .await?;
+    let count = operations::list_admin(
+        &fixture.db.pool,
+        operations::AdminOperationFilter {
+            org_id: None,
+            state: None,
+            kind: None,
+            target_type: None,
+            target_ids: None,
+            limit: i64::MAX,
+        },
+    )
+    .await?
+    .len();
     assert_eq!(count, 0);
     Ok(())
 }
@@ -418,12 +573,7 @@ async fn native_resources_and_capability_minting_deny_other_subjects() -> TestDb
         .await?;
         assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     }
-    let stored_grant: Vec<u8> = sqlx::query_scalar(sql!(
-        "SELECT grant_blob FROM sandbox_federated_service_grants WHERE sandbox_id = $1"
-    ))
-    .bind(sandbox.as_uuid())
-    .fetch_one(&fixture.db.pool)
-    .await?;
+    let stored_grant = owner_grant(&fixture, sandbox).await?;
     assert_eq!(stored_grant, GRANT.as_bytes());
     // A wrong subject cannot overwrite/refresh the victim grant.
     let mut spoof = grant_headers(owner_headers(ORG, "102"));
@@ -437,12 +587,7 @@ async fn native_resources_and_capability_minting_deny_other_subjects() -> TestDb
     )
     .await?;
     assert_eq!(status, StatusCode::NOT_FOUND);
-    let unchanged: Vec<u8> = sqlx::query_scalar(sql!(
-        "SELECT grant_blob FROM sandbox_federated_service_grants WHERE sandbox_id = $1"
-    ))
-    .bind(sandbox.as_uuid())
-    .fetch_one(&fixture.db.pool)
-    .await?;
+    let unchanged = owner_grant(&fixture, sandbox).await?;
     assert_eq!(unchanged, stored_grant);
     Ok(())
 }
@@ -549,16 +694,27 @@ async fn native_command_capabilities_are_subject_scoped_through_get_and_revoke()
         .await?;
         assert_eq!(status, StatusCode::OK, "{body}");
     }
-    let (actor, sandbox_owner, revoked): (Uuid, Uuid, bool) = sqlx::query_as(sql!(
-        "SELECT ds.actor_user_id, s.user_id, ds.revocation_status = 'revoked'
-         FROM data_plane_sessions ds JOIN sandboxes s ON s.id = ds.sandbox_id
-         WHERE session_id = $1"
-    ))
-    .bind(session_id)
-    .fetch_one(&fixture.db.pool)
-    .await?;
-    assert_eq!(actor, sandbox_owner);
-    assert!(revoked);
+    // No production session read returns the actor.
+    let actor =
+        pplx_space_data_plane_session_store::test_support::stored_sessions(&fixture.db.pool)
+            .await?
+            .into_iter()
+            .find(|row| row.session_id == session_id)
+            .ok_or("the session is recorded")?
+            .actor_user_id;
+    let sandbox_owner = pplx_space_sandbox_store::get(&fixture.db.pool, sandbox.into())
+        .await?
+        .ok_or("the sandbox is recorded")?
+        .user_id;
+    let revocation = pplx_space_data_plane_session_store::live_session_revocation(
+        &fixture.db.pool,
+        session_id,
+        None,
+    )
+    .await?
+    .ok_or("the session is recorded")?;
+    assert_eq!(actor, Some(sandbox_owner));
+    assert!(revocation.revocation_status == "revoked");
     Ok(())
 }
 
@@ -569,15 +725,12 @@ async fn a_local_credential_in_a_materialized_org_cannot_access_federated_resour
     let created = create(&fixture, ORG, "101").await?;
     let sandbox = seed_target(&fixture, &created).await?;
     const LOCAL_KEY: &str = "local-key-in-federated-org";
-    sqlx::query(sql!(
-        "INSERT INTO api_keys (id, org_id, name, key_hash, allowed_surfaces)
-         SELECT $1, org_id, 'local-scope-regression', $2, ARRAY['native']
-         FROM sandboxes WHERE id = $3"
-    ))
-    .bind(Uuid::now_v7())
-    .bind(crate::auth::hash_token(LOCAL_KEY))
-    .bind(sandbox.as_uuid())
-    .execute(&fixture.db.pool)
+    creatorless_api_key(
+        &fixture.db.pool,
+        sandbox_org(&fixture, sandbox).await?,
+        "local-scope-regression",
+        LOCAL_KEY,
+    )
     .await?;
     let mut local = HeaderMap::new();
     local.insert("authorization", format!("Bearer {LOCAL_KEY}").parse()?);
@@ -683,20 +836,19 @@ async fn queued_native_create_grant_renewal_is_monotone_and_terminal_payload_is_
             })
             .await?
     );
-    let stored: sqlx::types::Json<Value> = sqlx::query_scalar(sql!(
-        "SELECT payload_json FROM public_operations WHERE operation_id = $1"
-    ))
-    .bind(operation_id.as_uuid())
-    .fetch_one(&fixture.db.pool)
-    .await?;
+    let stored = pplx_space_public_operation_store::test_support::stored_payload(
+        &fixture.db.pool,
+        operation_id,
+    )
+    .await?
+    .ok_or("the completed create is gone")?;
     assert!(
         stored
-            .0
             .pointer("/federated_create/service_grant_base64")
             .is_none()
     );
     assert_eq!(
-        stored.0.pointer("/federated_create/subject_id"),
+        stored.pointer("/federated_create/subject_id"),
         Some(&json!("101"))
     );
     Ok(())
@@ -760,7 +912,7 @@ async fn statements_during(
 fn sandbox_row_loads(statements: &[String]) -> usize {
     statements
         .iter()
-        .filter(|locator| locator.starts_with("pplx_space_api::controllers::sandbox::responses:"))
+        .filter(|locator| locator.starts_with("pplx_space_sandbox_store::direct::sandbox_listing:"))
         .count()
 }
 
@@ -789,11 +941,13 @@ async fn sandbox_scoped_requests_load_owner_and_row_once() -> TestDbResult<()> {
     // session, operation with its event, idempotency record, and commit.
     assert_eq!(statements.len(), 10, "{statements:#?}");
     assert_eq!(sandbox_row_loads(&statements), 1, "{statements:#?}");
-    // An already-materialized owner resolves in one read.
+    // An already-materialized owner resolves in one read: the request's only
+    // statement from the accounts store's `organizations` module, where
+    // materializing the owner would add its upsert.
     assert_eq!(
         statements
             .iter()
-            .filter(|locator| locator.starts_with("pplx_space_api::federated_identity::store:"))
+            .filter(|locator| locator.starts_with("pplx_space_accounts_store::organizations:"))
             .count(),
         1,
         "{statements:#?}"
@@ -1069,15 +1223,12 @@ async fn a_sandbox_outside_the_callers_scope_is_answered_as_an_unknown_one() -> 
     // A local credential in the federated sandbox's org, which is not the
     // local sandbox's org.
     const OTHER_ORG_KEY: &str = "local-key-in-another-org";
-    sqlx::query(sql!(
-        "INSERT INTO api_keys (id, org_id, name, key_hash, allowed_surfaces)
-         SELECT $1, org_id, 'other-org-scope-test', $2, ARRAY['native']
-         FROM sandboxes WHERE id = $3"
-    ))
-    .bind(Uuid::now_v7())
-    .bind(crate::auth::hash_token(OTHER_ORG_KEY))
-    .bind(federated_sandbox.as_uuid())
-    .execute(&fixture.db.pool)
+    creatorless_api_key(
+        &fixture.db.pool,
+        sandbox_org(&fixture, federated_sandbox).await?,
+        "other-org-scope-test",
+        OTHER_ORG_KEY,
+    )
     .await?;
     let mut other_org = HeaderMap::new();
     other_org.insert("authorization", format!("Bearer {OTHER_ORG_KEY}").parse()?);
@@ -1151,13 +1302,11 @@ async fn operation_outcome(
     operation_id: &Value,
 ) -> TestDbResult<(String, Option<Value>)> {
     let operation_id: OperationId = operation_id.as_str().unwrap().parse()?;
-    let (state, error): (String, Option<sqlx::types::Json<Value>>) = sqlx::query_as(sql!(
-        "SELECT state, terminal_error_json FROM public_operations WHERE operation_id = $1"
-    ))
-    .bind(operation_id.as_uuid())
-    .fetch_one(pool)
-    .await?;
-    Ok((state, error.map(|error| error.0)))
+    let operation = operations::fetch_admin(pool, operation_id)
+        .await?
+        .ok_or("the operation is recorded")?
+        .operation;
+    Ok((operation.state, operation.terminal_error_json))
 }
 
 /// A delete that arrives before its sandbox's create has recorded the
@@ -1248,10 +1397,18 @@ async fn a_delete_before_its_sandboxs_row_exists_cancels_the_create(
     .await?;
     let (state, _) = operation_outcome(pool, &deleted["operation_id"]).await?;
     assert_eq!(state, "succeeded");
-    let rows: i64 = sqlx::query_scalar(sql!("SELECT COUNT(*) FROM sandboxes"))
-        .fetch_one(pool)
-        .await?;
-    assert_eq!(rows, 0);
+    // `sandboxes.managed_by` holds one of these two (its CHECK), so no
+    // newest id under either means no row at all.
+    let mut newest = Vec::new();
+    for substrate in [
+        pplx_space_node_model::NodeManagedBy::Space,
+        pplx_space_node_model::NodeManagedBy::Kubernetes,
+    ] {
+        newest.extend(
+            pplx_space_sandbox_store::sandbox_id_bounds::newest_managed_by(pool, substrate).await?,
+        );
+    }
+    assert_eq!(newest.len(), 0);
 
     let (status, replay) = send(
         &fixture.app,
@@ -1512,7 +1669,7 @@ async fn a_same_key_retry_racing_an_early_delete_replays_it() -> TestDbResult<()
     use crate::routes::public::sandboxes::{
         lifecycle_method, lifecycle_path_template, lifecycle_request_fingerprint,
     };
-    use pplx_space_common_core::types::IdempotencyKey;
+    use pplx_space_guest_process::IdempotencyKey;
     use pplx_space_public_api::{OperationKind, OperationTargetType, SandboxLifecycleAction};
 
     let fixture = fixture().await?;
@@ -1527,18 +1684,18 @@ async fn a_same_key_retry_racing_an_early_delete_replays_it() -> TestDbResult<()
     .await?;
     assert_eq!(status, StatusCode::ACCEPTED, "{created}");
     let sandbox_id: PublicSandboxId = created["sandbox_id"].as_str().unwrap().parse()?;
-    let actor: Option<Uuid> = sqlx::query_scalar(sql!(
-        "SELECT actor_user_id FROM public_operations WHERE operation_id = $1"
-    ))
-    .bind(
+    let actor: Option<Uuid> = operations::fetch_admin(
+        pool,
         created["operation_id"]
             .as_str()
             .unwrap()
-            .parse::<OperationId>()?
-            .as_uuid(),
+            .parse::<OperationId>()?,
     )
-    .fetch_one(pool)
-    .await?;
+    .await?
+    .ok_or("the create is recorded")?
+    .operation
+    .actor_user_id
+    .map(|actor| actor.as_uuid());
 
     // The first delete, admitted in a transaction that holds the operations
     // locked until the retry waits on them. Outside the pool, which the retry
@@ -1586,6 +1743,7 @@ async fn a_same_key_retry_racing_an_early_delete_replays_it() -> TestDbResult<()
                 action,
                 rollback: None,
                 wake_activity: None,
+                delete_if_idle: None,
             }
             .into_json(),
             idempotency: Some(idempotency),

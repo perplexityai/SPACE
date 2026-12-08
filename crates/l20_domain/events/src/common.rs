@@ -1,4 +1,5 @@
-use pplx_space_common_core::types::{ClusterId, SandboxId, process_cluster_id};
+use pplx_space_cluster_id::{ClusterId, process_cluster_id};
+use pplx_space_sandbox_model::SandboxId;
 
 use crate::details::{SandboxEventDetails, detail_bool, detail_str};
 use crate::event_type::SandboxEventType;
@@ -42,6 +43,8 @@ macro_rules! sandbox_event {
             trigger = detail_str(&$details.trigger),
             from_state = detail_str(&$details.from_state),
             to_state = detail_str(&$details.to_state),
+            from_cleanup_state = detail_str(&$details.from_cleanup_state),
+            to_cleanup_state = detail_str(&$details.to_cleanup_state),
             target_state = detail_str(&$details.target_state),
             lifecycle_state = detail_str(&$details.lifecycle_state),
             placement = detail_str(&$details.placement),

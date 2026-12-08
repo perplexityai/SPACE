@@ -1,7 +1,8 @@
 use super::*;
 use crate::proto::{cluster_api_client::ClusterApiClient, cluster_api_server::ClusterApiServer};
-use pplx_space_common_core::types::SubstrateKind;
-use pplx_space_common_svc::auth::{self, build::BuildAuthLayer};
+use pplx_space_node_model::SubstrateKind;
+use pplx_space_rpc_auth as auth;
+use pplx_space_rpc_auth::build::BuildAuthLayer;
 use tokio_stream::wrappers::TcpListenerStream;
 use tokio_util::sync::CancellationToken;
 
@@ -53,34 +54,42 @@ async fn run(grant: Grant, expected: Code) -> TestResult {
     let builder = Uuid::now_v7();
     let other_builder = Uuid::now_v7();
     for (id, address) in [(builder, "127.0.0.1"), (other_builder, "192.0.2.40")] {
-        sqlx::query(sql!(
-            "INSERT INTO nodes (id, address, role, managed_by, state)
-             VALUES ($1, $2::INET, 'builder', $3, 'ready')"
-        ))
-        .bind(id)
-        .bind(address)
-        .bind(SubstrateKind::Space)
-        .execute(&db.pool)
+        pplx_space_node_registration_store::direct::registry::register_node(
+            &db.pool,
+            NodeId::from_uuid(id),
+            &pplx_space_node_registration_store::direct::registry::RegistryNodeWrite {
+                address: Some(address),
+                role: pplx_space_node_model::NodeRole::Builder,
+                managed_by: SubstrateKind::Space,
+                state: Some("ready"),
+                stamp_heartbeat: false,
+            },
+        )
         .await?;
     }
+    // Recorded at dispatch, then pinned to the builder the build started on.
     let grant_id = Uuid::now_v7();
-    sqlx::query(sql!(
-        "INSERT INTO template_tenant_publication_grants (id, template_name, org_id, builder_node_id)
-         VALUES ($1, $2, $3, $4)"
-    ))
-    .bind(grant_id)
-    .bind(if matches!(grant, Grant::WrongTarget) {
-        "other-output"
-    } else {
-        "direct-output"
-    })
-    .bind(owner)
-    .bind(if matches!(grant, Grant::WrongBuilder) {
-        other_builder
-    } else {
-        builder
-    })
-    .execute(&db.pool)
+    let grant_ref = pplx_space_accounts::TenantPublicationGrantId::from_uuid(grant_id);
+    pplx_space_template_store::publication_grants::insert_tenant(
+        &db.pool,
+        grant_ref,
+        &pplx_space_template_model::TemplateName::parse(if matches!(grant, Grant::WrongTarget) {
+            "other-output"
+        } else {
+            "direct-output"
+        })?,
+        OrgId::from_uuid(owner),
+    )
+    .await?;
+    pplx_space_template_store::publication_grants::pin_tenant_to_builder(
+        &db.pool,
+        grant_ref,
+        NodeId::from_uuid(if matches!(grant, Grant::WrongBuilder) {
+            other_builder
+        } else {
+            builder
+        }),
+    )
     .await?;
     let outer = auth::NodeApiAuthLayer::from_config(auth::NodeApiAuthConfig::from_env(
         auth::NodeRole::Cluster,
@@ -140,14 +149,31 @@ async fn run(grant: Grant, expected: Code) -> TestResult {
         published.map_or_else(|status| status.code(), |_| Code::Ok),
         expected
     );
-    let (templates, releases, grants): (i64, i64, i64) = sqlx::query_as(sql!(
-        "SELECT (SELECT count(*) FROM templates WHERE name = 'direct-output'),
-                (SELECT count(*) FROM template_releases WHERE template_name = 'direct-output'),
-                (SELECT count(*) FROM template_tenant_publication_grants WHERE id = $1)"
-    ))
-    .bind(grant_id)
-    .fetch_one(&db.pool)
-    .await?;
+    let output = pplx_space_template_model::TemplateName::parse("direct-output")?;
+    // `name` is the key, so one row at most.
+    let templates = i64::from(
+        pplx_space_template_store::templates::owner(&db.pool, &output)
+            .await?
+            .is_some(),
+    );
+    // A release's template row must exist (a foreign key), and a publication
+    // creates it present and owned by `owner`, so this lists every release
+    // of it.
+    let releases = pplx_space_template_release_store::lookup::releases_unowned_or_owned_by(
+        &db.pool,
+        &[OrgId::from_uuid(owner)],
+    )
+    .await?
+    .into_iter()
+    .filter(|release| release.template_name == output.as_str())
+    .count();
+    let releases = i64::try_from(releases)?;
+    let grants = pplx_space_template_store::test_support::tenant_publication_grants(&db.pool)
+        .await?
+        .iter()
+        .filter(|row| row.id == grant_id)
+        .count();
+    let grants = i64::try_from(grants)?;
     if matches!(grant, Grant::Valid) {
         assert_eq!((templates, releases, grants), (1, 1, 0));
         let replay = client

@@ -1,11 +1,12 @@
 use std::fmt;
 use std::str::FromStr;
 
-use pplx_space_common_core::types::{
-    AutoLifecycleDeleteReceiptId, ExecutionGeneration, NodeManagedBy, SandboxActivationAttemptId,
-    SandboxId, SpaceApiRouteIdentity,
+use pplx_space_auto_lifecycle_receipt::AutoLifecyclePolicyFingerprint;
+use pplx_space_node_model::NodeManagedBy;
+use pplx_space_sandbox_model::{
+    AutoLifecycleDeleteReceiptId, ExecutionGeneration, SandboxActivationAttemptId, SandboxId,
+    SpaceApiRouteIdentity,
 };
-use pplx_space_common_svc::types::AutoLifecyclePolicyFingerprint;
 
 #[cfg(test)]
 mod tests;
@@ -121,10 +122,8 @@ impl AutoLifecycleDeleteBlockReason {
         }
     }
 
-    pub const fn metric_reason(
-        self,
-    ) -> pplx_space_metrics::sandbox::worker::AutoLifecycleDeleteAdmissionReason {
-        use pplx_space_metrics::sandbox::worker::AutoLifecycleDeleteAdmissionReason as Reason;
+    pub const fn metric_reason(self) -> crate::metrics::AutoLifecycleDeleteAdmissionReason {
+        use crate::metrics::AutoLifecycleDeleteAdmissionReason as Reason;
         match self {
             Self::NodeRoleUnavailable => Reason::NodeRoleUnavailable,
             Self::NodeRoleNotWorker => Reason::NodeRoleNotWorker,
@@ -243,7 +242,7 @@ impl RouteEvidence {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct AutoLifecycleDeleteExpectation {
     pub policy_fingerprint: AutoLifecyclePolicyFingerprint,
-    pub authority: pplx_space_common_core::types::PolicyAuthority,
+    pub authority: pplx_space_policy_authority::PolicyAuthority,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -295,10 +294,8 @@ impl AutoLifecycleDeleteOrdinaryReason {
         }
     }
 
-    pub const fn metric_reason(
-        self,
-    ) -> pplx_space_metrics::sandbox::worker::AutoLifecycleDeleteAdmissionReason {
-        use pplx_space_metrics::sandbox::worker::AutoLifecycleDeleteAdmissionReason as Reason;
+    pub const fn metric_reason(self) -> crate::metrics::AutoLifecycleDeleteAdmissionReason {
+        use crate::metrics::AutoLifecycleDeleteAdmissionReason as Reason;
         match self {
             Self::LocalAuthority => Reason::LocalAuthority,
             Self::DirectUnsupported => Reason::DirectUnsupported,

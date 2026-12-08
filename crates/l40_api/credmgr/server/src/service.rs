@@ -1,6 +1,6 @@
 //! CredentialManager gRPC service implementation.
 
-use pplx_space_common_core::types::UserId;
+use pplx_space_accounts::UserId;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -12,14 +12,15 @@ use aws_sdk_sts::error::{ConnectorError, ProvideErrorMetadata, SdkError};
 use aws_sdk_sts::operation::assume_role::AssumeRoleError;
 use aws_sdk_sts::operation::assume_role_with_web_identity::AssumeRoleWithWebIdentityError;
 use aws_smithy_types::retry::ErrorKind;
-use pplx_space_common_svc::core::host::linux::identities::{user_names, users};
-use pplx_space_common_svc::core::host::linux::paths;
-use pplx_space_common_svc::core::types::{
-    KekProvider, MasterKeyIdentifier, OrgId, SandboxId, volume_wrap_aad,
-};
-use pplx_space_common_svc::sql::contention;
-use pplx_space_common_svc::{
-    PeerProcessCheckMode, UdsPeerAccount, UdsPeerAuthorizer, UdsPeerPrincipal, capability,
+use pplx_space_accounts::OrgId;
+use pplx_space_byok_model::{KekProvider, MasterKeyIdentifier, volume_wrap_aad};
+use pplx_space_host_layout::paths;
+use pplx_space_host_layout::{identities::user_names, identities::users};
+use pplx_space_postgres_pool::{Db, DbError};
+use pplx_space_sandbox_model::SandboxId;
+use pplx_space_uds_peer_auth::{
+    ContentAddressedInstalls, PeerProcessCheckMode, UdsPeerAccount, UdsPeerAuthorizer,
+    UdsPeerPrincipal, capability,
 };
 use tonic::{Request, Response, Status};
 
@@ -152,7 +153,7 @@ pub struct CredentialManagerService {
     /// node-local instances refuse those RPCs with FAILED_PRECONDITION.
     kek_store: Option<Arc<dyn KekStore>>,
     /// Shared authority pool used for TCP caller node-registration checks.
-    pub(crate) database_pool: Option<sqlx::PgPool>,
+    pub(crate) database_pool: Option<Db>,
     /// Sandbox-owner reads for volume encryption.
     /// Present only on instances with database access.
     credential_store: Option<Arc<dyn CredentialStore>>,
@@ -195,7 +196,8 @@ impl CredentialManagerService {
         //    socket — e.g., if `space-sbxmgr` were ever made to spawn
         //    a helper, or if a developer runs an ad-hoc tool as
         //    `space-sbxmgr`. The allowlists cover both `/opt/space/bin`
-        //    (Helm) and `/space/bin` (systemd) install layouts.
+        //    (Helm) and `/space/bin` (systemd) install layouts, and the
+        //    systemd layout's content-addressed `/space/apps` builds.
         // 2. **Forbidden capabilities** (`forbid_capabilities`): the
         //    peer must NOT hold `CAP_SYS_PTRACE`. sandbox-manager and
         //    template-manager have no legitimate need for ptrace, and
@@ -218,17 +220,30 @@ impl CredentialManagerService {
                 UdsPeerAuthorizer::new(
                     "space-credential-manager",
                     [
-                        UdsPeerAccount::with_linux_user(users::SPACE_SBXMGR)
-                            .require_binary(paths::SPACE_SBXMGR_UID_BINARIES)
-                            .forbid_capabilities(capability::CAP_SYS_PTRACE),
-                        UdsPeerAccount::with_linux_user(users::SPACE_VOLMGR)
-                            .require_binary(paths::SPACE_VOLMGR_SVC_BINARIES)
-                            .forbid_capabilities(capability::CAP_SYS_PTRACE),
-                        UdsPeerAccount::with_linux_user(users::SPACE_TMPLMGR)
-                            .require_binary(paths::SPACE_TMPLMGR_SVC_BINARIES)
-                            .forbid_capabilities(capability::CAP_SYS_PTRACE),
+                        UdsPeerAccount::with_fallback_uid(
+                            users::SPACE_SBXMGR.name,
+                            users::SPACE_SBXMGR.uid,
+                        )
+                        .require_binary(paths::SPACE_SBXMGR_UID_BINARIES)
+                        .forbid_capabilities(capability::CAP_SYS_PTRACE),
+                        UdsPeerAccount::with_fallback_uid(
+                            users::SPACE_VOLMGR.name,
+                            users::SPACE_VOLMGR.uid,
+                        )
+                        .require_binary(paths::SPACE_VOLMGR_SVC_BINARIES)
+                        .forbid_capabilities(capability::CAP_SYS_PTRACE),
+                        UdsPeerAccount::with_fallback_uid(
+                            users::SPACE_TMPLMGR.name,
+                            users::SPACE_TMPLMGR.uid,
+                        )
+                        .require_binary(paths::SPACE_TMPLMGR_SVC_BINARIES)
+                        .forbid_capabilities(capability::CAP_SYS_PTRACE),
                     ],
                 )
+                .with_content_addressed_installs(ContentAddressedInstalls {
+                    bin_dir: paths::SPACE_SYSTEMD_BIN_DIR,
+                    apps_dir: paths::SPACE_SYSTEMD_APPS_DIR,
+                })
                 .with_process_check_mode(peer_process_check_mode),
             ),
             storage_vend_role: None,
@@ -814,7 +829,7 @@ impl CredentialManager for CredentialManagerService {
         // failure class and the latency of an issuance that polls for seconds.
         let started = Instant::now();
         let issued = self.issue_intermediate(request.into_inner()).await;
-        pplx_space_metrics::credmgr::intermediate_ca_issue(
+        crate::metrics::intermediate_ca_issue(
             intermediate_result_tag(&issued),
             started.elapsed().as_secs_f64() * 1000.0,
         );
@@ -827,7 +842,7 @@ impl CredentialManager for CredentialManagerService {
 }
 
 impl CredentialManagerService {
-    /// Everything [`intermediate_ca_issue`](pplx_space_metrics::credmgr::intermediate_ca_issue)
+    /// Everything [`intermediate_ca_issue`](crate::metrics::intermediate_ca_issue)
     /// meters: the backend precondition, request validation, and the issuance
     /// itself. Separated from the handler so a refused request is counted like
     /// any other failed issuance instead of returning before the metric.
@@ -1056,8 +1071,8 @@ fn dek_array(mut plaintext_dek: Vec<u8>) -> Result<zeroize::Zeroizing<[u8; 32]>,
 ///
 /// `warn`, not `error`: a bounded lock wait is the expected outcome of enabling
 /// the bound, and the callers below skip their own `error!` when this answers.
-fn contention_status(what: &'static str, error: &sqlx::Error) -> Option<Status> {
-    if !contention::is_lock_contention(error) {
+fn contention_status(what: &'static str, error: &DbError) -> Option<Status> {
+    if !error.is_lock_contention() {
         return None;
     }
     tracing::warn!(what, error = %error, "credmgr statement lost a lock race; retryable");
@@ -1085,8 +1100,9 @@ fn kek_store_error_to_status(e: KekStoreError) -> Status {
 }
 
 fn volume_wrap_store_error_to_status(e: crate::volume_wrap_store::VolumeWrapStoreError) -> Status {
-    let crate::volume_wrap_store::VolumeWrapStoreError::Query(error) = &e;
-    if let Some(contended) = contention_status("sandbox volume wrap lookup", error) {
+    if let crate::volume_wrap_store::VolumeWrapStoreError::Query(error) = &e
+        && let Some(contended) = contention_status("sandbox volume wrap lookup", error)
+    {
         return contended;
     }
     tracing::error!(error = %e, "sandbox volume wrap lookup failed");

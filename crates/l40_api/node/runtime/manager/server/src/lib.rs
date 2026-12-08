@@ -7,9 +7,10 @@
 
 mod convert;
 mod installs;
-mod protection;
+use pplx_space_path_protection as protection;
 mod run;
 mod service;
+pub mod service_name;
 
 #[cfg(feature = "github")]
 pub use installs::GitHubReleaseSourceError;

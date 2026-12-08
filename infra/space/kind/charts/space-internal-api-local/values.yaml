@@ -34,6 +34,12 @@ clusterApiAuth:
     - space-template-publish
   tenantPublishers:
     - space-builder-build-manager
+  # SPACE_CLUSTER_API_AUTH_FIREWALL_RULES_FETCH_SERVICE_ACCOUNTS and
+  # ..._REPORT_...: the accounts that may call FetchFirewallRules and
+  # ReportFirewallRules, each its own setting. Empty, which renders no env var,
+  # so no caller may.
+  firewallRulesFetchServiceAccounts: []
+  firewallRulesReportServiceAccounts: []
 
 # Two replicas behind the ClusterIP Service, as deployments run several. The
 # binary keeps no state a later call has to find on the same replica and runs
@@ -103,7 +109,7 @@ postgres:
   # chart's space-db-migrate Job (bootstrap-roles) with the same value.
   managedUserPassword: space-dev-user
   # POSTGRES_POOL_MAX_CONNECTIONS for the general space_user pool
-  # (crates/libs/common/svc/src/sql/mod.rs); the template-visibility sideline
+  # (crates/l30_storage/postgres/pool/src/lib.rs); the template-visibility sideline
   # pool keeps its own fixed cap. Somewhat above the binary's default of 25,
   # as deployed. The space-postgres chart's max_connections holds it.
   poolMaxConnections: 30
@@ -175,6 +181,13 @@ runtimeDesiredState:
   # SPACE_INTERNAL_API_RUNTIME_PROVISIONING_PERCENT: whole percentage, "0" to
   # "100", of nodes admitted by a stable hash of their node ID.
   provisioningPercent: ""
+
+# SPACE_FIREWALL_RULES_ENROLLMENT_ENABLED: "true" lets every live worker's
+# node-ctl fetch and report firewall rules. Empty, which renders no env var and
+# enrolls no worker. Must equal space-api-local's
+# firewallRules.enrollmentEnabled. Quote it, as for visibilityCache above.
+firewallRules:
+  enrollmentEnabled: ""
 
 # Ingress activation must use the same substrate and pod configuration as the API.
 k8s:

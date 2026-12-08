@@ -47,9 +47,10 @@
 //! caller's work happens with the lease held; an explicit
 //! [`RestoreLease::release`] / [`DeleteLease::commit`] resolves the
 //! transition; `Drop` rolls back best-effort if neither was called
-//! (e.g. on a panic or early `?` return), except that a delete whose bytes
-//! have already left `local_path` stays `deleting` for startup recovery to
-//! finish ([`DeleteLease::mark_path_vacated`]). Process death (SIGKILL,
+//! (e.g. on a panic, an early `?` return or a failed restore), except
+//! that a delete whose bytes have already left `local_path` stays
+//! `deleting` for startup recovery to finish
+//! ([`DeleteLease::mark_path_vacated`]). Process death (SIGKILL,
 //! OOM, reboot) skips `Drop` entirely —
 //! [`LocalArtifacts::recover_stuck_states`] runs at startup to
 //! resolve rows stranded in a non-`Ready` state.
@@ -63,12 +64,12 @@
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use pplx_space_common_core::types::{ArtifactKind, LocalArtifactId, SnapshotName};
+use pplx_space_snapshot_model::{ArtifactKind, LocalArtifactId, SnapshotName};
 
 use crate::db::LocalArtifactRow;
 use crate::db::local_artifact_leases as leases;
 pub(crate) use crate::db::local_artifact_leases::NamedArtifactPublication;
-pub use crate::db::local_artifact_leases::{ArtifactState, ParseArtifactStateError, PendingBackup};
+pub(crate) use crate::db::local_artifact_leases::{ArtifactState, PendingBackup};
 
 /// Reason a checkout (restore or delete) failed.
 #[derive(Debug, thiserror::Error)]
@@ -389,7 +390,7 @@ impl LocalArtifacts {
     pub fn publish_stopped(
         &self,
         sandbox_id: &str,
-        expected_execution: Option<pplx_space_common_core::types::SandboxActivationAttemptId>,
+        expected_execution: Option<pplx_space_sandbox_model::SandboxActivationAttemptId>,
         local_artifact_id: LocalArtifactId,
         local_path: &str,
     ) -> crate::db::Result<()> {
@@ -945,9 +946,10 @@ impl RestoreLease {
     /// part of the release semantics: a successful restore (or any
     /// other operation that held the lease) means the artifact has
     /// just been used, so the reaper's idle clock should reset from
-    /// this point. Prefer this over relying on `Drop` so failures
-    /// surface as `Result` instead of being swallowed, and so the
-    /// idle-clock reset actually happens.
+    /// this point. Prefer this over relying on `Drop` after a successful
+    /// operation, so failures surface as `Result` instead of being
+    /// swallowed, and so the idle-clock reset actually happens. A restore
+    /// that fails drops the lease instead, so it does not touch.
     pub fn release(mut self) -> crate::db::Result<()> {
         let result = self.release_with_touch();
         self.released = true;
@@ -961,10 +963,10 @@ impl RestoreLease {
     }
 
     /// Drop-path rollback. Restores `state = 'ready'` without
-    /// bumping `last_touched_at` — Drop is the abort path (e.g. an
-    /// early `?` or panic before `release()`), and the caller may
-    /// not have actually read the artifact's bytes. The reaper's
-    /// idle clock should reflect that.
+    /// bumping `last_touched_at` — Drop is the abort path (an early
+    /// `?` or panic before `release()`, or a restore that returned an
+    /// error), and the caller may not have actually read the
+    /// artifact's bytes. The reaper's idle clock should reflect that.
     fn release_without_touch(&self) -> crate::db::Result<()> {
         let conn = lock_db(&self.db)?;
         leases::release_restoring_artifact(&conn, &self.id.to_string())?;

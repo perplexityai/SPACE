@@ -1,0 +1,18 @@
+[
+  {
+    "reservation": "pending"
+  },
+  {
+    "reservation": "pending",
+    "known": {
+      "job_id": "job-1"
+    }
+  },
+  {
+    "reservation": "completed",
+    "response": {
+      "accepted": true,
+      "id": "build-1"
+    }
+  }
+]

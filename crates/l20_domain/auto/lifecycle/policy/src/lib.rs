@@ -3,12 +3,9 @@
 //! [`AutoLifecyclePolicy`] says which activity wakes a sandbox and which
 //! idle actions (pause, suspend, stop, delete) fire after how long, per
 //! condition set. The crate also holds the stage-chain shorthand
-//! (`pause@5m,delete@1d`), the per-sandbox runtime state that tracks activity
-//! and fired stages, and the public status derived from it.
-//!
-//! It is its own crate so that code can name these types without depending on
-//! `pplx-space-common-core`. `pplx-space-common-core` re-exports it from
-//! `types::auto_lifecycle`.
+//! (`pause@5m,delete@1d`), [`format_policy`], the one-line text form of a
+//! policy that the CLIs print, the per-sandbox runtime state that tracks
+//! activity and fired stages, and the public status derived from it.
 
 use std::{collections::BTreeMap, fmt, str::FromStr};
 
@@ -18,6 +15,10 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use pplx_space_durations::{SimpleDuration, format_simple_duration, parse_simple_duration_secs};
+
+mod format;
+
+pub use format::format_policy;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
@@ -578,6 +579,29 @@ impl AutoLifecyclePolicy {
     pub fn requires_memory_lifecycle(&self) -> bool {
         self.contains_action(AutoLifecycleIdleAction::Pause)
             || self.contains_action(AutoLifecycleIdleAction::Suspend)
+    }
+
+    /// Delay in seconds of the earliest access-idle `Delete` stage that follows
+    /// an access-idle `Suspend` stage: how long a suspended sandbox stays
+    /// suspended before this policy deletes it.
+    ///
+    /// A policy that deletes without suspending first times out a running
+    /// sandbox; it says nothing about one that was suspended explicitly, so it
+    /// has no such delay.
+    pub fn delete_stage_delay_secs(&self) -> Option<u64> {
+        let stage_at = |action, after: u64| {
+            self.stages
+                .iter()
+                .filter(|stage| {
+                    stage.condition_set == AutoLifecycleConditionSetId::AccessIdle
+                        && stage.action == action
+                        && stage.at > after
+                })
+                .map(|stage| stage.at)
+                .min()
+        };
+        let suspend_at = stage_at(AutoLifecycleIdleAction::Suspend, 0)?;
+        stage_at(AutoLifecycleIdleAction::Delete, suspend_at)
     }
 
     pub fn normalized(mut self) -> Self {

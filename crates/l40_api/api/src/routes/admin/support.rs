@@ -7,7 +7,7 @@ use axum::{
     http::{HeaderMap, StatusCode, header},
     response::IntoResponse,
 };
-use pplx_space_common_svc::sql::contention;
+use pplx_space_postgres_pool::{Db, DbError};
 use time::OffsetDateTime;
 
 use crate::models::User;
@@ -33,6 +33,22 @@ pub(super) fn api_error(
     message: impl Into<String>,
 ) -> (StatusCode, Json<serde_json::Value>) {
     (status, Json(serde_json::json!({"error": message.into()})))
+}
+
+/// A refusal from a parse helper, in the admin error shape [`api_error`]
+/// builds.
+pub(super) type ApiError = (StatusCode, Json<serde_json::Value>);
+
+/// An execution environment reference from a request, or a 400 naming it.
+pub(super) fn parse_environment_ref(
+    value: &str,
+) -> Result<pplx_space_execution_spec::EnvironmentReference, ApiError> {
+    value.parse().map_err(|err| {
+        api_error(
+            StatusCode::BAD_REQUEST,
+            format!("invalid environment reference {value:?}: {err}"),
+        )
+    })
 }
 
 /// An admin handler's response when a `SandboxController` call it delegates to
@@ -128,7 +144,7 @@ impl ContentionScope {
 /// answer.
 ///
 /// Every SQLSTATE in the contention set is retryable — that is what
-/// `sql::contention` means by the word — so all three get a retryable status
+/// `pplx_space_postgres_pool::contention` means by the word — so all three get a retryable status
 /// here regardless of scope. `scope` chooses only *which* retryable status.
 ///
 /// `40001`/`40P01` on a [`ContentionScope::Writing`] statement is the AB-BA
@@ -149,14 +165,17 @@ impl ContentionScope {
 /// including a plain read on a `GET` handler that blocked behind DDL or behind
 /// the drained-node terminator's cascade, so it never carries the 409's
 /// meaning.
+///
+/// `err` is any [`crate::controllers::DbErrorLike`]: a store's `DbError`, or
+/// a [`crate::routes::AuthLookupFailure`] from a session user lookup.
 pub(in crate::routes) fn contention_disposition(
     scope: ContentionScope,
-    err: &sqlx::Error,
+    err: &impl crate::controllers::DbErrorLike,
 ) -> Option<(StatusCode, &'static str)> {
-    if !contention::is_lock_contention(err) {
+    if !err.is_lock_contention() {
         return None;
     }
-    if scope.races_a_caller_write() && !contention::is_lock_not_available(err) {
+    if scope.races_a_caller_write() && !err.is_lock_not_available() {
         tracing::warn!(error = %err, "admin query aborted by serialization/deadlock; retryable");
         return Some((
             StatusCode::CONFLICT,
@@ -175,8 +194,10 @@ pub(in crate::routes) fn contention_disposition(
 /// Every admin surface that opens or replays a public operation reaches its
 /// database error through this enum, so the "which variants can carry a
 /// SQLSTATE" judgment lives here rather than being re-made in each module that
-/// touches the store. The non-`Sql` variants are decode failures on rows this
-/// service wrote; no retry re-reads them into something valid.
+/// touches the store. The non-`Sql` variants carry no SQLSTATE: decode
+/// failures on rows this service wrote, which no retry re-reads into
+/// something valid, and `InlineCommitUnanswered`, which only an inline
+/// execution's commit wait returns.
 ///
 /// [`PublicOperationStore`]: crate::public_operations::PublicOperationStore
 pub(in crate::routes) fn store_contention_disposition(
@@ -186,7 +207,7 @@ pub(in crate::routes) fn store_contention_disposition(
     use crate::public_operations::PublicOperationStoreError as StoreError;
 
     // Exhaustive for the same reason `races_a_caller_write` is: a future
-    // variant that wraps a `sqlx::Error` must be a compile error here rather
+    // variant that wraps a database error must be a compile error here rather
     // than joining the unclassified set silently.
     match error {
         StoreError::Sql(error) => contention_disposition(scope, error),
@@ -194,7 +215,8 @@ pub(in crate::routes) fn store_contention_disposition(
         | StoreError::InvalidStoredResult(_)
         | StoreError::InvalidStoredForkResult
         | StoreError::InvalidStoredForkPayload(_)
-        | StoreError::InvalidStoredFingerprint(_) => None,
+        | StoreError::InvalidStoredFingerprint(_)
+        | StoreError::InlineCommitUnanswered => None,
     }
 }
 
@@ -217,7 +239,7 @@ pub(in crate::routes) fn store_contention_disposition(
 /// callers, which is its own audit. Until then, a claim that the `/admin`
 /// surface never blames a read for a write holds for the handlers that call
 /// [`contention_disposition`] directly, not for `db_error`'s.
-pub(super) fn db_error(err: sqlx::Error) -> (StatusCode, Json<serde_json::Value>) {
+pub(super) fn db_error(err: DbError) -> (StatusCode, Json<serde_json::Value>) {
     if let Some((status, message)) = contention_disposition(ContentionScope::Writing, &err) {
         return api_error(status, message);
     }
@@ -228,12 +250,17 @@ pub(super) fn db_error(err: sqlx::Error) -> (StatusCode, Json<serde_json::Value>
 /// The response for a database failure on a statement that wrote nothing,
 /// with a lost lock race classified as [`ContentionScope::ReadOnly`]: unlike
 /// [`db_error`], it never blames a read for a write the caller didn't make.
-pub(super) fn read_db_error(err: sqlx::Error) -> axum::response::Response {
+pub(super) fn read_db_error(err: DbError) -> axum::response::Response {
+    read_db_failure(err).into_response()
+}
+
+/// [`read_db_error`]'s answer, before it becomes a response.
+pub(super) fn read_db_failure(err: DbError) -> ApiError {
     if let Some((status, message)) = contention_disposition(ContentionScope::ReadOnly, &err) {
-        return api_error(status, message).into_response();
+        return api_error(status, message);
     }
     tracing::warn!(error = %err, "admin read failed");
-    api_error(StatusCode::INTERNAL_SERVER_ERROR, "Internal server error").into_response()
+    api_error(StatusCode::INTERNAL_SERVER_ERROR, "Internal server error")
 }
 
 /// Required-JSON-body parser for admin writes. Bodies are never optional
@@ -261,6 +288,9 @@ pub(super) fn parse_json_body<T: serde::de::DeserializeOwned>(
 /// The generation an `If-Match` header asks a write to apply at: `None` when
 /// the header is absent, which makes the write unconditional. The error is a
 /// 400 message, so each caller answers it in its own error shape.
+///
+/// Digits, bare or in one balanced pair of quotes, as the admin OpenAPI
+/// pattern says: a truncated `"0` is refused rather than read as 0.
 pub(super) fn parse_if_match_generation(headers: &HeaderMap) -> Result<Option<u64>, &'static str> {
     let Some(value) = headers.get(header::IF_MATCH) else {
         return Ok(None);
@@ -268,9 +298,16 @@ pub(super) fn parse_if_match_generation(headers: &HeaderMap) -> Result<Option<u6
     let raw = value
         .to_str()
         .map_err(|_| "Invalid If-Match header")?
-        .trim()
-        .trim_matches('"');
-    raw.parse::<u64>()
+        .trim();
+    let digits = raw
+        .strip_prefix('"')
+        .and_then(|quoted| quoted.strip_suffix('"'))
+        .unwrap_or(raw);
+    if !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err("If-Match must be a generation number");
+    }
+    digits
+        .parse::<u64>()
         .map(Some)
         .map_err(|_| "If-Match must be a generation number")
 }
@@ -304,10 +341,10 @@ pub(super) fn format_optional_time(value: Option<OffsetDateTime>) -> Option<Stri
 /// the shared warn formats `Display`, which is the primary message alone — so
 /// a contention warn names no table. The route is on the span either way.
 pub(super) async fn require_managing_org_admin(
-    pool: &sqlx::PgPool,
+    db: &Db,
     actor: &User,
 ) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
-    match is_managing_org_admin(pool, actor).await {
+    match is_managing_org_admin(db, actor).await {
         Ok(true) => Ok(()),
         Ok(false) => Err(api_error(StatusCode::FORBIDDEN, "Insufficient permissions")),
         // The rationale for this arm. Two of the three remaining private
@@ -315,9 +352,9 @@ pub(super) async fn require_managing_org_admin(
         // `templates::require_template_admin` and
         // `debug::sandbox::require_managing_org_admin`, each kept because its
         // module returns a different error type. The third,
-        // `identity::require_managing_org_admin`, has no contention arm at all
-        // and still answers 500 for every SQLSTATE; classifying it belongs
-        // with the rest of that module's typed error enum.
+        // `identity::require_managing_org_admin`, needs no arm of its own: its
+        // `?` goes through `IdentityAdminError`'s `From<DbError>`, which
+        // applies the same `ReadOnly` disposition.
         //
         // A database error here is the authz preflight's, not the handler's.
         // Contention has to be classified at this gate too, or the handler's
@@ -346,3 +383,6 @@ pub(super) async fn require_managing_org_admin(
         },
     }
 }
+
+#[cfg(test)]
+mod tests;

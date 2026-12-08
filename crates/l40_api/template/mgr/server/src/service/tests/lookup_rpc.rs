@@ -1,5 +1,5 @@
 use super::*;
-use pplx_space_common_svc::template_lookup::TemplateLookupScope;
+use pplx_space_template_mgr_client::lookup_scope::TemplateLookupScope;
 use pplx_space_template_mgr_client::proto::{
     GetTemplateRequest, TemplateRef, template_manager_client::TemplateManagerClient,
     template_manager_server::TemplateManagerServer,
@@ -20,7 +20,7 @@ impl Drop for LookupServer {
 #[case::local(Some(TemplateLookupScope::LocalExecution))]
 #[case::forwarded(Some(TemplateLookupScope::Node("127.0.0.2".parse().unwrap())))]
 #[case::sandbox(Some(TemplateLookupScope::Sandbox {
-    id: pplx_space_common_core::types::SandboxId::new(), caller_node: None
+    id: pplx_space_sandbox_model::SandboxId::new(), caller_node: None
 }))]
 #[tokio::test]
 async fn cached_lookup_preserves_offline_behavior_during_rollout(
@@ -60,6 +60,7 @@ async fn cached_lookup_preserves_offline_behavior_during_rollout(
             name: "base".into(),
             content_hash: Some(hash_a.clone()),
             tag: None,
+            environment: None,
         }),
         ..Default::default()
     });
@@ -165,6 +166,7 @@ async fn cold_lookup_preserves_scope_at_catalog(
             name: TEMPLATE.into(),
             content_hash: by_hash.then(|| format!("sha256:{}", "a".repeat(64))),
             tag: None,
+            environment: None,
         }),
         vcpu: Some(1),
         memory_mib: Some(512),

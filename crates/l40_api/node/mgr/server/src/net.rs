@@ -1,34 +1,18 @@
 use crate::host_command::Command;
-use pplx_space_common_core::types::LinuxNetworkSlot;
+use pplx_space_linux_ids::LinuxNetworkSlot;
 use std::io;
 use std::process::{ExitStatus, Output};
 use std::sync::OnceLock;
 
 pub use native::NAMESPACE_ICMP_RATEMASK;
+pub(crate) use pplx_space_netns::is_namespace_missing_io_error;
+use pplx_space_netns::is_transient_io_error;
+pub use pplx_space_netns::{
+    DefaultIfaceError, NetnsEnterError, NetworkErrorPersistence, NetworkOpError, NetworkProbeError,
+};
 
 pub const DEFAULT_MAX_SLOTS: u32 = 300;
-pub const SANDBOX_UID_RANGE_START: u32 =
-    pplx_space_common_core::host::linux::gateway::SANDBOX_UID_BASE;
-
-#[derive(Debug, Clone, thiserror::Error)]
-pub enum NetworkProbeError {
-    #[error("failed to query link {name}: {detail}")]
-    LinkQuery { name: String, detail: String },
-    #[error("failed to dump routes: {detail}")]
-    RouteDump { detail: String },
-    #[error("failed to inspect root default route: {detail}")]
-    RootDefaultRoute { detail: String },
-    #[error("failed to read sysctl {key}: {detail}")]
-    Sysctl { key: String, detail: String },
-    #[error("failed to inspect nft rules: {detail}")]
-    Nft { detail: String },
-    #[error("failed to inspect network namespace {ns}: {detail}")]
-    Namespace { ns: String, detail: String },
-    /// The namespace's /run/netns entry was gone, or no longer named a
-    /// namespace, when the probe entered it.
-    #[error("failed to inspect network namespace {ns}: {detail}")]
-    NamespaceMissing { ns: String, detail: String },
-}
+pub const SANDBOX_UID_RANGE_START: u32 = pplx_space_host_layout::gateway::SANDBOX_UID_BASE;
 
 #[derive(Debug, thiserror::Error)]
 pub enum NetworkTeardownError {
@@ -67,159 +51,6 @@ fn try_namespace_exists(ns: &str) -> Result<bool, NetworkProbeError> {
             ns: ns.to_owned(),
             detail: error.to_string(),
         })
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NetworkErrorPersistence {
-    Transient,
-    Permanent,
-}
-
-#[derive(Debug, Clone, thiserror::Error)]
-#[error("{detail}")]
-pub struct NetworkOpError {
-    detail: String,
-    persistence: NetworkErrorPersistence,
-}
-
-impl NetworkOpError {
-    pub fn transient(detail: impl Into<String>) -> Self {
-        Self {
-            detail: detail.into(),
-            persistence: NetworkErrorPersistence::Transient,
-        }
-    }
-
-    pub fn permanent(detail: impl Into<String>) -> Self {
-        Self {
-            detail: detail.into(),
-            persistence: NetworkErrorPersistence::Permanent,
-        }
-    }
-
-    pub fn is_transient(&self) -> bool {
-        self.persistence == NetworkErrorPersistence::Transient
-    }
-
-    pub fn detail(&self) -> &str {
-        &self.detail
-    }
-
-    pub fn from_io_error(error: io::Error) -> Self {
-        if is_transient_io_error(&error) {
-            Self::transient(error.to_string())
-        } else {
-            Self::permanent(error.to_string())
-        }
-    }
-}
-
-impl From<String> for NetworkOpError {
-    fn from(detail: String) -> Self {
-        Self::transient(detail)
-    }
-}
-
-/// Failure to enter a network namespace before running an operation inside
-/// it. Kept typed (instead of a formatted string) so callers can distinguish
-/// "the namespace's /run/netns entry no longer exists" — which is terminal
-/// until something recreates the namespace — from transient entry failures.
-#[derive(Debug, thiserror::Error)]
-pub enum NetnsEnterError {
-    #[error("failed to open current network namespace: {source}")]
-    OpenCurrent {
-        #[source]
-        source: io::Error,
-    },
-    #[error("failed to open network namespace {path}: {source}")]
-    OpenTarget {
-        path: String,
-        #[source]
-        source: io::Error,
-    },
-    /// The /run/netns entry exists but no longer names a namespace.
-    #[error("network namespace {path} is unmounted")]
-    TargetUnmounted { path: String },
-    #[error("{detail}")]
-    SetNs { detail: String },
-    #[error("network namespace thread panicked for {ns}")]
-    ThreadPanicked { ns: String },
-}
-
-impl NetnsEnterError {
-    /// The target's /run/netns entry no longer exists or no longer names a
-    /// namespace. Every other entry failure, including a namespace that
-    /// exists but cannot be entered, is not.
-    pub fn is_target_missing(&self) -> bool {
-        match self {
-            Self::OpenTarget { source, .. } => source.kind() == io::ErrorKind::NotFound,
-            Self::TargetUnmounted { .. } => true,
-            Self::OpenCurrent { .. } | Self::SetNs { .. } | Self::ThreadPanicked { .. } => false,
-        }
-    }
-}
-
-/// Whether a command run in a namespace failed because that namespace's
-/// /run/netns entry was gone or unmounted. Commands that never entered a
-/// namespace never match.
-pub(crate) fn is_namespace_missing_io_error(error: &io::Error) -> bool {
-    error
-        .get_ref()
-        .and_then(|source| source.downcast_ref::<NetnsEnterError>())
-        .is_some_and(NetnsEnterError::is_target_missing)
-}
-
-impl From<NetnsEnterError> for String {
-    fn from(error: NetnsEnterError) -> Self {
-        error.to_string()
-    }
-}
-
-impl From<NetnsEnterError> for NetworkOpError {
-    /// Namespace-entry failures on the setup/teardown paths were historically
-    /// formatted into strings and classified transient (retry with cap);
-    /// preserve that disposition.
-    fn from(error: NetnsEnterError) -> Self {
-        Self::transient(error.to_string())
-    }
-}
-
-impl From<NetnsEnterError> for io::Error {
-    fn from(error: NetnsEnterError) -> Self {
-        // Namespace entry/restore failures retain the setup retry policy;
-        // command errors keep their original kind and errno independently.
-        Self::new(io::ErrorKind::Interrupted, error)
-    }
-}
-
-/// Failure to resolve the default interface of a namespace (or the root
-/// namespace when `None`).
-#[derive(Debug, thiserror::Error)]
-pub enum DefaultIfaceError {
-    /// The namespace's /run/netns entry is gone (e.g. CNI tore down the pod
-    /// while a node-manager allocation still references it). Terminal for
-    /// the caller: retrying cannot succeed until the namespace is recreated.
-    #[error("network namespace {path} is missing: {source}")]
-    NetnsMissing {
-        path: String,
-        #[source]
-        source: io::Error,
-    },
-    #[error("{0}")]
-    Other(String),
-}
-
-impl From<NetnsEnterError> for DefaultIfaceError {
-    fn from(error: NetnsEnterError) -> Self {
-        match error {
-            NetnsEnterError::OpenTarget { path, source }
-                if source.kind() == io::ErrorKind::NotFound =>
-            {
-                Self::NetnsMissing { path, source }
-            }
-            other => Self::Other(other.to_string()),
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -292,16 +123,6 @@ impl NetworkSetupError {
     }
 }
 
-fn is_transient_io_error(error: &io::Error) -> bool {
-    matches!(
-        error.kind(),
-        io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-    ) || matches!(
-        error.raw_os_error(),
-        Some(code) if code == libc::EMFILE || code == libc::ENFILE || code == libc::ENOMEM
-    )
-}
-
 fn is_transient_firewall_stderr(stderr: &str) -> bool {
     stderr.contains("netlink operation timed out")
 }
@@ -360,6 +181,7 @@ pub struct SlotInfo {
     /// If set, the pod's network namespace name (from CNI). The sandbox namespace
     /// bridges to this namespace via a veth pair + MASQUERADE instead of to the
     /// root namespace.
+    // TODO: rename to `external_netns`; the node manager needs no pod concept.
     pub pod_netns: Option<String>,
 }
 
@@ -404,7 +226,7 @@ impl NetId {
         format!("/var/run/netns/sns-{}", self.label)
     }
     pub fn sveth(&self) -> String {
-        format!("sveth-{}", self.label)
+        format!("{SANDBOX_LINK_PREFIX}{}", self.label)
     }
     pub fn vpeer(&self) -> String {
         format!("vpeer-{}", self.label)
@@ -447,14 +269,14 @@ impl NetId {
 }
 
 pub fn slot_label(slot: u32) -> String {
-    LinuxNetworkSlot::try_from_u32(
-        slot,
-        pplx_space_common_core::types::MAX_LINUX_NETWORK_SLOT + 1,
-    )
-    .map(|slot| slot.label())
-    .unwrap_or_else(|_| format!("{slot:06}"))
+    LinuxNetworkSlot::try_from_u32(slot, pplx_space_linux_ids::MAX_LINUX_NETWORK_SLOT + 1)
+        .map(|slot| slot.label())
+        .unwrap_or_else(|_| format!("{slot:06}"))
 }
 
+/// Prefix of the sandbox-side veth node-mgr adds to the pod namespace. The
+/// shim's redirect address selection skips the same prefix.
+pub(crate) const SANDBOX_LINK_PREFIX: &str = "sveth-";
 const SANDBOX_IPV4_BASE: std::net::Ipv4Addr = std::net::Ipv4Addr::new(10, 12, 0, 0);
 const VPEER_IPV4_BASE_OFFSET: u32 = 32_768;
 pub const MAX_IPV4_NETWORK_SLOTS: u32 = 16_383;
@@ -476,9 +298,9 @@ pub fn is_slot_vpeer_ip(ip: std::net::Ipv4Addr) -> bool {
 
 pub const SANDBOX_SUBNET: &str = "10.12.0.0";
 pub const SANDBOX_SUBNET_PREFIX_LEN: u8 = 16;
-pub const GUEST_IP: &str = pplx_space_common_core::guest::linux::network::IPV4_ADDR;
-pub const GUEST_GATEWAY: &str = pplx_space_common_core::guest::linux::network::GATEWAY_IPV4_ADDR;
-pub const TAP_IP: &str = pplx_space_common_core::guest::linux::network::GATEWAY_IPV4_CIDR;
+pub const GUEST_IP: &str = pplx_space_net_common::guest_link::IPV4_ADDR;
+pub const GUEST_GATEWAY: &str = pplx_space_net_common::guest_link::GATEWAY_IPV4_ADDR;
+pub const TAP_IP: &str = pplx_space_net_common::guest_link::GATEWAY_IPV4_CIDR;
 pub const TAP_DEVICE: &str = "tap0";
 
 static ROOT_DEFAULT_IFACE: OnceLock<String> = OnceLock::new();
@@ -723,8 +545,9 @@ fn log_cleanup_result(operation: &str, result: Result<(), String>) {
 /// Reset a reusable network slot in place.
 ///
 /// This preserves the stable namespace/veth/tap objects and only scrubs
-/// lease-scoped mutable state. If core slot objects are missing, callers should
-/// fall back to full teardown + setup.
+/// lease-scoped mutable state, including every SPACE-owned nftables table. If
+/// core slot objects are missing, callers should fall back to full teardown +
+/// setup.
 pub fn reset_network_slot(ns: &str, net: &NetId, pod_netns: Option<&str>) -> Result<(), String> {
     if !ns_exists(ns) {
         return Err(format!("missing namespace {ns}"));
@@ -746,8 +569,7 @@ pub fn reset_network_slot(ns: &str, net: &NetId, pod_netns: Option<&str>) -> Res
         &vpeer_ip,
     )
     .map_err(|e| e.to_string())?;
-    crate::firewall::teardown_proxy_rules(ns);
-    crate::firewall::teardown_namespace_rules(ns);
+    crate::firewall::scrub_namespace_tables(ns).map_err(|e| e.to_string())?;
     clear_tproxy_policy_routing(ns);
     flush_namespace_transient_state(ns);
     native::reset_namespace_links(ns, net)?;
@@ -833,6 +655,14 @@ fn ensure_root_ip_forward() -> Result<(), String> {
 /// Get the default outgoing interface from inside a network namespace.
 fn get_default_iface_in_ns(ns: &str) -> Result<String, DefaultIfaceError> {
     native::default_iface(Some(ns))
+}
+
+/// The address the containerd shim redirects to the node-api proxy in the
+/// external namespace `ns`: the first IPv4 address, in interface index order,
+/// that is neither loopback nor link-local, on a non-loopback interface. It
+/// must match the shim's `podIPFromCurrentNetns`.
+pub fn external_ipv4(ns: &str) -> Result<std::net::Ipv4Addr, DefaultIfaceError> {
+    native::external_ipv4(ns)
 }
 
 /// Return the ingress interface to bind host-port DNAT rules to.
@@ -931,6 +761,17 @@ pub(crate) fn command_output_with_stdin_in_ns(
     stdin: &[u8],
 ) -> io::Result<Output> {
     native::command_output_with_stdin_in_ns(ns, program, args, stdin)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn command_output_in_pinned_ns(
+    netns: &std::fs::File,
+    program: &str,
+    args: &[&str],
+    stdin: &[u8],
+    budget: std::time::Duration,
+) -> io::Result<Output> {
+    native::command_output_in_pinned_ns(netns, program, args, stdin, budget)
 }
 
 pub fn sysctl_check(key: &str, expected: &str) -> bool {

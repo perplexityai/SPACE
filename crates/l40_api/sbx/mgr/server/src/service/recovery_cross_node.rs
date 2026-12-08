@@ -1,16 +1,16 @@
-use pplx_space_common_core::types::LocalArtifactId;
+use pplx_space_snapshot_model::LocalArtifactId;
 
 use super::suspend_snapshot_publication::{
     canonical_suspend_snapshot_dir, recovered_sandbox_row_fields,
 };
 use super::*;
 use crate::service::start_support::start_stage;
-use pplx_space_common_core::types::{
-    ArtifactKind, ExactStorageUri, SandboxId, SnapshotId, StorageUri,
-};
+use pplx_space_artifact_model::{ExactStorageUri, StorageUri};
 use pplx_space_events::{
     SandboxEventDetails, SandboxEventSource, SandboxEventType, emit_sandbox_event,
 };
+use pplx_space_sandbox_model::SandboxId;
+use pplx_space_snapshot_model::{ArtifactKind, SnapshotId};
 use sha2::{Digest, Sha256};
 
 #[derive(Clone, Debug)]
@@ -19,7 +19,7 @@ pub(super) struct RestoreArtifactAsNewContext {
     pub(super) artifact_snapshot_id: SnapshotId,
     pub(super) target_owner: SandboxOwner,
     pub(super) artifact_kind: ArtifactKind,
-    pub(super) target_disk_io_limits: Option<pplx_space_common_core::types::DiskIoLimits>,
+    pub(super) target_disk_io_limits: Option<pplx_space_execution_spec::DiskIoLimits>,
     pub(super) volume_encryption: bool,
 }
 
@@ -60,7 +60,7 @@ impl RestoreArtifactAsNewContext {
             || context.disk_io_max_bandwidth_mib_per_sec.is_some()
         {
             Some(
-                pplx_space_common_core::types::DiskIoLimits::try_from_optional(
+                pplx_space_execution_spec::DiskIoLimits::try_from_optional(
                     context.disk_io_max_operations_per_sec,
                     context.disk_io_max_bandwidth_mib_per_sec,
                 )
@@ -347,16 +347,15 @@ pub(super) enum CrossNodeRestoreTarget {
     /// a disagreement found after the publication has already written the pin
     /// costs a multi-gigabyte pull and leaves a row the boundary then refuses.
     StoppedDiskArtifact {
-        expected: pplx_space_common_core::types::LocalArtifactId,
+        expected: pplx_space_snapshot_model::LocalArtifactId,
     },
 }
 
 pub(super) struct CrossNodeRestoreRequest<'a> {
     pub(super) sandbox_id: &'a str,
     pub(super) storage_uri: Option<&'a str>,
-    pub(super) execution_generation: Option<pplx_space_common_core::types::ExecutionGeneration>,
-    pub(super) activation_attempt_id:
-        Option<pplx_space_common_core::types::SandboxActivationAttemptId>,
+    pub(super) execution_generation: Option<pplx_space_sandbox_model::ExecutionGeneration>,
+    pub(super) activation_attempt_id: Option<pplx_space_sandbox_model::SandboxActivationAttemptId>,
     pub(super) recovery: Option<QuarantineRecoveryContext<'a>>,
     pub(super) restore_artifact_as_new: Option<&'a RestoreArtifactAsNewContext>,
     pub(super) target: CrossNodeRestoreTarget,
@@ -550,7 +549,7 @@ fn snapshot_restore_event_details(
             )
             .operation("cross_node")
             .template_id(meta.source.template_id.as_str())
-            .restore_codec(pplx_space_metrics::snapshot::codec_tag_from_diff_format(
+            .restore_codec(crate::metrics::snapshot::codec_tag_from_diff_format(
                 meta.rootfs_diff_format.as_deref(),
             )),
     );
@@ -653,15 +652,15 @@ fn validate_quarantine_recovery_artifact_identity(
 #[derive(Clone, Copy)]
 struct RestoringRowInput<'a> {
     meta: &'a crate::snapshot_upload::SnapshotMeta,
-    restore_source: &'a pplx_space_common_core::types::ExactStorageUri,
-    disk_io_limits_override: Option<pplx_space_common_core::types::DiskIoLimits>,
+    restore_source: &'a pplx_space_artifact_model::ExactStorageUri,
+    disk_io_limits_override: Option<pplx_space_execution_spec::DiskIoLimits>,
 }
 
 impl<'a> RestoringRowInput<'a> {
     fn new(
         meta: &'a crate::snapshot_upload::SnapshotMeta,
-        restore_source: &'a pplx_space_common_core::types::ExactStorageUri,
-        disk_io_limits_override: Option<pplx_space_common_core::types::DiskIoLimits>,
+        restore_source: &'a pplx_space_artifact_model::ExactStorageUri,
+        disk_io_limits_override: Option<pplx_space_execution_spec::DiskIoLimits>,
     ) -> Self {
         Self {
             meta,
@@ -717,26 +716,29 @@ fn adopt_restoring_row_under_recovery_claim(
     // cannot independently prove the prior row was still eligible for recovery.
     if recovery.is_some() {
         let existing_state = crate::db::read::sandbox_view(&tx, canonical_id)
-            .current_state_label()
+            .current_status()
             .map_err(
                 |source| crate::snapshot_restore::RestoreError::AdvanceRestorePhase { source },
             )?;
         // An absent row is the orphan case this path exists for; the upsert
         // inserts it. Only an existing row in an unexpected state is a refusal.
         //
-        // Parsed into `SandboxState` rather than compared as text: the set is
-        // closed, and an unparseable value has to be refused too — matching raw
-        // literals would silently treat a corrupt state as "not quarantined or
-        // restoring" for the right reason and a garbage state as the same thing
-        // for the wrong one, with no way to tell them apart in the log.
+        // Decoded rather than compared as text: the set is closed, and an
+        // undecodable value has to be refused too — matching raw literals would
+        // silently treat a corrupt state as "not quarantined or restoring" for
+        // the right reason and a garbage state as the same thing for the wrong
+        // one, with no way to tell them apart in the log.
         if let Some(state) = existing_state
-            && !state.parse::<SandboxState>().is_ok_and(|state| {
-                matches!(state, SandboxState::Quarantined | SandboxState::Restoring)
+            && !state.as_ref().is_ok_and(|state| {
+                matches!(
+                    state.unowned(),
+                    Some(SandboxState::Quarantined | SandboxState::Restoring)
+                )
             })
         {
             tracing::info!(
                 %sandbox_id,
-                state,
+                state = ?state,
                 "refusing quarantine recovery adoption: the sandbox left an \
                  activatable state after the claim was taken"
             );
@@ -804,8 +806,8 @@ pub(super) fn insert_restoring_sandbox_row_from_snapshot(
     conn: &crate::db::Connection,
     canonical_id: &str,
     meta: &crate::snapshot_upload::SnapshotMeta,
-    restore_source: &pplx_space_common_core::types::ExactStorageUri,
-    disk_io_limits_override: Option<pplx_space_common_core::types::DiskIoLimits>,
+    restore_source: &pplx_space_artifact_model::ExactStorageUri,
+    disk_io_limits_override: Option<pplx_space_execution_spec::DiskIoLimits>,
 ) -> Result<(), crate::snapshot_restore::RestoreError> {
     let sandbox_id = SandboxId::from_str(canonical_id).map_err(|source| {
         crate::snapshot_restore::RestoreError::InvalidSandboxId {
@@ -866,11 +868,11 @@ fn transition_restored_sandbox_to_suspended_parts(
     conn: &crate::db::Connection,
     canonical_id: &str,
     local_artifact_id: Option<LocalArtifactId>,
-    artifact_kind: Option<pplx_space_common_core::types::ArtifactKind>,
+    artifact_kind: Option<pplx_space_snapshot_model::ArtifactKind>,
     snapshot_dir: &str,
 ) -> Result<(), crate::snapshot_restore::RestoreError> {
     if let Some(local_artifact_id) = local_artifact_id {
-        if artifact_kind != Some(pplx_space_common_core::types::ArtifactKind::Full) {
+        if artifact_kind != Some(pplx_space_snapshot_model::ArtifactKind::Full) {
             return Err(crate::snapshot_restore::RestoreError::Other(
                 "checkpoint restore backup metadata must identify a full artifact".to_string(),
             ));
@@ -903,11 +905,11 @@ fn transition_restored_sandbox_to_suspended_parts(
 /// left pinning. Shared by the staged-sidecar check and the local-row check so
 /// the two can't disagree on what "evacuated disk" means.
 pub(super) fn is_stop_origin_disk(
-    kind: Option<pplx_space_common_core::types::ArtifactKind>,
-    origin: Option<pplx_space_common_core::types::ArtifactOrigin>,
+    kind: Option<pplx_space_snapshot_model::ArtifactKind>,
+    origin: Option<pplx_space_snapshot_model::ArtifactOrigin>,
 ) -> bool {
-    kind == Some(pplx_space_common_core::types::ArtifactKind::Disk)
-        && origin == Some(pplx_space_common_core::types::ArtifactOrigin::Stop)
+    kind == Some(pplx_space_snapshot_model::ArtifactKind::Disk)
+        && origin == Some(pplx_space_snapshot_model::ArtifactOrigin::Stop)
 }
 
 /// The artifact a same-id stopped materialization is allowed to pin.
@@ -920,8 +922,8 @@ pub(super) fn is_stop_origin_disk(
 /// pinned to bytes that are not the disk it was evacuated with.
 fn stopped_materialization_pin(
     meta: &crate::snapshot_upload::SnapshotMeta,
-    expected: pplx_space_common_core::types::LocalArtifactId,
-) -> Result<pplx_space_common_core::types::LocalArtifactId, crate::snapshot_restore::RestoreError> {
+    expected: pplx_space_snapshot_model::LocalArtifactId,
+) -> Result<pplx_space_snapshot_model::LocalArtifactId, crate::snapshot_restore::RestoreError> {
     let unsuitable =
         || crate::snapshot_restore::RestoreError::StoppedMaterializationArtifactUnsuitable {
             kind: meta.artifact_kind,
@@ -981,14 +983,14 @@ pub(super) fn transition_restored_sandbox_to_stopped(
     conn: &crate::db::Connection,
     canonical_id: &str,
     meta: &crate::snapshot_upload::SnapshotMeta,
-    expected: pplx_space_common_core::types::LocalArtifactId,
+    expected: pplx_space_snapshot_model::LocalArtifactId,
 ) -> Result<(), crate::snapshot_restore::RestoreError> {
     let local_artifact_id = stopped_materialization_pin(meta, expected)?;
     crate::db::publish_restored_stopped_artifact(
         conn,
         canonical_id,
         local_artifact_id,
-        &pplx_space_common_core::host::linux::paths::sandbox_snapshot_dir(
+        &pplx_space_host_layout::paths::sandbox_snapshot_dir(
             canonical_id,
             &format!("d-stop-{local_artifact_id}"),
         ),
@@ -1060,8 +1062,8 @@ fn claim_exchanged_restore_cleanup(
     db: &crate::db::SharedConnection,
     sandbox_id: &str,
     existing: &crate::db::RestoreTransferScopeRow,
-    execution_generation: pplx_space_common_core::types::ExecutionGeneration,
-    activation_attempt_id: pplx_space_common_core::types::SandboxActivationAttemptId,
+    execution_generation: pplx_space_sandbox_model::ExecutionGeneration,
+    activation_attempt_id: pplx_space_sandbox_model::SandboxActivationAttemptId,
 ) -> Result<crate::db::RestoreTransferScopeRow, crate::snapshot_restore::RestoreError> {
     let db = db.lock().map_err(|_| {
         crate::snapshot_restore::RestoreError::Other("sandbox database mutex poisoned".to_string())
@@ -1133,12 +1135,12 @@ pub(super) fn codec_from_local_sidecar(sandbox: &crate::db::SandboxRow) -> &'sta
     let sandbox_dir = std::path::PathBuf::from(format!("{CACHE_DIR}/{}", sandbox.id));
     let meta_path = canonical_suspend_snapshot_dir(&sandbox_dir).join("snapshot.json");
     let Ok(json) = std::fs::read_to_string(&meta_path) else {
-        return pplx_space_metrics::snapshot::CODEC_FULL;
+        return crate::metrics::snapshot::CODEC_FULL;
     };
     let Ok(meta) = serde_json::from_str::<crate::snapshot_upload::SnapshotMeta>(&json) else {
-        return pplx_space_metrics::snapshot::CODEC_FULL;
+        return crate::metrics::snapshot::CODEC_FULL;
     };
-    pplx_space_metrics::snapshot::codec_tag_from_diff_format(meta.rootfs_diff_format.as_deref())
+    crate::metrics::snapshot::codec_tag_from_diff_format(meta.rootfs_diff_format.as_deref())
 }
 
 impl SandboxManagerService {
@@ -1223,11 +1225,11 @@ impl SandboxManagerService {
     pub(super) fn create_restore_transfer_scope(
         &self,
         sandbox_id: &str,
-        execution_generation: Option<pplx_space_common_core::types::ExecutionGeneration>,
-        activation_attempt_id: Option<pplx_space_common_core::types::SandboxActivationAttemptId>,
-    ) -> Result<pplx_space_common_core::types::TransferScopeId, crate::snapshot_restore::RestoreError>
+        execution_generation: Option<pplx_space_sandbox_model::ExecutionGeneration>,
+        activation_attempt_id: Option<pplx_space_sandbox_model::SandboxActivationAttemptId>,
+    ) -> Result<pplx_space_snapshot_model::TransferScopeId, crate::snapshot_restore::RestoreError>
     {
-        let scope = pplx_space_common_core::types::TransferScopeId::new();
+        let scope = pplx_space_snapshot_model::TransferScopeId::new();
         let staging_dir =
             crate::snapshot_restore::remote_restore_metadata_staging_dir(sandbox_id, scope);
         let inserted = {
@@ -1260,10 +1262,10 @@ impl SandboxManagerService {
         &self,
         sandbox_id: &str,
         existing: &crate::db::RestoreTransferScopeRow,
-        execution_generation: pplx_space_common_core::types::ExecutionGeneration,
-        activation_attempt_id: pplx_space_common_core::types::SandboxActivationAttemptId,
+        execution_generation: pplx_space_sandbox_model::ExecutionGeneration,
+        activation_attempt_id: pplx_space_sandbox_model::SandboxActivationAttemptId,
     ) -> Result<
-        Option<pplx_space_common_core::types::TransferScopeId>,
+        Option<pplx_space_snapshot_model::TransferScopeId>,
         crate::snapshot_restore::RestoreError,
     > {
         // Pre-fencing releases wrote scopes without attempt ownership. A
@@ -1410,10 +1412,11 @@ impl SandboxManagerService {
         if let Some(row) = existing_row {
             if let Some(recovery) = recovery {
                 if recovery.plan.reason_code
-                    != pplx_space_common_core::types::SandboxQuarantineReasonCode::OrphanedSandboxRowMissing
+                    != pplx_space_sandbox_model::SandboxQuarantineReasonCode::OrphanedSandboxRowMissing
                     || !matches!(
-                        row.state,
-                        SandboxState::Quarantined | SandboxState::Restoring
+                        row.state.unowned(),
+                        Some(SandboxState::Quarantined | SandboxState::Restoring)
+
                     )
                 {
                     return Ok(None);
@@ -1424,7 +1427,7 @@ impl SandboxManagerService {
                     })?;
                     crate::db::read::sandbox_view(&db, &canonical_id)
                         .quarantine()
-                        .is_orphan_recovery_state(row.state)
+                        .is_orphan_recovery_state(row.state.lifecycle())
                         .map_err(|source| RestoreError::ReadSandboxRow { source })?
                 };
                 if !eligible {
@@ -1437,8 +1440,7 @@ impl SandboxManagerService {
                         "refusing to remove orphan residue for live sandbox {canonical_id}"
                     )));
                 }
-                let canonical_dir =
-                    pplx_space_common_core::host::linux::paths::sandbox_cache_dir(&canonical_id);
+                let canonical_dir = pplx_space_host_layout::paths::sandbox_cache_dir(&canonical_id);
                 if std::path::Path::new(&canonical_dir).exists() {
                     // This is intentionally whole-sandbox disposal, not partial
                     // restore cleanup. Keep teardown and recursive removal with
@@ -1594,9 +1596,7 @@ impl SandboxManagerService {
                         activation_attempt_id,
                     )?;
                     let canonical_dir =
-                        pplx_space_common_core::host::linux::paths::sandbox_cache_dir(
-                            &canonical_id,
-                        );
+                        pplx_space_host_layout::paths::sandbox_cache_dir(&canonical_id);
                     let old_source = canonical_restore_exchange_old_source_at(
                         std::path::Path::new(&canonical_dir),
                         sandbox_id,
@@ -1619,8 +1619,7 @@ impl SandboxManagerService {
                 } else {
                     None
                 };
-                let canonical_dir =
-                    pplx_space_common_core::host::linux::paths::sandbox_cache_dir(&canonical_id);
+                let canonical_dir = pplx_space_host_layout::paths::sandbox_cache_dir(&canonical_id);
                 if let Some(scope) = exchanged_scope_to_clean {
                     finalize_exchanged_restore_after_cleanup(
                         &self.db,
@@ -1741,8 +1740,7 @@ impl SandboxManagerService {
         };
 
         let restore_as_new_destination = restore_artifact_as_new.map(|_| {
-            let canonical_dir =
-                pplx_space_common_core::host::linux::paths::sandbox_cache_dir(&canonical_id);
+            let canonical_dir = pplx_space_host_layout::paths::sandbox_cache_dir(&canonical_id);
             restore_as_new_metadata_destination(
                 retrying_interrupted_restore,
                 std::path::Path::new(&canonical_dir).exists(),
@@ -1825,7 +1823,7 @@ impl SandboxManagerService {
             // the staged metadata to this same sandbox id.
             stopped_materialization_pin(&staged.meta, expected)?;
         }
-        let restore_source: pplx_space_common_core::types::ExactStorageUri = staged
+        let restore_source: pplx_space_artifact_model::ExactStorageUri = staged
             .storage_uri
             .parse()
             .map_err(|source| RestoreError::InvalidRestoreSource {
@@ -1841,9 +1839,9 @@ impl SandboxManagerService {
                 SandboxEventDetails::default().reason("metadata_pulled"),
             ),
         );
-        pplx_space_metrics::snapshot::restore_step(
+        crate::metrics::snapshot::restore_step(
             "cross_node",
-            pplx_space_metrics::snapshot::codec_tag_from_diff_format(
+            crate::metrics::snapshot::codec_tag_from_diff_format(
                 staged.meta.rootfs_diff_format.as_deref(),
             ),
             staged.meta.encrypted,
@@ -1896,8 +1894,8 @@ impl SandboxManagerService {
         }
 
         let meta_diff_format = staged.meta.rootfs_diff_format.as_deref();
-        let codec = pplx_space_metrics::snapshot::codec_tag_from_diff_format(meta_diff_format);
-        pplx_space_metrics::snapshot::restore_step(
+        let codec = crate::metrics::snapshot::codec_tag_from_diff_format(meta_diff_format);
+        crate::metrics::snapshot::restore_step(
             "cross_node",
             codec,
             staged.meta.encrypted,
@@ -2029,7 +2027,7 @@ impl SandboxManagerService {
             // long as its own pull takes. Neither `Start` call site into
             // `run_cross_node_restore` wraps it in a `tokio::time::timeout`; the
             // bound is the transport's, since sandbox-manager serves this through
-            // `pplx_space_common_svc::grpc_server_builder` and tonic applies
+            // `pplx_space_grpc_server::grpc_server_builder` and tonic applies
             // `min(the caller's grpc-timeout, 120s)`, surfacing on elapse as
             // `CANCELLED "Timeout expired"`. Nothing here records a fence failure
             // when that fires, so the only evidence is on the calling side.
@@ -2079,8 +2077,7 @@ impl SandboxManagerService {
                 reclaimable_published_remote_restore_source_at(&staged.sandbox_dir, sandbox_id)?;
             ensure_staged_restore_source(&restore_source, current_staged_source.as_ref())?;
 
-            let canonical_dir =
-                pplx_space_common_core::host::linux::paths::sandbox_cache_dir(&canonical_id);
+            let canonical_dir = pplx_space_host_layout::paths::sandbox_cache_dir(&canonical_id);
             let current_source = reclaimable_published_remote_restore_source(sandbox_id).await?;
             match canonical_root_reclaim_decision(
                 initially_observed_source,
@@ -2156,7 +2153,7 @@ impl SandboxManagerService {
             return Err(error);
         }
 
-        pplx_space_metrics::snapshot::restore_step(
+        crate::metrics::snapshot::restore_step(
             "cross_node",
             codec,
             staged.meta.encrypted,
@@ -2331,10 +2328,10 @@ fn validate_artifact_restore_as_new(
         ));
     }
     let expected_kind = match context.artifact_kind {
-        pplx_space_common_core::types::ArtifactKind::Disk => {
-            pplx_space_common_core::types::ArtifactKind::Disk
+        pplx_space_snapshot_model::ArtifactKind::Disk => {
+            pplx_space_snapshot_model::ArtifactKind::Disk
         }
-        pplx_space_common_core::types::ArtifactKind::Full => {
+        pplx_space_snapshot_model::ArtifactKind::Full => {
             return Err(crate::snapshot_restore::RestoreError::Other(
                 "full artifact restore-as-new is not implemented".to_string(),
             ));
@@ -2348,8 +2345,8 @@ fn validate_artifact_restore_as_new(
     }
     match meta.artifact_origin {
         Some(
-            pplx_space_common_core::types::ArtifactOrigin::Snapshot
-            | pplx_space_common_core::types::ArtifactOrigin::Fork,
+            pplx_space_snapshot_model::ArtifactOrigin::Snapshot
+            | pplx_space_snapshot_model::ArtifactOrigin::Fork,
         ) => {}
         _ => {
             return Err(crate::snapshot_restore::RestoreError::Other(
@@ -2385,7 +2382,7 @@ fn publish_rebound_artifact_snapshot_metadata(
 fn rebind_artifact_snapshot_identity(
     meta: &mut crate::snapshot_upload::SnapshotMeta,
     target_sandbox_id: &str,
-    target_owner: &pplx_space_common_core::types::SandboxOwner,
+    target_owner: &pplx_space_accounts::SandboxOwner,
 ) -> Result<(), crate::snapshot_restore::RestoreError> {
     if meta.encrypted && meta.rootfs_encryption_source.is_none() {
         meta.rootfs_encryption_source = Some(meta.sandbox_id.parse().map_err(|source| {
@@ -2442,7 +2439,7 @@ fn publish_rebound_sandbox_artifact_metadata(
                 "invalid restored artifact content hash: {error}"
             ))
         })?;
-    let sandbox_metadata = pplx_space_common_core::types::SandboxArtifactMetadata::new(
+    let sandbox_metadata = pplx_space_artifact_model::SandboxArtifactMetadata::new(
         sandbox_id,
         execution,
         template,
@@ -2465,7 +2462,7 @@ fn publish_rebound_sandbox_artifact_metadata(
 
 fn rebind_artifact_snapshot_owner(
     sandbox: Option<&mut crate::snapshot_upload::SnapshotSandbox>,
-    target_owner: &pplx_space_common_core::types::SandboxOwner,
+    target_owner: &pplx_space_accounts::SandboxOwner,
 ) -> Result<(), crate::snapshot_restore::RestoreError> {
     let sandbox =
         sandbox.ok_or(crate::snapshot_restore::RestoreError::MissingSandboxOwnershipMetadata)?;

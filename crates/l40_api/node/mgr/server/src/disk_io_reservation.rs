@@ -6,24 +6,15 @@
 //! measured I/O reservation for node-local management processes outside that
 //! cgroup.
 
-use std::fmt;
 use std::path::PathBuf;
-use std::time::Duration;
 
-#[cfg(target_os = "linux")]
-use std::collections::BTreeSet;
-#[cfg(target_os = "linux")]
-use std::path::Path;
-
+pub use pplx_space_aws_imds::{AwsImdsInstanceTypeProvider, AwsInstanceTypeProvider};
+pub use pplx_space_block_device::BlockDevice;
 use serde::Deserialize;
 
 const DEFAULT_TARGET_PATH: &str = "/space/cache";
-const AWS_IMDS_ENDPOINT: &str = "http://169.254.169.254";
-const AWS_IMDS_TIMEOUT: Duration = Duration::from_secs(2);
 #[cfg(target_os = "linux")]
 const CGROUP_IO_MAX_PATH: &str = "/sys/fs/cgroup/space/io.max";
-#[cfg(target_os = "linux")]
-const SYS_DEV_BLOCK_PATH: &str = "/sys/dev/block";
 #[cfg(any(target_os = "linux", test))]
 const MIB_BYTES: u64 = 1024 * 1024;
 
@@ -94,81 +85,6 @@ impl DiskIoCapacityProfile {
                 "unsupported disk_io_reservation AWS instance type {instance_type:?}"
             )),
         }
-    }
-}
-
-#[tonic::async_trait]
-pub trait AwsInstanceTypeProvider: Send + Sync {
-    async fn instance_type(&self) -> Result<String, String>;
-}
-
-pub struct AwsImdsInstanceTypeProvider {
-    client: reqwest::Client,
-    endpoint: String,
-}
-
-impl AwsImdsInstanceTypeProvider {
-    pub fn new() -> Result<Self, String> {
-        Self::build(AWS_IMDS_ENDPOINT.to_owned())
-    }
-
-    fn build(endpoint: String) -> Result<Self, String> {
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(AWS_IMDS_TIMEOUT)
-            .build()
-            .map_err(|error| format!("failed to build AWS IMDS client: {error}"))?;
-        Ok(Self { client, endpoint })
-    }
-
-    #[cfg(test)]
-    fn for_endpoint(endpoint: String) -> Result<Self, String> {
-        Self::build(endpoint)
-    }
-
-    fn url(&self, path: &str) -> String {
-        format!("{}{path}", self.endpoint.trim_end_matches('/'))
-    }
-}
-
-#[tonic::async_trait]
-impl AwsInstanceTypeProvider for AwsImdsInstanceTypeProvider {
-    async fn instance_type(&self) -> Result<String, String> {
-        let token_response = self
-            .client
-            .put(self.url("/latest/api/token"))
-            .header("x-aws-ec2-metadata-token-ttl-seconds", "60")
-            .send()
-            .await
-            .map_err(|error| format!("failed to request AWS IMDSv2 token: {error}"))?
-            .error_for_status()
-            .map_err(|error| format!("AWS IMDSv2 token request failed: {error}"))?;
-        let token = token_response
-            .text()
-            .await
-            .map_err(|error| format!("failed to read AWS IMDSv2 token: {error}"))?;
-        if token.is_empty() {
-            return Err("AWS IMDSv2 returned an empty token".into());
-        }
-
-        let instance_type_response = self
-            .client
-            .get(self.url("/latest/meta-data/instance-type"))
-            .header("x-aws-ec2-metadata-token", token)
-            .send()
-            .await
-            .map_err(|error| format!("failed to request AWS instance type from IMDSv2: {error}"))?
-            .error_for_status()
-            .map_err(|error| format!("AWS IMDSv2 instance-type request failed: {error}"))?;
-        let instance_type = instance_type_response
-            .text()
-            .await
-            .map_err(|error| format!("failed to read AWS instance type from IMDSv2: {error}"))?;
-        let instance_type = instance_type.trim();
-        if instance_type.is_empty() {
-            return Err("AWS IMDSv2 returned an empty instance type".into());
-        }
-        Ok(instance_type.to_owned())
     }
 }
 
@@ -309,18 +225,6 @@ impl DiskIoReservationConfig {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub struct BlockDevice {
-    pub major: u64,
-    pub minor: u64,
-}
-
-impl fmt::Display for BlockDevice {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "{}:{}", self.major, self.minor)
-    }
-}
-
 #[derive(Debug)]
 pub enum ParentDiskIoReservation {
     Unconfigured,
@@ -375,12 +279,20 @@ pub fn apply_parent_disk_io_reservation(
 
     #[cfg(target_os = "linux")]
     {
-        let devices = linux::resolve_leaf_devices(&config.target_path)?;
         let mut writer = FsIoMaxWriter::new(PathBuf::from(CGROUP_IO_MAX_PATH));
-        let reservation = apply_to_devices(config, devices, &mut writer)?;
+        let reservation = apply_with_writer(config, &mut writer)?;
         emit_metrics(&reservation);
         Ok(reservation)
     }
+}
+
+#[cfg(target_os = "linux")]
+fn apply_with_writer(
+    config: &DiskIoReservationConfig,
+    writer: &mut dyn IoMaxWriter,
+) -> Result<ParentDiskIoReservation, String> {
+    let devices = pplx_space_block_device::resolve_leaf_devices(&config.target_path)?;
+    apply_to_devices(config, devices, writer)
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -490,7 +402,7 @@ fn apply_to_devices(
 }
 
 fn emit_metrics(reservation: &ParentDiskIoReservation) {
-    use pplx_space_metrics::node_disk;
+    use crate::metrics::node_disk;
 
     node_disk::sandbox_io_reservation_configured(!matches!(
         reservation,
@@ -519,171 +431,6 @@ fn emit_metrics(reservation: &ParentDiskIoReservation) {
         node_disk::sandbox_io_write_iops_max(0);
         node_disk::sandbox_io_read_bandwidth_mib_per_sec_max(0);
         node_disk::sandbox_io_write_bandwidth_mib_per_sec_max(0);
-    }
-}
-
-#[cfg(target_os = "linux")]
-mod linux {
-    use super::*;
-    use crate::host_command::Command;
-    use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
-
-    pub(super) fn resolve_leaf_devices(target_path: &Path) -> Result<Vec<BlockDevice>, String> {
-        let source_devices = resolve_filesystem_devices(target_path)?;
-        let mut leaves = BTreeSet::new();
-        let mut visiting = BTreeSet::new();
-        for device in source_devices {
-            expand_leaf_devices(
-                device,
-                Path::new(SYS_DEV_BLOCK_PATH),
-                &mut visiting,
-                &mut leaves,
-            )?;
-        }
-        Ok(leaves.into_iter().collect())
-    }
-
-    fn resolve_filesystem_devices(target_path: &Path) -> Result<Vec<BlockDevice>, String> {
-        let statfs = nix::sys::statfs::statfs(target_path).map_err(|error| {
-            format!(
-                "failed to inspect filesystem for {}: {error}",
-                target_path.display()
-            )
-        })?;
-        if statfs.filesystem_type() == nix::sys::statfs::BTRFS_SUPER_MAGIC {
-            return resolve_btrfs_devices(target_path);
-        }
-
-        let metadata = std::fs::metadata(target_path).map_err(|error| {
-            format!(
-                "failed to inspect disk I/O reservation target {}: {error}",
-                target_path.display()
-            )
-        })?;
-        Ok(vec![block_device_from_dev_t(metadata.dev())])
-    }
-
-    fn resolve_btrfs_devices(target_path: &Path) -> Result<Vec<BlockDevice>, String> {
-        let output = crate::host_command::output(
-            Command::new("btrfs")
-                .args(["filesystem", "show", "--raw"])
-                .arg(target_path),
-            crate::host_command::PROBE_BUDGET,
-            &[],
-        )
-        .map_err(|error| format!("failed to execute btrfs filesystem show: {error}"))?;
-        if !output.status.success() {
-            return Err(format!(
-                "btrfs filesystem show failed for {}: {}",
-                target_path.display(),
-                String::from_utf8_lossy(&output.stderr).trim()
-            ));
-        }
-        let paths = parse_btrfs_device_paths(&String::from_utf8_lossy(&output.stdout))?;
-        paths
-            .into_iter()
-            .map(|path| {
-                let metadata = std::fs::metadata(&path).map_err(|error| {
-                    format!("failed to inspect btrfs device {}: {error}", path.display())
-                })?;
-                if !metadata.file_type().is_block_device() {
-                    return Err(format!(
-                        "btrfs member {} is not a block device",
-                        path.display()
-                    ));
-                }
-                Ok(block_device_from_dev_t(metadata.rdev()))
-            })
-            .collect()
-    }
-
-    fn block_device_from_dev_t(device: libc::dev_t) -> BlockDevice {
-        BlockDevice {
-            major: nix::sys::stat::major(device),
-            minor: nix::sys::stat::minor(device),
-        }
-    }
-
-    pub(super) fn parse_btrfs_device_paths(output: &str) -> Result<Vec<PathBuf>, String> {
-        let paths: Vec<_> = output
-            .lines()
-            .filter_map(|line| {
-                let trimmed = line.trim_start();
-                if !trimmed.starts_with("devid ") {
-                    return None;
-                }
-                trimmed
-                    .rsplit_once(" path ")
-                    .map(|(_, path)| PathBuf::from(path.trim()))
-            })
-            .filter(|path| !path.as_os_str().is_empty())
-            .collect();
-        if paths.is_empty() {
-            return Err("btrfs filesystem show returned no member devices".into());
-        }
-        Ok(paths)
-    }
-
-    pub(super) fn expand_leaf_devices(
-        device: BlockDevice,
-        sys_dev_block: &Path,
-        visiting: &mut BTreeSet<BlockDevice>,
-        leaves: &mut BTreeSet<BlockDevice>,
-    ) -> Result<(), String> {
-        if !visiting.insert(device) {
-            return Err(format!(
-                "cycle detected in block-device topology at {device}"
-            ));
-        }
-        let device_path = sys_dev_block.join(device.to_string());
-        if !device_path.exists() {
-            return Err(format!(
-                "block device {device} is absent from {}",
-                sys_dev_block.display()
-            ));
-        }
-        let slaves_path = device_path.join("slaves");
-        let mut children = Vec::new();
-        if slaves_path.exists() {
-            for entry in std::fs::read_dir(&slaves_path)
-                .map_err(|error| format!("failed to read {}: {error}", slaves_path.display()))?
-            {
-                let entry = entry.map_err(|error| {
-                    format!("failed to read entry in {}: {error}", slaves_path.display())
-                })?;
-                let dev_value =
-                    std::fs::read_to_string(entry.path().join("dev")).map_err(|error| {
-                        format!(
-                            "failed to resolve slave {}: {error}",
-                            entry.path().display()
-                        )
-                    })?;
-                children.push(parse_block_device(dev_value.trim())?);
-            }
-        }
-        if children.is_empty() {
-            leaves.insert(device);
-        } else {
-            for child in children {
-                expand_leaf_devices(child, sys_dev_block, visiting, leaves)?;
-            }
-        }
-        visiting.remove(&device);
-        Ok(())
-    }
-
-    fn parse_block_device(value: &str) -> Result<BlockDevice, String> {
-        let (major, minor) = value
-            .split_once(':')
-            .ok_or_else(|| format!("invalid block device identifier {value:?}"))?;
-        Ok(BlockDevice {
-            major: major
-                .parse()
-                .map_err(|_| format!("invalid block device major in {value:?}"))?,
-            minor: minor
-                .parse()
-                .map_err(|_| format!("invalid block device minor in {value:?}"))?,
-        })
     }
 }
 

@@ -13,6 +13,24 @@ impl TemplateManagerService {
         let template = &request.get_ref().template;
         validate_template_name(template)?;
         let publish_node_state = !crate::node_state_sync::should_skip_node_publish(&request);
+        // Held until the delete returns, so no pull, import, compression,
+        // startup recovery's per-dir check or GC rowless check of any of the
+        // template's builds overlaps it: a pull, import, compression or
+        // startup recovery's check that reaches a build's claim meanwhile
+        // waits, and the GC tick skips the build. A registration claims only
+        // after copying and hashing its rootfs in a staging dir under the
+        // template's dir, so it can overlap the delete: once the delete
+        // removes that dir, the registration fails, whether it was still
+        // hashing or already waiting for the claim.
+        let _claim = self
+            .volume_puller
+            .try_claim_template(template)
+            .ok_or_else(|| {
+                Status::aborted(format!(
+                    "a build of {template} is busy (a pull, import, registration, compression, \
+                     delete or recovery check holds it); retry the delete"
+                ))
+            })?;
 
         if !self.artifact_store.template_exists(template) {
             if !self.template_local_state_exists(template).await? {
@@ -111,12 +129,13 @@ impl TemplateManagerService {
         // Spawned, so a caller that stops waiting cannot interrupt the
         // eviction between a build's `deleting` swap and its final row delete.
         let eviction = tokio::spawn({
-            let db = Arc::clone(&self.db);
+            let db = self.db.clone();
             let gate = self.eviction_gate.clone();
             let name = template.clone();
             let disk = crate::eviction::EvictionDisk {
                 delete: gc_delete_disk_fn(self.artifact_store.clone()),
                 probe: gc_reaper_probe_fn(self.artifact_store.clone()),
+                claim: gc_claim_digest_fn(self.volume_puller.clone()),
             };
             async move {
                 crate::eviction::evict_idle_template(
@@ -149,6 +168,16 @@ impl TemplateManagerService {
                     "template cache eviction is running; retry deleting {template} later"
                 ))),
             ),
+            // Transient, like `Busy`: the holder lets go once it's done.
+            crate::eviction::IdleTemplateEviction::Kept {
+                evicted,
+                reason: reason @ crate::eviction::IdleTemplateKept::Claimed,
+            } => (
+                evicted > 0,
+                Err(Status::aborted(format!(
+                    "kept template {template}: {reason}; retry later"
+                ))),
+            ),
             crate::eviction::IdleTemplateEviction::Kept { evicted, reason } => (
                 evicted > 0,
                 Err(Status::failed_precondition(format!(
@@ -163,7 +192,7 @@ impl TemplateManagerService {
     }
 
     async fn template_local_state_exists(&self, template: &str) -> Result<bool, Status> {
-        let db = Arc::clone(&self.db);
+        let db = self.db.clone();
         let name = template.to_string();
         tokio::task::spawn_blocking(move || {
             let conn = db
@@ -219,7 +248,7 @@ impl TemplateManagerService {
                 entries
                     .flatten()
                     .map(|entry| entry.path())
-                    .filter(|path| pplx_space_common_core::host::btrfs::is_subvolume(path))
+                    .filter(|path| pplx_space_btrfs::is_subvolume(path))
                     .collect()
             }
         })
@@ -234,15 +263,16 @@ impl TemplateManagerService {
         let nodemgr_deadline =
             tokio::time::Instant::now() + lookup::NODEMGR_SUBVOLUME_DELETE_TIMEOUT;
         for path in &subvolumes {
-            // The digest dir name is the build's content hash (or a
+            // The digest dir name is the build dir (content hash, plus
+            // `@{environment}` outside the legacy partition) or a
             // transient sibling such as `….importing` /
             // `….replaced.<uuid>`, which the build-level delete
-            // detects and cleans locally without the node-mgr RPC).
+            // detects and cleans locally without the node-mgr RPC.
             match path.file_name().and_then(|n| n.to_str()) {
-                Some(content_hash) => {
+                Some(build_dir_name) => {
                     self.remove_build_artifacts_subvolume_aware(
                         template,
-                        content_hash,
+                        build_dir_name,
                         nodemgr_deadline,
                     )
                     .await?;
@@ -297,7 +327,7 @@ impl TemplateManagerService {
     }
 
     async fn delete_template_local_state(&self, template: &str) -> Result<(), Status> {
-        let db = Arc::clone(&self.db);
+        let db = self.db.clone();
         let name = template.to_string();
         tokio::task::spawn_blocking(move || {
             let conn = db.lock().map_err(|_| {
@@ -318,7 +348,7 @@ impl TemplateManagerService {
     ) -> Result<Response<ListTemplatesResponse>, Status> {
         self.authorize_peer(&request, "ListTemplates", ALLOW_TEMPLATE_OBSERVER)?;
         // Fetch all builds from DB
-        let db = Arc::clone(&self.db);
+        let db = self.db.clone();
         let (builds, all_snapshots, pools, template_settings) =
             tokio::task::spawn_blocking(move || {
                 let conn = db
@@ -330,9 +360,12 @@ impl TemplateManagerService {
                 // Collect all snapshots for each build
                 let mut all_snaps = Vec::new();
                 for build in &builds {
-                    if let Ok(snaps) =
-                        crate::db::list_snapshots(&conn, &build.name, &build.content_hash)
-                    {
+                    if let Ok(snaps) = crate::db::list_snapshots(
+                        &conn,
+                        &build.name,
+                        &build.content_hash,
+                        build.cache_partition,
+                    ) {
                         all_snaps.extend(snaps);
                     }
                 }
@@ -345,48 +378,27 @@ impl TemplateManagerService {
         let sbx_sandboxes = self
             .pool_count_sandboxes(request.get_ref().omit_sandbox_counts)
             .await;
-        let mut effective_snapshot_memory_by_requested = HashMap::new();
-        for build in &builds {
-            let settings = template_settings.get(&build.name);
-            let runtime_defaults = template_runtime_defaults(&build.name, &build.content_hash);
-            let requested_memory_mib = settings
-                .map(|settings| settings.snapshot_memory_mib)
-                .or(runtime_defaults.memory_mib)
-                .unwrap_or(1024);
-            if effective_snapshot_memory_by_requested.contains_key(&requested_memory_mib) {
-                continue;
-            }
-            let effective_memory_mib =
-                match resolve_sandbox_memory(requested_memory_mib, self.sbx_connect_retry_policy)
-                    .await
-                {
-                    Ok(resolved) => {
-                        if resolved.effective_memory_mib < resolved.requested_memory_mib {
-                            tracing::info!(
-                                requested_snapshot_memory_mib = resolved.requested_memory_mib,
-                                effective_snapshot_memory_mib = resolved.effective_memory_mib,
-                                sandbox_guest_memory_max_mib = resolved.guest_memory_max_mib,
-                                sandbox_cgroup_memory_mib = resolved.cgroup_memory_mib,
-                                sandbox_cgroup_memory_max_mib = resolved.cgroup_memory_max_mib,
-                                sandbox_memory_headroom_mib = resolved.memory_headroom_mib,
-                                "clamped template list snapshot memory to sandbox policy"
-                            );
-                        }
-                        resolved.effective_memory_mib
-                    }
-                    Err(status) => {
-                        tracing::warn!(
-                            code = ?status.code(),
-                            error = %status.message(),
-                            requested_snapshot_memory_mib = requested_memory_mib,
-                            "could not resolve sandbox memory policy for template listing"
-                        );
-                        requested_memory_mib
-                    }
-                };
-            effective_snapshot_memory_by_requested
-                .insert(requested_memory_mib, effective_memory_mib);
-        }
+        let requested_snapshot_memory: std::collections::BTreeSet<u32> = builds
+            .iter()
+            .map(|build| {
+                template_settings
+                    .get(&build.name)
+                    .map(|settings| settings.snapshot_memory_mib)
+                    .or_else(|| {
+                        template_runtime_defaults(
+                            &build.name,
+                            &build.content_hash,
+                            build.cache_partition,
+                        )
+                        .memory_mib
+                    })
+                    .unwrap_or(1024)
+            })
+            .collect();
+        let effective_snapshot_memory_by_requested = self
+            .sandbox_memory_policy
+            .effective_memory_mib(&requested_snapshot_memory, self.sbx_connect_retry_policy)
+            .await;
 
         let effective_snapshot_memory = |requested_memory_mib: u32| {
             effective_snapshot_memory_by_requested
@@ -397,7 +409,7 @@ impl TemplateManagerService {
 
         for sandbox in &sbx_sandboxes {
             sandbox
-                .observed_lifecycle()
+                .observed_status()
                 .map_err(|error| Status::internal(error.to_string()))?;
         }
 
@@ -407,7 +419,11 @@ impl TemplateManagerService {
                 // Snapshots for this build
                 let snapshots: Vec<crate::proto::SnapshotInfo> = all_snapshots
                     .iter()
-                    .filter(|s| s.name == build.name && s.content_hash == build.content_hash)
+                    .filter(|s| {
+                        s.name == build.name
+                            && s.content_hash == build.content_hash
+                            && s.cache_partition == build.cache_partition
+                    })
                     .map(|s| crate::proto::SnapshotInfo {
                         vcpu: s.vcpu,
                         memory_mib: s.memory_mib,
@@ -418,7 +434,11 @@ impl TemplateManagerService {
                 let has_base_snapshot = !snapshots.is_empty();
                 let template_name = build.name.clone();
                 let settings = template_settings.get(&template_name);
-                let runtime_defaults = template_runtime_defaults(&build.name, &build.content_hash);
+                let runtime_defaults = template_runtime_defaults(
+                    &build.name,
+                    &build.content_hash,
+                    build.cache_partition,
+                );
                 let snapshot_vcpu = settings
                     .map(|settings| settings.snapshot_vcpu)
                     .or(runtime_defaults.vcpu)
@@ -435,7 +455,7 @@ impl TemplateManagerService {
                         .iter()
                         .filter(|s| {
                             s.pool_template.as_deref() == Some(build.name.as_str())
-                                && s.observed_lifecycle().is_ok_and(|state| state == pplx_space_sbx_mgr_client::proto::SandboxLifecycleState::Paused)
+                                && s.observed_status().is_ok_and(|state| state.is_unowned(pplx_space_sbx_mgr_client::proto::SandboxLifecycleState::Paused))
                         })
                         .count(),
                 )
@@ -460,13 +480,19 @@ impl TemplateManagerService {
                     snapshot_cache_size_bytes(
                         &build.name,
                         &build.content_hash,
+                        build.cache_partition,
                         snap.vcpu,
                         snap.memory_mib,
                     )
                 });
 
-                let cache_size_bytes = template_cache_size_bytes(&build.name, &build.content_hash);
+                let cache_size_bytes = template_cache_size_bytes(
+                    &build.name,
+                    &build.content_hash,
+                    build.cache_partition,
+                );
                 let execution = template_execution_proto(&build);
+                let cache_partition = Some(build.cache_partition.key());
 
                 Ok::<_, Status>(crate::proto::TemplateFullInfo {
                     name: template_name.clone(),
@@ -480,6 +506,7 @@ impl TemplateManagerService {
                     runtime: Some(build.runtime),
                     arch: Some(build.arch),
                     snapshots,
+                    cache_partition,
                     default_auto_lifecycle: settings
                         .map(|settings| common_policy_to_proto(&settings.default_auto_lifecycle)),
                     network_policy: settings.map(|settings| {
@@ -559,7 +586,10 @@ impl TemplateManagerService {
                         .ok()
                         .map(|entries| {
                             entries.flatten().any(|e| {
-                                e.file_name().to_string_lossy().parse::<Digest>().is_ok()
+                                crate::db::TemplateCachePartition::parse_build_dir_name(
+                                    &e.file_name().to_string_lossy(),
+                                )
+                                .is_some()
                                     && e.path().join("rootfs.ext4").exists()
                             })
                         })
@@ -619,7 +649,7 @@ impl TemplateManagerService {
         // Network policy validation is independent of the content hash, so run
         // it before any disk work.
         if let Some(requested_policy) = requested_network_policy.as_ref() {
-            let db = Arc::clone(&self.db);
+            let db = self.db.clone();
             let name = template_id.clone();
             let requested_policy = requested_policy.clone();
             let existing_policy = tokio::task::spawn_blocking(move || {
@@ -662,7 +692,7 @@ impl TemplateManagerService {
         let build_date = metadata.built_at.clone();
         // No manifest on disk yet during register — the empty default is
         // the equivalent of the previous `serde_json::Value::Null`.
-        let empty_manifest = pplx_space_common_core::types::TemplateManifest::default();
+        let empty_manifest = pplx_space_template_manifest::TemplateManifest::default();
         let arch = template_arch(&metadata, &empty_manifest);
 
         expand_template_rootfs(template_id, "pending", &staging_dir, "register").await?;
@@ -677,9 +707,28 @@ impl TemplateManagerService {
             .map(|m| m.len())
             .map_err(|e| Status::internal(format!("stat rootfs {}: {e}", rootfs_path.display())))?;
 
-        let digest_dir = build_artifacts_dir(&self.artifact_store.root, template_id, &content_hash)
-            .display()
-            .to_string();
+        // Held from here until the row is written: no pull, import,
+        // DeleteTemplateBuild, startup recovery's per-dir check or GC rowless
+        // check of the digest overlaps
+        // the existence check, the publish and the row. A delete that holds
+        // it first finishes before this one publishes; one that comes later
+        // refuses retryably.
+        let digest = self
+            .volume_puller
+            .claim_digest(template_id, &content_hash)
+            .await;
+
+        // The build lands in the cache partition of the environment its
+        // metadata binds, so registering a twin never touches its sibling.
+        let partition = metadata_cache_partition(&metadata)?;
+        let digest_dir = build_artifacts_dir(
+            &self.artifact_store.root,
+            template_id,
+            &content_hash,
+            partition,
+        )
+        .display()
+        .to_string();
 
         // If a build with this same expanded hash already exists,
         // drop the staging copy and short-circuit to a metadata refresh.
@@ -690,21 +739,23 @@ impl TemplateManagerService {
                 .finish_register_with_existing_digest(ExistingDigestRegistration {
                     template_id,
                     content_hash: &content_hash,
+                    partition,
                     digest_dir: &digest_dir,
                     metadata_bytes: metadata_bytes.as_deref(),
                     requested_network_policy: requested_network_policy.as_ref(),
                     publish_node_state,
                     register_source: &register_source,
+                    claim: digest,
                 })
                 .await;
         }
 
-        let seed_manifest = pplx_space_common_core::types::TemplateManifest {
+        let seed_manifest = pplx_space_template_manifest::TemplateManifest {
             name: template_id.clone(),
             content_hash: content_hash.clone(),
             build_date: build_date.clone(),
             arch: arch.clone(),
-            ..pplx_space_common_core::types::TemplateManifest::default()
+            ..pplx_space_template_manifest::TemplateManifest::default()
         };
         let manifest = normalize_template_manifest(
             seed_manifest,
@@ -724,9 +775,11 @@ impl TemplateManagerService {
         normalize_template_cache_tree(staging_path)?;
         match std::fs::rename(&staging_dir, &digest_dir) {
             Ok(()) => {}
-            // A concurrent registration of identical content can create the
-            // digest dir between the existence check above and this rename;
-            // renaming onto a non-empty directory then fails deterministically.
+            // The digest claim keeps other registrations, imports and pulls
+            // out, but a writer outside it, such as startup recovery restoring
+            // a replaced build dir, can still create the digest dir between
+            // the existence check above and this rename; renaming onto a
+            // non-empty directory then fails deterministically.
             // Treat that exactly like the up-front short-circuit — the content
             // is already registered. The guard reaps our staging copy on drop.
             Err(_) if std::path::Path::new(&digest_dir).exists() => {
@@ -735,11 +788,13 @@ impl TemplateManagerService {
                     .finish_register_with_existing_digest(ExistingDigestRegistration {
                         template_id,
                         content_hash: &content_hash,
+                        partition,
                         digest_dir: &digest_dir,
                         metadata_bytes: metadata_bytes.as_deref(),
                         requested_network_policy: requested_network_policy.as_ref(),
                         publish_node_state,
                         register_source: &register_source,
+                        claim: digest,
                     })
                     .await;
             }
@@ -753,7 +808,7 @@ impl TemplateManagerService {
         register_source.cleanup();
 
         // Persist to DB
-        let db = Arc::clone(&self.db);
+        let db = self.db.clone();
         let name = template_id.clone();
         let hash = content_hash.clone();
         let date = build_date.clone();
@@ -768,6 +823,7 @@ impl TemplateManagerService {
                 &crate::db::BuildUpsert {
                     name: &name,
                     content_hash: &hash,
+                    cache_partition: partition,
                     build_date: &date,
                     manifest_json: &manifest_str,
                     runtime: &runtime,
@@ -781,7 +837,7 @@ impl TemplateManagerService {
                 &name,
                 requested_network_policy_for_db.as_ref(),
             )?;
-            Ok::<_, rusqlite::Error>(())
+            Ok::<_, crate::db::Error>(())
         })
         .await
         .map_err(|e| Status::internal(format!("spawn_blocking: {e}")))?
@@ -791,8 +847,11 @@ impl TemplateManagerService {
             template_id.clone(),
             content_hash.clone(),
             digest_dir.clone(),
+            partition,
             "register",
         );
+        // The row is written; the base-snapshot reconcile can take minutes.
+        drop(digest);
 
         let outcome = self.reconcile_desired_base_snapshot(template_id).await;
         if let Some(error) = outcome.error {
@@ -811,6 +870,11 @@ impl TemplateManagerService {
                 name: template_id.clone(),
                 content_hash: Some(content_hash),
                 tag: None,
+                environment: metadata
+                    .environment()
+                    .ok()
+                    .flatten()
+                    .map(|environment| environment.to_string()),
             }),
             build_date,
         }))
@@ -820,7 +884,8 @@ impl TemplateManagerService {
     /// refreshes the digest metadata, removes the registration source,
     /// converges the DB row, and reports the existing build. Reached both via
     /// the up-front digest-existence check and via the staging→digest rename
-    /// race, where a concurrent same-content registration won the rename.
+    /// race, where a writer outside the digest claim created the digest dir
+    /// first.
     pub(super) async fn finish_register_with_existing_digest(
         &self,
         registration: ExistingDigestRegistration<'_>,
@@ -828,22 +893,25 @@ impl TemplateManagerService {
         let ExistingDigestRegistration {
             template_id,
             content_hash,
+            partition,
             digest_dir,
             metadata_bytes,
             requested_network_policy,
             publish_node_state,
             register_source,
+            claim,
         } = registration;
         self.refresh_register_existing_expanded_build(
             template_id,
             content_hash,
             digest_dir,
+            partition,
             metadata_bytes,
         )
         .await?;
         register_source.cleanup();
-        let build_date = {
-            let db = Arc::clone(&self.db);
+        let (build_date, environment) = {
+            let db = self.db.clone();
             let name = template_id.to_string();
             let hash = content_hash.to_string();
             let requested_network_policy = requested_network_policy.cloned();
@@ -856,18 +924,23 @@ impl TemplateManagerService {
                     &name,
                     requested_network_policy.as_ref(),
                 )?;
-                crate::db::get_build(&conn, &name, &hash)
+                crate::db::get_build(&conn, &name, &hash, partition)
             })
             .await
             .map_err(|e| Status::internal(format!("spawn_blocking: {e}")))?
             .map_err(|e| Status::internal(format!("db get_build: {e}")))?
-            .map(|build| build.build_date)
+            .map(|build| {
+                let environment = build.environment();
+                (build.build_date, environment)
+            })
             .ok_or_else(|| {
                 Status::already_exists(format!(
                     "template '{template_id}' already exists on disk but is not registered"
                 ))
             })?
         };
+        // The row is converged; the base-snapshot reconcile can take minutes.
+        drop(claim);
         let outcome = self.reconcile_desired_base_snapshot(template_id).await;
         if let Some(error) = outcome.error {
             tracing::warn!(
@@ -884,6 +957,7 @@ impl TemplateManagerService {
                 name: template_id.to_string(),
                 content_hash: Some(content_hash.to_string()),
                 tag: None,
+                environment: environment.map(|environment| environment.to_string()),
             }),
             build_date,
         }))
@@ -893,19 +967,9 @@ impl TemplateManagerService {
 fn template_execution_proto(
     build: &crate::db::BuildRow,
 ) -> Option<pplx_space_execution_common::proto::ExecutionMetadata> {
-    let raw = build.execution_metadata_json.as_deref()?;
-    match serde_json::from_str::<pplx_space_common_core::types::ExecutionMetadata>(raw) {
-        Ok(execution) => Some((&execution).into()),
-        Err(error) => {
-            tracing::warn!(
-                template = %build.name,
-                content_hash = %build.content_hash,
-                %error,
-                "stored template execution metadata is invalid"
-            );
-            None
-        }
-    }
+    build
+        .execution_metadata()
+        .map(|execution| (&execution).into())
 }
 
 /// Inputs for completing a registration against an already-existing digest
@@ -913,18 +977,21 @@ fn template_execution_proto(
 pub(super) struct ExistingDigestRegistration<'a> {
     pub(super) template_id: &'a str,
     pub(super) content_hash: &'a str,
+    pub(super) partition: crate::db::TemplateCachePartition,
     pub(super) digest_dir: &'a str,
     pub(super) metadata_bytes: Option<&'a [u8]>,
     pub(super) requested_network_policy: Option<&'a NetworkPolicyV1>,
     pub(super) publish_node_state: bool,
     pub(super) register_source: &'a RegisterSource,
+    /// The digest's claim, let go once the row is converged.
+    pub(super) claim: crate::volume::DigestClaim,
 }
 
 /// Validates the wire `staging_dir` value: a single safe path component that
 /// carries the build-manager staging prefix. Keeps digest dirs (`sha256:*`)
 /// and template-manager's own transient dirs unreachable through this field.
 pub(super) fn validate_build_staging_dir_name(name: &str) -> Result<String, Status> {
-    let component = pplx_space_common_core::types::SafePathComponent::parse(name)
+    let component = pplx_space_guest_process::SafePathComponent::parse(name)
         .map_err(|e| Status::invalid_argument(format!("invalid staging_dir: {e}")))?;
     if !is_build_staging_dir(component.as_str()) {
         return Err(Status::invalid_argument(format!(

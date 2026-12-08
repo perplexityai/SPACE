@@ -11,9 +11,11 @@ struct Fixture {
 impl Fixture {
     fn new() -> Self {
         let temp = tempfile::tempdir().unwrap();
-        let cache = temp.path().join("cache");
-        let run = temp.path().join("run");
-        let outside = temp.path().join("outside");
+        // The roots are opened without following any symlinked component.
+        let root = temp.path().canonicalize().unwrap();
+        let cache = root.join("cache");
+        let run = root.join("run");
+        let outside = root.join("outside");
         for path in [
             cache.join("donor/instance"),
             cache.join("donor/snapshot"),
@@ -44,6 +46,18 @@ impl Fixture {
     }
     fn open(&self) -> io::Result<CloneTree> {
         CloneTree::open(&self.cache, &self.run, "donor", "target", &self.identity)
+    }
+    fn root(&self) -> &std::path::Path {
+        self.cache.parent().unwrap()
+    }
+    /// The prepared destination is still empty and no run directory exists.
+    fn clone_untouched(&self, context: &str) {
+        let destination = std::fs::read_dir(self.cache.join("target"))
+            .unwrap()
+            .count();
+        assert_eq!(destination, 0, "{context}: clone wrote a cache destination");
+        let run = std::fs::read_dir(&self.run).unwrap().count();
+        assert_eq!(run, 0, "{context}: clone created a run directory");
     }
     fn outside_untouched(&self) {
         assert_eq!(
@@ -127,6 +141,32 @@ fn clone_rejects_replaced_roots_links_special_files_and_preexisting_outputs() {
         let result = fixture.open().and_then(copy);
         result.expect_err(case);
         fixture.outside_untouched();
+    }
+}
+
+/// A symlinked directory above either root must not move the clone into the
+/// tree it names, even when the caller's identity matches that tree.
+#[test]
+fn clone_refuses_cache_and_run_roots_reached_through_a_symlink() {
+    for linked in ["cache", "run"] {
+        let fixture = Fixture::new();
+        let sibling = Fixture::new();
+        let link = fixture.root().join("linked");
+        symlink(sibling.root(), &link).unwrap();
+        let (cache, run, identity) = if linked == "cache" {
+            (link.join("cache"), fixture.run.clone(), &sibling.identity)
+        } else {
+            (fixture.cache.clone(), link.join("run"), &fixture.identity)
+        };
+        let result = CloneTree::open(&cache, &run, "donor", "target", identity).and_then(copy);
+        sibling.clone_untouched(&format!("{linked} linked, sibling tree"));
+        fixture.clone_untouched(&format!("{linked} linked, own tree"));
+        let error = result.expect_err(linked);
+        assert_eq!(
+            error.kind(),
+            io::ErrorKind::PermissionDenied,
+            "{linked}: {error}"
+        );
     }
 }
 
@@ -379,7 +419,8 @@ fn clone_refuses_a_linked_producer_record() {
 
 #[test]
 fn clone_rebinds_disk_identity_without_losing_its_execution_contract() {
-    use pplx_space_common_core::types::{Arch, SandboxId};
+    use pplx_space_cpu_arch::Arch;
+    use pplx_space_sandbox_model::SandboxId;
     for environment in
         pplx_space_node_runtime_core::catalog::CompiledEnvironment::for_architecture(Arch::X86_64)
             .unwrap()

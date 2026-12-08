@@ -1,10 +1,11 @@
-use pplx_space_common_core::types::SandboxId;
-use pplx_space_common_core::types::{OrgId, UserId};
+use pplx_space_accounts::{NodeId, OrgId, UserId};
+use pplx_space_sandbox_model::SandboxId;
 
-use pplx_space_common_core::sql;
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use pplx_space_sql_locator::sql;
+use std::collections::{BTreeMap, VecDeque};
 use std::convert::Infallible;
 use std::future::Future;
+use std::net::IpAddr;
 use std::pin::Pin;
 use std::str::FromStr;
 use std::sync::{
@@ -23,33 +24,54 @@ use kube::{
     runtime::{reflector, watcher::Event},
 };
 use pplx_space_api::controllers::substrate::direct::DirectSubstrate;
-use pplx_space_common_core::{
-    kubernetes::{
-        DEFAULT_SANDBOX_INTERNAL_CONTROL_TOKEN_KEY, DEFAULT_SANDBOX_INTERNAL_SECRET_NAME,
-        DEFAULT_SANDBOX_INTERNAL_TOKEN_KEY, DEFAULT_SANDBOX_NODE_SELECTOR_KEY,
-        DEFAULT_SANDBOX_NODE_SELECTOR_VALUE, DEFAULT_SANDBOX_POD_IMAGE,
-        DEFAULT_SANDBOX_RUNTIME_CLASS, SANDBOX_INTERNAL_SECRET_NAME_ENV,
-        SANDBOX_NODE_SELECTOR_LABELS_ENV, SANDBOX_NODE_SELECTOR_VALUE_ENV, SANDBOX_POD_IMAGE_ENV,
-        SANDBOX_POOL_CONFIG_ID_KEY, SANDBOX_POOL_ROLE_KEY,
-    },
-    types::{ContentHash, Digest, MemorySize, TemplateName, VcpuCount},
-};
+use pplx_space_byte_size::MemorySize;
+use pplx_space_cluster_pool::{NewPoolSlot, PoolSlot, PoolSlotState};
+use pplx_space_content_digest::{ContentHash, Digest};
 use pplx_space_db_test_fixtures::{TestDb, pg_test_db};
+use pplx_space_execution_spec::VcpuCount;
+use pplx_space_node_model::{NodeGroupId, NodeGroupName, NodeRole};
+use pplx_space_sandbox_pod::{
+    DEFAULT_SANDBOX_INTERNAL_CONTROL_TOKEN_KEY, DEFAULT_SANDBOX_INTERNAL_SECRET_NAME,
+    DEFAULT_SANDBOX_INTERNAL_TOKEN_KEY, DEFAULT_SANDBOX_NODE_SELECTOR_KEY,
+    DEFAULT_SANDBOX_NODE_SELECTOR_VALUE, DEFAULT_SANDBOX_POD_IMAGE, DEFAULT_SANDBOX_RUNTIME_CLASS,
+    SANDBOX_INTERNAL_SECRET_NAME_ENV, SANDBOX_NODE_SELECTOR_LABELS_ENV,
+    SANDBOX_NODE_SELECTOR_VALUE_ENV, SANDBOX_POD_IMAGE_ENV, SANDBOX_POOL_CONFIG_ID_KEY,
+    SANDBOX_POOL_ROLE_KEY, SANDBOX_POOL_ROLE_WARM, TEMPLATE_PRESENT_LABEL_VALUE,
+    TemplateEnvironmentWrite, template_build_presence_label_key, template_write_annotation_key_for,
+};
+use pplx_space_template_model::{TemplateName, TemplateVisibility};
 
-use time::OffsetDateTime;
+use time::{Duration as TimeDuration, OffsetDateTime};
 use tokio::{net::TcpListener, sync::oneshot};
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::{
+    Code,
     body::Body as GrpcBody,
     codegen::http::{Method, Request, Response, StatusCode},
     transport::Server,
 };
 use tower::Service;
 
-use super::*;
+use super::node_health::{
+    NodeEvictionScope, NodeHealthSnapshot, UnhealthyNodeReason, node_is_cordoned,
+};
+use super::probe::{
+    ClaimableSlotMetadata, WARM_SLOT_STARTED_PROBE_TIMEOUT, WarmSlotProbeAttemptError,
+    WarmSlotProbeError, WarmSlotProbeResult, WarmSlotReadyProbe, WarmSlotRuntimeEndpointError,
+    claimable_slot_metadata, is_retryable_warm_slot_probe_error, ready_slot_matches_pod,
+    warm_slot_probe_failure_reason, warm_slot_probe_outcome, warm_slot_probe_retry_delay,
+};
+use super::sweeps::BackstopLap;
+use super::template_annotations::{
+    TemplateWriteTarget, needs_template_write_annotation, template_write_node_list_params,
+    template_write_request, template_write_target,
+};
 
-type BoxError = Box<dyn std::error::Error + Send + Sync + 'static>;
-type TestResult<T = ()> = std::result::Result<T, BoxError>;
+use super::*;
+use crate::metrics::warm_pool::{ProbeOutcome, SlotDeleteReason};
+
+pub(super) type BoxError = Box<dyn std::error::Error + Send + Sync + 'static>;
+pub(super) type TestResult<T = ()> = std::result::Result<T, BoxError>;
 
 const POD_CONFIG_ENV_VARS: &[&str] = &[
     SANDBOX_POD_IMAGE_ENV,
@@ -58,20 +80,34 @@ const POD_CONFIG_ENV_VARS: &[&str] = &[
     SANDBOX_INTERNAL_SECRET_NAME_ENV,
 ];
 
-const SPACED_WAIT_READY: &str = "/space.node.api.v1.WorkerApi/SpacedWaitReady";
+pub(super) const SPACED_WAIT_READY: &str = "/space.node.api.v1.WorkerApi/SpacedWaitReady";
 
-struct TestWorkerApi {
+pub(super) struct TestWorkerApi {
     port: u16,
     state: Arc<Mutex<FaultState>>,
     shutdown: Option<oneshot::Sender<()>>,
 }
 
 impl TestWorkerApi {
+    pub(super) async fn spawn_ready() -> Self {
+        Self::spawn(Vec::new()).await
+    }
+
     async fn spawn(faults: Vec<Fault>) -> Self {
+        Self::spawn_with_barrier(faults, None).await
+    }
+
+    async fn spawn_with_barrier(
+        faults: Vec<Fault>,
+        overlap_barrier: Option<Arc<tokio::sync::Barrier>>,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let state = Arc::new(Mutex::new(FaultState {
             calls: 0,
+            in_flight: 0,
+            peak_in_flight: 0,
+            overlap_barrier,
             faults: VecDeque::from(faults),
         }));
         let service = FaultyGrpcService {
@@ -99,13 +135,17 @@ impl TestWorkerApi {
         }
     }
 
-    fn port(&self) -> u16 {
+    pub(super) fn port(&self) -> u16 {
         self.port
     }
 
-    fn calls(&self, path: &str) -> usize {
+    pub(super) fn calls(&self, path: &str) -> usize {
         assert_eq!(path, SPACED_WAIT_READY);
         self.state.lock().unwrap().calls
+    }
+
+    fn peak_in_flight(&self) -> usize {
+        self.state.lock().unwrap().peak_in_flight
     }
 }
 
@@ -121,7 +161,7 @@ impl Drop for TestWorkerApi {
 /// assert warm-slot lifecycle, not placement, and a closed gate issues no
 /// query — so the lazily-connected pool is never dialed. Placement rendering is
 /// covered by the pod-builder snapshots and by `build_pool_pod`'s own tests.
-fn disabled_node_group_placement() -> NodeGroupPlacementResolver {
+pub(super) fn disabled_node_group_placement() -> NodeGroupPlacementResolver {
     NodeGroupPlacementResolver::new(
         sqlx::PgPool::connect_lazy("postgresql://localhost/unused").unwrap(),
         false,
@@ -154,15 +194,18 @@ fn reconcile_stage_test_reconciler_inner() -> Reconciler {
             ready: ReflectorReady::always_ready(),
         },
         node_store,
-        store: WarmPoolStore::new(postgres.clone()),
+        store: WarmPoolStore::new(Db::from(postgres.clone())),
+        pool: Db::from(postgres.clone()),
         // Direct is only a placeholder: the tests using this never reach the substrate.
         substrate: Arc::new(Substrate::from_direct(DirectSubstrate::new(postgres))),
         namespace: "space".to_string(),
         pod_config: pool_pod_config(),
         warming_slot_timeout: DEFAULT_WARMING_SLOT_TIMEOUT,
+        unscheduled_warming_slot_timeout: None,
         claimed_slot_timeout: DEFAULT_CLAIMED_SLOT_TIMEOUT,
         max_concurrent_configs: DEFAULT_MAX_CONCURRENT_CONFIGS,
         create_permits: Arc::new(Semaphore::new(MAX_WARM_SLOT_CREATE_CONCURRENCY)),
+        observe_permits: Arc::new(Semaphore::new(MAX_WARM_SLOT_OBSERVE_CONCURRENCY)),
         io_timeouts: ReconcileIoTimeouts {
             postgres: DEFAULT_RECONCILE_POSTGRES_IO_TIMEOUT,
             k8s: DEFAULT_RECONCILE_K8S_IO_TIMEOUT,
@@ -172,9 +215,13 @@ fn reconcile_stage_test_reconciler_inner() -> Reconciler {
         inventory_publications: Mutex::new(HashMap::new()),
         orphan_sweep: crate::warm_pool_orphan_sweep::SweepConfig::default(),
         orphan_sweep_cursor: AtomicUsize::new(0),
+        config_reconcile_cursor: AtomicUsize::new(0),
+        unscheduled_reap_backoff: Mutex::new(UnscheduledReapBackoffState::default()),
         receipt_backstops: Mutex::new(ReceiptBackstopState::default()),
         node_group_placement: disabled_node_group_placement(),
         pass_report: Mutex::new(super::PassReport::default()),
+        shutdown_grace: None,
+        shutdown_token: CancellationToken::new(),
     }
 }
 
@@ -192,7 +239,7 @@ fn reconcile_test_reconciler_with_placement(
     }
 }
 
-fn reconcile_test_reconciler(
+pub(super) fn reconcile_test_reconciler(
     kube: Client,
     store: WarmPoolStore,
     postgres: sqlx::PgPool,
@@ -207,14 +254,17 @@ fn reconcile_test_reconciler(
         },
         node_store,
         store,
+        pool: Db::from(postgres.clone()),
         // Direct is only a placeholder: the tests using this never reach the substrate.
         substrate: Arc::new(Substrate::from_direct(DirectSubstrate::new(postgres))),
         namespace: "space".to_string(),
         pod_config: pool_pod_config(),
         warming_slot_timeout: DEFAULT_WARMING_SLOT_TIMEOUT,
+        unscheduled_warming_slot_timeout: None,
         claimed_slot_timeout: DEFAULT_CLAIMED_SLOT_TIMEOUT,
         max_concurrent_configs: DEFAULT_MAX_CONCURRENT_CONFIGS,
         create_permits: Arc::new(Semaphore::new(MAX_WARM_SLOT_CREATE_CONCURRENCY)),
+        observe_permits: Arc::new(Semaphore::new(MAX_WARM_SLOT_OBSERVE_CONCURRENCY)),
         io_timeouts: ReconcileIoTimeouts {
             postgres: DEFAULT_RECONCILE_POSTGRES_IO_TIMEOUT,
             k8s: DEFAULT_RECONCILE_K8S_IO_TIMEOUT,
@@ -224,13 +274,17 @@ fn reconcile_test_reconciler(
         inventory_publications: Mutex::new(HashMap::new()),
         orphan_sweep: crate::warm_pool_orphan_sweep::SweepConfig::default(),
         orphan_sweep_cursor: AtomicUsize::new(0),
+        config_reconcile_cursor: AtomicUsize::new(0),
+        unscheduled_reap_backoff: Mutex::new(UnscheduledReapBackoffState::default()),
         receipt_backstops: Mutex::new(ReceiptBackstopState::default()),
         node_group_placement: disabled_node_group_placement(),
         pass_report: Mutex::new(super::PassReport::default()),
+        shutdown_grace: None,
+        shutdown_token: CancellationToken::new(),
     }
 }
 
-async fn seeded_pool_config(store: &WarmPoolStore, config_id: Uuid) -> PoolConfig {
+pub(super) async fn seeded_pool_config(store: &WarmPoolStore, config_id: Uuid) -> PoolConfig {
     store
         .reconcilable_configs()
         .await
@@ -243,6 +297,9 @@ async fn seeded_pool_config(store: &WarmPoolStore, config_id: Uuid) -> PoolConfi
 
 struct FaultState {
     calls: usize,
+    in_flight: usize,
+    peak_in_flight: usize,
+    overlap_barrier: Option<Arc<tokio::sync::Barrier>>,
     faults: VecDeque<Fault>,
 }
 
@@ -274,16 +331,26 @@ impl Service<Request<GrpcBody>> for FaultyGrpcService {
 
     fn call(&mut self, request: Request<GrpcBody>) -> Self::Future {
         let path = request.uri().path().to_string();
-        let response = {
-            let mut state = self.state.lock().unwrap();
+        let state_arc = Arc::clone(&self.state);
+        let (response, overlap_barrier) = {
+            let mut state = state_arc.lock().unwrap();
             assert_eq!(path, SPACED_WAIT_READY);
             state.calls += 1;
-            match state.faults.pop_front() {
+            state.in_flight += 1;
+            state.peak_in_flight = state.peak_in_flight.max(state.in_flight);
+            let response = match state.faults.pop_front() {
                 Some(fault) => grpc_status_response(fault.code, fault.message),
                 None => grpc_ok_response(),
-            }
+            };
+            (response, state.overlap_barrier.clone())
         };
-        Box::pin(async move { Ok(response) })
+        Box::pin(async move {
+            if let Some(barrier) = overlap_barrier {
+                let _ = tokio::time::timeout(Duration::from_secs(1), barrier.wait()).await;
+            }
+            state_arc.lock().unwrap().in_flight -= 1;
+            Ok(response)
+        })
     }
 }
 
@@ -309,7 +376,24 @@ fn grpc_ok_response() -> Response<GrpcBody> {
         .unwrap()
 }
 
-async fn seed_pool_config(
+async fn seed_org(pool: &sqlx::PgPool, id: OrgId, name: &str, slug: String) -> TestResult {
+    pplx_space_accounts_store::organizations::create_organization(
+        pool,
+        pplx_space_accounts_store::NewOrganization {
+            id,
+            name: name.to_owned(),
+            slug,
+            parent_id: None,
+            theme_primary: None,
+            theme_secondary: None,
+            logo_url: None,
+        },
+    )
+    .await?;
+    Ok(())
+}
+
+pub(super) async fn seed_pool_config(
     pool: &sqlx::PgPool,
     template_name: &TemplateName,
     template_release_id: Uuid,
@@ -319,31 +403,26 @@ async fn seed_pool_config(
     let user_id = UserId::new();
     let org_id = OrgId::new();
 
-    sqlx::query(sql!(
-        "INSERT INTO organizations (id, name, slug)
-         VALUES ($1, 'Warm Pool Probe Test', $2)"
-    ))
-    .bind(org_id)
-    .bind(format!("warm-pool-probe-test-{org_id}"))
-    .execute(pool)
+    seed_org(
+        pool,
+        org_id,
+        "Warm Pool Probe Test",
+        format!("warm-pool-probe-test-{org_id}"),
+    )
     .await?;
-    sqlx::query(sql!(
-        "INSERT INTO users (id, email, password_hash, display_name, org_id, role)
-         VALUES ($1, $2, 'unused', 'Warm Pool Probe Test', $3, 'member')"
-    ))
-    .bind(user_id)
-    .bind(format!("warm-pool-probe-test-{user_id}@example.com"))
-    .bind(org_id)
-    .execute(pool)
+    pplx_space_accounts_store::users::create_user(
+        pool,
+        pplx_space_accounts_store::NewUser {
+            id: user_id,
+            email: format!("warm-pool-probe-test-{user_id}@example.com"),
+            password_hash: "unused".to_owned(),
+            display_name: "Warm Pool Probe Test".to_owned(),
+            org_id,
+            role: pplx_space_accounts_store::UserRole::Member,
+        },
+    )
     .await?;
-    sqlx::query(sql!(
-        "INSERT INTO templates (id, name, org_id) VALUES ($1, $2, $3)"
-    ))
-    .bind(Uuid::now_v7())
-    .bind(template_name.as_str())
-    .bind(org_id)
-    .execute(pool)
-    .await?;
+    insert_template(pool, template_name, org_id).await?;
     sqlx::query(sql!(
         "INSERT INTO template_releases (id, template_name, type, hash)
          VALUES ($1, $2, 'fc', $3)"
@@ -365,6 +444,47 @@ async fn seed_pool_config(
     .execute(pool)
     .await?;
 
+    Ok(())
+}
+
+/// Register `template_name`, owned by `org_id` and visible to every org.
+async fn insert_template(
+    pool: &sqlx::PgPool,
+    template_name: &TemplateName,
+    org_id: OrgId,
+) -> TestResult {
+    pplx_space_template_store::templates::insert_if_absent(
+        pool,
+        pplx_space_template_store::templates::NewTemplate {
+            id: pplx_space_template_model::TemplateId::new(),
+            name: template_name.as_str(),
+            description: None,
+            org_id: Some(org_id),
+            visibility: pplx_space_template_model::TemplateVisibility::Generic,
+            network_policy: &Default::default(),
+            desired_state: pplx_space_template_model::TemplateDesiredState::Present,
+        },
+    )
+    .await?
+    .ok_or_else(|| format!("template {template_name} is already registered"))?;
+    Ok(())
+}
+
+/// Record `execution` as the execution metadata of a release recording none.
+pub(super) async fn fill_execution_metadata(
+    pool: &sqlx::PgPool,
+    release: Uuid,
+    execution: &serde_json::Value,
+) -> TestResult {
+    let mut tx = pool.begin().await?;
+    if !pplx_space_template_release_store::registration::fill_execution_metadata(
+        &mut *tx, release, execution,
+    )
+    .await?
+    {
+        return Err("the release is missing or already records execution metadata".into());
+    }
+    tx.commit().await?;
     Ok(())
 }
 
@@ -514,7 +634,7 @@ fn mock_kubernetes_client_for_pool_creation() -> Client {
     ClientBuilder::new(service, "space").build()
 }
 
-fn kubernetes_json_response<T: serde::Serialize>(
+pub(super) fn kubernetes_json_response<T: serde::Serialize>(
     status: StatusCode,
     value: &T,
 ) -> Result<Response<KubeBody>, BoxError> {
@@ -575,6 +695,23 @@ async fn pod_create_timeout_keeps_warming_slot_row_for_later_observation() {
     let err = result.expect_err("pod create should time out");
 
     assert!(!super::should_cleanup_warming_slot_after_create_error(&err));
+    for (code, rsn, clean, nf) in [
+        (422, "Invalid", true, false),
+        (409, "AlreadyExists", false, false),
+        (500, "InternalError", false, false),
+        (400, "Failed to parse error data", false, false),
+        (404, "NotFound", true, true),
+        (404, "Failed to parse error data", false, false),
+    ] {
+        let s = kube::core::Status::failure("", rsn).with_code(code).boxed();
+        let e = KubeError::Api(s);
+        assert_eq!(super::is_not_found(&e), nf);
+        let io_err = TimedIoError::Operation(e);
+        assert_eq!(
+            super::should_cleanup_warming_slot_after_create_error(&io_err),
+            clean
+        );
+    }
 }
 
 #[test]
@@ -714,7 +851,7 @@ fn slot_matches_config_requires_cached_policy_and_namespace() {
 
     assert!(matches);
 
-    slot.disk_io_limits = pplx_space_common_core::types::DiskIoLimits::try_new(
+    slot.disk_io_limits = pplx_space_execution_spec::DiskIoLimits::try_new(
         5_000,
         slot.disk_io_limits.max_bandwidth_mib_per_sec(),
     )
@@ -777,6 +914,7 @@ async fn claimable_slot_metadata_rejects_running_pod_until_sandbox_started() {
         &SandboxPodView::from(pod.clone()),
         &FakeReadyProbe { started: false },
         "sha256:test",
+        &CancellationToken::new(),
     )
     .await;
 
@@ -793,6 +931,7 @@ async fn claimable_slot_metadata_accepts_started_sandbox() {
         &SandboxPodView::from(pod.clone()),
         &FakeReadyProbe { started: true },
         "sha256:test",
+        &CancellationToken::new(),
     )
     .await;
 
@@ -823,7 +962,7 @@ async fn observe_warming_slots_retries_not_started_probe_and_promotes_slot() -> 
     }
 
     let db = pg_test_db().await?;
-    let store = WarmPoolStore::new(db.pool.clone());
+    let store = WarmPoolStore::new(Db::from(db.pool.clone()));
     let template_name = TemplateName::parse("app-runtime")?;
     let template_release_id = Uuid::now_v7();
     let config_id = Uuid::now_v7();
@@ -884,6 +1023,7 @@ async fn observe_warming_slots_retries_not_started_probe_and_promotes_slot() -> 
         },
         node_store,
         store: store.clone(),
+        pool: Db::from(db.pool.clone()),
         // Direct is only a placeholder here: this test never reaches the substrate.
         substrate: Arc::new(Substrate::from_direct(DirectSubstrate::new(
             db.pool.clone(),
@@ -891,9 +1031,11 @@ async fn observe_warming_slots_retries_not_started_probe_and_promotes_slot() -> 
         namespace: "space".to_string(),
         pod_config: pool_pod_config(),
         warming_slot_timeout: DEFAULT_WARMING_SLOT_TIMEOUT,
+        unscheduled_warming_slot_timeout: None,
         claimed_slot_timeout: DEFAULT_CLAIMED_SLOT_TIMEOUT,
         max_concurrent_configs: DEFAULT_MAX_CONCURRENT_CONFIGS,
         create_permits: Arc::new(Semaphore::new(MAX_WARM_SLOT_CREATE_CONCURRENCY)),
+        observe_permits: Arc::new(Semaphore::new(MAX_WARM_SLOT_OBSERVE_CONCURRENCY)),
         io_timeouts: ReconcileIoTimeouts {
             postgres: DEFAULT_RECONCILE_POSTGRES_IO_TIMEOUT,
             k8s: DEFAULT_RECONCILE_K8S_IO_TIMEOUT,
@@ -906,9 +1048,13 @@ async fn observe_warming_slots_retries_not_started_probe_and_promotes_slot() -> 
         inventory_publications: Mutex::new(HashMap::new()),
         orphan_sweep: crate::warm_pool_orphan_sweep::SweepConfig::default(),
         orphan_sweep_cursor: AtomicUsize::new(0),
+        config_reconcile_cursor: AtomicUsize::new(0),
+        unscheduled_reap_backoff: Mutex::new(UnscheduledReapBackoffState::default()),
         receipt_backstops: Mutex::new(ReceiptBackstopState::default()),
         node_group_placement: disabled_node_group_placement(),
         pass_report: Mutex::new(super::PassReport::default()),
+        shutdown_grace: None,
+        shutdown_token: CancellationToken::new(),
     };
     let config = store
         .reconcilable_configs()
@@ -919,7 +1065,10 @@ async fn observe_warming_slots_retries_not_started_probe_and_promotes_slot() -> 
         .expect("seeded pool config is reconcilable");
 
     // act
-    let summary = reconciler.observe_warming_slots(&config).await?;
+    let empty = NodeHealthSnapshot::empty();
+    let summary = reconciler
+        .observe_warming_slots(&config, NodeEvictionScope::unobserved(&empty))
+        .await?;
 
     // assert
     assert_eq!(summary.marked_ready_slots, 1);
@@ -938,9 +1087,146 @@ async fn observe_warming_slots_retries_not_started_probe_and_promotes_slot() -> 
 }
 
 #[tokio::test]
+async fn observe_warming_slots_probes_slots_concurrently_within_permit_bound() -> TestResult {
+    if !pplx_space_test_env::enter_test_process(&[
+        (
+            "SPACE_INTERNAL_TOKEN",
+            Some(std::ffi::OsStr::new("warm-pool-probe-test-token")),
+        ),
+        (
+            "SPACE_INTERNAL_RPC_INSECURE_DEV",
+            Some(std::ffi::OsStr::new("true")),
+        ),
+    ]) {
+        return Ok(());
+    }
+
+    const SLOT_COUNT: usize = 4;
+    const PERMIT_BOUND: usize = 2;
+
+    let db = pg_test_db().await?;
+    let store = WarmPoolStore::new(Db::from(db.pool.clone()));
+    let template_name = TemplateName::parse("app-runtime")?;
+    let template_release_id = Uuid::now_v7();
+    let config_id = Uuid::now_v7();
+    let content_hash = ContentHash::new(Digest::sha256([0x44; 32]));
+    seed_pool_config(
+        &db.pool,
+        &template_name,
+        template_release_id,
+        config_id,
+        content_hash,
+    )
+    .await?;
+
+    let worker = TestWorkerApi::spawn_with_barrier(
+        vec![],
+        Some(Arc::new(tokio::sync::Barrier::new(PERMIT_BOUND))),
+    )
+    .await;
+    let (pod_store, mut pod_writer) = reflector::store();
+    pod_writer.apply_watcher_event(&Event::Init);
+    for idx in 0..SLOT_COUNT {
+        let pod_name = format!("space-sbx-{}-g1", Uuid::now_v7().simple());
+        store
+            .insert_warming_slot(NewPoolSlot {
+                config_id,
+                template_release_id,
+                reserved_sandbox_id: SandboxId::new(),
+                template_name: &template_name,
+                content_hash,
+                vcpu: VcpuCount::try_from_u32(2)?,
+                memory: MemorySize::mib(1024)?,
+                pod_name: &pod_name,
+                pod_namespace: "space",
+            })
+            .await?;
+        let mut pod = running_ready_pod(&format!("pod-uid-{idx}"), "127.0.0.1", "worker-1");
+        pod.metadata.name = Some(pod_name);
+        pod.metadata.namespace = Some("space".to_string());
+        pod.metadata.labels = Some(BTreeMap::from([
+            (
+                SANDBOX_POOL_ROLE_KEY.to_string(),
+                SANDBOX_POOL_ROLE_WARM.to_string(),
+            ),
+            (
+                SANDBOX_POOL_CONFIG_ID_KEY.to_string(),
+                config_id.to_string(),
+            ),
+        ]));
+        pod_writer.apply_watcher_event(&Event::InitApply(SandboxPodView::from(pod)));
+    }
+    pod_writer.apply_watcher_event(&Event::InitDone);
+
+    let (node_store, _) = reflector::store();
+    let reconciler = Reconciler {
+        kube: kubernetes_client_rejecting_requests(
+            "cache-based warming observation made a Kubernetes request",
+        ),
+        pod_cache: PodCache {
+            store: pod_store,
+            ready: ReflectorReady::always_ready(),
+        },
+        node_store,
+        store: store.clone(),
+        pool: Db::from(db.pool.clone()),
+        substrate: Arc::new(Substrate::from_direct(DirectSubstrate::new(
+            db.pool.clone(),
+        ))),
+        namespace: "space".to_string(),
+        pod_config: pool_pod_config(),
+        warming_slot_timeout: DEFAULT_WARMING_SLOT_TIMEOUT,
+        unscheduled_warming_slot_timeout: None,
+        claimed_slot_timeout: DEFAULT_CLAIMED_SLOT_TIMEOUT,
+        max_concurrent_configs: DEFAULT_MAX_CONCURRENT_CONFIGS,
+        create_permits: Arc::new(Semaphore::new(MAX_WARM_SLOT_CREATE_CONCURRENCY)),
+        observe_permits: Arc::new(Semaphore::new(PERMIT_BOUND)),
+        io_timeouts: ReconcileIoTimeouts {
+            postgres: DEFAULT_RECONCILE_POSTGRES_IO_TIMEOUT,
+            k8s: DEFAULT_RECONCILE_K8S_IO_TIMEOUT,
+            grpc_substrate: DEFAULT_RECONCILE_GRPC_SUBSTRATE_IO_TIMEOUT,
+        },
+        ready_probe: SbxManagerWarmSlotReadyProbe {
+            sandbox_proxy_port: worker.port(),
+            probe_timeout: WARM_SLOT_STARTED_PROBE_TIMEOUT,
+        },
+        inventory_publications: Mutex::new(HashMap::new()),
+        orphan_sweep: crate::warm_pool_orphan_sweep::SweepConfig::default(),
+        orphan_sweep_cursor: AtomicUsize::new(0),
+        config_reconcile_cursor: AtomicUsize::new(0),
+        unscheduled_reap_backoff: Mutex::new(UnscheduledReapBackoffState::default()),
+        receipt_backstops: Mutex::new(ReceiptBackstopState::default()),
+        node_group_placement: disabled_node_group_placement(),
+        pass_report: Mutex::new(super::PassReport::default()),
+        shutdown_grace: None,
+        shutdown_token: CancellationToken::new(),
+    };
+    let config = store
+        .reconcilable_configs()
+        .await?
+        .configs
+        .into_iter()
+        .find(|config| config.id == config_id)
+        .expect("seeded pool config is reconcilable");
+
+    let empty = NodeHealthSnapshot::empty();
+    let summary = reconciler
+        .observe_warming_slots(&config, NodeEvictionScope::unobserved(&empty))
+        .await?;
+
+    assert_eq!(summary.marked_ready_slots, SLOT_COUNT);
+    assert_eq!(worker.calls(SPACED_WAIT_READY), SLOT_COUNT);
+    assert_eq!(worker.peak_in_flight(), PERMIT_BOUND);
+    let counts = store.slot_counts(config_id).await?;
+    assert_eq!(counts.warming, 0);
+    assert_eq!(counts.ready, SLOT_COUNT as i64);
+    Ok(())
+}
+
+#[tokio::test]
 async fn observe_warming_slots_keeps_young_slot_missing_from_cache() -> TestResult {
     let db = pg_test_db().await?;
-    let store = WarmPoolStore::new(db.pool.clone());
+    let store = WarmPoolStore::new(Db::from(db.pool.clone()));
     let template_name = TemplateName::parse("app-runtime")?;
     let template_release_id = Uuid::now_v7();
     let config_id = Uuid::now_v7();
@@ -979,6 +1265,7 @@ async fn observe_warming_slots_keeps_young_slot_missing_from_cache() -> TestResu
         },
         node_store,
         store: store.clone(),
+        pool: Db::from(db.pool.clone()),
         // Direct is only a placeholder here: this test never reaches the substrate.
         substrate: Arc::new(Substrate::from_direct(DirectSubstrate::new(
             db.pool.clone(),
@@ -986,9 +1273,11 @@ async fn observe_warming_slots_keeps_young_slot_missing_from_cache() -> TestResu
         namespace: "space".to_string(),
         pod_config: pool_pod_config(),
         warming_slot_timeout: DEFAULT_WARMING_SLOT_TIMEOUT,
+        unscheduled_warming_slot_timeout: None,
         claimed_slot_timeout: DEFAULT_CLAIMED_SLOT_TIMEOUT,
         max_concurrent_configs: DEFAULT_MAX_CONCURRENT_CONFIGS,
         create_permits: Arc::new(Semaphore::new(MAX_WARM_SLOT_CREATE_CONCURRENCY)),
+        observe_permits: Arc::new(Semaphore::new(MAX_WARM_SLOT_OBSERVE_CONCURRENCY)),
         io_timeouts: ReconcileIoTimeouts {
             postgres: DEFAULT_RECONCILE_POSTGRES_IO_TIMEOUT,
             k8s: DEFAULT_RECONCILE_K8S_IO_TIMEOUT,
@@ -998,9 +1287,13 @@ async fn observe_warming_slots_keeps_young_slot_missing_from_cache() -> TestResu
         inventory_publications: Mutex::new(HashMap::new()),
         orphan_sweep: crate::warm_pool_orphan_sweep::SweepConfig::default(),
         orphan_sweep_cursor: AtomicUsize::new(0),
+        config_reconcile_cursor: AtomicUsize::new(0),
+        unscheduled_reap_backoff: Mutex::new(UnscheduledReapBackoffState::default()),
         receipt_backstops: Mutex::new(ReceiptBackstopState::default()),
         node_group_placement: disabled_node_group_placement(),
         pass_report: Mutex::new(super::PassReport::default()),
+        shutdown_grace: None,
+        shutdown_token: CancellationToken::new(),
     };
     let config = store
         .reconcilable_configs()
@@ -1010,7 +1303,10 @@ async fn observe_warming_slots_keeps_young_slot_missing_from_cache() -> TestResu
         .find(|config| config.id == config_id)
         .expect("seeded pool config is reconcilable");
 
-    let summary = reconciler.observe_warming_slots(&config).await?;
+    let empty = NodeHealthSnapshot::empty();
+    let summary = reconciler
+        .observe_warming_slots(&config, NodeEvictionScope::unobserved(&empty))
+        .await?;
 
     assert_eq!(summary.deleted_missing_pods, 0);
     assert_eq!(store.slot_counts(config_id).await?.warming, 1);
@@ -1020,7 +1316,7 @@ async fn observe_warming_slots_keeps_young_slot_missing_from_cache() -> TestResu
 #[tokio::test]
 async fn reconcile_config_refills_after_observation_failure() -> TestResult {
     let db = pg_test_db().await?;
-    let store = WarmPoolStore::new(db.pool.clone());
+    let store = WarmPoolStore::new(Db::from(db.pool.clone()));
     let template_name = TemplateName::parse("app-runtime")?;
     let template_release_id = Uuid::now_v7();
     let config_id = Uuid::now_v7();
@@ -1059,7 +1355,7 @@ async fn reconcile_config_refills_after_observation_failure() -> TestResult {
     config.target_ready_slots = 2;
 
     let summary = reconciler
-        .reconcile_config(&config, &HashSet::new())
+        .reconcile_config(&config, &NodeHealthSnapshot::empty())
         .await?;
 
     assert!(
@@ -1070,11 +1366,99 @@ async fn reconcile_config_refills_after_observation_failure() -> TestResult {
     assert_eq!(summary.failed_required_operations, 1);
     assert!(!summary.completed_required_operations());
     let counts = store.slot_counts(config_id).await?;
-    assert_eq!(counts.ready, 1);
+    assert_eq!(counts.ready, 0);
+    assert!(
+        store
+            .fence_stale_unbound_claimed_slot_for_delete(ready_slot.id, Duration::ZERO)
+            .await?
+    );
     assert_eq!(counts.warming, 1);
     let warming_slots = store.warming_slots(config_id).await?;
     assert_eq!(warming_slots[0].template_release_id, template_release_id);
     assert_eq!(warming_slots[0].content_hash, content_hash);
+
+    // Now fail `ObserveWarmingSlots` while another warming slot remains open,
+    // verifying refill still creates the remaining deficit up to
+    // `target_ready_slots` and charges surviving warming slots against worker
+    // `network-slots` headroom without double-spending them.
+    let surviving_warming = store
+        .insert_warming_slot(NewPoolSlot {
+            config_id,
+            template_release_id,
+            reserved_sandbox_id: SandboxId::new(),
+            template_name: &template_name,
+            content_hash,
+            vcpu: VcpuCount::try_from_u32(2)?,
+            memory: MemorySize::mib(1024)?,
+            pod_name: "space-sbx-warming-surviving-g1",
+            pod_namespace: "space",
+        })
+        .await?;
+    sqlx::query(sql!(
+        "UPDATE kubernetes_pool_slots
+         SET created_at = NOW() - INTERVAL '11 minutes'
+         WHERE id = $1"
+    ))
+    .bind(warming_slots[0].id)
+    .execute(&db.pool)
+    .await?;
+    let worker_snap = |slots: &'static str| {
+        super::readiness_tests::cap(
+            [super::readiness_tests::wnode_slots(
+                "worker-1",
+                false,
+                true,
+                super::readiness_tests::OK,
+                Some(slots),
+            )],
+            &pool_pod_config(),
+        )
+    };
+    config.target_ready_slots = 3;
+    config.refill_per_tick = 3;
+    config.max_warming_slots = 3;
+    observation_failure.store(true, Ordering::SeqCst);
+    let warming_obs_summary = reconciler
+        .reconcile_config(&config, &worker_snap("4"))
+        .await?;
+    assert!(
+        !observation_failure.load(Ordering::SeqCst),
+        "the injected warming-slot observation failure must be exercised"
+    );
+    assert_eq!(warming_obs_summary.failed_required_operations, 1);
+    assert!(!warming_obs_summary.completed_required_operations());
+    assert!(
+        store
+            .stale_unbound_claimed_slots(Duration::ZERO, 10)
+            .await?
+            .iter()
+            .any(|slot| slot.id == warming_slots[0].id)
+    );
+    assert_eq!(warming_obs_summary.created_slots, 2);
+    assert_eq!(store.slot_counts(config_id).await?.warming, 3);
+
+    sqlx::query(sql!(
+        "UPDATE kubernetes_pool_slots
+         SET created_at = NOW() - INTERVAL '11 minutes'
+         WHERE id = $1"
+    ))
+    .bind(surviving_warming.id)
+    .execute(&db.pool)
+    .await?;
+    config.target_ready_slots = 5;
+    config.refill_per_tick = 5;
+    config.max_warming_slots = 5;
+    observation_failure.store(true, Ordering::SeqCst);
+    let headroom_summary = reconciler
+        .reconcile_config(&config, &worker_snap("4"))
+        .await?;
+    assert!(!observation_failure.load(Ordering::SeqCst));
+    assert_eq!(headroom_summary.failed_required_operations, 1);
+    assert_eq!(
+        headroom_summary.created_slots, 2,
+        "2 surviving warming slots must stay charged against the 4-slot worker"
+    );
+    assert_eq!(store.slot_counts(config_id).await?.warming, 4);
     Ok(())
 }
 
@@ -1096,7 +1480,7 @@ async fn reconcile_config_refills_after_observation_failure() -> TestResult {
 #[tokio::test]
 async fn reconcile_config_refused_by_placement_still_runs_teardown() -> TestResult {
     let db = pg_test_db().await?;
-    let store = WarmPoolStore::new(db.pool.clone());
+    let store = WarmPoolStore::new(Db::from(db.pool.clone()));
     let template_name = TemplateName::parse("acme-private-tools")?;
     let template_release_id = Uuid::now_v7();
     let config_id = Uuid::now_v7();
@@ -1113,11 +1497,12 @@ async fn reconcile_config_refused_by_placement_still_runs_teardown() -> TestResu
     // the warm-pool subject's candidate set is empty and the resolver fails
     // closed. Phase 2 below seeds a generic group to show the refusal is by
     // *visibility* and not merely by an empty `node_groups` table.
-    sqlx::query(sql!(
-        "UPDATE templates SET visibility = 'org_specific' WHERE name = $1"
-    ))
-    .bind(template_name.as_str())
-    .execute(&db.pool)
+    pplx_space_template_store::templates::update_visibility(
+        &db.pool,
+        template_name.as_str(),
+        TemplateVisibility::OrgSpecific,
+        None,
+    )
     .await?;
     let config = seeded_pool_config(&store, config_id).await;
     // One annotatable worker, so "no worker was told to pull this template" is
@@ -1132,7 +1517,7 @@ async fn reconcile_config_refused_by_placement_still_runs_teardown() -> TestResu
     );
 
     let summary = reconciler
-        .reconcile_config(&config, &HashSet::new())
+        .reconcile_config(&config, &NodeHealthSnapshot::empty())
         .await
         .expect("a refused candidate set must not abort the config's tick");
 
@@ -1155,26 +1540,24 @@ async fn reconcile_config_refused_by_placement_still_runs_teardown() -> TestResu
         "an unhostable template must not be pulled onto any worker"
     );
     assert_eq!(summary.template_write_annotations, 0);
-    let slot_rows =
-        sqlx::query_scalar::<_, i64>(sql!("SELECT COUNT(*) FROM kubernetes_pool_slots"))
-            .fetch_one(&db.pool)
-            .await?;
-    assert_eq!(slot_rows, 0);
+    assert_eq!(store.newest_slot_id().await?, None);
 
     // Phase 2 — a generic group now exists, and the template is still
     // org-specific. Nothing changes: the refusal is a property of the
     // template's visibility, not of an empty node-group table, so the
     // mechanism this test names is the one operating.
-    sqlx::query(sql!(
-        "INSERT INTO node_groups (id, name, org_id, template_policy, is_default)
-         VALUES ($1, 'workers', NULL, 'default', TRUE)"
-    ))
-    .bind(Uuid::now_v7())
-    .execute(&db.pool)
-    .await?;
+    if !pplx_space_node_group_store::insert_default_node_group(
+        &db.pool,
+        NodeGroupId::new(),
+        &NodeGroupName::parse("workers")?,
+    )
+    .await?
+    {
+        return Err("a workers group or another default group already exists".into());
+    }
 
     let still_refused = reconciler
-        .reconcile_config(&config, &HashSet::new())
+        .reconcile_config(&config, &NodeHealthSnapshot::empty())
         .await
         .expect("a refused candidate set must not abort the config's tick");
 
@@ -1190,15 +1573,16 @@ async fn reconcile_config_refused_by_placement_still_runs_teardown() -> TestResu
     // template flipped back to generic. The pull happens and the slot fills,
     // which is what makes the two zeros above evidence rather than an artifact
     // of a fixture that could never have produced a one.
-    sqlx::query(sql!(
-        "UPDATE templates SET visibility = 'generic' WHERE name = $1"
-    ))
-    .bind(template_name.as_str())
-    .execute(&db.pool)
+    pplx_space_template_store::templates::update_visibility(
+        &db.pool,
+        template_name.as_str(),
+        TemplateVisibility::Generic,
+        None,
+    )
     .await?;
 
     let resolvable = reconciler
-        .reconcile_config(&config, &HashSet::new())
+        .reconcile_config(&config, &NodeHealthSnapshot::empty())
         .await
         .expect("a resolvable config reconciles");
 
@@ -1218,7 +1602,7 @@ async fn reconcile_config_refused_by_placement_still_runs_teardown() -> TestResu
 #[tokio::test]
 async fn reconcile_config_does_not_refill_when_slot_counts_fail() -> TestResult {
     let db = pg_test_db().await?;
-    let store = WarmPoolStore::new(db.pool.clone());
+    let store = WarmPoolStore::new(Db::from(db.pool.clone()));
     let template_name = TemplateName::parse("app-runtime")?;
     let template_release_id = Uuid::now_v7();
     let config_id = Uuid::now_v7();
@@ -1242,16 +1626,12 @@ async fn reconcile_config_does_not_refill_when_slot_counts_fail() -> TestResult 
     );
 
     let err = reconciler
-        .reconcile_config(&config, &HashSet::new())
+        .reconcile_config(&config, &NodeHealthSnapshot::empty())
         .await
         .expect_err("slot_counts failure must abort refill");
 
     assert!(err.to_string().contains("column \"state\" does not exist"));
-    let slot_rows =
-        sqlx::query_scalar::<_, i64>(sql!("SELECT COUNT(*) FROM kubernetes_pool_slots"))
-            .fetch_one(&db.pool)
-            .await?;
-    assert_eq!(slot_rows, 0);
+    assert_eq!(store.newest_slot_id().await?, None);
     Ok(())
 }
 
@@ -1261,76 +1641,82 @@ async fn seed_republished_policy_release(
     db: &TestDb,
 ) -> TestResult<(Uuid, ContentHash, TemplateName)> {
     let template_name = TemplateName::parse("ask-project-files")?;
-    let republished_release_id = Uuid::now_v7();
-    let current_release_id = Uuid::now_v7();
     let republished_hash = ContentHash::new(Digest::sha256([0x63; 32]));
     let current_hash = ContentHash::new(Digest::sha256([0x64; 32]));
     let org_id = OrgId::new();
-    sqlx::query(sql!(
-        "INSERT INTO organizations (id, name, slug)
-         VALUES ($1, 'Warm Pool Republish Test', $2)"
-    ))
-    .bind(org_id)
-    .bind(format!("warm-pool-republish-test-{org_id}"))
-    .execute(&db.pool)
+    seed_org(
+        &db.pool,
+        org_id,
+        "Warm Pool Republish Test",
+        format!("warm-pool-republish-test-{org_id}"),
+    )
     .await?;
-    sqlx::query(sql!(
-        "INSERT INTO templates (id, name, org_id) VALUES ($1, $2, $3)"
-    ))
-    .bind(Uuid::now_v7())
-    .bind(template_name.as_str())
-    .bind(org_id)
-    .execute(&db.pool)
+    insert_template(&db.pool, &template_name, org_id).await?;
+    // Published and tagged in turn: the republished build first, then the
+    // current one.
+    let mut published = Vec::new();
+    for hash in [&republished_hash, &current_hash] {
+        let mut tx = db.pool.begin().await?;
+        let release = pplx_space_template_release_store::registration::insert_release(
+            &mut *tx,
+            template_name.as_str(),
+            "fc",
+            &hash.to_string(),
+            None,
+            None,
+        )
+        .await?
+        .ok_or("the release is already registered")?;
+        tx.commit().await?;
+        pplx_space_template_store::release_tags::upsert(
+            &db.pool,
+            release.id,
+            template_name.as_str(),
+            &hash.to_string(),
+        )
+        .await?;
+        published.push(release.id);
+    }
+    let republished_release_id = published[0];
+    pplx_space_cluster_pool::upsert_fc_warm_pool_policy(
+        &db.pool,
+        &pplx_space_cluster_pool::WarmPoolPolicyUpsert {
+            template_name: template_name.as_str(),
+            vcpu: 2,
+            memory_mib: 1024,
+            disk_mib: None,
+            min_ready_slots: 1,
+            max_ready_slots: 10,
+            refill_per_tick: 1,
+            max_warming_slots: 1,
+            retain_releases: 1,
+            disk_io_max_operations_per_sec: None,
+            disk_io_max_bandwidth_mib_per_sec: None,
+            enabled: true,
+            reset_disk_to_template_default: false,
+            reset_disk_io_to_default: false,
+        },
+    )
     .await?;
-    sqlx::query(sql!(
-        "INSERT INTO template_releases (
-             id, template_name, type, hash, created_at
-         ) VALUES
-             ($1, $3, 'fc', $4, NOW() - INTERVAL '2 days'),
-             ($2, $3, 'fc', $5, NOW() - INTERVAL '1 day')"
-    ))
-    .bind(republished_release_id)
-    .bind(current_release_id)
-    .bind(template_name.as_str())
-    .bind(republished_hash.to_string())
-    .bind(current_hash.to_string())
-    .execute(&db.pool)
-    .await?;
-    sqlx::query(sql!(
-        "INSERT INTO template_release_tags (
-             template_release_id, template_name, tag, created_at, modified_at
-         ) VALUES
-             ($1, $3, $4, NOW() - INTERVAL '2 days', NOW() - INTERVAL '2 days'),
-             ($2, $3, $5, NOW() - INTERVAL '1 day', NOW() - INTERVAL '1 day')"
-    ))
-    .bind(republished_release_id)
-    .bind(current_release_id)
-    .bind(template_name.as_str())
-    .bind(republished_hash.to_string())
-    .bind(current_hash.to_string())
-    .execute(&db.pool)
-    .await?;
-    sqlx::query(sql!(
-        "INSERT INTO warm_pool_policies (
-             template_name, runtime, vcpu, memory_mib, min_ready_slots,
-             max_ready_slots, refill_per_tick, max_warming_slots, retain_releases
-         ) VALUES ($1, 'fc', 2, 1024, 1, 10, 1, 1, 1)"
-    ))
-    .bind(template_name.as_str())
-    .execute(&db.pool)
-    .await?;
-    sqlx::query(sql!(
-        "UPDATE template_release_tags
-         SET modified_at = NOW()
-         WHERE template_release_id = $1
-           AND tag = $2"
-    ))
-    .bind(republished_release_id)
-    .bind(republished_hash.to_string())
-    .execute(&db.pool)
+    pplx_space_template_store::release_tags::upsert(
+        &db.pool,
+        republished_release_id,
+        template_name.as_str(),
+        &republished_hash.to_string(),
+    )
     .await?;
 
     Ok((republished_release_id, republished_hash, template_name))
+}
+
+/// The first open slot of the first stored config that has one.
+async fn first_open_slot(store: &WarmPoolStore) -> TestResult<PoolSlot> {
+    for config in store.list_configs_with_counts().await? {
+        if let Some(slot) = store.open_slots(config.id).await?.into_iter().next() {
+            return Ok(slot);
+        }
+    }
+    Err("no open pool slot".into())
 }
 
 /// A reconciler over `store` that can create pool pods and never reaches the
@@ -1346,6 +1732,7 @@ fn pool_creating_reconciler(db: &TestDb, store: &WarmPoolStore) -> Reconciler {
         },
         node_store,
         store: store.clone(),
+        pool: Db::from(db.pool.clone()),
         // Direct is only a placeholder here: these passes never reach the substrate.
         substrate: Arc::new(Substrate::from_direct(DirectSubstrate::new(
             db.pool.clone(),
@@ -1353,9 +1740,11 @@ fn pool_creating_reconciler(db: &TestDb, store: &WarmPoolStore) -> Reconciler {
         namespace: "space".to_string(),
         pod_config: pool_pod_config(),
         warming_slot_timeout: DEFAULT_WARMING_SLOT_TIMEOUT,
+        unscheduled_warming_slot_timeout: None,
         claimed_slot_timeout: DEFAULT_CLAIMED_SLOT_TIMEOUT,
         max_concurrent_configs: DEFAULT_MAX_CONCURRENT_CONFIGS,
         create_permits: Arc::new(Semaphore::new(MAX_WARM_SLOT_CREATE_CONCURRENCY)),
+        observe_permits: Arc::new(Semaphore::new(MAX_WARM_SLOT_OBSERVE_CONCURRENCY)),
         io_timeouts: ReconcileIoTimeouts {
             postgres: DEFAULT_RECONCILE_POSTGRES_IO_TIMEOUT,
             k8s: DEFAULT_RECONCILE_K8S_IO_TIMEOUT,
@@ -1365,16 +1754,20 @@ fn pool_creating_reconciler(db: &TestDb, store: &WarmPoolStore) -> Reconciler {
         inventory_publications: Mutex::new(HashMap::new()),
         orphan_sweep: crate::warm_pool_orphan_sweep::SweepConfig::default(),
         orphan_sweep_cursor: AtomicUsize::new(0),
+        config_reconcile_cursor: AtomicUsize::new(0),
+        unscheduled_reap_backoff: Mutex::new(UnscheduledReapBackoffState::default()),
         receipt_backstops: Mutex::new(ReceiptBackstopState::default()),
         node_group_placement: disabled_node_group_placement(),
         pass_report: Mutex::new(super::PassReport::default()),
+        shutdown_grace: None,
+        shutdown_token: CancellationToken::new(),
     }
 }
 
 #[tokio::test]
 async fn reconcile_once_starts_preparing_republished_exact_release() -> TestResult {
     let db = pg_test_db().await?;
-    let store = WarmPoolStore::new(db.pool.clone());
+    let store = WarmPoolStore::new(Db::from(db.pool.clone()));
     let (republished_release_id, republished_hash, template_name) =
         seed_republished_policy_release(&db).await?;
     let reconciler = pool_creating_reconciler(&db, &store);
@@ -1382,23 +1775,32 @@ async fn reconcile_once_starts_preparing_republished_exact_release() -> TestResu
     let summary = reconciler.reconcile_once().await?;
 
     assert_eq!(summary.created_slots, 1);
-    let (template_release_id, target_ready_slots, enabled, managed_by) =
-        sqlx::query_as::<_, (Uuid, i32, bool, String)>(sql!(
-            "SELECT template_release_id, target_ready_slots, enabled, managed_by
-             FROM kubernetes_pool_configs"
-        ))
-        .fetch_one(&db.pool)
-        .await?;
+    let configs = store.list_configs_with_counts().await?;
+    let config = configs.first().ok_or("the pass stored a pool config")?;
+    let (template_release_id, target_ready_slots, enabled, managed_by) = (
+        config.template_release_id,
+        config.target_ready_slots,
+        config.enabled,
+        config.managed_by.as_str(),
+    );
     assert_eq!(template_release_id, republished_release_id);
     assert_eq!(target_ready_slots, 1);
     assert!(enabled);
     assert_eq!(managed_by, "autoscaler");
-    let slot = sqlx::query_as::<_, (Uuid, String, String, String)>(sql!(
-        "SELECT template_release_id, template_name, content_hash, state
-         FROM kubernetes_pool_slots"
-    ))
-    .fetch_one(&db.pool)
-    .await?;
+    let slot = store
+        .open_slots(config.id)
+        .await?
+        .into_iter()
+        .next()
+        .map(|slot| {
+            (
+                slot.template_release_id,
+                slot.template_name.to_string(),
+                slot.content_hash.to_string(),
+                slot.state.as_str().to_owned(),
+            )
+        })
+        .ok_or("the pass opened a slot")?;
     assert_eq!(
         slot,
         (
@@ -1418,7 +1820,7 @@ async fn reconcile_once_starts_preparing_republished_exact_release() -> TestResu
 #[tokio::test]
 async fn reconcile_once_reconciles_stored_configs_when_autoscaling_fails() -> TestResult {
     let db = pg_test_db().await?;
-    let store = WarmPoolStore::new(db.pool.clone());
+    let store = WarmPoolStore::new(Db::from(db.pool.clone()));
     let (republished_release_id, _, _) = seed_republished_policy_release(&db).await?;
     // Deleting retired configs is the step's last write, and it runs even when
     // nothing is retired. Nothing else in a pass deletes a pool config. An
@@ -1453,11 +1855,7 @@ async fn reconcile_once_reconciles_stored_configs_when_autoscaling_fails() -> Te
         reconciler.take_pass_report().autoscale,
         AutoscaleOutcome::Failed
     );
-    let slot_release_id = sqlx::query_scalar::<_, Uuid>(sql!(
-        "SELECT template_release_id FROM kubernetes_pool_slots"
-    ))
-    .fetch_one(&db.pool)
-    .await?;
+    let slot_release_id = first_open_slot(&store).await?.template_release_id;
     assert_eq!(slot_release_id, republished_release_id);
 
     Ok(())
@@ -1470,7 +1868,7 @@ fn warm_slot_probe_retry_classification_treats_not_started_as_transient() {
         timeout_ms: 300,
     });
     assert_eq!(warm_slot_probe_outcome(&timeout), ProbeOutcome::Timeout);
-    assert!(is_retryable_warm_slot_probe_error(&timeout));
+    assert!(!is_retryable_warm_slot_probe_error(&timeout));
     assert_eq!(warm_slot_probe_failure_reason(&timeout), "probe_timeout");
 
     let unavailable = WarmSlotProbeAttemptError::Probe(WarmSlotProbeError::WaitReadyStatus(
@@ -1486,7 +1884,7 @@ fn warm_slot_probe_retry_classification_treats_not_started_as_transient() {
     let deadline_exceeded = WarmSlotProbeAttemptError::Probe(WarmSlotProbeError::WaitReadyStatus(
         tonic::Status::deadline_exceeded("deadline exceeded"),
     ));
-    assert!(is_retryable_warm_slot_probe_error(&deadline_exceeded));
+    assert!(!is_retryable_warm_slot_probe_error(&deadline_exceeded));
     assert_eq!(
         warm_slot_probe_failure_reason(&deadline_exceeded),
         "wait_ready_deadline_exceeded"
@@ -1582,6 +1980,7 @@ fn summary_delete_counts_maps_every_delete_field_to_its_reason() {
         deleted_orphaned_receipts: 23,
         deleted_cleanup_pending_slots: 17,
         deleted_cordoned_slots: 19,
+        deleted_unhealthy_node_slots: 29,
         ..Default::default()
     };
 
@@ -1597,11 +1996,12 @@ fn summary_delete_counts_maps_every_delete_field_to_its_reason() {
             (SlotDeleteReason::OrphanedReceipt, 23),
             (SlotDeleteReason::CleanupPending, 17),
             (SlotDeleteReason::Cordoned, 19),
+            (SlotDeleteReason::UnhealthyNode, 29),
         ]
     );
     assert_eq!(
         summary.deleted_slots(),
-        2 + 3 + 5 + 7 + 11 + 13 + 17 + 19 + 23
+        2 + 3 + 5 + 7 + 11 + 13 + 17 + 19 + 23 + 29
     );
 }
 
@@ -1843,6 +2243,95 @@ fn template_write_request_targets_exact_pool_release_digest() {
     assert_eq!(request.to_string(), format!("seed@{}", config.content_hash));
 }
 
+/// With the environment placement gate on, a pool of a twin asks nodes for
+/// that environment's build and counts only its partition's presence label;
+/// otherwise the write is the digest in any partition, as before twins.
+#[test]
+fn a_pool_requiring_its_environment_asks_nodes_for_that_environment_s_build() {
+    let config = pool_config(10, 3, 5);
+    let environment: pplx_space_execution_spec::EnvironmentReference =
+        format!("sha256:{}", "e".repeat(64)).parse().unwrap();
+    let request = template_write_request(&config);
+
+    let unbound = template_write_target(&config, None);
+    assert_eq!(
+        unbound,
+        TemplateWriteTarget {
+            presence_label: template_build_presence_label_key(
+                config.template_name.as_str(),
+                &config.content_hash.to_string(),
+            ),
+            annotation_key: template_write_annotation_key_for(&request),
+            annotation_value: request.to_string(),
+            environment: None,
+        }
+    );
+
+    let bound = template_write_target(&config, Some(environment));
+    let write = TemplateEnvironmentWrite::new(request, environment).unwrap();
+    assert_eq!(
+        bound,
+        TemplateWriteTarget {
+            presence_label: pplx_space_sandbox_pod::template_partition_presence_label_key(
+                config.template_name.as_str(),
+                &config.content_hash.to_string(),
+                PodEnvironment {
+                    reference: environment,
+                    required: true,
+                }
+                .cache_partition(),
+            ),
+            annotation_key: write.annotation_key(),
+            annotation_value: write.annotation_value(),
+            environment: Some(environment),
+        }
+    );
+    // A node publishing the environment and holding only another
+    // partition's build of the digest still needs the write. One that
+    // doesn't publish it isn't asked: no pod requiring it lands there.
+    let pod_config = pool_pod_config();
+    let environment_label = pplx_space_sandbox_pod::environment_label_key(&environment);
+    let node = |publishes: bool| {
+        let mut labels = vec![
+            (
+                pod_config.sandbox_node_selector_key.as_str(),
+                pod_config.sandbox_node_selector_value.as_str(),
+            ),
+            (
+                unbound.presence_label.as_str(),
+                TEMPLATE_PRESENT_LABEL_VALUE,
+            ),
+        ];
+        if publishes {
+            labels.push((
+                environment_label.as_str(),
+                pplx_space_sandbox_pod::ENVIRONMENT_USABLE_LABEL_VALUE,
+            ));
+        }
+        node_with_metadata(labels, [])
+    };
+    assert!(needs_template_write_annotation(
+        &node(true),
+        &pod_config,
+        &bound
+    ));
+    assert!(!needs_template_write_annotation(
+        &node(false),
+        &pod_config,
+        &bound
+    ));
+    // The write of the digest in any partition doesn't depend on it.
+    let unscoped = TemplateWriteTarget {
+        presence_label: bound.presence_label.clone(),
+        ..unbound
+    };
+    assert!(needs_template_write_annotation(
+        &node(false),
+        &pod_config,
+        &unscoped
+    ));
+}
+
 #[test]
 fn template_write_node_list_params_filters_to_sandbox_nodes() {
     let pod_config = pool_pod_config();
@@ -1912,22 +2401,23 @@ fn cached_cordoned_node_names_filters_reflector_state() {
     )));
     node_writer.apply_watcher_event(&Event::InitDone);
 
-    let names = cached_cordoned_node_names(&node_store);
-
-    assert_eq!(names, HashSet::from(["cordoned-worker".to_string()]));
+    let cfg = pool_pod_config();
+    let (pod_store, _) = reflector::store();
+    let snap = NodeHealthSnapshot::capture(&node_store, &pod_store, &cfg);
+    let reason = |n| snap.eviction_reason(n, &cfg, false, None, None);
+    assert_eq!(
+        reason("cordoned-worker"),
+        Some(UnhealthyNodeReason::Cordoned)
+    );
+    assert_eq!(reason("schedulable-worker"), None);
+    assert_eq!(reason("unset-worker"), None);
 }
 
 #[test]
 fn matching_node_without_template_presence_needs_template_write_annotation() {
     let config = pool_config(10, 3, 5);
     let pod_config = pool_pod_config();
-    let request = template_write_request(&config);
-    let annotation_key = template_write_annotation_key_for(&request);
-    let annotation_value = request.to_string();
-    let presence_label = template_build_presence_label_key(
-        config.template_name.as_str(),
-        &config.content_hash.to_string(),
-    );
+    let target = template_write_target(&config, None);
     let node = node_with_metadata(
         [(
             pod_config.sandbox_node_selector_key.as_str(),
@@ -1936,33 +2426,21 @@ fn matching_node_without_template_presence_needs_template_write_annotation() {
         [],
     );
 
-    assert!(needs_template_write_annotation(
-        &node,
-        &pod_config,
-        &presence_label,
-        &annotation_key,
-        &annotation_value,
-    ));
+    assert!(needs_template_write_annotation(&node, &pod_config, &target,));
 }
 
 #[test]
 fn node_with_template_presence_does_not_need_template_write_annotation() {
     let config = pool_config(10, 3, 5);
     let pod_config = pool_pod_config();
-    let request = template_write_request(&config);
-    let annotation_key = template_write_annotation_key_for(&request);
-    let annotation_value = request.to_string();
-    let presence_label = template_build_presence_label_key(
-        config.template_name.as_str(),
-        &config.content_hash.to_string(),
-    );
+    let target = template_write_target(&config, None);
     let node = node_with_metadata(
         [
             (
                 pod_config.sandbox_node_selector_key.as_str(),
                 pod_config.sandbox_node_selector_value.as_str(),
             ),
-            (&presence_label, TEMPLATE_PRESENT_LABEL_VALUE),
+            (target.presence_label.as_str(), TEMPLATE_PRESENT_LABEL_VALUE),
         ],
         [],
     );
@@ -1970,9 +2448,7 @@ fn node_with_template_presence_does_not_need_template_write_annotation() {
     assert!(!needs_template_write_annotation(
         &node,
         &pod_config,
-        &presence_label,
-        &annotation_key,
-        &annotation_value,
+        &target,
     ));
 }
 
@@ -1980,27 +2456,22 @@ fn node_with_template_presence_does_not_need_template_write_annotation() {
 fn node_with_existing_matching_template_write_annotation_is_current() {
     let config = pool_config(10, 3, 5);
     let pod_config = pool_pod_config();
-    let request = template_write_request(&config);
-    let annotation_key = template_write_annotation_key_for(&request);
-    let annotation_value = request.to_string();
-    let presence_label = template_build_presence_label_key(
-        config.template_name.as_str(),
-        &config.content_hash.to_string(),
-    );
+    let target = template_write_target(&config, None);
     let node = node_with_metadata(
         [(
             pod_config.sandbox_node_selector_key.as_str(),
             pod_config.sandbox_node_selector_value.as_str(),
         )],
-        [(annotation_key.as_str(), annotation_value.as_str())],
+        [(
+            target.annotation_key.as_str(),
+            target.annotation_value.as_str(),
+        )],
     );
 
     assert!(!needs_template_write_annotation(
         &node,
         &pod_config,
-        &presence_label,
-        &annotation_key,
-        &annotation_value,
+        &target,
     ));
 }
 
@@ -2055,15 +2526,17 @@ fn reconcile_config_stage_or_continue_marks_failure_and_returns_empty_work() {
         .unwrap();
     let reconciler = reconcile_stage_test_reconciler(&runtime);
 
-    let summary = runtime.block_on(reconciler.reconcile_config_stage_or_continue(
-        &config,
-        super::ConfigStage::ObserveWarmingSlots,
-        async {
-            Err(super::WarmPoolError::io(std::io::Error::other(
-                "transient stage failure",
-            )))
-        },
-    ));
+    let summary = runtime
+        .block_on(reconciler.reconcile_config_stage_or_continue(
+            &config,
+            super::ConfigStage::ObserveWarmingSlots,
+            async {
+                Err(super::WarmPoolError::io(std::io::Error::other(
+                    "transient stage failure",
+                )))
+            },
+        ))
+        .expect("non-shutdown stage error should degrade to failed_required_operations");
 
     assert_eq!(
         summary,
@@ -2134,7 +2607,7 @@ fn target_open_slots_is_zero_for_encryptable_configs() {
     assert_eq!(target_open_slots(&config), 0);
 }
 
-fn pool_pod_config() -> SandboxPodConfigValues {
+pub(super) fn pool_pod_config() -> SandboxPodConfigValues {
     SandboxPodConfigValues {
         sandbox_image: DEFAULT_SANDBOX_POD_IMAGE.to_string(),
         runtime_class_name: DEFAULT_SANDBOX_RUNTIME_CLASS.to_string(),
@@ -2189,7 +2662,7 @@ fn pod_with_labels<'a>(name: &str, labels: impl IntoIterator<Item = (&'a str, &'
     }
 }
 
-fn pool_slot_created_at(created_at: OffsetDateTime) -> PoolSlot {
+pub(super) fn pool_slot_created_at(created_at: OffsetDateTime) -> PoolSlot {
     PoolSlot {
         id: Uuid::from_str("019e5f46-5374-7e42-b1e3-a604b80a4a62").unwrap(),
         config_id: Uuid::from_str("019e5f46-5889-76d1-af26-815258e35f40").unwrap(),
@@ -2246,7 +2719,7 @@ fn pod_with_phase(phase: &str) -> Pod {
     }
 }
 
-fn running_ready_pod(uid: &str, pod_ip: &str, node_name: &str) -> Pod {
+pub(super) fn running_ready_pod(uid: &str, pod_ip: &str, node_name: &str) -> Pod {
     Pod {
         metadata: ObjectMeta {
             uid: Some(uid.to_string()),
@@ -2283,8 +2756,13 @@ impl WarmSlotReadyProbe for FakeReadyProbe {
         _slot: &PoolSlot,
         _metadata: &crate::pod::ReadyPodMetadata,
         _content_hash: &str,
-    ) -> bool {
-        self.started
+        _shutdown_token: &CancellationToken,
+    ) -> WarmSlotProbeResult {
+        if self.started {
+            WarmSlotProbeResult::Started
+        } else {
+            WarmSlotProbeResult::NotReady
+        }
     }
 }
 
@@ -2306,20 +2784,16 @@ fn node_with_name_and_unschedulable(name: &str, unschedulable: Option<bool>) -> 
 
 #[test]
 fn node_is_cordoned_true_only_when_unschedulable_set() {
-    assert!(super::node_is_cordoned(&node_with_unschedulable(Some(
-        true
-    ))));
+    assert!(node_is_cordoned(&node_with_unschedulable(Some(true))));
 }
 
 #[test]
 fn node_is_cordoned_false_when_schedulable_unset_or_no_spec() {
     // Explicit `false`, absent field, and a missing spec entirely all
     // mean schedulable — warm capacity must NOT be evicted off them.
-    assert!(!super::node_is_cordoned(&node_with_unschedulable(Some(
-        false
-    ))));
-    assert!(!super::node_is_cordoned(&node_with_unschedulable(None)));
-    assert!(!super::node_is_cordoned(&Node::default()));
+    assert!(!node_is_cordoned(&node_with_unschedulable(Some(false))));
+    assert!(!node_is_cordoned(&node_with_unschedulable(None)));
+    assert!(!node_is_cordoned(&Node::default()));
 }
 
 #[tokio::test]
@@ -2473,10 +2947,13 @@ async fn reconcile_configs_runs_configs_concurrently_and_isolates_failures() {
                         slow_started.notify_one();
                         release_slow.notified().await;
                         completed_tx.send(config.id).unwrap();
-                        return Ok(ReconcileSummary {
-                            created_slots: 1,
-                            ..Default::default()
-                        });
+                        return Ok((
+                            ReconcileSummary {
+                                created_slots: 1,
+                                ..Default::default()
+                            },
+                            None,
+                        ));
                     }
 
                     completed_tx.send(config.id).unwrap();
@@ -2486,10 +2963,13 @@ async fn reconcile_configs_runs_configs_concurrently_and_isolates_failures() {
                         )));
                     }
 
-                    Ok(ReconcileSummary {
-                        marked_ready_slots: 1,
-                        ..Default::default()
-                    })
+                    Ok((
+                        ReconcileSummary {
+                            marked_ready_slots: 1,
+                            ..Default::default()
+                        },
+                        None,
+                    ))
                 }
             })
             .await
@@ -2556,4 +3036,377 @@ async fn receipt_backstops_are_noops_inside_the_cadence_interval() {
         state.dead_claimed_lap.is_some(),
         "a gated tick must not move the sweep lap"
     );
+}
+
+/// A refill hands the config's environment to the pods it creates: with the
+/// gate on, a warm pod of a bound release records the release's environment
+/// and requires its label.
+#[tokio::test]
+async fn refill_creates_pool_pods_that_require_the_release_environment() -> TestResult {
+    use pplx_space_api::controllers::substrate::environment_placement::EnvironmentPlacementGate;
+    const E1: &str = "sha256:1111111111111111111111111111111111111111111111111111111111111111";
+    let db = pg_test_db().await?;
+    let store = WarmPoolStore::new(Db::from(db.pool.clone()));
+    let template_name = TemplateName::parse("app-runtime")?;
+    let template_release_id = Uuid::now_v7();
+    let config_id = Uuid::now_v7();
+    seed_pool_config(
+        &db.pool,
+        &template_name,
+        template_release_id,
+        config_id,
+        ContentHash::new(Digest::sha256([0x45; 32])),
+    )
+    .await?;
+    fill_execution_metadata(
+        &db.pool,
+        template_release_id,
+        &serde_json::json!({"environment": E1, "components": []}),
+    )
+    .await?;
+    let creates: Arc<Mutex<Vec<serde_json::Value>>> = Arc::default();
+    let captured = Arc::clone(&creates);
+    let kube = ClientBuilder::new(
+        tower::service_fn(move |request: Request<KubeBody>| {
+            let captured = Arc::clone(&captured);
+            async move {
+                match (request.method().clone(), request.uri().path()) {
+                    (Method::POST, "/api/v1/namespaces/space/pods") => {
+                        let body = http_body_util::BodyExt::collect(request.into_body())
+                            .await?
+                            .to_bytes();
+                        let pod: serde_json::Value = serde_json::from_slice(&body)?;
+                        captured.lock().unwrap().push(pod.clone());
+                        kubernetes_json_response(StatusCode::CREATED, &pod)
+                    }
+                    _ => kubernetes_json_response(
+                        StatusCode::OK,
+                        &serde_json::json!({
+                            "apiVersion": "v1",
+                            "kind": "List",
+                            "metadata": {},
+                            "items": []
+                        }),
+                    ),
+                }
+            }
+        }),
+        "space",
+    )
+    .build();
+    let reconciler = Reconciler {
+        substrate: Arc::new(Substrate::from_direct(
+            DirectSubstrate::new(db.pool.clone())
+                .with_environment_placement_gate(EnvironmentPlacementGate::On),
+        )),
+        ..reconcile_test_reconciler(kube, store.clone(), db.pool.clone())
+    };
+    let config = seeded_pool_config(&store, config_id).await;
+
+    let summary = reconciler
+        .reconcile_config(&config, &NodeHealthSnapshot::empty())
+        .await?;
+
+    assert_eq!(summary.created_slots, 1);
+    let creates = creates.lock().unwrap();
+    let [pod] = creates.as_slice() else {
+        panic!("expected one pool pod create, got {}", creates.len());
+    };
+    let pod = pplx_space_api::controllers::substrate::kubernetes::SandboxPodView::from(
+        serde_json::from_value::<Pod>(pod.clone())?,
+    );
+    assert_eq!(
+        pod.annotation(
+            pplx_space_api::controllers::substrate::kubernetes::SandboxPodKey::Environment
+        ),
+        Some(E1)
+    );
+    assert!(pod.requires_environment_label());
+    Ok(())
+}
+
+/// With the gate on, the create stage reads the pods' environment afresh. A
+/// release without a binding takes its build's holders', and a holder that
+/// reports one while the tick asks nodes for the build (here, during the node
+/// list) is what the pods have to require.
+#[tokio::test]
+async fn refill_requires_the_environment_a_holder_reported_during_the_tick() -> TestResult {
+    use pplx_space_api::controllers::substrate::environment_placement::EnvironmentPlacementGate;
+    const E1: &str = "sha256:1111111111111111111111111111111111111111111111111111111111111111";
+    let db = pg_test_db().await?;
+    let store = WarmPoolStore::new(Db::from(db.pool.clone()));
+    let template_name = TemplateName::parse("app-runtime")?;
+    let template_release_id = Uuid::now_v7();
+    let config_id = Uuid::now_v7();
+    let content_hash = ContentHash::new(Digest::sha256([0x49; 32]));
+    seed_pool_config(
+        &db.pool,
+        &template_name,
+        template_release_id,
+        config_id,
+        content_hash,
+    )
+    .await?;
+    let holder = Uuid::now_v7();
+    // A Kubernetes worker, as its Node's registration records it.
+    let mut conn = db.pool.acquire().await?;
+    pplx_space_node_registration_store::register_k8s_node(
+        &mut *conn,
+        pplx_space_node_registration_store::K8sNodeRegistration {
+            node_id: NodeId::from_uuid(holder),
+            name: "synthetic-holder",
+            uid: "synthetic-holder-uid",
+            role: NodeRole::Worker,
+            address: Some("10.9.8.7"),
+            state: "registered",
+            manage_state: true,
+            instance_id: None,
+        },
+        |_| {},
+    )
+    .await?;
+    drop(conn);
+    let creates: Arc<Mutex<Vec<serde_json::Value>>> = Arc::default();
+    let captured = Arc::clone(&creates);
+    let pool = db.pool.clone();
+    let hash = content_hash.to_string();
+    let kube = ClientBuilder::new(
+        tower::service_fn(move |request: Request<KubeBody>| {
+            let captured = Arc::clone(&captured);
+            let pool = pool.clone();
+            let hash = hash.clone();
+            async move {
+                match (request.method().clone(), request.uri().path()) {
+                    (Method::POST, "/api/v1/namespaces/space/pods") => {
+                        let body = http_body_util::BodyExt::collect(request.into_body())
+                            .await?
+                            .to_bytes();
+                        let pod: serde_json::Value = serde_json::from_slice(&body)?;
+                        captured.lock().unwrap().push(pod.clone());
+                        kubernetes_json_response(StatusCode::CREATED, &pod)
+                    }
+                    (Method::GET, "/api/v1/nodes") => {
+                        // The holder reports the build's environment while
+                        // the tick asks nodes to write it.
+                        pplx_space_node_template_inventory_store::upsert_published_templates(
+                            &pool,
+                            NodeId::from_uuid(holder),
+                            &serde_json::json!([{
+                                "template_name": "app-runtime",
+                                "content_hash": hash,
+                                "runtime": "fc",
+                                "arch": "aarch64",
+                                "has_base_snapshot": true,
+                                "vcpu": 1,
+                                "memory_mib": 512,
+                                "guest_os": "linux",
+                                "state_format_name": "firecracker-snapshot",
+                                "state_format_version": "9.0.0",
+                                "execution_metadata": { "environment": E1 },
+                            }]),
+                        )
+                        .await?;
+                        kubernetes_json_response(
+                            StatusCode::OK,
+                            &serde_json::json!({
+                                "apiVersion": "v1",
+                                "kind": "List",
+                                "metadata": {},
+                                "items": []
+                            }),
+                        )
+                    }
+                    _ => kubernetes_json_response(
+                        StatusCode::OK,
+                        &serde_json::json!({
+                            "apiVersion": "v1",
+                            "kind": "List",
+                            "metadata": {},
+                            "items": []
+                        }),
+                    ),
+                }
+            }
+        }),
+        "space",
+    )
+    .build();
+    let reconciler = Reconciler {
+        substrate: Arc::new(Substrate::from_direct(
+            DirectSubstrate::new(db.pool.clone())
+                .with_environment_placement_gate(EnvironmentPlacementGate::On),
+        )),
+        ..reconcile_test_reconciler(kube, store.clone(), db.pool.clone())
+    };
+    let config = seeded_pool_config(&store, config_id).await;
+
+    let summary = reconciler
+        .reconcile_config(&config, &NodeHealthSnapshot::empty())
+        .await?;
+
+    assert_eq!(summary.created_slots, 1);
+    let creates = creates.lock().unwrap();
+    let [pod] = creates.as_slice() else {
+        panic!("expected one pool pod create, got {}", creates.len());
+    };
+    let pod = pplx_space_api::controllers::substrate::kubernetes::SandboxPodView::from(
+        serde_json::from_value::<Pod>(pod.clone())?,
+    );
+    assert_eq!(
+        pod.annotation(
+            pplx_space_api::controllers::substrate::kubernetes::SandboxPodKey::Environment
+        ),
+        Some(E1)
+    );
+    assert!(pod.requires_environment_label());
+    Ok(())
+}
+
+/// The environment read is bounded like the placement read. With the gate on
+/// it runs before the teardown stages: a stalled read times out, the tick runs
+/// on and creates nothing, and the failure is booked. In shadow a stalled read
+/// reads as unbound, so the refill creates as it would with the gate off.
+#[tokio::test]
+async fn a_stalled_environment_read_is_bounded_and_shadow_places_as_off() -> TestResult {
+    use pplx_space_api::controllers::substrate::environment_placement::EnvironmentPlacementGate;
+    let on = stalled_environment_read_tick(EnvironmentPlacementGate::On, 0x47).await?;
+    assert_eq!(on.created_slots, 0);
+    assert_eq!(on.failed_required_operations, 1);
+    let shadow = stalled_environment_read_tick(EnvironmentPlacementGate::Shadow, 0x48).await?;
+    assert_eq!(shadow.created_slots, 1);
+    assert_eq!(shadow.failed_required_operations, 0);
+    Ok(())
+}
+
+/// One reconcile tick of a fresh pool config under `gate`, while a lock on the
+/// inventory table stalls the environment read.
+async fn stalled_environment_read_tick(
+    gate: pplx_space_api::controllers::substrate::environment_placement::EnvironmentPlacementGate,
+    digest_byte: u8,
+) -> TestResult<ReconcileSummary> {
+    // Room for the lock's holder and the abandoned read's connection.
+    let db = pplx_space_db_test_fixtures::pg_test_db_with_max_connections(4).await?;
+    let store = WarmPoolStore::new(Db::from(db.pool.clone()));
+    let template_name = TemplateName::parse("app-runtime")?;
+    let template_release_id = Uuid::now_v7();
+    let config_id = Uuid::now_v7();
+    seed_pool_config(
+        &db.pool,
+        &template_name,
+        template_release_id,
+        config_id,
+        ContentHash::new(Digest::sha256([digest_byte; 32])),
+    )
+    .await?;
+    let kube = ClientBuilder::new(
+        tower::service_fn(|request: Request<KubeBody>| async move {
+            if request.method() == Method::POST {
+                let body = http_body_util::BodyExt::collect(request.into_body())
+                    .await?
+                    .to_bytes();
+                let pod: serde_json::Value = serde_json::from_slice(&body)?;
+                return kubernetes_json_response(StatusCode::CREATED, &pod);
+            }
+            kubernetes_json_response(
+                StatusCode::OK,
+                &serde_json::json!({"apiVersion": "v1", "kind": "List", "metadata": {}, "items": []}),
+            )
+        }),
+        "space",
+    )
+    .build();
+    let base = reconcile_test_reconciler(kube, store.clone(), db.pool.clone());
+    let reconciler = Reconciler {
+        substrate: Arc::new(Substrate::from_direct(
+            DirectSubstrate::new(db.pool.clone()).with_environment_placement_gate(gate),
+        )),
+        io_timeouts: ReconcileIoTimeouts {
+            postgres: Duration::from_millis(200),
+            ..base.io_timeouts
+        },
+        ..base
+    };
+    let config = seeded_pool_config(&store, config_id).await;
+    // The release names no environment, so the read falls back to the
+    // build's holders; hold the inventory table, which nothing else in the
+    // tick reads, so that read blocks.
+    let mut holder = db.pool.begin().await?;
+    sqlx::query(sql!(
+        "LOCK TABLE node_template_inventory IN ACCESS EXCLUSIVE MODE"
+    ))
+    .execute(&mut *holder)
+    .await?;
+
+    let summary = tokio::time::timeout(
+        Duration::from_secs(30),
+        reconciler.reconcile_config(&config, &NodeHealthSnapshot::empty()),
+    )
+    .await
+    .expect("the stalled environment read is bounded")?;
+    holder.rollback().await?;
+    Ok(summary)
+}
+
+/// With the gate on, a refill that can't read its build's environment creates
+/// nothing and books the failure, so the config reports as failing rather
+/// than succeeded, as it does for an unresolved candidate set.
+#[tokio::test]
+async fn refill_books_a_failed_environment_read_when_the_gate_is_on() -> TestResult {
+    use pplx_space_api::controllers::substrate::environment_placement::EnvironmentPlacementGate;
+    let db = pg_test_db().await?;
+    let store = WarmPoolStore::new(Db::from(db.pool.clone()));
+    let template_name = TemplateName::parse("app-runtime")?;
+    let template_release_id = Uuid::now_v7();
+    let config_id = Uuid::now_v7();
+    seed_pool_config(
+        &db.pool,
+        &template_name,
+        template_release_id,
+        config_id,
+        ContentHash::new(Digest::sha256([0x46; 32])),
+    )
+    .await?;
+    // A binding that doesn't parse as an environment reference.
+    fill_execution_metadata(
+        &db.pool,
+        template_release_id,
+        &serde_json::json!({"environment": "E1", "components": []}),
+    )
+    .await?;
+    let posts = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&posts);
+    let kube = ClientBuilder::new(
+        tower::service_fn(move |request: Request<KubeBody>| {
+            let counted = Arc::clone(&counted);
+            async move {
+                if request.method() == Method::POST {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                }
+                kubernetes_json_response(
+                    StatusCode::OK,
+                    &serde_json::json!({"apiVersion": "v1", "kind": "List", "metadata": {}, "items": []}),
+                )
+            }
+        }),
+        "space",
+    )
+    .build();
+    let reconciler = Reconciler {
+        substrate: Arc::new(Substrate::from_direct(
+            DirectSubstrate::new(db.pool.clone())
+                .with_environment_placement_gate(EnvironmentPlacementGate::On),
+        )),
+        ..reconcile_test_reconciler(kube, store.clone(), db.pool.clone())
+    };
+    let config = seeded_pool_config(&store, config_id).await;
+
+    let summary = reconciler
+        .reconcile_config(&config, &NodeHealthSnapshot::empty())
+        .await?;
+
+    assert_eq!(summary.created_slots, 0);
+    assert_eq!(posts.load(Ordering::SeqCst), 0, "no pool pod is created");
+    assert_eq!(summary.failed_required_operations, 1);
+    assert!(!summary.completed_required_operations());
+    Ok(())
 }

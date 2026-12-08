@@ -1,10 +1,10 @@
-use pplx_space_common_svc::PeerIdentity;
 use pplx_space_node_runtime_core::runtime_inventory::RuntimeInstallationRoot;
 use pplx_space_node_runtime_manager_client::execution::RuntimeKind;
 use pplx_space_node_runtime_manager_client::proto::{
     ArtifactLocation, ArtifactManagement, ArtifactProvenance, ArtifactProvider,
     ExecutionArtifactStatus, ScanIssueKind, ScanRootPresence,
 };
+use pplx_space_uds_peer_auth::PeerIdentity;
 
 use super::*;
 use std::os::unix::fs::MetadataExt as _;
@@ -18,7 +18,7 @@ const LIMITS: ScanLimits = ScanLimits {
 fn roots(base: &std::path::Path) -> ScanRoots {
     ScanRoots {
         runtime_releases: vec![RuntimeInstallationRoot::new(
-            pplx_space_common_core::types::RuntimeKind::Firecracker,
+            pplx_space_execution_spec::RuntimeKind::Firecracker,
             base.join("vendor/firecracker"),
         )],
         vendor_kernels: base.join("vendor/kernels"),
@@ -325,6 +325,8 @@ fn audited_service(base: &std::path::Path) -> RuntimeManagerService {
         service_uid: metadata.uid(),
         service_gid: metadata.gid(),
         audit_from: base.to_path_buf(),
+        service: AUDITED_SERVICE,
+        install_store: AUDITED_INSTALL_STORE,
     };
     service
 }
@@ -489,8 +491,8 @@ async fn artifact_mutations_require_an_operator_and_an_enabled_installer() {
     service.peer_authorizer = UdsPeerAuthorizer::new(
         "runtime-manager-test",
         [
-            UdsPeerAccount::with_linux_user(users::SPACE_NODECTL),
-            pplx_space_common_svc::UdsPeerAccount::role_with_fallback_uid(
+            UdsPeerAccount::with_fallback_uid(users::SPACE_NODECTL.name, users::SPACE_NODECTL.uid),
+            pplx_space_uds_peer_auth::UdsPeerAccount::role_with_fallback_uid(
                 "rtmgr-test-observer",
                 LocalRole::Observer,
                 40_001,
@@ -498,8 +500,8 @@ async fn artifact_mutations_require_an_operator_and_an_enabled_installer() {
         ],
     );
     let identity =
-        crate::convert::component_identity(pplx_space_common_core::types::ComponentIdentity {
-            kind: pplx_space_common_core::types::ArtifactComponentKind::Kernel,
+        crate::convert::component_identity(pplx_space_execution_spec::ComponentIdentity {
+            kind: pplx_space_execution_spec::ArtifactComponentKind::Kernel,
             version: "6.1.158".parse().unwrap(),
             digest: Digest::sha256([7; 32]),
         });
@@ -556,7 +558,7 @@ async fn catalog_listing_routes_only_configured_sources_without_a_mutation_worke
     use crate::installs::test_support::{
         FakeExecutableSource, FakeReleaseSource, FakeSource, TestPins, release_pin,
     };
-    use pplx_space_common_core::types::RuntimeKind;
+    use pplx_space_execution_spec::RuntimeKind;
     for (include_ch, include_kernels) in
         [(false, false), (false, true), (true, false), (true, true)]
     {

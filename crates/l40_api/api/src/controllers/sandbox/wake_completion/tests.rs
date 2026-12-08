@@ -1,4 +1,6 @@
-use pplx_space_common_core::types::{NodeId, SandboxId};
+use pplx_space_accounts::NodeId;
+use pplx_space_sandbox_model::SandboxId;
+use sqlx::PgPool;
 use uuid::Uuid;
 
 use std::sync::Arc;
@@ -104,82 +106,177 @@ async fn dropping_an_armed_guard_sheds_when_the_redrive_cap_is_full() {
 }
 
 async fn insert_k8s_sandbox(pool: &PgPool, sandbox_id: SandboxId, lifecycle: &str) -> TestResult {
-    insert_sandbox_managed_by(pool, sandbox_id, lifecycle, "k8s").await
+    insert_sandbox_managed_by(pool, sandbox_id, lifecycle, "k8s", None).await
 }
 
+/// Insert `sandbox_id` as a warm-pool adoption does, `paused` and `on_node`
+/// with `node_id` (if any) as its active and target node, and move it to
+/// `lifecycle`: `started` by a resume, or `restoring` by a suspend and then a
+/// restore claim whose lease has already run out, as a cancelled request's
+/// claim has once its lease expires.
+///
+/// On a Kubernetes row the suspend stamp stands in for the Kubernetes
+/// suspend's claim and finalize, which need a running execution; it sets
+/// only the lifecycle, so the row keeps the node columns it had before the
+/// stamp, where the finalize would clear `active_node_id`.
 async fn insert_sandbox_managed_by(
     pool: &PgPool,
     sandbox_id: SandboxId,
     lifecycle: &str,
     managed_by: &str,
+    node_id: Option<NodeId>,
 ) -> TestResult {
-    sqlx::query(sql!(
-        "INSERT INTO sandboxes
-            (id, user_id, org_id, managed_by, lifecycle, network_policy_generation)
-         VALUES ($1,
-                 '00000000-0000-0000-0000-000000000010',
-                 '00000000-0000-0000-0000-000000000001',
-                 $3,
-                 $2,
-                 1)"
-    ))
-    .bind(sandbox_id)
-    .bind(lifecycle)
-    .bind(managed_by)
-    .execute(pool)
+    use pplx_space_sandbox_store::action_stamp::{ActionStamp, stamp_action_lifecycle};
+    pplx_space_sandbox_store::insert_pooled(
+        &mut *pool.acquire().await?,
+        &pplx_space_sandbox_store::SandboxCreate {
+            id: sandbox_id,
+            name: None,
+            user_id: pplx_space_accounts::UserId::from_uuid(
+                pplx_space_db_test_fixtures::SEED_USER_ID,
+            ),
+            org_id: pplx_space_accounts::OrgId::from_uuid(pplx_space_db_test_fixtures::SEED_ORG_ID),
+            managed_by,
+            template: "seed",
+            content_hash: "hash-seed",
+            vcpu: None,
+            memory_mib: None,
+            disk_mib: None,
+            disk_io_limits: pplx_space_execution_spec::DiskIoLimits::default(),
+            env: &std::collections::BTreeMap::new(),
+            metadata: &pplx_space_sandbox_store::SandboxMetadata::new(),
+            auto_lifecycle: &pplx_space_auto_lifecycle::AutoLifecyclePolicy::disabled(),
+            network_policy_override_json: None,
+            egress_profiles: &[],
+            activating_client_id: None,
+        },
+        node_id,
+    )
     .await?;
+    let moved = match lifecycle {
+        "paused" => true,
+        "started" => stamp_action_lifecycle(pool, sandbox_id, ActionStamp::Resume).await?,
+        "restoring" => {
+            if !stamp_action_lifecycle(pool, sandbox_id, ActionStamp::Suspend).await? {
+                return Err("the paused row takes the suspend stamp".into());
+            }
+            let token = Uuid::now_v7();
+            if managed_by == "k8s" {
+                pplx_space_sandbox_store::restore_lease::claim_user_restore(
+                    pool, sandbox_id, 0, token, 0, None,
+                )
+                .await?
+                .is_some()
+            } else {
+                pplx_space_sandbox_store::direct::claim_restore_lease(pool, sandbox_id, 0, token)
+                    .await?
+                    .is_some()
+            }
+        }
+        other => return Err(format!("no seed reaches {other}").into()),
+    };
+    if !moved {
+        return Err(format!("the seeded row moves to {lifecycle}").into());
+    }
     Ok(())
 }
 
-async fn insert_execution(
+/// The active execution of `sandbox_id` at generation 1 as a claim records
+/// it, `creating`, then its pod's IP as hydration records it, which moves it
+/// to `running`.
+async fn insert_running_execution(
     pool: &PgPool,
     sandbox_id: SandboxId,
-    state: &str,
-    pod_ip: Option<&str>,
+    pod_ip: &str,
 ) -> TestResult {
-    sqlx::query(sql!(
-        "INSERT INTO sandbox_k8s_executions
-            (sandbox_id, generation, pod_name, pod_namespace, state, active, pod_ip)
-         VALUES ($1, 1, $2, 'sandboxes', $3, TRUE, $4::INET)"
-    ))
-    .bind(sandbox_id)
-    .bind(format!("sandbox-{sandbox_id}"))
-    .bind(state)
-    .bind(pod_ip)
-    .execute(pool)
-    .await?;
+    insert_creating_execution(pool, sandbox_id).await?;
+    if !pplx_space_sandbox_store::k8s_executions::materialize::record_pod_metadata(
+        pool,
+        sandbox_id,
+        1,
+        None,
+        Some(pod_ip),
+    )
+    .await?
+    {
+        return Err("the creating execution records its pod IP".into());
+    }
     Ok(())
 }
 
-/// Register a node and place the sandbox on it — the sandbox-scoped
-/// reconcile enqueue resolves its target from `sandboxes.active_node_id`
-/// and the queue rows carry a foreign key to `nodes`.
-async fn place_sandbox_on_node(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<NodeId> {
+/// The sandbox's first execution, still `creating` with no pod IP, as a
+/// claim records it.
+async fn insert_creating_execution(pool: &PgPool, sandbox_id: SandboxId) -> TestResult {
+    pplx_space_sandbox_store::k8s_executions::claim::insert_creating_claim(
+        pool,
+        sandbox_id,
+        1,
+        &format!("sandbox-{sandbox_id}"),
+        "sandboxes",
+    )
+    .await?
+    .ok_or("the sandbox has no execution yet")?;
+    Ok(())
+}
+
+/// Register a Kubernetes worker node for the sandbox to be placed on: the
+/// sandbox-scoped reconcile enqueue resolves its target from
+/// `sandboxes.active_node_id`, and the queue rows carry a foreign key to
+/// `nodes`.
+async fn register_node(pool: &PgPool) -> TestResult<NodeId> {
+    use pplx_space_node_registration_store::{K8sNodeRegistration, register_k8s_node};
     let node_id = NodeId::new();
-    sqlx::query(sql!(
-        "INSERT INTO nodes (id, address, role, managed_by, state)
-         VALUES ($1, '10.0.0.1'::INET, 'worker', 'k8s', 'registered')"
-    ))
-    .bind(node_id)
-    .execute(pool)
-    .await?;
-    sqlx::query(sql!(
-        "UPDATE sandboxes SET active_node_id = $2 WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .bind(node_id)
-    .execute(pool)
-    .await?;
+    let name = format!("node-{node_id}");
+    let uid = format!("uid-{node_id}");
+    if !register_k8s_node(
+        &mut *pool.acquire().await?,
+        K8sNodeRegistration {
+            node_id,
+            name: &name,
+            uid: &uid,
+            role: pplx_space_node_model::NodeRole::Worker,
+            address: Some("10.0.0.1"),
+            state: "registered",
+            manage_state: false,
+            instance_id: None,
+        },
+        |_| {},
+    )
+    .await?
+    {
+        return Err(format!("node {node_id} registers").into());
+    }
     Ok(node_id)
 }
 
-async fn lifecycle_of(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<String> {
+/// Whether `node_id` has a due sandbox desired-state ref queued for
+/// `sandbox_id`. Claims the node's refs to read them.
+async fn desired_state_ref_queued(
+    pool: &PgPool,
+    node_id: NodeId,
+    sandbox_id: SandboxId,
+) -> TestResult<bool> {
+    let facet = pplx_space_state_reconciliation::ReconcileFacet::SandboxDesiredState.as_str();
+    let element = sandbox_id.to_string();
     Ok(
-        sqlx::query_scalar(sql!("SELECT lifecycle FROM sandboxes WHERE id = $1"))
-            .bind(sandbox_id)
-            .fetch_one(pool)
-            .await?,
+        pplx_space_cluster_trigger_queue::ref_claims::claim_node_refs(
+            pool,
+            node_id,
+            i64::from(i32::MAX),
+            0,
+            "wake-completion-test",
+        )
+        .await?
+        .iter()
+        .any(|queued| queued.facet == facet && queued.element.as_deref() == Some(element.as_str())),
     )
+}
+
+async fn lifecycle_of(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<String> {
+    Ok(pplx_space_sandbox_store::get(pool, sandbox_id)
+        .await?
+        .ok_or("the sandbox row exists")?
+        .lifecycle)
 }
 
 /// End-to-end redrive over live Postgres: the execution starts
@@ -194,7 +291,7 @@ async fn redrive_waits_for_routability_then_completes() -> TestResult {
     let pool = &db.pool;
     let sandbox_id = SandboxId::new();
     insert_k8s_sandbox(pool, sandbox_id, "restoring").await?;
-    insert_execution(pool, sandbox_id, "creating", None).await?;
+    insert_creating_execution(pool, sandbox_id).await?;
 
     let attempts = Arc::new(AtomicUsize::new(0));
     let hydrate = {
@@ -210,22 +307,26 @@ async fn redrive_waits_for_routability_then_completes() -> TestResult {
                 }
                 // Second poll: "hydration" lands the pod metadata, the
                 // way hydrate_restored_execution would.
-                sqlx::query(sql!(
-                    "UPDATE sandbox_k8s_executions
-                     SET state = 'running', pod_ip = '10.90.0.20'::INET
-                     WHERE sandbox_id = $1 AND active"
-                ))
-                .bind(sandbox_id)
-                .execute(&pool)
-                .await
-                .map_err(|err| err.to_string())?;
+                let recorded =
+                    pplx_space_sandbox_store::k8s_executions::materialize::record_pod_metadata(
+                        &pool,
+                        sandbox_id,
+                        1,
+                        None,
+                        Some("10.90.0.20"),
+                    )
+                    .await
+                    .map_err(|err| err.to_string())?;
+                if !recorded {
+                    return Err("the execution takes its pod IP".to_owned());
+                }
                 Ok(true)
             }
         }
     };
 
     let outcome = redrive_wake_completion(
-        pool,
+        &Db::from(pool.clone()),
         sandbox_id,
         WakeCompletionAction::Wake,
         Duration::from_secs(10),
@@ -242,8 +343,8 @@ async fn redrive_waits_for_routability_then_completes() -> TestResult {
 /// The fence: hydration claims routable but the execution was replaced
 /// underneath (unroutable at flip time) — the CAS must claim nothing and
 /// the redrive must eventually abandon, leaving `restoring` for the
-/// sweeper rather than manufacturing started-without-routability. An
-/// otherwise identical Direct (`'space'`) row has no routability contract,
+/// sweeper rather than manufacturing started-without-routability. A Direct
+/// (`'space'`) row has no Kubernetes execution and no routability contract,
 /// so the CAS converges it.
 #[tokio::test(flavor = "current_thread")]
 async fn redrive_cas_refuses_unroutable_execution_at_flip_time() -> TestResult {
@@ -256,13 +357,15 @@ async fn redrive_cas_refuses_unroutable_execution_at_flip_time() -> TestResult {
         ("space", WakeCompletionRedriveOutcome::Completed, "started"),
     ] {
         let sandbox_id = SandboxId::new();
-        insert_sandbox_managed_by(pool, sandbox_id, "restoring", managed_by).await?;
-        insert_execution(pool, sandbox_id, "creating", None).await?;
+        insert_sandbox_managed_by(pool, sandbox_id, "restoring", managed_by, None).await?;
+        if managed_by == "k8s" {
+            insert_creating_execution(pool, sandbox_id).await?;
+        }
 
         // A hydration stub that lies (stale answer): claims routable while
         // the DB execution stays creating/no-IP.
         let outcome = redrive_wake_completion(
-            pool,
+            &Db::from(pool.clone()),
             sandbox_id,
             WakeCompletionAction::Wake,
             Duration::from_millis(200),
@@ -294,27 +397,32 @@ async fn redrive_cas_refuses_a_row_that_left_restoring_during_hydration() -> Tes
     let pool = &db.pool;
     let sandbox_id = SandboxId::new();
     insert_k8s_sandbox(pool, sandbox_id, "restoring").await?;
-    insert_execution(pool, sandbox_id, "running", Some("10.90.0.23")).await?;
+    insert_running_execution(pool, sandbox_id, "10.90.0.23").await?;
 
     let hydrate = {
         let pool = pool.clone();
         move || {
             let pool = pool.clone();
             async move {
-                sqlx::query(sql!(
-                    "UPDATE sandboxes SET lifecycle = 'deleting' WHERE id = $1"
-                ))
-                .bind(sandbox_id)
-                .execute(&pool)
-                .await
-                .map_err(|err| err.to_string())?;
+                let mut tx = pool.begin().await.map_err(|err| err.to_string())?;
+                pplx_space_sandbox_store::delete::mark_deleting(&mut *tx, sandbox_id)
+                    .await
+                    .map_err(|err| err.to_string())?;
+                tx.commit().await.map_err(|err| err.to_string())?;
+                if lifecycle_of(&pool, sandbox_id)
+                    .await
+                    .map_err(|err| err.to_string())?
+                    != "deleting"
+                {
+                    return Err("the row is marked deleting".to_owned());
+                }
                 Ok(true)
             }
         }
     };
 
     let outcome = redrive_wake_completion(
-        pool,
+        &Db::from(pool.clone()),
         sandbox_id,
         WakeCompletionAction::Wake,
         Duration::from_secs(30),
@@ -325,6 +433,75 @@ async fn redrive_cas_refuses_a_row_that_left_restoring_during_hydration() -> Tes
     .await;
     assert_eq!(outcome, WakeCompletionRedriveOutcome::AlreadyResolved);
     assert_eq!(lifecycle_of(pool, sandbox_id).await?, "deleting");
+    Ok(())
+}
+
+/// A `restoring` row with no restore lease at all, as a drain evacuation's
+/// restore claim leaves it (`restore_lease::claim_evacuation_restore` writes
+/// no lease), completes: a wake that took that restore over and was
+/// cancelled leaves it to the redrive, and the fenced CAS accepts a NULL
+/// lease as well as an expired one.
+#[tokio::test(flavor = "current_thread")]
+async fn redrive_completes_a_restoring_row_with_no_restore_lease() -> TestResult {
+    use pplx_space_sandbox_model::SandboxLifecycle;
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    let sandbox_id = SandboxId::new();
+    let node_id = register_node(pool).await?;
+    // Adopted onto the node, which a forced v1 drain then evacuates: the
+    // evacuation claims and commits the suspend, then claims the restore.
+    insert_sandbox_managed_by(pool, sandbox_id, "paused", "k8s", Some(node_id)).await?;
+    if !pplx_space_node_registration_store::drain_write::update_drain_columns(
+        pool,
+        node_id,
+        pplx_space_node_registration_store::drain_write::DrainColumnsUpdate {
+            phase: Some("draining"),
+            set_started_at: true,
+            clear_started_at: false,
+            terminate_decrement_capacity: None,
+            drain_mode: Some(pplx_space_node_model::NodeDrainMode::Forced),
+        },
+    )
+    .await?
+    {
+        return Err("the node takes the forced drain".into());
+    }
+    if !pplx_space_sandbox_store::drain::claim_evacuation_suspend(
+        pool,
+        sandbox_id,
+        node_id,
+        SandboxLifecycle::Paused,
+    )
+    .await?
+    {
+        return Err("the evacuation claims the paused row's suspend".into());
+    }
+    pplx_space_sandbox_store::drain::commit_evacuation_suspend(pool, sandbox_id).await?;
+    pplx_space_sandbox_store::restore_lease::claim_evacuation_restore(
+        pool,
+        sandbox_id,
+        60,
+        60,
+        Some(SandboxLifecycle::Paused),
+    )
+    .await?
+    .ok_or("the evacuation claims the suspended row's restore")?;
+    insert_running_execution(pool, sandbox_id, "10.90.0.24").await?;
+
+    let outcome = redrive_wake_completion(
+        &Db::from(pool.clone()),
+        sandbox_id,
+        WakeCompletionAction::Wake,
+        Duration::from_secs(5),
+        Duration::from_millis(20),
+        REDRIVE_HYDRATE_BUDGET,
+        || async { Ok(true) },
+    )
+    .await;
+    assert_eq!(outcome, WakeCompletionRedriveOutcome::Completed);
+    assert_eq!(lifecycle_of(pool, sandbox_id).await?, "started");
     Ok(())
 }
 
@@ -343,20 +520,20 @@ async fn redrive_cas_respects_unexpired_restore_lease() -> TestResult {
     let pool = &db.pool;
     let sandbox_id = SandboxId::new();
     insert_k8s_sandbox(pool, sandbox_id, "restoring").await?;
-    insert_execution(pool, sandbox_id, "running", Some("10.90.0.22")).await?;
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-         SET restore_lease_expires_at = NOW() + INTERVAL '1 hour',
-             restore_lease_token = $2
-         WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .bind(Uuid::now_v7())
-    .execute(pool)
-    .await?;
+    insert_running_execution(pool, sandbox_id, "10.90.0.22").await?;
+    let lease_token = Uuid::now_v7();
+    pplx_space_sandbox_store::restore_lease::claim_markerless_restoring_lease(
+        pool,
+        sandbox_id,
+        60 * 60,
+        lease_token,
+        0,
+    )
+    .await?
+    .ok_or("the restoring row, its lease run out, takes the lease")?;
 
     let outcome = redrive_wake_completion(
-        pool,
+        &Db::from(pool.clone()),
         sandbox_id,
         WakeCompletionAction::Wake,
         Duration::from_millis(200),
@@ -372,17 +549,16 @@ async fn redrive_cas_respects_unexpired_restore_lease() -> TestResult {
     );
     assert_eq!(lifecycle_of(pool, sandbox_id).await?, "restoring");
 
-    // Expire the lease: nothing is driving the row any more, so the
+    // End the lease: nothing is driving the row any more, so the
     // redrive converges.
-    sqlx::query(sql!(
-        "UPDATE sandboxes SET restore_lease_expires_at = NOW() - INTERVAL '1 second'
-         WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .execute(pool)
+    pplx_space_sandbox_store::restore_lease::release_user_restore_lease(
+        pool,
+        sandbox_id,
+        lease_token,
+    )
     .await?;
     let outcome = redrive_wake_completion(
-        pool,
+        &Db::from(pool.clone()),
         sandbox_id,
         WakeCompletionAction::Wake,
         Duration::from_secs(5),
@@ -406,10 +582,10 @@ async fn redrive_backs_off_when_row_already_resolved() -> TestResult {
     let pool = &db.pool;
     let sandbox_id = SandboxId::new();
     insert_k8s_sandbox(pool, sandbox_id, "started").await?;
-    insert_execution(pool, sandbox_id, "running", Some("10.90.0.21")).await?;
+    insert_running_execution(pool, sandbox_id, "10.90.0.21").await?;
 
     let outcome = redrive_wake_completion(
-        pool,
+        &Db::from(pool.clone()),
         sandbox_id,
         WakeCompletionAction::Wake,
         Duration::from_secs(5),
@@ -442,13 +618,13 @@ async fn redrive_hard_bounds_a_never_resolving_hydration() -> TestResult {
     let pool = &db.pool;
     let sandbox_id = SandboxId::new();
     insert_k8s_sandbox(pool, sandbox_id, "restoring").await?;
-    insert_execution(pool, sandbox_id, "creating", None).await?;
+    insert_creating_execution(pool, sandbox_id).await?;
 
     let started = std::time::Instant::now();
     let outcome = tokio::time::timeout(
         Duration::from_secs(30),
         redrive_wake_completion(
-            pool,
+            &Db::from(pool.clone()),
             sandbox_id,
             WakeCompletionAction::Wake,
             Duration::from_millis(200),
@@ -484,20 +660,16 @@ async fn redrive_completion_enqueues_pending_open_port_exposures() -> TestResult
     };
     let pool = &db.pool;
     let sandbox_id = SandboxId::new();
-    insert_k8s_sandbox(pool, sandbox_id, "restoring").await?;
-    insert_execution(pool, sandbox_id, "running", Some("10.90.0.30")).await?;
-    place_sandbox_on_node(pool, sandbox_id).await?;
-    sqlx::query(sql!(
-        "INSERT INTO sandbox_port_exposures
-            (sandbox_id, protocol, guest_port, visibility, source, desired_state, apply_state)
-         VALUES ($1, 'tcp', 8080, 'public', 'user', 'open', 'pending')"
-    ))
-    .bind(sandbox_id)
-    .execute(pool)
+    let node_id = register_node(pool).await?;
+    insert_sandbox_managed_by(pool, sandbox_id, "restoring", "k8s", Some(node_id)).await?;
+    insert_running_execution(pool, sandbox_id, "10.90.0.30").await?;
+    pplx_space_sandbox_store::port_exposures::upsert_open(
+        pool, sandbox_id, "tcp", 8080, "public", "user",
+    )
     .await?;
 
     let outcome = redrive_wake_completion(
-        pool,
+        &Db::from(pool.clone()),
         sandbox_id,
         WakeCompletionAction::Wake,
         Duration::from_secs(5),
@@ -507,16 +679,7 @@ async fn redrive_completion_enqueues_pending_open_port_exposures() -> TestResult
     )
     .await;
     assert_eq!(outcome, WakeCompletionRedriveOutcome::Completed);
-    let enqueued: bool = sqlx::query_scalar(sql!(
-        "SELECT EXISTS (
-             SELECT 1 FROM node_reconcile_queue
-             WHERE element = $1::TEXT AND facet = $2::TEXT
-         )"
-    ))
-    .bind(sandbox_id.to_string())
-    .bind(pplx_space_common_svc::types::ReconcileFacet::SandboxDesiredState.as_str())
-    .fetch_one(pool)
-    .await?;
+    let enqueued = desired_state_ref_queued(pool, node_id, sandbox_id).await?;
     assert!(
         enqueued,
         "a completed redrive must enqueue the sandbox desired-state \
@@ -535,20 +698,16 @@ async fn redrive_observed_started_enqueues_pending_open_port_exposures() -> Test
     };
     let pool = &db.pool;
     let sandbox_id = SandboxId::new();
-    insert_k8s_sandbox(pool, sandbox_id, "started").await?;
-    insert_execution(pool, sandbox_id, "running", Some("10.90.0.31")).await?;
-    place_sandbox_on_node(pool, sandbox_id).await?;
-    sqlx::query(sql!(
-        "INSERT INTO sandbox_port_exposures
-            (sandbox_id, protocol, guest_port, visibility, source, desired_state, apply_state)
-         VALUES ($1, 'tcp', 8080, 'public', 'user', 'open', 'pending')"
-    ))
-    .bind(sandbox_id)
-    .execute(pool)
+    let node_id = register_node(pool).await?;
+    insert_sandbox_managed_by(pool, sandbox_id, "started", "k8s", Some(node_id)).await?;
+    insert_running_execution(pool, sandbox_id, "10.90.0.31").await?;
+    pplx_space_sandbox_store::port_exposures::upsert_open(
+        pool, sandbox_id, "tcp", 8080, "public", "user",
+    )
     .await?;
 
     let outcome = redrive_wake_completion(
-        pool,
+        &Db::from(pool.clone()),
         sandbox_id,
         WakeCompletionAction::Wake,
         Duration::from_secs(5),
@@ -558,16 +717,7 @@ async fn redrive_observed_started_enqueues_pending_open_port_exposures() -> Test
     )
     .await;
     assert_eq!(outcome, WakeCompletionRedriveOutcome::AlreadyResolved);
-    let enqueued: bool = sqlx::query_scalar(sql!(
-        "SELECT EXISTS (
-             SELECT 1 FROM node_reconcile_queue
-             WHERE element = $1::TEXT AND facet = $2::TEXT
-         )"
-    ))
-    .bind(sandbox_id.to_string())
-    .bind(pplx_space_common_svc::types::ReconcileFacet::SandboxDesiredState.as_str())
-    .fetch_one(pool)
-    .await?;
+    let enqueued = desired_state_ref_queued(pool, node_id, sandbox_id).await?;
     assert!(
         enqueued,
         "observing a started row must also enqueue exposure reconciliation — \
@@ -591,7 +741,7 @@ async fn redrive_terminates_immediately_when_row_is_deleted() -> TestResult {
 
     let started = std::time::Instant::now();
     let outcome = redrive_wake_completion(
-        pool,
+        &Db::from(pool.clone()),
         sandbox_id,
         WakeCompletionAction::Wake,
         Duration::from_secs(30),

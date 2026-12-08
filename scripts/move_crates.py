@@ -11,16 +11,16 @@ the move can be regenerated on a newer main instead of rebased.
 
 Usage:
   move_crates.py --generate [--mapping FILE]
-  move_crates.py --apply [--layer L ...] [--mapping FILE]
-  move_crates.py --verify [--base REV] [--layer L ...] [--mapping FILE] [--skip-arch]
+  move_crates.py --apply [--mapping FILE]
+  move_crates.py --verify [--base REV] [--mapping FILE] [--skip-arch]
 
 The mapping (scripts/move_crates.toml) has one row per workspace crate in
-`[crates]`: its target directory, an optional new package name, or `"stay"` for
-a legacy crate (`[rules.layers] legacy`), which stays until it is dissolved
-(another crate stays only as `{ stay = "<reason>" }`). `[files]` maps each
-tracked file below `crates/apps` or `crates/libs` outside a crate, such as a
-family's AGENTS.md, to where it goes, or `"stay"`. `[stale_paths]` maps each
-file the move leaves as it is, and that may keep naming old paths, to why.
+`[crates]`: its target directory and an optional new package name, or
+`{ stay = "<reason>" }` for a crate that stays for a reviewed reason. `[files]`
+maps each tracked file below `crates/apps` or `crates/libs` outside a crate,
+such as a family's AGENTS.md, to where it goes, or `"stay"`. `[stale_paths]`
+maps each file the move leaves as it is, and that may keep naming old paths, to
+why.
 
 --generate rewrites the mapping from `cargo metadata --no-deps`, the `unmoved`
 list and the name rule, keeping every choice the file already makes (a rename,
@@ -30,10 +30,10 @@ would nest inside another's with no leaf to resolve it, a rename of a package
 that archcheck's package-keyed baseline tables name (they have no rename map,
 so the entry would read as new), and a file outside any crate family.
 
---apply refuses a dirty tree or a mapping --generate would change. It moves the
-selected layers' crates with `git mv`, each crate's files keeping their layout
-so rename detection pairs them, and rewrites every tracked text file outside
-`[stale_paths]`:
+--apply refuses a dirty tree or a mapping --generate would change. It moves
+every mapped crate in one run with `git mv`, each crate's files keeping their
+layout so rename detection pairs them, and rewrites every tracked text file
+outside `[stale_paths]`:
 
 * a repository path into a moved crate (`crates/libs/x/src/lib.rs`), or into a
   directory of crates (`crates/libs/fam/**`), which becomes one target per
@@ -52,8 +52,7 @@ so rename detection pairs them, and rewrites every tracked text file outside
 * `ARCHITECTURE.toml`: moved crates leave `unmoved`, and a rewritten glob that
   another entry of its list covers is dropped; `architecture-baseline.toml`
   tables whose keys changed are re-sorted as archcheck writes them, each
-  comment staying with the entries it heads;
-* each agent plugin whose content changed gets a patch version bump.
+  comment staying with the entries it heads.
 
 The run exits 1 after listing what it could not rewrite exactly: a path split
 across layers where a single path must go (code, or a `{a,b}` list after it), a
@@ -71,9 +70,9 @@ stay. It also leaves an unquoted bare `..`
 path that names nothing tracked and no moved crate, such as a test's synthetic
 paths, and a climb in a file that stays after a shell expansion.
 
---verify compares the workspace with REV's (default HEAD), for the selected
-layers' rows: the same packages modulo their renames, each at its mapped
-directory and every other crate where it was; at least one crate moved; git's
+--verify compares the workspace with REV's (default HEAD), for every row: the
+same packages modulo their renames, each at its mapped directory and every
+other crate where it was; at least one crate moved; git's
 detected rename pairs exactly the move's for regular files (identical
 symlinks, such as the `CLAUDE.md` links, can't be told apart and git pairs them
 arbitrarily, so they are listed instead, and an open edit to one may need
@@ -177,7 +176,7 @@ class Crate:
 class Row:
     to: str | None  # None: stays
     rename: str | None = None
-    reason: str | None = None  # why a crate that is not legacy stays
+    reason: str | None = None  # why the crate stays
 
 
 @dataclass
@@ -211,11 +210,10 @@ def workspace(root: Path) -> dict[str, Crate]:
     return crates
 
 
-def architecture(root: Path) -> tuple[dict[str, str], set[str]]:
-    """`[rules.layers.unmoved]` as package -> layer, and `legacy`."""
+def architecture(root: Path) -> dict[str, str]:
+    """`[rules.layers.unmoved]` as package -> layer."""
     rules = tomllib.loads((root / "ARCHITECTURE.toml").read_text())["rules"]["layers"]
-    unmoved = {pkg: layer for layer, pkgs in rules.get("unmoved", {}).items() for pkg in pkgs}
-    return unmoved, set(rules.get("legacy", []))
+    return {pkg: layer for layer, pkgs in rules.get("unmoved", {}).items() for pkg in pkgs}
 
 
 def baseline_packages(root: Path) -> dict[str, list[str]]:
@@ -321,8 +319,7 @@ def dump_mapping(mapping: Mapping, notes: dict[str, str]) -> str:
         "# reviewed. A crate's target is crates/<layer>/ and its package name without",
         "# `pplx-space-`, split on `-`, with a leaf where another crate's path would",
         "# nest inside it; `rename` changes the package name only, never a binary's.",
-        "# A legacy crate stays until it is dissolved; another stays only for a",
-        "# reviewed reason.",
+        "# A crate stays only for a reviewed reason.",
         "",
         "[crates]",
     ]
@@ -335,10 +332,8 @@ def dump_mapping(mapping: Mapping, notes: dict[str, str]) -> str:
             continue
         out.append(f"# {layer} ({len(rows)})")
         for package, row in rows:
-            if row.to is None and row.reason:
+            if row.to is None:
                 line = f"{q(package)} = {{ {STAY} = {q(row.reason)} }}"
-            elif row.to is None:
-                line = f"{q(package)} = {q(STAY)}"
             else:
                 fields = [f"to = {q(row.to)}"]
                 if row.rename:
@@ -371,14 +366,14 @@ def dump_mapping(mapping: Mapping, notes: dict[str, str]) -> str:
 def generate(root: Path, existing: Mapping) -> tuple[Mapping, dict[str, str], list[str]]:
     """The mapping for today's workspace, the per-row notes, and what changed."""
     crates = workspace(root)
-    unmoved, legacy = architecture(root)
+    unmoved = architecture(root)
     baselined = baseline_packages(root)
     errors: list[str] = []
     changes: list[str] = []
     result = Mapping(stale_paths=dict(existing.stale_paths))
     names = set(crates)
     # A row stays keyed by the name it was reviewed under, so a crate an
-    # earlier --layer run renamed is found by its new name.
+    # earlier run renamed is found by its new name.
     renamed = {r.rename: k for k, r in existing.crates.items() if r.rename and k not in names}
     keys = {}
     for name, crate in sorted(crates.items()):
@@ -389,16 +384,11 @@ def generate(root: Path, existing: Mapping) -> tuple[Mapping, dict[str, str], li
         if layer is None:
             errors.append(f"{name} at {crate.dir}: no layer (not in a layer directory or `unmoved`)")
             continue
-        if name in legacy:
-            if row is not None and row.to is not None:
-                errors.append(f"{name} is legacy and stays, but its row moves it to {row.to}")
-            result.crates[key] = Row(None)
-            continue
         if row is not None and row.to is None:
             if row.reason:
                 result.crates[key] = row
             else:
-                errors.append(f"{name}: only a legacy crate stays without a reason")
+                errors.append(f'{name}: a crate stays only as {{ {STAY} = "<reason>" }}')
             continue
         rename = row.rename if row else None
         if rename and key == name and rename in names:
@@ -479,7 +469,7 @@ def generate(root: Path, existing: Mapping) -> tuple[Mapping, dict[str, str], li
     tracked_now = set(files)
     for f in sorted(set(existing.files) - set(result.files)):
         if existing.files[f] in tracked_now:
-            result.files[f] = existing.files[f]  # moved by an earlier --layer run
+            result.files[f] = existing.files[f]  # moved by an earlier run
         else:
             changes.append(f"dropped file row for {f}")
     if errors:
@@ -543,11 +533,11 @@ class Plan:
         ]
 
 
-def plan(root: Path, mapping: Mapping, layers: set[str]) -> Plan:
+def plan(root: Path, mapping: Mapping) -> Plan:
     crates = workspace(root)
     moved, renames, lib_renames, files = {}, {}, {}, {}
     for name, row in mapping.crates.items():
-        if row.to is None or layer_dir(row.to) not in layers:
+        if row.to is None:
             continue
         crate = crates.get(name) or crates[row.rename]
         if crate.dir != row.to:
@@ -559,7 +549,7 @@ def plan(root: Path, mapping: Mapping, layers: set[str]) -> Plan:
     old_files = tracked(root)
     present = set(old_files)
     for old, new in mapping.files.items():
-        if new and old in present and layer_dir(new) in layers:
+        if new and old in present:
             files[old] = new
     return Plan(crates, moved, files, renames, lib_renames, old_files, with_ancestors(old_files))
 
@@ -1040,41 +1030,13 @@ def text_of(data: bytes) -> str | None:
         return None
 
 
-PLUGIN_VERSIONS = (
-    ("plugin.yaml", re.compile(r"(?m)^(version:\s*['\"]?)(\d+)\.(\d+)\.(\d+)")),
-    (".claude-plugin/plugin.json", re.compile(r'("version":\s*")(\d+)\.(\d+)\.(\d+)')),
-    (".codex-plugin/plugin.json", re.compile(r'("version":\s*")(\d+)\.(\d+)\.(\d+)')),
-)
-
-
-def bump_plugins(root: Path, changed: list[str]) -> list[str]:
-    """Bump the patch version of each agent plugin whose shipped content the
-    rewrite changed, in its three manifests (.agents/plugins/AGENTS.md)."""
-    plugins = sorted({f.split("/")[2] for f in changed if f.startswith(".agents/plugins/") and f.count("/") >= 3})
-    lines = []
-    for plugin in plugins:
-        base = root / ".agents/plugins" / plugin
-        for name, rx in PLUGIN_VERSIONS:
-            path = base / name
-            if not path.exists():
-                continue
-            text = path.read_text()
-            m = rx.search(text)
-            if m is None:
-                raise MoveError(f"{path.relative_to(root)} has no version to bump")
-            version = f"{m[2]}.{m[3]}.{int(m[4]) + 1}"
-            path.write_text(text[: m.start()] + m[1] + version + text[m.end():])
-        lines.append(f"plugin {plugin}: version bumped to {version}")
-    return lines
-
-
 def is_text(path: Path) -> str | None:
     if path.is_symlink() or not path.is_file():
         return None
     return text_of(path.read_bytes())
 
 
-def apply(root: Path, mapping_path: Path, layers: set[str]) -> int:
+def apply(root: Path, mapping_path: Path) -> int:
     mapping = load_mapping(mapping_path)
     regenerated, _, changes = generate(root, mapping)
     if changes or regenerated.crates != mapping.crates or regenerated.files != mapping.files:
@@ -1084,14 +1046,14 @@ def apply(root: Path, mapping_path: Path, layers: set[str]) -> int:
         )
     if run(["git", "status", "--porcelain"], root).stdout.strip():
         raise MoveError("the tree has uncommitted changes; --apply needs a clean one")
-    p = plan(root, mapping, layers)
+    p = plan(root, mapping)
     if not p.moved and not p.files:
         print("nothing to move")
         return 0
     for outer in p.moved:
         left = [d for d in p.crate_dirs if d.startswith(outer + "/") and d not in p.moved]
         if left:
-            raise MoveError(f"{outer} holds {', '.join(left)}, which this run leaves: move their layers together")
+            raise MoveError(f"{outer} holds {', '.join(left)}, which stays: move it too")
     before_arch = (root / "ARCHITECTURE.toml").read_text()
 
     # Move: the deepest crate first, so a crate's directory holds only its
@@ -1142,7 +1104,6 @@ def apply(root: Path, mapping_path: Path, layers: set[str]) -> int:
         if updated != text:
             path.write_text(updated)
             changed.append(new)
-    bumped = bump_plugins(root, changed)
 
     problems = list(rw.unrewritten)
     problems += glob_changes((root / "ARCHITECTURE.toml").read_text(), before_arch, p, rw.new_files)
@@ -1151,8 +1112,6 @@ def apply(root: Path, mapping_path: Path, layers: set[str]) -> int:
     run(["cargo", "update", "--workspace", "--offline"], root)
     run(["git", "add", "-u"], root)
     print_lists(p)
-    for line in bumped:
-        print(line)
     if rw.umbrella:
         print(f"left as they are: {len(rw.umbrella)} reference(s) to crates/apps or crates/libs itself:")
         for line in rw.umbrella:
@@ -1243,12 +1202,12 @@ def owner_in(path: str, dirs: list[str]) -> str | None:
     return next((d for d in sorted(dirs, key=len, reverse=True) if under(path, d)), None)
 
 
-def verify(root: Path, mapping_path: Path, rev: str, layers: set[str], skip_arch: bool) -> int:
+def verify(root: Path, mapping_path: Path, rev: str, skip_arch: bool) -> int:
     mapping = load_mapping(mapping_path)
     before = base_crates(root, rev)
     after = {n: c.dir for n, c in workspace(root).items()}
-    selected = {n for n, r in mapping.crates.items() if r.to and layer_dir(r.to) in layers}
-    renames = {n: r.rename for n, r in mapping.crates.items() if r.rename and n in selected}
+    targets = {n: r.to for n, r in mapping.crates.items() if r.to}
+    renames = {n: r.rename for n, r in mapping.crates.items() if r.rename}
     problems = []
     expected = {renames.get(n, n) for n in before}
     if set(after) != expected:
@@ -1258,7 +1217,7 @@ def verify(root: Path, mapping_path: Path, rev: str, layers: set[str], skip_arch
     moved = {}
     for name, old_dir in before.items():
         new_name = renames.get(name, name)
-        want = mapping.crates[name].to if name in selected else old_dir
+        want = targets.get(name, old_dir)
         new_dir = after.get(new_name)
         if new_dir is not None and new_dir != want:
             problems.append(f"{new_name} is at {new_dir}, not {want}")
@@ -1269,7 +1228,7 @@ def verify(root: Path, mapping_path: Path, rev: str, layers: set[str], skip_arch
     old_set, now_set = set(old_files), set(files_now)
     file_moves = {
         old: new for old, new in mapping.files.items()
-        if new and layer_dir(new) in layers and old in old_set and new in now_set
+        if new and old in old_set and new in now_set
     }
     if not moved and not file_moves:
         problems.append(f"no crate moved relative to {rev}: pass the revision before the move as --base")
@@ -1411,8 +1370,6 @@ def main(argv: list[str] | None = None) -> int:
     mode.add_argument("--generate", action="store_true", help="refresh the mapping from the workspace")
     mode.add_argument("--apply", action="store_true", help="move the mapped crates and rewrite references")
     mode.add_argument("--verify", action="store_true", help="check a move against --base")
-    parser.add_argument("--layer", action="extend", nargs="+", choices=LAYERS,
-                        help="layers to move, or that moved for --verify (default: all)")
     parser.add_argument("--mapping", default=DEFAULT_MAPPING, help=f"mapping file (default: {DEFAULT_MAPPING})")
     parser.add_argument("--base", default="HEAD", help="revision before the move, for --verify (default: HEAD)")
     parser.add_argument("--skip-arch", action="store_true", help="do not run `cargo arch` in --verify")
@@ -1430,8 +1387,8 @@ def main(argv: list[str] | None = None) -> int:
             print(", ".join(f"{layer} {counts[layer]}" for layer in (*LAYERS, STAY) if counts[layer]))
             return 0
         if args.apply:
-            return apply(root, mapping_path, set(args.layer or LAYERS))
-        return verify(root, mapping_path, args.base, set(args.layer or LAYERS), args.skip_arch)
+            return apply(root, mapping_path)
+        return verify(root, mapping_path, args.base, args.skip_arch)
     except MoveError as e:
         print(f"move_crates: {e}", file=sys.stderr)
         return 1

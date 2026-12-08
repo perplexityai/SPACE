@@ -7,9 +7,9 @@
 use super::*;
 use crate::node_manager_transport::fake::{FakeNodeManager, ServedNodeManager};
 use crate::template_resolver::fake::FakeTemplateResolver;
-use pplx_space_common_svc::PeerIdentity;
 use pplx_space_node_mgr_client::proto::{NetworkPoolStatusRequest, NetworkPoolStatusResponse};
 use pplx_space_template_mgr_client::proto::{GetTemplateRequest, GetTemplateResponse, TemplateRef};
+use pplx_space_uds_peer_auth::PeerIdentity;
 use std::collections::HashMap;
 
 pub(super) const TEMPLATE: &str = "seed";
@@ -94,8 +94,8 @@ impl TemplateBuild {
             dir.path().join("metadata.json"),
             serde_json::json!({
                 "arch": std::env::consts::ARCH,
-                "spaced_version": pplx_space_spaced_common::spaced_version(),
-                "spaced_compatibility_family": pplx_space_spaced_common::spaced_compatibility_family(),
+                "spaced_version": pplx_space_spaced_protocol::spaced_version(),
+                "spaced_compatibility_family": pplx_space_spaced_guest_protocol::spaced_compatibility_family(),
             })
             .to_string(),
         )
@@ -109,6 +109,7 @@ impl TemplateBuild {
                 name: TEMPLATE.into(),
                 content_hash: Some(build.into()),
                 tag: None,
+                environment: None,
             }),
             arch: std::env::consts::ARCH.into(),
             template_dir: self.dir.path().to_str().unwrap().into(),
@@ -124,7 +125,7 @@ impl TemplateBuild {
         let response = self.response(build);
         Arc::new(FakeTemplateResolver::new(move || {
             let mut response = tonic::Response::new(response.clone());
-            pplx_space_common_svc::template_lookup::TemplateLookupScope::LocalExecution
+            pplx_space_template_mgr_client::lookup_scope::TemplateLookupScope::LocalExecution
                 .receipt(&mut response);
             Ok(response)
         }))
@@ -134,7 +135,7 @@ impl TemplateBuild {
 /// The template's default auto-lifecycle policy, distinct from the disabled
 /// policy test rows start with.
 fn access_idle_suspend_policy() -> AutoLifecyclePolicy {
-    use pplx_space_common_core::types::{
+    use pplx_space_auto_lifecycle::{
         AutoLifecycleConditionSet, AutoLifecycleConditionSetId, AutoLifecycleStage,
     };
     AutoLifecyclePolicy {
@@ -198,11 +199,8 @@ impl Fixture {
         crate::db::get_sandbox(&self.service.db_conn().unwrap(), id).unwrap()
     }
 
-    pub(super) fn row_count(&self) -> i64 {
-        self.service
-            .db_conn()
-            .unwrap()
-            .query_row("SELECT COUNT(*) FROM sandboxes", [], |row| row.get(0))
+    pub(super) fn row_count(&self) -> usize {
+        crate::db::read::counts(&self.service.db_conn().unwrap(), crate::db::read::Resident)
             .unwrap()
     }
 
@@ -212,13 +210,16 @@ impl Fixture {
             self.templates.requests(),
             vec![GetTemplateRequest {
                 caller_org_id: None,
+                cached_only: false,
                 template: Some(TemplateRef {
                     name: TEMPLATE.into(),
                     content_hash: None,
                     tag: None,
+                    environment: None,
                 }),
                 vcpu: None,
                 memory_mib: None,
+                environment_required: false,
             }],
             "{context}"
         );
@@ -229,7 +230,7 @@ pub(super) fn create_request() -> CreateRequest {
     CreateRequest {
         template: TEMPLATE.into(),
         owner: OWNER.into(),
-        runtime: pplx_space_common_core::types::RUNTIME_FIRECRACKER_ALIAS.into(),
+        runtime: pplx_space_execution_spec::RUNTIME_FIRECRACKER_ALIAS.into(),
         env: HashMap::from([("CREATE_ENV".to_owned(), "from-request".to_owned())]),
         ..Default::default()
     }
@@ -252,11 +253,11 @@ pub(super) fn insert_created_row(
             guest_image: Default::default(),
             id,
             uuid8: &SandboxRuntimeLabel::from_sandbox_id(sandbox_id),
-            state,
+            state: state.into(),
             template: TEMPLATE,
             template_hash: Some(template_hash),
             user: owner,
-            runtime: pplx_space_common_core::types::RUNTIME_FIRECRACKER_ALIAS,
+            runtime: pplx_space_execution_spec::RUNTIME_FIRECRACKER_ALIAS,
             snapshots_enabled: false,
             rootfs_size_mb: None,
             disk_io_limits: Default::default(),
@@ -458,14 +459,14 @@ pub(super) fn insert_pool_donor(conn: &crate::db::Connection, build: &str) -> St
     crate::db::update_space_api_route_identity(
         conn,
         donor,
-        &pplx_space_common_core::types::SpaceApiRouteIdentity {
+        &pplx_space_sandbox_model::SpaceApiRouteIdentity {
             sandbox_id: Some(donor),
-            route_generation: Some(pplx_space_common_core::types::RouteGeneration::new(1).unwrap()),
-            current_node_id: Some(pplx_space_common_core::types::NodeId::new()),
+            route_generation: Some(pplx_space_sandbox_model::RouteGeneration::new(1).unwrap()),
+            current_node_id: Some(pplx_space_accounts::NodeId::new()),
             substrate_kind: Some(NodeManagedBy::Space),
             execution_generation: Some(ExecutionGeneration::new(1).unwrap()),
             activation_attempt_id: Some(
-                pplx_space_common_core::types::SandboxActivationAttemptId::new(),
+                pplx_space_sandbox_model::SandboxActivationAttemptId::new(),
             ),
             ..Default::default()
         },
@@ -497,7 +498,7 @@ async fn pool_create_adopts_a_donor_of_the_resolved_build_with_the_templates_def
     assert_eq!(response.boot_mode_used, BootMode::Pool as i32);
     assert!(!response.reused_existing);
     let adopted = fixture.row(&donor).unwrap();
-    assert_eq!(adopted.state, SandboxState::Paused);
+    assert_eq!(adopted.state, SandboxStatus::from(SandboxState::Paused));
     assert_eq!(adopted.user.as_str(), OWNER);
     assert_eq!(
         adopted.process_env,
@@ -548,14 +549,16 @@ async fn pool_create_never_adopts_a_donor_of_another_build() {
 
 /// What a requested-id create does with a compatible existing row in
 /// `state`, written out per state.
-fn requested_create_outcome(state: SandboxState) -> Result<(), (tonic::Code, String)> {
+fn requested_create_outcome(state: SandboxStatus) -> Result<(), (tonic::Code, String)> {
     use SandboxState::*;
-    match state {
-        Created | Started | Paused | Suspended | Stopped => Ok(()),
-        CleanupRequired | CleanupFailed => Err((
+    if state.is_cleanup_owned() {
+        return Err((
             tonic::Code::Unavailable,
             "is still completing activation cleanup; retry".to_owned(),
-        )),
+        ));
+    }
+    match state.lifecycle() {
+        Created | Started | Paused | Suspended | Stopped => Ok(()),
         Creating | Starting | Stopping | Deleting | Pausing | Resuming | Checkpointing
         | Suspending | Restoring | Quarantined | Failed => Err((
             tonic::Code::AlreadyExists,
@@ -571,7 +574,7 @@ async fn requested_id_create_reuses_only_a_compatible_settled_row() {
     }
     struct Case {
         name: String,
-        state: SandboxState,
+        state: SandboxStatus,
         template_hash: &'static str,
         request_policy: AutoLifecyclePolicy,
         outcome: Result<(), (tonic::Code, String)>,
@@ -580,6 +583,11 @@ async fn requested_id_create_reuses_only_a_compatible_settled_row() {
     // reuse must update the policy and a refusal must leave it.
     let mut cases: Vec<Case> = SandboxState::all()
         .into_iter()
+        .map(SandboxStatus::from)
+        .chain([
+            SandboxStatus::CLEANUP_REQUIRED,
+            SandboxStatus::CLEANUP_FAILED,
+        ])
         .map(|state| Case {
             name: format!("compatible {state} row"),
             state,
@@ -590,7 +598,7 @@ async fn requested_id_create_reuses_only_a_compatible_settled_row() {
         .collect();
     cases.push(Case {
         name: "compatible started row with the same policy".into(),
-        state: SandboxState::Started,
+        state: SandboxState::Started.into(),
         template_hash: BUILD,
         request_policy: AutoLifecyclePolicy::disabled(),
         outcome: Ok(()),
@@ -603,7 +611,7 @@ async fn requested_id_create_reuses_only_a_compatible_settled_row() {
     ] {
         cases.push(Case {
             name: format!("started row of another build with {policy}"),
-            state: SandboxState::Started,
+            state: SandboxState::Started.into(),
             template_hash: "sha256:previous-build",
             request_policy,
             outcome: Err((
@@ -624,11 +632,7 @@ async fn requested_id_create_reuses_only_a_compatible_settled_row() {
                 &SandboxOwner::parse(OWNER.to_owned()).unwrap(),
                 None,
             );
-            conn.execute(
-                "UPDATE sandboxes SET state = ?1 WHERE id = ?2",
-                crate::db::fixture::params![case.state.as_str(), &id],
-            )
-            .unwrap();
+            crate::db::test_fixtures::state_write_fixtures::write_status(conn, &id, case.state);
         });
         let build = TemplateBuild::new();
         let fixture = Fixture::new(conn, build.resolver(BUILD), FakeNodeManager::default());
@@ -672,36 +676,16 @@ async fn requested_id_create_reuses_only_a_compatible_settled_row() {
     }
 }
 
+/// E0 as compiled, on every test host: the node-manager is a fake, so the
+/// host's architecture doesn't matter. A copy rebuilt for another
+/// architecture would get a new reference no compiled catalog qualifies.
 fn protocol_test_environment() -> pplx_space_execution_common::environment::EnvironmentDefinition {
-    use pplx_space_common_core::types::{Arch, EnvironmentDescriptor, RuntimeBinding};
-    use pplx_space_execution_common::environment::EnvironmentDefinition;
-    let initial =
-        pplx_space_node_runtime_core::catalog::InitialEnvironment::for_architecture(Arch::X86_64)
-            .unwrap()
-            .definition()
-            .unwrap();
-    let architecture = std::env::consts::ARCH.parse().unwrap();
-    if architecture == Arch::X86_64 {
-        // Keep E0's historical identity. Reconstructing its normalized descriptor
-        // would assign a new schema-2 reference with no catalog qualification.
-        return initial;
-    }
-    let mut spec = initial.descriptor().spec().clone();
-    spec.host.architecture = architecture;
-    spec.guest.architecture = architecture;
-    let RuntimeBinding::ManagedRelease(release) = &mut spec.runtime;
-    release.target.architecture = architecture;
-    EnvironmentDefinition::new(EnvironmentDescriptor::try_from(spec).unwrap())
-}
-
-fn qualified_test_policy(request: &mut CreateRequest) {
-    // These fake-node tests exercise selection on any test host. Only x86-64
-    // has a compiled bound environment qualified for automatic suspend.
-    // Keep the default suspend policy there to check admission after selection.
-    if std::env::consts::ARCH != "x86_64" {
-        request.auto_lifecycle = Some((&AutoLifecyclePolicy::disabled()).into());
-        request.auto_lifecycle_authority = crate::db::PolicyAuthority::Local.as_proto_i32();
-    }
+    pplx_space_node_runtime_core::catalog::InitialEnvironment::for_architecture(
+        pplx_space_cpu_arch::Arch::X86_64,
+    )
+    .unwrap()
+    .definition()
+    .unwrap()
 }
 
 #[tokio::test]
@@ -740,8 +724,8 @@ async fn explicit_selection_checks_legacy_base_evidence_before_create() {
         request.boot_mode = BootMode::Cold as i32;
         pplx_space_sbx_mgr_client::environment::bind(
             &mut request,
-            pplx_space_common_core::types::EnvironmentReference::new(
-                pplx_space_common_core::types::Digest::sha256([1; 32]),
+            pplx_space_execution_spec::EnvironmentReference::new(
+                pplx_space_content_digest::Digest::sha256([1; 32]),
             ),
         );
         mutate(&mut request);
@@ -771,13 +755,15 @@ async fn explicit_selection_checks_legacy_base_evidence_before_create() {
         if !matches {
             evidence.components.clear();
         }
-        let evidence =
-            pplx_space_common_core::types::ExecutionMetadata::try_from(&evidence).unwrap();
+        let evidence = pplx_space_execution_spec::ExecutionMetadata::try_from(&evidence).unwrap();
         let mut metadata: serde_json::Value =
             serde_json::from_slice(&std::fs::read(build.dir.path().join("metadata.json")).unwrap())
                 .unwrap();
         metadata["schema_version"] = 2.into();
         metadata["execution"] = serde_json::to_value(&evidence).unwrap();
+        // Recipe builds record their execution and no `arch`; the lookup
+        // then takes template-manager's.
+        metadata.as_object_mut().unwrap().remove("arch");
         std::fs::write(
             build.dir.path().join("metadata.json"),
             serde_json::to_vec(&metadata).unwrap(),
@@ -796,7 +782,6 @@ async fn explicit_selection_checks_legacy_base_evidence_before_create() {
         let fixture = Fixture::new(crate::db::test_conn(), build.resolver(BUILD), node);
         let mut request = create_request();
         request.boot_mode = BootMode::Cold as i32;
-        qualified_test_policy(&mut request);
         pplx_space_sbx_mgr_client::environment::bind(&mut request, definition.reference());
         let error = fixture.create(request).await.unwrap_err();
         if matches {
@@ -805,13 +790,22 @@ async fn explicit_selection_checks_legacy_base_evidence_before_create() {
             assert_eq!(error.code(), tonic::Code::FailedPrecondition);
         }
         assert_eq!(fixture.row_count(), 0);
+        // The lookup states the selected environment as its preference.
+        let lookups = fixture.templates.requests();
+        assert_eq!(lookups.len(), 1);
+        assert_eq!(
+            lookups[0]
+                .template
+                .as_ref()
+                .and_then(|template| template.environment.clone()),
+            Some(definition.reference().to_string())
+        );
     }
 }
 
 /// Exercise logical Create and the persisted input used by Start, without a VM
-/// or host-owned cache. Bound execution is qualified only for x86-64; changing
-/// a descriptor's architecture also changes its identity and is not qualification.
-#[cfg(target_arch = "x86_64")]
+/// or host-owned cache, with each compiled x86-64 environment. The node is a
+/// fake, so the test host's architecture doesn't matter.
 #[tokio::test]
 async fn selected_create_persists_the_binding_used_by_first_start() {
     use pplx_space_node_mgr_client::proto::{
@@ -821,7 +815,7 @@ async fn selected_create_persists_the_binding_used_by_first_start() {
         return;
     }
     for environment in pplx_space_node_runtime_core::catalog::CompiledEnvironment::for_architecture(
-        pplx_space_common_core::types::Arch::X86_64,
+        pplx_space_cpu_arch::Arch::X86_64,
     )
     .unwrap()
     {
@@ -832,7 +826,7 @@ async fn selected_create_persists_the_binding_used_by_first_start() {
         let definition = environment.definition().clone();
         let execution = definition.execution_requirements().unwrap();
         let firecracker =
-            execution.runtime().kind == pplx_space_common_core::types::RuntimeKind::Firecracker;
+            execution.runtime().kind == pplx_space_execution_spec::RuntimeKind::Firecracker;
         let bound = definition.bind_execution(execution).unwrap();
         let mut wire = pplx_space_execution_common::proto::ExecutionMetadata::from(&bound);
         // Only Firecracker accepts historical, unbound disk evidence. Other
@@ -849,13 +843,16 @@ async fn selected_create_persists_the_binding_used_by_first_start() {
             wire.runtime.as_mut().unwrap().version = "1.15.1".into();
             wire.state_format.as_mut().unwrap().version = "9.0.0".into();
         }
-        let legacy = pplx_space_common_core::types::ExecutionMetadata::try_from(&wire).unwrap();
+        let legacy = pplx_space_execution_spec::ExecutionMetadata::try_from(&wire).unwrap();
         let build = TemplateBuild::new();
         let mut metadata: serde_json::Value =
             serde_json::from_slice(&std::fs::read(build.dir.path().join("metadata.json")).unwrap())
                 .unwrap();
         metadata["schema_version"] = if firecracker { 2 } else { 3 }.into();
         metadata["execution"] = serde_json::to_value(&legacy).unwrap();
+        // Recipe builds record their execution and no `arch`; the lookup
+        // then takes template-manager's.
+        metadata.as_object_mut().unwrap().remove("arch");
         let metadata_bytes = serde_json::to_vec(&metadata).unwrap();
         std::fs::write(build.dir.path().join("metadata.json"), &metadata_bytes).unwrap();
         let response = ResolveExecutionEnvironmentResponse {
@@ -897,7 +894,7 @@ async fn selected_create_persists_the_binding_used_by_first_start() {
         let row = crate::db::get_sandbox(&reopened, &created.sandbox_id)
             .unwrap()
             .unwrap();
-        assert_eq!(row.state, SandboxState::Created);
+        assert!(row.state.is_unowned(SandboxState::Created));
         assert_eq!(row.execution_metadata.as_ref(), Some(&bound));
         let prepared = template_source_for_sandbox_prepare_in(
             &fixture.service.node_manager,
@@ -981,13 +978,12 @@ async fn selected_create_persists_the_binding_used_by_first_start() {
                 }
                 Evidence::Missing => {}
             }
-            let observed =
-                pplx_space_common_core::types::ExecutionMetadata::try_from(&wire).unwrap();
+            let observed = pplx_space_execution_spec::ExecutionMetadata::try_from(&wire).unwrap();
             let path = sandbox_dir.join("metadata.json");
             if matches!(evidence, Evidence::Missing) {
                 std::fs::remove_file(&path).unwrap();
             } else {
-                let artifact = pplx_space_common_core::types::SandboxArtifactMetadata::new(
+                let artifact = pplx_space_artifact_model::SandboxArtifactMetadata::new(
                     created.sandbox_id.parse().unwrap(),
                     observed,
                     TEMPLATE.parse().unwrap(),
@@ -1037,8 +1033,9 @@ async fn selected_create_persists_the_binding_used_by_first_start() {
 /// requiring exact permission for the revoked producer.
 #[tokio::test]
 async fn unpinned_create_selects_before_admitting_a_non_default_source() {
-    use pplx_space_common_core::types::{Digest, EnvironmentDescriptor, RuntimeBinding};
+    use pplx_space_content_digest::Digest;
     use pplx_space_execution_common::environment::EnvironmentDefinition;
+    use pplx_space_execution_spec::{EnvironmentDescriptor, RuntimeBinding};
     use pplx_space_node_mgr_client::proto::{
         ExecutionEnvironmentSelection, ResolveExecutionEnvironmentRequest,
         ResolveExecutionEnvironmentResponse, resolve_execution_environment_request::Compatible,
@@ -1063,6 +1060,9 @@ async fn unpinned_create_selects_before_admitting_a_non_default_source() {
             .unwrap();
     metadata["schema_version"] = 3.into();
     metadata["execution"] = serde_json::to_value(&source).unwrap();
+    // Recipe builds record their execution and no `arch`; the lookup then
+    // takes template-manager's.
+    metadata.as_object_mut().unwrap().remove("arch");
     std::fs::write(
         build.dir.path().join("metadata.json"),
         serde_json::to_vec(&metadata).unwrap(),
@@ -1076,7 +1076,7 @@ async fn unpinned_create_selects_before_admitting_a_non_default_source() {
                 return Err(Status::failed_precondition("source environment revoked"));
             };
             assert_eq!(
-                pplx_space_common_core::types::ExecutionMetadata::try_from(&observed).unwrap(),
+                pplx_space_execution_spec::ExecutionMetadata::try_from(&observed).unwrap(),
                 source
             );
             Ok(ResolveExecutionEnvironmentResponse {
@@ -1104,14 +1104,13 @@ async fn unpinned_create_selects_before_admitting_a_non_default_source() {
     fixture.service.create_cache_dir = Some(cache.path().to_owned());
     let mut request = create_request();
     request.boot_mode = BootMode::Cold as i32;
-    qualified_test_policy(&mut request);
     let created = fixture.create(request).await.unwrap();
     let reopened = crate::db::Connection::open_at(&db_path).unwrap();
     let row = crate::db::get_sandbox(&reopened, &created.sandbox_id)
         .unwrap()
         .unwrap();
     assert_eq!(row.execution_metadata, Some(expected_consumer));
-    assert_eq!(row.state, SandboxState::Created);
+    assert_eq!(row.state, SandboxStatus::from(SandboxState::Created));
     fixture.service.shutdown_token.cancel();
     fixture.service.task_tracker.close();
     tokio::time::timeout(CREATE_WAIT, fixture.service.task_tracker.wait())

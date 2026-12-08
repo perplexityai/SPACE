@@ -1,9 +1,9 @@
 use super::*;
-use pplx_space_common_core::types::SandboxActivationAttemptId;
 use pplx_space_node_runtime_core::proto::{BindExecutionRequest, RetireExecutionRequest};
+use pplx_space_sandbox_model::SandboxActivationAttemptId;
 
 pub(super) fn pin_caller<T>(request: &Request<T>) -> Result<launch::ProcessHandle, Status> {
-    let pid = pplx_space_common_svc::peer_identity_from_tonic_request(request)
+    let pid = pplx_space_uds_peer_auth::peer_identity_from_tonic_request(request)
         .and_then(|peer| peer.pid())
         .and_then(|pid| u32::try_from(pid).ok())
         .ok_or_else(|| {

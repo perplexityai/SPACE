@@ -3,9 +3,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use k8s_openapi::api::authentication::v1::UserInfo;
 use kube::client::{Body, ClientBuilder};
-use pplx_space_common_core::types::NodeId;
-use pplx_space_common_svc::sql;
-use pplx_space_db_test_fixtures::{TestDb, TestDbResult, insert_ready_worker_node, pg_test_db};
+use pplx_space_accounts::NodeId;
+use pplx_space_db_test_fixtures::{TestDb, TestDbResult, pg_test_db};
+use pplx_space_node_model::NodeRole;
+use pplx_space_node_registration_store::orphaned_nodes::delete_if_orphan;
+use pplx_space_node_registration_store::{K8sNodeRegistration, register_k8s_node};
+use pplx_space_sql_locator::sql;
 
 type BoxError = Box<dyn std::error::Error + Send + Sync + 'static>;
 const TEST_POD_NAME: &str = "caller-pod";
@@ -16,15 +19,23 @@ const TEST_NODE_UID: &str = "kind-worker-uid";
 pub(crate) async fn registered_node_db() -> TestDbResult<(TestDb, NodeId)> {
     let db = pg_test_db().await?;
     let id = NodeId::new();
-    insert_ready_worker_node(&db.pool, id).await?;
-    sqlx::query(sql!(
-        "INSERT INTO node_k8s (node_id, k8s_node_name, k8s_node_uid) VALUES ($1, $2, $3)"
-    ))
-    .bind(id)
-    .bind(TEST_NODE_NAME)
-    .bind(TEST_NODE_UID)
-    .execute(&db.pool)
+    let mut conn = db.pool.acquire().await?;
+    register_k8s_node(
+        &mut *conn,
+        K8sNodeRegistration {
+            node_id: id,
+            name: TEST_NODE_NAME,
+            uid: TEST_NODE_UID,
+            role: NodeRole::Worker,
+            address: Some("127.0.0.1"),
+            state: "ready",
+            manage_state: false,
+            instance_id: None,
+        },
+        |_| {},
+    )
     .await?;
+    drop(conn);
     Ok((db, id))
 }
 
@@ -51,24 +62,20 @@ fn test_config() -> K8sAuthConfig {
 }
 
 fn test_reviewer(config: K8sAuthConfig, client: kube::Client) -> CredmgrTokenReviewer {
-    let review_limiter = Arc::new(tokio::sync::Semaphore::new(config.max_inflight_reviews));
-    let rate_limiter = Arc::new(ReviewRateLimiter::new(config.review_rate_per_sec));
     let (pods, mut writer) = reflector::store();
     writer.apply_watcher_event(&watcher::Event::Init);
     writer.apply_watcher_event(&watcher::Event::InitApply(pod()));
     writer.apply_watcher_event(&watcher::Event::InitDone);
-    CredmgrTokenReviewer {
-        reviews: kube::Api::all(client),
-        config: Arc::new(config),
-        cache: Arc::new(Mutex::new(HashMap::new())),
-        in_flight: Arc::new(Mutex::new(HashMap::new())),
-        review_limiter,
-        rate_limiter,
+    CredmgrTokenReviewer::from_parts(
+        config,
+        kube::Api::all(client),
         pods,
-        database_pool: sqlx::postgres::PgPoolOptions::new()
-            .connect_lazy("postgres://localhost/unused")
-            .unwrap(),
-    }
+        Db::from(
+            sqlx::postgres::PgPoolOptions::new()
+                .connect_lazy("postgres://localhost/unused")
+                .unwrap(),
+        ),
+    )
 }
 
 fn status(audience: &str, username: &str) -> TokenReviewStatus {
@@ -179,7 +186,7 @@ pub(crate) fn caller_reviewer(
         TEST_NODE_UID,
     );
     let (mut reviewer, calls) = reviewer_returning_status(config, reviewed);
-    reviewer.database_pool = database_pool;
+    reviewer.database_pool = Db::from(database_pool);
     (reviewer, calls)
 }
 
@@ -396,6 +403,53 @@ async fn apiserver_outage_is_retryable_and_not_cached() {
     assert_eq!(calls.load(Ordering::SeqCst), 2);
 }
 
+fn rejected_status() -> TokenReviewStatus {
+    let mut rejected = status(
+        "space-credential-manager",
+        "system:serviceaccount:space:space-volume-manager",
+    );
+    rejected.authenticated = Some(false);
+    rejected
+}
+
+#[tokio::test]
+async fn rejected_token_is_negatively_cached() {
+    let (reviewer, calls) = reviewer_returning_status(test_config(), rejected_status());
+    let token = projected_token();
+
+    for _ in 0..2 {
+        let error = reviewer
+            .resolve_token_identity(&token, Some("10.0.0.2".parse().unwrap()))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), tonic::Code::Unauthenticated);
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn verdict_cache_holds_at_most_cache_max_entries() {
+    let mut config = test_config();
+    config.cache_max_entries = 1;
+    let (reviewer, calls) = reviewer_returning_status(config, rejected_status());
+    let exp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 600;
+    let (first, second) = (jwt_with_exp(exp), jwt_with_exp(exp + 1));
+
+    for token in [&first, &second, &first] {
+        let error = reviewer
+            .resolve_token_identity(token, Some("10.0.0.2".parse().unwrap()))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), tonic::Code::Unauthenticated);
+    }
+    // The second token's verdict evicted the first's.
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+}
+
 fn jwt_with_exp(exp: u64) -> String {
     let header = general_purpose::URL_SAFE_NO_PAD.encode(r#"{"alg":"none","typ":"JWT"}"#);
     let payload =
@@ -550,94 +604,6 @@ fn accepted_cache_expiry_uses_ttl_when_jwt_exp_is_later() {
 }
 
 #[test]
-fn rate_limiter_caps_burst_then_refills() {
-    let limiter = ReviewRateLimiter::new(10);
-    let start = Instant::now();
-    for _ in 0..10 {
-        assert!(limiter.try_acquire_at(start));
-    }
-    assert!(!limiter.try_acquire_at(start));
-    assert!(limiter.try_acquire_at(start + Duration::from_secs(1)));
-}
-
-#[test]
-fn rate_limiter_ignores_out_of_order_timestamps() {
-    let limiter = ReviewRateLimiter::new(5);
-    let t_old = Instant::now();
-    let t_new = t_old + Duration::from_secs(10);
-    for _ in 0..5 {
-        assert!(limiter.try_acquire_at(t_old));
-    }
-    let mut granted = 0;
-    for _ in 0..100 {
-        if limiter.try_acquire_at(t_old) {
-            granted += 1;
-        }
-        if limiter.try_acquire_at(t_new) {
-            granted += 1;
-        }
-    }
-    assert!(
-        granted <= 6,
-        "out-of-order timestamps minted extra tokens: granted {granted} (burst 5)"
-    );
-}
-
-#[test]
-fn cache_review_result_evicts_earliest_expiring_at_capacity() {
-    let now = Instant::now();
-    let earliest = TokenCacheKey {
-        token_digest: token_digest("first"),
-        audience: "space-credential-manager".to_owned(),
-    };
-    let later = TokenCacheKey {
-        token_digest: token_digest("second"),
-        audience: "space-credential-manager".to_owned(),
-    };
-    let inserted = TokenCacheKey {
-        token_digest: token_digest("third"),
-        audience: "space-credential-manager".to_owned(),
-    };
-    let mut cache = HashMap::from([
-        (
-            earliest.clone(),
-            CachedReview {
-                result: CachedReviewResult::Accepted {
-                    identity: test_identity(ClientService::ApiSvc),
-                },
-                expires_at: now + Duration::from_secs(5),
-            },
-        ),
-        (
-            later.clone(),
-            CachedReview {
-                result: CachedReviewResult::Accepted {
-                    identity: test_identity(ClientService::ApiSvc),
-                },
-                expires_at: now + Duration::from_secs(30),
-            },
-        ),
-    ]);
-
-    let (tag, evicted_capacity) = cache_review_result(
-        &mut cache,
-        inserted.clone(),
-        CachedReviewResult::Accepted {
-            identity: test_identity(ClientService::VolumeManager),
-        },
-        now + Duration::from_secs(20),
-        now,
-        2,
-    );
-
-    assert_eq!(tag, "insert_authenticated");
-    assert!(evicted_capacity);
-    assert!(!cache.contains_key(&earliest));
-    assert!(cache.contains_key(&later));
-    assert!(cache.contains_key(&inserted));
-}
-
-#[test]
 fn validate_status_requires_matching_audience() {
     let status = TokenReviewStatus {
         audiences: Some(vec!["some-other-audience".to_owned()]),
@@ -749,6 +715,7 @@ async fn cached_identity_tracks_postgres_registration() {
     let token = projected_token();
     // The same authenticated token must follow current name/UID registration,
     // including deletion and a row that has not acquired its UID yet.
+    let mut stored_uid = Some(TEST_NODE_UID);
     for (name, uid, registered) in [
         (Some(TEST_NODE_NAME), Some(TEST_NODE_UID), true),
         (Some("replacement-node"), Some(TEST_NODE_UID), false),
@@ -756,22 +723,50 @@ async fn cached_identity_tracks_postgres_registration() {
         (Some(TEST_NODE_NAME), None, false),
         (None, None, false),
     ] {
-        sqlx::query(sql!("DELETE FROM node_k8s WHERE node_id = $1"))
-            .bind(node_id)
-            .execute(&db.pool)
-            .await
-            .unwrap();
-        if let Some(name) = name {
-            sqlx::query(sql!(
-                "INSERT INTO node_k8s (node_id, k8s_node_name, k8s_node_uid) VALUES ($1, $2, $3)"
-            ))
-            .bind(node_id)
-            .bind(name)
-            .bind(uid)
-            .execute(&db.pool)
-            .await
-            .unwrap();
+        match (name, uid) {
+            (Some(name), Some(uid)) => {
+                let mut conn = db.pool.acquire().await.unwrap();
+                register_k8s_node(
+                    &mut *conn,
+                    K8sNodeRegistration {
+                        node_id,
+                        name,
+                        uid,
+                        role: NodeRole::Worker,
+                        address: None,
+                        state: "ready",
+                        manage_state: false,
+                        instance_id: None,
+                    },
+                    |_| {},
+                )
+                .await
+                .unwrap();
+            }
+            (Some(name), None) => {
+                // An older release's bootstrap registered a node's name with
+                // no UID; registration writes one now.
+                let updated = sqlx::query(sql!(
+                    "UPDATE node_k8s SET k8s_node_uid = NULL
+                     WHERE node_id = $1 AND k8s_node_name = $2"
+                ))
+                .bind(node_id)
+                .bind(name)
+                .execute(&db.pool)
+                .await
+                .unwrap()
+                .rows_affected();
+                (updated == 1)
+                    .then_some(())
+                    .expect("the node's registration loses its UID");
+            }
+            (None, _) => delete_if_orphan(&db.pool, node_id, stored_uid)
+                .await
+                .unwrap()
+                .then_some(())
+                .expect("the orphaned-nodes sweep deletes the node"),
         }
+        stored_uid = uid;
         let result = reviewer
             .resolve_token_identity(&token, Some("10.0.0.2".parse().unwrap()))
             .await;
@@ -782,7 +777,7 @@ async fn cached_identity_tracks_postgres_registration() {
             "{name:?}/{uid:?}"
         );
     }
-    reviewer.database_pool = closed_pool.clone();
+    reviewer.database_pool = Db::from(closed_pool.clone());
     let result = reviewer
         .resolve_token_identity(&token, Some("10.0.0.2".parse().unwrap()))
         .await;

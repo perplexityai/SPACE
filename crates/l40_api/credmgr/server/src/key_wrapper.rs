@@ -25,7 +25,9 @@
 //!   broker contract and holds plaintext only in a bounded cache.
 
 use async_trait::async_trait;
-use pplx_space_common_svc::core::types::{KekProvider, MasterKeyIdentifier, OrgId, SandboxId};
+use pplx_space_accounts::OrgId;
+use pplx_space_byok_model::{KekProvider, MasterKeyIdentifier};
+use pplx_space_sandbox_model::SandboxId;
 
 /// Byte length and intended algorithm class of a freshly minted DEK.
 ///

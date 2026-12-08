@@ -79,7 +79,7 @@ impl FromStr for TeardownSuspendOperationStatus {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TeardownSuspendStatus {
-    pub state: SandboxState,
+    pub state: SandboxStatus,
     pub operation: Option<TeardownSuspendOperation>,
     pub artifact: Option<LocalArtifactRow>,
     pub backup_completed: bool,
@@ -87,7 +87,9 @@ pub struct TeardownSuspendStatus {
 
 impl TeardownSuspendStatus {
     fn is_ready(&self) -> bool {
-        self.state == SandboxState::Suspended && self.artifact.is_some() && self.backup_completed
+        self.state.is_unowned(SandboxState::Suspended)
+            && self.artifact.is_some()
+            && self.backup_completed
     }
 
     pub fn is_ready_for(&self, execution_generation: ExecutionGeneration) -> bool {
@@ -281,6 +283,13 @@ pub fn stage_teardown_suspend_artifact(
     if operation.execution_generation != execution_generation {
         return Err(Error::no_rows());
     }
+    // New captures may stage only their admitted identity. Legacy recovery has
+    // no attempt record and retains its existing canonical-artifact path.
+    if super::read::suspend_attempt(&tx, id)?
+        .is_some_and(|attempt| attempt.artifact_id != local_artifact_id)
+    {
+        return Err(Error::no_rows());
+    }
     upsert_suspend_local_artifact(&tx, id, local_artifact_id, local_path)?;
     let changed = tx.execute(
         "UPDATE sandboxes
@@ -290,7 +299,7 @@ pub fn stage_teardown_suspend_artifact(
              suspend_predecessor_artifact_id = NULL,
              updated_at = ?2
          WHERE id = ?3
-           AND state = 'suspending'",
+           AND unowned_state = 'suspending'",
         params![local_artifact_id.to_string(), now()?, id],
     )?;
     if changed != 1 {
@@ -390,7 +399,7 @@ fn teardown_job_owns_row(
 /// owns its completion (see [`teardown_job_owns_row`]). More than one active
 /// job, or one that doesn't decode, fails the read.
 pub(super) fn teardown_owns_suspending_row(conn: &Connection, row: &SandboxRow) -> Result<bool> {
-    if row.state != SandboxState::Suspending {
+    if !row.state.is_unowned(SandboxState::Suspending) {
         return Ok(false);
     }
     Ok(
@@ -405,7 +414,7 @@ pub(super) fn teardown_owns_suspending_row(conn: &Connection, row: &SandboxRow) 
 }
 
 /// A `suspending` row an active teardown-suspend job owns, with the job's
-/// execution generation (see [`teardown_owned_suspending_rows`]).
+/// execution generation (see [`scan::teardown_owned_suspending`]).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TeardownOwnedSuspendingRow {
     pub sandbox_id: String,
@@ -424,7 +433,7 @@ pub(crate) fn teardown_owned_suspending_rows(
         "SELECT s.id, j.payload, j.status, s.space_api_route_execution_generation
            FROM sandboxes AS s
            JOIN jobs AS j ON j.subject_id = s.id
-          WHERE s.state = 'suspending'
+          WHERE s.unowned_state = 'suspending'
             AND j.kind = ?1
             AND j.status IN ('pending', 'running')
           ORDER BY s.id, j.created_at, j.job_id"
@@ -537,7 +546,10 @@ db_private_outside_tests! {
         let activation_rolled_back = match &suspend {
             Some(status)
                 if runtime_generation.is_none()
-                    && matches!(status.state, SandboxState::Created | SandboxState::Stopped)
+                    && matches!(
+                        status.state.unowned(),
+                        Some(SandboxState::Created | SandboxState::Stopped)
+                    )
                     && status.operation.as_ref().is_none_or(|operation| {
                         operation.status == TeardownSuspendOperationStatus::Completed
                     }) =>
@@ -564,7 +576,7 @@ db_private_outside_tests! {
 fn completed_activation_rollback_covers(
     conn: &Connection,
     sandbox_id: &str,
-    state: SandboxState,
+    state: SandboxStatus,
     execution_generation: ExecutionGeneration,
 ) -> Result<bool> {
     let receipt = conn.query_row(
@@ -620,7 +632,8 @@ db_private_outside_tests! {
                 s.current_local_artifact_kind,
                 s.current_local_artifact_origin,
                 a.local_path,
-                COALESCE(a.backup_completed_at IS NOT NULL, FALSE)
+                COALESCE(a.backup_completed_at IS NOT NULL, FALSE),
+                s.cleanup_state
          FROM sandboxes AS s
          LEFT JOIN local_artifacts AS a
            ON a.local_artifact_id = s.current_local_artifact_id
@@ -629,16 +642,20 @@ db_private_outside_tests! {
                 params![sandbox_id],
                 |row| {
                     let state_text = row.get::<_, String>(0)?;
-                    let state = state_text.parse::<SandboxState>().map_err(|_| {
-                        rusqlite::Error::FromSqlConversionFailure(
-                            0,
-                            Type::Text,
-                            Box::new(std::io::Error::new(
-                                std::io::ErrorKind::InvalidData,
-                                format!("unknown sandbox state {state_text:?}"),
-                            )),
-                        )
-                    })?;
+                    let cleanup_text = row.get::<_, Option<String>>(6)?;
+                    let state = SandboxStatus::from_columns(&state_text, cleanup_text.as_deref())
+                        .ok_or_else(|| {
+                            rusqlite::Error::FromSqlConversionFailure(
+                                0,
+                                Type::Text,
+                                Box::new(std::io::Error::new(
+                                    std::io::ErrorKind::InvalidData,
+                                    format!(
+                                        "unknown sandbox state {state_text:?}, cleanup {cleanup_text:?}"
+                                    ),
+                                )),
+                            )
+                        })?;
                     let local_artifact_id = row
                         .get::<_, Option<String>>(1)?
                         .map(|value| {

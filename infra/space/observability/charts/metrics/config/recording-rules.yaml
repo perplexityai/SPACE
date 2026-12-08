@@ -1,0 +1,51 @@
+# Recording rules behind the Main Health dashboard's histogram panels.
+# Each rule keeps the dashboard's filter labels, so a panel sums the recorded
+# rows for any selection and gets the pooled value. Quantile panels sum the
+# recorded rates by le, which also accepts classic le buckets, so any
+# Prometheus-compatible store that records these names can serve the panels.
+# One rule per dashboard window; the window label matches $window.
+groups:
+{{- range $w := list "1m" "5m" "15m" }}
+  - name: space-main-health-{{ $w }}
+    rules:
+      - record: space:sandbox_api_latency_milliseconds:rate
+        expr: sum by (deployment_environment_name, cluster_id, service_name, service_version, op, result, surface, template_name) (rate(space_sandbox_api_latency_milliseconds[{{ $w }}]))
+        labels:
+          window: {{ $w | quote }}
+      - record: space:sandbox_api_latency_milliseconds:count_rate
+        expr: sum by (deployment_environment_name, cluster_id, service_name, service_version, op, result, surface, template_name) (histogram_count(rate(space_sandbox_api_latency_milliseconds[{{ $w }}])))
+        labels:
+          window: {{ $w | quote }}
+      - record: space:sandbox_api_latency_milliseconds:count_increase
+        expr: sum by (deployment_environment_name, cluster_id, service_name, service_version, op, result, surface, template_name) (histogram_count(increase(space_sandbox_api_latency_milliseconds[{{ $w }}])))
+        labels:
+          window: {{ $w | quote }}
+      - record: space:sandbox_reconnect_duration_milliseconds:rate
+        expr: sum by (deployment_environment_name, cluster_id, service_name, service_version) (rate(space_sandbox_reconnect_duration_milliseconds[{{ $w }}]))
+        labels:
+          window: {{ $w | quote }}
+      - record: space:sandbox_api_step_latency_milliseconds:rate
+        expr: sum by (deployment_environment_name, cluster_id, service_name, service_version, op, step) (rate(space_sandbox_api_step_latency_milliseconds[{{ $w }}]))
+        labels:
+          window: {{ $w | quote }}
+      - record: space:warm_pool_acquire_duration_milliseconds:count_rate
+        expr: sum by (deployment_environment_name, cluster_id, service_name, service_version, outcome, template) (histogram_count(rate(space_warm_pool_acquire_duration_milliseconds[{{ $w }}])))
+        labels:
+          window: {{ $w | quote }}
+      - record: space:snapshot_restore_duration_milliseconds:rate
+        expr: sum by (deployment_environment_name, cluster_id, service_name, service_version, kind) (rate(space_snapshot_restore_duration_milliseconds[{{ $w }}]))
+        labels:
+          window: {{ $w | quote }}
+      - record: space:template_build_latency_milliseconds:count_increase
+        expr: sum by (deployment_environment_name, cluster_id, service_name, service_version, op, result, template) (histogram_count(increase(space_template_build_latency_milliseconds[{{ $w }}])))
+        labels:
+          window: {{ $w | quote }}
+      - record: space:template_build_latency_milliseconds:count_rate
+        expr: sum by (deployment_environment_name, cluster_id, service_name, service_version, op, result, template) (histogram_count(rate(space_template_build_latency_milliseconds[{{ $w }}])))
+        labels:
+          window: {{ $w | quote }}
+      - record: space:template_build_latency_milliseconds:sum_rate
+        expr: sum by (deployment_environment_name, cluster_id, service_name, service_version, op, result, template) (histogram_sum(rate(space_template_build_latency_milliseconds[{{ $w }}])))
+        labels:
+          window: {{ $w | quote }}
+{{- end }}

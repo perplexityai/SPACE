@@ -1,4 +1,4 @@
-use pplx_space_common_core::types::guest_image::GuestDiskLayout;
+use pplx_space_execution_spec::guest_image::GuestDiskLayout;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, thiserror::Error)]
@@ -39,9 +39,9 @@ pub(crate) enum ExpandedRootfsError {
         actual_bytes: u64,
     },
     #[error("invalid template metadata schema: {0}")]
-    Schema(#[from] pplx_space_common_core::types::TemplateMetadataSchemaError),
+    Schema(#[from] pplx_space_template_manifest::TemplateMetadataSchemaError),
     #[error("invalid template manifest schema: {0}")]
-    ManifestSchema(#[from] pplx_space_common_core::types::TemplateManifestSchemaError),
+    ManifestSchema(#[from] pplx_space_template_manifest::TemplateManifestSchemaError),
     #[error("template metadata and manifest guest image contracts disagree")]
     GuestImageMismatch,
     #[error("invalid guest profile: {0}")]
@@ -65,8 +65,9 @@ impl ExpandedRootfsError {
     }
 }
 
-use pplx_space_common_core::types::{TEMPLATE_ROOTFS_FILE, TemplateManifest, TemplateMetadata};
-use pplx_space_common_svc::page_cache;
+use pplx_space_artifact_model::TEMPLATE_ROOTFS_FILE;
+use pplx_space_page_cache as page_cache;
+use pplx_space_template_manifest::{TemplateManifest, TemplateMetadata};
 
 /// Expand the template rootfs to the size declared in `metadata.json`.
 /// Returns `Some((path, final_size_bytes))` when metadata declares a size,
@@ -85,23 +86,32 @@ pub(crate) fn expand_rootfs_from_metadata(
         .map(|path| Some((path, size_bytes)))
 }
 
+/// The rootfs size a build records: its expanded size from `metadata.json`,
+/// or else the size its manifest lists for `rootfs.ext4`. `None` when it
+/// records neither, so nothing can check that its rootfs is complete.
+pub(crate) fn recorded_rootfs_bytes(
+    build_dir: impl AsRef<Path>,
+) -> Result<Option<u64>, ExpandedRootfsError> {
+    let build_dir = build_dir.as_ref();
+    let expanded_bytes =
+        rootfs_size_mb_from_metadata(build_dir)?.map(|mb| u64::from(mb) * 1024 * 1024);
+    if expanded_bytes.is_some() {
+        return Ok(expanded_bytes);
+    }
+    manifest_rootfs_size_bytes(build_dir)
+}
+
 /// Verify that a published template build_dir contains a runtime-sized
 /// rootfs.ext4. When metadata declares `disk_size_mb`, that expanded size is
 /// the local-cache invariant on both builders and workers. Builds without a
 /// disk size fall back to the manifest rootfs size for older or non-Firecracker
 /// artifacts.
+/// A build that records no size has nothing to check against and passes.
 pub(crate) fn verify_rootfs_from_metadata(
     build_dir: impl AsRef<Path>,
 ) -> Result<(), ExpandedRootfsError> {
     let build_dir = build_dir.as_ref();
-    let expanded_bytes =
-        rootfs_size_mb_from_metadata(build_dir)?.map(|mb| u64::from(mb) * 1024 * 1024);
-    let manifest_bytes = if expanded_bytes.is_none() {
-        manifest_rootfs_size_bytes(build_dir)?
-    } else {
-        None
-    };
-    let expected_bytes = expanded_bytes.or(manifest_bytes);
+    let expected_bytes = recorded_rootfs_bytes(build_dir)?;
 
     if expected_bytes.is_none() {
         // Nothing to verify against; treat as available.

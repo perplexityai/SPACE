@@ -1,14 +1,19 @@
-use pplx_space_common_core::types::OrgId;
+use pplx_space_accounts::OrgId;
 
 use super::*;
-use pplx_space_common_core::host::linux::identities::users;
+use pplx_space_host_layout::identities::users;
 use pplx_space_net_common::TlsInterception;
 use pplx_space_observability::test_capture::{CapturedEventsLayer, field_value};
 use std::{path::Path, sync::Arc};
 use tracing_subscriber::layer::SubscriberExt as _;
 
+mod capabilities_rpc;
+mod digest_claim;
 mod export;
 mod lookup_rpc;
+mod manifest_write;
+mod partitions;
+mod register_race;
 mod schema_guards;
 
 #[tokio::test(flavor = "current_thread")]
@@ -37,6 +42,7 @@ fn build_row(name: &str, content_hash: &str) -> crate::db::BuildRow {
     crate::db::BuildRow {
         name: name.to_string(),
         content_hash: content_hash.to_string(),
+        cache_partition: crate::db::TemplateCachePartition::Legacy,
         build_date: "2026-05-13T00:00:00Z".to_string(),
         manifest_json: "{}".to_string(),
         runtime: RUNTIME_FIRECRACKER_ALIAS.to_string(),
@@ -49,13 +55,23 @@ fn build_row(name: &str, content_hash: &str) -> crate::db::BuildRow {
     }
 }
 
-fn insert_ready_build(conn: &rusqlite::Connection, name: &str, content_hash: &str) {
+fn insert_ready_build(conn: &crate::db::Connection, name: &str, content_hash: &str) {
+    insert_ready_build_dated(conn, name, content_hash, "2026-05-13T00:00:00Z");
+}
+
+fn insert_ready_build_dated(
+    conn: &crate::db::Connection,
+    name: &str,
+    content_hash: &str,
+    build_date: &str,
+) {
     crate::db::upsert_build(
         conn,
         &crate::db::BuildUpsert {
             name,
             content_hash,
-            build_date: "2026-05-13T00:00:00Z",
+            cache_partition: crate::db::TemplateCachePartition::Legacy,
+            build_date,
             manifest_json: "{}",
             runtime: RUNTIME_FIRECRACKER_ALIAS,
             arch: "x86_64",
@@ -279,6 +295,74 @@ async fn pool_counts_read_only_pool_members_and_match_a_sandbox_manager_that_ign
     assert_eq!(pool("other"), Some((1, 0, vec!["other-warm".to_string()])));
 }
 
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn list_templates_does_not_wait_on_a_stalled_sandbox_memory_policy() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let conn = crate::db::test_conn();
+    insert_ready_build(&conn, "big", "sha256:big");
+    crate::db::update_template_snapshot_policy(&conn, "big", true, 2, 4096).unwrap();
+    // The policy clamps to 2048 MiB, answering only while `stalled` is false.
+    let (stall, stalled) = tokio::sync::watch::channel(true);
+    let resolves = Arc::new(AtomicUsize::new(0));
+    let policy = memory_policy_cache::SandboxMemoryPolicyCache::new({
+        let resolves = Arc::clone(&resolves);
+        move |requested_memory_mib, _| {
+            resolves.fetch_add(1, Ordering::SeqCst);
+            let mut stalled = stalled.clone();
+            Box::pin(async move {
+                stalled.wait_for(|stalled| !stalled).await.unwrap();
+                Ok(ResolvedSandboxMemory {
+                    requested_memory_mib,
+                    effective_memory_mib: requested_memory_mib.min(2048),
+                    cgroup_memory_mib: 2304,
+                    guest_memory_max_mib: 2048,
+                    cgroup_memory_max_mib: 2304,
+                    memory_headroom_mib: 256,
+                })
+            })
+        }
+    });
+    let service = TemplateManagerService::new(conn)
+        .unwrap()
+        .without_sbx_connect_retries()
+        .with_sandbox_memory_policy(policy);
+    let list = || async {
+        let started = tokio::time::Instant::now();
+        let listed = service
+            .list_templates(internal_request(ListTemplatesRequest {
+                omit_sandbox_counts: true,
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        (listed.templates[0].snapshot_memory_mib, started.elapsed())
+    };
+
+    // Never resolved: a bounded wait, then the requested size, as on failure.
+    for _ in 0..2 {
+        let (memory, waited) = list().await;
+        assert_eq!(memory, Some(4096));
+        assert!(
+            waited <= std::time::Duration::from_secs(1),
+            "waited {waited:?}"
+        );
+    }
+    assert_eq!(resolves.load(Ordering::SeqCst), 1, "one refresh in flight");
+
+    stall.send(false).unwrap();
+    tokio::task::yield_now().await;
+    assert_eq!(list().await, (Some(2048), std::time::Duration::ZERO));
+
+    // Stale and stalled again: the last resolution answers at once.
+    stall.send(true).unwrap();
+    tokio::time::advance(std::time::Duration::from_secs(31)).await;
+    for _ in 0..3 {
+        assert_eq!(list().await, (Some(2048), std::time::Duration::ZERO));
+    }
+    assert_eq!(resolves.load(Ordering::SeqCst), 2);
+}
+
 #[test]
 fn pool_shape_prefers_request_then_template_settings() {
     let conn = crate::db::test_conn();
@@ -348,6 +432,7 @@ fn list_templates_projects_stored_execution_metadata() {
         &crate::db::BuildUpsert {
             name: "seed",
             content_hash: "sha256:execution-test",
+            cache_partition: crate::db::TemplateCachePartition::Legacy,
             build_date: "2026-05-13T00:00:00Z",
             manifest_json: &manifest.to_string(),
             runtime: RUNTIME_FIRECRACKER_ALIAS,
@@ -440,7 +525,7 @@ async fn update_template_settings_accepts_tls_interception_on_after_activation()
 
 #[tokio::test]
 async fn update_template_settings_rejects_local_network_policy_from_node_api() {
-    use pplx_space_common_svc::PeerIdentity;
+    use pplx_space_uds_peer_auth::PeerIdentity;
 
     let service = TemplateManagerService::new(crate::db::test_conn()).unwrap();
     let local_update = || UpdateTemplateSettingsRequest {
@@ -484,7 +569,7 @@ async fn update_template_settings_rejects_local_network_policy_from_node_api() {
 
 #[tokio::test]
 async fn update_template_settings_rejects_local_auto_lifecycle_from_node_api() {
-    use pplx_space_common_svc::PeerIdentity;
+    use pplx_space_uds_peer_auth::PeerIdentity;
 
     let service = TemplateManagerService::new(crate::db::test_conn()).unwrap();
     let local_update = || UpdateTemplateSettingsRequest {
@@ -866,6 +951,10 @@ fn get_template_pull_failures_return_corresponding_status_codes() {
             tonic::Code::DataLoss,
         ),
         (PullFailure::ExecutionMetadataInvalid, tonic::Code::DataLoss),
+        (
+            PullFailure::PartitionHeldByAnotherEnvironment,
+            tonic::Code::FailedPrecondition,
+        ),
     ] {
         assert_eq!(
             super::lookup::pull_failure_code(failure),
@@ -886,6 +975,7 @@ fn delete_template_build_rejects_traversal_hash_before_delete() {
         &crate::db::BuildUpsert {
             name: template,
             content_hash,
+            cache_partition: crate::db::TemplateCachePartition::Legacy,
             build_date: "2026-05-13T00:00:00Z",
             manifest_json: "{}",
             runtime: RUNTIME_FIRECRACKER_ALIAS,
@@ -908,6 +998,7 @@ fn delete_template_build_rejects_traversal_hash_before_delete() {
                     name: template.to_string(),
                     content_hash: Some(content_hash.to_string()),
                     tag: None,
+                    environment: None,
                 }),
             },
         )))
@@ -916,9 +1007,14 @@ fn delete_template_build_rejects_traversal_hash_before_delete() {
     assert_eq!(error.code(), tonic::Code::InvalidArgument);
     let conn = service.db.lock().unwrap();
     assert!(
-        crate::db::get_build(&conn, template, content_hash)
-            .unwrap()
-            .is_some()
+        crate::db::get_build(
+            &conn,
+            template,
+            content_hash,
+            crate::db::TemplateCachePartition::Legacy
+        )
+        .unwrap()
+        .is_some()
     );
 }
 
@@ -947,9 +1043,14 @@ fn delete_template_build_preserves_db_row_when_artifact_removal_fails() {
     assert_eq!(error.code(), tonic::Code::Internal);
     let conn = service.db.lock().unwrap();
     assert!(
-        crate::db::get_build(&conn, template, content_hash)
-            .unwrap()
-            .is_some(),
+        crate::db::get_build(
+            &conn,
+            template,
+            content_hash,
+            crate::db::TemplateCachePartition::Legacy
+        )
+        .unwrap()
+        .is_some(),
         "build row must remain when artifact deletion fails"
     );
 }
@@ -1026,8 +1127,7 @@ impl BtrfsDeleteBench {
             snapshots_dir,
         };
 
-        if let Err(error) = pplx_space_common_core::host::btrfs::create_subvolume(&bench.digest_dir)
-        {
+        if let Err(error) = pplx_space_btrfs::create_subvolume(&bench.digest_dir) {
             eprintln!(
                 "skipping {test_label}: SPACE_TEST_BTRFS_DIR is not a writable btrfs \
                  mount ({error})"
@@ -1044,7 +1144,7 @@ impl BtrfsDeleteBench {
         // The install path finalizes the digest subvolume read-only;
         // the RO flag is what makes plain `remove_dir_all` fail with
         // EROFS.
-        pplx_space_common_core::host::btrfs::set_readonly(&bench.digest_dir, true).unwrap();
+        pplx_space_btrfs::set_readonly(&bench.digest_dir, true).unwrap();
         Some(bench)
     }
 }
@@ -1062,9 +1162,9 @@ impl Drop for BtrfsDeleteBench {
         if let Ok(entries) = std::fs::read_dir(&self.name_dir) {
             for entry in entries.flatten() {
                 let path = entry.path();
-                if pplx_space_common_core::host::btrfs::is_subvolume(&path) {
-                    let _ = pplx_space_common_core::host::btrfs::set_readonly(&path, false);
-                    let _ = pplx_space_common_core::host::btrfs::delete_subvolume_if_present(&path);
+                if pplx_space_btrfs::is_subvolume(&path) {
+                    let _ = pplx_space_btrfs::set_readonly(&path, false);
+                    let _ = pplx_space_btrfs::delete_subvolume_if_present(&path);
                 }
             }
         }
@@ -1107,11 +1207,11 @@ fn delete_template_build_removes_read_only_btrfs_subvolume_build() {
     // pin both answers on a real btrfs mount (this test does not run
     // as root).
     assert!(
-        pplx_space_common_core::host::btrfs::is_subvolume(&bench.digest_dir),
+        pplx_space_btrfs::is_subvolume(&bench.digest_dir),
         "digest dir must be detected as a subvolume without privilege"
     );
     assert!(
-        !pplx_space_common_core::host::btrfs::is_subvolume(&bench.name_dir),
+        !pplx_space_btrfs::is_subvolume(&bench.name_dir),
         "plain directory on btrfs must not be detected as a subvolume"
     );
 
@@ -1133,9 +1233,14 @@ fn delete_template_build_removes_read_only_btrfs_subvolume_build() {
     );
     let conn = service.db.lock().unwrap();
     assert!(
-        crate::db::get_build(&conn, template, content_hash)
-            .unwrap()
-            .is_none(),
+        crate::db::get_build(
+            &conn,
+            template,
+            content_hash,
+            crate::db::TemplateCachePartition::Legacy
+        )
+        .unwrap()
+        .is_none(),
         "build row must be cleaned up after disk removal"
     );
 }
@@ -1164,9 +1269,9 @@ fn delete_template_removes_read_only_btrfs_subvolume_builds() {
             .name_dir
             .join(std::ffi::OsStr::from_bytes(b"stray-\xff-subvolume"))
     };
-    pplx_space_common_core::host::btrfs::create_subvolume(&stray_subvolume).unwrap();
+    pplx_space_btrfs::create_subvolume(&stray_subvolume).unwrap();
     std::fs::write(stray_subvolume.join("data"), b"bytes").unwrap();
-    pplx_space_common_core::host::btrfs::set_readonly(&stray_subvolume, true).unwrap();
+    pplx_space_btrfs::set_readonly(&stray_subvolume, true).unwrap();
 
     let conn = crate::db::test_conn();
     insert_ready_build(&conn, template, content_hash);
@@ -1183,9 +1288,14 @@ fn delete_template_removes_read_only_btrfs_subvolume_builds() {
     );
     let conn = service.db.lock().unwrap();
     assert!(
-        crate::db::get_build(&conn, template, content_hash)
-            .unwrap()
-            .is_none(),
+        crate::db::get_build(
+            &conn,
+            template,
+            content_hash,
+            crate::db::TemplateCachePartition::Legacy
+        )
+        .unwrap()
+        .is_none(),
         "build rows must be cleaned up after disk removal"
     );
 }
@@ -1240,9 +1350,14 @@ fn delete_template_build_preserves_db_row_when_subvolume_removal_fails() {
     );
     let conn = service.db.lock().unwrap();
     assert!(
-        crate::db::get_build(&conn, template, content_hash)
-            .unwrap()
-            .is_some(),
+        crate::db::get_build(
+            &conn,
+            template,
+            content_hash,
+            crate::db::TemplateCachePartition::Legacy
+        )
+        .unwrap()
+        .is_some(),
         "build row must remain when subvolume deletion fails"
     );
 }
@@ -1265,9 +1380,14 @@ fn stale_build_row_after_disk_first_crash_is_pruned_by_recovery_cleanup() {
 
     let conn = service.db.lock().unwrap();
     assert!(
-        crate::db::get_build(&conn, template, content_hash)
-            .unwrap()
-            .is_none(),
+        crate::db::get_build(
+            &conn,
+            template,
+            content_hash,
+            crate::db::TemplateCachePartition::Legacy
+        )
+        .unwrap()
+        .is_none(),
         "recovery cleanup must prune DB rows for disk-removed builds"
     );
 }
@@ -1314,6 +1434,7 @@ fn local_lookup_rejects_stored_traversal_hash_before_path_lookup() {
         &crate::db::BuildUpsert {
             name: template,
             content_hash,
+            cache_partition: crate::db::TemplateCachePartition::Legacy,
             build_date: "2026-05-13T00:00:00Z",
             manifest_json: "{}",
             runtime: RUNTIME_FIRECRACKER_ALIAS,
@@ -1323,14 +1444,16 @@ fn local_lookup_rejects_stored_traversal_hash_before_path_lookup() {
         },
     )
     .unwrap();
-    let error = TemplateManagerService::resolve_template(&conn, template, "", "").expect_err(
-        "stored invalid content hash must reject local lookup before filesystem lookup",
-    );
+    let error = TemplateManagerService::resolve_template_build(&conn, template, "", None)
+        .expect_err(
+            "stored invalid content hash must reject local lookup before filesystem lookup",
+        );
 
     assert_eq!(error.code(), tonic::Code::InvalidArgument);
 }
 
-/// Characterization of template-manager's local lookup (`resolve_template`):
+/// Characterization of template-manager's local lookup
+/// (`resolve_template_build`, with no partition preference):
 /// the ready build whose stored hash equals the requested string when a hash
 /// is given, otherwise the newest ready build by `build_date`, whatever the
 /// tag. Base-snapshot reconciliation reaches the no-hash rule with tag
@@ -1360,6 +1483,7 @@ fn local_template_resolution_characterization() {
             &crate::db::BuildUpsert {
                 name: template,
                 content_hash: &content_hash,
+                cache_partition: crate::db::TemplateCachePartition::Legacy,
                 build_date,
                 manifest_json: "{}",
                 runtime: RUNTIME_FIRECRACKER_ALIAS,
@@ -1390,12 +1514,13 @@ fn local_template_resolution_characterization() {
         ),
     ];
     for (name, content_hash, tag, expected) in cases {
-        let actual = TemplateManagerService::resolve_template(&conn, name, &content_hash, tag)
-            .map(|(resolved_name, hash)| {
-                assert_eq!(resolved_name, name);
-                hash
-            })
-            .map_err(|status| status.code());
+        let actual =
+            TemplateManagerService::resolve_template_build(&conn, name, &content_hash, None)
+                .map(|build| {
+                    assert_eq!(build.name, name);
+                    build.content_hash
+                })
+                .map_err(|status| status.code());
         assert_eq!(actual, expected, "{name}@{content_hash:?} tag={tag:?}");
     }
 }
@@ -1416,18 +1541,13 @@ fn cached_base_fixture() -> CachedBaseFixture {
     let hash_a = format!("sha256:{}", "a".repeat(64));
     let hash_b = format!("sha256:{}", "b".repeat(64));
     insert_ready_build(&conn, "base", &hash_a);
-    insert_ready_build(&conn, "base", &hash_b);
+    insert_ready_build_dated(&conn, "base", &hash_b, "2026-09-16T00:00:00Z");
     crate::db::try_upsert_template_network_policy(
         &conn,
         "base",
         &NetworkPolicyV1::deny_all(),
         1,
         crate::db::PolicyAuthority::Local,
-    )
-    .unwrap();
-    conn.execute(
-        "UPDATE template_builds SET build_date = '2026-09-16T00:00:00Z' WHERE content_hash = ?1",
-        [&hash_b],
     )
     .unwrap();
     let service = TemplateManagerService::new_with_template_root(conn, root.path()).unwrap();
@@ -1456,7 +1576,13 @@ async fn get_template_authorizes_and_resolves_before_using_cached_builds(
         hash_b,
     } = cached_base_fixture;
     if cold {
-        crate::db::delete_build(&service.db.lock().unwrap(), "base", &hash_a).unwrap();
+        crate::db::delete_build(
+            &service.db.lock().unwrap(),
+            "base",
+            &hash_a,
+            crate::db::TemplateCachePartition::Legacy,
+        )
+        .unwrap();
     }
     let materialized = std::cell::Cell::new(false);
     let request = |hash: Option<String>, tag: Option<&str>| {
@@ -1465,10 +1591,13 @@ async fn get_template_authorizes_and_resolves_before_using_cached_builds(
                 name: "base".into(),
                 content_hash: hash,
                 tag: tag.map(str::to_owned),
+                environment: None,
             }),
             caller_org_id: Some(org.to_string()),
+            cached_only: false,
             vcpu: Some(1),
             memory_mib: Some(512),
+            environment_required: false,
         })
     };
 
@@ -1493,6 +1622,7 @@ async fn get_template_authorizes_and_resolves_before_using_cached_builds(
                         storage_uris: vec![],
                         visibility:
                             pplx_space_node_api_client::proto::TemplateVisibility::OrgSpecific,
+                        environment: None,
                     })
                 },
                 async |spec, _, release| {
@@ -1577,6 +1707,194 @@ async fn get_template_authorizes_and_resolves_before_using_cached_builds(
     }
 }
 
+fn cached_only_lookup(hash: Option<String>) -> Request<crate::proto::GetTemplateRequest> {
+    internal_request(crate::proto::GetTemplateRequest {
+        template: Some(crate::proto::TemplateRef {
+            name: "base".into(),
+            content_hash: hash,
+            tag: None,
+            environment: None,
+        }),
+        caller_org_id: None,
+        cached_only: true,
+        vcpu: None,
+        memory_mib: None,
+        environment_required: false,
+    })
+}
+
+/// A `cached_only` lookup, which must neither resolve a release nor pull. An
+/// exact-digest miss without a caller org pulls through the volume puller,
+/// not `materialize`; with no cluster endpoint here, such a pull fails
+/// `UNAVAILABLE`, so a lookup that answers `NOT_FOUND` pulled nothing.
+async fn get_cached_only(
+    service: &TemplateManagerService,
+    request: Request<crate::proto::GetTemplateRequest>,
+) -> Result<crate::proto::GetTemplateResponse, Status> {
+    service
+        .get_template_resolving(
+            request,
+            async |_, _, _, _| panic!("cached_only resolves no release"),
+            async |_, _, _| panic!("cached_only pulls nothing"),
+        )
+        .await
+        .map(Response::into_inner)
+}
+
+/// A `cached_only` answer comes from a ready catalog row, never from a build
+/// dir that merely exists. A digest with neither a row nor a dir, and a
+/// rowless partial build dir, are NOT_FOUND, and nothing is resolved or
+/// pulled. A ready row whose build records no rootfs size is
+/// FAILED_PRECONDITION, since nothing can check its rootfs is complete; once
+/// its manifest records the size, the lookup answers with the dir and says it
+/// made the `cached_only` checks, which an ordinary lookup of the same build
+/// doesn't.
+#[tokio::test]
+async fn a_cached_only_lookup_skips_a_rowless_dir_for_a_verified_sibling() {
+    let root = tempfile::tempdir().unwrap();
+    let hash = format!("sha256:{}", "a".repeat(64));
+    let build_dir = root.path().join("base").join(&hash);
+    std::fs::create_dir_all(&build_dir).unwrap();
+    std::fs::write(build_dir.join("rootfs.ext4"), b"partial").unwrap();
+    let service =
+        TemplateManagerService::new_with_template_root(crate::db::test_conn(), root.path())
+            .unwrap();
+
+    let absent = format!("sha256:{}", "c".repeat(64));
+    let status = get_cached_only(&service, cached_only_lookup(Some(absent)))
+        .await
+        .unwrap_err();
+    assert_eq!(status.code(), tonic::Code::NotFound, "{status}");
+
+    let status = get_cached_only(&service, cached_only_lookup(Some(hash.clone())))
+        .await
+        .unwrap_err();
+    assert_eq!(status.code(), tonic::Code::NotFound, "{status}");
+    assert!(build_dir.join("rootfs.ext4").exists());
+
+    insert_ready_build(&service.db.lock().unwrap(), "base", &hash);
+    let status = get_cached_only(&service, cached_only_lookup(Some(hash.clone())))
+        .await
+        .unwrap_err();
+    assert_eq!(status.code(), tonic::Code::FailedPrecondition, "{status}");
+
+    std::fs::write(
+        build_dir.join("manifest.json"),
+        serde_json::json!({
+            "files": { "rootfs.ext4": { "digest": hash, "size": b"partial".len() } }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let response = get_cached_only(&service, cached_only_lookup(Some(hash.clone())))
+        .await
+        .unwrap();
+    assert_eq!(response.template_dir, build_dir.to_string_lossy());
+    assert!(response.cached_only);
+    let mut ordinary = cached_only_lookup(Some(hash.clone()));
+    ordinary.get_mut().cached_only = false;
+    let response = get_cached_only(&service, ordinary).await.unwrap();
+    assert_eq!(response.template_dir, build_dir.to_string_lossy());
+    assert!(!response.cached_only);
+}
+
+/// A ready build in `root` whose manifest records the size of the
+/// `rootfs.ext4` that `make_rootfs` creates, as registration records it.
+fn sized_ready_build(
+    root: &Path,
+    hash: &str,
+    make_rootfs: impl FnOnce(&Path),
+) -> (TemplateManagerService, std::path::PathBuf) {
+    let build_dir = root.join("base").join(hash);
+    std::fs::create_dir_all(&build_dir).unwrap();
+    make_rootfs(&build_dir.join("rootfs.ext4"));
+    std::fs::write(
+        build_dir.join("manifest.json"),
+        serde_json::json!({ "files": { "rootfs.ext4": { "digest": hash, "size": 7 } } })
+            .to_string(),
+    )
+    .unwrap();
+    let conn = crate::db::test_conn();
+    insert_ready_build(&conn, "base", hash);
+    let service = TemplateManagerService::new_with_template_root(conn, root).unwrap();
+    (service, build_dir)
+}
+
+/// A `cached_only` hit is what keeps the build out of eviction while its
+/// caller reads it: it refreshes the build's LRU recency, which the eviction
+/// planner's grace period reads.
+#[tokio::test]
+async fn a_cached_only_hit_refreshes_its_build_s_lru_recency() {
+    let root = tempfile::tempdir().unwrap();
+    let hash = format!("sha256:{}", "a".repeat(64));
+    let (service, _) = sized_ready_build(root.path(), &hash, |rootfs| {
+        std::fs::write(rootfs, b"partial").unwrap()
+    });
+    crate::db::set_last_used_at_for_test(&service.db.lock().unwrap(), "base", &hash, 0).unwrap();
+
+    get_cached_only(&service, cached_only_lookup(Some(hash.clone())))
+        .await
+        .unwrap();
+
+    let [build] = crate::db::list_eviction_candidates(&service.db.lock().unwrap())
+        .unwrap()
+        .try_into()
+        .unwrap_or_else(|_| panic!("one ready build"));
+    assert!(
+        build.last_used_at_secs > 0,
+        "the hit left the build's recency at {}",
+        build.last_used_at_secs
+    );
+}
+
+/// `cached_only` is the one check on whether a build can be read in place, so
+/// a ready row whose `rootfs.ext4` isn't a regular file is
+/// FAILED_PRECONDITION, even when what it points at has the recorded size.
+#[tokio::test]
+async fn a_cached_only_lookup_needs_a_regular_rootfs_file() {
+    let root = tempfile::tempdir().unwrap();
+    let elsewhere = root.path().join("elsewhere");
+    std::fs::write(&elsewhere, b"partial").unwrap();
+    let hash = format!("sha256:{}", "a".repeat(64));
+    let (service, build_dir) = sized_ready_build(root.path(), &hash, |rootfs| {
+        std::os::unix::fs::symlink(&elsewhere, rootfs).unwrap()
+    });
+
+    let status = get_cached_only(&service, cached_only_lookup(Some(hash.clone())))
+        .await
+        .unwrap_err();
+    assert_eq!(status.code(), tonic::Code::FailedPrecondition, "{status}");
+
+    std::fs::remove_file(build_dir.join("rootfs.ext4")).unwrap();
+    std::fs::write(build_dir.join("rootfs.ext4"), b"partial").unwrap();
+    get_cached_only(&service, cached_only_lookup(Some(hash)))
+        .await
+        .unwrap();
+}
+
+#[rstest::rstest]
+#[case::no_hash(true, false)]
+#[case::caller_org(false, true)]
+#[tokio::test]
+async fn a_cached_only_lookup_takes_an_exact_digest_and_no_org(
+    cached_base_fixture: CachedBaseFixture,
+    #[case] drop_hash: bool,
+    #[case] with_org: bool,
+) {
+    let CachedBaseFixture {
+        service,
+        org,
+        hash_a,
+        ..
+    } = cached_base_fixture;
+    let mut request = cached_only_lookup((!drop_hash).then_some(hash_a));
+    if with_org {
+        request.get_mut().caller_org_id = Some(org.to_string());
+    }
+    let status = get_cached_only(&service, request).await.unwrap_err();
+    assert_eq!(status.code(), tonic::Code::InvalidArgument, "{status}");
+}
+
 #[test]
 fn reconcile_desired_base_snapshot_deletes_when_policy_disabled() {
     let conn = crate::db::test_conn();
@@ -1612,6 +1930,7 @@ fn reconcile_desired_base_snapshot_ignores_unset_policy() {
         &crate::db::BuildUpsert {
             name: "codex-unset-base-snapshot-test",
             content_hash: "sha256:unset-policy-test",
+            cache_partition: crate::db::TemplateCachePartition::Legacy,
             build_date: "2026-04-29T00:00:00Z",
             manifest_json: "{}",
             runtime: RUNTIME_FIRECRACKER_ALIAS,
@@ -1623,10 +1942,13 @@ fn reconcile_desired_base_snapshot_ignores_unset_policy() {
     .unwrap();
     crate::db::upsert_snapshot(
         &conn,
-        "codex-unset-base-snapshot-test",
-        "sha256:unset-policy-test",
-        2,
-        1024,
+        crate::db::SnapshotKey {
+            name: "codex-unset-base-snapshot-test",
+            content_hash: "sha256:unset-policy-test",
+            cache_partition: crate::db::TemplateCachePartition::Legacy,
+            vcpu: 2,
+            memory_mib: 1024,
+        },
         "snapshot-hash",
     )
     .unwrap();
@@ -1650,6 +1972,7 @@ fn reconcile_desired_base_snapshot_ignores_unset_policy() {
         &conn,
         "codex-unset-base-snapshot-test",
         "sha256:unset-policy-test",
+        crate::db::TemplateCachePartition::Legacy,
     )
     .unwrap();
     assert_eq!(snapshots.len(), 1);
@@ -1665,6 +1988,7 @@ fn prune_base_snapshots_except_keeps_old_build_snapshots() {
             &crate::db::BuildUpsert {
                 name: template,
                 content_hash,
+                cache_partition: crate::db::TemplateCachePartition::Legacy,
                 build_date: "2026-04-29T00:00:00Z",
                 manifest_json: "{}",
                 runtime: RUNTIME_FIRECRACKER_ALIAS,
@@ -1675,10 +1999,42 @@ fn prune_base_snapshots_except_keeps_old_build_snapshots() {
         )
         .unwrap();
     }
-    crate::db::upsert_snapshot(&conn, template, "sha256:old-prune-test", 2, 1024, "old").unwrap();
-    crate::db::upsert_snapshot(&conn, template, "sha256:new-prune-test", 2, 1024, "stale").unwrap();
-    crate::db::upsert_snapshot(&conn, template, "sha256:new-prune-test", 2, 2048, "desired")
-        .unwrap();
+    crate::db::upsert_snapshot(
+        &conn,
+        crate::db::SnapshotKey {
+            name: template,
+            content_hash: "sha256:old-prune-test",
+            cache_partition: crate::db::TemplateCachePartition::Legacy,
+            vcpu: 2,
+            memory_mib: 1024,
+        },
+        "old",
+    )
+    .unwrap();
+    crate::db::upsert_snapshot(
+        &conn,
+        crate::db::SnapshotKey {
+            name: template,
+            content_hash: "sha256:new-prune-test",
+            cache_partition: crate::db::TemplateCachePartition::Legacy,
+            vcpu: 2,
+            memory_mib: 1024,
+        },
+        "stale",
+    )
+    .unwrap();
+    crate::db::upsert_snapshot(
+        &conn,
+        crate::db::SnapshotKey {
+            name: template,
+            content_hash: "sha256:new-prune-test",
+            cache_partition: crate::db::TemplateCachePartition::Legacy,
+            vcpu: 2,
+            memory_mib: 2048,
+        },
+        "desired",
+    )
+    .unwrap();
     let service = TemplateManagerService::new(conn).unwrap();
 
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -1690,6 +2046,7 @@ fn prune_base_snapshots_except_keeps_old_build_snapshots() {
             template,
             template,
             "sha256:new-prune-test",
+            crate::db::TemplateCachePartition::Legacy,
             2,
             2048,
         ))
@@ -1697,10 +2054,20 @@ fn prune_base_snapshots_except_keeps_old_build_snapshots() {
 
     assert!(pruned);
     let conn = service.db.lock().unwrap();
-    let old_snapshots =
-        crate::db::list_snapshots(&conn, template, "sha256:old-prune-test").unwrap();
-    let new_snapshots =
-        crate::db::list_snapshots(&conn, template, "sha256:new-prune-test").unwrap();
+    let old_snapshots = crate::db::list_snapshots(
+        &conn,
+        template,
+        "sha256:old-prune-test",
+        crate::db::TemplateCachePartition::Legacy,
+    )
+    .unwrap();
+    let new_snapshots = crate::db::list_snapshots(
+        &conn,
+        template,
+        "sha256:new-prune-test",
+        crate::db::TemplateCachePartition::Legacy,
+    )
+    .unwrap();
     assert_eq!(old_snapshots.len(), 1);
     assert_eq!(old_snapshots[0].memory_mib, 1024);
     assert_eq!(new_snapshots.len(), 1);
@@ -1828,6 +2195,7 @@ async fn refresh_register_existing_expanded_build_preserves_rootfs_bytes(
             "register-refresh-test",
             &content_hash,
             temp.path().to_str().unwrap(),
+            crate::db::TemplateCachePartition::Legacy,
             Some(br#"{"disk_size_mb":1}"#),
         )
         .await
@@ -1841,18 +2209,24 @@ async fn refresh_register_existing_expanded_build_preserves_rootfs_bytes(
         manifest_bytes
     );
     let conn = service.db.lock().unwrap();
-    let build = crate::db::get_build(&conn, "register-refresh-test", &content_hash)
-        .unwrap()
-        .expect("build row should exist after refresh");
+    let build = crate::db::get_build(
+        &conn,
+        "register-refresh-test",
+        &content_hash,
+        crate::db::TemplateCachePartition::Legacy,
+    )
+    .unwrap()
+    .expect("build row should exist after refresh");
     assert_eq!(build.content_hash, content_hash);
     assert_eq!(build.artifact_size_bytes, original_bytes.len() as u64);
 }
 
 #[tokio::test]
 async fn register_refresh_cannot_add_remove_or_replace_a_retained_binding() {
-    use pplx_space_common_core::types::{
-        Arch, Digest, EnvironmentReference, ExecutionMetadata, TemplateManifest, TemplateMetadata,
-    };
+    use pplx_space_content_digest::Digest;
+    use pplx_space_cpu_arch::Arch;
+    use pplx_space_execution_spec::{EnvironmentReference, ExecutionMetadata};
+    use pplx_space_template_manifest::{TemplateManifest, TemplateMetadata};
     let first = EnvironmentReference::new(Digest::sha256([1; 32]));
     let second = EnvironmentReference::new(Digest::sha256([2; 32]));
     for (retained, incoming, accepted) in [
@@ -1888,6 +2262,7 @@ async fn register_refresh_cannot_add_remove_or_replace_a_retained_binding() {
                 "register-refresh-test",
                 &content_hash,
                 temp.path().to_str().unwrap(),
+                crate::db::TemplateCachePartition::Legacy,
                 Some(&serde_json::to_vec(&metadata).unwrap()),
             )
             .await
@@ -1909,7 +2284,8 @@ async fn register_refresh_cannot_add_remove_or_replace_a_retained_binding() {
             crate::db::get_build(
                 &service.db.lock().unwrap(),
                 "register-refresh-test",
-                &content_hash
+                &content_hash,
+                crate::db::TemplateCachePartition::Legacy,
             )
             .unwrap()
             .is_none()
@@ -1934,6 +2310,7 @@ fn refresh_register_existing_expanded_build_rejects_hash_mismatch() {
         "register-refresh-test",
         bogus_hash,
         &digest_dir,
+        crate::db::TemplateCachePartition::Legacy,
         None,
     ));
 
@@ -1976,7 +2353,7 @@ fn rootfs_size_mb_from_metadata_returns_none_for_template_without_disk_size() {
     assert_eq!(result, None);
 }
 
-/// `resolve_template` is the chokepoint every `GetTemplate` /
+/// `resolve_template_build` is the chokepoint every `GetTemplate` /
 /// `FindTemplateBuild` flow goes through. A successful resolve
 /// must advance `last_used_at` on the matched build so the LRU
 /// eviction loop sees real usage. Without this wiring,
@@ -1985,8 +2362,7 @@ fn rootfs_size_mb_from_metadata_returns_none_for_template_without_disk_size() {
 /// backstop).
 #[test]
 fn resolve_template_advances_last_used_at_on_both_paths() {
-    use crate::db::{BuildUpsert, set_last_used_at_for_test, upsert_build};
-    use rusqlite::params;
+    use crate::db::{BuildUpsert, last_used_at_for_test, set_last_used_at_for_test, upsert_build};
 
     let conn = crate::db::test_conn();
     upsert_build(
@@ -1994,6 +2370,7 @@ fn resolve_template_advances_last_used_at_on_both_paths() {
         &BuildUpsert {
             name: "seed",
             content_hash: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            cache_partition: crate::db::TemplateCachePartition::Legacy,
             build_date: "2026-01-01T00:00:00Z",
             manifest_json: "{}",
             runtime: "fc",
@@ -2012,13 +2389,14 @@ fn resolve_template_advances_last_used_at_on_both_paths() {
         1_000,
     )
     .unwrap();
-    let (name, hash) = TemplateManagerService::resolve_template(
+    let build = TemplateManagerService::resolve_template_build(
         &conn,
         "seed",
         "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "",
+        None,
     )
     .unwrap();
+    let (name, hash) = (build.name, build.content_hash);
     assert_eq!(
         (name.as_str(), hash.as_str()),
         (
@@ -2026,19 +2404,12 @@ fn resolve_template_advances_last_used_at_on_both_paths() {
             "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
         )
     );
-    let after_explicit: u64 = conn
-        .query_row(
-            "SELECT last_used_at FROM template_builds WHERE name = ?1 AND content_hash = ?2",
-            params![
-                "seed",
-                "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-            ],
-            |row| {
-                let s: String = row.get(0)?;
-                Ok(s.parse::<u64>().unwrap_or(0))
-            },
-        )
-        .unwrap();
+    let after_explicit = last_used_at_for_test(
+        &conn,
+        "seed",
+        "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        crate::db::TemplateCachePartition::Legacy,
+    );
     assert!(
         after_explicit > 1_000,
         "explicit-hash resolution must advance last_used_at (got {after_explicit})",
@@ -2052,20 +2423,13 @@ fn resolve_template_advances_last_used_at_on_both_paths() {
         1_000,
     )
     .unwrap();
-    let _ = TemplateManagerService::resolve_template(&conn, "seed", "", "").unwrap();
-    let after_latest: u64 = conn
-        .query_row(
-            "SELECT last_used_at FROM template_builds WHERE name = ?1 AND content_hash = ?2",
-            params![
-                "seed",
-                "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-            ],
-            |row| {
-                let s: String = row.get(0)?;
-                Ok(s.parse::<u64>().unwrap_or(0))
-            },
-        )
-        .unwrap();
+    let _ = TemplateManagerService::resolve_template_build(&conn, "seed", "", None).unwrap();
+    let after_latest = last_used_at_for_test(
+        &conn,
+        "seed",
+        "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        crate::db::TemplateCachePartition::Legacy,
+    );
     assert!(
         after_latest > 1_000,
         "latest-build resolution must advance last_used_at (got {after_latest})",
@@ -2075,14 +2439,13 @@ fn resolve_template_advances_last_used_at_on_both_paths() {
 /// Regression test for the GC-vs-sandbox-create race:
 /// a build that the eviction loop has marked
 /// `state='deleting'` (Phase 1 of `execute_one_async`) must
-/// NOT be returned by `resolve_template` to a concurrent
+/// NOT be returned by `resolve_template_build` to a concurrent
 /// sandbox-create. Without this filter the caller would get
 /// the hash of a build that's about to vanish, and the
 /// sandbox would boot against a missing rootfs.
 #[test]
 fn resolve_template_filters_out_deleting_state_rows() {
     use crate::db::{BuildUpsert, upsert_build};
-    use rusqlite::params;
 
     let hash = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     let conn = crate::db::test_conn();
@@ -2091,6 +2454,7 @@ fn resolve_template_filters_out_deleting_state_rows() {
         &BuildUpsert {
             name: "seed",
             content_hash: hash,
+            cache_partition: crate::db::TemplateCachePartition::Legacy,
             build_date: "2026-01-01T00:00:00Z",
             manifest_json: "{}",
             runtime: "fc",
@@ -2101,28 +2465,29 @@ fn resolve_template_filters_out_deleting_state_rows() {
     )
     .unwrap();
     // Resolution works when ready.
-    let _ = TemplateManagerService::resolve_template(&conn, "seed", hash, "").unwrap();
+    let _ = TemplateManagerService::resolve_template_build(&conn, "seed", hash, None).unwrap();
 
     // Eviction Phase 1 flips state.
-    conn.execute(
-        "UPDATE template_builds SET state = 'deleting'
-         WHERE name = ?1 AND content_hash = ?2",
-        params!["seed", hash],
-    )
-    .unwrap();
+    crate::db::mark_build_deleting_for_test(
+        &conn,
+        "seed",
+        hash,
+        crate::db::TemplateCachePartition::Legacy,
+    );
 
     // Resolution now refuses to hand out a doomed build.
-    let err = TemplateManagerService::resolve_template(&conn, "seed", hash, "").unwrap_err();
+    let err =
+        TemplateManagerService::resolve_template_build(&conn, "seed", hash, None).unwrap_err();
     assert_eq!(
         err.code(),
         tonic::Code::NotFound,
-        "resolve_template must treat state='deleting' as not-resolvable, got {err:?}",
+        "resolve_template_build must treat state='deleting' as not-resolvable, got {err:?}",
     );
 
     // Latest-build path (empty content_hash) also filters
     // 'deleting' rows because `get_latest_build` already has
     // `WHERE state = 'ready'`.
-    let err = TemplateManagerService::resolve_template(&conn, "seed", "", "").unwrap_err();
+    let err = TemplateManagerService::resolve_template_build(&conn, "seed", "", None).unwrap_err();
     assert_eq!(err.code(), tonic::Code::NotFound);
 }
 
@@ -2228,8 +2593,13 @@ fn fallback_delete_build_artifacts_removes_plain_digest_dir() {
     assert!(digest_dir.exists());
 
     let store = super::TemplateArtifactStore::new(temp.path());
-    super::fallback_delete_build_artifacts(&store, template, content_hash)
-        .expect("plain-dir fallback delete must succeed");
+    super::fallback_delete_build_artifacts(
+        &store,
+        template,
+        content_hash,
+        crate::db::TemplateCachePartition::Legacy,
+    )
+    .expect("plain-dir fallback delete must succeed");
 
     assert!(
         !digest_dir.exists(),
@@ -2263,7 +2633,13 @@ fn fallback_delete_build_artifacts_removes_snapshot_dirs() {
     assert!(snapshot_dir.exists());
 
     let store = super::TemplateArtifactStore::new(temp.path());
-    super::fallback_delete_build_artifacts(&store, template, content_hash).unwrap();
+    super::fallback_delete_build_artifacts(
+        &store,
+        template,
+        content_hash,
+        crate::db::TemplateCachePartition::Legacy,
+    )
+    .unwrap();
 
     assert!(!digest_dir.exists(), "digest dir must be gone");
     assert!(
@@ -2283,6 +2659,7 @@ fn fallback_delete_build_artifacts_is_idempotent() {
         &store,
         "nonexistent",
         "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+        crate::db::TemplateCachePartition::Legacy,
     )
     .expect("fallback on a non-existent digest dir must be a no-op success");
 }
@@ -2375,17 +2752,22 @@ fn finish_register_with_existing_digest_preserves_staging_for_retry() {
         .build()
         .unwrap();
     let response = runtime
-        .block_on(service.finish_register_with_existing_digest(
-            templates::ExistingDigestRegistration {
+        .block_on(
+            service.finish_register_with_existing_digest(templates::ExistingDigestRegistration {
                 template_id: "register-refresh-test",
                 content_hash: &content_hash,
+                partition: crate::db::TemplateCachePartition::Legacy,
                 digest_dir: &digest_dir,
                 metadata_bytes: Some(br#"{"disk_size_mb":1}"#),
                 requested_network_policy: None,
                 publish_node_state: false,
                 register_source: &source,
-            },
-        ))
+                claim: service
+                    .volume_puller
+                    .try_claim_digest("register-refresh-test", &content_hash)
+                    .unwrap(),
+            }),
+        )
         .expect("registration must converge on the existing digest")
         .into_inner();
 
@@ -2400,9 +2782,14 @@ fn finish_register_with_existing_digest_preserves_staging_for_retry() {
     );
     let conn = service.db.lock().unwrap();
     assert!(
-        crate::db::get_build(&conn, "register-refresh-test", &content_hash)
-            .unwrap()
-            .is_some()
+        crate::db::get_build(
+            &conn,
+            "register-refresh-test",
+            &content_hash,
+            crate::db::TemplateCachePartition::Legacy
+        )
+        .unwrap()
+        .is_some()
     );
 }
 
@@ -2479,8 +2866,12 @@ async fn register_template_uses_producer_algorithm(
     for file in [TEMPLATE_ROOTFS_FILE, "metadata.json"] {
         std::fs::copy(fixture.path().join(file), source.join(file)).unwrap();
     }
+    // A Cloud Hypervisor build is bound to its environment and lands in that
+    // environment's cache partition.
+    let mut partition = crate::db::TemplateCachePartition::Legacy;
     if cloud_hypervisor {
-        use pplx_space_common_core::types::{Arch, TemplateMetadata};
+        use pplx_space_cpu_arch::Arch;
+        use pplx_space_template_manifest::TemplateMetadata;
         let environments =
             pplx_space_execution_catalog::catalog::CompiledEnvironment::for_architecture(
                 Arch::X86_64,
@@ -2498,6 +2889,9 @@ async fn register_template_uses_producer_algorithm(
                 .unwrap(),
         );
         metadata.arch = Some("x86_64".into());
+        partition = pplx_space_execution_catalog::catalog::template_cache_partition(
+            metadata.environment().unwrap(),
+        );
         std::fs::write(
             source.join("metadata.json"),
             serde_json::to_vec(&metadata).unwrap(),
@@ -2530,7 +2924,10 @@ async fn register_template_uses_producer_algorithm(
         .unwrap()
         .into_inner();
     let observed = response.template.unwrap().content_hash.unwrap();
-    let published = root.path().join(name).join(&observed);
+    let published = root
+        .path()
+        .join(name)
+        .join(partition.build_dir_name(&observed));
     // Registration schedules compression; keep its task-owned directory until it finishes.
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         while rootfs_zstd_generation_inflight()
@@ -2548,10 +2945,10 @@ async fn register_template_uses_producer_algorithm(
         std::fs::read(published.join(TEMPLATE_ROOTFS_FILE)).unwrap(),
         bytes
     );
-    let manifest: pplx_space_common_core::types::TemplateManifest =
+    let manifest: pplx_space_template_manifest::TemplateManifest =
         serde_json::from_slice(&std::fs::read(published.join("manifest.json")).unwrap()).unwrap();
     assert_eq!(manifest.content_hash, expected);
-    let build = crate::db::get_build(&service.db.lock().unwrap(), name, &expected)
+    let build = crate::db::get_build(&service.db.lock().unwrap(), name, &expected, partition)
         .unwrap()
         .expect("registered identity must be persisted");
     assert_eq!(build.content_hash, expected);
@@ -2578,7 +2975,7 @@ async fn firmware_template_refuses_pool_and_snapshot_intent_before_persisting() 
         "readiness":{"kind":"tcp_service", "port":3389}
     }))
     .unwrap();
-    let mut manifest = pplx_space_common_core::types::TemplateManifest {
+    let mut manifest = pplx_space_template_manifest::TemplateManifest {
         guest_image: Some(image),
         ..Default::default()
     };
@@ -2589,6 +2986,9 @@ async fn firmware_template_refuses_pool_and_snapshot_intent_before_persisting() 
         &crate::db::BuildUpsert {
             name: "firmware-test",
             content_hash: &hash,
+            cache_partition: pplx_space_execution_catalog::catalog::template_cache_partition(
+                manifest.environment().unwrap(),
+            ),
             build_date: "2026-01-01T00:00:00Z",
             manifest_json: &serde_json::to_string(&manifest).unwrap(),
             runtime: "ch",
@@ -2637,7 +3037,7 @@ async fn firmware_template_refuses_pool_and_snapshot_intent_before_persisting() 
 async fn legacy_guest_policy_does_not_require_a_retired_execution_environment() {
     let root = tempfile::tempdir().unwrap();
     let conn = crate::db::test_conn();
-    let mut manifest = pplx_space_common_core::types::TemplateManifest::default();
+    let mut manifest = pplx_space_template_manifest::TemplateManifest::default();
     manifest.set_execution_metadata(
         serde_json::from_value(serde_json::json!({
             "environment": format!("sha256:{}", "a".repeat(64)),
@@ -2654,6 +3054,11 @@ async fn legacy_guest_policy_does_not_require_a_retired_execution_environment() 
         &crate::db::BuildUpsert {
             name: "retired-linux",
             content_hash: &hash,
+            // Bound to an environment the catalog no longer has, so filed in
+            // that environment's partition.
+            cache_partition: pplx_space_execution_catalog::catalog::template_cache_partition(
+                manifest.environment().unwrap(),
+            ),
             build_date: "2026-01-01T00:00:00Z",
             manifest_json: &serde_json::to_string(&manifest).unwrap(),
             runtime: "fc",

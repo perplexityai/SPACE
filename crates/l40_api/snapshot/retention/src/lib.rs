@@ -15,14 +15,45 @@
 //!
 //! This reconciler keeps, per sandbox, the newest `keep_n` `ready`
 //! `full` snapshots and prunes the rest (S3 prefix + the `snapshots` and
-//! `snapshot_storage_locations` rows).
+//! `snapshot_storage_locations` rows). It prunes `ready` `disk` snapshots
+//! of origin `stop` once they are past the age gate, keeping only the ones
+//! the restore-source guard below shields. With no `min_age` there is no
+//! gate; the cluster controller always sets one outside `test-hooks` builds.
+//!
+//! ## Disk snapshots
+//!
+//! A `stop` disk row is a stopped sandbox's rootfs: node drain's evacuation
+//! publishes one, and so does an execution retire's backup. A `snapshot`
+//! disk row is a named artifact, such as a fork capture, which restore-as-new
+//! loads and the public snapshot list shows. A `fork` disk row is a fork's
+//! copied artifact, which the fork operation retires itself.
+//!
+//! Only `stop` rows are swept. Named and fork disk rows stay unswept on
+//! purpose: nothing pins a named one, and once its backup is in, the node's
+//! snapshot GC may drop the local copy, so the S3 copy can be the only one.
+//!
+//! Nothing selects a `stop` row by recency. The stopped restore selectors
+//! load one only through the sandbox's pin, which the restore-source guard
+//! shields. So `stop` rows have no keep-N floor; they neither count toward a
+//! `full` row's floor nor have one of their own.
+//!
+//! Node drain can still reuse an unpinned `stop` row: when sbx-mgr finds a
+//! `ready` backup of the node's current artifact, drain pins that artifact
+//! instead of uploading it again. A row pruned before the pin lands costs an
+//! upload, not the data. The stopped evacuation's teardown waits for a
+//! `ready` disk row matching the pin before it releases the source node,
+//! whose termination takes the rootfs, and the next drain tick finds no
+//! backup and uploads again. If the sweep claims the row between sbx-mgr's
+//! check and the pin write, and the pin lands before finalize, finalize also
+//! reports a current-artifact breach for it, though nothing is lost.
 //!
 //! ## Validity
 //!
 //! Only `state = 'ready'`, `type = 'full'` snapshots with a usable attached
-//! storage location count toward `N`. `creating` (upload in flight), `failed`,
-//! and route-less/orphaned rows are invisible to the sibling probe. A route-less
-//! fresh row may still surface for repair telemetry, but it remains unclaimed.
+//! storage location count toward a `full` candidate's `N`. `creating`
+//! (upload in flight), `failed`, and route-less/orphaned rows are invisible to
+//! the sibling probe. A route-less fresh row may still surface for repair
+//! telemetry, but it remains unclaimed.
 //!
 //! ### Recency is not sufficient — the restore-source guard
 //!
@@ -83,26 +114,28 @@
 //! scheduling, singleton authority, and shutdown. SPACE currently hosts it in
 //! `space-cluster-controller`; API servers do not start background loops.
 
-use pplx_space_common_core::types::SnapshotId;
+use pplx_space_snapshot_model::SnapshotId;
 
 use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::metrics as sweeper_metrics;
 use futures_util::{
     StreamExt,
     stream::{self, FuturesUnordered},
 };
-use pplx_space_common_core::types::SandboxId;
 use pplx_space_events::{
     SandboxEvent, SandboxEventDetails, SandboxEventSource, SandboxEventTrigger, SandboxEventType,
 };
-use pplx_space_metrics::snapshot_retention_sweeper as sweeper_metrics;
+use pplx_space_postgres_pool::DbError;
+use pplx_space_sandbox_model::SandboxId;
 use uuid::Uuid;
 
 use backend::{DeletePrefixError, DeletePrefixOutcome, StorageBackendRegistry};
 
 pub mod backend;
+pub mod metrics;
 pub mod store;
 
 #[cfg(test)]
@@ -199,6 +232,20 @@ pub struct CandidatePage {
     pub exhausted: bool,
 }
 
+/// A [`RetentionSink`] call failed.
+#[derive(Debug, thiserror::Error)]
+pub enum RetentionStoreError {
+    /// A database call failed.
+    #[error(transparent)]
+    Database(#[from] DbError),
+    /// A candidate or claim row had a storage location identity without its
+    /// route, or a route without its identity.
+    #[error(
+        "encountered unexpected or invalid data: snapshot retention location projection had mismatched identity and route"
+    )]
+    MismatchedLocation,
+}
+
 /// Postgres-side surface. Production impl: [`SnapshotRetentionDbStore`].
 pub trait RetentionSink: Send + Sync + 'static {
     /// Discover a bounded raw page and return at most `limit` eligible rows.
@@ -209,12 +256,12 @@ pub trait RetentionSink: Send + Sync + 'static {
         limit: i64,
         after: Option<SnapshotId>,
         min_age: Option<Duration>,
-    ) -> impl std::future::Future<Output = Result<CandidatePage, sqlx::Error>> + Send;
+    ) -> impl std::future::Future<Output = Result<CandidatePage, RetentionStoreError>> + Send;
 
     /// Fixed upper bound for one claimed-recovery epoch.
     fn claimed_scan_epoch(
         &self,
-    ) -> impl std::future::Future<Output = Result<Option<ClaimedScanEpoch>, sqlx::Error>> + Send;
+    ) -> impl std::future::Future<Output = Result<Option<ClaimedScanEpoch>, RetentionStoreError>> + Send;
 
     /// Page `deleting` rows independently within one bounded recovery epoch.
     fn list_claimed(
@@ -222,7 +269,7 @@ pub trait RetentionSink: Send + Sync + 'static {
         limit: i64,
         after: Option<SnapshotId>,
         through: SnapshotId,
-    ) -> impl std::future::Future<Output = Result<Vec<PruneCandidate>, sqlx::Error>> + Send;
+    ) -> impl std::future::Future<Output = Result<Vec<PruneCandidate>, RetentionStoreError>> + Send;
 
     /// Revalidate the complete candidate under the shared fork-source and
     /// sandbox locks, then commit `ready -> deleting`. The expected optional
@@ -233,7 +280,7 @@ pub trait RetentionSink: Send + Sync + 'static {
         candidate: PruneCandidate,
         keep_n: i64,
         min_age: Option<Duration>,
-    ) -> impl std::future::Future<Output = Result<ClaimOutcome, sqlx::Error>> + Send;
+    ) -> impl std::future::Future<Output = Result<ClaimOutcome, RetentionStoreError>> + Send;
 
     /// After the reap, require `deleting`, report post-claim drift, and delete
     /// storage locations before the snapshot row.
@@ -241,10 +288,10 @@ pub trait RetentionSink: Send + Sync + 'static {
         &self,
         snapshot_id: SnapshotId,
         keep_n: i64,
-    ) -> impl std::future::Future<Output = Result<PruneFinalize, sqlx::Error>> + Send;
+    ) -> impl std::future::Future<Output = Result<PruneFinalize, RetentionStoreError>> + Send;
 }
 
-pub use pplx_space_metrics::snapshot_retention_sweeper::ClaimRefusalReason;
+pub use crate::metrics::ClaimRefusalReason;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClaimOutcome {
@@ -451,7 +498,7 @@ impl<S: RetentionSink> Reconciler<S> {
         let total_budget = usize::try_from(self.policy.max_per_tick).unwrap_or(usize::MAX);
         let recovery_budget =
             total_budget / 2 + usize::from(total_budget % 2 == 1 && self.recovery_gets_extra);
-        self.recovery_gets_extra = !self.recovery_gets_extra;
+        self.recovery_gets_extra.toggle();
 
         // Recovery and fresh claims share one hard work budget so the metric
         // and monitor ceiling describe the actual number of destructive
@@ -1002,7 +1049,7 @@ fn record_finalize_result(
     candidate: &PruneCandidate,
     resumed: bool,
     delete_outcome: DeletePrefixOutcome,
-    finalize: Result<PruneFinalize, sqlx::Error>,
+    finalize: Result<PruneFinalize, RetentionStoreError>,
     report: &mut TickReport,
 ) {
     match finalize {

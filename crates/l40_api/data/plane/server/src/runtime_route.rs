@@ -3,16 +3,16 @@ use std::fmt;
 use std::future::Future;
 use std::time::{Duration as StdDuration, Instant};
 
-use pplx_space_common_grpc::SandboxServiceRouteNotReady;
-use pplx_space_common_svc::space_api_route::{
+use crate::metrics::{RouteIdentityRefreshOutcome, RouteIdentityRefreshProtocol};
+use pplx_space_api_route::{
     RouteIdentityRemediation, route_identity_dimension_from_status,
     route_identity_remediation_from_status,
 };
-use pplx_space_metrics::data_plane::{RouteIdentityRefreshOutcome, RouteIdentityRefreshProtocol};
 use pplx_space_node_api_client::proto::{
     SandboxServiceRouteCredentialKind, SandboxServiceRouteCredentialProof, SandboxServiceRouteKind,
     SandboxServiceRouteTransport, UnstableResolveSandboxServiceRouteRequest,
 };
+use pplx_space_rpc_status_protocol::SandboxServiceRouteNotReady;
 use tonic::{Request, transport::Channel};
 
 use super::*;
@@ -80,11 +80,7 @@ pub(super) async fn resolve_ecw_route(
     };
     let cache_key = origin.cache_key();
     let cache_lookup = state.route_cache.lookup_ecw(&cache_key);
-    pplx_space_metrics::data_plane::route_cache_lookup(
-        "ecw",
-        "ecw_service",
-        cache_lookup.result_label(),
-    );
+    crate::metrics::route_cache_lookup("ecw", "ecw_service", cache_lookup.result_label());
     if let RouteCacheLookup::Hit(route) = cache_lookup
         && !ecw_route_tokens_need_refresh(&route)
     {
@@ -113,7 +109,7 @@ pub(super) async fn resolve_ecw_route_uncached(
     timeout: StdDuration,
 ) -> Result<EcwResolvedRoute, EcwProxyError> {
     let target = &origin.target;
-    let mut request = Request::new(UnstableResolveSandboxServiceRouteRequest {
+    let message = UnstableResolveSandboxServiceRouteRequest {
         sandbox_id: target.sandbox_id.to_string(),
         port: target.port,
         route_kind: ecw_sandbox_service_route_kind(target) as i32,
@@ -123,14 +119,26 @@ pub(super) async fn resolve_ecw_route_uncached(
             origin.traffic_access_token_sha256.clone(),
             origin.api_key_sha256.clone(),
         ),
-    });
-    request.set_timeout(timeout);
+    };
 
-    let mut client = state.cluster_api.for_sandbox(&target.sandbox_id);
+    let client = state.cluster_api.for_sandbox(&target.sandbox_id);
+    let started_at = tokio::time::Instant::now();
+    let deadline = started_at + timeout;
     let route = bounded_ecw_route_resolve(
         target,
         timeout,
-        client.unstable_resolve_sandbox_service_route(request),
+        crate::cluster_api_retry::retry_cluster_api_transport(
+            ECW_ROUTE_RESOLVE_OPERATION,
+            deadline.min(started_at + crate::cluster_api_retry::CLUSTER_API_TRANSPORT_RETRY_WINDOW),
+            |mark| {
+                let mut client = client.clone();
+                let mut request = Request::new(message.clone());
+                request
+                    .set_timeout(deadline.saturating_duration_since(tokio::time::Instant::now()));
+                mark.mark(&mut request);
+                async move { client.unstable_resolve_sandbox_service_route(request).await }
+            },
+        ),
     )
     .await
     .map_err(|error| match error {
@@ -302,7 +310,7 @@ where
         };
         if policy.timeout_scope == EcwCallTimeoutScope::EndToEnd && remaining.is_zero() {
             if let Some(dimension) = refresh_dimension {
-                pplx_space_metrics::data_plane::route_identity_refresh(
+                crate::metrics::route_identity_refresh(
                     RouteIdentityRefreshProtocol::Ecw,
                     dimension,
                     RouteIdentityRefreshOutcome::DeadlineExceeded,
@@ -333,7 +341,7 @@ where
         match attempt {
             Ok(Ok(value)) => {
                 if let Some(dimension) = refresh_dimension {
-                    pplx_space_metrics::data_plane::route_identity_refresh(
+                    crate::metrics::route_identity_refresh(
                         RouteIdentityRefreshProtocol::Ecw,
                         dimension,
                         RouteIdentityRefreshOutcome::Succeeded,
@@ -377,7 +385,7 @@ where
                         } else {
                             RouteIdentityRefreshOutcome::ResolveFailed
                         };
-                        pplx_space_metrics::data_plane::route_identity_refresh(
+                        crate::metrics::route_identity_refresh(
                             RouteIdentityRefreshProtocol::Ecw,
                             dimension,
                             outcome,
@@ -421,7 +429,7 @@ where
                     continue;
                 }
                 if let Some(dimension) = refresh_dimension {
-                    pplx_space_metrics::data_plane::route_identity_refresh(
+                    crate::metrics::route_identity_refresh(
                         RouteIdentityRefreshProtocol::Ecw,
                         dimension,
                         RouteIdentityRefreshOutcome::RetryFailed,
@@ -445,7 +453,7 @@ where
             }
             Err(_) => {
                 if let Some(dimension) = refresh_dimension {
-                    pplx_space_metrics::data_plane::route_identity_refresh(
+                    crate::metrics::route_identity_refresh(
                         RouteIdentityRefreshProtocol::Ecw,
                         dimension,
                         RouteIdentityRefreshOutcome::DeadlineExceeded,
@@ -551,8 +559,8 @@ pub(super) fn sweep_expired_ecw_routes(state: &DataPlaneState) {
         )
         .is_some()
     {
-        pplx_space_metrics::data_plane::route_cache_entries(
-            pplx_space_metrics::data_plane::RouteCacheKind::Ecw,
+        crate::metrics::route_cache_entries(
+            crate::metrics::RouteCacheKind::Ecw,
             state.route_cache.ecw_len(),
         );
     }
@@ -685,7 +693,7 @@ pub(super) fn refuse_new_ecw_stream_while_draining(
     kind: &'static str,
 ) -> Result<(), EcwProxyError> {
     if state.drain_started.is_cancelled() {
-        pplx_space_metrics::data_plane::attach(kind, "draining");
+        crate::metrics::attach(kind, "draining");
         return Err(EcwProxyError::draining());
     }
     Ok(())
@@ -698,11 +706,11 @@ pub(super) fn acquire_ecw_stream_permit(
     refuse_new_ecw_stream_while_draining(state, kind)?;
     match state.attached_streams.try_acquire_label(kind) {
         Ok(permit) => {
-            pplx_space_metrics::data_plane::attach(kind, "ok");
+            crate::metrics::attach(kind, "ok");
             Ok(permit)
         }
         Err(()) => {
-            pplx_space_metrics::data_plane::attach(kind, "too_many_attached_streams");
+            crate::metrics::attach(kind, "too_many_attached_streams");
             Err(EcwProxyError::too_many_attached_streams(
                 TooManyRequestsReason::AttachedStreams,
             ))

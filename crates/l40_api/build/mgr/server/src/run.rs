@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use pplx_space_build_mgr_client::GRPC_MESSAGE_SIZE_LIMIT_BYTES;
 use pplx_space_build_mgr_client::proto::build_manager_server::BuildManagerServer;
-use pplx_space_common_svc::auth::build::BuildAuthLayer;
+use pplx_space_rpc_auth::build::BuildAuthLayer;
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use tonic::transport::server::TcpIncoming;
@@ -68,7 +68,7 @@ pub enum RunBuildMgrError {
     #[error("failed to resolve the build-manager internal bearer token: {message}")]
     AuthToken { message: String },
     #[error("failed to configure build-manager authentication: {0}")]
-    AuthConfig(#[from] pplx_space_common_svc::auth::build::BuildAuthError),
+    AuthConfig(#[from] pplx_space_rpc_auth::build::BuildAuthError),
     #[error("failed to bind the build-manager TCP listener {listen}: {source}")]
     BindListener {
         listen: SocketAddr,
@@ -88,16 +88,12 @@ pub async fn run(
 ) -> Result<(), RunBuildMgrError> {
     // Validate listener identity before starting durable work or background tasks.
     let server = pplx_space_common_grpc::internal_transport::server_builder()?
-        .timeout(pplx_space_common_svc::bootstrap::GRPC_REQUEST_TIMEOUT)
-        .http2_keepalive_interval(Some(
-            pplx_space_common_svc::bootstrap::GRPC_HTTP2_KEEPALIVE_INTERVAL,
-        ))
-        .http2_keepalive_timeout(Some(
-            pplx_space_common_svc::bootstrap::GRPC_HTTP2_KEEPALIVE_TIMEOUT,
-        ));
+        .timeout(pplx_space_grpc_server::GRPC_REQUEST_TIMEOUT)
+        .http2_keepalive_interval(Some(pplx_space_grpc_server::GRPC_HTTP2_KEEPALIVE_INTERVAL))
+        .http2_keepalive_timeout(Some(pplx_space_grpc_server::GRPC_HTTP2_KEEPALIVE_TIMEOUT));
     if let Some(parent) = std::path::Path::new(&config.db_path)
         .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
+        .filter(|parent| !parent.is_empty())
     {
         std::fs::create_dir_all(parent).map_err(|source| RunBuildMgrError::CreateDbDirectory {
             path: parent.to_path_buf(),
@@ -115,12 +111,11 @@ pub async fn run(
     let service =
         BuildManagerDaemonService::new(&config.db_path, config.max_concurrent_builds.max(1))
             .map_err(RunBuildMgrError::InitService)?;
-    let auth_token = pplx_space_common_svc::auth::required_bearer_token(
-        pplx_space_common_svc::auth::SPACE_INTERNAL_TOKEN_ENV,
-    )
-    .map_err(|status| RunBuildMgrError::AuthToken {
-        message: status.message().to_owned(),
-    })?;
+    let auth_token =
+        pplx_space_rpc_auth::required_bearer_token(pplx_space_rpc_auth::SPACE_INTERNAL_TOKEN_ENV)
+            .map_err(|status| RunBuildMgrError::AuthToken {
+            message: status.message().to_owned(),
+        })?;
     let auth_layer = BuildAuthLayer::for_build_manager(auth_token).await?;
     service.recover_jobs();
     let background_token = CancellationToken::new();
@@ -137,7 +132,7 @@ pub async fn run(
             .run_terminal_job_pruner(background_token.clone()),
     );
     let blob_reaper = tokio::spawn(service.clone().run_blob_reaper(background_token.clone()));
-    let (health_reporter, health_service) = pplx_space_common_svc::grpc_health_service();
+    let (health_reporter, health_service) = pplx_space_grpc_server::grpc_health_service();
     health_reporter
         .set_serving::<BuildManagerServer<BuildManagerDaemonService>>()
         .await;
@@ -172,14 +167,14 @@ pub async fn run(
 
             let drained = service.wait_for_running_builds(drain_timeout).await;
             if drained {
-                pplx_space_metrics::template::build_drain_completed(
-                    pplx_space_metrics::template::TemplateBuildDrainResult::Completed,
+                pplx_space_build_mgr::metrics::build_drain_completed(
+                    pplx_space_build_mgr::metrics::TemplateBuildDrainResult::Completed,
                     drain_started_at,
                 );
                 tracing::info!("build-manager drain completed");
             } else {
-                pplx_space_metrics::template::build_drain_completed(
-                    pplx_space_metrics::template::TemplateBuildDrainResult::Timeout,
+                pplx_space_build_mgr::metrics::build_drain_completed(
+                    pplx_space_build_mgr::metrics::TemplateBuildDrainResult::Timeout,
                     drain_started_at,
                 );
                 tracing::warn!(
@@ -211,7 +206,7 @@ pub async fn run(
         .max_decoding_message_size(GRPC_MESSAGE_SIZE_LIMIT_BYTES)
         .max_encoding_message_size(GRPC_MESSAGE_SIZE_LIMIT_BYTES);
     server
-        .layer(pplx_space_common_svc::grpc_trace_layer())
+        .layer(pplx_space_grpc_server::grpc_trace_layer())
         .layer(auth_layer)
         .add_service(health_service)
         .add_service(build_manager_server)

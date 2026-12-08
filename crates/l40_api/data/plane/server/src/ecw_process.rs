@@ -9,6 +9,9 @@ use std::{
     time::Duration,
 };
 
+use crate::metrics::{
+    ProcessStartDeliveryOutcome, ProcessStartRecoveryInterruption, ProcessStartRecoveryMode,
+};
 use axum::{
     Json,
     body::Body,
@@ -19,20 +22,19 @@ use axum::{
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use bytes::Bytes;
 use futures_util::{Stream, StreamExt as _};
-use pplx_space_common_core::types::{
-    DEFAULT_GUEST_USER, IdempotencyKey, NodeId, ProcessId, SandboxId,
-};
+use pplx_space_accounts::NodeId;
+use pplx_space_common_grpc::trace_grpc_client_transport as wrap_grpc_client_channel;
 use pplx_space_common_grpc::{
     DEFAULT_TCP_GRPC_CONNECT_RETRY_POLICY, GrpcRetryContext, UdsPerSandboxLimitExceeded,
-    generated_idempotency_key, is_temporary_tcp_failure, retry_grpc_status_with_context_if,
+    is_temporary_tcp_failure, retry_grpc_status_with_context_if,
 };
-use pplx_space_common_svc::bootstrap::wrap_grpc_client_channel;
-use pplx_space_metrics::data_plane::{
-    ProcessStartDeliveryOutcome, ProcessStartRecoveryInterruption, ProcessStartRecoveryMode,
+use pplx_space_guest_process::{
+    DEFAULT_GUEST_USER, IdempotencyKey, ProcessId, generated_idempotency_key,
 };
 use pplx_space_node_api_client::{
     NodeApiOperationBudget, proto::worker_api_client::WorkerApiClient,
 };
+use pplx_space_sandbox_model::SandboxId;
 use pplx_space_sbx_mgr_client::operations as spaced_ops;
 use pplx_space_sbx_mgr_client::proto::{
     SpacedCloseStdinRequest, SpacedConnectProcessRequest, SpacedListProcessesRequest,
@@ -446,7 +448,7 @@ pub(super) async fn process_connect(
     .await;
     let Some(opened) = opened else {
         // The permit above already counted the attach as `ok`.
-        pplx_space_metrics::data_plane::stream_closed(ECW_PROCESS_STREAM_KIND, "shutdown");
+        crate::metrics::stream_closed(ECW_PROCESS_STREAM_KIND, "shutdown");
         return Err(EcwProxyError::draining());
     };
     let (stream, route) = opened?;
@@ -828,14 +830,11 @@ fn client_bound_process_start_key(
 }
 
 fn ecw_default_workdir(template_id: Option<&str>) -> Option<String> {
-    ecw_default_workdir_from_environment(
-        template_id,
-        &pplx_space_common_core::env::ProcessEnvironment,
-    )
+    ecw_default_workdir_from_environment(template_id, &pplx_space_env_vars::ProcessEnvironment)
 }
 fn ecw_default_workdir_from_environment(
     template_id: Option<&str>,
-    env: &dyn pplx_space_common_core::env::Environment,
+    env: &dyn pplx_space_env_vars::Environment,
 ) -> Option<String> {
     let template_id = template_id.filter(|name| !name.is_empty())?;
     let templates = env

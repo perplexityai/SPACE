@@ -12,30 +12,97 @@ use std::sync::{Arc, Mutex};
 
 use axum::http::{Method, StatusCode};
 use k8s_openapi::api::core::v1::Pod;
-use pplx_space_common_core::sql;
-use pplx_space_common_core::types::{NodeId, NodeManagedBy, SandboxId};
+use pplx_space_accounts::NodeId;
 use pplx_space_node_api_sim::{SandboxRecord, SimState, SimWorkerHarness};
+use pplx_space_node_model::NodeManagedBy;
+use pplx_space_sandbox_model::SandboxId;
 use pplx_space_test_env::TestResult;
 use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::controllers::substrate::Substrate;
 use crate::controllers::substrate::kubernetes::KubernetesSubstrate;
-use crate::controllers::substrate::kubernetes::adapter_characterization_tests::sandbox_pod;
-use crate::controllers::substrate::kubernetes::scripted_test_doubles::{
+use crate::controllers::substrate::kubernetes::test_fixtures::sandbox_pod;
+use crate::controllers::substrate::kubernetes::test_fixtures::{
     KubeLog, KubeReply, KubeRequest, kube_status, scripted_kube_client,
 };
-use crate::controllers::substrate::kubernetes::tests::{
+use crate::controllers::substrate::kubernetes::test_fixtures::{
     node_api_pod_on_node, substrate_with_store_client_proxy_port_and_pods,
 };
 
-/// The Kubernetes node the simulated worker and every sandbox pod run on.
-pub(crate) const WORKER_NODE: &str = "node-a";
-/// The pod IP the node-api simulator answers on.
-pub(crate) const POD_IP: &str = "127.0.0.1";
+pub(crate) use crate::controllers::substrate::kubernetes::test_fixtures::{POD_IP, WORKER_NODE};
 const PODS_PATH: &str = "/api/v1/namespaces/space/pods";
 
 /// The one place tests built on these fixtures construct a `Substrate`.
+/// Cluster admission with the slot check on, over one worker whose only
+/// network slot is held, so every cold create it admits is refused with
+/// `NoFreeSlot`. Its reads are cache reads; `pool` is never dialed by
+/// them.
+pub(crate) fn full_cluster_slot_check_admission(
+    pool: &PgPool,
+) -> crate::cluster_admission::ClusterSandboxAdmission {
+    use crate::controllers::substrate::kubernetes::test_fixtures::{
+        node_with_network_slots, sandbox_pod_on_node, substrate_with_inventory_caches_and_pool,
+    };
+    use pplx_space_sandbox_pod::SandboxPodConfigValues;
+    let labels = SandboxPodConfigValues::default()
+        .base_node_selector()
+        .into_labels();
+    let node = node_with_network_slots("full-node", labels, Some(1), None, true, false);
+    let pod = sandbox_pod_on_node("full-node-sbx", "full-node", 1, "Running");
+    crate::cluster_admission::ClusterSandboxAdmission::with_config(
+        kubernetes(substrate_with_inventory_caches_and_pool(
+            vec![(*pod).clone()],
+            vec![(*node).clone()],
+            pool.clone(),
+        )),
+        crate::cluster_admission::ClusterSandboxAdmissionConfig {
+            slot_check_enabled: true,
+            ..crate::test_support::enabled_config()
+        },
+        pplx_space_feature_flags::FeatureFlagClient::disabled(),
+    )
+}
+
+/// Cluster admission with `max_unscheduled_pods = 1`, over one worker with
+/// free network slots and one unscheduled `Pending` pod (`spec.nodeName`
+/// unset), so slot headroom stays `Available` while every cold create is
+/// refused with `UnscheduledPodBacklog`.
+pub(crate) fn unscheduled_backlog_admission(
+    pool: &PgPool,
+) -> crate::cluster_admission::ClusterSandboxAdmission {
+    use crate::controllers::substrate::kubernetes::test_fixtures::{
+        node_with_network_slots, substrate_with_inventory_caches_and_pool,
+    };
+    use pplx_space_sandbox_pod::SandboxPodConfigValues;
+    let labels = SandboxPodConfigValues::default()
+        .base_node_selector()
+        .into_labels();
+    let node = node_with_network_slots("ready-node", labels, Some(8), None, true, false);
+    let pending: Pod = serde_json::from_value(serde_json::json!({
+        "metadata": {
+            "name": "pending-backlog-sbx",
+            "namespace": "space",
+        },
+        "spec": { "containers": [] },
+        "status": { "phase": "Pending" },
+    }))
+    .expect("valid pending pod");
+    crate::cluster_admission::ClusterSandboxAdmission::with_config(
+        kubernetes(substrate_with_inventory_caches_and_pool(
+            vec![pending],
+            vec![(*node).clone()],
+            pool.clone(),
+        )),
+        crate::cluster_admission::ClusterSandboxAdmissionConfig {
+            slot_check_enabled: true,
+            max_unscheduled_pods: std::num::NonZeroU64::new(1),
+            ..crate::test_support::enabled_config()
+        },
+        pplx_space_feature_flags::FeatureFlagClient::disabled(),
+    )
+}
+
 pub(crate) fn kubernetes(substrate: KubernetesSubstrate) -> Substrate {
     Substrate::from_kubernetes(substrate)
 }
@@ -173,19 +240,17 @@ pub(crate) async fn insert_live_execution(
     route: RouteIdentity,
 ) -> TestResult<LiveExecution> {
     let route_activation_id = (route == RouteIdentity::Published).then(Uuid::now_v7);
-    sqlx::query(sql!(
-        "INSERT INTO sandbox_k8s_executions
-             (sandbox_id, generation, pod_name, pod_namespace, pod_uid, pod_ip,
-              k8s_node_name, state, active, route_activation_id)
-         VALUES ($1, 1, $2, 'space', $3, $4::INET, $5, 'running', TRUE, $6)"
-    ))
-    .bind(sandbox_id)
-    .bind(pod_name(sandbox_id))
-    .bind(pod_uid(sandbox_id))
-    .bind(POD_IP)
-    .bind(WORKER_NODE)
-    .bind(route_activation_id)
-    .execute(pool)
+    seed_running_execution(
+        pool,
+        ExecutionSeed {
+            sandbox_id,
+            generation: 1,
+            pod_name: &pod_name(sandbox_id),
+            pod_uid: Some(&pod_uid(sandbox_id)),
+            k8s_node_name: Some(WORKER_NODE),
+            route_activation_id,
+        },
+    )
     .await?;
     let pod = sandbox_pod(
         &pod_name(sandbox_id),
@@ -199,6 +264,80 @@ pub(crate) async fn insert_live_execution(
         pod,
         route_activation_id,
     })
+}
+
+/// An active execution for [`seed_running_execution`] to record, in the
+/// `space` namespace.
+pub(crate) struct ExecutionSeed<'a> {
+    pub(crate) sandbox_id: SandboxId,
+    pub(crate) generation: i64,
+    pub(crate) pod_name: &'a str,
+    pub(crate) pod_uid: Option<&'a str>,
+    pub(crate) k8s_node_name: Option<&'a str>,
+    /// The attempt whose activation published the execution's route; `None`
+    /// leaves it unpublished.
+    pub(crate) route_activation_id: Option<Uuid>,
+}
+
+/// Record `seed`'s execution as the substrate leaves a running one: claimed
+/// `creating`, its route published by an activation attempt that has since
+/// finished, then running at [`POD_IP`] on its node.
+pub(crate) async fn seed_running_execution(pool: &PgPool, seed: ExecutionSeed<'_>) -> TestResult {
+    use pplx_space_sandbox_store::k8s_executions::{activation_fence, claim, materialize};
+
+    let mut tx = pool.begin().await?;
+    claim::insert_creating_claim(
+        &mut *tx,
+        seed.sandbox_id,
+        seed.generation,
+        seed.pod_name,
+        "space",
+    )
+    .await?
+    .ok_or("the sandbox already has an active execution")?;
+    if let Some(route_activation_id) = seed.route_activation_id {
+        let attempt =
+            pplx_space_sandbox_model::SandboxActivationAttemptId::from_uuid(route_activation_id);
+        activation_fence::claim_attempt_initializing_route(
+            &mut *tx,
+            seed.sandbox_id,
+            seed.generation,
+            attempt,
+            "started",
+            60,
+        )
+        .await?
+        .ok_or("the activation did not claim the execution")?;
+        if activation_fence::release_finished_attempt(
+            &mut *tx,
+            seed.sandbox_id,
+            seed.generation,
+            attempt,
+        )
+        .await?
+            != 1
+        {
+            return Err("the activation's fence was not released".into());
+        }
+    }
+    if !materialize::record_pod_metadata(
+        &mut *tx,
+        seed.sandbox_id,
+        seed.generation,
+        seed.pod_uid,
+        Some(POD_IP),
+    )
+    .await?
+    {
+        return Err("the pod's metadata was not recorded".into());
+    }
+    if let Some(node_name) = seed.k8s_node_name
+        && !materialize::record_node_name(&mut *tx, seed.sandbox_id, node_name).await?
+    {
+        return Err("the execution's node was not recorded".into());
+    }
+    tx.commit().await?;
+    Ok(())
 }
 
 /// The worker node's ready node-api pod, on the simulator's address.
@@ -232,26 +371,52 @@ pub(crate) fn substrate_over_pods(
     Ok((substrate, log))
 }
 
-/// Registers [`WORKER_NODE`] as a ready Kubernetes worker node and returns
-/// its id.
+/// Register a `ready` full suspend snapshot of the sandbox, with no source
+/// node, taken `timestamp_offset_secs` from its last lifecycle change: the
+/// snapshot verb, then
+/// `pplx_space_snapshot_test_fixtures::aged::date_snapshot_after_lifecycle_change`,
+/// which must date exactly that row.
+pub(crate) async fn insert_ready_full_snapshot_relative_to_lifecycle(
+    pool: &PgPool,
+    sandbox_id: SandboxId,
+    storage_uri: &str,
+    timestamp_offset_secs: i64,
+    artifact_id: Uuid,
+) -> TestResult {
+    let snapshot_id = pplx_space_snapshot_model::SnapshotId::new();
+    crate::controllers::substrate::kubernetes::test_fixtures::insert_suspend_snapshot(
+        pool,
+        sandbox_id,
+        snapshot_id,
+        storage_uri,
+        artifact_id,
+        pplx_space_snapshot_model::SnapshotState::Ready,
+        None,
+    )
+    .await?;
+    let dated = pplx_space_snapshot_test_fixtures::aged::date_snapshot_after_lifecycle_change(
+        pool,
+        snapshot_id,
+        sandbox_id,
+        timestamp_offset_secs,
+    )
+    .await?;
+    if dated != 1 {
+        return Err(format!("dating snapshot {snapshot_id} updated {dated} rows, not 1").into());
+    }
+    Ok(())
+}
+
+/// Registers [`WORKER_NODE`] as a ready Kubernetes worker node at [`POD_IP`]
+/// and returns its id.
 pub(crate) async fn insert_kubernetes_worker_node(pool: &PgPool) -> TestResult<NodeId> {
-    let node_id = pplx_space_common_svc::types::k8s::space_k8s_node_id(WORKER_NODE, "worker");
-    sqlx::query(sql!(
-        "INSERT INTO nodes (id, address, role, managed_by, state)
-         VALUES ($1, $2::INET, 'worker', 'k8s', 'ready')"
-    ))
-    .bind(node_id)
-    .bind(POD_IP)
-    .execute(pool)
-    .await?;
-    sqlx::query(sql!(
-        "INSERT INTO node_k8s (node_id, k8s_node_name) VALUES ($1, $2)"
-    ))
-    .bind(node_id)
-    .bind(WORKER_NODE)
-    .execute(pool)
-    .await?;
-    Ok(node_id)
+    pplx_space_node_test_fixtures::register_k8s_node_fixture(
+        pool,
+        WORKER_NODE,
+        pplx_space_node_model::NodeRole::Worker,
+        POD_IP,
+    )
+    .await
 }
 
 /// A Kubernetes worker node backed by the in-process simulator. Callers must

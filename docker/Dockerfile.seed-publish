@@ -34,7 +34,9 @@ RUN set -eux; \
         arm64) asset=grpcurl_${GRPCURL_VERSION}_linux_arm64.tar.gz; sha256=b20a00c1cb82ab81ec32696766d4076e99b4cb5ca0823a71767ba64dbea0f263 ;; \
         *) echo "unsupported TARGETARCH=${TARGETARCH}"; exit 1 ;; \
       esac; \
-      curl -fsSL \
+      curl --proto '=https' --tlsv1.2 -fsSL \
+        --connect-timeout 20 --max-time 120 \
+        --retry 5 --retry-delay 5 --retry-max-time 270 --retry-all-errors \
         "https://github.com/fullstorydev/grpcurl/releases/download/v${GRPCURL_VERSION}/${asset}" \
         -o /grpcurl.tar.gz; \
       printf '%s  %s\n' "${sha256}" /grpcurl.tar.gz | sha256sum -c -; \

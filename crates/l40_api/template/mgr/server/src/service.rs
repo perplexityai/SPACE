@@ -6,26 +6,33 @@ use std::{
     sync::{Arc, Mutex, MutexGuard, OnceLock},
 };
 
-use pplx_space_common_core::host::linux::identities::{user_names, users};
-use pplx_space_common_core::host::linux::paths::{
-    TEMPLATE_CACHE_DIR_MODE, normalize_template_cache_tree as normalize_template_cache_tree_io,
-    set_template_cache_permissions as set_template_cache_permissions_io,
-};
-use pplx_space_common_core::types::{
-    AutoLifecyclePolicy, DEFAULT_BASE_SNAPSHOT_MEMORY_MIB, DEFAULT_BASE_SNAPSHOT_VCPU, Digest,
-    HashAlg, MIN_BASE_SNAPSHOT_MEMORY_MIB, MIN_BASE_SNAPSHOT_VCPU, RUNTIME_FIRECRACKER_ALIAS,
+use pplx_space_artifact_model::{
     TEMPLATE_ROOTFS_FILE, TEMPLATE_ROOTFS_ZSTD_CODEC, TEMPLATE_ROOTFS_ZSTD_FILE,
     TEMPLATE_ROOTFS_ZSTD_LEVEL,
 };
-use pplx_space_common_svc::{
-    AuthorizedUdsPeer, LocalRole, PeerIdentity, UdsPeerAccount, UdsPeerAuthorizer, UdsPeerPrincipal,
-};
+use pplx_space_auto_lifecycle::AutoLifecyclePolicy;
+use pplx_space_content_digest::{Digest, HashAlg};
+use pplx_space_execution_spec::RUNTIME_FIRECRACKER_ALIAS;
 use pplx_space_feature_flags::FeatureFlagClient;
+use pplx_space_host_layout::identities::{user_names, users};
+use pplx_space_host_layout::paths::TEMPLATE_CACHE_DIR_MODE;
 use pplx_space_net_common::{
     NetworkPolicyV1,
     proto::{NetworkPolicyApplyDecision, NetworkPolicyV1 as NetworkPolicyProto},
 };
 use pplx_space_sbx_mgr_client::proto as sbx_proto;
+use pplx_space_snapshot_model::{
+    DEFAULT_BASE_SNAPSHOT_MEMORY_MIB, DEFAULT_BASE_SNAPSHOT_VCPU, MIN_BASE_SNAPSHOT_MEMORY_MIB,
+    MIN_BASE_SNAPSHOT_VCPU,
+};
+use pplx_space_template_cache_permissions::{
+    normalize_template_cache_tree as normalize_template_cache_tree_io,
+    set_template_cache_permissions as set_template_cache_permissions_io,
+};
+use pplx_space_template_model::TemplateCachePartition;
+use pplx_space_uds_peer_auth::{
+    AuthorizedUdsPeer, LocalRole, PeerIdentity, UdsPeerAccount, UdsPeerAuthorizer, UdsPeerPrincipal,
+};
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 use tonic::{Request, Response, Status};
@@ -41,7 +48,7 @@ use crate::proto::{
 };
 use uuid::Uuid;
 
-const TEMPLATE_DIR: &str = pplx_space_common_core::host::linux::paths::TEMPLATE_DIR;
+const TEMPLATE_DIR: &str = pplx_space_host_layout::paths::TEMPLATE_DIR;
 const SPACE_NODEAPI_ACCOUNT: &str = user_names::SPACE_NODEAPI;
 const SPACE_SBXMGR_ACCOUNT: &str = user_names::SPACE_SBXMGR;
 const SPACE_K8S_NODE_CONTROLLER_ACCOUNT: &str = user_names::SPACE_K8S_NODE_CONTROLLER;
@@ -94,8 +101,13 @@ impl TemplateArtifactStore {
         template_artifacts_dir(&self.root, name).exists()
     }
 
-    fn build_artifacts_missing(&self, name: &str, content_hash: &str) -> bool {
-        let build_dir = build_artifacts_dir(&self.root, name, content_hash);
+    fn build_artifacts_missing(
+        &self,
+        name: &str,
+        content_hash: &str,
+        partition: TemplateCachePartition,
+    ) -> bool {
+        let build_dir = build_artifacts_dir(&self.root, name, content_hash, partition);
         !build_dir.exists() || !build_dir.join(TEMPLATE_ROOTFS_FILE).exists()
     }
 
@@ -103,10 +115,12 @@ impl TemplateArtifactStore {
         &self,
         name: &str,
         content_hash: &str,
+        partition: TemplateCachePartition,
         vcpu: u32,
         memory_mib: u32,
     ) -> bool {
-        let snapshot_dir = snapshot_artifacts_dir(&self.root, name, content_hash, vcpu, memory_mib);
+        let snapshot_dir =
+            snapshot_artifacts_dir(&self.root, name, content_hash, partition, vcpu, memory_mib);
         !snapshot_dir.join("snapshot.base").exists() || !snapshot_dir.join("vmstate.base").exists()
     }
 
@@ -114,10 +128,11 @@ impl TemplateArtifactStore {
         &self,
         name: &str,
         content_hash: &str,
+        partition: TemplateCachePartition,
     ) -> Result<(), TemplateArtifactDeleteError> {
-        self.remove_snapshot_artifacts(name, content_hash)?;
+        self.remove_snapshot_artifacts(name, content_hash, partition)?;
 
-        let build_dir = build_artifacts_dir(&self.root, name, content_hash);
+        let build_dir = build_artifacts_dir(&self.root, name, content_hash, partition);
         remove_dir_all_if_exists(&build_dir).map_err(|source| {
             TemplateArtifactDeleteError::BuildDir {
                 path: build_dir,
@@ -137,8 +152,10 @@ impl TemplateArtifactStore {
         &self,
         name: &str,
         content_hash: &str,
+        partition: TemplateCachePartition,
     ) -> Result<(), TemplateArtifactDeleteError> {
-        let snapshots_dir = build_snapshots_artifacts_dir(&self.root, name, content_hash);
+        let snapshots_dir =
+            build_snapshots_artifacts_dir(&self.root, name, content_hash, partition);
         remove_dir_all_if_exists(&snapshots_dir).map_err(|source| {
             TemplateArtifactDeleteError::BuildSnapshots {
                 path: snapshots_dir,
@@ -168,24 +185,35 @@ fn template_artifacts_dir(root: &Path, name: &str) -> PathBuf {
     root.join(name)
 }
 
-fn build_artifacts_dir(root: &Path, name: &str, content_hash: &str) -> PathBuf {
-    template_artifacts_dir(root, name).join(content_hash)
+fn build_artifacts_dir(
+    root: &Path,
+    name: &str,
+    content_hash: &str,
+    partition: TemplateCachePartition,
+) -> PathBuf {
+    template_artifacts_dir(root, name).join(partition.build_dir_name(content_hash))
 }
 
-fn build_snapshots_artifacts_dir(root: &Path, name: &str, content_hash: &str) -> PathBuf {
+fn build_snapshots_artifacts_dir(
+    root: &Path,
+    name: &str,
+    content_hash: &str,
+    partition: TemplateCachePartition,
+) -> PathBuf {
     template_artifacts_dir(root, name)
         .join("snapshots")
-        .join(content_hash)
+        .join(partition.build_dir_name(content_hash))
 }
 
 fn snapshot_artifacts_dir(
     root: &Path,
     name: &str,
     content_hash: &str,
+    partition: TemplateCachePartition,
     vcpu: u32,
     memory_mib: u32,
 ) -> PathBuf {
-    build_snapshots_artifacts_dir(root, name, content_hash)
+    build_snapshots_artifacts_dir(root, name, content_hash, partition)
         .join(format!("{vcpu}vcpu-{memory_mib}mib"))
 }
 
@@ -197,13 +225,15 @@ fn remove_dir_all_if_exists(path: &Path) -> Result<(), io::Error> {
     }
 }
 
-fn lock_status<'a, T>(mutex: &'a Mutex<T>, context: &str) -> Result<MutexGuard<'a, T>, Status> {
-    mutex
-        .lock()
+fn lock_status<'a>(
+    db: &'a crate::db::SharedConnection,
+    context: &str,
+) -> Result<crate::db::ConnectionGuard<'a>, Status> {
+    db.lock()
         .map_err(|_| Status::internal(format!("{context} mutex poisoned")))
 }
 
-fn is_import_staging_dir(name: &str) -> bool {
+pub(crate) fn is_import_staging_dir(name: &str) -> bool {
     name.split_once(':')
         .is_some_and(|(algorithm, _)| algorithm.parse::<HashAlg>().is_ok())
         && name.contains(IMPORTING_MARKER)
@@ -222,9 +252,11 @@ fn replaced_digest_base(name: &str) -> Option<&str> {
     transient_digest_base(name, REPLACED_MARKER)
 }
 
+/// The build dir name (`{content_hash}`, or `{content_hash}@{environment}`
+/// for an environment's cache partition) a transient sibling belongs to.
 fn transient_digest_base<'a>(name: &'a str, marker: &str) -> Option<&'a str> {
     let (base, suffix) = name.split_once(marker)?;
-    base.parse::<Digest>().ok()?;
+    TemplateCachePartition::parse_build_dir_name(base)?;
     if base.is_empty() || suffix.is_empty() {
         return None;
     }
@@ -280,13 +312,13 @@ impl Drop for ImportStagingGuard {
 /// makes Drop robust against the import pipeline failing at any step
 /// between subvolume creation and the atomic rename.
 fn remove_staging_path(path: &Path) -> std::io::Result<()> {
-    if pplx_space_common_core::host::btrfs::is_subvolume(path) {
+    if pplx_space_btrfs::is_subvolume(path) {
         // Clear RO first if some future import path stamps it pre-
         // rename — today nothing does, but `btrfs subvolume delete`
         // rejects RO targets and we want this helper to stay correct
         // if that ever changes.
-        let _ = pplx_space_common_core::host::btrfs::set_readonly(path, false);
-        match pplx_space_common_core::host::btrfs::delete_subvolume_if_present(path) {
+        let _ = pplx_space_btrfs::set_readonly(path, false);
+        match pplx_space_btrfs::delete_subvolume_if_present(path) {
             Ok(()) => return Ok(()),
             Err(err) => {
                 tracing::warn!(
@@ -343,9 +375,24 @@ const ALLOW_TEMPLATE_SNAPSHOT_POLICY_OPERATOR: &[UdsPeerPrincipal] = &[
     UdsPeerPrincipal::Service(SPACE_NODECTL_ACCOUNT),
 ];
 
+/// Build dirs without a row the GC tick verifies per tick; each can mean
+/// hashing a multi-GiB rootfs, which delays the tick's eviction pass.
+const ROWLESS_BUILD_DIRS_PER_GC_TICK: usize = 2;
+
+/// How long the GC tick waits for one rowless-dir check before moving on.
+/// Hashing a multi-GiB rootfs takes well under this on a healthy disk. A tick
+/// can wait this long for each of up to `ROWLESS_BUILD_DIRS_PER_GC_TICK`
+/// checks and as many snapshot repairs before its eviction pass. They share
+/// the permits, so later ticks don't wait, while ones left running hold
+/// them.
+const ROWLESS_BUILD_DIR_CHECK_WAIT: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// A restored build whose base snapshots the GC tick retries.
+type SnapshotRepairKey = (String, String, TemplateCachePartition);
+
 #[derive(Clone)]
 pub struct TemplateManagerService {
-    db: Arc<Mutex<rusqlite::Connection>>,
+    db: crate::db::SharedConnection,
     artifact_store: TemplateArtifactStore,
     production_hash_algorithm: HashAlg,
     feature_flags: FeatureFlagClient,
@@ -366,7 +413,7 @@ pub struct TemplateManagerService {
     /// failed transiently). New job kinds add a `match` arm in
     /// [`crate::background_jobs::TemplateBackgroundExecutor`] — no
     /// new worker.
-    background_worker: pplx_space_common_jobs::BackgroundWorker<
+    background_worker: pplx_space_template_mgr_store::jobs::JobWorker<
         crate::background_jobs::TemplateBackgroundExecutor,
     >,
     /// Connect budget this service spends reaching sandbox-manager.
@@ -379,22 +426,51 @@ pub struct TemplateManagerService {
     /// Lists the node's sandboxes for pool counts. A field so a test can
     /// answer and count the listing without a sandbox-manager socket.
     pool_sandbox_lister: PoolSandboxLister,
+    /// The sandbox memory policy `ListTemplates` reports snapshot memory
+    /// under, kept off the listing's path. A field so a test can answer it
+    /// without a sandbox-manager socket.
+    sandbox_memory_policy: memory_policy_cache::SandboxMemoryPolicyCache,
     /// Shared by the GC loop, startup recovery and `DeleteIdleTemplate`.
     eviction_gate: crate::eviction::EvictionGate,
+    /// The last `(template, build dir)` the GC tick's rowless check
+    /// examined, so the next tick starts after it.
+    rowless_cursor: Arc<Mutex<Option<(String, String)>>>,
+    /// Checks of build dirs without a row that may run at once, across
+    /// ticks: one that outlives its tick holds its permit until it ends.
+    rowless_checks: Arc<tokio::sync::Semaphore>,
+    /// Restored builds, `(template, content_hash, partition)`, whose base
+    /// snapshots couldn't be registered yet; each GC tick retries them.
+    snapshot_repairs: Arc<Mutex<std::collections::BTreeSet<SnapshotRepairKey>>>,
+    /// The last snapshot repair a tick tried, so the next starts after it.
+    snapshot_repair_cursor: Arc<Mutex<Option<SnapshotRepairKey>>>,
+    /// The `(template, content_hash)` builds sandboxes depend on, as
+    /// eviction reads them: recovery won't remove an invalid build one
+    /// depends on, in any partition of the digest, since the set doesn't
+    /// name one. A field so a test can answer without sandbox-manager.
+    dependent_sandboxes: crate::eviction::FetchActiveFn,
 }
 
 // ── Path helpers ──────────────────────────────────────────────────────────────
 
-/// Path to a build's digest directory: `{TEMPLATE_DIR}/{name}/{content_hash}/`
-fn build_dir(name: &str, content_hash: &str) -> String {
-    format!("{TEMPLATE_DIR}/{name}/{content_hash}")
+/// Path to a build's digest directory: `{TEMPLATE_DIR}/{name}/{build_dir}/`,
+/// where `build_dir` is the content hash plus `@{environment}` outside the
+/// legacy cache partition.
+fn build_dir(name: &str, content_hash: &str, partition: TemplateCachePartition) -> String {
+    pplx_space_artifact_model::template_build_dir(name, content_hash, partition)
 }
 
-/// Path to the snapshots directory for a build: `{TEMPLATE_DIR}/{name}/snapshots/{content_hash}/{vcpu}vcpu-{memory_mib}mib/`
-fn snapshot_dir(name: &str, content_hash: &str, vcpu: u32, memory_mib: u32) -> String {
-    pplx_space_common_core::host::linux::paths::template_snapshot_dir(
+/// Path to the snapshots directory for a build: `{TEMPLATE_DIR}/{name}/snapshots/{build_dir}/{vcpu}vcpu-{memory_mib}mib/`
+fn snapshot_dir(
+    name: &str,
+    content_hash: &str,
+    partition: TemplateCachePartition,
+    vcpu: u32,
+    memory_mib: u32,
+) -> String {
+    pplx_space_artifact_model::template_snapshot_dir(
         name,
         content_hash,
+        partition,
         vcpu,
         memory_mib,
     )
@@ -407,13 +483,17 @@ struct TemplateRuntimeDefaults {
     disk_size_mb: Option<u32>,
 }
 
-fn template_runtime_defaults(name: &str, content_hash: &str) -> TemplateRuntimeDefaults {
-    let metadata_path = Path::new(&build_dir(name, content_hash)).join("metadata.json");
+fn template_runtime_defaults(
+    name: &str,
+    content_hash: &str,
+    partition: TemplateCachePartition,
+) -> TemplateRuntimeDefaults {
+    let metadata_path = Path::new(&build_dir(name, content_hash, partition)).join("metadata.json");
     let Ok(metadata_json) = std::fs::read_to_string(metadata_path) else {
         return TemplateRuntimeDefaults::default();
     };
     let Ok(metadata) =
-        serde_json::from_str::<pplx_space_common_core::types::TemplateMetadata>(&metadata_json)
+        serde_json::from_str::<pplx_space_template_manifest::TemplateMetadata>(&metadata_json)
     else {
         return TemplateRuntimeDefaults::default();
     };
@@ -459,7 +539,7 @@ fn copy_template_file(src: &Path, dst: &Path) -> Result<(), Status> {
             let times = std::fs::FileTimes::new()
                 .set_accessed(metadata.accessed()?)
                 .set_modified(metadata.modified()?);
-            pplx_space_common_io::reflink::copy_file(src, dst)?;
+            pplx_space_reflink::copy_file(src, dst)?;
             std::fs::File::open(dst)?.set_times(times)
         };
         copy().map_err(|error| {
@@ -620,24 +700,35 @@ fn allocated_file_size(path: impl AsRef<Path>) -> Option<u64> {
         .map(|metadata| metadata.blocks().saturating_mul(512))
 }
 
-fn template_cache_size_bytes(name: &str, content_hash: &str) -> Option<u64> {
-    allocated_file_size(Path::new(&build_dir(name, content_hash)).join("rootfs.ext4"))
+fn template_cache_size_bytes(
+    name: &str,
+    content_hash: &str,
+    partition: TemplateCachePartition,
+) -> Option<u64> {
+    allocated_file_size(Path::new(&build_dir(name, content_hash, partition)).join("rootfs.ext4"))
 }
 
 fn snapshot_cache_size_bytes(
     name: &str,
     content_hash: &str,
+    partition: TemplateCachePartition,
     vcpu: u32,
     memory_mib: u32,
 ) -> Option<u64> {
-    let dir = PathBuf::from(snapshot_dir(name, content_hash, vcpu, memory_mib));
+    let dir = PathBuf::from(snapshot_dir(
+        name,
+        content_hash,
+        partition,
+        vcpu,
+        memory_mib,
+    ));
     let snapshot = allocated_file_size(dir.join("snapshot.base"))?;
     let vmstate = allocated_file_size(dir.join("vmstate.base")).unwrap_or(0);
     Some(snapshot.saturating_add(vmstate))
 }
 
 fn rootfs_artifact_size_from_manifest(
-    manifest: &pplx_space_common_core::types::TemplateManifest,
+    manifest: &pplx_space_template_manifest::TemplateManifest,
 ) -> Option<u64> {
     // Pre-typing this read returned `None` when `size` was absent from
     // the JSON and `Some(0)` when it was an explicit zero. Callers use
@@ -665,38 +756,39 @@ fn write_template_manifest_atomic(
             manifest_path.display()
         ))
     })?;
-    let tmp_path = parent.join(format!(
+    let tmp_name = std::ffi::OsString::from(format!(
         "{}.tmp.{}",
         file_name.to_string_lossy(),
         Uuid::now_v7()
     ));
+    let tmp_path = parent.join(&tmp_name);
 
-    if let Err(error) = std::fs::write(&tmp_path, contents) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(Status::internal(format!(
+    // A fresh v7 UUID per call keeps this fixed name to one writer.
+    match crate::volume::replace_file_unsynced(
+        parent,
+        file_name,
+        pplx_space_atomic_file::WriteOptions::fixed(&tmp_name),
+        contents.as_ref(),
+    ) {
+        Ok(()) => Ok(()),
+        Err(crate::volume::ReplaceFileError::Write(error)) => Err(Status::internal(format!(
             "write manifest temp {}: {error}",
             tmp_path.display()
-        )));
-    }
-
-    if let Err(error) = std::fs::rename(&tmp_path, manifest_path) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(Status::internal(format!(
+        ))),
+        Err(crate::volume::ReplaceFileError::Rename(error)) => Err(Status::internal(format!(
             "rename manifest temp {} -> {}: {error}",
             tmp_path.display(),
             manifest_path.display()
-        )));
+        ))),
     }
-
-    Ok(())
 }
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum NormalizeTemplateManifestError {
     #[error("invalid template metadata execution schema: {0}")]
-    Metadata(#[from] pplx_space_common_core::types::TemplateMetadataSchemaError),
+    Metadata(#[from] pplx_space_template_manifest::TemplateMetadataSchemaError),
     #[error("invalid template manifest execution schema: {0}")]
-    Manifest(#[from] pplx_space_common_core::types::TemplateManifestSchemaError),
+    Manifest(#[from] pplx_space_template_manifest::TemplateManifestSchemaError),
     #[error("template metadata and manifest execution metadata disagree")]
     ExecutionMismatch,
     #[error("template metadata and manifest guest image contracts disagree")]
@@ -706,8 +798,8 @@ pub(crate) enum NormalizeTemplateManifestError {
 /// Register keeps the digest-addressed manifest. Metadata refresh cannot change
 /// its environment binding, including an upgrade from an unbound release.
 fn validate_retained_environment_binding(
-    manifest: &pplx_space_common_core::types::TemplateManifest,
-    metadata: &pplx_space_common_core::types::TemplateMetadata,
+    manifest: &pplx_space_template_manifest::TemplateManifest,
+    metadata: &pplx_space_template_manifest::TemplateMetadata,
 ) -> Result<(), Status> {
     let retained = manifest
         .execution_metadata()
@@ -725,15 +817,93 @@ fn validate_retained_environment_binding(
     Ok(())
 }
 
+/// Cache partition of the environment a build's manifest binds.
+pub(crate) fn manifest_cache_partition(
+    manifest: &pplx_space_template_manifest::TemplateManifest,
+    metadata: &pplx_space_template_manifest::TemplateMetadata,
+) -> Result<TemplateCachePartition, Status> {
+    let environment = effective_environment(manifest, metadata).map_err(Status::data_loss)?;
+    Ok(pplx_space_execution_catalog::catalog::template_cache_partition(environment))
+}
+
+/// The environment a build is bound to once registered: its manifest's
+/// execution metadata, else its metadata's, which
+/// [`normalize_template_manifest`] copies into a manifest that has none.
+/// Every reader that picks a build's partition goes through this, so it
+/// agrees with the binding `db::upsert_build` checks.
+pub(crate) fn effective_environment(
+    manifest: &pplx_space_template_manifest::TemplateManifest,
+    metadata: &pplx_space_template_manifest::TemplateMetadata,
+) -> Result<Option<pplx_space_execution_spec::EnvironmentReference>, String> {
+    match manifest
+        .execution_metadata()
+        .map_err(|error| error.to_string())?
+    {
+        Some(execution) => Ok(execution.environment()),
+        None => metadata.environment().map_err(|error| error.to_string()),
+    }
+}
+
+/// Cache partition of the environment registration metadata binds.
+pub(crate) fn metadata_cache_partition(
+    metadata: &pplx_space_template_manifest::TemplateMetadata,
+) -> Result<TemplateCachePartition, Status> {
+    let environment = metadata
+        .environment()
+        .map_err(|error| Status::invalid_argument(error.to_string()))?;
+    Ok(pplx_space_execution_catalog::catalog::template_cache_partition(environment))
+}
+
+/// The manifest JSON and runtime column a build's row records, as
+/// registration would write them. A pull interrupted before normalizing
+/// leaves an on-disk manifest without the binding its metadata carries.
+/// Startup recovery registers such a build, and a later import refresh reads
+/// the same file, so both copy the metadata's binding into the row's manifest
+/// and take the runtime from the binding when the manifest names none: the
+/// store checks the row's partition and runtime against that manifest.
+pub(crate) struct BuildRowManifest {
+    pub(crate) json: String,
+    pub(crate) runtime: String,
+}
+
+pub(crate) fn build_row_manifest(
+    manifest: &pplx_space_template_manifest::TemplateManifest,
+    manifest_json: String,
+    metadata: &pplx_space_template_manifest::TemplateMetadata,
+) -> BuildRowManifest {
+    let manifest_execution = manifest.execution_metadata().ok().flatten().cloned();
+    let metadata_execution = match metadata.execution_metadata() {
+        Ok(Some(execution)) if manifest.execution.is_none() => Some(execution.clone()),
+        _ => None,
+    };
+    let json = match &metadata_execution {
+        Some(execution) => {
+            let mut bound = manifest.clone();
+            bound.set_execution_metadata(execution.clone());
+            serde_json::to_string(&bound).unwrap_or(manifest_json)
+        }
+        None => manifest_json,
+    };
+    let runtime = if !manifest.runtime.is_empty() {
+        manifest.runtime.clone()
+    } else {
+        manifest_execution
+            .or(metadata_execution)
+            .map(|execution| execution.runtime().kind.alias().to_string())
+            .unwrap_or_else(|| RUNTIME_FIRECRACKER_ALIAS.to_string())
+    };
+    BuildRowManifest { json, runtime }
+}
+
 pub(crate) fn normalize_template_manifest(
-    mut manifest: pplx_space_common_core::types::TemplateManifest,
+    mut manifest: pplx_space_template_manifest::TemplateManifest,
     name: &str,
     content_hash: &str,
-    metadata: &pplx_space_common_core::types::TemplateMetadata,
+    metadata: &pplx_space_template_manifest::TemplateMetadata,
     rootfs_size: u64,
     compressed_rootfs: Option<(&str, u64)>,
-) -> Result<pplx_space_common_core::types::TemplateManifest, NormalizeTemplateManifestError> {
-    use pplx_space_common_core::types::{TemplateManifestCompression, TemplateManifestFile};
+) -> Result<pplx_space_template_manifest::TemplateManifest, NormalizeTemplateManifestError> {
+    use pplx_space_template_manifest::{TemplateManifestCompression, TemplateManifestFile};
 
     manifest.name = name.to_string();
     manifest.content_hash = content_hash.to_string();
@@ -800,7 +970,7 @@ pub(crate) fn normalize_template_manifest(
 }
 
 fn manifest_has_compressed_rootfs_entry(
-    manifest: &pplx_space_common_core::types::TemplateManifest,
+    manifest: &pplx_space_template_manifest::TemplateManifest,
 ) -> bool {
     // Pre-typing this required `size` to be a present u64 (any value,
     // including 0). Match exactly: `entry.size.is_some()` not `> 0`.
@@ -1028,10 +1198,13 @@ fn template_peer_authorizer() -> UdsPeerAuthorizer {
     UdsPeerAuthorizer::new_with_default_local_roles(
         "space-template-manager",
         [
-            UdsPeerAccount::with_linux_user(users::SPACE_NODEAPI),
-            UdsPeerAccount::with_linux_user(users::SPACE_SBXMGR),
-            UdsPeerAccount::with_linux_user(users::SPACE_K8S_NODE_CONTROLLER),
-            UdsPeerAccount::with_linux_user(users::SPACE_NODECTL),
+            UdsPeerAccount::with_fallback_uid(users::SPACE_NODEAPI.name, users::SPACE_NODEAPI.uid),
+            UdsPeerAccount::with_fallback_uid(users::SPACE_SBXMGR.name, users::SPACE_SBXMGR.uid),
+            UdsPeerAccount::with_fallback_uid(
+                users::SPACE_K8S_NODE_CONTROLLER.name,
+                users::SPACE_K8S_NODE_CONTROLLER.uid,
+            ),
+            UdsPeerAccount::with_fallback_uid(users::SPACE_NODECTL.name, users::SPACE_NODECTL.uid),
         ],
     )
 }
@@ -1064,6 +1237,18 @@ fn dependent_sandbox_ids_for_template_delete_target(
                     .then(|| (build.name.clone(), build.content_hash.clone(), sandbox_ids))
             })
             .collect(),
+        TemplateBuildDeleteTarget::Digest { name, content_hash } => {
+            let sandbox_ids = sandboxes
+                .iter()
+                .filter(|sandbox| sandbox_matches_template_build(sandbox, name, content_hash))
+                .map(|sandbox| sandbox.sandbox_id.clone())
+                .collect::<Vec<_>>();
+            if sandbox_ids.is_empty() {
+                Vec::new()
+            } else {
+                vec![(name.to_string(), content_hash.to_string(), sandbox_ids)]
+            }
+        }
         TemplateBuildDeleteTarget::Template { name } => {
             let sandbox_ids = sandboxes
                 .iter()
@@ -1098,7 +1283,14 @@ fn sandbox_matches_template_build(
 #[derive(Clone, Copy)]
 enum TemplateBuildDeleteTarget<'a> {
     Builds(&'a [crate::db::BuildRow]),
-    Template { name: &'a str },
+    /// A digest with no row, only a build dir or base-snapshot dir on disk.
+    Digest {
+        name: &'a str,
+        content_hash: &'a str,
+    },
+    Template {
+        name: &'a str,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1255,76 +1447,93 @@ async fn fetch_warm_pool_protected_keys() -> Result<HashSet<(String, String)>, S
 /// `spawn_blocking` thread.
 fn gc_delete_disk_fn(artifact_store: TemplateArtifactStore) -> crate::eviction::DeleteDiskFn {
     let store = artifact_store;
-    Arc::new(move |name: &str, content_hash: &str| {
-        let n = name.to_string();
-        let h = content_hash.to_string();
-        let store = store.clone();
-        Box::pin(async move {
-            let outcome: Result<(), String> =
-                match crate::btrfs_via_nodemgr::delete_template_subvolume(&n, &h).await {
-                    Ok(()) => {
-                        // Snapshot dirs are plain dirs under
-                        // `<root>/<name>/snapshots/<hash>/`,
-                        // separate from the digest subvol nodemgr
-                        // just deleted. Run only the snapshot
-                        // half locally — the combined helper
-                        // would re-try a now-gone build dir.
-                        store
-                            .remove_snapshot_artifacts(&n, &h)
-                            .map_err(|err| format!("snapshot cleanup: {err}"))
-                    }
-                    Err(rpc_err) => {
-                        tracing::warn!(
-                            template = %n,
-                            content_hash = %h,
-                            err = %rpc_err,
-                            "btrfs_via_nodemgr::delete_template_subvolume failed; falling back to subvolume-aware local cleanup"
-                        );
-                        // Subvolume-aware local fallback. Plain
-                        // `remove_dir_all` EROFSes on the first
-                        // unlink inside a read-only digest
-                        // subvolume, surfacing Err to the caller
-                        // and leaving the row stuck in
-                        // `state='deleting'`. The shared
-                        // `cleanup_digest_dir_sync` helper from
-                        // volume.rs clears the RO flag first and
-                        // handles the subvol-vs-plain-dir
-                        // disambiguation the same way
-                        // `cleanup_digest_dir_after_hash_mismatch`
-                        // does on the pull-failure path.
-                        fallback_delete_build_artifacts(&store, &n, &h)
-                            .map_err(|err| err.to_string())
-                    }
-                };
-            outcome.map_err(|err| {
-                // Surface the disk error as a SQLite error
-                // so it bubbles out of `execute_one_async`.
-                // The wrapping `Code::SQLITE_IOERR` is a
-                // synthetic carrier; the underlying error
-                // is logged by `run_loop`.
-                rusqlite::Error::SqliteFailure(
-                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_IOERR),
-                    Some(err),
-                )
+    Arc::new(
+        move |name: &str, content_hash: &str, partition: TemplateCachePartition| {
+            let n = name.to_string();
+            let h = content_hash.to_string();
+            let store = store.clone();
+            Box::pin(async move {
+                let outcome: Result<(), String> =
+                    match crate::btrfs_via_nodemgr::delete_template_subvolume(&n, &h, partition)
+                        .await
+                    {
+                        Ok(()) => {
+                            // Snapshot dirs are plain dirs under
+                            // `<root>/<name>/snapshots/<hash>/`,
+                            // separate from the digest subvol nodemgr
+                            // just deleted. Run only the snapshot
+                            // half locally — the combined helper
+                            // would re-try a now-gone build dir.
+                            store
+                                .remove_snapshot_artifacts(&n, &h, partition)
+                                .map_err(|err| format!("snapshot cleanup: {err}"))
+                        }
+                        Err(rpc_err) => {
+                            tracing::warn!(
+                                template = %n,
+                                content_hash = %h,
+                                cache_partition = %partition,
+                                err = %rpc_err,
+                                "btrfs_via_nodemgr::delete_template_subvolume failed; falling back to subvolume-aware local cleanup"
+                            );
+                            // Subvolume-aware local fallback. Plain
+                            // `remove_dir_all` EROFSes on the first
+                            // unlink inside a read-only digest
+                            // subvolume, surfacing Err to the caller
+                            // and leaving the row stuck in
+                            // `state='deleting'`. The shared
+                            // `cleanup_digest_dir_sync` helper from
+                            // volume.rs clears the RO flag first and
+                            // handles the subvol-vs-plain-dir
+                            // disambiguation the same way
+                            // `cleanup_digest_dir_after_hash_mismatch`
+                            // does on the pull-failure path.
+                            fallback_delete_build_artifacts(&store, &n, &h, partition)
+                                .map_err(|err| err.to_string())
+                        }
+                    };
+                outcome.map_err(|err| {
+                    // Surface the disk error as a SQLite error
+                    // so it bubbles out of `execute_one_async`.
+                    // The wrapping `Code::SQLITE_IOERR` is a
+                    // synthetic carrier; the underlying error
+                    // is logged by `run_loop`.
+                    crate::db::Error::io_failure(err)
+                })
             })
-        })
-    })
+        },
+    )
 }
 
 /// The stuck-`deleting` repair's disk probe: a build whose rootfs is gone
 /// cannot be restored to `ready`.
 fn gc_reaper_probe_fn(artifact_store: TemplateArtifactStore) -> crate::eviction::ReaperDiskProbeFn {
+    Arc::new(
+        move |name: &str, content_hash: &str, partition: TemplateCachePartition| {
+            let store = artifact_store.clone();
+            let n = name.to_string();
+            let h = content_hash.to_string();
+            Box::pin(async move {
+                if store.build_artifacts_missing(&n, &h, partition) {
+                    crate::eviction::ReaperDiskState::Missing
+                } else {
+                    crate::eviction::ReaperDiskState::Intact
+                }
+            })
+        },
+    )
+}
+
+/// An eviction's digest claim: the pull in-flight map's, taken without
+/// waiting, so eviction never overlaps a pull, import, registration,
+/// compression, delete or recovery check of the digest.
+fn gc_claim_digest_fn(
+    volume_puller: crate::volume::VolumePuller,
+) -> crate::eviction::ClaimDigestFn {
     Arc::new(move |name: &str, content_hash: &str| {
-        let store = artifact_store.clone();
-        let n = name.to_string();
-        let h = content_hash.to_string();
-        Box::pin(async move {
-            if store.build_artifacts_missing(&n, &h) {
-                crate::eviction::ReaperDiskState::Missing
-            } else {
-                crate::eviction::ReaperDiskState::Intact
-            }
-        })
+        volume_puller
+            .try_claim_digest(name, content_hash)
+            .map(|claim| -> crate::eviction::DigestClaimGuard { Box::new(claim) })
     })
 }
 
@@ -1344,16 +1553,18 @@ fn gc_reaper_probe_fn(artifact_store: TemplateArtifactStore) -> crate::eviction:
 fn build_disk_usage_with_snapshots(
     name: &str,
     content_hash: &str,
+    partition: TemplateCachePartition,
     fallback_artifact_size: u64,
     snapshot_dims: &[(u32, u32)],
 ) -> u64 {
-    let digest_dir = build_dir(name, content_hash);
+    let digest_dir = build_dir(name, content_hash, partition);
     let build_bytes =
         digest_dir_allocated_bytes(Path::new(&digest_dir)).unwrap_or(fallback_artifact_size);
     let snapshot_bytes: u64 = snapshot_dims
         .iter()
         .map(|(vcpu, memory_mib)| {
-            snapshot_cache_size_bytes(name, content_hash, *vcpu, *memory_mib).unwrap_or(0)
+            snapshot_cache_size_bytes(name, content_hash, partition, *vcpu, *memory_mib)
+                .unwrap_or(0)
         })
         .sum();
     build_bytes.saturating_add(snapshot_bytes)
@@ -1391,31 +1602,31 @@ fn build_disk_usage_with_snapshots(
 /// subvolume root behaves like a plain directory. A cleanup failure
 /// past all of that (e.g. a write-protected parent dir) leaves at most
 /// a wiped-out digest dir; the helper still returns Ok so Phase 3
-/// finalizes the row, and the next `do_pull`'s `digest_dir_existed`
-/// adoption path re-uses any leftover subvol root, writing fresh bytes
-/// into it.
+/// finalizes the row. Pulls then refuse any leftover dir, which has no
+/// row, until the GC tick's rowless check removes it.
 fn fallback_delete_build_artifacts(
     store: &TemplateArtifactStore,
     name: &str,
     content_hash: &str,
+    partition: TemplateCachePartition,
 ) -> Result<(), io::Error> {
     store
-        .remove_snapshot_artifacts(name, content_hash)
+        .remove_snapshot_artifacts(name, content_hash, partition)
         .map_err(|err| match err {
             TemplateArtifactDeleteError::BuildSnapshots { source, .. } => source,
             // remove_snapshot_artifacts only produces BuildSnapshots
             // errors; the other variants are unreachable here.
             other => io::Error::other(format!("unexpected delete error: {other}")),
         })?;
-    let build_dir = build_artifacts_dir(&store.root, name, content_hash);
+    let build_dir = build_artifacts_dir(&store.root, name, content_hash, partition);
     match crate::volume::cleanup_digest_dir_sync(&build_dir) {
         Ok(()) => Ok(()),
         Err(err) => {
             // Soft success: the RO flag was already cleared and the
             // recursive file-removal ran, so what remains is at most
-            // an empty btrfs subvolume root, which `do_pull`'s
-            // `digest_dir_existed` adoption path re-uses on the next
-            // access. The alternative — surfacing Err from here —
+            // an empty btrfs subvolume root without a row. Pulls refuse
+            // it until the GC tick's rowless check removes it. The
+            // alternative — surfacing Err from here —
             // would skip Phase 3 finalize and leave the row in
             // `state='deleting'`, which is the bug this helper exists
             // to prevent. The stuck-deleting reaper in `gc_tick`
@@ -1431,9 +1642,8 @@ fn fallback_delete_build_artifacts(
                 content_hash,
                 error = %err,
                 dir = %build_dir.display(),
-                "fallback cleanup: local subvolume removal incomplete; leaving any \
-                 leftover subvol root for the next do_pull's digest_dir_existed path \
-                 to adopt",
+                "fallback cleanup: local subvolume removal incomplete; pulls refuse the \
+                 leftover rowless dir until the GC tick's rowless check removes it",
             );
             Ok(())
         }
@@ -1475,6 +1685,9 @@ async fn ensure_no_dependent_sandboxes_for_template_builds(
             format!("build {}@{}", build.name, build.content_hash)
         }
         TemplateBuildDeleteTarget::Builds(builds) => format!("{} build(s)", builds.len()),
+        TemplateBuildDeleteTarget::Digest { name, content_hash } => {
+            format!("build {name}@{content_hash}")
+        }
         TemplateBuildDeleteTarget::Template { name } => format!("template {name}"),
     };
 
@@ -1561,10 +1774,10 @@ fn spawn_observed_background_loop(
 }
 
 impl TemplateManagerService {
-    pub fn new(conn: rusqlite::Connection) -> Result<Self, rusqlite::Error> {
+    pub fn new(conn: crate::db::Connection) -> Result<Self, crate::db::Error> {
         crate::db::ensure_template_settings_for_builds(&conn)?;
-        let db = Arc::new(Mutex::new(conn));
-        let background_worker = crate::background_jobs::build_worker(Arc::clone(&db));
+        let db = crate::db::SharedConnection::new(conn);
+        let background_worker = crate::background_jobs::build_worker(db.clone());
         Ok(Self {
             db,
             artifact_store: TemplateArtifactStore::default(),
@@ -1582,7 +1795,13 @@ impl TemplateManagerService {
             background_worker,
             sbx_connect_retry_policy: pplx_space_sbx_mgr_client::DEFAULT_CONNECT_RETRY_POLICY,
             pool_sandbox_lister: PoolSandboxLister::sandbox_manager(),
+            sandbox_memory_policy: memory_policy_cache::SandboxMemoryPolicyCache::sandbox_manager(),
             eviction_gate: crate::eviction::EvictionGate::default(),
+            rowless_cursor: Arc::new(Mutex::new(None)),
+            rowless_checks: Arc::new(tokio::sync::Semaphore::new(ROWLESS_BUILD_DIRS_PER_GC_TICK)),
+            snapshot_repairs: Arc::new(Mutex::new(std::collections::BTreeSet::new())),
+            snapshot_repair_cursor: Arc::new(Mutex::new(None)),
+            dependent_sandboxes: Arc::new(|| Box::pin(fetch_build_referencing_sandbox_keys())),
         })
     }
 
@@ -1613,8 +1832,9 @@ impl TemplateManagerService {
     /// to call `recover_and_log` at startup and `shutdown` at exit.
     pub fn background_worker(
         &self,
-    ) -> pplx_space_common_jobs::BackgroundWorker<crate::background_jobs::TemplateBackgroundExecutor>
-    {
+    ) -> pplx_space_template_mgr_store::jobs::JobWorker<
+        crate::background_jobs::TemplateBackgroundExecutor,
+    > {
         self.background_worker.clone()
     }
 
@@ -1631,6 +1851,15 @@ impl TemplateManagerService {
     }
 
     #[cfg(test)]
+    fn with_sandbox_memory_policy(
+        mut self,
+        policy: memory_policy_cache::SandboxMemoryPolicyCache,
+    ) -> Self {
+        self.sandbox_memory_policy = policy;
+        self
+    }
+
+    #[cfg(test)]
     fn with_pool_sandbox_lister(mut self, lister: PoolSandboxLister) -> Self {
         self.pool_sandbox_lister = lister;
         self
@@ -1638,15 +1867,26 @@ impl TemplateManagerService {
 
     #[cfg(test)]
     pub(crate) fn new_with_template_root(
-        conn: rusqlite::Connection,
+        conn: crate::db::Connection,
         root: impl Into<PathBuf>,
-    ) -> Result<Self, rusqlite::Error> {
+    ) -> Result<Self, crate::db::Error> {
         // These protocol/cache fixtures use the host's temporary filesystem;
         // explicit NoCoW materialization has its own disposable btrfs coverage.
         let mut service = Self::new(conn)?
             .with_rootfs_backing_policy(crate::rootfs_backing::RootfsBackingPolicy::Inherit);
         service.artifact_store = TemplateArtifactStore::new(root);
+        // No sandbox-manager here: no sandboxes depend on these builds.
+        service.dependent_sandboxes = Arc::new(|| Box::pin(async { Ok(HashSet::new()) }));
         Ok(service)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_dependent_sandboxes(
+        mut self,
+        dependent_sandboxes: crate::eviction::FetchActiveFn,
+    ) -> Self {
+        self.dependent_sandboxes = dependent_sandboxes;
+        self
     }
 
     fn clone_for_snapshot_reconcile(&self) -> Self {
@@ -1709,32 +1949,32 @@ impl TemplateManagerService {
     /// dropped. Cooperative shutdown via `CancellationToken` is a
     /// follow-up.
     pub fn spawn_prefetch_loop(&self) {
-        let pins = crate::pinned_digests::PinnedDigestsStore::new(Arc::clone(&self.db));
+        let pins = crate::pinned_digests::PinnedDigestsStore::new(self.db.clone());
         let puller = self.volume_puller.clone();
         let cfg = crate::prefetch::PrefetchConfig::from_env();
         spawn_observed_background_loop("prefetch", crate::prefetch::run_loop(pins, puller, cfg));
     }
 
     pub fn spawn_node_state_dirty_syncer(&self) {
-        crate::node_state_sync::spawn_dirty_outbox_worker(Arc::clone(&self.db));
+        crate::node_state_sync::spawn_dirty_outbox_worker(self.db.clone());
     }
 
     /// Spawn the LRU eviction loop. Budgeted by
     /// `SPACE_TEMPLATE_CACHE_BUDGET_BYTES` (default 100 GiB): when it is
-    /// explicitly zero, [`crate::eviction::run_loop`] logs and returns
-    /// immediately, so calling this unconditionally is safe.
+    /// explicitly zero, `crate::eviction::run_loop` evicts nothing and
+    /// only checks build dirs without a row on each tick.
     ///
     /// The loop owns:
-    /// - The shared `Arc<Mutex<Connection>>` (same instance as the
+    /// - The `SharedConnection` (same instance as the
     ///   prefetcher and the volume puller).
-    /// - A clone of [`TemplateArtifactStore`] for disk deletes.
+    /// - A clone of `TemplateArtifactStore` for disk deletes.
     /// - A closure that lazily connects to sbx-mgr per tick. A
     ///   failed `List` short-circuits the tick — without an active
     ///   set we cannot safely evict; grace-period age is the backstop
     ///   for any digest the snapshot might have missed.
     pub fn spawn_eviction_loop(&self, shutdown: CancellationToken) {
         let cfg = crate::eviction::GcConfig::from_env();
-        let db = Arc::clone(&self.db);
+        let db = self.db.clone();
         let artifact_store = self.artifact_store.clone();
 
         let fetch_active: crate::eviction::FetchActiveFn =
@@ -1744,12 +1984,36 @@ impl TemplateManagerService {
             Arc::new(|| Box::pin(fetch_warm_pool_protected_keys()));
 
         let disk_size_for: crate::eviction::DiskSizeFn = Arc::new(
-            move |name: &str, content_hash: &str, fallback: u64, snapshot_dims: &[(u32, u32)]| {
-                build_disk_usage_with_snapshots(name, content_hash, fallback, snapshot_dims)
+            move |name: &str,
+                  content_hash: &str,
+                  partition: TemplateCachePartition,
+                  fallback: u64,
+                  snapshot_dims: &[(u32, u32)]| {
+                build_disk_usage_with_snapshots(
+                    name,
+                    content_hash,
+                    partition,
+                    fallback,
+                    snapshot_dims,
+                )
             },
         );
 
         let delete_disk_for = gc_delete_disk_fn(artifact_store.clone());
+        let reconcile_rowless: crate::eviction::ReconcileRowlessFn = {
+            let service = self.clone();
+            Arc::new(move || {
+                let service = service.clone();
+                Box::pin(async move {
+                    service
+                        .reconcile_rowless_build_dirs(
+                            ROWLESS_BUILD_DIRS_PER_GC_TICK,
+                            ROWLESS_BUILD_DIR_CHECK_WAIT,
+                        )
+                        .await;
+                })
+            })
+        };
 
         // Stuck-deleting reaper probe: queried by `gc_tick`'s
         // start-of-tick recovery pass for any row left in
@@ -1772,6 +2036,8 @@ impl TemplateManagerService {
                     disk_size_for,
                     delete_disk_for,
                     reaper_probe,
+                    reconcile_rowless,
+                    claim_digest: gc_claim_digest_fn(self.volume_puller.clone()),
                 },
                 self.eviction_gate.clone(),
             ),
@@ -1779,7 +2045,7 @@ impl TemplateManagerService {
     }
 
     pub fn spawn_network_policy_notification_syncer(&self) {
-        let db = Arc::clone(&self.db);
+        let db = self.db.clone();
         tokio::spawn(async move {
             let mut delay = std::time::Duration::from_secs(1);
             loop {
@@ -1876,7 +2142,7 @@ impl TemplateManagerService {
         let service = self.clone_for_snapshot_reconcile();
         tokio::spawn(async move {
             let snapshot_policies = {
-                let db = Arc::clone(&service.db);
+                let db = service.db.clone();
                 tokio::task::spawn_blocking(move || {
                     let Ok(conn) = db.lock() else {
                         tracing::warn!(
@@ -1923,6 +2189,7 @@ impl TemplateManagerService {
         template_id: String,
         content_hash: String,
         digest_dir: String,
+        partition: TemplateCachePartition,
         trigger: &'static str,
     ) {
         let service = self.clone();
@@ -1951,11 +2218,22 @@ impl TemplateManagerService {
 
         tokio::spawn(async move {
             let _inflight_guard = RootfsZstdGenerationInflightGuard { digest_path };
+            // The compressor rewrites the build's manifest and row, so it
+            // owns the digest while it runs. It waits for the registration
+            // or import that spawned it to let go, then queues for the
+            // node's one compression slot still holding it. A delete that
+            // runs first and finishes leaves it no rootfs, and it fails
+            // without writing.
+            let _claim = service
+                .volume_puller
+                .claim_digest(&template_id, &content_hash)
+                .await;
             if let Err(error) = service
                 .ensure_template_compressed_rootfs_metadata(
                     &template_id,
                     &content_hash,
                     &digest_dir,
+                    partition,
                     trigger,
                 )
                 .await
@@ -1976,13 +2254,14 @@ impl TemplateManagerService {
         template_id: &str,
         content_hash: &str,
         digest_dir: &str,
+        partition: TemplateCachePartition,
         trigger: &'static str,
     ) -> Result<(), Status> {
         let digest_path = Path::new(digest_dir);
         let manifest_path = digest_path.join("manifest.json");
         let compressed_rootfs_path = digest_path.join(TEMPLATE_ROOTFS_ZSTD_FILE);
         let manifest_json = std::fs::read_to_string(&manifest_path).unwrap_or_default();
-        let manifest: pplx_space_common_core::types::TemplateManifest =
+        let manifest: pplx_space_template_manifest::TemplateManifest =
             serde_json::from_str(&manifest_json).unwrap_or_default();
 
         let generated_stats = if !compressed_rootfs_path.exists() {
@@ -2029,7 +2308,7 @@ impl TemplateManagerService {
         };
         let metadata_json =
             std::fs::read_to_string(digest_path.join("metadata.json")).unwrap_or_default();
-        let metadata: pplx_space_common_core::types::TemplateMetadata =
+        let metadata: pplx_space_template_manifest::TemplateMetadata =
             serde_json::from_str(&metadata_json).unwrap_or_default();
         let manifest = normalize_template_manifest(
             manifest,
@@ -2049,6 +2328,7 @@ impl TemplateManagerService {
             template_id,
             content_hash,
             digest_dir,
+            partition,
             RootfsHashVerification::AlreadyVerified,
         )
         .await
@@ -2064,11 +2344,17 @@ impl TemplateManagerService {
             .authorize_request(request, operation, allowed)
     }
 
+    /// Files the build in `digest_dir` under `partition`, the partition the
+    /// caller resolved that dir from. The row keeps the dir's partition, not
+    /// the one its binding names, so refreshing a legacy-layout build that
+    /// startup recovery adopted keeps its legacy row instead of adding a
+    /// rowless twin in its environment's partition.
     async fn upsert_build_from_digest_dir(
         &self,
         template_id: &str,
         content_hash: &str,
         digest_dir: &str,
+        partition: TemplateCachePartition,
         rootfs_hash_verification: RootfsHashVerification,
     ) -> Result<(), Status> {
         let manifest_path = Path::new(digest_dir).join("manifest.json");
@@ -2079,17 +2365,25 @@ impl TemplateManagerService {
             Status::internal(format!("read manifest {}: {e}", manifest_path.display()))
         })?;
         let metadata_json = std::fs::read_to_string(&metadata_path).unwrap_or_default();
-        let manifest: pplx_space_common_core::types::TemplateManifest =
+        let manifest: pplx_space_template_manifest::TemplateManifest =
             serde_json::from_str(&manifest_json).unwrap_or_default();
-        let metadata: pplx_space_common_core::types::TemplateMetadata =
+        let metadata: pplx_space_template_manifest::TemplateMetadata =
             serde_json::from_str(&metadata_json).unwrap_or_default();
         let build_date = manifest.build_date.clone();
-        let runtime = if manifest.runtime.is_empty() {
-            RUNTIME_FIRECRACKER_ALIAS.to_string()
-        } else {
-            manifest.runtime.clone()
-        };
+        let BuildRowManifest {
+            json: manifest_json,
+            runtime,
+        } = build_row_manifest(&manifest, manifest_json, &metadata);
         let arch = template_arch(&metadata, &manifest);
+        // A partitioned dir holds only its own environment's builds. The
+        // legacy partition also holds adopted builds bound elsewhere.
+        if partition != TemplateCachePartition::Legacy
+            && partition != manifest_cache_partition(&manifest, &metadata)?
+        {
+            return Err(Status::failed_precondition(format!(
+                "template build {template_id}@{content_hash} in cache partition {partition} is bound to another environment"
+            )));
+        }
         crate::rootfs_cache::verify_rootfs_from_metadata(digest_dir).map_err(|error| {
             Status::failed_precondition(format!(
                 "template rootfs is unavailable for {template_id}@{content_hash}: {error}"
@@ -2119,7 +2413,7 @@ impl TemplateManagerService {
                 })?,
         };
 
-        let db = Arc::clone(&self.db);
+        let db = self.db.clone();
         let n = template_id.to_string();
         let h = content_hash.to_string();
         tokio::task::spawn_blocking(move || -> Result<(), Status> {
@@ -2129,6 +2423,7 @@ impl TemplateManagerService {
                 &crate::db::BuildUpsert {
                     name: &n,
                     content_hash: &h,
+                    cache_partition: partition,
                     build_date: &build_date,
                     manifest_json: &manifest_json,
                     runtime: &runtime,
@@ -2289,6 +2584,7 @@ impl TemplateManagerService {
         template_id: &str,
         content_hash: &str,
         digest_dir: &str,
+        partition: TemplateCachePartition,
         prepared: Option<ImportStagingGuard>,
     ) -> Result<(), Status> {
         let Some(mut staging_guard) = prepared else {
@@ -2297,6 +2593,7 @@ impl TemplateManagerService {
                     template_id,
                     content_hash,
                     digest_dir,
+                    partition,
                     RootfsHashVerification::AlreadyVerified,
                 )
                 .await;
@@ -2309,6 +2606,7 @@ impl TemplateManagerService {
                 template_id,
                 content_hash,
                 digest_dir,
+                partition,
                 RootfsHashVerification::AlreadyVerified,
             )
             .await
@@ -2342,6 +2640,7 @@ impl TemplateManagerService {
         template_id: &str,
         content_hash: &str,
         digest_dir: &str,
+        partition: TemplateCachePartition,
         metadata_json: Option<&[u8]>,
     ) -> Result<(), Status> {
         let digest_path = Path::new(digest_dir);
@@ -2379,16 +2678,16 @@ impl TemplateManagerService {
             validate_retained_environment_binding(&manifest, &incoming)?;
             let metadata_path = digest_path.join("metadata.json");
             if !template_file_replacement_is_unchanged(&metadata_path, Some(bytes))? {
-                std::fs::write(&metadata_path, bytes).map_err(|error| {
-                    Status::internal(format!("write {}: {error}", metadata_path.display()))
-                })?;
+                // Atomic, so a crash mid-write never leaves a partly
+                // written file for the next startup's recovery to read.
+                write_template_manifest_atomic(&metadata_path, bytes)?;
                 normalize_template_cache_tree(digest_path)?;
             }
         }
 
         let manifest_json =
             std::fs::read_to_string(digest_path.join("manifest.json")).unwrap_or_default();
-        let manifest: pplx_space_common_core::types::TemplateManifest =
+        let manifest: pplx_space_template_manifest::TemplateManifest =
             serde_json::from_str(&manifest_json).unwrap_or_default();
         let compressed_rootfs_needs_refresh = !digest_path.join(TEMPLATE_ROOTFS_ZSTD_FILE).exists()
             || !manifest_has_compressed_rootfs_entry(&manifest);
@@ -2397,6 +2696,7 @@ impl TemplateManagerService {
             template_id,
             content_hash,
             digest_dir,
+            partition,
             RootfsHashVerification::AlreadyVerified,
         )
         .await?;
@@ -2406,6 +2706,7 @@ impl TemplateManagerService {
                 template_id.to_string(),
                 content_hash.to_string(),
                 digest_dir.to_string(),
+                partition,
                 "register_existing",
             );
         }
@@ -2427,7 +2728,7 @@ async fn expand_template_rootfs(
     .await
     {
         Ok(Ok(Some((path, size_bytes)))) => {
-            pplx_space_metrics::template::rootfs_expansion(template_id, trigger, size_bytes);
+            crate::metrics::rootfs_expansion(template_id, trigger, size_bytes);
             tracing::info!(
                 template = %template_id,
                 content_hash,
@@ -2439,11 +2740,7 @@ async fn expand_template_rootfs(
         }
         Ok(Ok(None)) => Ok(()),
         Ok(Err(error)) => {
-            pplx_space_metrics::template::rootfs_expansion_error(
-                template_id,
-                trigger,
-                error.reason(),
-            );
+            crate::metrics::rootfs_expansion_error(template_id, trigger, error.reason());
             tracing::warn!(
                 template = %template_id,
                 content_hash,
@@ -2455,7 +2752,7 @@ async fn expand_template_rootfs(
             )))
         }
         Err(error) => {
-            pplx_space_metrics::template::rootfs_expansion_error(template_id, trigger, "task_join");
+            crate::metrics::rootfs_expansion_error(template_id, trigger, "task_join");
             tracing::warn!(
                 template = %template_id,
                 content_hash,
@@ -2472,6 +2769,7 @@ async fn expand_template_rootfs(
 mod adapter;
 mod import_helpers;
 mod lookup;
+mod memory_policy_cache;
 mod pools;
 mod snapshots;
 mod startup_recovery;
@@ -2481,6 +2779,7 @@ mod templates;
 mod tests;
 mod transfer;
 
+pub(crate) use import_helpers::template_arch;
 use import_helpers::*;
 use support::*;
 
@@ -2488,8 +2787,8 @@ use support::*;
 pub(crate) fn validate_guest_documents(
     metadata_bytes: &[u8],
     manifest_bytes: &[u8],
-) -> Result<pplx_space_common_core::types::TemplateMetadata, Status> {
-    let metadata: pplx_space_common_core::types::TemplateMetadata = if metadata_bytes.is_empty() {
+) -> Result<pplx_space_template_manifest::TemplateMetadata, Status> {
+    let metadata: pplx_space_template_manifest::TemplateMetadata = if metadata_bytes.is_empty() {
         Default::default()
     } else {
         serde_json::from_slice(metadata_bytes).map_err(|error| {
@@ -2507,7 +2806,7 @@ pub(crate) fn validate_guest_documents(
         .map_err(|error| Status::failed_precondition(error.to_string()))?;
     }
     if !manifest_bytes.is_empty() {
-        let manifest: pplx_space_common_core::types::TemplateManifest =
+        let manifest: pplx_space_template_manifest::TemplateManifest =
             serde_json::from_slice(manifest_bytes).map_err(|error| {
                 Status::invalid_argument(format!("invalid template manifest: {error}"))
             })?;
@@ -2529,21 +2828,18 @@ impl TemplateManagerService {
         &self,
         template: &str,
     ) -> Result<Option<pplx_space_execution_catalog::guest::GuestProfile>, Status> {
-        let db = Arc::clone(&self.db);
+        let db = self.db.clone();
         let template = template.to_owned();
         tokio::task::spawn_blocking(move || {
             let conn = db
                 .lock()
                 .map_err(|_| Status::internal("template DB mutex poisoned"))?;
-            let (_, hash) = match Self::resolve_template(&conn, &template, "", "latest") {
-                Ok(value) => value,
+            let build = match Self::resolve_template_build(&conn, &template, "", None) {
+                Ok(build) => build,
                 Err(error) if error.code() == tonic::Code::NotFound => return Ok(None),
                 Err(error) => return Err(error),
             };
-            let build = crate::db::get_build(&conn, &template, &hash)
-                .map_err(|error| Status::internal(error.to_string()))?
-                .ok_or_else(|| Status::not_found("template build disappeared"))?;
-            let manifest: pplx_space_common_core::types::TemplateManifest =
+            let manifest: pplx_space_template_manifest::TemplateManifest =
                 serde_json::from_str(&build.manifest_json).map_err(|error| {
                     Status::failed_precondition(format!("invalid template manifest: {error}"))
                 })?;
@@ -2555,10 +2851,10 @@ impl TemplateManagerService {
             // exact execution qualification still occurs at launch/restore.
             let runtime = build
                 .runtime
-                .parse::<pplx_space_common_core::types::RuntimeKind>()
+                .parse::<pplx_space_execution_spec::RuntimeKind>()
                 .map_err(|error| Status::failed_precondition(error.to_string()))?;
             if manifest.guest_image.unwrap_or_default().legacy_transport()
-                && runtime == pplx_space_common_core::types::RuntimeKind::Firecracker
+                && runtime == pplx_space_execution_spec::RuntimeKind::Firecracker
             {
                 return Ok(None);
             }

@@ -5,10 +5,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use pplx_space_common_svc::{
+use pplx_space_dependency_drain::{
     DependencyDrainError, DependencyDrainParticipant, DependencyWorkLease,
-    SERVICE_MUTEX_POLL_INTERVAL,
 };
+use pplx_space_service_mutex::SERVICE_MUTEX_POLL_INTERVAL;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use tonic::Status;
@@ -181,7 +181,7 @@ pub(super) fn linked_trace_span(
         origin_trace_id = tracing::field::Empty,
         origin_sampled = tracing::field::Empty,
     );
-    pplx_space_common_svc::record_sandbox_id(&span, sandbox_id);
+    pplx_space_sandbox_grpc::record_sandbox_id(&span, sandbox_id);
     if let Some(request_id) = pplx_space_observability::current_request_id() {
         span.record("request_id", request_id.as_str());
     }
@@ -266,8 +266,8 @@ impl SandboxManagerService {
 
     /// Enables the cross-process dependency replacement protocol before the
     /// production socket begins serving. The active process holds the
-    /// capability for its lifetime; state writers share the work gate while
-    /// any transition is active.
+    /// capability for its lifetime; every state writer but `DrainNode`'s
+    /// seal-row write shares the work gate while any of them is active.
     pub fn enable_dependency_restart_drain(
         &self,
         capability_path: impl AsRef<Path>,
@@ -433,22 +433,8 @@ impl SandboxManagerService {
     /// closed admission meanwhile. The lease survives caller cancellation and
     /// is released only when the tracked mutation actually finishes.
     ///
-    /// For work the request awaits: the child runs in the caller's span.
-    /// Work that outlives the request uses [`Self::spawn_detached_state_writer`].
-    pub(super) fn spawn_state_writer<T: Send + 'static>(
-        &self,
-        method: &'static str,
-        future: impl Future<Output = T> + Send + 'static,
-    ) -> Result<tokio::task::JoinHandle<T>, Status> {
-        let writer = self.state_writer_lease(method)?;
-        Ok(self
-            .task_tracker
-            .spawn(with_state_writer(writer, future).in_current_span()))
-    }
-
-    /// [`Self::spawn_state_writer`] for work that outlives the request, which
-    /// runs in its own trace linked to the request's (see
-    /// [`detached_trace_span`]).
+    /// The child outlives the request and runs in its own trace, linked to the
+    /// request's (see [`detached_trace_span`]).
     pub(super) fn spawn_detached_state_writer<T: Send + 'static>(
         &self,
         method: &'static str,
@@ -538,6 +524,12 @@ fn try_acquire_state_writer(
         return Ok(None);
     }
     let independently_bounded_cleanup = matches!(method, "AsyncCleanup" | "CleanupAdmission");
+    // `DrainNode`'s lease covers one write of the seal row in this process's
+    // database, one call at a time, and nothing the dependency drain
+    // replaces, so neither the cap nor that drain's gate applies to it. A
+    // restart handoff still refuses it, and waits for it: it counts in
+    // `active`.
+    let seal_row_write = method == "DrainNode";
     let teardown = matches!(
         method,
         "/space.sandbox.manager.v1.SandboxManager/Delete"
@@ -560,15 +552,23 @@ fn try_acquire_state_writer(
             .active_by_method
             .get("CleanupAdmission")
             .copied()
+            .unwrap_or(0)
+        - state_writers
+            .active_by_method
+            .get("DrainNode")
+            .copied()
             .unwrap_or(0);
-    if !independently_bounded_cleanup && foreground >= capacity {
+    if !independently_bounded_cleanup && !seal_row_write && foreground >= capacity {
         return Err(StateWriterAdmissionError::CapacityExhausted);
     }
-    if let Some(dependency_drain) = &state_writers.dependency_drain {
+    if !seal_row_write && let Some(dependency_drain) = &state_writers.dependency_drain {
         let Some(admission) = dependency_drain.try_acquire_admission()? else {
             return Ok(None);
         };
-        if state_writers.active == 0 {
+        // The first writer to cross the admission gate takes the work gate,
+        // which the writers it admits share until none of them is left; a
+        // `DrainNode` seal-row write holds neither.
+        if state_writers.dependency_work.is_none() {
             let Some(work) = dependency_drain.try_acquire_work(&admission)? else {
                 return Ok(None);
             };
@@ -611,7 +611,16 @@ fn release_state_writer(drain_state: &DrainState, method: &'static str) {
     if *active_for_method == 0 {
         state_writers.active_by_method.remove(method);
     }
-    if remaining == 0 {
+    // The work gate goes once no writer the dependency drain admitted is
+    // left: a `DrainNode` seal-row write still counts for a restart handoff,
+    // but holds no gate.
+    let gated = remaining
+        - state_writers
+            .active_by_method
+            .get("DrainNode")
+            .copied()
+            .unwrap_or(0);
+    if gated == 0 {
         state_writers.dependency_work = None;
     }
     drop(state_writers);

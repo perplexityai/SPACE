@@ -32,13 +32,13 @@ use std::pin::Pin;
 use std::str::FromStr;
 use std::task::{Context, Poll};
 
-use pplx_space_common_svc::UdsPeerAccount;
-use pplx_space_common_svc::core::host::linux::identities::{user_names, users};
+use pplx_space_host_layout::{identities::user_names, identities::users};
+use pplx_space_uds_peer_auth::UdsPeerAccount;
 use tonic::{Request, Status};
 use tower::{Layer, Service};
 
-use pplx_space_common_svc::core::types::{K8sNodeName, K8sNodeUid, PodName, PodUid};
-use pplx_space_common_svc::{
+use pplx_space_k8s_ids::{K8sNodeName, K8sNodeUid, PodName, PodUid};
+use pplx_space_uds_peer_auth::{
     PeerIdentity, UdsPeerAuthorizer, UdsPeerPrincipal, peer_identity_from_tonic_request,
 };
 
@@ -315,6 +315,11 @@ impl CallerResolver {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn uds_authorizer(&self) -> &UdsPeerAuthorizer {
+        &self.uds.authorizer
+    }
+
     /// Classify the request's transport into a fully-resolved caller. A
     /// request with neither UDS peer credentials nor an injected TCP identity
     /// is `Unauthenticated` — the auth layer must run before the handler on
@@ -488,7 +493,10 @@ pub(crate) struct CredentialUdsService<S> {
 fn volume_peer_authorizer() -> UdsPeerAuthorizer {
     UdsPeerAuthorizer::new(
         "space-credential-manager",
-        [UdsPeerAccount::with_linux_user(users::SPACE_VOLMGR)],
+        [UdsPeerAccount::with_fallback_uid(
+            users::SPACE_VOLMGR.name,
+            users::SPACE_VOLMGR.uid,
+        )],
     )
 }
 

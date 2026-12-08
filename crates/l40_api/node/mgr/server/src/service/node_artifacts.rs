@@ -9,16 +9,16 @@
 //! names an artifact by what it is, never by a path. A catalog that cannot
 //! be loaded safely refuses the request, not node-manager's startup.
 
-use pplx_space_common_core::types::{
-    Arch, ArtifactVersion, ComponentIdentity, RuntimeIdentity, RuntimeVersion,
-};
-use pplx_space_common_svc::UdsPeerPrincipal;
-use pplx_space_common_svc::core::host::linux::identities::user_names;
+use pplx_space_cpu_arch::Arch;
+use pplx_space_execution_spec::{ArtifactVersion, RuntimeVersion};
+use pplx_space_execution_spec::{ComponentIdentity, RuntimeIdentity};
+use pplx_space_host_layout::identities::user_names;
 use pplx_space_node_runtime_core::artifact_store::{
     ArtifactStore, Publication, PublishError, PublishOutcome, RemoveError, RemoveOutcome,
     StagedName,
 };
 use pplx_space_node_runtime_core::catalog::{InitialEnvironment, RuntimeCatalog};
+use pplx_space_uds_peer_auth::UdsPeerPrincipal;
 use tonic::{Request, Response, Status};
 
 use crate::proto::{
@@ -39,7 +39,7 @@ impl NodeManagerService {
     #[cfg(test)]
     pub(super) fn allowed_definition(
         &self,
-        reference: Option<pplx_space_common_core::types::EnvironmentReference>,
+        reference: Option<pplx_space_execution_spec::EnvironmentReference>,
         mode: ExecutionSelectionMode,
     ) -> Result<pplx_space_execution_common::environment::EnvironmentDefinition, Status> {
         self.allowed_definition_in(PolicyScope::Effective, reference, mode)
@@ -48,7 +48,7 @@ impl NodeManagerService {
     pub(super) fn allowed_definition_in(
         &self,
         scope: PolicyScope,
-        reference: Option<pplx_space_common_core::types::EnvironmentReference>,
+        reference: Option<pplx_space_execution_spec::EnvironmentReference>,
         mode: ExecutionSelectionMode,
     ) -> Result<pplx_space_execution_common::environment::EnvironmentDefinition, Status> {
         select_definition(&self.execution_policy_in(scope), reference, mode)
@@ -66,7 +66,7 @@ impl NodeManagerService {
 
     pub(super) async fn require_verified_environment_layout(
         &self,
-        runtime: pplx_space_common_core::types::RuntimeKind,
+        runtime: pplx_space_execution_spec::RuntimeKind,
     ) -> Result<(), Status> {
         if !cfg!(target_os = "linux") {
             return Err(Status::failed_precondition(
@@ -100,7 +100,7 @@ impl NodeManagerService {
             ));
         }
         if let Some(compatible) = request.compatible {
-            if request.reference.is_some() {
+            if request.reference.is_some() || request.boot_component.is_some() {
                 return Err(Status::invalid_argument(
                     "exact and compatible environment selection are mutually exclusive",
                 ));
@@ -114,11 +114,19 @@ impl NodeManagerService {
             .reference
             .map(|reference| reference.parse())
             .transpose()
-            .map_err(|error: pplx_space_common_core::types::DigestParseError| {
+            .map_err(|error: pplx_space_content_digest::DigestParseError| {
                 Status::invalid_argument(error.to_string())
             })?;
+        use pplx_space_execution_spec::ArtifactComponentMetadata;
+        let bc = request
+            .boot_component
+            .as_ref()
+            .map(ArtifactComponentMetadata::try_from);
+        let boot_component = bc
+            .transpose()
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
         let (definition, execution) = self
-            .resolve_new_cold_boot(&self.execution_policy(), reference)
+            .resolve_new_cold_boot(&self.execution_policy(), reference, boot_component.as_ref())
             .await?;
         // Re-read after discovery, so a policy applied meanwhile still gates
         // the binding callers persist.
@@ -140,18 +148,26 @@ impl NodeManagerService {
     pub(super) async fn resolve_new_cold_boot(
         &self,
         policy: &pplx_space_node_runtime_core::selection::ExecutionPolicy,
-        reference: Option<pplx_space_common_core::types::EnvironmentReference>,
+        reference: Option<pplx_space_execution_spec::EnvironmentReference>,
+        boot_component: Option<&pplx_space_execution_spec::ArtifactComponentMetadata>,
     ) -> Result<
         (
             pplx_space_execution_common::environment::EnvironmentDefinition,
-            pplx_space_common_core::types::ExecutionMetadata,
+            pplx_space_execution_spec::ExecutionMetadata,
         ),
         Status,
     > {
         let definition = select_definition(policy, reference, ExecutionSelectionMode::NewColdBoot)?;
-        let requested = definition
-            .execution_requirements()
-            .map_err(|error| Status::failed_precondition(error.to_string()))?;
+        let fp = Status::failed_precondition;
+        let requested = match boot_component {
+            Some(c) => {
+                let r = definition.execution_requirements_with_boot_component(c);
+                r.map_err(|e| fp(describe(&e)))?
+            }
+            None => definition
+                .execution_requirements()
+                .map_err(|e| fp(e.to_string()))?,
+        };
         self.require_verified_environment_layout(requested.runtime().kind)
             .await?;
         let inventory = self.runtime_inventory().await?;
@@ -161,7 +177,16 @@ impl NodeManagerService {
                 requested.runtime().kind,
                 ExecutionSelectionMode::NewColdBoot,
             )
-            .map_err(super::RuntimeInventoryError::into_status)?;
+            .map_err(|error| {
+                use pplx_space_node_mgr_client::environment_selection::CUSTOM_KERNEL_ELIGIBLE_METADATA as ELIG;
+                let elig = boot_component.is_none()
+                    && self.execution_policy().allows(definition.reference())
+                    && inventory.has_pinned_guest_kernel_runtime(&requested);
+                let mut s = super::RuntimeInventoryError::into_status(error);
+                let v = tonic::metadata::MetadataValue::from_static("1");
+                elig.then(|| s.metadata_mut().insert(ELIG, v));
+                s
+            })?;
         let execution = definition
             .bind_execution(resolved.execution)
             .map_err(|error| Status::failed_precondition(describe(&error)))?;
@@ -173,8 +198,8 @@ impl NodeManagerService {
 
     pub(super) async fn resolve_bound_execution(
         &self,
-        requested: Option<&pplx_space_common_core::types::ExecutionMetadata>,
-        runtime: pplx_space_common_core::types::RuntimeKind,
+        requested: Option<&pplx_space_execution_spec::ExecutionMetadata>,
+        runtime: pplx_space_execution_spec::RuntimeKind,
         mode: ExecutionSelectionMode,
     ) -> Result<ResolvedExecutionEnvironment, Status> {
         self.resolve_bound_execution_in(PolicyScope::Effective, requested, runtime, mode)
@@ -184,8 +209,8 @@ impl NodeManagerService {
     pub(super) async fn resolve_bound_execution_in(
         &self,
         scope: PolicyScope,
-        requested: Option<&pplx_space_common_core::types::ExecutionMetadata>,
-        runtime: pplx_space_common_core::types::RuntimeKind,
+        requested: Option<&pplx_space_execution_spec::ExecutionMetadata>,
+        runtime: pplx_space_execution_spec::RuntimeKind,
         mode: ExecutionSelectionMode,
     ) -> Result<ResolvedExecutionEnvironment, Status> {
         let policy = self.execution_policy_in(scope);
@@ -263,7 +288,7 @@ pub(super) enum PolicyScope {
 
 fn select_definition(
     policy: &pplx_space_node_runtime_core::selection::ExecutionPolicy,
-    reference: Option<pplx_space_common_core::types::EnvironmentReference>,
+    reference: Option<pplx_space_execution_spec::EnvironmentReference>,
     mode: ExecutionSelectionMode,
 ) -> Result<pplx_space_execution_common::environment::EnvironmentDefinition, Status> {
     if policy.cluster_policy_unreadable() {
@@ -306,8 +331,8 @@ const MAX_ARTIFACT_FILE_BYTES: u64 = 512 * 1024 * 1024;
 /// An artifact a request names.
 #[derive(Clone, Debug)]
 enum Artifact {
-    Release(RuntimeIdentity, pplx_space_common_core::types::Digest),
-    Kernel(ArtifactVersion, pplx_space_common_core::types::Digest),
+    Release(RuntimeIdentity, pplx_space_content_digest::Digest),
+    Kernel(ArtifactVersion, pplx_space_content_digest::Digest),
     Boot(ComponentIdentity),
 }
 
@@ -365,7 +390,7 @@ impl Artifact {
                 let named =
                     pplx_space_execution_common::proto::RuntimeKind::try_from(release.runtime_kind)
                         .map_err(|_| Status::invalid_argument("unknown runtime kind"))?;
-                let kind = pplx_space_common_core::types::RuntimeKind::try_from(named)
+                let kind = pplx_space_execution_spec::RuntimeKind::try_from(named)
                     .map_err(|error| Status::invalid_argument(error.to_string()))?;
                 let version = RuntimeVersion::parse(&release.version)
                     .map_err(|error| Status::invalid_argument(error.to_string()))?;
@@ -396,9 +421,9 @@ impl Artifact {
                     .digest
                     .parse()
                     .map_err(|_| Status::invalid_argument("invalid component digest"))?;
-                let kind = pplx_space_common_core::types::ArtifactComponentKind::try_from(named)
+                let kind = pplx_space_execution_spec::ArtifactComponentKind::try_from(named)
                     .map_err(|error| Status::invalid_argument(error.to_string()))?;
-                if kind == pplx_space_common_core::types::ArtifactComponentKind::Kernel {
+                if kind == pplx_space_execution_spec::ArtifactComponentKind::Kernel {
                     Ok(Self::Kernel(version, digest))
                 } else {
                     Ok(Self::Boot(ComponentIdentity {
@@ -422,7 +447,7 @@ pub(super) fn execution_inventory(
 ) -> Result<super::RuntimeInventory, Status> {
     let store = artifact_store(
         &paths.store,
-        pplx_space_common_core::types::RuntimeKind::Firecracker,
+        pplx_space_execution_spec::RuntimeKind::Firecracker,
     )?;
     if execution_roots_overlap(paths, store.releases_root())
         .map_err(|error| Status::failed_precondition(describe(&error)))?
@@ -433,7 +458,7 @@ pub(super) fn execution_inventory(
         return super::RuntimeInventory::discover(
             [
                 pplx_space_node_runtime_core::runtime_inventory::RuntimeInstallationRoot::new(
-                    pplx_space_common_core::types::RuntimeKind::Firecracker,
+                    pplx_space_execution_spec::RuntimeKind::Firecracker,
                     &paths.vendor,
                 ),
             ],
@@ -588,9 +613,8 @@ fn execution_roots_overlap(
             Err(error) => Err(error),
         }
     }
-    let vendor_kernels = std::path::Path::new(
-        pplx_space_common_core::host::linux::paths::FIRECRACKER_KERNEL_VENDOR_DIR,
-    );
+    let vendor_kernels =
+        std::path::Path::new(pplx_space_host_layout::paths::FIRECRACKER_KERNEL_VENDOR_DIR);
     for managed in [
         root,
         paths.store.kernels.as_path(),
@@ -612,18 +636,18 @@ fn execution_roots_overlap(
     Ok(false)
 }
 
-fn artifact_runtime(artifact: &Artifact) -> pplx_space_common_core::types::RuntimeKind {
+fn artifact_runtime(artifact: &Artifact) -> pplx_space_execution_spec::RuntimeKind {
     match artifact {
         Artifact::Release(release, _) => release.kind,
         Artifact::Kernel(..) | Artifact::Boot(..) => {
-            pplx_space_common_core::types::RuntimeKind::Firecracker
+            pplx_space_execution_spec::RuntimeKind::Firecracker
         }
     }
 }
 
 fn artifact_store(
     paths: &crate::config::ArtifactStorePaths,
-    runtime: pplx_space_common_core::types::RuntimeKind,
+    runtime: pplx_space_execution_spec::RuntimeKind,
 ) -> Result<ArtifactStore, Status> {
     let root = paths.releases.get(&runtime).ok_or_else(|| {
         Status::failed_precondition(format!("no managed release store configured for {runtime}"))

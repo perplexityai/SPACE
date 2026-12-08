@@ -19,6 +19,7 @@ use super::network_runtime::{
     NetGatewayRouteVerificationKeyPushOutcome, push_route_security_with_retry_policy,
 };
 use super::restart_admission::wait_for_activation_admission;
+use super::start_support::ActivationAdmissionKind;
 use super::tail_support::*;
 use super::validation::duration_ceil_secs;
 use super::*;
@@ -27,7 +28,7 @@ use super::*;
 /// the row: 200 ms, or less when the wake budget is nearly spent.
 fn transition_poll_interval(
     deadline: Option<tokio::time::Instant>,
-    state: SandboxState,
+    state: SandboxStatus,
 ) -> Result<Duration, Status> {
     Ok(remaining_wake_budget(deadline, state)?
         .map(|remaining| remaining.min(Duration::from_millis(200)))
@@ -204,7 +205,7 @@ impl SandboxManagerService {
         let _guard = wake_lock.lock().await;
 
         let sandbox = self.lookup_sandbox(sandbox_id)?;
-        if sandbox.state != SandboxState::Started {
+        if !sandbox.state.is_unowned(SandboxState::Started) {
             return Ok(false);
         }
         if !sandbox.auto_lifecycle.has_guest_activity_stages() {
@@ -245,7 +246,7 @@ impl SandboxManagerService {
         let _guard = wake_lock.lock().await;
 
         let sandbox = self.lookup_sandbox(sandbox_id)?;
-        if sandbox.state != SandboxState::Started {
+        if !sandbox.state.is_unowned(SandboxState::Started) {
             return Ok(HostControlActiveForOutcome::Denied(HostControlDenied {
                 reason: format!("sandbox is {}", sandbox.state),
             }));
@@ -326,7 +327,7 @@ impl SandboxManagerService {
             Ok(state_writer) => state_writer,
             Err(drain_error) => {
                 let sandbox = self.lookup_sandbox(sandbox_id)?;
-                if sandbox.state != SandboxState::Started {
+                if !sandbox.state.is_unowned(SandboxState::Started) {
                     return Err(match &route_auth {
                         Some(route_auth) => route_auth.refuse_sandbox(&sandbox, drain_error),
                         None => drain_error,
@@ -397,7 +398,7 @@ impl SandboxManagerService {
             return Ok(());
         }
         if start.provisional_activation_attempt {
-            use pplx_space_metrics::sandbox::worker::{
+            use crate::metrics::sandbox::worker::{
                 RouteIdentityAdoptionOutcome, RouteIdentityAdoptionReason, route_identity_adoption,
             };
             route_identity_adoption(
@@ -499,7 +500,7 @@ impl SandboxManagerService {
         // the request later fails. Legacy central publication keeps its lease
         // until route_activation_id is initialized by the post-ack CAS.
         if let Some(operation) = start.operation_activation_attempt_id
-            && adopted.state == start.target_state
+            && adopted.state.is_unowned(start.target_state)
         {
             // Wake(Paused) on Started deliberately remains Started. Preserve
             // that no-op contract without certifying an unmet Paused target.
@@ -631,20 +632,22 @@ impl SandboxManagerService {
             // bind an operation, but surviving identity mismatches still fence.
             if implicit
                 && matches!(
-                    sandbox.state,
-                    SandboxState::Created
-                        | SandboxState::Stopped
-                        | SandboxState::Paused
-                        | SandboxState::Suspended
+                    sandbox.state.unowned(),
+                    Some(
+                        SandboxState::Created
+                            | SandboxState::Stopped
+                            | SandboxState::Paused
+                            | SandboxState::Suspended
+                    )
                 )
                 && !activity.is_some_and(|activity| activity.allows_implicit_wake(wake_policy))
             {
-                let refusal = pplx_space_common_grpc::mark_sandbox_not_running(
+                let refusal = pplx_space_rpc_status_protocol::mark_sandbox_not_running(
                     Status::failed_precondition(format!(
                         "sandbox is {}, not started",
                         sandbox.state
                     )),
-                    sandbox.state.as_str(),
+                    sandbox.state.legacy_label(),
                 );
                 return Err(match route_auth {
                     Some(route_auth) => route_auth.refuse_sandbox(&sandbox, refusal),
@@ -666,7 +669,7 @@ impl SandboxManagerService {
                 )
                 .map_err(map_activation_operation_error)?;
             }
-            match sandbox.state {
+            match sandbox.state.wake_as() {
                 SandboxState::Started => {
                     // Asymmetry note: wake with `target_state = Paused`
                     // against an already-Started sandbox does not pause
@@ -700,9 +703,14 @@ impl SandboxManagerService {
                             .finish_resident_wake(&sandbox.id, &start, activity)
                             .await;
                     }
-                    let artifact_lock = self.auto_lifecycle.artifact_lock(&sandbox.id);
-                    let _guard =
-                        wait_for_activation_admission(&sandbox.id, artifact_lock.lock()).await?;
+                    let _guard = wait_for_activation_admission(
+                        &sandbox.id,
+                        self.write_gate.lock_for_activation(
+                            &sandbox.id,
+                            ActivationAdmissionKind::ResidentResume,
+                        ),
+                    )
+                    .await?;
                     return self
                         .finish_resident_wake_after_resume(
                             &sandbox.id,
@@ -724,23 +732,6 @@ impl SandboxManagerService {
                 SandboxState::Suspended | SandboxState::Stopped
                     if let Some(upgrade) = runtime_upgrade.take() =>
                 {
-                    // The upgrade boots the disk under this node's checkpoint, so
-                    // that checkpoint must be the one the upgrade was decided
-                    // from: the row's pinned local artifact must be the one the
-                    // Wake names. Staging pins the staged checkpoint, so the
-                    // check holds across retries; a stale copy here is refused,
-                    // never booted.
-                    if sandbox.state == SandboxState::Suspended
-                        && (upgrade.checkpoint_local_artifact_id().is_none()
-                            || sandbox.current_local_artifact_id
-                                != upgrade.checkpoint_local_artifact_id())
-                    {
-                        return Err(Status::failed_precondition(format!(
-                            "sandbox {}'s checkpoint on this node isn't the one its runtime \
-                             upgrade was decided from; refusing to boot it",
-                            sandbox.id
-                        )));
-                    }
                     let ready_timeout_secs = wake_ready_timeout_secs(
                         wait_deadline,
                         DEFAULT_BLOCKING_READY_TIMEOUT_SECS,
@@ -756,6 +747,29 @@ impl SandboxManagerService {
                         start.start_request(&sandbox.id, false, Some(ready_timeout_secs))?,
                     ))
                     .await?;
+                    if matches!(
+                        outcome,
+                        super::runtime_upgrade::RuntimeUpgradeOutcome::Replayed
+                    ) {
+                        // A replay moved nothing, and this Wake goes on to
+                        // restore whatever checkpoint the row pins now, which
+                        // must still be the one the upgrade names: a sandbox
+                        // suspended again since holds a newer one. Once the
+                        // upgrade outlived the sandbox's row, an at-rest copy
+                        // off the target was staged since, from before it.
+                        let current = self.lookup_sandbox(&sandbox.id)?;
+                        super::runtime_upgrade::require_decided_checkpoint(
+                            &current,
+                            upgrade.checkpoint_local_artifact_id(),
+                        )?;
+                        if let Some(refused) = self.restaged_runtime_upgrade_replay_refusal(
+                            upgrade.operation_id(),
+                            upgrade.target(),
+                            &current,
+                        )? {
+                            return Err(refused);
+                        }
+                    }
                     if matches!(
                         outcome,
                         super::runtime_upgrade::RuntimeUpgradeOutcome::AlreadyOnTarget
@@ -811,8 +825,10 @@ impl SandboxManagerService {
                             super::activation_support::start_succeeded_notify(),
                             poll_interval,
                             || {
-                                Ok(self.lookup_sandbox(&sandbox.id)?.state
-                                    == SandboxState::Starting)
+                                Ok(self
+                                    .lookup_sandbox(&sandbox.id)?
+                                    .state
+                                    .is_unowned(SandboxState::Starting))
                             },
                         ),
                     )
@@ -824,22 +840,18 @@ impl SandboxManagerService {
                 | SandboxState::Checkpointing
                 | SandboxState::Suspending
                 | SandboxState::Restoring
-                | SandboxState::Stopping
-                | SandboxState::CleanupRequired => {
+                | SandboxState::Stopping => {
                     let sleep_for = transition_poll_interval(wait_deadline, sandbox.state)?;
                     wait_for_activation_admission(&sandbox.id, tokio::time::sleep(sleep_for))
                         .await?;
                 }
-                SandboxState::Deleting
-                | SandboxState::CleanupFailed
-                | SandboxState::Quarantined
-                | SandboxState::Failed => {
-                    return Err(pplx_space_common_grpc::mark_sandbox_not_running(
+                SandboxState::Deleting | SandboxState::Quarantined | SandboxState::Failed => {
+                    return Err(pplx_space_rpc_status_protocol::mark_sandbox_not_running(
                         Status::failed_precondition(format!(
                             "sandbox is {}, cannot wake",
                             sandbox.state
                         )),
-                        sandbox.state.as_str(),
+                        sandbox.state.legacy_label(),
                     ));
                 }
             }
@@ -905,15 +917,19 @@ impl SandboxManagerService {
             )
             .map_err(map_activation_operation_error)?;
         }
-        match sandbox.state {
+        // A failed cleanup was refused above.
+        match sandbox.state.wake_as() {
             SandboxState::Started => {
                 self.finish_resident_wake(&sandbox.id, &start, None).await?;
                 return Ok(transition);
             }
             SandboxState::Paused => {
-                let artifact_lock = self.auto_lifecycle.artifact_lock(&sandbox.id);
-                let _guard =
-                    wait_for_activation_admission(&sandbox.id, artifact_lock.lock()).await?;
+                let _guard = wait_for_activation_admission(
+                    &sandbox.id,
+                    self.write_gate
+                        .lock_for_activation(&sandbox.id, ActivationAdmissionKind::ResidentResume),
+                )
+                .await?;
                 self.finish_resident_wake_after_resume(
                     &sandbox.id,
                     &start,
@@ -951,12 +967,8 @@ impl SandboxManagerService {
             | SandboxState::Checkpointing
             | SandboxState::Suspending
             | SandboxState::Restoring
-            | SandboxState::Stopping
-            | SandboxState::CleanupRequired => {}
-            SandboxState::Deleting
-            | SandboxState::CleanupFailed
-            | SandboxState::Quarantined
-            | SandboxState::Failed => {
+            | SandboxState::Stopping => {}
+            SandboxState::Deleting | SandboxState::Quarantined | SandboxState::Failed => {
                 unreachable!("wake_transition_for_state rejects terminal states")
             }
         }

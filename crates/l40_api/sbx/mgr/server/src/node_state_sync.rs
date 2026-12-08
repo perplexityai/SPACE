@@ -1,11 +1,9 @@
-use pplx_space_common_svc::{
-    core::types::SandboxId,
-    types::{FACET_NETWORK_POLICY, FACET_SANDBOX_INVENTORY},
-};
 use pplx_space_node_api_client::proto::{
     FacetRef, MarkFacetDirtyRequest, NetworkPolicyTargetRef, ReconcileFacet, facet_ref,
     network_policy_target_ref,
 };
+use pplx_space_sandbox_model::SandboxId;
+use pplx_space_state_reconciliation::{FACET_NETWORK_POLICY, FACET_SANDBOX_INVENTORY};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::sync::OnceLock;
@@ -193,7 +191,7 @@ pub(crate) fn start_dirty_outbox_worker(
             match mark_dirty_once(refs.clone()).await {
                 Ok(()) => {
                     for &facet in &facets {
-                        pplx_space_metrics::reconcile::dirty_mark(facet, "ok");
+                        pplx_space_reconcile_metrics::dirty_mark(facet, "ok");
                     }
                     let Ok(db) = connection_or_signal_failure(&db) else {
                         return;
@@ -205,7 +203,7 @@ pub(crate) fn start_dirty_outbox_worker(
                 }
                 Err(error) => {
                     for &facet in &facets {
-                        pplx_space_metrics::reconcile::dirty_mark(facet, "error");
+                        pplx_space_reconcile_metrics::dirty_mark(facet, "error");
                     }
                     delay = next_dirty_mark_delay(delay);
                     tracing::warn!(

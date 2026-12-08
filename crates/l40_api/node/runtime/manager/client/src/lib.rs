@@ -11,9 +11,9 @@ pub mod proto {
     tonic::include_proto!("space.node.runtime.manager.v1");
 }
 
-pub use pplx_space_common_core::host::linux::paths::RUNTIME_MANAGER_SOCKET;
 /// The shared execution vocabulary the listing's runtime and component kinds use.
 pub use pplx_space_execution_common::proto as execution;
+pub use pplx_space_host_layout::paths::RUNTIME_MANAGER_SOCKET;
 pub use pplx_space_unix_socket_path::UnixSocketPath;
 
 const LOCAL_ENDPOINT_URI: &str = "http://[::]:50051";
@@ -40,15 +40,11 @@ pub async fn connect() -> Result<RuntimeManagerGrpcClient, RuntimeManagerConnect
 pub async fn connect_at(
     socket: UnixSocketPath,
 ) -> Result<RuntimeManagerGrpcClient, RuntimeManagerConnectError> {
-    let channel = Endpoint::from_static(LOCAL_ENDPOINT_URI)
-        .connect_with_connector(tower::service_fn(move |_| {
-            let socket = socket.clone();
-            async move {
-                let stream = tokio::net::UnixStream::connect(socket.as_path()).await?;
-                Ok::<_, std::io::Error>(hyper_util::rt::TokioIo::new(stream))
-            }
-        }))
-        .await?;
+    let channel = pplx_space_common_grpc::connect_uds_endpoint(
+        socket.as_path(),
+        Endpoint::from_static(LOCAL_ENDPOINT_URI),
+    )
+    .await?;
     Ok(proto::runtime_manager_client::RuntimeManagerClient::new(
         wrap_grpc_client_channel(channel),
     ))

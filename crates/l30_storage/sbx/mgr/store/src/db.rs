@@ -1,7 +1,7 @@
 //! Sandbox-manager persistence and guarded lifecycle transitions.
 #![cfg_attr(not(test), deny(clippy::expect_used, clippy::unwrap_used))]
 
-use pplx_space_common_core::types::JobId;
+use pplx_space_accounts::JobId;
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
@@ -9,27 +9,31 @@ use std::path::Path;
 use std::str::FromStr;
 use std::time::Duration;
 
-pub use pplx_space_common_core::types::PolicyAuthority;
-use pplx_space_common_core::types::{
-    ArtifactKind, ArtifactOrigin, AutoLifecyclePolicy, AutoLifecycleRuntimeState,
-    ExecutionGeneration, ExecutionMetadata, LocalArtifactId, NodeManagedBy, ORPHANED_SANDBOX_OWNER,
-    ORPHANED_SANDBOX_TEMPLATE, RuntimeKind, SandboxActivationAttemptId, SandboxCleanupEpisodeId,
-    SandboxId, SandboxOwner, SandboxQuarantineHistoryAction, SandboxQuarantineNextAction,
-    SandboxQuarantineReasonCode, SandboxQuarantineSource, SandboxRuntimeLabel,
-    SandboxTransitionReceipt, SandboxTransitionReceiptInvariantError, SandboxTransitionReceiptKind,
-    SandboxTransitionTargetState, SnapshotName,
-};
+use pplx_space_accounts::{ORPHANED_SANDBOX_OWNER, SandboxOwner};
+use pplx_space_auto_lifecycle::{AutoLifecyclePolicy, AutoLifecycleRuntimeState};
 use pplx_space_events::{
     SandboxEventDetails, SandboxEventSource, SandboxEventTrigger, SandboxEventType,
     emit_sandbox_event,
 };
+use pplx_space_execution_spec::RuntimeVersion;
+use pplx_space_execution_spec::{ExecutionMetadata, RuntimeIdentity, RuntimeKind};
 #[cfg(test)]
 use pplx_space_net_common::NetworkPolicyV1;
 use pplx_space_net_common::{NetworkPolicy, proto::NetworkPolicySource};
+use pplx_space_node_model::NodeManagedBy;
+pub use pplx_space_policy_authority::PolicyAuthority;
+use pplx_space_sandbox_model::{
+    ExecutionGeneration, SandboxActivationAttemptId, SandboxCleanupEpisodeId, SandboxId,
+    SandboxQuarantineNextAction, SandboxQuarantineReasonCode, SandboxQuarantineSource,
+    SandboxRuntimeLabel, SandboxTransitionReceipt, SandboxTransitionReceiptInvariantError,
+    SandboxTransitionReceiptKind, SandboxTransitionTargetState,
+};
+use pplx_space_snapshot_model::{ArtifactKind, ArtifactOrigin, LocalArtifactId, SnapshotName};
 use pplx_space_sqlite::SqliteU64;
+use pplx_space_template_model::ORPHANED_SANDBOX_TEMPLATE;
 use rusqlite::types::Type;
 
-use pplx_space_common_core::sql;
+use pplx_space_sql_locator::sql;
 use rusqlite::{OptionalExtension as _, params};
 
 mod handle;
@@ -37,17 +41,21 @@ pub use handle::OptionalExtension;
 use handle::db_private_outside_tests;
 pub use handle::{Connection, ConnectionGuard, Error, Result, SharedConnection, Transaction};
 
+pub mod activation_seal;
 pub mod auto_lifecycle_delete_receipts;
 pub mod cleanup_jobs;
 pub mod cleanup_target_scan;
 pub mod eviction_scan;
 pub mod guest_health_scan;
+pub mod guest_updates;
 pub mod inventory;
 pub mod inventory_read;
+pub mod jobs;
 pub mod local_artifact_leases;
 pub mod migration;
 pub mod quarantine_history;
 pub mod route_activation_claims;
+pub mod runtime_upgrade_retention;
 pub mod snapshot_gc;
 pub mod snapshot_upload_jobs;
 pub mod timestamps;
@@ -55,10 +63,14 @@ pub mod transfer;
 
 use crate::endpoint_proof::SpacedEndpointProof;
 use crate::restore_operation::{RemoteRestoreOperation, RestoreOrigin};
-use crate::state::{SandboxState, StateTransitionError};
-use pplx_space_common_core::types::{PodUid, RouteGeneration, SpaceApiRouteIdentity};
+use crate::state::{
+    CleanupState, SandboxState, SandboxStatus, SandboxStatusEventDetails, StateTransitionError,
+    Teardown,
+};
+use pplx_space_k8s_ids::PodUid;
+use pplx_space_sandbox_model::{RouteGeneration, SpaceApiRouteIdentity};
 
-const DB_PATH: &str = pplx_space_common_core::host::linux::paths::SANDBOX_MANAGER_DB;
+const DB_PATH: &str = pplx_space_host_layout::paths::SANDBOX_MANAGER_DB;
 
 mod quarantine_scan;
 mod sandbox_row;
@@ -114,25 +126,34 @@ pub use teardown_suspend::*;
 // Most of the no-progress vocabulary is durable: its rendered form is persisted
 // into `sandbox_quarantine_state.last_error`. Pre-claim reasons and a detached
 // task failure are metric-only, but share the same bounded classification so one
-// pass does not invent a second reason type. It therefore belongs in common-core
-// rather than in the metrics crate whose tag it also happens to be. Re-exported here so
+// pass does not invent a second reason type. It therefore belongs in pplx-space-sandbox-model
+// rather than in sbx-mgr's `metrics::sandbox::worker`, whose tag it also happens
+// to be. Re-exported here so
 // `crate::db::QuarantineRecoveryNoProgressReason` stays the name callers use.
-pub use pplx_space_common_core::types::QuarantineRecoveryNoProgressReason;
+pub use pplx_space_sandbox_model::QuarantineRecoveryNoProgressReason;
 
 /// Typed reads: one sandbox's whole row, the narrow views that keep working
 /// without one, a State RPC batch, one local artifact, one cleanup job and
 /// the node-wide counts. Each keeps the decoder, missing-row rule and
 /// tolerance of the reader it consolidates.
 pub mod read {
+    mod suspend_attempt;
+    pub use suspend_attempt::*;
+    mod guest_update;
+    pub use guest_update::*;
+    mod activation_seal;
     mod cleanup_job;
     mod counts;
+    mod eviction;
     mod local_artifact;
     mod runtime_upgrade;
     mod sandbox;
     mod sandbox_view;
     mod state_page;
+    pub use activation_seal::*;
     pub use cleanup_job::*;
     pub use counts::*;
+    pub use eviction::*;
     pub use local_artifact::*;
     pub use runtime_upgrade::*;
     pub use sandbox::*;
@@ -146,12 +167,15 @@ pub mod read {
 /// Named scans over many rows. Each keeps its own pinning, filter, cap,
 /// budget and policy for rows that do not decode.
 pub mod scan {
+    mod guest_updates;
+    pub use guest_updates::*;
     mod all_sandboxes;
     mod by_peer;
     mod due_auto_lifecycle;
     mod eviction_candidates;
     mod list_page;
     mod local_artifacts;
+    mod local_only_artifacts;
     mod node_dirty_batch;
     mod pending_backups;
     mod pool_donor;
@@ -159,6 +183,7 @@ pub mod scan {
     mod resolve_selector;
     mod rowless_restore_scopes;
     mod sandbox_pages;
+    mod status_entered;
     mod teardown_owned_suspending;
     mod unbound_executions;
     mod unsettled_runtime_upgrades;
@@ -168,6 +193,7 @@ pub mod scan {
     pub use eviction_candidates::*;
     pub use list_page::*;
     pub use local_artifacts::*;
+    pub use local_only_artifacts::*;
     pub use node_dirty_batch::*;
     pub use pending_backups::*;
     pub use pool_donor::*;
@@ -175,6 +201,7 @@ pub mod scan {
     pub use resolve_selector::*;
     pub use rowless_restore_scopes::*;
     pub use sandbox_pages::*;
+    pub use status_entered::*;
     pub use teardown_owned_suspending::*;
     pub use unbound_executions::*;
     pub use unsettled_runtime_upgrades::*;
@@ -270,20 +297,21 @@ impl CleanupCompletion {
         self.owns_intent(row.state, row.cleanup_completion)
     }
 
-    fn owns_intent(self, state: SandboxState, intent: Option<Self>) -> bool {
-        let persisted_intent = matches!(
-            state,
-            SandboxState::CleanupRequired | SandboxState::CleanupFailed
-        ) && intent == Some(self);
+    /// A cleanup owns a row through its persisted intent; without one, a
+    /// required cleanup is quarantined, and a plain teardown transition owns
+    /// its natural completion.
+    fn owns_intent(self, status: SandboxStatus, intent: Option<Self>) -> bool {
+        let persisted_intent = status.is_cleanup_owned() && intent == Some(self);
         match self {
             Self::MarkCreated => persisted_intent,
-            Self::MarkStopped => state == SandboxState::Stopping || persisted_intent,
-            Self::MarkSuspended => state == SandboxState::Suspending || persisted_intent,
+            Self::MarkStopped => status.is_unowned(SandboxState::Stopping) || persisted_intent,
+            Self::MarkSuspended => status.is_unowned(SandboxState::Suspending) || persisted_intent,
             Self::Quarantine => {
-                persisted_intent || (state == SandboxState::CleanupRequired && intent.is_none())
+                persisted_intent
+                    || (status.cleanup() == Some(CleanupState::Required) && intent.is_none())
             }
             Self::DeleteRow | Self::DeletePoolClone => {
-                state == SandboxState::Deleting || persisted_intent
+                status.is_unowned(SandboxState::Deleting) || persisted_intent
             }
         }
     }
@@ -343,6 +371,13 @@ fn describe_raw_error(error: &rusqlite::Error) -> String {
         ),
         None => error.to_string(),
     }
+}
+
+/// `n` comma-separated positional placeholders (`?, ?, ?`) for an `IN` list
+/// of bound values. A caller whose list can be empty returns before building
+/// the query, since an empty list matches nothing.
+pub(crate) fn sql_placeholders(n: usize) -> String {
+    std::iter::repeat_n("?", n).collect::<Vec<_>>().join(", ")
 }
 
 pub(crate) fn immediate_transaction(conn: &Connection) -> Result<Transaction<'_>> {
@@ -412,23 +447,36 @@ fn u64_to_sql_i64(value: u64) -> i64 {
     value.min(i64::MAX as u64) as i64
 }
 
+/// Sets an event's from pair from the status read before a write. Columns that
+/// named no status are reported as stored, with `from_cleanup_state`
+/// `unknown`.
+fn with_from_read(details: SandboxEventDetails, from: Option<ReadStatus>) -> SandboxEventDetails {
+    match from {
+        Some(Ok(status)) => details.with_from_status(status),
+        Some(Err(unknown)) => details
+            .with_from_state(unknown.state.as_str())
+            .from_cleanup_state("unknown"),
+        None => details,
+    }
+}
+
 fn emit_sandbox_state_event(
     id: &str,
     event_type: SandboxEventType,
-    from_state: Option<&str>,
+    from_state: Option<ReadStatus>,
     reason: &str,
     operation: &'static str,
-    to_state: SandboxState,
+    to_state: impl Into<SandboxStatus>,
     error: Option<&str>,
 ) {
-    let mut details = SandboxEventDetails::default()
-        .reason(reason)
-        .operation(operation)
-        .trigger(SandboxEventTrigger::System)
-        .with_to_state(to_state.as_str());
-    if let Some(from_state) = from_state {
-        details = details.with_from_state(from_state);
-    }
+    let mut details = with_from_read(
+        SandboxEventDetails::default()
+            .reason(reason)
+            .operation(operation)
+            .trigger(SandboxEventTrigger::System)
+            .with_to_status(to_state.into()),
+        from_state,
+    );
     if let Some(error) = error {
         details = details.error(error);
     }
@@ -439,7 +487,7 @@ fn emit_sandbox_state_event(
 /// the entry counter, emitted together after the transition commits.
 fn emit_sandbox_quarantined_event(
     id: &str,
-    from_state: Option<&str>,
+    from_state: Option<ReadStatus>,
     reason_code: SandboxQuarantineReasonCode,
     operation: &'static str,
     error: Option<&str>,
@@ -453,7 +501,7 @@ fn emit_sandbox_quarantined_event(
         SandboxState::Quarantined,
         error,
     );
-    pplx_space_metrics::sandbox::worker::quarantine_entered(reason_code, operation);
+    crate::metrics::quarantine_entered(reason_code, operation);
 }
 
 fn emit_auto_lifecycle_delete_receipt_superseded(
@@ -496,9 +544,16 @@ pub fn emit_auto_lifecycle_delete_receipt_superseded_if_present(
 /// individual delete call sites. Foreign keys are enforced (the bundled SQLite
 /// build defaults `foreign_keys` on and the store never turns it off), but only
 /// some child tables declare `ON DELETE CASCADE`, so the cascade alone is not
-/// the cleanup. It deliberately skips `network_policy_reconcile_queue`, which
-/// nothing writes or reads any more and a later release drops.
+/// the cleanup.
 fn delete_sandbox_child_rows(tx: &Connection, id: &str) -> Result<()> {
+    tx.execute(
+        "DELETE FROM guest_update_operations WHERE sandbox_id = ?1",
+        params![id],
+    )?;
+    tx.execute(
+        "DELETE FROM guest_update_policy WHERE sandbox_id = ?1",
+        params![id],
+    )?;
     teardown_jobs::fail_active(tx, id, TeardownSuspendFailure::Deleted)?;
     crate::db::route_activation_claims::close_claim(tx, id)?;
     tx.execute(
@@ -521,6 +576,14 @@ fn delete_sandbox_child_rows(tx: &Connection, id: &str) -> Result<()> {
         "DELETE FROM sandbox_restore_transfer_scopes WHERE sandbox_id = ?1",
         params![id],
     )?;
+    // `sandbox_runtime_upgrade_outcomes`, `sandbox_runtime_upgrade_attempt_outcomes`
+    // and `sandbox_runtime_upgrade_abandoned` are kept, with no foreign key: a
+    // delayed retry of an operation that reached its target, of an attempt
+    // whose outcome is final, or a late call for an abandoned operation can
+    // arrive after the sandbox was staged again, and must still get the
+    // recorded answer until `runtime_upgrade_retention` prunes idle rows past
+    // the retention window, counted from here.
+    runtime_upgrades::retain_runtime_upgrades_past_sandbox_row(tx, id)?;
     tx.execute(
         "DELETE FROM sandbox_runtime_upgrades WHERE sandbox_id = ?1",
         params![id],
@@ -529,14 +592,20 @@ fn delete_sandbox_child_rows(tx: &Connection, id: &str) -> Result<()> {
 }
 
 fn generic_writer_transition_blocked(
-    previous_state: Option<SandboxState>,
+    previous_state: Option<SandboxStatus>,
     target_state: SandboxState,
 ) -> bool {
     previous_state
-        .filter(|state| *state == SandboxState::Quarantined)
+        .filter(|state| state.is_unowned(SandboxState::Quarantined))
         .is_some_and(|state| state.transition(target_state).is_err())
 }
 
+/// Only deletion leaves `quarantined`, so no cleanup takes a quarantined row.
+fn quarantine_blocks_cleanup(previous_state: Option<SandboxStatus>) -> bool {
+    previous_state.is_some_and(|state| state.is_unowned(SandboxState::Quarantined))
+}
+
+/// Record that the sandbox's row was deleted at `execution_generation`.
 fn record_execution_delete_receipt(
     conn: &Connection,
     sandbox_id: &str,
@@ -545,6 +614,74 @@ fn record_execution_delete_receipt(
     let Some(execution_generation) = execution_generation else {
         return Ok(());
     };
+    write_execution_delete_receipt(conn, sandbox_id, execution_generation)
+}
+
+/// Record that a cleanup deleted the sandbox's row, covering the newest of
+/// `execution_generation`, the latest teardown suspend's generation, and the
+/// row's retained route high-water mark (`last_observed_execution_generation`,
+/// which nothing clears). A cleanup's quarantine clears the row's route, and
+/// sbx-mgr prunes a failed teardown job after its retention, so the high-water
+/// mark is what still names the generation of an old stranded teardown. The
+/// teardown poll answers DELETED only for a generation a receipt covers, so a
+/// row deleted under a pod whose teardown waits on it must cover that
+/// teardown's generation or the pod is never released. A teardown operation
+/// that doesn't decode can't name a generation: the delete records the others
+/// rather than failing on it. Call it before deleting the row.
+fn record_cleanup_execution_delete_receipt(
+    conn: &Connection,
+    sandbox_id: &str,
+    execution_generation: Option<ExecutionGeneration>,
+) -> Result<()> {
+    let teardown_generation = match teardown_suspend::latest_teardown_suspend_operation(
+        conn, sandbox_id,
+    ) {
+        Ok(operation) => operation.map(|operation| operation.execution_generation),
+        Err(error) if is_row_decode_error(error.raw()) => {
+            tracing::warn!(
+                sandbox_id,
+                error = %describe_error(&error),
+                "teardown suspend operation does not decode; delete receipt covers the row's generation"
+            );
+            None
+        }
+        Err(error) => return Err(error),
+    };
+    let retained_generation = match conn
+        .query_row(
+            "SELECT last_observed_execution_generation FROM sandboxes WHERE id = ?1",
+            params![sandbox_id],
+            |row| row.get::<_, Option<i64>>(0),
+        )
+        .optional()
+    {
+        Ok(value) => value
+            .flatten()
+            .and_then(|raw| ExecutionGeneration::new(raw).ok()),
+        Err(error) if is_row_decode_error(error.raw()) => {
+            tracing::warn!(
+                sandbox_id,
+                error = %describe_error(&error),
+                "retained route generation does not decode; delete receipt covers the others"
+            );
+            None
+        }
+        Err(error) => return Err(error),
+    };
+    record_execution_delete_receipt(
+        conn,
+        sandbox_id,
+        execution_generation
+            .max(teardown_generation)
+            .max(retained_generation),
+    )
+}
+
+fn write_execution_delete_receipt(
+    conn: &Connection,
+    sandbox_id: &str,
+    execution_generation: ExecutionGeneration,
+) -> Result<()> {
     let deleted_at = now_epoch_i64()?;
     conn.execute(
         "DELETE FROM sandbox_execution_delete_receipts WHERE deleted_at < ?1",
@@ -587,10 +724,16 @@ fn is_row_decode_error(error: &rusqlite::Error) -> bool {
     )
 }
 
+/// An in-memory database with every up migration replayed onto it, from
+/// which [`test_schema_image`] is taken.
+///
+/// It opens its own in-memory connection rather than taking one, so the
+/// replay's per-statement commits never journal or sync a file.
 #[cfg(any(test, feature = "test-support"))]
 #[allow(clippy::unwrap_used)]
-pub fn create_test_schema(conn: &mut Connection) {
+fn migrated_in_memory() -> Connection {
     use pplx_space_sbx_mgr_migrations::{COMMON_SCHEMA_MIGRATOR, SANDBOX_MANAGER_MIGRATOR};
+    let conn = Connection::from_raw(rusqlite::Connection::open_in_memory().unwrap());
     for migration in COMMON_SCHEMA_MIGRATOR
         .iter()
         .chain(SANDBOX_MANAGER_MIGRATOR.iter())
@@ -598,6 +741,7 @@ pub fn create_test_schema(conn: &mut Connection) {
     {
         conn.execute_batch(migration.sql.as_ref()).unwrap();
     }
+    conn
 }
 
 /// Byte image of a freshly migrated database, built once per nextest run of
@@ -624,9 +768,8 @@ fn test_schema_image() -> &'static [u8] {
         if let Some(image) = cache.as_ref().and_then(|cache| cache.read()) {
             return image;
         }
-        let mut conn = Connection::from_raw(rusqlite::Connection::open_in_memory().unwrap());
-        create_test_schema(&mut conn);
-        let image = conn.raw().serialize(rusqlite::MAIN_DB).unwrap().to_vec();
+        let mut conn = migrated_in_memory();
+        let image = conn.serialize_main_database().unwrap();
         if let Some(cache) = &cache {
             cache.write(&image);
         }
@@ -637,8 +780,9 @@ fn test_schema_image() -> &'static [u8] {
 /// Create a file-backed database carrying the migrated schema at `db_path`.
 ///
 /// For tests that need durability across a close and reopen: the file left
-/// behind is the one `create_test_schema` would have produced on that path, so
-/// the connections the test then opens are ordinary file connections.
+/// behind carries the schema that replaying the migrations on that path would
+/// have produced, so the connections the test then opens are ordinary file
+/// connections.
 #[cfg(any(test, feature = "test-support"))]
 #[allow(clippy::unwrap_used)]
 pub fn create_test_schema_on_disk(db_path: &std::path::Path) {
@@ -708,31 +852,43 @@ pub fn seed_historical_lifecycle_rows<T>(
 /// What tests outside the store need for raw SQL fixtures and tripwires,
 /// besides the statement methods of [`Connection`].
 #[cfg(any(test, feature = "test-support"))]
-#[allow(clippy::unwrap_used)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 pub mod fixture {
+    /// The combined status label a row's `state` and `cleanup_state` name:
+    /// `cleanup_required` or `cleanup_failed` for a cleanup-owned row,
+    /// otherwise the lifecycle. Tests that read raw rows select it.
+    pub const STATUS_LABEL_SQL: &str =
+        "CASE WHEN cleanup_state IS NULL THEN state ELSE 'cleanup_' || cleanup_state END";
+
     use std::collections::BTreeMap;
     use std::str::FromStr;
 
-    use pplx_space_common_core::types::{
-        AutoLifecyclePolicy, SandboxId, SandboxOwner, SandboxRuntimeLabel,
-    };
+    use pplx_space_accounts::SandboxOwner;
+    use pplx_space_auto_lifecycle::AutoLifecyclePolicy;
+    use pplx_space_sandbox_model::{SandboxId, SandboxRuntimeLabel};
 
-    use crate::state::SandboxState;
+    use crate::state::SandboxStatus;
 
     pub use rusqlite::trace::{TraceEvent, TraceEventCodes};
     pub use rusqlite::types::{Type, Value};
     pub use rusqlite::{StatementStatus, params};
 
-    pub fn insert_test_sandbox(conn: &crate::db::Connection, id: &str, state: SandboxState) {
+    /// Insert a row with `state`.
+    pub fn insert_test_sandbox(
+        conn: &crate::db::Connection,
+        id: &str,
+        state: impl Into<SandboxStatus>,
+    ) {
         insert_test_sandbox_with_policy(conn, id, state, &AutoLifecyclePolicy::disabled());
     }
 
     pub fn insert_test_sandbox_with_policy(
         conn: &crate::db::Connection,
         id: &str,
-        state: SandboxState,
+        state: impl Into<SandboxStatus>,
         auto_lifecycle: &AutoLifecyclePolicy,
     ) {
+        let status = state.into();
         let sandbox_id = SandboxId::from_str(id).unwrap();
         let uuid8 = SandboxRuntimeLabel::from_sandbox_id(sandbox_id);
         let user = SandboxOwner::parse("user").unwrap();
@@ -742,7 +898,10 @@ pub mod fixture {
                 guest_image: Default::default(),
                 id,
                 uuid8: &uuid8,
-                state,
+                state: crate::db::InsertedStatus::try_from(status).expect(
+                    "an insert stores a cleanup only over stopping; record a delete or \
+                     suspend cleanup with its writer",
+                ),
                 template: "seed",
                 template_hash: Some("hash"),
                 user: &user,

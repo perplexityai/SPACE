@@ -33,16 +33,16 @@ spec:
   podSelector:
     matchLabels:
       # Every sandbox pod, on-demand or warm-pool, carries this label
-      # (crates/libs/common/core/src/k8s.rs).
+      # (crates/l40_api/sandbox/pod/src/lib.rs).
       app.kubernetes.io/name: space-sandbox
   policyTypes:
     - Ingress
     - Egress
   ingress:
     # space-api dials <pod IP>:9800 (DEFAULT_SANDBOX_PROXY_PORT,
-    # crates/libs/common/core/src/k8s.rs) for every sandbox-scoped call:
+    # crates/l40_api/sandbox/pod/src/lib.rs) for every sandbox-scoped call:
     # endpoint_for_pod_ip, pod_worker_channel and pod_proxy_accepts_tcp in
-    # crates/l40_api/api/src/controllers/substrate/kubernetes/pod_ops/worker_clients.rs,
+    # crates/l40_api/substrate/kubernetes/src/pod_ops/worker_clients.rs,
     # used by create readiness (wait_ready.rs), wake (pod_ops/wake.rs),
     # restore (execution.rs), teardown (adapter/teardown.rs) and the runtime
     # client behind the public routes (adapter/substrate_adapter.rs).
@@ -56,6 +56,23 @@ spec:
       ports:
         - protocol: TCP
           port: 9800
+    {{- if .Values.allowDataPlane }}
+    # The data plane's Native files routes send the sandbox call to the
+    # runtime the API grants, which on Kubernetes is the same <pod IP>:9800
+    # the API dialed (NativeFileRouteGrant, proto/node/api/v1/native_file_access.proto;
+    # crates/l40_api/data/plane/server/src/native_files/call.rs). Only where it
+    # serves them (values.yaml).
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Release.Namespace }}
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: space-data-plane
+      ports:
+        - protocol: TCP
+          port: 9800
+    {{- end }}
     # cluster-controller probes warm slots at <pod IP>:9800
     # (warm_slot_runtime_endpoint in
     # crates/l40_api/cluster/controller/server/src/warm_pool.rs) and runs the same
@@ -77,7 +94,8 @@ spec:
     # crates/l40_api/api/src/routes/admin/sandboxes.rs), which the elected
     # cluster-controller's dispatcher executes, and its reads come from the
     # database (tracked_response, crates/l40_api/api/src/controllers/sandbox/queries.rs).
-    # Nothing else dials a sandbox pod. internal-api and the data plane reach
+    # Nothing else dials a sandbox pod. internal-api and the data plane's ECW
+    # and session routes reach
     # the node's host-network node-api at the node's address
     # (node_api_backend_endpoint in
     # crates/l40_api/internal/api/server/src/data_plane_sessions/route_rows.rs,
@@ -91,7 +109,7 @@ spec:
     # table's postrouting rule in crates/l40_api/node/mgr/server/src/firewall.rs),
     # so guest traffic leaves as this pod. Guest DNS takes this route too: the
     # gateway answers the guest's reserved resolvers over DNS-over-TLS to the
-    # public resolvers (crates/l40_api/net/gateway/server/src/reserved_dns.rs),
+    # public resolvers (crates/l40_api/net/gateway/reserved/dns/src/lib.rs),
     # and a public resolver the guest names itself is ordinary egress. There
     # is no IPv6 rule, so the default-deny refuses IPv6 egress.
     - to:

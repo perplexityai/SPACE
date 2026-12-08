@@ -1,6 +1,6 @@
 use super::*;
 use crate::service::tests::service_tests::insert_test_sandbox;
-use pplx_space_common_core::types::LocalArtifactId;
+use pplx_space_snapshot_model::LocalArtifactId;
 use std::collections::HashSet;
 
 fn sweep(service: &SandboxManagerService, root: &Path) -> HashSet<PathBuf> {
@@ -41,11 +41,15 @@ async fn staging_cleanup_requires_stable_unowned_lifecycle() {
         Suspending,
         Suspended,
         Restoring,
-        CleanupRequired,
-        CleanupFailed,
         Quarantined,
         Failed,
-    ] {
+    ]
+    .into_iter()
+    .map(SandboxStatus::from)
+    .chain([
+        SandboxStatus::CLEANUP_REQUIRED,
+        SandboxStatus::CLEANUP_FAILED,
+    ]) {
         let id = SandboxId::new().to_string();
         insert_test_sandbox(&conn, &id, state);
         let artifact_id = LocalArtifactId::new();
@@ -57,15 +61,17 @@ async fn staging_cleanup_requires_stable_unowned_lifecycle() {
         let retired = path.with_file_name(format!("{RETIRED_PREFIX}{artifact_id}"));
         // These are recovery evidence, not safe garbage, in transitional or
         // quarantined states even when their lifecycle locks are currently free.
-        match state {
-            Started | Paused | Stopped | Suspended => {
+        match state.unowned() {
+            Some(Started | Paused | Stopped | Suspended) => {
                 expected.insert(retired.clone());
             }
-            Creating | Created | Starting | Stopping | Deleting | Pausing | Resuming
-            | Checkpointing | Suspending | Restoring | CleanupRequired | CleanupFailed
-            | Quarantined | Failed => {}
+            Some(
+                Creating | Created | Starting | Stopping | Deleting | Pausing | Resuming
+                | Checkpointing | Suspending | Restoring | Quarantined | Failed,
+            )
+            | None => {}
         }
-        if state == Paused {
+        if state.is_unowned(Paused) {
             paused = Some((id, retired));
         }
     }
@@ -86,9 +92,8 @@ async fn staging_cleanup_requires_stable_unowned_lifecycle() {
         });
         let _artifact = (owner == 1).then(|| {
             service
-                .auto_lifecycle
-                .artifact_lock(&id)
-                .try_lock_owned()
+                .write_gate
+                .try_lock_for_read(&id, crate::service::write_gate::Reader::Test)
                 .unwrap()
         });
         let _cleanup = (owner == 2).then(|| match service.try_cleanup_fence(&id) {
@@ -217,9 +222,8 @@ async fn publication_retirement_is_owned_by_the_sweep_in_any_lifecycle_state() {
         .try_lock_owned()
         .unwrap();
     let _artifact = service
-        .auto_lifecycle
-        .artifact_lock(&id)
-        .try_lock_owned()
+        .write_gate
+        .try_lock_for_read(&id, crate::service::write_gate::Reader::Test)
         .unwrap();
 
     suspend_snapshot_publication::publish_suspend_snapshot_dir(
@@ -239,6 +243,21 @@ async fn publication_retirement_is_owned_by_the_sweep_in_any_lifecycle_state() {
     assert_eq!(std::fs::read(garbage.join("vmstate")).unwrap(), b"old");
 }
 
+/// Pin `artifact`, a full suspend checkpoint, to suspended `sandbox_id`; the
+/// adopt also records its catalog row at `/tmp/suspend`.
+fn adopt_suspend_pin(conn: &crate::db::Connection, sandbox_id: &str, artifact: LocalArtifactId) {
+    assert!(
+        crate::db::adopt_suspended_local_artifact_preserving_updated_at(
+            conn,
+            sandbox_id,
+            artifact,
+            "/tmp/suspend",
+        )
+        .unwrap(),
+        "suspended {sandbox_id} must take the pin"
+    );
+}
+
 /// A publication interrupted after moving the canonical snapshot aside may be
 /// rolled back by recovery without restoring the hold. Under the guards, with
 /// no canonical snapshot and a stable lifecycle state, the sweep gives the
@@ -255,15 +274,7 @@ async fn sweep_owns_the_hold_of_a_rolled_back_publication() {
     insert_test_sandbox(&conn, &pinned, SandboxState::Suspended);
     insert_test_sandbox(&conn, &unreadable, SandboxState::Suspended);
     let (old_id, new_id) = (LocalArtifactId::new(), LocalArtifactId::new());
-    conn.execute(
-        "UPDATE sandboxes
-         SET current_local_artifact_id = ?2,
-             current_local_artifact_kind = 'full',
-             current_local_artifact_origin = 'suspend'
-         WHERE id = ?1",
-        crate::db::fixture::params![pinned, old_id.to_string()],
-    )
-    .unwrap();
+    adopt_suspend_pin(&conn, &pinned, old_id);
 
     // Rolled back to a live VM: the held snapshot is superseded.
     let live_dir = cache.path().join(&live);
@@ -300,22 +311,16 @@ async fn sweep_owns_the_hold_of_a_rolled_back_publication() {
     // any metadata arrived: not replacement evidence, so the pinned hold stays.
     let interrupted = SandboxId::new().to_string();
     insert_test_sandbox(&conn, &interrupted, SandboxState::Suspended);
-    conn.execute(
-        "UPDATE sandboxes
-         SET current_local_artifact_id = ?2,
-             current_local_artifact_kind = 'full',
-             current_local_artifact_origin = 'suspend'
-         WHERE id = ?1",
-        crate::db::fixture::params![interrupted, old_id.to_string()],
-    )
-    .unwrap();
+    // Artifact identities are unique per artifact, so this row pins its own.
+    let interrupted_id = LocalArtifactId::new();
+    adopt_suspend_pin(&conn, &interrupted, interrupted_id);
     let interrupted_dir = cache.path().join(&interrupted);
     let interrupted_hold =
         suspend_snapshot_publication::retired_suspend_snapshot_dir(&interrupted_dir, new_id);
     suspend_snapshot_publication::write_full_suspend_artifact(
         &interrupted_hold,
         &interrupted,
-        old_id,
+        interrupted_id,
         b"old",
     );
     let empty_canonical =
@@ -362,18 +367,14 @@ async fn sweep_keeps_holds_without_durable_supersession() {
     let unpinned = SandboxId::new().to_string();
     insert_test_sandbox(&conn, &same, SandboxState::Suspended);
     insert_test_sandbox(&conn, &unpinned, SandboxState::Suspended);
-    let (a, b) = (LocalArtifactId::new(), LocalArtifactId::new());
-    for id in [&same, &unpinned] {
-        conn.execute(
-            "UPDATE sandboxes
-             SET current_local_artifact_id = ?2,
-                 current_local_artifact_kind = 'full',
-                 current_local_artifact_origin = 'suspend'
-             WHERE id = ?1",
-            crate::db::fixture::params![id, a.to_string()],
-        )
-        .unwrap();
-    }
+    // Each row pins its own A: artifact identities are unique per artifact.
+    let (a, unpinned_a, b) = (
+        LocalArtifactId::new(),
+        LocalArtifactId::new(),
+        LocalArtifactId::new(),
+    );
+    adopt_suspend_pin(&conn, &same, a);
+    adopt_suspend_pin(&conn, &unpinned, unpinned_a);
 
     // A restore of the pinned artifact wrote only metadata at the canonical
     // path while the hold still carries the complete copy.
@@ -393,7 +394,12 @@ async fn sweep_keeps_holds_without_durable_supersession() {
     let unpinned_dir = cache.path().join(&unpinned);
     let unpinned_hold =
         suspend_snapshot_publication::retired_suspend_snapshot_dir(&unpinned_dir, b);
-    suspend_snapshot_publication::write_full_suspend_artifact(&unpinned_hold, &unpinned, a, b"a");
+    suspend_snapshot_publication::write_full_suspend_artifact(
+        &unpinned_hold,
+        &unpinned,
+        unpinned_a,
+        b"a",
+    );
     suspend_snapshot_publication::write_full_suspend_artifact(
         &suspend_snapshot_publication::canonical_suspend_snapshot_dir(&unpinned_dir),
         &unpinned,
@@ -422,15 +428,7 @@ async fn sweep_leaves_holds_alone_while_a_publication_may_be_in_flight() {
     let sandbox_dir = cache.path().join(&id);
     let (old_id, new_id) = (LocalArtifactId::new(), LocalArtifactId::new());
     // The replacement committed durably: the suspended row pins it.
-    conn.execute(
-        "UPDATE sandboxes
-         SET current_local_artifact_id = ?2,
-             current_local_artifact_kind = 'full',
-             current_local_artifact_origin = 'suspend'
-         WHERE id = ?1",
-        crate::db::fixture::params![id, new_id.to_string()],
-    )
-    .unwrap();
+    adopt_suspend_pin(&conn, &id, new_id);
     suspend_snapshot_publication::write_full_suspend_artifact(
         &suspend_snapshot_publication::canonical_suspend_snapshot_dir(&sandbox_dir),
         &id,
@@ -487,15 +485,7 @@ async fn sweep_releases_holds_once_a_canonical_snapshot_exists() {
 
     // A -> B committed but B's release failed; then B -> C committed and
     // the suspended row pins C.
-    conn.execute(
-        "UPDATE sandboxes
-         SET current_local_artifact_id = ?2,
-             current_local_artifact_kind = 'full',
-             current_local_artifact_origin = 'suspend'
-         WHERE id = ?1",
-        crate::db::fixture::params![committed, c.to_string()],
-    )
-    .unwrap();
+    adopt_suspend_pin(&conn, &committed, c);
     let committed_dir = cache.path().join(&committed);
     suspend_snapshot_publication::write_full_suspend_artifact(
         &suspend_snapshot_publication::canonical_suspend_snapshot_dir(&committed_dir),
@@ -546,6 +536,19 @@ async fn sweep_releases_holds_once_a_canonical_snapshot_exists() {
     assert_eq!(contents, vec![b"a".to_vec(), b"b".to_vec()]);
 }
 
+/// Serializes the tests that hold every immediate-reclaim slot: the slots are
+/// process-wide, so two such tests sharing a process, as `cargo test`'s
+/// threads do, would each find the other's.
+static IMMEDIATE_RECLAIM_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Every immediate-reclaim slot, waiting out a reclaim another test started.
+async fn hold_every_immediate_reclaim_slot() -> tokio::sync::SemaphorePermit<'static> {
+    IMMEDIATE_RECLAIM_SLOTS
+        .acquire_many(u32::try_from(IMMEDIATE_RECLAIM_CONCURRENCY).unwrap())
+        .await
+        .unwrap()
+}
+
 /// An ordinary retired snapshot is gone as soon as its publication commits,
 /// as before the lane existed. One this service cannot delete stays in the
 /// lane for node-manager and the sweep; it never lingers under another name.
@@ -581,9 +584,8 @@ async fn immediate_reclaim_removes_ordinary_entries_and_leaves_the_rest_in_the_l
             dir
         })
         .collect();
-    let held: Vec<_> = (0..IMMEDIATE_RECLAIM_CONCURRENCY)
-        .map(|_| IMMEDIATE_RECLAIM_SLOTS.try_acquire().unwrap())
-        .collect();
+    let _exclusive = IMMEDIATE_RECLAIM_TESTS.lock().await;
+    let held = hold_every_immediate_reclaim_slot().await;
     for dir in &backlog {
         assert!(
             reclaim_garbage_now("sandbox".into(), dir.clone(), node_manager.connector()).is_none()
@@ -659,9 +661,8 @@ async fn immediate_reclaim_backlog_uses_each_entrys_own_node_manager() {
     let deletes = [(); 3].map(|()| Arc::new(Mutex::new(Vec::new())));
     let node_managers = deletes.each_ref().map(recording_node_manager);
 
-    let held: Vec<_> = (0..IMMEDIATE_RECLAIM_CONCURRENCY)
-        .map(|_| IMMEDIATE_RECLAIM_SLOTS.try_acquire().unwrap())
-        .collect();
+    let _exclusive = IMMEDIATE_RECLAIM_TESTS.lock().await;
+    let held = hold_every_immediate_reclaim_slot().await;
     for (path, node_manager) in [(&first, &node_managers[0]), (&second, &node_managers[1])] {
         assert!(
             reclaim_garbage_now("sandbox".into(), path.clone(), node_manager.connector()).is_none(),
@@ -683,4 +684,45 @@ async fn immediate_reclaim_backlog_uses_each_entrys_own_node_manager() {
         deleted,
         [first, second, drainer].map(|path| vec![path.to_string_lossy().into_owned()])
     );
+}
+
+#[tokio::test]
+async fn newer_attempt_does_not_let_stale_intent_block_recovery_forever() {
+    let cache = tempfile::tempdir().unwrap();
+    let conn = crate::db::test_conn();
+    let id = SandboxId::new().to_string();
+    insert_test_sandbox(&conn, &id, SandboxState::Paused);
+    let a = LocalArtifactId::new();
+    let b = LocalArtifactId::new();
+    let root = cache.path().join(&id);
+    let stale = suspend_snapshot_publication::suspend_snapshot_staging_dir(&root, a);
+    let current = suspend_snapshot_publication::suspend_snapshot_staging_dir(&root, b);
+    assert!(crate::db::begin_suspend(&conn, &id, a).unwrap());
+    std::fs::create_dir_all(&stale).unwrap();
+    std::fs::write(
+        stale.join(pplx_space_node_mgr_client::capture_receipt::INTENT),
+        b"A",
+    )
+    .unwrap();
+    assert!(crate::db::rollback_suspending_to_paused(&conn, &id).unwrap());
+    // A pre-submission failure rolled back; its staging cleanup failed.
+    assert!(crate::db::begin_suspend(&conn, &id, b).unwrap());
+    std::fs::create_dir_all(&current).unwrap();
+    let service = SandboxManagerService::for_test(conn);
+    let guard = service
+        .write_gate
+        .lock_for_capture(&id, crate::service::write_gate::DrainCompatible::Suspend)
+        .await;
+    assert!(sweep(&service, cache.path()).is_empty());
+    drop(guard);
+    let retired = stale.with_file_name(format!("{RETIRED_PREFIX}{a}"));
+    assert_eq!(
+        sweep(&service, cache.path()),
+        HashSet::from([retired.clone()])
+    );
+    assert!(current.exists());
+    assert!(!stale.exists());
+    // A failed unlink is rediscovered. The GC namespace is not publication
+    // evidence; it does not reintroduce an ambiguous capture candidate.
+    assert_eq!(sweep(&service, cache.path()), HashSet::from([retired]));
 }

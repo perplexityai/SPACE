@@ -10,6 +10,12 @@ use std::sync::{
 };
 use std::time::Duration;
 
+use crate::metrics::{
+    BackendRpcResult, BackendRpcSurface, ResponseKind, ResponseOrigin, ResponseSurface,
+    RouteRepairResult, RouteRepairSurface, ServicePortIngressOpenReason,
+    ServicePortIngressOpenResult, ServiceRouteSurface, ServiceRouteTransport,
+    SpaceApiRouteTokenDropReason, SpaceApiRouteTokenRouteSource, TooManyRequestsReason,
+};
 use axum::body::Body;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, Path, State};
@@ -27,20 +33,18 @@ use futures_util::{SinkExt, StreamExt};
 use http_body_util::BodyExt;
 use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
-use pplx_space_common_core::types::cluster::process_cluster_id;
-use pplx_space_common_core::types::{NodeId, OrgId, ProcessId, SandboxId, SimpleDuration};
-use pplx_space_common_svc::bearer_token::{SpaceBearerToken, insert_space_bearer_token};
-use pplx_space_common_svc::bootstrap::{GrpcClientTrace, wrap_grpc_client_channel};
-use pplx_space_common_svc::{HttpServerMakeSpan, HttpSpanMetadata};
+use pplx_space_accounts::{NodeId, OrgId};
+use pplx_space_bearer_token::{SpaceBearerToken, insert_space_bearer_token};
+use pplx_space_cluster_id::process_cluster_id;
+use pplx_space_common_grpc::{
+    GrpcClientTrace, trace_grpc_client_transport as wrap_grpc_client_channel,
+};
+use pplx_space_durations::SimpleDuration;
 use pplx_space_feature_flags::{
     Attributes, FeatureFlagClient, SPACE_CLUSTER_API_CLIENT_SIDE_BALANCING_FLAG,
 };
-use pplx_space_metrics::data_plane::{
-    BackendRpcResult, BackendRpcSurface, ResponseKind, ResponseOrigin, ResponseSurface,
-    RouteRepairResult, RouteRepairSurface, ServicePortIngressOpenReason,
-    ServicePortIngressOpenResult, ServiceRouteSurface, ServiceRouteTransport,
-    SpaceApiRouteTokenDropReason, SpaceApiRouteTokenRouteSource, TooManyRequestsReason,
-};
+use pplx_space_guest_process::ProcessId;
+use pplx_space_http_server::{HttpServerMakeSpan, HttpSpanMetadata};
 use pplx_space_net_gateway_client::proto::{
     ServicePortIngressFrame, ServicePortIngressStart, service_port_ingress_frame,
 };
@@ -51,10 +55,11 @@ use pplx_space_node_api_client::proto::{
     BindDataPlaneSessionProcessRequest, DataPlaneReconnectReason, DataPlaneRevocationState,
     DataPlaneRevocationStatus, GetDataPlaneOrgRevocationEpochRequest,
     GetDataPlaneSessionRevocationStateRequest, GetSandboxRuntimeAccessRequest,
-    RecordDataPlaneSessionReconnectRequest, ResolveDataPlaneSessionRouteRequest,
-    ResolveDataPlaneSessionRouteResponse, SandboxRuntimeAccess, SandboxRuntimeAccessDecision,
-    SandboxServiceRouteKey, SandboxServiceRouteKind, SandboxServiceRouteTransport,
-    UnstableResetSandboxServiceRouteRequest, worker_api_client::WorkerApiClient,
+    RecordDataPlaneSessionProcessExitedRequest, RecordDataPlaneSessionReconnectRequest,
+    ResolveDataPlaneSessionRouteRequest, ResolveDataPlaneSessionRouteResponse,
+    SandboxRuntimeAccess, SandboxRuntimeAccessDecision, SandboxServiceRouteKey,
+    SandboxServiceRouteKind, SandboxServiceRouteTransport, UnstableResetSandboxServiceRouteRequest,
+    worker_api_client::WorkerApiClient,
 };
 use pplx_space_public_api::{
     CreateFileWatchSessionRequest, CreateProcessRequest, CreateTerminalSessionRequest,
@@ -64,17 +69,18 @@ use pplx_space_public_api::{
     SessionTargetProtocol, StreamCloseReason, TerminalSize, process_id_for_session,
     routes::{self as native_routes, NativeHttpMethod},
 };
+use pplx_space_sandbox_model::SandboxId;
 use pplx_space_sbx_mgr_client::operations::{
-    CloseLoopbackBridgeRequest, CloseStdinRequest, ConnectProcessRequest, PtyConfig, PtySize,
-    ResizePtyRequest, SendInputRequest, SendSignalRequest, StartRequest,
+    CloseLoopbackBridgeRequest, CloseStdinRequest, ConnectProcessRequest, ListProcessesRequest,
+    PtyConfig, PtySize, ResizePtyRequest, SendInputRequest, SendSignalRequest, StartRequest,
     WatchRequest as WatchOperation,
 };
 use pplx_space_sbx_mgr_client::proto::{
     SpacedCloseLoopbackBridgeRequest, SpacedCloseStdinRequest, SpacedConnectProcessRequest,
-    SpacedFileEvent as FileEvent, SpacedFileEventKind, SpacedProcessEvent as ProcessEvent,
-    SpacedProcessExit as ProcessExit, SpacedResizePtyRequest, SpacedSendInputRequest,
-    SpacedSendSignalRequest, SpacedStartProcessRequest, SpacedWatchRequest, spaced_process_event,
-    spaced_process_exit,
+    SpacedFileEvent as FileEvent, SpacedFileEventKind, SpacedListProcessesRequest,
+    SpacedProcessEvent as ProcessEvent, SpacedProcessExit as ProcessExit, SpacedResizePtyRequest,
+    SpacedSendInputRequest, SpacedSendSignalRequest, SpacedStartProcessRequest, SpacedWatchRequest,
+    spaced_process_event, spaced_process_exit,
 };
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -85,16 +91,21 @@ use tonic::transport::{Channel, Endpoint};
 use tower_http::cors::CorsLayer;
 use uuid::Uuid;
 
+mod cluster_api_retry;
 mod drain;
 mod ecw_connect;
 mod ecw_files;
 mod ecw_process;
 mod http_traffic;
 mod ingress_lifetime;
+pub mod metrics;
 mod native;
 mod native_files;
 use ingress_lifetime::{Completion, IngressIo, Progress};
-pub use native_files::{NativeFileAccessConfigError, NativeFilesMode};
+pub use native_files::{
+    NativeFileAccessConfigError, NativeFilesMode, NativeUploadAdmissionArgs,
+    NativeUploadAdmissionConfig,
+};
 mod runtime_route;
 mod state;
 mod upload_admission;
@@ -114,14 +125,15 @@ use drain::{
 };
 #[cfg(test)]
 use native::{
-    CdpProxyBase, HeaderTokenSource, MAX_LAST_EVENT_ID, StreamBridgeError, UpgradedProxyClose,
-    attached_json, attached_session_from_route_response, file_event_frame, file_event_kind,
-    file_watch_request, last_event_id, native_requested_transport, process_event_frames,
-    process_frame_advances_backend_cursor, process_start_request, proto_reconnect_reason,
-    proxy_path_and_query, proxy_streams, reconnect_reason_for_route_change,
+    CdpProxyBase, HeaderTokenSource, MAX_LAST_EVENT_ID, MalformedToken, StreamBridgeError,
+    UpgradedProxyClose, attached_json, attached_session_from_route_response, file_event_frame,
+    file_event_kind, file_watch_request, last_event_id, native_requested_transport,
+    process_event_frames, process_frame_advances_backend_cursor, process_start_request,
+    proto_reconnect_reason, proxy_path_and_query, proxy_streams, reconnect_reason_for_route_change,
     refresh_file_watch_attached_if_route_token_stale_with, reject_query_tokens,
     resume_resync_frame, rewrite_cdp_discovery_value, server_frame_event_name, server_frame_json,
     stream_bridge_error_label, strip_data_plane_auth_headers, token_from_headers,
+    token_from_headers_with_source,
 };
 use native::{
     RouteResolutionError, attach_session, data_plane_http_error, is_upgrade_request,
@@ -151,6 +163,17 @@ const REVOCATION_MAX_STALENESS: Duration = Duration::from_secs(60);
 /// How long one revocation check may wait on the cluster API, across all of
 /// its reads. A check that takes longer counts as unavailable.
 const REVOCATION_CHECK_TIMEOUT: Duration = Duration::from_secs(3);
+/// How often an attached process, terminal or file-watch WebSocket is pinged.
+/// The `/sessions/{session_id}/attach` description in the public OpenAPI
+/// document states it.
+const WEBSOCKET_PING_INTERVAL: Duration = Duration::from_secs(5);
+/// How long a stream waits to record its process's exit before it reports
+/// the exit anyway. Only the session's public state waits on the record, so a
+/// slow cluster API must not hold `process_exited` for its full RPC timeout.
+const PROCESS_EXIT_RECORD_TIMEOUT: Duration = Duration::from_secs(3);
+/// How long an exit record the cluster API could not take for now waits
+/// before it is sent again; each later retry waits twice as long.
+const PROCESS_EXIT_RECORD_RETRY_DELAY: Duration = Duration::from_secs(1);
 /// The longest revocation check interval the service accepts: a third of
 /// what is left of the staleness bound after one check timeout, 19 s at the
 /// defaults. A failed check keeps a verdict until it is that bound less one
@@ -208,14 +231,9 @@ fn record_ecw_backend_rpc_latency(
     result: BackendRpcResult,
     started_at: std::time::Instant,
 ) {
-    pplx_space_metrics::data_plane::backend_rpc_latency(
-        BackendRpcSurface::Ecw,
-        operation,
-        result,
-        started_at,
-    );
+    crate::metrics::backend_rpc_latency(BackendRpcSurface::Ecw, operation, result, started_at);
     if result == BackendRpcResult::Timeout {
-        pplx_space_metrics::data_plane::backend_rpc_timeout(BackendRpcSurface::Ecw, operation);
+        crate::metrics::backend_rpc_timeout(BackendRpcSurface::Ecw, operation);
     }
 }
 
@@ -244,6 +262,8 @@ pub struct DataPlaneConfig {
     /// Whether to answer Native `files:*`, deciding each request through the
     /// lifecycle API at `SPACE_INGRESS_ACTIVATION_ENDPOINT`.
     pub native_files: NativeFilesMode,
+    /// `None` admits every Native write. Apart from `upload_admission`.
+    pub native_upload_admission: Option<NativeUploadAdmissionConfig>,
 }
 
 impl Default for DataPlaneConfig {
@@ -261,6 +281,7 @@ impl Default for DataPlaneConfig {
             upload_admission: None,
             shutdown_grace: None,
             native_files: NativeFilesMode::Off,
+            native_upload_admission: None,
         }
     }
 }
@@ -285,7 +306,10 @@ struct DataPlaneState {
     revocation_check_interval: Duration,
     revocation_max_staleness: Duration,
     revocation_check_timeout: Duration,
+    process_exit_record_timeout: Duration,
+    process_exit_record_retry_delay: Duration,
     route_cache_ttl: Duration,
+    websocket_ping_interval: Duration,
     /// Cancelled on SIGTERM: a child of the caller's shutdown token. New
     /// streams are refused once it is cancelled, and sockets still
     /// authenticating are told to reconnect; streams already attached keep
@@ -433,10 +457,10 @@ pub enum RunDataPlaneError {
 /// waiting on a stream without a deadline can still be stopped.
 pub async fn run(
     config: DataPlaneConfig,
-    stop: pplx_space_common_svc::StopTokens,
+    stop: pplx_space_service_lifecycle::shutdown::StopTokens,
 ) -> Result<(), RunDataPlaneError> {
     config.validate()?;
-    let pplx_space_common_svc::StopTokens {
+    let pplx_space_service_lifecycle::shutdown::StopTokens {
         shutdown: shutdown_token,
         forced: force_token,
     } = stop;
@@ -450,6 +474,7 @@ pub async fn run(
             native_files::NativeFileAccessClient::from_env()
                 .await
                 .map_err(RunDataPlaneError::NativeFiles)?,
+            config.native_upload_admission.as_ref(),
         ))),
     };
     let cluster_api = connect_cluster_api_clients_for_startup(&shutdown_token)
@@ -485,7 +510,10 @@ pub async fn run(
             .max(Duration::from_millis(1)),
         revocation_max_staleness: REVOCATION_MAX_STALENESS,
         revocation_check_timeout: REVOCATION_CHECK_TIMEOUT,
+        process_exit_record_timeout: PROCESS_EXIT_RECORD_TIMEOUT,
+        process_exit_record_retry_delay: PROCESS_EXIT_RECORD_RETRY_DELAY,
         route_cache_ttl: config.route_cache_ttl.max(Duration::from_millis(1)),
+        websocket_ping_interval: WEBSOCKET_PING_INTERVAL,
         drain_started,
         stream_shutdown_token: stream_shutdown_token.clone(),
         upgrade_tasks: upgrade_tasks.clone(),
@@ -531,7 +559,7 @@ const DATA_PLANE_TCP_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
 const DATA_PLANE_TCP_KEEPALIVE_RETRIES: u32 = 3;
 
 type DataPlaneListener = axum::serve::TapIo<
-    pplx_space_common_svc::http_listener::NodelayListener,
+    pplx_space_http_server::http_listener::NodelayListener,
     fn(&mut tokio::net::TcpStream),
 >;
 
@@ -560,7 +588,7 @@ fn data_plane_listener(listener: tokio::net::TcpListener) -> DataPlaneListener {
         }
     }
     axum::serve::ListenerExt::tap_io(
-        pplx_space_common_svc::http_listener::nodelay(listener),
+        pplx_space_http_server::http_listener::nodelay(listener),
         set_dead_peer_detection as fn(&mut tokio::net::TcpStream),
     )
 }
@@ -670,19 +698,22 @@ fn router(state: DataPlaneState) -> Router {
             on(
                 native_method_filter(native_routes::ATTACH_SESSION.method()),
                 attach_session,
-            ),
+            )
+            .fallback(native_method_not_allowed),
         )
         .route(
             native_routes::STREAM_SESSION_EVENTS.runtime_path(),
             on(
                 native_method_filter(native_routes::STREAM_SESSION_EVENTS.method()),
                 session_events,
-            ),
+            )
+            .fallback(native_method_not_allowed),
         )
         .route(
             native_routes::PROXY_SESSION.runtime_path(),
             any(proxy_session),
         )
+        .route(native_routes::PROXY_SESSION_ROOT_MOUNT, any(proxy_session))
         .route(
             native_routes::PROXY_SESSION_SUBPATH_MOUNT,
             any(proxy_session),
@@ -783,7 +814,7 @@ fn router(state: DataPlaneState) -> Router {
         ))
         .with_state(state)
         .layer(middleware::from_fn(close_draining_http1_connections))
-        .layer(pplx_space_common_svc::http_trace_layer(
+        .layer(pplx_space_http_server::http_trace_layer(
             HttpServerMakeSpan::new(http_span_metadata),
         ))
         .layer(CorsLayer::permissive())
@@ -809,7 +840,7 @@ async fn record_request_latency(
     };
     let started_at = std::time::Instant::now();
     let response = next.run(request).await;
-    pplx_space_metrics::data_plane::request_latency(
+    crate::metrics::request_latency(
         method,
         matched_path.as_str(),
         response.status().as_u16(),
@@ -818,7 +849,42 @@ async fn record_request_latency(
     response
 }
 
-async fn unsupported_ecw_envd_endpoint() -> Response {
+/// A request that matches no data-plane route and names no ECW sandbox host
+/// is a Native client's, so it is answered in the Native data-plane envelope.
+/// One for an ECW sandbox host keeps the ECW error shape its SDK reads.
+fn native_route_not_found() -> Response {
+    data_plane_http_error(
+        StatusCode::NOT_FOUND,
+        DataPlaneHttpErrorCode::NotFound,
+        "route not found",
+        false,
+        ResponseOrigin::Client,
+        ResponseKind::Validation,
+    )
+}
+
+/// A Native route's answer to a method it does not serve. The method router
+/// adds the `Allow` header to it.
+async fn native_method_not_allowed() -> Response {
+    data_plane_http_error(
+        StatusCode::METHOD_NOT_ALLOWED,
+        DataPlaneHttpErrorCode::InvalidRequest,
+        "this HTTP method is not supported for this route",
+        false,
+        ResponseOrigin::Client,
+        ResponseKind::Validation,
+    )
+}
+
+/// envd endpoints SPACE does not serve. They exist only on an ECW sandbox
+/// host; anywhere else the path is just not a data-plane route.
+async fn unsupported_ecw_envd_endpoint(
+    State(state): State<DataPlaneState>,
+    headers: HeaderMap,
+) -> Response {
+    if state.ecw_hosts.parse_sandbox_host(&headers).is_none() {
+        return native_route_not_found();
+    }
     EcwProxyError::new(
         StatusCode::NOT_IMPLEMENTED,
         "This E2B envd endpoint is not supported by SPACE ECW",
@@ -865,7 +931,7 @@ impl HttpSpanMetadata for DataPlaneHttpSpanMetadata {
         matched_route: Option<&'a str>,
     ) -> (Cow<'a, str>, Cow<'a, str>) {
         if self.ecw_hosts.parse_sandbox_host(headers).is_some() {
-            let route = matched_route.unwrap_or(pplx_space_common_svc::REDACTED_HTTP_PATH_VALUE);
+            let route = matched_route.unwrap_or(pplx_space_http_server::REDACTED_HTTP_PATH_VALUE);
             return (Cow::Borrowed(route), Cow::Borrowed(route));
         }
 
@@ -903,7 +969,7 @@ impl HttpSpanMetadata for DataPlaneHttpSpanMetadata {
         raw_path: &str,
     ) -> bool {
         self.ecw_hosts.parse_sandbox_host(headers).is_none()
-            && pplx_space_common_svc::is_probe_request(method, raw_path)
+            && pplx_space_http_server::is_probe_request(method, raw_path)
     }
 }
 
@@ -911,10 +977,9 @@ async fn ecw_service_proxy(
     State(state): State<DataPlaneState>,
     request: Request<Body>,
 ) -> Result<Response, EcwProxyError> {
-    let target = state
-        .ecw_hosts
-        .parse_sandbox_host(request.headers())
-        .ok_or_else(|| EcwProxyError::not_found("Endpoint"))?;
+    let Some(target) = state.ecw_hosts.parse_sandbox_host(request.headers()) else {
+        return Ok(native_route_not_found());
+    };
     validate_ecw_sandbox_headers(request.headers(), &target)?;
 
     if target.port == ECW_ENVD_PORT {
@@ -924,19 +989,18 @@ async fn ecw_service_proxy(
         refuse_new_ecw_stream_while_draining(&state, ECW_SERVICE_STREAM_KIND)?;
     }
 
-    pplx_space_metrics::data_plane::service_route_transport(
+    crate::metrics::service_route_transport(
         ServiceRouteSurface::Ecw,
         ServiceRouteTransport::ServicePortIngress,
     );
-    let mut preparation = pplx_space_metrics::data_plane::IngressPreparationObservation::default();
-    let _waiter = pplx_space_common_svc::ingress_admission::IngressPreparationPermit::acquire(
-        Some(target.sandbox_id),
-    )
-    .map_err(|_| {
-        EcwProxyError::too_many_attached_streams(TooManyRequestsReason::IngressPreparation)
-    })?;
-    let deadline = tokio::time::Instant::now()
-        + pplx_space_common_svc::ingress_admission::preparation_timeout();
+    let mut preparation = crate::metrics::IngressPreparationObservation::default();
+    let _waiter =
+        pplx_space_ingress_admission::IngressPreparationPermit::acquire(Some(target.sandbox_id))
+            .map_err(|_| {
+                EcwProxyError::too_many_attached_streams(TooManyRequestsReason::IngressPreparation)
+            })?;
+    let deadline =
+        tokio::time::Instant::now() + pplx_space_ingress_admission::preparation_timeout();
     let request_headers = request.headers().clone();
     let prepared = before_stream_deadline(
         &state.stream_shutdown_token,
@@ -993,7 +1057,7 @@ async fn ecw_service_proxy(
     .await;
     let Some(prepared) = prepared else {
         if is_upgrade_request(&request_headers) {
-            pplx_space_metrics::data_plane::attach(ECW_SERVICE_STREAM_KIND, "draining");
+            crate::metrics::attach(ECW_SERVICE_STREAM_KIND, "draining");
         }
         return Err(EcwProxyError::draining());
     };
@@ -1130,12 +1194,12 @@ async fn ecw_service_ingress_proxy_with_io(
             )
             .await
             {
-                Ok(close) => pplx_space_metrics::data_plane::stream_closed(
+                Ok(close) => crate::metrics::stream_closed(
                     ECW_SERVICE_STREAM_KIND,
                     close.result_label(),
                 ),
                 Err(error) => {
-                    pplx_space_metrics::data_plane::stream_closed(
+                    crate::metrics::stream_closed(
                         ECW_SERVICE_STREAM_KIND,
                         "proxy_error",
                     );
@@ -1168,7 +1232,7 @@ fn record_service_port_ingress_open(
     result: ServicePortIngressOpenResult,
     reason: ServicePortIngressOpenReason,
 ) {
-    pplx_space_metrics::data_plane::service_port_ingress_open(result, reason);
+    crate::metrics::service_port_ingress_open(result, reason);
 }
 
 fn service_port_ingress_open_reason(error: &tonic::Status) -> ServicePortIngressOpenReason {
@@ -1227,8 +1291,8 @@ async fn open_service_port_ingress_io(
     // Enrichment must not change ingress admission or route-repair behavior.
     let trace_context = u16::try_from(port)
         .ok()
-        .and_then(|value| pplx_space_common_core::types::GuestPort::try_from_u16(value).ok())
-        .map(|port| pplx_space_common_grpc::SandboxTraceContext {
+        .and_then(|value| pplx_space_network_roles::GuestPort::try_from_u16(value).ok())
+        .map(|port| pplx_space_sandbox_grpc::SandboxTraceContext {
             sandbox_id: *sandbox_id,
             port,
             route_generation: route_generation.try_into().ok(),
@@ -1278,7 +1342,7 @@ async fn open_service_port_ingress_io(
         tonic::metadata::MetadataValue::from_static("1"),
     );
     if let Some(context) = trace_context {
-        request.extensions_mut().insert(context);
+        context.mark(&mut request);
     }
     let response = client
         .service_port_ingress(request)
@@ -1460,7 +1524,7 @@ where
         biased;
         _ = shutdown_token.cancelled() => { progress.abort.cancel(); Ok(()) },
         _ = progress.expired(pplx_space_net_gateway_client::service_port_ingress_idle_timeout_from_env()) => {
-            pplx_space_metrics::data_plane::ingress_completion_timeout();
+            crate::metrics::ingress_completion_timeout();
             Err(ServicePortIngressPumpError::Io(std::io::Error::new(std::io::ErrorKind::TimedOut, "ingress completion timed out")))
         },
         _ = complete.cancelled() => {
@@ -1481,7 +1545,7 @@ where
 }
 
 fn record_ecw_sandbox_proxy_response(status: StatusCode) {
-    pplx_space_metrics::data_plane::response(
+    crate::metrics::response(
         ResponseSurface::Ecw,
         ResponseOrigin::SandboxTraffic,
         ResponseKind::ProxiedStatus,
@@ -1691,10 +1755,7 @@ fn schedule_ecw_sandbox_service_route_repair(
     ) {
         EcwRouteRepairSchedule::Enqueue => {}
         EcwRouteRepairSchedule::Coalesce { cooldown_remaining } => {
-            pplx_space_metrics::data_plane::route_repair(
-                RouteRepairSurface::Ecw,
-                RouteRepairResult::Coalesced,
-            );
+            crate::metrics::route_repair(RouteRepairSurface::Ecw, RouteRepairResult::Coalesced);
             tracing::debug!(
                 sandbox_id = %target.sandbox_id,
                 port = target.port,
@@ -1706,18 +1767,12 @@ fn schedule_ecw_sandbox_service_route_repair(
         }
     }
 
-    pplx_space_metrics::data_plane::route_repair(
-        RouteRepairSurface::Ecw,
-        RouteRepairResult::Enqueued,
-    );
+    crate::metrics::route_repair(RouteRepairSurface::Ecw, RouteRepairResult::Enqueued);
     let state = state.clone();
     let repair_tasks = state.upgrade_tasks.clone();
     repair_tasks.spawn(async move {
         reset_ecw_sandbox_service_route(&state, &target, &route, diagnostic_message.as_str()).await;
-        pplx_space_metrics::data_plane::route_repair(
-            RouteRepairSurface::Ecw,
-            RouteRepairResult::Completed,
-        );
+        crate::metrics::route_repair(RouteRepairSurface::Ecw, RouteRepairResult::Completed);
     });
 }
 

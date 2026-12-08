@@ -6,7 +6,9 @@ use axum::{
     http::{HeaderMap, Method},
     routing::get,
 };
-use pplx_space_common_core::sql;
+use futures_util::FutureExt;
+use http_body_util::BodyExt;
+use pplx_space_accounts::{OrgId, UserId};
 use pplx_space_db_test_fixtures::{SEED_ORG_ID, SEED_USER_ID, TestDbResult, pg_test_db};
 use pplx_space_public_api::{DATA_PLANE_SESSION_EVENTS_PATH_TEMPLATE, PublicSandboxId};
 use serde_json::{Value, json};
@@ -99,28 +101,30 @@ struct Fixture {
 
 async fn fixture(proxy: Option<CommandStreamProxy>) -> TestDbResult<Fixture> {
     let db = pg_test_db().await?;
-    sqlx::query(sql!(
-        "INSERT INTO api_keys (id, org_id, name, key_hash, allowed_surfaces)
-         VALUES ($1, $2, 'command-stream-test', $3, ARRAY['native'])"
-    ))
-    .bind(Uuid::now_v7())
-    .bind(SEED_ORG_ID)
-    .bind(crate::auth::hash_token(KEY))
-    .execute(&db.pool)
+    crate::test_support::create_creatorless_api_key(
+        &db.pool,
+        OrgId::from_uuid(SEED_ORG_ID),
+        "command-stream-test",
+        &crate::auth::hash_token(KEY),
+    )
     .await?;
     let sandbox = PublicSandboxId::from_uuid(Uuid::now_v7());
-    sqlx::query(sql!(
-        "INSERT INTO sandboxes (id, user_id, org_id, lifecycle, network_policy_override_json,
-             network_policy_generation)
-         VALUES ($1, $2, $3, 'started', $4, 1)"
-    ))
-    .bind(sandbox.as_uuid())
-    .bind(SEED_USER_ID)
-    .bind(SEED_ORG_ID)
-    .bind(sqlx::types::Json(
-        pplx_space_net_common::NetworkPolicyV1::default(),
-    ))
-    .execute(&db.pool)
+    let network_policy = serde_json::to_value(pplx_space_net_common::NetworkPolicyV1::default())?;
+    crate::test_support::seed_sandbox(
+        &db.pool,
+        crate::test_support::SandboxSeed {
+            network_policy_override: Some(&network_policy),
+            placement: crate::test_support::SeedPlacement::OnNode(Some(
+                pplx_space_accounts::NodeId::new(),
+            )),
+            ..crate::test_support::SandboxSeed::new(
+                sandbox.into(),
+                UserId::from_uuid(SEED_USER_ID),
+                OrgId::from_uuid(SEED_ORG_ID),
+                pplx_space_sandbox_model::SandboxLifecycle::Started,
+            )
+        },
+    )
     .await?;
     let mut state = AppState::from_pool(db.pool.clone()).await?;
     state.command_stream = proxy;
@@ -160,23 +164,8 @@ async fn post_command_body(
     accept: Option<&str>,
     body: &Value,
 ) -> TestDbResult<Answer> {
-    let mut request = Request::builder()
-        .method(Method::POST)
-        .uri(&fixture.commands_path)
-        .header(header::AUTHORIZATION, format!("Bearer {KEY}"))
-        .header(header::CONTENT_TYPE, "application/json");
-    if let Some(key) = idempotency_key {
-        request = request.header("idempotency-key", key);
-    }
-    if let Some(accept) = accept {
-        request = request.header(header::ACCEPT, accept);
-    }
-    let body = serde_json::to_vec(body)?;
-    let response = fixture
-        .app
-        .clone()
-        .oneshot(request.body(Body::from(body))?)
-        .await?;
+    let request = command_request(fixture, idempotency_key, accept, body)?;
+    let response = fixture.app.clone().oneshot(request).await?;
     let status = response.status();
     let content_type = response
         .headers()
@@ -189,6 +178,27 @@ async fn post_command_body(
         content_type,
         body: String::from_utf8(body.to_vec())?,
     })
+}
+
+fn command_request(
+    fixture: &Fixture,
+    idempotency_key: Option<&str>,
+    accept: Option<&str>,
+    body: &Value,
+) -> TestDbResult<Request<Body>> {
+    let mut request = Request::builder()
+        .method(Method::POST)
+        .uri(&fixture.commands_path)
+        .header(header::AUTHORIZATION, format!("Bearer {KEY}"))
+        .header(header::CONTENT_TYPE, "application/json");
+    if let Some(key) = idempotency_key {
+        request = request.header("idempotency-key", key);
+    }
+    if let Some(accept) = accept {
+        request = request.header(header::ACCEPT, accept);
+    }
+    let body = serde_json::to_vec(body)?;
+    Ok(request.body(Body::from(body))?)
 }
 
 /// Splits the relayed body into the leading `command` handle and the rest.
@@ -438,21 +448,43 @@ async fn shutdown_ends_relayed_streams() -> TestDbResult<()> {
     let shutdown = CancellationToken::new();
     let fixture = fixture(Some(CommandStreamProxy::new(&origin, shutdown.clone())?)).await?;
 
-    let answer = tokio::spawn(async move {
-        post_command(&fixture, Some("held"), Some("text/event-stream"))
-            .await
-            .map(|answer| answer.body)
-            .map_err(|error| error.to_string())
-    });
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    assert!(!answer.is_finished(), "held stream ended on its own");
+    let request = command_request(
+        &fixture,
+        Some("held"),
+        Some("text/event-stream"),
+        &json!({"command": ["echo", "hello"]}),
+    )?;
+    let response = fixture.app.clone().oneshot(request).await?;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let mut body = response.into_body();
+
+    // Read until the data plane's event has been relayed, so shutdown lands
+    // on a live relay rather than racing the stream's start.
+    let attached = b"event: attached\ndata: {}\n\n";
+    let mut received = Vec::new();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while !received.ends_with(attached) {
+            let frame = body.frame().await.expect("held stream ended on its own")?;
+            if let Ok(data) = frame.into_data() {
+                received.extend_from_slice(&data);
+            }
+        }
+        Ok::<_, axum::Error>(())
+    })
+    .await
+    .expect("the data plane's event is relayed")?;
+    assert!(
+        body.frame().now_or_never().is_none(),
+        "held stream ended or relayed more before shutdown"
+    );
+
     shutdown.cancel();
-    let body = tokio::time::timeout(Duration::from_secs(5), answer)
+    let rest = tokio::time::timeout(Duration::from_secs(5), body.collect())
         .await
-        .expect("stream ends on shutdown")
-        .unwrap()
-        .unwrap();
-    let (_, rest) = split_command_event(&body);
+        .expect("stream ends on shutdown")?
+        .to_bytes();
+    assert!(rest.is_empty(), "relayed after shutdown: {rest:?}");
+    let (_, rest) = split_command_event(std::str::from_utf8(&received)?);
     assert_eq!(rest, "event: attached\ndata: {}\n\n");
     Ok(())
 }

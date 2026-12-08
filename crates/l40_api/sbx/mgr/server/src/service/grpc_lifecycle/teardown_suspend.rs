@@ -59,13 +59,13 @@ pub(in crate::service) const PERMANENTLY_FAILED_UPLOAD_LIMIT: u64 = 2;
 /// lapses, isn't an attempt's failure. The failed jobs it counts persist across
 /// restarts until the jobs retention pruner removes them.
 pub(in crate::service) fn teardown_keyed_upload_use(
-    status: pplx_space_common_jobs::JobStatus,
-    failure: Option<pplx_space_common_jobs::JobFailure>,
+    status: crate::db::jobs::JobStatus,
+    failure: Option<crate::db::jobs::JobFailure>,
     scope: crate::snapshot_upload::UploadFailureScope,
     permanently_failed: u64,
 ) -> KeyedUploadUse {
+    use crate::db::jobs::JobFailure;
     use crate::snapshot_upload::UploadFailureScope;
-    use pplx_space_common_jobs::JobFailure;
     if !status.is_terminal() {
         return KeyedUploadUse::Join;
     }
@@ -82,7 +82,7 @@ pub(in crate::service) fn teardown_keyed_upload_use(
 }
 
 fn teardown_suspend_event_details(
-    execution_generation: pplx_space_common_core::types::ExecutionGeneration,
+    execution_generation: pplx_space_sandbox_model::ExecutionGeneration,
     trigger: SandboxEventTrigger,
 ) -> SandboxEventDetails {
     SandboxEventDetails::default()
@@ -137,7 +137,7 @@ impl TerminalTeardownSuspend {
             Self::AwaitingDelete => Some(teardown_suspend_prepare_response(
                 TeardownSuspendOutcome::Pending,
                 Some("sandbox is deleting; its delete receipt releases this execution".to_string()),
-                pplx_space_metrics::sandbox::worker::TeardownSuspendPrepareOutcome::Pending,
+                crate::metrics::sandbox::worker::TeardownSuspendPrepareOutcome::Pending,
                 started_at,
             )),
             Self::Deleted => Some(deleted_teardown_suspend_response(started_at)),
@@ -151,7 +151,7 @@ fn deleted_teardown_suspend_response(
     teardown_suspend_prepare_response(
         TeardownSuspendOutcome::Deleted,
         Some("a generation-fenced local delete covers this execution".to_string()),
-        pplx_space_metrics::sandbox::worker::TeardownSuspendPrepareOutcome::Deleted,
+        crate::metrics::sandbox::worker::TeardownSuspendPrepareOutcome::Deleted,
         started_at,
     )
 }
@@ -159,10 +159,10 @@ fn deleted_teardown_suspend_response(
 fn teardown_suspend_prepare_response(
     outcome: TeardownSuspendOutcome,
     reason: Option<String>,
-    metric_outcome: pplx_space_metrics::sandbox::worker::TeardownSuspendPrepareOutcome,
+    metric_outcome: crate::metrics::sandbox::worker::TeardownSuspendPrepareOutcome,
     started_at: std::time::Instant,
 ) -> Response<PrepareTeardownSuspendResponse> {
-    pplx_space_metrics::sandbox::worker::teardown_suspend_prepare(metric_outcome, started_at);
+    crate::metrics::sandbox::worker::teardown_suspend_prepare(metric_outcome, started_at);
     let span = tracing::Span::current();
     span.record("grpc.response.outcome", outcome.as_str_name());
     if let Some(reason) = reason.as_deref() {
@@ -183,13 +183,13 @@ fn durable_teardown_suspend_prepare_response(
         Status::internal("durable teardown suspend is missing its published artifact")
     })?;
     let artifact_kind = match artifact.artifact_kind {
-        pplx_space_common_core::types::ArtifactKind::Disk => crate::proto::ArtifactKind::Disk,
-        pplx_space_common_core::types::ArtifactKind::Full => crate::proto::ArtifactKind::Full,
+        pplx_space_snapshot_model::ArtifactKind::Disk => crate::proto::ArtifactKind::Disk,
+        pplx_space_snapshot_model::ArtifactKind::Full => crate::proto::ArtifactKind::Full,
     };
     let mut response = teardown_suspend_prepare_response(
         TeardownSuspendOutcome::Durable,
         None,
-        pplx_space_metrics::sandbox::worker::TeardownSuspendPrepareOutcome::Durable,
+        crate::metrics::sandbox::worker::TeardownSuspendPrepareOutcome::Durable,
         started_at,
     )
     .into_inner();
@@ -205,7 +205,7 @@ fn durable_teardown_suspend_prepare_response(
 /// The wake and artifact locks the teardown driver holds for its whole run.
 type TeardownSuspendLocks = (
     crate::auto_lifecycle::LifecycleMutexGuard,
-    crate::auto_lifecycle::LifecycleMutexGuard,
+    crate::service::write_gate::ArtifactWriteGuard,
 );
 
 impl SandboxManagerService {
@@ -224,7 +224,7 @@ impl SandboxManagerService {
         // Runtime attachment establishes this node-local lease from the route
         // identity already passed down with the execution.
         let execution_generation =
-            pplx_space_common_core::types::ExecutionGeneration::new(req.execution_generation)
+            pplx_space_sandbox_model::ExecutionGeneration::new(req.execution_generation)
                 .map_err(|error| Status::invalid_argument(error.to_string()))?;
         let span = tracing::Span::current();
         span.record("sandbox_id", tracing::field::display(sandbox_id));
@@ -258,7 +258,7 @@ impl SandboxManagerService {
             return Ok(teardown_suspend_prepare_response(
                 TeardownSuspendOutcome::Pending,
                 Some("sandbox record is not present on this node".to_string()),
-                pplx_space_metrics::sandbox::worker::TeardownSuspendPrepareOutcome::Pending,
+                crate::metrics::sandbox::worker::TeardownSuspendPrepareOutcome::Pending,
                 metric_started_at,
             ));
         };
@@ -267,14 +267,14 @@ impl SandboxManagerService {
             return Ok(teardown_suspend_prepare_response(
                 TeardownSuspendOutcome::Superseded,
                 Some("a generation-fenced activation rollback retired this execution".to_string()),
-                pplx_space_metrics::sandbox::worker::TeardownSuspendPrepareOutcome::Superseded,
+                crate::metrics::sandbox::worker::TeardownSuspendPrepareOutcome::Superseded,
                 metric_started_at,
             ));
         }
 
         let local_generation = match evidence.runtime_generation {
             Some(generation) => generation,
-            None if status.state == SandboxState::Suspended => execution_generation,
+            None if status.state.is_unowned(SandboxState::Suspended) => execution_generation,
             None => {
                 if let Some(response) = self
                     .close_terminal_teardown_suspend(&sandbox_id_string, execution_generation)?
@@ -285,7 +285,7 @@ impl SandboxManagerService {
                 return Ok(teardown_suspend_prepare_response(
                     TeardownSuspendOutcome::Pending,
                     Some("local runtime execution generation is not available".to_string()),
-                    pplx_space_metrics::sandbox::worker::TeardownSuspendPrepareOutcome::Pending,
+                    crate::metrics::sandbox::worker::TeardownSuspendPrepareOutcome::Pending,
                     metric_started_at,
                 ));
             }
@@ -295,13 +295,13 @@ impl SandboxManagerService {
                 (
                     TeardownSuspendOutcome::Superseded,
                     "a newer local execution owns generation suspend",
-                    pplx_space_metrics::sandbox::worker::TeardownSuspendPrepareOutcome::Superseded,
+                    crate::metrics::sandbox::worker::TeardownSuspendPrepareOutcome::Superseded,
                 )
             } else {
                 (
                     TeardownSuspendOutcome::Pending,
                     "the requested execution does not own the local runtime",
-                    pplx_space_metrics::sandbox::worker::TeardownSuspendPrepareOutcome::Pending,
+                    crate::metrics::sandbox::worker::TeardownSuspendPrepareOutcome::Pending,
                 )
             };
             return Ok(teardown_suspend_prepare_response(
@@ -314,11 +314,11 @@ impl SandboxManagerService {
         // A completed STOP has already released this execution's runtime;
         // retain its disk and let containerd discard only the obsolete task.
         // Cleanup preserves the retired generation as the release witness.
-        if status.state == SandboxState::Stopped {
+        if status.state.is_unowned(SandboxState::Stopped) {
             return Ok(teardown_suspend_prepare_response(
                 TeardownSuspendOutcome::Superseded,
                 Some("a generation-fenced stop retired this execution".to_string()),
-                pplx_space_metrics::sandbox::worker::TeardownSuspendPrepareOutcome::Superseded,
+                crate::metrics::sandbox::worker::TeardownSuspendPrepareOutcome::Superseded,
                 metric_started_at,
             ));
         }
@@ -330,7 +330,7 @@ impl SandboxManagerService {
             return Ok(teardown_suspend_prepare_response(
                 TeardownSuspendOutcome::Superseded,
                 Some("a newer local execution owns generation suspend".to_string()),
-                pplx_space_metrics::sandbox::worker::TeardownSuspendPrepareOutcome::Superseded,
+                crate::metrics::sandbox::worker::TeardownSuspendPrepareOutcome::Superseded,
                 metric_started_at,
             ));
         }
@@ -341,7 +341,10 @@ impl SandboxManagerService {
             return Ok(response);
         }
         if action == TeardownSuspendAction::BeginOrJoin
-            && matches!(status.state, SandboxState::Started | SandboxState::Paused)
+            && matches!(
+                status.state.unowned(),
+                Some(SandboxState::Started | SandboxState::Paused)
+            )
         {
             let db = self.db_conn()?;
             match crate::db::begin_teardown_suspend_operation(
@@ -354,7 +357,7 @@ impl SandboxManagerService {
                     return Ok(teardown_suspend_prepare_response(
                         TeardownSuspendOutcome::Superseded,
                         Some("a newer local execution owns generation suspend".to_string()),
-                        pplx_space_metrics::sandbox::worker::TeardownSuspendPrepareOutcome::Superseded,
+                        crate::metrics::sandbox::worker::TeardownSuspendPrepareOutcome::Superseded,
                         metric_started_at,
                     ));
                 }
@@ -376,7 +379,7 @@ impl SandboxManagerService {
             .is_none_or(|operation| operation.execution_generation <= execution_generation);
         let mut bound_existing_suspend = false;
         if action == TeardownSuspendAction::BeginOrJoin
-            && status.state == SandboxState::Suspended
+            && status.state.is_unowned(SandboxState::Suspended)
             && !has_exact_operation
             && can_bind_execution
         {
@@ -391,7 +394,7 @@ impl SandboxManagerService {
                     return Ok(teardown_suspend_prepare_response(
                         TeardownSuspendOutcome::Superseded,
                         Some("a newer local execution owns generation suspend".to_string()),
-                        pplx_space_metrics::sandbox::worker::TeardownSuspendPrepareOutcome::Superseded,
+                        crate::metrics::sandbox::worker::TeardownSuspendPrepareOutcome::Superseded,
                         metric_started_at,
                     ));
                 }
@@ -410,7 +413,7 @@ impl SandboxManagerService {
                 SandboxEventType::ExecutionSuspendRequested,
                 SandboxEventSource::SbxManager,
                 teardown_suspend_event_details(execution_generation, event_trigger)
-                    .with_from_state(SandboxState::Suspended.to_string()),
+                    .with_from_status(SandboxState::Suspended),
             );
         }
         if status.is_durable_for(execution_generation) {
@@ -443,13 +446,16 @@ impl SandboxManagerService {
                 && operation.execution_generation == execution_generation
         });
         let begin_new = action == TeardownSuspendAction::BeginOrJoin
-            && matches!(state, SandboxState::Started | SandboxState::Paused);
+            && matches!(
+                state.unowned(),
+                Some(SandboxState::Started | SandboxState::Paused)
+            );
         if begin_new || resume_persisted {
             self.spawn_teardown_suspend_driver(sandbox_id, execution_generation, event_trigger);
             return Ok(teardown_suspend_prepare_response(
                 TeardownSuspendOutcome::Pending,
                 None,
-                pplx_space_metrics::sandbox::worker::TeardownSuspendPrepareOutcome::Pending,
+                crate::metrics::sandbox::worker::TeardownSuspendPrepareOutcome::Pending,
                 metric_started_at,
             ));
         }
@@ -459,7 +465,7 @@ impl SandboxManagerService {
                 "sandbox is {} without a durable teardown artifact",
                 state
             )),
-            pplx_space_metrics::sandbox::worker::TeardownSuspendPrepareOutcome::Pending,
+            crate::metrics::sandbox::worker::TeardownSuspendPrepareOutcome::Pending,
             metric_started_at,
         ))
     }
@@ -478,7 +484,7 @@ impl SandboxManagerService {
     pub(super) fn close_terminal_teardown_suspend(
         &self,
         sandbox_id: &str,
-        generation: pplx_space_common_core::types::ExecutionGeneration,
+        generation: pplx_space_sandbox_model::ExecutionGeneration,
     ) -> Result<TerminalTeardownSuspend, Status> {
         let db = self.db_conn()?;
         let state = crate::db::read::sandbox(&db, sandbox_id)
@@ -492,9 +498,12 @@ impl SandboxManagerService {
         let exact = operation
             .as_ref()
             .filter(|operation| operation.execution_generation == generation);
-        let reason = match state {
-            Some(SandboxState::Quarantined) => Some(crate::db::TeardownSuspendFailure::Quarantined),
-            Some(SandboxState::Deleting) => Some(crate::db::TeardownSuspendFailure::Deleting),
+        // `None` is a missing row; a cleanup-owned one is `Some(None)`.
+        let reason = match state.map(SandboxStatus::unowned) {
+            Some(Some(SandboxState::Quarantined)) => {
+                Some(crate::db::TeardownSuspendFailure::Quarantined)
+            }
+            Some(Some(SandboxState::Deleting)) => Some(crate::db::TeardownSuspendFailure::Deleting),
             None if crate::db::now_epoch_i64()
                 .and_then(|now| {
                     crate::db::read::sandbox_view(&db, sandbox_id)
@@ -615,7 +624,7 @@ impl SandboxManagerService {
     pub(in crate::service) fn spawn_teardown_suspend_driver(
         &self,
         sandbox_id: SandboxId,
-        execution_generation: pplx_space_common_core::types::ExecutionGeneration,
+        execution_generation: pplx_space_sandbox_model::ExecutionGeneration,
         event_trigger: SandboxEventTrigger,
     ) -> TeardownSuspendDriverAdmission {
         let due = self.db_conn().and_then(|db| {
@@ -640,7 +649,7 @@ impl SandboxManagerService {
         let permit = match Arc::clone(&self.teardown_suspend_driver_sem).try_acquire_owned() {
             Ok(permit) => permit,
             Err(_) => {
-                pplx_space_metrics::sandbox::worker::teardown_suspend_driver_saturated();
+                crate::metrics::sandbox::worker::teardown_suspend_driver_saturated();
                 tracing::debug!(
                     %sandbox_id,
                         "generation suspend driver capacity is full; caller polling will retry admission"
@@ -695,7 +704,7 @@ impl SandboxManagerService {
     pub(super) async fn drive_teardown_suspend(
         &self,
         sandbox_id: SandboxId,
-        execution_generation: pplx_space_common_core::types::ExecutionGeneration,
+        execution_generation: pplx_space_sandbox_model::ExecutionGeneration,
         event_trigger: SandboxEventTrigger,
     ) -> Result<(), Status> {
         self.drive_teardown_suspend_in(
@@ -712,7 +721,7 @@ impl SandboxManagerService {
     pub(super) async fn drive_teardown_suspend_in(
         &self,
         sandbox_id: SandboxId,
-        execution_generation: pplx_space_common_core::types::ExecutionGeneration,
+        execution_generation: pplx_space_sandbox_model::ExecutionGeneration,
         event_trigger: SandboxEventTrigger,
         cache_dir: &std::path::Path,
     ) -> Result<(), Status> {
@@ -741,7 +750,7 @@ impl SandboxManagerService {
     /// idempotent registration.
     async fn teardown_drive_refusal_verdict(
         &self,
-        execution_generation: pplx_space_common_core::types::ExecutionGeneration,
+        execution_generation: pplx_space_sandbox_model::ExecutionGeneration,
         error: &Status,
     ) -> crate::snapshot_upload_jobs::RegistrationProbe {
         use crate::snapshot_upload_jobs::RegistrationProbe;
@@ -767,7 +776,7 @@ impl SandboxManagerService {
     pub(super) async fn settle_teardown_suspend_drive(
         &self,
         sandbox_id: SandboxId,
-        execution_generation: pplx_space_common_core::types::ExecutionGeneration,
+        execution_generation: pplx_space_sandbox_model::ExecutionGeneration,
         result: Result<(), Status>,
     ) -> Result<(), Status> {
         let Err(error) = &result else {
@@ -836,7 +845,7 @@ impl SandboxManagerService {
     pub(super) async fn settle_teardown_suspend_driver_failure(
         &self,
         sandbox_id: SandboxId,
-        execution_generation: pplx_space_common_core::types::ExecutionGeneration,
+        execution_generation: pplx_space_sandbox_model::ExecutionGeneration,
         result: Result<(), Status>,
         backup_lookup: Option<&OrgSnapshotConfigResolution>,
         release: Option<LocalArtifactId>,
@@ -908,7 +917,7 @@ impl SandboxManagerService {
     pub(super) fn record_teardown_suspend_driver_failure(
         &self,
         sandbox_id: SandboxId,
-        execution_generation: pplx_space_common_core::types::ExecutionGeneration,
+        execution_generation: pplx_space_sandbox_model::ExecutionGeneration,
         error: &Status,
         backup_lookup: Option<&OrgSnapshotConfigResolution>,
     ) -> Result<(), Status> {
@@ -917,10 +926,10 @@ impl SandboxManagerService {
             .map_err(|error| Status::internal(format!("db error: {error}")))?;
         let reason = match local {
             None => Some(crate::db::TeardownSuspendFailure::Missing),
-            Some(row) if row.state == SandboxState::Quarantined => {
+            Some(row) if row.state.is_unowned(SandboxState::Quarantined) => {
                 Some(crate::db::TeardownSuspendFailure::Quarantined)
             }
-            Some(row) if row.state == SandboxState::Deleting => {
+            Some(row) if row.state.is_unowned(SandboxState::Deleting) => {
                 Some(crate::db::TeardownSuspendFailure::Deleting)
             }
             _ => None,
@@ -961,15 +970,20 @@ impl SandboxManagerService {
     async fn drive_teardown_suspend_inner(
         &self,
         sandbox_id: SandboxId,
-        execution_generation: pplx_space_common_core::types::ExecutionGeneration,
+        execution_generation: pplx_space_sandbox_model::ExecutionGeneration,
         event_trigger: SandboxEventTrigger,
         cache_dir: &std::path::Path,
     ) -> Result<(), Status> {
         let sandbox_id_string = sandbox_id.to_string();
         let wake_lock = self.auto_lifecycle.wake_lock(&sandbox_id_string);
         let wake_guard = wake_lock.lock_owned().await;
-        let artifact_lock = self.auto_lifecycle.artifact_lock(&sandbox_id_string);
-        let artifact_guard = artifact_lock.lock_owned().await;
+        let artifact_guard = self
+            .write_gate
+            .lock_for_capture(
+                &sandbox_id_string,
+                crate::service::write_gate::DrainCompatible::TeardownSuspend,
+            )
+            .await;
         let status = {
             let db = self.db_conn()?;
             crate::db::read::sandbox_view(&db, &sandbox_id_string)
@@ -996,7 +1010,7 @@ impl SandboxManagerService {
         // artifact under this generation. The artifact arm below then backs
         // it up and finalizes the runtime.
         let (wake_guard, artifact_guard, status) =
-            if status.state == SandboxState::Suspending && status.artifact.is_none() {
+            if status.state.is_unowned(SandboxState::Suspending) && status.artifact.is_none() {
                 let (wake_guard, artifact_guard) = self
                     .recover_teardown_suspend_publication(
                         &sandbox_id_string,
@@ -1012,7 +1026,7 @@ impl SandboxManagerService {
                         .map_err(|error| Status::internal(format!("db error: {error}")))?
                         .ok_or_else(|| Status::not_found("sandbox record no longer exists"))?
                 };
-                if status.state == SandboxState::Suspending && status.artifact.is_none() {
+                if status.state.is_unowned(SandboxState::Suspending) && status.artifact.is_none() {
                     return Err(Status::unavailable(
                         "teardown suspend publication is still pending",
                     ));
@@ -1022,8 +1036,10 @@ impl SandboxManagerService {
                 (wake_guard, artifact_guard, status)
             };
         let active_generation = Some(execution_generation);
-        let result: Result<(), Status> = match (status.state, status.artifact) {
-            (SandboxState::Started | SandboxState::Paused, _) => {
+        // A cleanup that owns the row (`None` here) pins its artifact as a
+        // suspending row does.
+        let result: Result<(), Status> = match (status.state.unowned(), status.artifact) {
+            (Some(SandboxState::Started | SandboxState::Paused), _) => {
                 let context = SuspendRequestContext::for_teardown(
                     sandbox_id_string.clone(),
                     execution_generation,
@@ -1038,12 +1054,9 @@ impl SandboxManagerService {
                 self.complete_suspend_snapshot_publication(publication)
                     .await
             }
-            (
-                SandboxState::Suspending
-                | SandboxState::CleanupRequired
-                | SandboxState::CleanupFailed,
-                Some(artifact),
-            ) if active_generation == Some(execution_generation) => {
+            (Some(SandboxState::Suspending) | None, Some(artifact))
+                if active_generation == Some(execution_generation) =>
+            {
                 let sandbox = self.lookup_sandbox(&sandbox_id_string)?;
                 let format = reupload_format_from_sidecar(&artifact.local_path)?;
                 self.ensure_teardown_suspend_backup(
@@ -1068,7 +1081,7 @@ impl SandboxManagerService {
                 mark_sandbox_dirty(&self.db, &sandbox_id_string);
                 Ok(())
             }
-            (SandboxState::Suspended, Some(artifact))
+            (Some(SandboxState::Suspended), Some(artifact))
                 if active_generation == Some(execution_generation) =>
             {
                 let sandbox = self.lookup_sandbox(&sandbox_id_string)?;
@@ -1084,9 +1097,9 @@ impl SandboxManagerService {
                 )
                 .await
             }
-            (state, _) => Err(Status::failed_precondition(format!(
+            _ => Err(Status::failed_precondition(format!(
                 "cannot continue teardown suspend from {}",
-                state
+                status.state
             ))),
         };
         result?;
@@ -1154,7 +1167,7 @@ impl SandboxManagerService {
     fn ensure_teardown_suspend_owner(
         &self,
         sandbox_id: &str,
-        execution_generation: pplx_space_common_core::types::ExecutionGeneration,
+        execution_generation: pplx_space_sandbox_model::ExecutionGeneration,
     ) -> Result<(), Status> {
         let status = {
             let db = self
@@ -1195,7 +1208,7 @@ impl SandboxManagerService {
     fn complete_teardown_suspend_operation(
         &self,
         sandbox_id: &str,
-        execution_generation: pplx_space_common_core::types::ExecutionGeneration,
+        execution_generation: pplx_space_sandbox_model::ExecutionGeneration,
         event_trigger: SandboxEventTrigger,
     ) -> Result<(), Status> {
         let completed = {
@@ -1240,7 +1253,7 @@ impl SandboxManagerService {
                 SandboxEventSource::SbxManager,
                 teardown_suspend_event_details(execution_generation, event_trigger)
                     .result("durable")
-                    .with_to_state(SandboxState::Suspended.to_string()),
+                    .with_to_status(SandboxState::Suspended),
             );
         }
         Ok(())
@@ -1299,6 +1312,14 @@ impl SandboxManagerService {
         // The verdict a rejoined refusal leaves with, so the settle needn't
         // ask the cluster again.
         let mut verdict = None;
+        // Beyond the capture's record, only an earlier upload of these bytes
+        // that marked the generation as the capture's own vouches for it; one
+        // the teardown merely supplies doesn't. Read before the match below
+        // takes the job.
+        let earlier_upload_vouches = super::artifact_backup::earlier_upload_vouches(
+            persisted_job.as_ref(),
+            backup.registration_generation(),
+        );
         let joined = match persisted_job {
             Some(job) => match self.teardown_use_of_upload(&backup, &job)? {
                 KeyedUploadUse::Join => {
@@ -1355,6 +1376,7 @@ impl SandboxManagerService {
                         &backup.artifact.local_path,
                         backup.format,
                         backup.registration_generation(),
+                        earlier_upload_vouches,
                     )
                     .await
                     .map_err(|error| {
@@ -1379,7 +1401,7 @@ impl SandboxManagerService {
             // lookup of that rule: the next drive rejoins and marks it then.
             if matches!(
                 job.failure,
-                Some(pplx_space_common_jobs::JobFailure::Permanent { .. })
+                Some(crate::db::jobs::JobFailure::Permanent { .. })
             ) && self
                 .teardown_use_of_upload(&backup, &job)
                 .is_ok_and(|then| then == KeyedUploadUse::Join)
@@ -1395,7 +1417,7 @@ impl SandboxManagerService {
             );
             if matches!(
                 job.failure,
-                Some(pplx_space_common_jobs::JobFailure::Permanent { .. })
+                Some(crate::db::jobs::JobFailure::Permanent { .. })
             ) {
                 error = teardown_backup_failure_status(error, backup.artifact.local_artifact_id);
                 if let Some(verdict) = verdict {
@@ -1422,7 +1444,7 @@ impl SandboxManagerService {
     pub(super) fn teardown_use_of_upload(
         &self,
         backup: &TeardownSuspendBackup<'_>,
-        job: &pplx_space_common_jobs::Job,
+        job: &crate::db::jobs::Job,
     ) -> Result<KeyedUploadUse, Status> {
         #[derive(serde::Deserialize)]
         struct RecordedScope {
@@ -1431,7 +1453,7 @@ impl SandboxManagerService {
         }
         let status = job
             .status
-            .parse::<pplx_space_common_jobs::JobStatus>()
+            .parse::<crate::db::jobs::JobStatus>()
             .map_err(|error| {
                 Status::internal(format!(
                     "persisted artifact backup status is invalid for {}: {error}",

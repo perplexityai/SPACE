@@ -210,6 +210,7 @@ fn inventory(runtimes: Vec<RuntimeInstallation>) -> RuntimeInventory {
     RuntimeInventory {
         runtimes,
         components: vec![kernel("vmlinux-6.1.158", 0x42, true, true)],
+        custom_kernels: BTreeMap::new(),
         defaults: Vec::new(),
         fingerprints: Vec::new(),
         environments: BTreeMap::new(),
@@ -392,6 +393,7 @@ fn pinned_starts_select_the_exact_kernel_digest() {
                 kernel("vmlinux-6.1.158", 0x42, true, true),
                 kernel("vmlinux-6.6.92", 0x43, false, false),
             ],
+            custom_kernels: BTreeMap::new(),
             defaults: Vec::new(),
             fingerprints: Vec::new(),
             environments: BTreeMap::new(),
@@ -431,6 +433,7 @@ fn digest_matches_even_when_kernel_labels_differ() {
     let inventory = RuntimeInventory {
         runtimes: vec![installation("1.16.0", "10.0.0")],
         components: vec![kernel("legacy-424242424242", 0x42, true, true)],
+        custom_kernels: BTreeMap::new(),
         defaults: Vec::new(),
         fingerprints: Vec::new(),
         environments: BTreeMap::new(),
@@ -468,6 +471,7 @@ fn persisted_restore_does_not_require_the_recorded_kernel_to_be_installed() {
     let inventory = RuntimeInventory {
         runtimes: vec![installation("1.16.0", "10.0.0")],
         components: vec![kernel("unrelated-default", 0x42, true, true)],
+        custom_kernels: BTreeMap::new(),
         defaults: Vec::new(),
         fingerprints: Vec::new(),
         environments: BTreeMap::new(),
@@ -509,6 +513,7 @@ fn binding_availability_depends_on_the_operation() {
             inventory.environments.insert(
                 reference,
                 InstalledEnvironment {
+                    pinned_guest_stock_kernel: None,
                     runtime: if runtime_available {
                         Ok(installation("1.15.1", "9.0.0"))
                     } else {
@@ -581,6 +586,7 @@ fn runtime_and_component_inventories_are_independent() {
             kernel("vmlinux-6.1.158", 0x42, true, true),
             kernel("vmlinux-6.6.92", 0x43, false, false),
         ],
+        custom_kernels: BTreeMap::new(),
         defaults: Vec::new(),
         fingerprints: Vec::new(),
         environments: BTreeMap::new(),
@@ -612,6 +618,7 @@ fn legacy_metadata_uses_the_pinned_legacy_kernel() {
             kernel("vmlinux-6.1.158", 0x42, false, true),
             kernel("vmlinux-6.6.92", 0x43, true, false),
         ],
+        custom_kernels: BTreeMap::new(),
         defaults: Vec::new(),
         fingerprints: Vec::new(),
         environments: BTreeMap::new(),
@@ -1150,7 +1157,7 @@ fn restore_directory_metadata(path: &Path, before: &std::fs::Metadata) {
 fn bound_cold_boot_uses_the_recorded_runtime_and_never_the_node_default() {
     let component = kernel("6.18.44", 0x61, false, false);
     let candidate = requested("1.17.0", "12.0.0", vec![component.metadata.clone()])
-        .with_environment(pplx_space_common_core::types::EnvironmentReference::new(
+        .with_environment(pplx_space_execution_spec::EnvironmentReference::new(
             Digest::sha256([8; 32]),
         ));
     for candidate_present in [true, false] {
@@ -1217,6 +1224,7 @@ fn compatible_selection_preserves_exact_before_fallback() {
             inventory.environments.insert(
                 entry.definition().reference(),
                 InstalledEnvironment {
+                    pinned_guest_stock_kernel: None,
                     runtime: Ok(runtime),
                     components: Ok(vec![component]),
                 },
@@ -1293,6 +1301,7 @@ fn restore_falls_back_after_revocation_without_boot_files() {
         inventory.environments.insert(
             entry.definition().reference(),
             InstalledEnvironment {
+                pinned_guest_stock_kernel: None,
                 runtime: Ok(runtime),
                 components: Err(std::sync::Arc::new(
                     RuntimeInventoryError::NoCompatibleComponent(execution.components()[0].clone()),
@@ -1360,6 +1369,7 @@ fn transient_exact_source_failure_never_selects_another_consumer() {
                     inventory.environments.insert(
                         entry.definition().reference(),
                         InstalledEnvironment {
+                            pinned_guest_stock_kernel: None,
                             runtime: if entry.name() == "e0" {
                                 Err(std::sync::Arc::new(RuntimeInventoryError::ReadDir {
                                     path: "/synthetic/runtime".into(),
@@ -1431,6 +1441,7 @@ fn compatible_fallback_orders_versions_and_refuses_equal_ranked_identities() {
             inventory.environments.insert(
                 entry.definition().reference(),
                 InstalledEnvironment {
+                    pinned_guest_stock_kernel: None,
                     runtime: Ok(runtime),
                     components: Ok(vec![component]),
                 },
@@ -1563,6 +1574,7 @@ fn cold_boot_resolves_every_authenticated_boot_input() {
         default_for_new: false,
         legacy_default: false,
         integrity: ExecutionSourceIntegrity::CatalogSha256,
+        verity: None,
     };
     let requested = ExecutionMetadata::new(
         runtime.runtime.clone(),
@@ -1581,6 +1593,7 @@ fn cold_boot_resolves_every_authenticated_boot_input() {
         inventory.environments.insert(
             reference,
             InstalledEnvironment {
+                pinned_guest_stock_kernel: None,
                 runtime: Ok(runtime.clone()),
                 components: Ok(components),
             },
@@ -1633,11 +1646,13 @@ fn bound_firmware_resolution_never_borrows_a_default_kernel() {
     inventory.environments.insert(
         entry.definition().reference(),
         InstalledEnvironment {
+            pinned_guest_stock_kernel: None,
             runtime: Ok(runtime),
             components: Ok(vec![ArtifactComponentInstallation {
                 metadata: requested.components()[0].clone(),
                 path: "/synthetic/firmware.fd".into(),
                 integrity: ExecutionSourceIntegrity::CatalogSha256,
+                verity: None,
                 default_for_new: false,
                 legacy_default: false,
             }]),

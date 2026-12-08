@@ -8,17 +8,18 @@ use crate::installs::{
 };
 use crate::protection::{self, AuditIdentity, PathRole};
 use crate::run::SERVICE_NAME;
-use pplx_space_common_core::host::linux::identities::{user_names, users};
-use pplx_space_common_core::types::{
-    ComponentIdentity, Digest, JobId, RuntimeIdentity, RuntimeKind, RuntimeVersion,
-};
-use pplx_space_common_svc::{LocalRole, UdsPeerAccount, UdsPeerAuthorizer, UdsPeerPrincipal};
+use pplx_space_accounts::JobId;
+use pplx_space_content_digest::Digest;
 use pplx_space_execution_common::proto::{self as execution, ArtifactComponentKind};
+use pplx_space_execution_spec::RuntimeVersion;
+use pplx_space_execution_spec::{ComponentIdentity, RuntimeIdentity, RuntimeKind};
+use pplx_space_host_layout::identities::{user_names, users};
 use pplx_space_node_runtime_core::runtime_inventory::diagnostic::{
     self, ArtifactKinds, ArtifactScan, DigestCache, ScanLimits, ScanRoots, SystemScanClock,
 };
 use pplx_space_node_runtime_manager_client::proto::runtime_manager_server::RuntimeManager;
 use pplx_space_node_runtime_manager_client::proto::{self, *};
+use pplx_space_uds_peer_auth::{LocalRole, UdsPeerAccount, UdsPeerAuthorizer, UdsPeerPrincipal};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tonic::{Request, Response, Status};
 
@@ -42,6 +43,16 @@ const ALLOW_INSTALL: &[UdsPeerPrincipal] = &[
     UdsPeerPrincipal::Role(LocalRole::Operator),
     UdsPeerPrincipal::Service(user_names::SPACE_NODECTL),
 ];
+
+/// How protection problems name this service and the node store, whose
+/// release and kernel roots are the audit's install roots.
+const AUDITED_SERVICE: &str = "the runtime manager";
+const AUDITED_INSTALL_STORE: &str = "the node store";
+
+/// The protection audit's identity for this process.
+pub(crate) fn audit_identity() -> AuditIdentity {
+    AuditIdentity::of_this_process(AUDITED_SERVICE, AUDITED_INSTALL_STORE)
+}
 
 #[derive(Clone)]
 pub struct RuntimeManagerService {
@@ -82,10 +93,13 @@ impl RuntimeManagerService {
             listing_slot: Arc::new(Semaphore::new(1)),
             digests: Arc::new(Mutex::new(DigestCache::default())),
             state_dir,
-            audit_identity: AuditIdentity::of_this_process(),
+            audit_identity: audit_identity(),
             peer_authorizer: UdsPeerAuthorizer::new_with_default_local_roles(
                 SERVICE_NAME.as_str(),
-                [UdsPeerAccount::with_linux_user(users::SPACE_NODECTL)],
+                [UdsPeerAccount::with_fallback_uid(
+                    users::SPACE_NODECTL.name,
+                    users::SPACE_NODECTL.uid,
+                )],
             ),
             kernel_source: Default::default(),
             installer: None,
@@ -155,7 +169,7 @@ fn parse_line(runtime: RuntimeKind, value: &str) -> Result<RuntimeLine, Status> 
 /// The release a runtime request names. The runtime must be named.
 fn parse_release(runtime_kind: i32, version: &str) -> Result<RuntimeIdentity, Status> {
     let kind = parse_runtime(runtime_kind, None)?;
-    let version = RuntimeVersion::parse(version.strip_prefix('v').unwrap_or(version))
+    let version = RuntimeVersion::parse(version.trim_prefix('v'))
         .map_err(|error| Status::invalid_argument(error.to_string()))?;
     Ok(RuntimeIdentity { kind, version })
 }
@@ -167,10 +181,10 @@ fn parse_component(
         value.ok_or_else(|| Status::invalid_argument("a component identity is required"))?;
     let kind = match ArtifactComponentKind::try_from(value.kind) {
         Ok(ArtifactComponentKind::Kernel) => {
-            pplx_space_common_core::types::ArtifactComponentKind::Kernel
+            pplx_space_execution_spec::ArtifactComponentKind::Kernel
         }
         Ok(ArtifactComponentKind::Firmware) => {
-            pplx_space_common_core::types::ArtifactComponentKind::Firmware
+            pplx_space_execution_spec::ArtifactComponentKind::Firmware
         }
         Ok(ArtifactComponentKind::Unspecified) | Err(_) => {
             return Err(Status::invalid_argument("a component kind is required"));
@@ -533,7 +547,7 @@ impl RuntimeManager for RuntimeManagerService {
                     continue;
                 };
                 let identity = crate::convert::component_identity(ComponentIdentity {
-                    kind: pplx_space_common_core::types::ArtifactComponentKind::Kernel,
+                    kind: pplx_space_execution_spec::ArtifactComponentKind::Kernel,
                     version: pin.version.clone(),
                     digest: pin.sha256,
                 });
@@ -587,8 +601,7 @@ impl RuntimeManager for RuntimeManagerService {
                 .await
                 .map_err(submit_status)?,
             RequestedArtifact::Component(component)
-                if component.kind
-                    != pplx_space_common_core::types::ArtifactComponentKind::Kernel =>
+                if component.kind != pplx_space_execution_spec::ArtifactComponentKind::Kernel =>
             {
                 installer
                     .install_boot_artifact(component)
@@ -644,8 +657,7 @@ impl RuntimeManager for RuntimeManagerService {
                 installer.uninstall_release(release, digest).await
             }
             RequestedArtifact::Component(component)
-                if component.kind
-                    != pplx_space_common_core::types::ArtifactComponentKind::Kernel =>
+                if component.kind != pplx_space_execution_spec::ArtifactComponentKind::Kernel =>
             {
                 installer.uninstall_boot_artifact(component).await
             }

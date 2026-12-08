@@ -132,3 +132,133 @@ fn a_pooled_create_answers_retryable_only_when_its_claim_was_released() {
         "demotion must only strip a retryable disposition, not rewrite a status"
     );
 }
+
+#[test]
+fn on_demand_create_and_post_rollback_errors_demote_when_sandbox_survives() {
+    use crate::controllers::substrate::{ActivationRejectionKind as K, SubstrateError as E};
+    use ControllerError as CE;
+    use StatusCode as S;
+    use pplx_space_sandbox_model::SandboxActivationAttemptId as AttId;
+
+    let (s503, s429) = (S::SERVICE_UNAVAILABLE, S::TOO_MANY_REQUESTS);
+    let (s500, s412, s409) = (
+        S::INTERNAL_SERVER_ERROR,
+        S::PRECONDITION_FAILED,
+        S::CONFLICT,
+    );
+    let hint = Duration::from_secs(2);
+    let no_hints = |e: &CE| {
+        e.retry_after().is_none()
+            && e.retry_after_header().is_none()
+            && e.retry_after_cause().is_none()
+    };
+    for (err, exp) in [
+        (CE::service_unavailable("u").with_retry_after(hint), s503),
+        (CE::rate_limited("s").with_retry_after_header(hint), s429),
+        (CE::lock_contention(), s503),
+    ] {
+        let rem = post_rollback_controller_error(err.clone(), true);
+        let ret = post_rollback_controller_error(err, false);
+        assert_eq!((rem.status(), ret.status()), (exp, s500));
+        assert!(!ret.is_lock_contention() && no_hints(&rem) && no_hints(&ret));
+    }
+    let ce409 = post_rollback_controller_error(CE::conflict("c"), false);
+    assert_eq!(ce409.status(), s409);
+
+    let (att, att2) = (AttId::new(), AttId::new());
+    let lc = ActivationLeaseCompletion {
+        generation: 2,
+        attempt_id: att2,
+    };
+    for (lc_in, rb_in, bg_in, exp) in [
+        (None, Some((3, att)), Some(9), (Some(3), Some(att))),
+        (Some(lc), Some((3, att)), Some(9), (Some(2), Some(att2))),
+        (None, None, Some(5), (Some(5), None)),
+    ] {
+        assert_eq!(resolve_create_execution_fence(lc_in, rb_in, bg_in), exp);
+    }
+    let m = String::new;
+    let rej = |kind, live_cap| E::AdmissionRejected {
+        message: m(),
+        retry_after: Some(hint),
+        kind,
+        live_cap,
+    };
+    let mk_transient = || {
+        let retry_msg = "abandoned; retry".into();
+        let tout = E::Timeout {
+            message: m(),
+            phase: None,
+        };
+        let rif = E::RestoreInFlight {
+            message: m(),
+            lease_remaining: Some(hint),
+        };
+        let aif = E::ActivationInFlight {
+            message: m(),
+            lease_remaining: hint,
+            same_target: false,
+            owner_attempt_id: att,
+        };
+        let u503 = [
+            E::Unavailable { message: retry_msg },
+            E::KubeApiUnavailable { message: m() },
+            E::SandboxNoPod { message: m() },
+            E::Unschedulable { message: m() },
+            E::RestoreUploadSettling { message: m() },
+            E::RestoreSourcePending { message: m() },
+            E::SuspendInFlight { message: m() },
+            E::NodeDeleteNotAdmitted { message: m() },
+            E::Cancelled { message: m() },
+            E::LockContention { message: m() },
+            tout,
+            E::NodeSealed {
+                message: m(),
+                orphaned: false,
+            },
+            E::NodeSealed {
+                message: m(),
+                orphaned: true,
+            },
+            rif,
+            aif,
+            rej(K::NoFreeSlot, false),
+            rej(K::UnscheduledPodBacklog, false),
+        ];
+        let r429 = [
+            rej(K::RateLimited, false),
+            rej(K::EmptyCluster, false),
+            rej(K::LiveCap, true),
+        ];
+        let m503 = u503.into_iter().map(|e| (e, s503));
+        m503.chain(r429.into_iter().map(|e| (e, s429)))
+            .collect::<Vec<_>>()
+    };
+
+    for ((e1, exp), (e2, _)) in mk_transient().into_iter().zip(mk_transient()) {
+        let rem = on_demand_create_terminal_error(e1, true);
+        let ret = on_demand_create_terminal_error(e2, false);
+        assert_eq!((rem.status(), ret.status()), (exp, s500));
+        assert!(no_hints(&rem) && no_hints(&ret) && !ret.to_string().ends_with("; retry"));
+        let retry_kind = ret.is_lock_contention()
+            || ret.is_cluster_admission_rejection()
+            || ret.is_live_cap_refusal();
+        assert!(!retry_kind);
+    }
+
+    for (det, exp) in [
+        (E::NotFound { message: m() }, S::NOT_FOUND),
+        (E::InvalidRequest { message: m() }, S::BAD_REQUEST),
+        (E::FailedPrecondition { message: m() }, s412),
+        (E::RestoreContextUnavailable { message: m() }, s412),
+        (E::Failed { message: m() }, s500),
+        (E::Conflict { message: m() }, s409),
+        (E::RetainedFilesystemOnlyCopy { message: m() }, s409),
+        (E::NodeTombstoned { message: m() }, s409),
+        (E::EvacuationClaimLost { message: m() }, s409),
+        (E::Unsupported { message: m() }, S::NOT_IMPLEMENTED),
+    ] {
+        let out = on_demand_create_terminal_error(det, false);
+        assert!(out.status() == exp && no_hints(&out));
+    }
+}

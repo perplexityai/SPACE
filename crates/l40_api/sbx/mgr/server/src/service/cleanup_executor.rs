@@ -1,4 +1,4 @@
-use pplx_space_common_core::types::JobId;
+use pplx_space_accounts::JobId;
 
 use super::cleanup::{AsyncCleanupRequest, CleanupAdmission, SynchronousCleanupRequest};
 use super::cleanup_support::{
@@ -9,7 +9,7 @@ use super::*;
 use crate::db::cleanup_jobs::{
     self, CleanupEligibility, CleanupFailure, CleanupOutcome, CleanupWork,
 };
-use pplx_space_common_jobs::{JobPriority, JobStatus};
+use crate::db::jobs::{JobPriority, JobStatus};
 
 type AttemptResult = Result<(), Status>;
 type CleanupResult = Result<CleanupOutcome, Status>;
@@ -226,7 +226,7 @@ impl SandboxManagerService {
             origin_trace_id = tracing::field::Empty,
             origin_sampled = tracing::field::Empty,
         );
-        pplx_space_common_svc::record_sandbox_id(&span, subject);
+        pplx_space_sandbox_grpc::record_sandbox_id(&span, subject);
         if attempt <= 1 || waiting.is_some() {
             pplx_space_observability::trace_propagation::link_root_to_origins(&span, origins);
         } else {
@@ -491,7 +491,7 @@ impl SandboxManagerService {
             } else {
                 [(0, background), (1, foreground)]
             };
-            foreground_first = !foreground_first;
+            foreground_first.toggle();
             let jobs = self
                 .storage(move |db| {
                     let tx = crate::db::Transaction::deferred(db).map_err(storage_status)?;
@@ -743,7 +743,7 @@ impl SandboxManagerService {
                     .map_err(|error| Status::internal(format!("encode cleanup result: {error}")))?;
                     cleanup_jobs::retry_running(db, &id, &failure, delay)
                         .map_err(storage_status)?;
-                    pplx_space_metrics::sandbox::worker::cleanup_retry();
+                    crate::metrics::sandbox::worker::cleanup_retry();
                 }
             }
             Ok(())

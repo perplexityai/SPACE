@@ -1,4 +1,5 @@
-use pplx_space_common_core::types::{OrgId, SnapshotId};
+use pplx_space_accounts::OrgId;
+use pplx_space_snapshot_model::SnapshotId;
 
 use std::{
     future::Future,
@@ -6,30 +7,29 @@ use std::{
     time::{Duration, Instant},
 };
 
-use pplx_space_common_core::types::{
-    ArtifactKind, BackupAttemptId, BackupSource, EcwCredentialEpoch, ExecutionGeneration,
-    SandboxId, SandboxLifecycle, SnapshotState,
-};
 use pplx_space_events::{
     SandboxEventDetails, SandboxEventSource, SandboxEventType, emit_sandbox_event,
 };
-use pplx_space_metrics::sandbox::api::SandboxApiMetricIdentity;
+use pplx_space_postgres_pool::Db;
 use pplx_space_public_api::{
     OperationState, PublicErrorCode, PublicForkOperationResult, PublicOperationResult,
 };
-use sqlx::PgPool;
+use pplx_space_sandbox_model::{
+    EcwCredentialEpoch, ExecutionGeneration, SandboxId, SandboxLifecycle,
+};
+use pplx_space_snapshot_model::{ArtifactKind, BackupAttemptId, BackupSource, SnapshotState};
 
-use crate::controllers::substrate::{
-    DurableSnapshotError, NodeAddressing, OwnedNodeApiTarget, SnapshotRef, Substrate,
-    SubstrateAdapter,
+use pplx_space_substrate::controller_error::ControllerError;
+use pplx_space_substrate::metrics::sandbox::api::SandboxApiMetricIdentity;
+use pplx_space_substrate::{
+    CopyDurableArtifact, DurableSnapshotError, NodeAddressing, OwnedNodeApiTarget, SnapshotRef,
+    SubstrateAdapter, fetch_sandbox,
 };
-use crate::controllers::{
-    ControllerError,
-    sandbox::{
-        FederatedSandboxCreateContext, RestoreForkDiskAsNewContext, SandboxController,
-        fetch_sandbox,
-    },
+
+use crate::controllers::sandbox::{
+    FederatedSandboxCreateContext, RestoreForkDiskAsNewContext, SandboxController,
 };
+use crate::controllers::substrate::Substrate;
 use crate::fork_operation_store::{
     CaptureLeaderObservation, ForkOperationStore, PrepareCopiedArtifact,
 };
@@ -39,8 +39,8 @@ use crate::fork_operations::{
     ForkWorkflowPhase, decode_fork_payload, fork_restore_activation_lease_seconds,
 };
 use crate::models::CreateSandboxRequest;
+use crate::public_operation_driver::PublicOperationExecutionResult;
 use crate::public_operations::{ClaimedPublicOperation, PublicOperationRequeueReason};
-use crate::public_sandbox_operations::PublicOperationExecutionResult;
 
 const RETRY_AFTER: Duration = Duration::from_secs(2);
 const MAX_SOURCE_REFREEZES: u8 = 3;
@@ -72,37 +72,33 @@ fn active_copy_node_target_is_complete(
 fn fork_metric_dimensions(
     payload: &serde_json::Value,
 ) -> (
-    pplx_space_metrics::sandbox_fork::ForkPhase,
-    pplx_space_metrics::sandbox_fork::ForkSourceLifecycle,
+    crate::metrics::sandbox_fork::ForkPhase,
+    crate::metrics::sandbox_fork::ForkSourceLifecycle,
 ) {
     let Ok(payload) = decode_fork_payload(payload.clone()) else {
         return (
-            pplx_space_metrics::sandbox_fork::ForkPhase::InvalidPayload,
-            pplx_space_metrics::sandbox_fork::ForkSourceLifecycle::Unfrozen,
+            crate::metrics::sandbox_fork::ForkPhase::InvalidPayload,
+            crate::metrics::sandbox_fork::ForkSourceLifecycle::Unfrozen,
         );
     };
     let phase = match payload.workflow_phase() {
-        ForkWorkflowPhase::SourceFreeze => {
-            pplx_space_metrics::sandbox_fork::ForkPhase::SourceFreeze
-        }
+        ForkWorkflowPhase::SourceFreeze => crate::metrics::sandbox_fork::ForkPhase::SourceFreeze,
         ForkWorkflowPhase::ArtifactMaterialization => {
-            pplx_space_metrics::sandbox_fork::ForkPhase::ArtifactMaterialization
+            crate::metrics::sandbox_fork::ForkPhase::ArtifactMaterialization
         }
-        ForkWorkflowPhase::TargetRestore => {
-            pplx_space_metrics::sandbox_fork::ForkPhase::TargetRestore
-        }
-        ForkWorkflowPhase::Completed => pplx_space_metrics::sandbox_fork::ForkPhase::Completed,
+        ForkWorkflowPhase::TargetRestore => crate::metrics::sandbox_fork::ForkPhase::TargetRestore,
+        ForkWorkflowPhase::Completed => crate::metrics::sandbox_fork::ForkPhase::Completed,
     };
     let source_lifecycle = match payload.source_lifecycle() {
-        None => pplx_space_metrics::sandbox_fork::ForkSourceLifecycle::Unfrozen,
+        None => crate::metrics::sandbox_fork::ForkSourceLifecycle::Unfrozen,
         Some(ForkSourceLifecycle::Started) => {
-            pplx_space_metrics::sandbox_fork::ForkSourceLifecycle::Started
+            crate::metrics::sandbox_fork::ForkSourceLifecycle::Started
         }
         Some(ForkSourceLifecycle::Paused) => {
-            pplx_space_metrics::sandbox_fork::ForkSourceLifecycle::Paused
+            crate::metrics::sandbox_fork::ForkSourceLifecycle::Paused
         }
         Some(ForkSourceLifecycle::Suspended) => {
-            pplx_space_metrics::sandbox_fork::ForkSourceLifecycle::Suspended
+            crate::metrics::sandbox_fork::ForkSourceLifecycle::Suspended
         }
     };
     (phase, source_lifecycle)
@@ -111,41 +107,39 @@ fn fork_metric_dimensions(
 fn classify_fork_attempt(
     result: &PublicOperationExecutionResult,
 ) -> (
-    pplx_space_metrics::sandbox_fork::ForkAttemptOutcome,
-    Option<pplx_space_metrics::sandbox_fork::ForkRetryKind>,
+    crate::metrics::sandbox_fork::ForkAttemptOutcome,
+    Option<crate::metrics::sandbox_fork::ForkRetryKind>,
 ) {
     let retry_kind = if result.state == OperationState::Queued {
         Some(match result.requeue_reason {
             PublicOperationRequeueReason::TransientFailure
             | PublicOperationRequeueReason::RetryDeferred => {
-                pplx_space_metrics::sandbox_fork::ForkRetryKind::TransientFailure
+                crate::metrics::sandbox_fork::ForkRetryKind::TransientFailure
             }
             PublicOperationRequeueReason::WorkflowProgress => {
-                pplx_space_metrics::sandbox_fork::ForkRetryKind::WorkflowProgress
+                crate::metrics::sandbox_fork::ForkRetryKind::WorkflowProgress
             }
             PublicOperationRequeueReason::ActivationBackpressure => {
-                pplx_space_metrics::sandbox_fork::ForkRetryKind::ActivationBackpressure
+                crate::metrics::sandbox_fork::ForkRetryKind::ActivationBackpressure
             }
         })
     } else {
         None
     };
     let outcome = match result.state {
-        OperationState::Succeeded => {
-            pplx_space_metrics::sandbox_fork::ForkAttemptOutcome::Succeeded
-        }
+        OperationState::Succeeded => crate::metrics::sandbox_fork::ForkAttemptOutcome::Succeeded,
         OperationState::Failed
         | OperationState::Canceled
         | OperationState::Expired
-        | OperationState::Other(_) => pplx_space_metrics::sandbox_fork::ForkAttemptOutcome::Failed,
+        | OperationState::Other(_) => crate::metrics::sandbox_fork::ForkAttemptOutcome::Failed,
         OperationState::Queued | OperationState::Running => match result.requeue_reason {
             PublicOperationRequeueReason::TransientFailure
             | PublicOperationRequeueReason::RetryDeferred => {
-                pplx_space_metrics::sandbox_fork::ForkAttemptOutcome::TransientRetry
+                crate::metrics::sandbox_fork::ForkAttemptOutcome::TransientRetry
             }
             PublicOperationRequeueReason::WorkflowProgress
             | PublicOperationRequeueReason::ActivationBackpressure => {
-                pplx_space_metrics::sandbox_fork::ForkAttemptOutcome::WorkflowWait
+                crate::metrics::sandbox_fork::ForkAttemptOutcome::WorkflowWait
             }
         },
     };
@@ -160,18 +154,19 @@ pub struct ForkSandboxOperationExecutor {
 }
 
 async fn failed_backup_attempt(
-    pool: &PgPool,
+    db: &Db,
     attempt_id: BackupAttemptId,
 ) -> Result<Option<String>, ForkExecutionError> {
-    let row = sqlx::query_as::<_, (String, Option<String>)>(pplx_space_common_core::sql!(
-        "SELECT state, failure_reason FROM snapshots WHERE id = $1"
-    ))
-    .bind(attempt_id.as_uuid())
-    .fetch_optional(pool)
-    .await
-    .map_err(ForkExecutionError::retry_error)?;
+    let row =
+        pplx_space_snapshot_store::attempt::status(db, SnapshotId::from_uuid(attempt_id.as_uuid()))
+            .await
+            .map_err(ForkExecutionError::retry_error)?;
 
-    let Some((state, reason)) = row else {
+    let Some(pplx_space_snapshot_store::attempt::AttemptStatus {
+        state,
+        failure_reason: reason,
+    }) = row
+    else {
         return Ok(None);
     };
     let state: SnapshotState = state.parse().map_err(ForkExecutionError::retry_error)?;
@@ -186,7 +181,7 @@ async fn failed_backup_attempt(
 }
 
 impl ForkSandboxOperationExecutor {
-    pub fn new(pool: PgPool, substrate: Substrate, controller: SandboxController) -> Self {
+    pub fn new(pool: impl Into<Db>, substrate: Substrate, controller: SandboxController) -> Self {
         Self {
             store: ForkOperationStore::new(pool),
             substrate,
@@ -195,6 +190,14 @@ impl ForkSandboxOperationExecutor {
     }
 
     pub async fn execute(
+        &self,
+        claim_token: &str,
+        operation: &ClaimedPublicOperation,
+    ) -> PublicOperationExecutionResult {
+        Box::pin(self.execute_inner(claim_token, operation)).await
+    }
+
+    async fn execute_inner(
         &self,
         claim_token: &str,
         operation: &ClaimedPublicOperation,
@@ -208,15 +211,15 @@ impl ForkSandboxOperationExecutor {
             let step = self.execute_step(claim_token, &operation).await;
             let (outcome, retry_kind) = match &step {
                 ControlFlow::Continue(_) => (
-                    pplx_space_metrics::sandbox_fork::ForkAttemptOutcome::Succeeded,
+                    crate::metrics::sandbox_fork::ForkAttemptOutcome::Succeeded,
                     None,
                 ),
                 ControlFlow::Break(result) => classify_fork_attempt(result),
             };
             if let Some(retry_kind) = retry_kind {
-                pplx_space_metrics::sandbox_fork::retry(phase, source_lifecycle, retry_kind);
+                crate::metrics::sandbox_fork::retry(phase, source_lifecycle, retry_kind);
             }
-            pplx_space_metrics::sandbox_fork::phase_attempt(
+            crate::metrics::sandbox_fork::phase_attempt(
                 phase,
                 source_lifecycle,
                 outcome,
@@ -245,12 +248,12 @@ impl ForkSandboxOperationExecutor {
                     ForkExecutionError::Terminal { code, message } => (
                         code,
                         message,
-                        pplx_space_metrics::sandbox_fork::ForkOutcome::Failed,
+                        crate::metrics::sandbox_fork::ForkOutcome::Failed,
                     ),
                     ForkExecutionError::DeadlineExceeded { code, message } => (
                         code,
                         message,
-                        pplx_space_metrics::sandbox_fork::ForkOutcome::DeadlineExceeded,
+                        crate::metrics::sandbox_fork::ForkOutcome::DeadlineExceeded,
                     ),
                     ForkExecutionError::Retry(_) | ForkExecutionError::Wait(_) => unreachable!(),
                 };
@@ -295,7 +298,7 @@ impl ForkSandboxOperationExecutor {
                         "failed to retire terminal fork artifact: {error}"
                     )));
                 }
-                pplx_space_metrics::sandbox_fork::completed(outcome);
+                crate::metrics::sandbox_fork::completed(outcome);
                 // `sandbox_id()` reads either form of the source's id, while
                 // the event parser takes only the bare UUID.
                 if let Some(source_id) = operation.sandbox_id() {
@@ -323,7 +326,7 @@ impl ForkSandboxOperationExecutor {
             return Ok(());
         };
         for target_id in terminal_cleanup_target_ids(&payload) {
-            let Some(target) = fetch_sandbox(self.store.pool(), target_id)
+            let Some(target) = fetch_sandbox(self.store.db(), target_id)
                 .await
                 .map_err(ForkExecutionError::retry_error)?
             else {
@@ -340,7 +343,7 @@ impl ForkSandboxOperationExecutor {
                 continue;
             }
             self.controller
-                .delete_control_plane(self.store.pool(), target_id, Some(&target))
+                .delete_control_plane(self.store.db(), target_id, Some(&target))
                 .await
                 .map_err(ForkExecutionError::retry_error)?;
         }
@@ -416,15 +419,14 @@ impl ForkSandboxOperationExecutor {
                 .map(ControlFlow::Break);
         }
         if payload.target_config().is_none() {
-            self.freeze_source(claim_token, operation, &mut payload)
-                .await?;
+            Box::pin(self.freeze_source(claim_token, operation, &mut payload)).await?;
             return serde_json::to_value(ForkSandboxPayload::v1(payload))
                 .map(ControlFlow::Continue)
                 .map_err(ForkExecutionError::retry_error);
         }
 
         if payload.fork_snapshot_id().is_none() {
-            self.materialize_artifact(claim_token, operation, &mut payload, remaining)
+            Box::pin(self.materialize_artifact(claim_token, operation, &mut payload, remaining))
                 .await?;
             if payload.fork_snapshot_id().is_none() {
                 return Err(ForkExecutionError::Wait(
@@ -436,7 +438,7 @@ impl ForkSandboxOperationExecutor {
                 .map_err(ForkExecutionError::retry_error);
         }
 
-        self.restore_targets(claim_token, operation, &mut payload, remaining)
+        Box::pin(self.restore_targets(claim_token, operation, &mut payload, remaining))
             .await
             .map(ControlFlow::Break)
     }
@@ -447,7 +449,7 @@ impl ForkSandboxOperationExecutor {
         operation: &ClaimedPublicOperation,
         payload: &mut ForkSandboxPayloadV1,
     ) -> Result<(), ForkExecutionError> {
-        let source = fetch_sandbox(self.store.pool(), payload.source_sandbox_id())
+        let source = fetch_sandbox(self.store.db(), payload.source_sandbox_id())
             .await
             .map_err(ForkExecutionError::retry_error)?
             .ok_or_else(|| ForkExecutionError::not_found("source sandbox not found"))?;
@@ -457,7 +459,7 @@ impl ForkSandboxOperationExecutor {
             ));
         }
         let org_byok_enabled =
-            crate::controllers::sandbox::org_byok_enabled(self.store.pool(), operation.org_id)
+            crate::controllers::sandbox::org_byok_enabled(self.store.db(), operation.org_id)
                 .await
                 .map_err(ForkExecutionError::retry_error)?;
         validate_source_encryption(org_byok_enabled, source.volume_encryption)?;
@@ -474,25 +476,52 @@ impl ForkSandboxOperationExecutor {
             frozen_source_template_reference(&source_template_id, source.content_hash.as_deref())?;
         let execution_generation =
             frozen_execution_generation(source.active_execution_generation, lifecycle)?;
+        let source_egress_profiles = crate::egress_profiles::load(self.store.db(), source.id)
+            .await
+            .map_err(ForkExecutionError::retry_error)?;
+        let (egress_profiles, added_egress_profiles) = match payload.egress_profile_additions() {
+            Some(additions) => source_egress_profiles.extend_with(additions),
+            None => (source_egress_profiles, Default::default()),
+        };
         let target_config = ForkTargetConfig {
             volume_encryption: source.volume_encryption,
-            egress_profiles: crate::egress_profiles::load(self.store.pool(), source.id)
-                .await
-                .map_err(ForkExecutionError::retry_error)?,
+            egress_profiles,
+            added_egress_profiles,
             template,
             source_template_id: Some(source_template_id),
             runtime: None,
-            env: source.env.0,
-            metadata: source.metadata.0,
+            env: source.env,
+            metadata: source.metadata,
             vcpu: source.vcpu.and_then(|value| u32::try_from(value).ok()),
             memory_mib: source
                 .memory_mib
                 .and_then(|value| u32::try_from(value).ok()),
             disk_mib: source.disk_mib.and_then(|value| u32::try_from(value).ok()),
-            auto_lifecycle: source.auto_lifecycle.0,
-            network_policy: source.network_policy.map(|policy| policy.0),
+            auto_lifecycle: source.auto_lifecycle,
+            network_policy: source.network_policy,
         };
+        // Refuse a window the source can't take before anything is copied.
+        target_auto_lifecycle(
+            &target_config,
+            payload.requested_timeout_seconds(),
+            payload.requested_delete_after_seconds(),
+        )?;
         let source_snapshot = if lifecycle == ForkSourceLifecycle::Suspended {
+            // A memory drop holding the source sealed is about to retire the
+            // artifact's memory, so don't copy it. Its seal checked that no
+            // fork was queued, and this release's admission refuses a sealed
+            // source, so an older API admitted this fork mid-copy. The drop's
+            // commit refuses while this fork is queued, so the drop gives up
+            // and lifts its seal, or the seal lapses; then this fork runs.
+            if self
+                .store
+                .source_memory_drop_sealed(payload.source_sandbox_id())
+                .await?
+            {
+                return Err(ForkExecutionError::Wait(
+                    "a memory drop of the suspended source is in progress".to_string(),
+                ));
+            }
             Some(
                 self.store
                     .suspended_source_artifact(payload.source_sandbox_id())
@@ -563,8 +592,7 @@ impl ForkSandboxOperationExecutor {
         }
 
         if let ForkCaptureProgress::ObserveBackup { attempt_id, .. } = payload.capture_progress() {
-            if let Some(failure_reason) =
-                failed_backup_attempt(self.store.pool(), attempt_id).await?
+            if let Some(failure_reason) = failed_backup_attempt(self.store.db(), attempt_id).await?
             {
                 if payload.backup_attempt_count() >= MAX_BACKUP_ATTEMPTS {
                     return Err(ForkExecutionError::terminal(format!(
@@ -596,7 +624,7 @@ impl ForkSandboxOperationExecutor {
                 .with_claim_heartbeat(
                     claim_token,
                     operation,
-                    crate::controllers::substrate::enqueue_artifact_backup_with_client(
+                    pplx_space_substrate::enqueue_artifact_backup_with_client(
                         &mut client,
                         "fork-source",
                         source_id,
@@ -703,7 +731,7 @@ impl ForkSandboxOperationExecutor {
             .with_claim_heartbeat(
                 claim_token,
                 operation,
-                crate::controllers::substrate::enqueue_artifact_backup_with_client(
+                pplx_space_substrate::enqueue_artifact_backup_with_client(
                     &mut client,
                     "fork-source",
                     source_id,
@@ -823,7 +851,7 @@ impl ForkSandboxOperationExecutor {
             .await?;
 
         let copy_result = async {
-            let source = fetch_sandbox(self.store.pool(), payload.source_sandbox_id())
+            let source = fetch_sandbox(self.store.db(), payload.source_sandbox_id())
                 .await
                 .map_err(ForkExecutionError::retry_error)?
                 .ok_or_else(|| ForkExecutionError::not_found("source sandbox disappeared"))?;
@@ -879,11 +907,13 @@ impl ForkSandboxOperationExecutor {
                     operation,
                     self.substrate.create_snapshot_from_durable_artifact(
                         &target.as_target(),
-                        operation.id,
-                        payload.source_sandbox_id(),
-                        target_sandbox_id,
-                        source_storage_uri,
-                        destination_storage_uri.clone(),
+                        CopyDurableArtifact {
+                            operation_id: operation.id,
+                            source_sandbox_id: payload.source_sandbox_id(),
+                            target_sandbox_id,
+                            source_storage_uri,
+                            destination_storage_uri: destination_storage_uri.clone(),
+                        },
                     ),
                 ),
             )
@@ -990,7 +1020,7 @@ impl ForkSandboxOperationExecutor {
                 results.push(result.clone());
                 continue;
             }
-            if let Some(existing) = fetch_sandbox(self.store.pool(), target_id)
+            if let Some(existing) = fetch_sandbox(self.store.db(), target_id)
                 .await
                 .map_err(ForkExecutionError::retry_error)?
             {
@@ -1070,19 +1100,25 @@ impl ForkSandboxOperationExecutor {
             let federated =
                 FederatedSandboxCreateContext::new(federated_owner, federated_service_grant)
                     .with_egress_profiles(Some(&config.egress_profiles));
-            let request = create_request(&config, payload.requested_timeout_seconds());
+            let request = create_request(
+                &config,
+                payload.requested_timeout_seconds(),
+                payload.requested_delete_after_seconds(),
+            )?;
             match tokio::time::timeout(
                 remaining,
                 self.with_claim_heartbeat(
                     claim_token,
                     operation,
                     self.controller.restore_fork_disk_as_new(
-                        self.store.pool(),
+                        self.store.db(),
                         &actor,
                         &request,
                         SandboxApiMetricIdentity::ecw("fork"),
                         RestoreForkDiskAsNewContext {
+                            activating_client: payload.activating_client(),
                             volume_encryption: config.volume_encryption,
+                            added_egress_profiles: &config.added_egress_profiles,
                             sandbox_id: target_id,
                             federated,
                             operation_id: operation.id,
@@ -1101,7 +1137,7 @@ impl ForkSandboxOperationExecutor {
             .await
             {
                 Ok(Ok(Ok(_))) => {
-                    let restored = fetch_sandbox(self.store.pool(), target_id)
+                    let restored = fetch_sandbox(self.store.db(), target_id)
                         .await
                         .map_err(ForkExecutionError::retry_error)?
                         .ok_or_else(|| {
@@ -1247,7 +1283,7 @@ impl ForkSandboxOperationExecutor {
         target_id: SandboxId,
         operation_org_id: OrgId,
     ) -> Result<(), ForkExecutionError> {
-        let sandbox = fetch_sandbox(self.store.pool(), target_id)
+        let sandbox = fetch_sandbox(self.store.db(), target_id)
             .await
             .map_err(ForkExecutionError::retry_error)?;
         if let Some(sandbox) = sandbox.as_ref() {
@@ -1255,12 +1291,12 @@ impl ForkSandboxOperationExecutor {
                 return Ok(());
             }
             self.controller
-                .delete(self.store.pool(), target_id, Some(sandbox))
+                .delete(self.store.db(), target_id, Some(sandbox))
                 .await
                 .map_err(ForkExecutionError::retry_error)?;
         }
         crate::reconcile_queue::finalize_sandbox_db_delete_user_initiated(
-            self.store.pool(),
+            self.store.db(),
             target_id,
         )
         .await
@@ -1307,7 +1343,7 @@ impl ForkSandboxOperationExecutor {
                 results.push(result.clone());
                 continue;
             }
-            let sandbox = fetch_sandbox(self.store.pool(), target_id)
+            let sandbox = fetch_sandbox(self.store.db(), target_id)
                 .await
                 .map_err(ForkExecutionError::retry_error)?;
             if let Some(sandbox) = sandbox {
@@ -1354,7 +1390,7 @@ impl ForkSandboxOperationExecutor {
             payload.source_sandbox_id(),
             operation.id,
             payload.fork_snapshot_id(),
-            pplx_space_metrics::sandbox_fork::ForkOutcome::Completed,
+            crate::metrics::sandbox_fork::ForkOutcome::Completed,
         );
         Ok(result)
     }
@@ -1596,11 +1632,37 @@ fn classify_restore_controller_error(error: &ControllerError) -> RestoreControll
     }
 }
 
+fn target_auto_lifecycle(
+    config: &ForkTargetConfig,
+    requested_timeout: ForkSandboxLifetimeSeconds,
+    requested_delete_after_seconds: Option<u64>,
+) -> Result<pplx_space_auto_lifecycle::AutoLifecyclePolicy, ForkExecutionError> {
+    let mut auto_lifecycle =
+        crate::e2b::policy_for_timeout_update(&config.auto_lifecycle, requested_timeout.get());
+    // A requested window replaces the source's and needs the frozen source to suspend.
+    if let Some(delete_after_secs) = requested_delete_after_seconds {
+        let lifecycle = crate::e2b::lifecycle_config_from_policy(&auto_lifecycle)
+            .filter(|lifecycle| lifecycle.auto_pause)
+            .ok_or_else(|| {
+                ForkExecutionError::failed_precondition("space.delete_after requires autoPause")
+            })?;
+        auto_lifecycle = crate::e2b::E2bLifecycleConfig {
+            delete_after_secs: Some(delete_after_secs),
+            ..lifecycle
+        }
+        .policy();
+    }
+    Ok(auto_lifecycle)
+}
+
 fn create_request(
     config: &ForkTargetConfig,
     requested_timeout: ForkSandboxLifetimeSeconds,
-) -> CreateSandboxRequest {
-    CreateSandboxRequest {
+    requested_delete_after_seconds: Option<u64>,
+) -> Result<CreateSandboxRequest, ForkExecutionError> {
+    let auto_lifecycle =
+        target_auto_lifecycle(config, requested_timeout, requested_delete_after_seconds)?;
+    Ok(CreateSandboxRequest {
         name: None,
         template: Some(config.template.clone()),
         runtime: config.runtime.clone(),
@@ -1611,20 +1673,18 @@ fn create_request(
         memory_mib: config.memory_mib,
         disk_mib: config.disk_mib,
         file_changes: None,
-        auto_lifecycle: Some(crate::e2b::policy_for_timeout_update(
-            &config.auto_lifecycle,
-            requested_timeout.get(),
-        )),
+        auto_lifecycle: Some(auto_lifecycle),
         wait_until_ready: true,
+        command_ready_wait: None,
         network_policy: config.network_policy.clone(),
         node_pool: None,
-    }
+    })
 }
 
 fn frozen_source_template_reference(
     source_template_id: &str,
     source_content_hash: Option<&str>,
-) -> Result<pplx_space_common_core::types::TemplateReference, ForkExecutionError> {
+) -> Result<pplx_space_template_model::TemplateReference, ForkExecutionError> {
     let source_content_hash = source_content_hash
         .ok_or_else(|| ForkExecutionError::terminal("source sandbox has no content hash"))?;
     format!("{source_template_id}@{source_content_hash}")
@@ -1689,7 +1749,7 @@ fn successful_fork_result(
 fn deadline_fork_result(
     results: Vec<ForkTargetOutcome>,
 ) -> Result<PublicOperationExecutionResult, ForkExecutionError> {
-    if fork_outcome(&results) != pplx_space_metrics::sandbox_fork::ForkOutcome::Completed {
+    if fork_outcome(&results) != crate::metrics::sandbox_fork::ForkOutcome::Completed {
         return Err(ForkExecutionError::deadline_exceeded(
             "sandbox fork hard deadline exceeded",
         ));
@@ -1699,15 +1759,15 @@ fn deadline_fork_result(
     Ok(result)
 }
 
-fn fork_outcome(results: &[ForkTargetOutcome]) -> pplx_space_metrics::sandbox_fork::ForkOutcome {
+fn fork_outcome(results: &[ForkTargetOutcome]) -> crate::metrics::sandbox_fork::ForkOutcome {
     if !results.is_empty()
         && results
             .iter()
             .all(|result| matches!(result, ForkTargetOutcome::Succeeded { .. }))
     {
-        pplx_space_metrics::sandbox_fork::ForkOutcome::Completed
+        crate::metrics::sandbox_fork::ForkOutcome::Completed
     } else {
-        pplx_space_metrics::sandbox_fork::ForkOutcome::Failed
+        crate::metrics::sandbox_fork::ForkOutcome::Failed
     }
 }
 
@@ -1729,15 +1789,15 @@ fn emit_terminal_fork_observability(
     source_sandbox_id: SandboxId,
     operation_id: pplx_space_public_api::OperationId,
     snapshot_id: Option<SnapshotId>,
-    outcome: pplx_space_metrics::sandbox_fork::ForkOutcome,
+    outcome: crate::metrics::sandbox_fork::ForkOutcome,
 ) {
     let (event_type, mut details) = match outcome {
-        pplx_space_metrics::sandbox_fork::ForkOutcome::Completed => (
+        crate::metrics::sandbox_fork::ForkOutcome::Completed => (
             SandboxEventType::ForkCompleted,
             SandboxEventDetails::default().operation(operation_id.to_string()),
         ),
-        pplx_space_metrics::sandbox_fork::ForkOutcome::Failed
-        | pplx_space_metrics::sandbox_fork::ForkOutcome::DeadlineExceeded => (
+        crate::metrics::sandbox_fork::ForkOutcome::Failed
+        | crate::metrics::sandbox_fork::ForkOutcome::DeadlineExceeded => (
             SandboxEventType::ForkFailed,
             SandboxEventDetails::default()
                 .operation(operation_id.to_string())
@@ -1753,7 +1813,7 @@ fn emit_terminal_fork_observability(
         SandboxEventSource::ClusterController,
         details,
     );
-    pplx_space_metrics::sandbox_fork::completed(outcome);
+    crate::metrics::sandbox_fork::completed(outcome);
 }
 
 fn successful_fork_result_after_retirement(

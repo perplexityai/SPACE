@@ -151,6 +151,8 @@ pub(crate) fn process_event_frames(event: ProcessEvent, output_seq: &mut u64) ->
                 process_id: event.process_id,
                 exit_code: exit.shell_exit_code(),
                 status: process_exit_status(&exit),
+                // The stream that forwards it knows whether it skipped output.
+                output_truncated: false,
             }],
             output_bytes: 0,
         },
@@ -162,7 +164,7 @@ pub(crate) fn process_event_frames(event: ProcessEvent, output_seq: &mut u64) ->
 }
 
 pub(crate) fn record_process_output_bytes(kind: &str, batch: &ProcessFrameBatch) {
-    pplx_space_metrics::data_plane::stream_bytes_out(kind, batch.output_bytes);
+    crate::metrics::stream_bytes_out(kind, batch.output_bytes);
 }
 
 pub(crate) fn process_frame_advances_backend_cursor(frame: &DataPlaneServerFrame) -> bool {
@@ -216,7 +218,7 @@ pub(crate) fn node_api_request_with_route_token_state<T>(
 ) -> Result<tonic::Request<T>, tonic::Status> {
     let mut request = node_api_request(message)?;
     if let Some(route_token) = route_token {
-        pplx_space_common_svc::space_api_route_ed25519::insert_space_api_route_ed25519_token(
+        pplx_space_api_route::ed25519::insert_space_api_route_ed25519_token(
             request.metadata_mut(),
             route_token.token(),
         )

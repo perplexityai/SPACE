@@ -38,8 +38,8 @@ impl std::fmt::Display for PortExposureRpc {
 ///
 /// Terminal **only** when sbx-manager marks the status. sbx-manager answers
 /// `FailedPrecondition` for both terminal cases (guest unreachable in a
-/// settled non-reachable state; auto-lifecycle target stuck in
-/// `Failed`/`CleanupRequired`/`CleanupFailed`/`Quarantined`) and transient ones (a guest still
+/// settled non-reachable state; auto-lifecycle target stuck in `Failed` or
+/// `Quarantined`, or owned by a cleanup) and transient ones (a guest still
 /// initializing — `guest_not_ready`; a mid-transition lifecycle state that
 /// settles), and `NotFound` for both a gone row and the startup race where the
 /// local row has not appeared yet (`ApplyPortExposuresAndRetry`). Neither bare
@@ -53,7 +53,7 @@ impl std::fmt::Display for PortExposureRpc {
 /// gone-allocation cases, so it classifies by code directly (see
 /// `SandboxPortExposureApplyError`).
 pub(super) fn sbx_mgr_desired_state_apply_is_terminal(status: &tonic::Status) -> bool {
-    pplx_space_common_grpc::is_desired_state_apply_terminal(status)
+    pplx_space_rpc_status_protocol::is_desired_state_apply_terminal(status)
 }
 
 /// Failure applying one sandbox port exposure. RPC failures preserve the
@@ -232,12 +232,12 @@ pub(super) async fn reconcile_sandbox_port_exposures<A: SandboxPortExposureAppli
                     // repairs durable state; periodic desired-state sync then
                     // re-applies anything that becomes actionable.
                     terminal_failure = true;
-                    pplx_space_metrics::reconcile::DesiredStateApplyResult::Terminal
+                    crate::metrics::reconcile::DesiredStateApplyResult::Terminal
                 } else {
                     record_element_error(element_errors, sandbox_id, &error);
-                    pplx_space_metrics::reconcile::DesiredStateApplyResult::Retryable
+                    crate::metrics::reconcile::DesiredStateApplyResult::Retryable
                 };
-                pplx_space_metrics::reconcile::desired_state_apply(result_kind);
+                crate::metrics::reconcile::desired_state_apply(result_kind);
                 (
                     SandboxPortApplyStateKind::SandboxPortApplyStateFailed,
                     Some(error),

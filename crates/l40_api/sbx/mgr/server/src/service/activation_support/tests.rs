@@ -110,11 +110,11 @@ async fn restore_completion_requires_gateway_readiness_only_when_starting() {
             .unwrap();
         assert_eq!(
             row.state,
-            if !should_succeed {
+            SandboxStatus::from(if !should_succeed {
                 SandboxState::Restoring
             } else {
                 final_state
-            }
+            })
         );
     }
 }
@@ -146,11 +146,11 @@ async fn restore_defers_guest_readiness_only_while_paused() {
             .unwrap();
         assert_eq!(
             row.state,
-            if final_state == SandboxState::Started {
+            SandboxStatus::from(if final_state == SandboxState::Started {
                 SandboxState::Restoring
             } else {
                 SandboxState::Paused
-            }
+            })
         );
     }
 }
@@ -200,7 +200,7 @@ async fn started_restore_reports_the_restored_agent_on_guest_ready() {
                 .unwrap()
                 .unwrap()
                 .state,
-            final_state
+            SandboxStatus::from(final_state)
         );
 
         let events = capture.events.lock().unwrap();
@@ -279,11 +279,11 @@ async fn start_guest_failure_preserves_terminal_status_and_activation_ownership(
             .unwrap();
         assert_eq!(
             row.state,
-            if superseded {
+            SandboxStatus::from(if superseded {
                 SandboxState::Stopped
             } else {
                 SandboxState::Starting
-            }
+            })
         );
     }
 }
@@ -328,7 +328,7 @@ async fn restore_publication_waits_for_network_readiness_and_preserves_activatio
                     .unwrap()
                     .unwrap()
                     .state,
-                SandboxState::Restoring,
+                SandboxStatus::from(SandboxState::Restoring),
                 "pending network readiness must not publish Started"
             );
             assert_eq!(
@@ -358,13 +358,13 @@ async fn restore_publication_waits_for_network_readiness_and_preserves_activatio
                 .unwrap()
                 .unwrap()
                 .state,
-            if superseded {
+            SandboxStatus::from(if superseded {
                 SandboxState::Deleting
             } else if failure.is_some() {
                 SandboxState::Restoring
             } else {
                 SandboxState::Started
-            }
+            })
         );
         if !superseded {
             assert_eq!(
@@ -379,7 +379,8 @@ async fn restore_publication_waits_for_network_readiness_and_preserves_activatio
 
 #[test]
 fn separate_operation_requires_a_kubernetes_route_but_not_an_api_supplied_node() {
-    use pplx_space_common_core::types::{ExecutionGeneration, NodeManagedBy, RouteGeneration};
+    use pplx_space_node_model::NodeManagedBy;
+    use pplx_space_sandbox_model::{ExecutionGeneration, RouteGeneration};
     let attempt = SandboxActivationAttemptId::new();
     let route = SpaceApiRouteIdentity {
         route_generation: Some(RouteGeneration::new(7).unwrap()),
@@ -1072,7 +1073,7 @@ async fn guest_activity_waiting_on_a_start_proceeds_when_the_start_commits() {
     let row = waiter
         .await
         .expect("guest activity proceeds once the start commits");
-    assert_eq!(row.state, SandboxState::Started);
+    assert_eq!(row.state, SandboxStatus::from(SandboxState::Started));
     assert_eq!(committed_at.elapsed(), Duration::ZERO);
 }
 
@@ -1125,7 +1126,7 @@ async fn another_sandboxs_start_does_not_end_a_starting_wait() {
     let row = waiter
         .await
         .expect("guest activity proceeds once its own start commits");
-    assert_eq!(row.state, SandboxState::Started);
+    assert_eq!(row.state, SandboxStatus::from(SandboxState::Started));
     assert_eq!(committed_at.elapsed(), Duration::ZERO);
 }
 
@@ -1164,6 +1165,96 @@ async fn a_start_does_not_wake_a_waiter_on_another_transition() {
     let row = waiter
         .await
         .expect("guest activity proceeds once the restore commits");
-    assert_eq!(row.state, SandboxState::Started);
+    assert_eq!(row.state, SandboxStatus::from(SandboxState::Started));
     assert_eq!(waiting_since.elapsed(), Duration::from_millis(200));
+}
+
+/// A `Starting` sandbox with the runtime a readiness probe connects to: a
+/// pool donor's, which the trusted probe reaches without a route identity.
+fn insert_starting_sandbox_with_runtime(conn: &crate::db::Connection, id: &str) {
+    crate::db::test_fixtures::state_write_fixtures::with_sandbox_params(
+        id,
+        SandboxState::Starting,
+        |params| params.pool_template = Some("seed"),
+        |params| crate::db::insert_sandbox(conn, params).unwrap(),
+    );
+    crate::db::update_runtime_fields(
+        conn,
+        id.parse().unwrap(),
+        crate::db::RuntimeFields {
+            uid: 10000,
+            slot: 7,
+            guest_cid: 37,
+            pid: std::process::id(),
+            spaced_host_pid: Some(10001),
+            netgtw_pid: 10002,
+            vsock_uds_path: "/space/run/firecracker/sandboxes/test/root/v.sock",
+            api_socket_path: "/space/run/firecracker/sandboxes/test/api.sock",
+            spaced_endpoint_proof: None,
+            space_api_route_identity: pplx_space_sandbox_model::SpaceApiRouteIdentity::default(),
+            route_identity_provenance:
+                crate::auto_lifecycle_delete_receipts::RouteIdentityProvenance::Unfenced,
+        },
+    )
+    .unwrap();
+}
+
+fn wait_ready_request(
+    sandbox_id: &str,
+    timeout: Duration,
+) -> tonic::Request<pplx_space_sbx_mgr_client::proto::SpacedWaitReadyRequest> {
+    super::super::tests::service_tests::node_api_trusted_lifecycle_request(
+        pplx_space_sbx_mgr_client::proto::SpacedWaitReadyRequest {
+            sandbox_id: sandbox_id.to_owned(),
+            timeout: Some(prost_types::Duration::try_from(timeout).unwrap()),
+        },
+    )
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_readiness_probe_waits_for_a_start_in_progress() {
+    if !super::super::tests::enter_route_test_process(&[]) {
+        return;
+    }
+    let conn = crate::db::test_conn();
+    let id = SandboxId::new().to_string();
+    insert_starting_sandbox_with_runtime(&conn, &id);
+    let service = SandboxManagerService::for_test(conn);
+    let probe = service.spaced_wait_ready(wait_ready_request(&id, Duration::from_secs(1)));
+    tokio::pin!(probe);
+    assert!(futures_util::poll!(&mut probe).is_pending());
+
+    let committed_at = tokio::time::Instant::now();
+    commit_start(&service, &id).await;
+    // Past the start, the probe goes on to ask the guest, which unit tests
+    // have no socket for.
+    let error = probe
+        .await
+        .expect_err("no spaced-host socket in unit tests");
+    assert_eq!(error.code(), tonic::Code::Unavailable, "{error}");
+    assert!(
+        error.message().contains("spaced-host unavailable"),
+        "{error}"
+    );
+    assert_eq!(committed_at.elapsed(), Duration::ZERO);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_readiness_probe_refuses_a_start_that_outlasts_half_its_timeout() {
+    if !super::super::tests::enter_route_test_process(&[]) {
+        return;
+    }
+    let conn = crate::db::test_conn();
+    let id = SandboxId::new().to_string();
+    insert_starting_sandbox_with_runtime(&conn, &id);
+    let service = SandboxManagerService::for_test(conn);
+    let started_at = tokio::time::Instant::now();
+    let error = service
+        .spaced_wait_ready(wait_ready_request(&id, Duration::from_secs(1)))
+        .await
+        .expect_err("the start never commits");
+    assert_eq!(error.code(), tonic::Code::FailedPrecondition, "{error}");
+    assert!(error.message().contains("not started"), "{error}");
+    // Refused with half the timeout left, so the caller can ask again.
+    assert_eq!(started_at.elapsed(), Duration::from_millis(500));
 }

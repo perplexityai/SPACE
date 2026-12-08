@@ -202,3 +202,152 @@ fn list_nodes_offers_the_shared_sort_vocabulary_in_help() {
         "--sort must offer exactly AdminNodeSort::ALL"
     );
 }
+
+#[test]
+fn warm_pool_cli_parses_retire_and_full_config_fields() {
+    let cli = Cli::try_parse_from([
+        "space-admin-cli",
+        "warm-pool",
+        "retire",
+        "11111111-1111-1111-1111-111111111111",
+        "--json",
+    ])
+    .expect("warm-pool retire should parse");
+    match cli.command {
+        Commands::WarmPool {
+            command: WarmPoolCommands::Retire { pool, json },
+        } => {
+            assert_eq!(pool, "11111111-1111-1111-1111-111111111111");
+            assert!(json);
+        }
+        _ => panic!("expected warm-pool retire"),
+    }
+
+    let release_id = Uuid::parse_str("22222222-2222-2222-2222-222222222222").unwrap();
+    let create = Cli::try_parse_from([
+        "space-admin-cli",
+        "warm-pool",
+        "create",
+        "--template",
+        "app-runtime",
+        "--template-release-id",
+        &release_id.to_string(),
+        "--vcpu",
+        "4",
+        "--memory-mib",
+        "8192",
+        "--disk-mib",
+        "32768",
+        "--target-ready-slots",
+        "6",
+        "--refill-per-tick",
+        "2",
+        "--max-warming-slots",
+        "4",
+        "--namespace",
+        "sandboxes",
+        "--encryptable",
+    ])
+    .expect("warm-pool create with full fields should parse");
+    let Commands::WarmPool {
+        command: WarmPoolCommands::Create(create_args),
+    } = create.command
+    else {
+        panic!("expected warm-pool create");
+    };
+    let request = crate::warm_pool_config_request(create_args);
+    assert_eq!(request.template_release_id, Some(release_id));
+    assert_eq!(request.disk_mib, Some(32768));
+    assert!(!request.reset_disk_to_template_default);
+    assert_eq!(request.namespace.as_deref(), Some("sandboxes"));
+    assert!(request.encryptable);
+
+    assert!(
+        Cli::try_parse_from([
+            "space-admin-cli",
+            "warm-pool",
+            "create",
+            "--template",
+            "app-runtime",
+            "--vcpu",
+            "4",
+            "--memory-mib",
+            "8192",
+            "--disk-mib",
+            "32768",
+            "--reset-disk-to-template-default",
+            "--target-ready-slots",
+            "6",
+            "--refill-per-tick",
+            "2",
+            "--max-warming-slots",
+            "4",
+        ])
+        .is_err(),
+        "--disk-mib and --reset-disk-to-template-default must conflict"
+    );
+
+    let update = Cli::try_parse_from([
+        "space-admin-cli",
+        "warm-pool",
+        "update",
+        "--template",
+        "app-runtime",
+        "--template-release-id",
+        &release_id.to_string(),
+        "--vcpu",
+        "4",
+        "--memory-mib",
+        "8192",
+        "--reset-disk-to-template-default",
+        "--target-ready-slots",
+        "6",
+        "--refill-per-tick",
+        "2",
+        "--max-warming-slots",
+        "4",
+    ])
+    .expect("warm-pool update with bare template + --template-release-id should parse");
+    let Commands::WarmPool {
+        command: WarmPoolCommands::Update(update_args),
+    } = update.command
+    else {
+        panic!("expected warm-pool update");
+    };
+    let update_req = crate::warm_pool_update_request(&update_args).unwrap();
+    assert_eq!(update_req.template_name, "app-runtime");
+    assert_eq!(update_req.content_hash, None);
+    assert_eq!(update_req.template_release_id, Some(release_id));
+    assert!(update_req.reset_disk_to_template_default);
+
+    for (template, target_release) in [
+        ("app-runtime", None),
+        ("app-runtime:latest", Some(release_id)),
+        ("app-runtime@sha256:0123456789ab", Some(release_id)),
+    ] {
+        let mut rejected_args = update_args_for(template);
+        rejected_args.template_release_id = target_release;
+        assert!(
+            crate::warm_pool_update_request(&rejected_args).is_err(),
+            "{template} with release={target_release:?} must fail"
+        );
+    }
+}
+
+fn update_args_for(template: &str) -> WarmPoolUpdateArgs {
+    WarmPoolUpdateArgs {
+        template: template.to_string(),
+        template_release_id: None,
+        vcpu: 2,
+        memory_mib: 4096,
+        disk_mib: None,
+        reset_disk_to_template_default: false,
+        target_ready_slots: 1,
+        refill_per_tick: 1,
+        max_warming_slots: 1,
+        namespace: None,
+        disabled: false,
+        encryptable: false,
+        json: false,
+    }
+}

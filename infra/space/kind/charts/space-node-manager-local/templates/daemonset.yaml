@@ -248,6 +248,11 @@ spec:
             - name: SPACE_NODEMGR_DISK_IO_MAX_OPERATIONS_PER_SEC
               value: {{ .Values.diskIoMaxOperationsPerSec | quote }}
             {{- end }}
+            {{- /* Workers only, and only when set (values.yaml). */}}
+            {{- if and (eq (include "space-node-service.role" .) "worker") (ne (toString .Values.firewallRulesSyncEnabled) "") }}
+            - name: SPACE_NODEMGR_FIREWALL_RULES_SYNC_ENABLED
+              value: {{ .Values.firewallRulesSyncEnabled | quote }}
+            {{- end }}
             # The node image stages a protected copy of the developer-owned
             # vendor downloads on this hostPath before kubelet starts.
             - name: SPACE_FIRECRACKER_VENDOR_DIR
@@ -288,6 +293,14 @@ spec:
               value: "0"
             - name: SPACE_NODEMGR_NETWORK_POOL_MIN_READY
               value: "0"
+            {{- $maxSlots := .Values.networkPoolMaxSlots }}
+            {{- if and (not (kindIs "invalid" $maxSlots)) (ne (toString $maxSlots) "") }}
+            # The node's network-slot count; null or empty keeps node-manager's
+            # default (values.yaml). A number read from a values file arrives
+            # as a float and is written out whole.
+            - name: SPACE_NODEMGR_NETWORK_POOL_MAX_SLOTS
+              value: {{ ternary (printf "%.0f" $maxSlots) (toString $maxSlots) (kindIs "float64" $maxSlots) | quote }}
+            {{- end }}
             {{- if and (ne (toString .Values.loopDeviceTarget) "") (eq (include "space-node-service.rustBuild" $) "test-hooks") }}
             - name: SPACE_LOOP_DEVICE_TARGET
               value: {{ .Values.loopDeviceTarget | quote }}
@@ -308,7 +321,7 @@ spec:
             # regions exceeds largest possible file offset").
             {{- include "space-node-service.mount.cache" (dict "propagation" "Bidirectional") | nindent 12 }}
             # Bidirectional: node-manager bind-mounts each sandbox network
-            # namespace at /run/netns/<ns> (crates/l40_api/node/mgr/server/src/net/linux.rs);
+            # namespace at /run/netns/<ns> (crates/l10_foundation/netns/src/linux.rs);
             # the host jailer (`--netns`) and the supervisor's sidecar launcher
             # (setns) open those paths on the node. Kubelet's CNI namespaces
             # for sandbox pods arrive the other way.

@@ -1,10 +1,20 @@
 //! Compiled environment definitions. Artifact installation approval alone does
 //! not approve an environment for execution or its memory-state operations.
 
-use pplx_space_common_core::types::*;
+use pplx_space_cpu_arch::Arch;
 use pplx_space_execution_common::environment::{
     EnvironmentBindingError, EnvironmentDefinition, EnvironmentRequirementsError,
 };
+use pplx_space_execution_spec::{
+    ArtifactComponentKind, ArtifactComponentRoleParseError, ArtifactFormatParseError, BootArtifact,
+    BootProfile, ComponentIdentity, EnvironmentDescriptorError, EnvironmentReference,
+    EnvironmentSpec, ExecutionCompatibilityProfile, ExecutionContractIdParseError,
+    ExecutionMetadata, FIRECRACKER_STATE_FORMAT, GuestOperatingSystem, GuestPlatform,
+    HostOperatingSystem, HostPlatform, HypervisorBackend, INITIAL_FIRECRACKER_STATE_FORMAT_VERSION,
+    IsolationClass, ManagedRuntimeRelease, RuntimeBinding, RuntimeKind, RuntimePayloadLayout,
+    StateFormatIdentity, StateFormatNameParseError, StateFormatVersionParseError,
+};
+use pplx_space_template_model::TemplateCachePartition;
 
 use super::{CatalogError, InitialEnvironment, PinnedKernel, PinnedRelease, RuntimeCatalog};
 
@@ -112,6 +122,35 @@ impl InitialEnvironment {
     }
 }
 
+/// Reference of the Linux/x86_64 initial environment, computed once from the
+/// compiled pins.
+///
+/// # Panics
+///
+/// When the compiled pins can't describe the initial environment. That is a
+/// broken build, which the catalog's golden tests rule out, and treating it as
+/// "no initial environment" would silently move every initial-environment
+/// build out of the legacy cache partition.
+pub fn initial_environment_reference() -> EnvironmentReference {
+    static INITIAL: std::sync::OnceLock<EnvironmentReference> = std::sync::OnceLock::new();
+    *INITIAL.get_or_init(|| {
+        InitialEnvironment::for_architecture(Arch::X86_64)
+            .map_err(|error| error.to_string())
+            .and_then(|initial| initial.definition().map_err(|error| error.to_string()))
+            .map(|definition| definition.reference())
+            .expect("compiled pins describe the initial environment")
+    })
+}
+
+/// Node-local template cache partition of a build bound to `environment`.
+/// Unbound and initial-environment builds share the legacy partition; see
+/// [`TemplateCachePartition`].
+pub fn template_cache_partition(
+    environment: Option<EnvironmentReference>,
+) -> TemplateCachePartition {
+    TemplateCachePartition::for_environment(environment, Some(initial_environment_reference()))
+}
+
 fn definition_from_pins(
     release: &PinnedRelease,
     kernel: &PinnedKernel,
@@ -192,15 +231,15 @@ enum QualifiedGuestImage {
 impl CompiledEnvironment {
     pub fn guest_agent_protocol(
         &self,
-        image: pplx_space_common_core::types::guest_image::GuestImageContract,
+        image: pplx_space_execution_spec::guest_image::GuestImageContract,
     ) -> crate::guest::QualifiedGuestAgent {
         match self.guest_image {
             QualifiedGuestImage::LinuxDirect => crate::guest::QualifiedGuestAgent::LinuxV1,
             QualifiedGuestImage::WindowsDhcpDisk => match image.agent() {
-                pplx_space_common_core::types::guest_image::GuestAgent::Absent => {
+                pplx_space_execution_spec::guest_image::GuestAgent::Absent => {
                     crate::guest::QualifiedGuestAgent::Absent
                 }
-                pplx_space_common_core::types::guest_image::GuestAgent::Spaced => {
+                pplx_space_execution_spec::guest_image::GuestAgent::Spaced => {
                     crate::guest::QualifiedGuestAgent::WindowsV1
                 }
             },
@@ -218,9 +257,9 @@ impl CompiledEnvironment {
     /// the guest OS or from firmware versus direct boot at each caller.
     pub fn supports_guest_image(
         &self,
-        image: pplx_space_common_core::types::guest_image::GuestImageContract,
+        image: pplx_space_execution_spec::guest_image::GuestImageContract,
     ) -> bool {
-        use pplx_space_common_core::types::guest_image::{
+        use pplx_space_execution_spec::guest_image::{
             GuestAgent, GuestDiskLayout, GuestNetwork, GuestReadiness,
         };
         match self.guest_image {
@@ -501,6 +540,25 @@ impl CompiledEnvironment {
     pub fn kernel(&self) -> Option<&PinnedKernel> {
         self.kernel.as_ref()
     }
+
+    /// Construct bound execution metadata for cold-booting `source` under `self`,
+    /// rejecting stock kernels belonging to a different compiled environment.
+    pub fn cold_boot_execution(
+        &self,
+        source: &ExecutionMetadata,
+    ) -> Result<ExecutionMetadata, pplx_space_execution_common::environment::EnvironmentBindingError>
+    {
+        use pplx_space_execution_common::environment::EnvironmentBindingError::BootComponents as ErrBoot;
+        let execution = self.definition.cold_boot_execution(source)?;
+        if let (Some(stock), [k]) = (self.kernel(), execution.components())
+            && let Some(d) = k.digest.filter(|d| *d != stock.sha256)
+            && super::is_compiled_kernel_digest(d).map_err(|_| ErrBoot)?
+        {
+            return Err(ErrBoot);
+        }
+        Ok(execution)
+    }
+
     /// File pins supplement the descriptor's identities with publication sizes.
     /// Roles and formats come from the descriptor, never from installation paths.
     pub fn boot_artifact(
@@ -612,13 +670,13 @@ fn certify_upgrade_edges(
         {
             return Err(invalid(UpgradeEdgeProblem::RuntimeUnchanged));
         }
-        let source_execution = source
+        source
             .definition
             .execution_requirements()
             .map_err(|error| invalid(UpgradeEdgeProblem::SourceRequirements(error)))?;
         target
             .definition
-            .check_cold_boot_source(&source_execution)
+            .check_upgrade_edge_from(&source.definition)
             .map_err(|error| invalid(UpgradeEdgeProblem::NotColdBootCompatible(error)))?;
         let target_reference = target.definition.reference();
         let source = environments

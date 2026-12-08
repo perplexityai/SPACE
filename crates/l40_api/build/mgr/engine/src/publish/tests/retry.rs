@@ -1,8 +1,18 @@
 use super::*;
-use pplx_space_common_core::sql;
-use pplx_space_common_svc::auth::build::BuildAuthenticatedCaller;
+use pplx_space_accounts::NodeId;
 use pplx_space_internal_api_server::ClusterApiService;
+use pplx_space_net_common::NetworkPolicyV1;
 use pplx_space_node_api_client::proto::cluster_api_server::ClusterApiServer;
+use pplx_space_node_model::{NodeRole, SubstrateKind};
+use pplx_space_node_registration_store::direct::registry::{RegistryNodeWrite, register_node};
+use pplx_space_rpc_auth::build::BuildAuthenticatedCaller;
+use pplx_space_sql_locator::sql;
+use pplx_space_template_model::{TemplateDesiredState, TemplateId, TemplateVisibility};
+use pplx_space_template_release_store::lookup::releases_unowned_or_owned_by;
+use pplx_space_template_release_store::release_subject;
+use pplx_space_template_store::publication_grants::{insert_tenant, pin_tenant_to_builder};
+use pplx_space_template_store::release_tags::current_release_locked;
+use pplx_space_template_store::templates::{NewTemplate, insert_if_absent};
 use pplx_space_test_env::TestResult;
 use std::sync::{
     Arc,
@@ -30,26 +40,36 @@ fn builder_completes_same_publication_after_database_lock_releases(
         let db = pplx_space_db_test_fixtures::pg_test_db().await?;
         let owner = OrgId::from_uuid(pplx_space_db_test_fixtures::SEED_ORG_ID);
         let template = TemplateName::parse("retry-output")?;
-        let builder = Uuid::now_v7();
+        let builder = NodeId::from_uuid(Uuid::now_v7());
         let grant = TenantPublicationGrantId::new();
-        sqlx::query(sql!(
-            "INSERT INTO nodes (id, address, role, managed_by, state)
-        VALUES ($1, '127.0.0.1', 'builder', 'space', 'ready')"
-        ))
-        .bind(builder)
-        .execute(&db.pool)
+        register_node(
+            &db.pool,
+            builder,
+            &RegistryNodeWrite {
+                address: Some("127.0.0.1"),
+                role: NodeRole::Builder,
+                managed_by: SubstrateKind::Space,
+                state: Some("ready"),
+                stamp_heartbeat: false,
+            },
+        )
         .await?;
-        sqlx::query(sql!(
-            "INSERT INTO templates (name, org_id, visibility, id)
-        VALUES ('retry-output', $1, 'org_specific', $2)"
-        ))
-        .bind(owner)
-        .bind(Uuid::now_v7())
-        .execute(&db.pool)
-        .await?;
-        sqlx::query(sql!("INSERT INTO template_tenant_publication_grants (id, template_name, org_id, builder_node_id)
-        VALUES ($1, 'retry-output', $2, $3)"))
-        .bind(grant).bind(owner).bind(builder).execute(&db.pool).await?;
+        insert_if_absent(
+            &db.pool,
+            NewTemplate {
+                id: TemplateId::new(),
+                name: template.as_str(),
+                description: None,
+                org_id: Some(owner),
+                visibility: TemplateVisibility::OrgSpecific,
+                network_policy: &NetworkPolicyV1::deny_all(),
+                desired_state: TemplateDesiredState::Present,
+            },
+        )
+        .await?
+        .expect("the template is new");
+        insert_tenant(&db.pool, grant, &template, owner).await?;
+        pin_tenant_to_builder(&db.pool, grant, builder).await?;
         let service_pool = sqlx::postgres::PgPoolOptions::new()
             .connect_with(
                 (*db.pool.connect_options())
@@ -123,21 +143,28 @@ fn builder_completes_same_publication_after_database_lock_releases(
         .await??;
 
         assert!(attempts.load(Ordering::SeqCst) >= 2);
-        let (releases, grants): (i64, i64) = sqlx::query_as(sql!(
-            "SELECT (SELECT count(*) FROM template_releases WHERE template_name = 'retry-output'),
-                (SELECT count(*) FROM template_tenant_publication_grants WHERE id = $1)"
-        ))
-        .bind(grant)
-        .fetch_one(&db.pool)
-        .await?;
-        assert_eq!((releases, grants), (1, 0));
-        let latest: String = sqlx::query_scalar(sql!(
-            "SELECT r.hash FROM template_release_tags t
-             JOIN template_releases r ON r.id = t.template_release_id
-             WHERE t.template_name = 'retry-output' AND t.tag = 'latest'"
-        ))
-        .fetch_one(&db.pool)
-        .await?;
+        // The template is the owner's and present, so its owner's visible
+        // releases are every release of it.
+        let releases = releases_unowned_or_owned_by(&db.pool, &[owner])
+            .await?
+            .into_iter()
+            .filter(|release| release.template_name == template.as_str())
+            .count();
+        // Grant ids are the table's primary key, so recording the same id
+        // again succeeds only once the publication consumed the grant.
+        let grant_consumed = insert_tenant(&db.pool, grant, &template, owner)
+            .await
+            .is_ok();
+        assert_eq!((releases, grant_consumed), (1, true));
+        let mut tx = db.pool.begin().await?;
+        let latest_release = current_release_locked(&mut *tx, "retry-output", "latest")
+            .await?
+            .expect("the publication tags latest");
+        tx.rollback().await?;
+        let latest = release_subject(&db.pool, latest_release)
+            .await?
+            .expect("the tagged release exists")
+            .hash;
         assert_eq!(latest, sample_hash().to_string());
         shutdown.cancel();
         server.await??;

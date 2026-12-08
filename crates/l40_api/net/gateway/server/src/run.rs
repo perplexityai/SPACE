@@ -7,13 +7,13 @@
 //! deployment that needs private wiring can supply its own `main` against this
 //! library without copying any of the service.
 
-use pplx_space_common_core::types::{SandboxId, SpaceApiRouteIdentity};
+use pplx_space_sandbox_model::{SandboxId, SpaceApiRouteIdentity};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use pplx_space_common_connection_admission::{
+use pplx_space_connection_admission::{
     AdmittedConnections, ConnectionAdmissionConfig, ConnectionAdmissionEvent,
     ConnectionAdmissionFailure, admit_connections,
 };
@@ -122,7 +122,7 @@ pub enum RunNetGatewayError {
     BindControlSocket {
         path: PathBuf,
         #[source]
-        source: pplx_space_common_svc::bootstrap::BindUnixSocketError,
+        source: pplx_space_unix_socket_bind::BindUnixSocketError,
     },
     #[error("failed to adopt the inherited TCP listener fd {fd}: {source}")]
     InheritedTcpListener {
@@ -184,7 +184,7 @@ fn bounded_control_connections(
     bounded_control_connections_from_stream(
         UnixListenerStream::new(listener),
         shutdown_token,
-        pplx_space_metrics::gateway::control_accept_backoff,
+        crate::metrics::control_accept_backoff,
     )
 }
 
@@ -203,10 +203,10 @@ where
         ConnectionAdmissionConfig::new("net-gateway-control", MAX_CONTROL_CONNECTIONS),
         move |_listener, observation| match observation.event() {
             ConnectionAdmissionEvent::CapacityExhausted => {
-                pplx_space_metrics::gateway::control_connection_limit_wait();
+                crate::metrics::control_connection_limit_wait();
             }
             ConnectionAdmissionEvent::AcceptError(reason) => {
-                pplx_space_metrics::gateway::control_accept_error(reason.as_str());
+                crate::metrics::control_accept_error(reason.as_str());
             }
             ConnectionAdmissionEvent::AcceptBackoff(reason) => {
                 record_backoff(reason.as_str());
@@ -270,7 +270,8 @@ pub async fn run(
     );
 
     let stats = Arc::new(ProxyStats::new());
-    let reserved_dns = ReservedDnsCore::new().map_err(RunNetGatewayError::ReservedDns)?;
+    let reserved_dns = ReservedDnsCore::new(crate::egress::allows_dns_query)
+        .map_err(RunNetGatewayError::ReservedDns)?;
     let network_state = if config.initial_policy_state == InitialPolicyState::NoIdentity {
         in_startup(startup.as_ref(), || {
             emit_sandbox_event(
@@ -303,7 +304,7 @@ pub async fn run(
     let known_egress_state = KnownEgressState::new(config.known_egress_domains.clone());
     let proxy_shutdown_token = CancellationToken::new();
     let authority = GatewayAuthority::new(
-        pplx_space_common_core::host::linux::paths::SANDBOX_HOST_CONTROL_SOCKET.into(),
+        pplx_space_host_layout::paths::SANDBOX_HOST_CONTROL_SOCKET.into(),
         service_port_ingress.clone(),
         proxy_shutdown_token.clone(),
     )
@@ -317,9 +318,9 @@ pub async fn run(
     let certificates = CertificateProvider::new(authority.clone(), certificate_context);
     // The control endpoint must exist before CA acquisition and guest traffic
     // startup. The owner never waits for a guest request or Started state.
-    let control_listener = pplx_space_common_svc::bind_unix_socket(
+    let control_listener = pplx_space_unix_socket_bind::bind_unix_socket(
         &config.socket_path,
-        pplx_space_common_svc::UnixSocketOptions::new(0o770),
+        pplx_space_unix_socket_bind::UnixSocketOptions::new(0o770),
     )
     .map_err(|source| RunNetGatewayError::BindControlSocket {
         path: config.socket_path.clone(),
@@ -476,14 +477,14 @@ pub async fn run(
     let control_server = async move {
         let result = control_admission
             .supervise(move |incoming| {
-                pplx_space_common_svc::grpc_server_builder()
+                pplx_space_grpc_server::grpc_server_builder()
                     .layer(
-                        pplx_space_common_svc::conservative_uds_grpc_rate_limiter_layer(
+                        pplx_space_grpc_rate_limiter::conservative_uds_grpc_rate_limiter_layer(
                             SERVICE_NAME,
                         ),
                     )
-                    .layer(pplx_space_common_svc::grpc_trace_layer())
-                    .layer(pplx_space_common_svc::SandboxSpanLayer::new(
+                    .layer(pplx_space_grpc_server::grpc_trace_layer())
+                    .layer(crate::sandbox_span::SandboxSpanLayer::new(
                         trusted_sandbox_id,
                     ))
                     .add_service(NetGatewayControlServer::new(service))

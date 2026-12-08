@@ -1,4 +1,4 @@
-use pplx_space_common_core::types::JobId;
+use pplx_space_accounts::JobId;
 
 use super::*;
 use pplx_space_events::{
@@ -250,20 +250,20 @@ pub(super) fn require_state_write_from(
 pub(super) enum StateWriteRejected {
     /// Another transition moved the row outside the edge's source states.
     FromState {
-        found: SandboxState,
+        found: SandboxStatus,
     },
     /// A generic guard refused. The guards answer first, so `found` may also
     /// be outside the edge's source states.
     Guard {
         refusal: crate::db::StateWriteGuard,
-        found: SandboxState,
+        found: SandboxStatus,
     },
     Missing,
 }
 
 pub(super) fn state_write_result(
     outcome: crate::db::StateWriteOutcome,
-) -> Result<SandboxState, StateWriteRejected> {
+) -> Result<SandboxStatus, StateWriteRejected> {
     use crate::db::{StateWriteOutcome, StateWriteRefusal};
     match outcome {
         StateWriteOutcome::Applied { from } => Ok(from),
@@ -477,14 +477,14 @@ impl CleanupMetrics {
             .waiting
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
             + 1;
-        pplx_space_metrics::sandbox::worker::cleanup_queue_depth(v);
+        crate::metrics::sandbox::worker::cleanup_queue_depth(v);
     }
 
     pub(super) fn waiting_dec(&self) {
         let prev = self
             .waiting
             .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-        pplx_space_metrics::sandbox::worker::cleanup_queue_depth(prev.saturating_sub(1));
+        crate::metrics::sandbox::worker::cleanup_queue_depth(prev.saturating_sub(1));
     }
 
     pub(super) fn in_flight_inc(&self) {
@@ -492,14 +492,14 @@ impl CleanupMetrics {
             .in_flight
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
             + 1;
-        pplx_space_metrics::sandbox::worker::cleanup_active(v);
+        crate::metrics::sandbox::worker::cleanup_active(v);
     }
 
     pub(super) fn in_flight_dec(&self) {
         let prev = self
             .in_flight
             .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-        pplx_space_metrics::sandbox::worker::cleanup_active(prev.saturating_sub(1));
+        crate::metrics::sandbox::worker::cleanup_active(prev.saturating_sub(1));
     }
 
     #[cfg(test)]

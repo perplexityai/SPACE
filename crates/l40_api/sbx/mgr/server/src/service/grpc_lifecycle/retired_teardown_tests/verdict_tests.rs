@@ -331,19 +331,21 @@ async fn redrive_refusal_of(shape: RefusedRow) -> RedrivenRefusal {
         staged,
         b"refused-capture",
     );
-    conn.execute(
-        "UPDATE local_artifacts SET local_path = ?1 WHERE local_artifact_id = ?2",
-        crate::db::fixture::params![snapshot_dir.to_str().unwrap(), staged.to_string()],
+    crate::db::stage_teardown_suspend_artifact(
+        &conn,
+        &sandbox_id.to_string(),
+        generation(GENERATION),
+        staged,
+        snapshot_dir.to_str().unwrap(),
     )
     .unwrap();
     let origin = match shape {
         RefusedRow::Suspending => super::super::TeardownBackupOrigin::Captured,
         RefusedRow::SuspendedByRestart => {
-            conn.execute(
-                "UPDATE sandboxes SET state = 'suspended', failure_reason = NULL WHERE id = ?1",
-                crate::db::fixture::params![sandbox_id.to_string()],
-            )
-            .unwrap();
+            super::registration_tests::mark_suspended_by_startup_recovery(
+                &conn,
+                &sandbox_id.to_string(),
+            );
             // The drive takes the previously-suspended arm for such a row.
             super::super::TeardownBackupOrigin::PreviouslySuspended
         }
@@ -571,7 +573,11 @@ async fn assert_held_and_unregistered(drive: RedrivenRefusal) {
             "the teardown keeps running, so the pod stays held"
         );
         let row = crate::db::get_sandbox(&db, &id).unwrap().unwrap();
-        assert_eq!(row.state, SandboxState::Suspended, "the row is kept");
+        assert_eq!(
+            row.state,
+            crate::state::SandboxStatus::from(SandboxState::Suspended),
+            "the row is kept"
+        );
         assert_eq!(
             row.current_local_artifact_id,
             Some(drive.staged),
@@ -722,7 +728,12 @@ async fn an_admission_clears_no_refusal_for_an_unfenced_attempt() {
                 b"refused-capture",
             );
             if readable {
-                crate::capture_record::write(&snapshot_dir, staged, generation(GENERATION - 1))
+                crate::capture_record::write(
+                    &snapshot_dir,
+                    staged,
+                    generation(GENERATION - 1),
+                    crate::capture_record::RecordWriter::CapturingTeardown,
+                )
                     .unwrap();
             } else {
                 std::fs::write(
@@ -731,16 +742,18 @@ async fn an_admission_clears_no_refusal_for_an_unfenced_attempt() {
                 )
                 .unwrap();
             }
-            conn.execute(
-                "UPDATE local_artifacts SET local_path = ?1 WHERE local_artifact_id = ?2",
-                crate::db::fixture::params![snapshot_dir.to_str().unwrap(), staged.to_string()],
+            crate::db::stage_teardown_suspend_artifact(
+                &conn,
+                &sandbox_id.to_string(),
+                generation(GENERATION),
+                staged,
+                snapshot_dir.to_str().unwrap(),
             )
             .unwrap();
-            conn.execute(
-                "UPDATE sandboxes SET state = 'suspended', failure_reason = NULL WHERE id = ?1",
-                crate::db::fixture::params![sandbox_id.to_string()],
-            )
-            .unwrap();
+            super::registration_tests::mark_suspended_by_startup_recovery(
+                &conn,
+                &sandbox_id.to_string(),
+            );
             let row = crate::db::get_sandbox(&conn, &sandbox_id.to_string())
                 .unwrap()
                 .unwrap();
@@ -935,10 +948,15 @@ fn clearing_the_marker_tells_a_row_that_moved_on_apart() {
         Unmarked,
         "a suspended row pinning the capture holds it"
     );
-    conn.execute(
-        "UPDATE sandboxes SET state = 'deleting' WHERE id = ?1",
-        crate::db::fixture::params![id],
+    // A cluster-deleted eviction claims the row.
+    crate::db::claim_deleted_suspended_sandbox_for_eviction(
+        &conn,
+        &id,
+        Some(&staged.to_string()),
+        None,
     )
-    .unwrap();
+    .unwrap()
+    .then_some(())
+    .expect("the eviction claims the suspended row");
     assert_eq!(clear(), MovedOn);
 }

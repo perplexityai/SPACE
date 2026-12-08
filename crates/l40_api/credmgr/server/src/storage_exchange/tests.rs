@@ -1,11 +1,13 @@
-use pplx_space_common_core::types::SnapshotId;
+use pplx_space_snapshot_model::SnapshotId;
 
 use std::collections::HashMap;
 
-use pplx_space_common_svc::core::types::{
-    ContentHash, K8sNodeName, K8sNodeUid, OrgId, SandboxId, StorageUri, TemplateName,
-    snapshot_shard,
-};
+use pplx_space_accounts::OrgId;
+use pplx_space_artifact_model::{StorageUri, snapshot_shard};
+use pplx_space_content_digest::ContentHash;
+use pplx_space_k8s_ids::{K8sNodeName, K8sNodeUid};
+use pplx_space_sandbox_model::SandboxId;
+use pplx_space_template_model::TemplateName;
 
 use super::*;
 use crate::auth::K8sIdentity;
@@ -445,6 +447,63 @@ async fn builder_cannot_rewrite_a_published_release() {
     .expect("published releases stay readable");
 }
 
+/// A twin's own `metadata.json` sits under the build it shares with its
+/// original, so it's the same release resource: readable, and immutable once
+/// the release is published. Any other shape under `environments/` is refused.
+#[tokio::test]
+async fn twin_environment_metadata_is_the_release_resource() {
+    let template = TemplateName::parse("seed").unwrap();
+    let published_hash: ContentHash = format!("sha256:{}", "ab".repeat(32)).parse().unwrap();
+    let environment = format!("sha256:{}", "cd".repeat(32));
+    let store = TestStore {
+        templates: HashMap::from([(template.clone(), None)]),
+        published: vec![(template.clone(), published_hash)],
+        ..Default::default()
+    };
+    let reader = caller(ClientService::TemplateManager, "worker-a", "worker-a-uid");
+    let object = |key: &str| {
+        let mut request = template_request(&template, STORAGE_READ_SCOPE);
+        request.resource =
+            format!("arn:aws:s3:::space-snapshots/templates/{template}/{published_hash}/{key}");
+        request
+    };
+
+    authorize_exchange(
+        &store,
+        &reader,
+        object(&format!("environments/{environment}/metadata.json")),
+    )
+    .await
+    .expect("a twin's metadata is readable as its release");
+
+    for key in [
+        format!("environments/{environment}/manifest.json"),
+        format!("environments/{environment}/metadata.json/extra"),
+        "environments/not-a-digest/metadata.json".to_string(),
+        format!("environments/{}/metadata.json", "cd".repeat(32)),
+        format!("other/{environment}/metadata.json"),
+    ] {
+        let error = authorize_exchange(&store, &reader, object(&key))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, StorageExchangeError::UnauthorizedResource),
+            "{key}: {error:?}"
+        );
+    }
+
+    let builder = caller(ClientService::BuildManager, "builder", "builder-uid");
+    let mut write = object(&format!("environments/{environment}/metadata.json"));
+    write.scope = Some(STORAGE_WRITE_SCOPE.to_string());
+    let error = authorize_exchange(&store, &builder, write)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        StorageExchangeError::ReleaseAlreadyPublished
+    ));
+}
+
 #[tokio::test]
 async fn sandbox_exchange_binds_tenant_node_resource_and_org_role() {
     let sandbox = SandboxId::new();
@@ -628,7 +687,7 @@ fn actor_claims_are_accepted_only_from_the_node_agent() {
         (users::SPACE_TMPLMGR.uid, ClientService::TemplateManager),
     ] {
         let peer =
-            ResolvedCaller::UdsPeer(pplx_space_common_svc::PeerIdentity::new(uid, uid, None));
+            ResolvedCaller::UdsPeer(pplx_space_uds_peer_auth::PeerIdentity::new(uid, uid, None));
         assert_eq!(
             parse_request(&peer, template_request(&template, STORAGE_READ_SCOPE))
                 .unwrap()
@@ -643,7 +702,7 @@ fn actor_claims_are_accepted_only_from_the_node_agent() {
 
     for uid in [0, users::SPACE_SBXMGR.uid] {
         let peer =
-            ResolvedCaller::UdsPeer(pplx_space_common_svc::PeerIdentity::new(uid, uid, None));
+            ResolvedCaller::UdsPeer(pplx_space_uds_peer_auth::PeerIdentity::new(uid, uid, None));
         assert!(matches!(
             parse_request(&peer, template_request(&template, STORAGE_READ_SCOPE)).unwrap_err(),
             StorageExchangeError::UnauthorizedActor
@@ -707,7 +766,7 @@ fn requested_exchange_parses_each_part_independently() {
         "worker-a-uid",
     );
     let uds =
-        |uid| ResolvedCaller::UdsPeer(pplx_space_common_svc::PeerIdentity::new(uid, uid, None));
+        |uid| ResolvedCaller::UdsPeer(pplx_space_uds_peer_auth::PeerIdentity::new(uid, uid, None));
 
     let cases = [
         (

@@ -4,20 +4,12 @@ use super::*;
 async fn gateway_identity_mapping_preserves_exact_pid_and_lifecycle_authority() {
     let conn = crate::db::test_conn();
     let id = SandboxId::new().to_string();
-    conn.execute(
-        pplx_space_common_core::sql!(
-            "INSERT INTO sandboxes (id,uuid8,state,template,user,runtime,created_at,updated_at)
-             VALUES (?1,'gateway1','started','seed','deploy','fc','1','1')"
-        ),
-        crate::db::fixture::params![id],
-    )
-    .unwrap();
+    crate::db::fixture::insert_test_sandbox(&conn, &id, SandboxState::Started);
     let owner = 10_042;
-    let isolated = pplx_space_common_core::host::linux::gateway::gateway_uid(
-        pplx_space_common_core::types::LinuxUid::new(owner),
-    )
-    .unwrap()
-    .get();
+    let isolated =
+        pplx_space_host_layout::gateway::gateway_uid(pplx_space_linux_ids::LinuxUid::new(owner))
+            .unwrap()
+            .get();
     crate::db::update_netgtw_pid(&conn, &id, owner, 4242).unwrap();
     let service = SandboxManagerService::new_with_options(
         conn,
@@ -64,12 +56,7 @@ fn connection_failure_rolls_back_only_the_admitted_resume() {
     ] {
         let conn = crate::db::test_conn();
         let id = SandboxId::new().to_string();
-        conn.execute(
-            "INSERT INTO sandboxes (id,uuid8,state,template,user,runtime,created_at,updated_at)
-             VALUES (?1,'sandbox1',?2,'seed','deploy','fc','1','1')",
-            crate::db::fixture::params![id, state.as_str()],
-        )
-        .unwrap();
+        crate::db::fixture::insert_test_sandbox(&conn, &id, state);
         let db = crate::db::SharedConnection::new(conn);
         let error = resident_resume_connect_error(
             &db,
@@ -86,7 +73,7 @@ fn connection_failure_rolls_back_only_the_admitted_resume() {
         };
         assert_eq!(
             crate::db::get_sandbox(&conn, &id).unwrap().unwrap().state,
-            expected
+            SandboxStatus::from(expected)
         );
         assert_eq!(
             error.code(),

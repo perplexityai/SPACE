@@ -15,7 +15,7 @@ async fn backup_refused_for_the_retired_generation_releases_the_teardown() {
         let sandbox_id_string = refused.sandbox_id.to_string();
 
         let capture = crate::service::tests::service_tests::SandboxEventCapture::default();
-        let counters = pplx_space_metrics::test_capture::capture_counters_guard();
+        let counters = pplx_space_metrics_emit::test_capture::capture_counters_guard();
         {
             use tracing_subscriber::layer::SubscriberExt;
             let _subscriber = tracing::subscriber::set_default(
@@ -112,7 +112,10 @@ async fn backup_refusal_without_a_release_verdict_releases_nothing() {
             .unwrap()
             .unwrap()
     };
-    assert_eq!(row.state, SandboxState::Suspending);
+    assert_eq!(
+        row.state,
+        crate::state::SandboxStatus::from(SandboxState::Suspending)
+    );
     drain(service).await;
 }
 
@@ -125,17 +128,24 @@ async fn release_for_a_row_that_moved_on_records_the_drive_failure() {
     let refused = refused_teardown().await;
     let service = &refused.service;
     let sandbox_id_string = refused.sandbox_id.to_string();
-    service
-        .db
-        .lock()
-        .unwrap()
-        .execute(
-            "UPDATE sandboxes SET state = 'quarantined' WHERE id = ?1",
-            crate::db::fixture::params![sandbox_id_string],
-        )
-        .unwrap();
+    {
+        let db = service.db.lock().unwrap();
+        assert_eq!(
+            crate::db::latest_teardown_suspend_operation(&db, &sandbox_id_string)
+                .unwrap()
+                .unwrap()
+                .status,
+            crate::db::TeardownSuspendOperationStatus::Running,
+            "the settle, not the setup, closes the job"
+        );
+        crate::db::test_fixtures::other_release::lifecycle_under_running_teardown(
+            &db,
+            &sandbox_id_string,
+            crate::state::SandboxState::Quarantined,
+        );
+    }
 
-    let counters = pplx_space_metrics::test_capture::capture_counters_guard();
+    let counters = pplx_space_metrics_emit::test_capture::capture_counters_guard();
     let result = service
         .settle_teardown_suspend_driver_failure(
             refused.sandbox_id,
@@ -179,7 +189,7 @@ async fn held_release_counts_a_skip() {
         let service = &refused.service;
         let named = insert_unstamped_checkpoint(service, refused.sandbox_id);
 
-        let counters = pplx_space_metrics::test_capture::capture_counters_guard();
+        let counters = pplx_space_metrics_emit::test_capture::capture_counters_guard();
         let result = service
             .settle_teardown_suspend_driver_failure(
                 refused.sandbox_id,
@@ -211,7 +221,7 @@ async fn held_release_counts_a_skip() {
             "nothing was evicted: {emitted:?}"
         );
         assert!(
-            !checkpoint_stamped(service, named),
+            !checkpoint_stamped(service, refused.sandbox_id, named),
             "an artifact the cluster can't show backed stays unstamped"
         );
         drain(service).await;
@@ -227,37 +237,31 @@ fn insert_unstamped_checkpoint(
 ) -> LocalArtifactId {
     let named = LocalArtifactId::new();
     let sandbox_id_string = sandbox_id.to_string();
-    service
-        .db
-        .lock()
-        .unwrap()
-        .execute(
-            "INSERT INTO local_artifacts (
-                 local_artifact_id, sandbox_id, artifact_kind, artifact_origin,
-                 snapshot_name, local_path, created_at
-             ) VALUES (?1, ?2, 'full', 'snapshot', 'checkpoint', ?3, '0')",
-            crate::db::fixture::params![
-                named.to_string(),
-                sandbox_id_string,
-                format!("/var/lib/space/sandboxes/{sandbox_id_string}/snapshots/checkpoint"),
-            ],
-        )
-        .unwrap();
+    crate::db::publish_named_local_artifact(
+        &service.db.lock().unwrap(),
+        &sandbox_id_string,
+        named,
+        ArtifactKind::Full,
+        &"checkpoint".parse().unwrap(),
+        &format!("/var/lib/space/sandboxes/{sandbox_id_string}/snapshots/checkpoint"),
+    )
+    .unwrap();
     named
 }
 
-fn checkpoint_stamped(service: &SandboxManagerService, artifact: LocalArtifactId) -> bool {
-    service
-        .db
-        .lock()
-        .unwrap()
-        .query_row(
-            "SELECT backup_completed_at IS NOT NULL FROM local_artifacts
-              WHERE local_artifact_id = ?1",
-            crate::db::fixture::params![artifact.to_string()],
-            |row| row.get(0),
-        )
-        .unwrap()
+fn checkpoint_stamped(
+    service: &SandboxManagerService,
+    sandbox_id: SandboxId,
+    artifact: LocalArtifactId,
+) -> bool {
+    let (_, _, _, backed_up) = crate::db::local_artifact_leases::gc_checkout_evidence(
+        &service.db.lock().unwrap(),
+        &artifact.to_string(),
+        &sandbox_id.to_string(),
+    )
+    .unwrap()
+    .expect("the sandbox's checkpoint row");
+    backed_up
 }
 
 /// An unstamped artifact the cluster shows backed up doesn't hold the release:
@@ -275,7 +279,7 @@ async fn release_proves_an_unstamped_artifact_backed() {
         let sandbox_id_string = refused.sandbox_id.to_string();
         insert_unstamped_checkpoint(service, refused.sandbox_id);
 
-        let counters = pplx_space_metrics::test_capture::capture_counters_guard();
+        let counters = pplx_space_metrics_emit::test_capture::capture_counters_guard();
         tokio::time::timeout(
             Duration::from_secs(5),
             service.settle_teardown_suspend_driver_failure(
@@ -323,7 +327,7 @@ async fn release_without_a_backed_copy_is_held() {
             .await;
             let service = &refused.service;
             let sandbox_id_string = refused.sandbox_id.to_string();
-            let counters = pplx_space_metrics::test_capture::capture_counters_guard();
+            let counters = pplx_space_metrics_emit::test_capture::capture_counters_guard();
             let result = service
                 .settle_teardown_suspend_drive(
                     refused.sandbox_id,
@@ -358,7 +362,10 @@ async fn release_without_a_backed_copy_is_held() {
                 let row = crate::db::get_sandbox(&db, &sandbox_id_string)
                     .unwrap()
                     .unwrap();
-                assert_eq!(row.state, SandboxState::Suspending);
+                assert_eq!(
+                    row.state,
+                    crate::state::SandboxStatus::from(SandboxState::Suspending)
+                );
                 assert_eq!(row.current_local_artifact_id, Some(refused.staged));
                 assert!(
                     crate::db::get_local_artifact(&db, refused.staged)
@@ -449,7 +456,10 @@ fn release_claim_refuses_a_row_that_moved_on() {
         let row = crate::db::get_sandbox(&conn, &sandbox_id_string)
             .unwrap()
             .unwrap();
-        assert_eq!(row.state, SandboxState::Suspending);
+        assert_eq!(
+            row.state,
+            crate::state::SandboxStatus::from(SandboxState::Suspending)
+        );
         assert_eq!(
             crate::db::latest_teardown_suspend_operation(&conn, &sandbox_id_string)
                 .unwrap()
@@ -471,7 +481,10 @@ fn release_claim_refuses_a_row_that_moved_on() {
     let row = crate::db::get_sandbox(&conn, &sandbox_id_string)
         .unwrap()
         .unwrap();
-    assert_eq!(row.state, SandboxState::Deleting);
+    assert_eq!(
+        row.state,
+        crate::state::SandboxStatus::from(SandboxState::Deleting)
+    );
     assert_ne!(
         crate::db::latest_teardown_suspend_operation(&conn, &sandbox_id_string)
             .unwrap()
@@ -562,16 +575,13 @@ fn release_claim_waits_for_other_local_artifacts_to_back_up() {
     let staged =
         insert_stranded_teardown_suspend_sandbox(&conn, sandbox_id, generation(GENERATION));
     let named = LocalArtifactId::new();
-    conn.execute(
-        "INSERT INTO local_artifacts (
-             local_artifact_id, sandbox_id, artifact_kind, artifact_origin,
-             snapshot_name, local_path, created_at
-         ) VALUES (?1, ?2, 'full', 'snapshot', 'checkpoint', ?3, '0')",
-        crate::db::fixture::params![
-            named.to_string(),
-            sandbox_id_string,
-            format!("/var/lib/space/sandboxes/{sandbox_id_string}/snapshots/checkpoint"),
-        ],
+    crate::db::publish_named_local_artifact(
+        &conn,
+        &sandbox_id_string,
+        named,
+        ArtifactKind::Full,
+        &"checkpoint".parse().unwrap(),
+        &format!("/var/lib/space/sandboxes/{sandbox_id_string}/snapshots/checkpoint"),
     )
     .unwrap();
 
@@ -586,7 +596,7 @@ fn release_claim_waits_for_other_local_artifacts_to_back_up() {
         "an unbacked named snapshot must keep the row"
     );
     assert_eq!(
-        crate::db::other_local_artifacts_awaiting_backup(&conn, &sandbox_id_string, staged)
+        crate::db::other_local_artifacts_awaiting_backup(&conn, &sandbox_id_string, Some(staged))
             .unwrap()
             .iter()
             .map(|artifact| artifact.local_artifact_id)
@@ -597,11 +607,14 @@ fn release_claim_waits_for_other_local_artifacts_to_back_up() {
     let row = crate::db::get_sandbox(&conn, &sandbox_id_string)
         .unwrap()
         .unwrap();
-    assert_eq!(row.state, SandboxState::Suspending);
+    assert_eq!(
+        row.state,
+        crate::state::SandboxStatus::from(SandboxState::Suspending)
+    );
 
     crate::db::mark_local_artifact_backup_completed(&conn, &named.to_string()).unwrap();
     assert!(
-        crate::db::other_local_artifacts_awaiting_backup(&conn, &sandbox_id_string, staged)
+        crate::db::other_local_artifacts_awaiting_backup(&conn, &sandbox_id_string, Some(staged))
             .unwrap()
             .is_empty()
     );

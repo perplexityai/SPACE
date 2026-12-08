@@ -4,10 +4,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
-use pplx_space_common_svc::page_cache;
 use pplx_space_object_store::{
     ObjectCredentials, ObjectStore, ObjectStoreError, ObjectTarget, S3ObjectStore,
 };
+use pplx_space_page_cache as page_cache;
 use sha2::{Digest, Sha256};
 
 use crate::blob_storage::{BlobStorageAdmission, BlobStorageReservation};
@@ -134,8 +134,8 @@ impl BlobStore {
         Ok(Self {
             remote,
             local_dir: blob_dir(),
-            storage_admission: Some(BlobStorageAdmission::from_env(PathBuf::from(
-                pplx_space_common_core::host::linux::paths::FIRECRACKER_CACHE_DIR,
+            storage_admission: Some(crate::blob_storage::from_env(PathBuf::from(
+                pplx_space_host_layout::paths::FIRECRACKER_CACHE_DIR,
             ))),
             local_retention: DEFAULT_LOCAL_BLOB_RETENTION,
             local_lifecycle: Arc::new(Mutex::new(())),
@@ -664,7 +664,7 @@ fn blob_path_in(dir: &Path, sha256: &str) -> Result<PathBuf, BlobError> {
 }
 
 fn blob_dir() -> PathBuf {
-    Path::new(pplx_space_common_core::host::linux::paths::FIRECRACKER_CACHE_DIR).join(BLOB_DIR)
+    Path::new(pplx_space_host_layout::paths::FIRECRACKER_CACHE_DIR).join(BLOB_DIR)
 }
 
 fn cleanup_stale_blob_temps(dir: &Path) {

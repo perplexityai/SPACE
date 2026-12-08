@@ -3,9 +3,6 @@
 //! This module is intentionally transport-aware at the edge: for UDS gRPC it
 //! extracts peer identity from `SO_PEERCRED` via tonic's `UdsConnectInfo`.
 //! Policy is keyed by stable peer identity, not by PID.
-//!
-//! It is its own crate so a service can rate-limit gRPC requests without
-//! depending on the rest of `pplx-space-common-svc`.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -44,6 +41,7 @@ pub enum UnknownPeerPolicy {
 pub enum GrpcRateLimitBucket {
     Business,
     Health,
+    Control,
 }
 
 impl GrpcRateLimitBucket {
@@ -51,6 +49,7 @@ impl GrpcRateLimitBucket {
         match self {
             Self::Business => "business",
             Self::Health => "health",
+            Self::Control => "control",
         }
     }
 }
@@ -144,7 +143,7 @@ impl GrpcRateLimiterConfig {
     fn bucket_limits(&self, bucket: GrpcRateLimitBucket) -> GrpcRateLimiterLimits {
         match bucket {
             GrpcRateLimitBucket::Business => self.default_limits,
-            GrpcRateLimitBucket::Health => self
+            GrpcRateLimitBucket::Health | GrpcRateLimitBucket::Control => self
                 .bucket_limits
                 .get(&bucket)
                 .copied()
@@ -538,7 +537,7 @@ fn record_rate_limiter_decision(
     decision: &'static str,
     reason: &'static str,
 ) {
-    pplx_space_metrics::grpc::server_rate_limiter_request(
+    pplx_space_grpc_metrics::server_rate_limiter_request(
         config.service_name.as_ref(),
         bucket.as_str(),
         config.metric_grpc_method(method),
@@ -548,7 +547,7 @@ fn record_rate_limiter_decision(
 }
 
 fn emit_in_flight_gauge(service_name: &str, bucket: GrpcRateLimitBucket, value: usize) {
-    pplx_space_metrics::grpc::server_rate_limiter_in_flight(
+    pplx_space_grpc_metrics::server_rate_limiter_in_flight(
         service_name,
         bucket.as_str(),
         value as f64,

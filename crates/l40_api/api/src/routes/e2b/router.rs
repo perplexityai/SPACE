@@ -1,4 +1,4 @@
-use pplx_space_common_core::types::SandboxId;
+use pplx_space_sandbox_model::SandboxId;
 
 use std::net::{IpAddr, SocketAddr};
 
@@ -10,7 +10,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 
-use pplx_space_metrics::sandbox::api::client_limit::ClientScope;
+use crate::metrics::sandbox::api::client_limit::ClientScope;
 
 use crate::middleware::auth::EcwCallerIdentity;
 

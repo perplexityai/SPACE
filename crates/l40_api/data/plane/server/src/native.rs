@@ -1,9 +1,9 @@
 use super::*;
-use crate::runtime_route::{is_refreshable_route_identity_rejection, refresh_dimension_label};
-use pplx_space_metrics::data_plane::{
+use crate::metrics::{
     RouteIdentityRefreshOutcome, RouteIdentityRefreshProtocol, ServiceRouteSurface,
     ServiceRouteTransport,
 };
+use crate::runtime_route::{is_refreshable_route_identity_rejection, refresh_dimension_label};
 
 mod auth;
 mod protocol;
@@ -37,11 +37,19 @@ pub(super) fn route_resolution_error(status: &tonic::Status) -> RouteResolutionE
         tonic::Code::PermissionDenied => RouteResolutionError::Forbidden,
         tonic::Code::NotFound => RouteResolutionError::SessionNotFound,
         tonic::Code::FailedPrecondition
-            if let Some(at_rest) = pplx_space_common_grpc::session_route_at_rest(status) =>
+            if let Some(at_rest) = pplx_space_sandbox_grpc::session_route_at_rest(status) =>
         {
             RouteResolutionError::SessionAtRest(at_rest)
         }
         tonic::Code::FailedPrecondition => RouteResolutionError::SessionNotReady,
+        // ClusterApi routes no session to a sandbox that is restoring, and
+        // marks that refusal: the restore is the wake on its way.
+        tonic::Code::Unavailable
+            if pplx_space_rpc_status_protocol::SandboxServiceRouteNotReady::from_status(status)
+                .is_some() =>
+        {
+            RouteResolutionError::SessionNotReady
+        }
         _ => RouteResolutionError::ResolutionFailed,
     }
 }
@@ -49,21 +57,34 @@ pub(super) fn route_resolution_error(status: &tonic::Status) -> RouteResolutionE
 /// How often an attach looks again for a route its sandbox does not have yet.
 const SESSION_NOT_READY_POLL: Duration = Duration::from_millis(500);
 
-/// [`resolve_session_route`] for a client attach, which waits up to the
-/// attach deadline while the session's sandbox has no route: a wake started
-/// with the session, such as the one `createCommand` starts for a sandbox at
-/// rest, places the sandbox again in about that time.
+/// How long an events attach waits for a route its sandbox is on its way to.
+///
+/// The wake `createCommand` queues for a sandbox at rest runs behind the
+/// sandbox's earlier lifecycle operations and the organization's lifecycle
+/// limits, so when many sandboxes wake at once the last ones are placed tens
+/// of seconds after their commands were created. The wait stays under the
+/// 60 s idle timeout common to HTTP proxies, so a client behind one gets the
+/// attach's own answer rather than the proxy's.
+const ATTACH_ROUTE_WAIT: Duration = Duration::from_secs(45);
+
+/// [`resolve_session_route`] for a client attach, which waits up to
+/// [`ATTACH_ROUTE_WAIT`] while the session's sandbox has no route but is
+/// about to: it is placing, waking or restoring, as after the wake
+/// `createCommand` starts for a sandbox at rest.
 pub(super) async fn resolve_attach_route(
     state: &DataPlaneState,
     session_id: DataPlaneSessionId,
     token: &str,
 ) -> Result<AttachedSession, RouteResolutionError> {
-    retry_not_ready_until(tokio::time::Instant::now() + state.attach_deadline, || {
+    retry_not_ready_until(tokio::time::Instant::now() + ATTACH_ROUTE_WAIT, || {
         resolve_session_route(state, session_id, token)
     })
     .await
 }
 
+/// Resolve until the route is anything but not ready, or until `deadline`.
+/// A resolve still running at the deadline, such as one ClusterApi holds on
+/// a restore, ends there as not ready: the attach answers by its deadline.
 pub(super) async fn retry_not_ready_until<T, F, Fut>(
     deadline: tokio::time::Instant,
     mut resolve: F,
@@ -73,13 +94,14 @@ where
     Fut: Future<Output = Result<T, RouteResolutionError>>,
 {
     loop {
-        match resolve().await {
-            Err(RouteResolutionError::SessionNotReady)
+        match tokio::time::timeout_at(deadline, resolve()).await {
+            Err(_) => return Err(RouteResolutionError::SessionNotReady),
+            Ok(Err(RouteResolutionError::SessionNotReady))
                 if tokio::time::Instant::now() + SESSION_NOT_READY_POLL < deadline =>
             {
                 tokio::time::sleep(SESSION_NOT_READY_POLL).await;
             }
-            result => return result,
+            Ok(result) => return result,
         }
     }
 }
@@ -96,7 +118,7 @@ async fn resolve_session_route_with_cache(
     let cache_key = native_route_cache_key(session_id, &token_sha256, &required_scope);
     let kind = session_id.kind().as_str();
     let cache_lookup = state.route_cache.lookup_native(&cache_key);
-    pplx_space_metrics::data_plane::route_cache_lookup("native", kind, cache_lookup.result_label());
+    crate::metrics::route_cache_lookup("native", kind, cache_lookup.result_label());
     if let RouteCacheLookup::Hit(attached) = cache_lookup
         && use_cache
         && !space_api_route_token_needs_refresh(&attached.space_api_route_token)
@@ -110,19 +132,19 @@ async fn resolve_session_route_with_cache(
         return Ok(attached);
     }
 
-    let mut client = state.cluster_api.for_session(&session_id);
-    let read = start_revocation_read(state);
-    let response = client
-        .resolve_data_plane_session_route(ResolveDataPlaneSessionRouteRequest {
+    let (read, response) = resolve_data_plane_session_route(
+        state,
+        session_id,
+        ResolveDataPlaneSessionRouteRequest {
             session_id: session_id.to_string(),
             protocol_session_id: protocol_session_id(session_id),
             token_sha256: Some(token_sha256),
             required_scope: Some(required_scope),
             requested_transport: Some(native_requested_transport(session_id.kind()) as i32),
-        })
-        .await
-        .map_err(|status| route_resolution_error(&status))?
-        .into_inner();
+        },
+    )
+    .await
+    .map_err(|status| route_resolution_error(&status))?;
 
     let mut attached = attached_session_from_route_response(
         response,
@@ -246,12 +268,12 @@ fn sweep_expired_native_routes(state: &DataPlaneState) {
         )
         .is_some()
     {
-        pplx_space_metrics::data_plane::route_cache_entries(
-            pplx_space_metrics::data_plane::RouteCacheKind::Native,
+        crate::metrics::route_cache_entries(
+            crate::metrics::RouteCacheKind::Native,
             state.route_cache.native_len(),
         );
-        pplx_space_metrics::data_plane::route_cache_entries(
-            pplx_space_metrics::data_plane::RouteCacheKind::NativeLatest,
+        crate::metrics::route_cache_entries(
+            crate::metrics::RouteCacheKind::NativeLatest,
             state.route_cache.native_latest_len(),
         );
     }
@@ -290,7 +312,7 @@ where
         match call(attached.clone()).await {
             Ok(value) => {
                 if let Some(dimension) = refresh_dimension {
-                    pplx_space_metrics::data_plane::route_identity_refresh(
+                    crate::metrics::route_identity_refresh(
                         RouteIdentityRefreshProtocol::Native,
                         dimension,
                         RouteIdentityRefreshOutcome::Succeeded,
@@ -309,7 +331,7 @@ where
                         refresh_dimension = Some(dimension);
                     }
                     Err(error) => {
-                        pplx_space_metrics::data_plane::route_identity_refresh(
+                        crate::metrics::route_identity_refresh(
                             RouteIdentityRefreshProtocol::Native,
                             dimension,
                             RouteIdentityRefreshOutcome::ResolveFailed,
@@ -320,7 +342,7 @@ where
             }
             Err(error) => {
                 if let Some(dimension) = refresh_dimension {
-                    pplx_space_metrics::data_plane::route_identity_refresh(
+                    crate::metrics::route_identity_refresh(
                         RouteIdentityRefreshProtocol::Native,
                         dimension,
                         RouteIdentityRefreshOutcome::RetryFailed,
@@ -343,7 +365,7 @@ async fn refresh_native_stream_route(
         Ok(refreshed) => Ok((refreshed, dimension)),
         Err(error) => {
             if let Some(dimension) = dimension {
-                pplx_space_metrics::data_plane::route_identity_refresh(
+                crate::metrics::route_identity_refresh(
                     RouteIdentityRefreshProtocol::Native,
                     dimension,
                     RouteIdentityRefreshOutcome::ResolveFailed,
@@ -361,7 +383,7 @@ fn finish_native_stream_refresh<T>(
     match result {
         Ok(value) => {
             if let Some(dimension) = dimension {
-                pplx_space_metrics::data_plane::route_identity_refresh(
+                crate::metrics::route_identity_refresh(
                     RouteIdentityRefreshProtocol::Native,
                     dimension,
                     RouteIdentityRefreshOutcome::Succeeded,
@@ -378,7 +400,7 @@ fn native_stream_refresh_failed(
     error: StreamBridgeError,
 ) -> StreamBridgeError {
     if let Some(dimension) = dimension {
-        pplx_space_metrics::data_plane::route_identity_refresh(
+        crate::metrics::route_identity_refresh(
             RouteIdentityRefreshProtocol::Native,
             dimension,
             RouteIdentityRefreshOutcome::RetryFailed,
@@ -427,19 +449,19 @@ pub(super) async fn resolve_session_route_internal(
     state: &DataPlaneState,
     session_id: DataPlaneSessionId,
 ) -> Result<AttachedSession, StreamBridgeError> {
-    let mut client = state.cluster_api.for_session(&session_id);
-    let read = start_revocation_read(state);
-    let response = client
-        .resolve_data_plane_session_route(ResolveDataPlaneSessionRouteRequest {
+    let (read, response) = resolve_data_plane_session_route(
+        state,
+        session_id,
+        ResolveDataPlaneSessionRouteRequest {
             session_id: session_id.to_string(),
             protocol_session_id: protocol_session_id(session_id),
             token_sha256: None,
             required_scope: None,
             requested_transport: Some(native_requested_transport(session_id.kind()) as i32),
-        })
-        .await
-        .map_err(StreamBridgeError::ClusterStatus)?
-        .into_inner();
+        },
+    )
+    .await
+    .map_err(StreamBridgeError::ClusterStatus)?;
 
     let attached = attached_session_from_route_response(
         response,
@@ -454,6 +476,32 @@ pub(super) async fn resolve_session_route_internal(
         read,
     );
     Ok(attached)
+}
+
+/// Ask ClusterApi for a session's route, sending the request again while this
+/// client's transport to it fails ([`crate::cluster_api_retry`]). The
+/// revocation read is dated from the attempt that answered.
+async fn resolve_data_plane_session_route(
+    state: &DataPlaneState,
+    session_id: DataPlaneSessionId,
+    message: ResolveDataPlaneSessionRouteRequest,
+) -> Result<(RevocationRead, ResolveDataPlaneSessionRouteResponse), tonic::Status> {
+    let client = state.cluster_api.for_session(&session_id);
+    crate::cluster_api_retry::retry_cluster_api_transport(
+        "resolve_data_plane_session_route",
+        tokio::time::Instant::now() + crate::cluster_api_retry::CLUSTER_API_TRANSPORT_RETRY_WINDOW,
+        |mark| {
+            let mut client = client.clone();
+            let mut request = tonic::Request::new(message.clone());
+            mark.mark(&mut request);
+            let read = start_revocation_read(state);
+            async move {
+                let response = client.resolve_data_plane_session_route(request).await?;
+                Ok((read, response.into_inner()))
+            }
+        },
+    )
+    .await
 }
 
 pub(super) fn attached_session_from_route_response(
@@ -564,17 +612,16 @@ pub(super) async fn proxy_session(
         .parse::<DataPlaneSessionId>()
         .map_err(|_| ProxyError::BadRequest("invalid session id"))?;
     let (token, token_source) = token_from_headers_with_source(request.headers())
-        .map_err(ProxyError::BadRequest)?
+        .map_err(|MalformedToken| ProxyError::Unauthorized(INVALID_TOKEN_MESSAGE))?
         .ok_or(ProxyError::Unauthorized("data-plane token is required"))?;
     if is_upgrade_request(request.headers()) && state.drain_started.is_cancelled() {
         return Ok(native_draining_response(session_id.kind().as_str()));
     }
-    let mut preparation = pplx_space_metrics::data_plane::IngressPreparationObservation::default();
-    let mut waiter =
-        pplx_space_common_svc::ingress_admission::IngressPreparationPermit::acquire(None)
-            .map_err(|_| ProxyError::Upstream("ingress preparation capacity exhausted"))?;
-    let deadline = tokio::time::Instant::now()
-        + pplx_space_common_svc::ingress_admission::preparation_timeout();
+    let mut preparation = crate::metrics::IngressPreparationObservation::default();
+    let mut waiter = pplx_space_ingress_admission::IngressPreparationPermit::acquire(None)
+        .map_err(|_| ProxyError::Upstream("ingress preparation capacity exhausted"))?;
+    let deadline =
+        tokio::time::Instant::now() + pplx_space_ingress_admission::preparation_timeout();
     let mut attached =
         tokio::time::timeout_at(deadline, resolve_session_route(&state, session_id, &token))
             .await
@@ -603,7 +650,7 @@ pub(super) async fn proxy_session(
         match state.attached_streams.try_acquire_attached(&attached) {
             Ok(permit) => Some(permit),
             Err(limit) => {
-                pplx_space_metrics::data_plane::attach(kind, limit.metric_label());
+                crate::metrics::attach(kind, limit.metric_label());
                 return Ok(too_many_attached_streams_response(limit));
             }
         }
@@ -617,7 +664,7 @@ pub(super) async fn proxy_session(
         None
     };
 
-    pplx_space_metrics::data_plane::service_route_transport(
+    crate::metrics::service_route_transport(
         ServiceRouteSurface::Native,
         ServiceRouteTransport::ServicePortIngress,
     );
@@ -739,11 +786,9 @@ pub(super) async fn proxy_session(
             )
             .await
             {
-                Ok(close) => {
-                    pplx_space_metrics::data_plane::stream_closed(kind, close.result_label())
-                }
+                Ok(close) => crate::metrics::stream_closed(kind, close.result_label()),
                 Err(error) => {
-                    pplx_space_metrics::data_plane::stream_closed(kind, "proxy_error");
+                    crate::metrics::stream_closed(kind, "proxy_error");
                     tracing::debug!(%error, "public port session upgrade proxy ended with error");
                 }
             }
@@ -754,7 +799,7 @@ pub(super) async fn proxy_session(
 }
 
 pub(super) fn record_native_proxied_response(status: StatusCode) {
-    pplx_space_metrics::data_plane::response(
+    crate::metrics::response(
         ResponseSurface::Native,
         ResponseOrigin::SandboxTraffic,
         ResponseKind::ProxiedStatus,
@@ -841,7 +886,7 @@ pub(super) fn resync_required_frame(
     kind: &str,
     reason: DataPlaneResyncReason,
 ) -> DataPlaneServerFrame {
-    pplx_space_metrics::data_plane::replay_miss(kind, reason.as_str());
+    crate::metrics::replay_miss(kind, reason.as_str());
     DataPlaneServerFrame::ResyncRequired { reason }
 }
 
@@ -891,14 +936,14 @@ pub(super) async fn session_is_revoked(
     )
     .await
     .unwrap_or_else(|_| {
-        pplx_space_metrics::data_plane::revocation_check(kind, "timeout");
+        crate::metrics::revocation_check(kind, "timeout");
         Err(StreamBridgeError::RevocationStatus(
             revocation_check_timed_out(),
         ))
     });
     match checked {
         Err(error) if keeps_last_verdict(state, session_id, &error) => {
-            pplx_space_metrics::data_plane::revocation_check(kind, "kept_last_verdict");
+            crate::metrics::revocation_check(kind, "kept_last_verdict");
             tracing::warn!(%error, "revocation check failed; keeping the last confirmed verdict");
             Ok(false)
         }
@@ -982,73 +1027,64 @@ async fn check_session_revocation(
         .probe(session_id, revocation_tolerance(state))
     {
         RevocationProbe::Fresh(active) => {
-            pplx_space_metrics::data_plane::revocation_cache_probe(kind, "fresh");
+            crate::metrics::revocation_cache_probe(kind, "fresh");
             Ok(!active)
         }
         RevocationProbe::RefreshInFlight(active) => {
-            pplx_space_metrics::data_plane::revocation_cache_probe(kind, "refresh_in_flight");
+            crate::metrics::revocation_cache_probe(kind, "refresh_in_flight");
             Ok(!active)
         }
         RevocationProbe::RefreshSession => {
-            pplx_space_metrics::data_plane::revocation_cache_probe(kind, "refresh");
+            crate::metrics::revocation_cache_probe(kind, "refresh");
             let read = start_revocation_read(state);
             let Some((org_id, revocation)) = fetch_session_revocation_state(state, session_id)
                 .await
                 .inspect_err(|error| {
-                    pplx_space_metrics::data_plane::revocation_check(
-                        kind,
-                        revocation_check_error_label(error),
-                    );
+                    crate::metrics::revocation_check(kind, revocation_check_error_label(error));
                 })?
             else {
-                pplx_space_metrics::data_plane::revocation_check(kind, "not_found");
+                crate::metrics::revocation_check(kind, "not_found");
                 return Ok(true);
             };
             let active = revocation_state_is_active(&revocation);
             let result = if active { "active" } else { "revoked" };
-            pplx_space_metrics::data_plane::revocation_check(kind, result);
+            crate::metrics::revocation_check(kind, result);
             state
                 .revocation_cache
                 .remember(session_id, org_id, &revocation, read);
             Ok(!active)
         }
         RevocationProbe::RefreshOrg(refresh) => {
-            pplx_space_metrics::data_plane::revocation_cache_probe(kind, "refresh");
+            crate::metrics::revocation_cache_probe(kind, "refresh");
             let read = start_revocation_read(state);
             let org_epoch = fetch_org_revocation_epoch(state, refresh.org_id)
                 .await
                 .inspect_err(|error| {
-                    pplx_space_metrics::data_plane::revocation_check(
-                        kind,
-                        revocation_check_error_label(error),
-                    );
+                    crate::metrics::revocation_check(kind, revocation_check_error_label(error));
                 })?;
             state
                 .revocation_cache
                 .remember_org_epoch(refresh.org_id, org_epoch, read);
             if org_epoch <= refresh.cached_org_epoch {
-                pplx_space_metrics::data_plane::revocation_check(kind, "org_epoch_unchanged");
+                crate::metrics::revocation_check(kind, "org_epoch_unchanged");
                 drop(refresh.guard);
                 return Ok(!refresh.active);
             }
-            pplx_space_metrics::data_plane::revocation_check(kind, "org_epoch_changed");
+            crate::metrics::revocation_check(kind, "org_epoch_changed");
             drop(refresh.guard);
             let read = start_revocation_read(state);
             let Some((org_id, revocation)) = fetch_session_revocation_state(state, session_id)
                 .await
                 .inspect_err(|error| {
-                    pplx_space_metrics::data_plane::revocation_check(
-                        kind,
-                        revocation_check_error_label(error),
-                    );
+                    crate::metrics::revocation_check(kind, revocation_check_error_label(error));
                 })?
             else {
-                pplx_space_metrics::data_plane::revocation_check(kind, "not_found");
+                crate::metrics::revocation_check(kind, "not_found");
                 return Ok(true);
             };
             let active = revocation_state_is_active(&revocation);
             let result = if active { "active" } else { "revoked" };
-            pplx_space_metrics::data_plane::revocation_check(kind, result);
+            crate::metrics::revocation_check(kind, result);
             state
                 .revocation_cache
                 .remember(session_id, org_id, &revocation, read);
@@ -1123,6 +1159,8 @@ pub(super) async fn bind_session_process(
             session_id: session_id.to_string(),
             protocol_session_id: protocol_session_id(session_id),
             process_id: process_id.to_string(),
+            // The stream records the exit when it observes it.
+            records_exit: true,
         })
         .await
         .map_err(StreamBridgeError::ClusterStatus)?;
@@ -1135,6 +1173,105 @@ pub(super) async fn bind_session_process(
     Ok(())
 }
 
+/// Records that the process bound to the session exited, before the stream
+/// reports it, so that a client reading the session once it has
+/// `process_exited` finds it `closed`. Only the session's public state depends
+/// on it, so the stream waits at most
+/// [`DataPlaneState::process_exit_record_timeout`] for the first answer and
+/// then reports the exit anyway. The record itself goes on in the
+/// background: an attempt still unanswered keeps running, and one the
+/// cluster API could not take for now is retried, so a slow or restarting
+/// cluster API still closes the session. A refusal that retrying cannot
+/// change, such as from a cluster API older than the call, is logged.
+pub(super) async fn record_session_process_exited(
+    state: &DataPlaneState,
+    session_id: DataPlaneSessionId,
+    process_id: &ProcessId,
+) {
+    let request = RecordDataPlaneSessionProcessExitedRequest {
+        session_id: session_id.to_string(),
+        protocol_session_id: protocol_session_id(session_id),
+        process_id: process_id.to_string(),
+    };
+    let (first_answer, first_answered) = tokio::sync::oneshot::channel();
+    let record_state = state.clone();
+    state.upgrade_tasks.spawn(async move {
+        let shutdown = record_state.stream_shutdown_token.clone();
+        tokio::select! {
+            () = record_process_exit(&record_state, session_id, request, first_answer) => {}
+            () = shutdown.cancelled() => tracing::warn!(
+                session_id = %session_id,
+                "stopped recording a data-plane session's process exit at shutdown"
+            ),
+        }
+    });
+    if tokio::time::timeout(state.process_exit_record_timeout, first_answered)
+        .await
+        .is_err()
+    {
+        tracing::warn!(
+            session_id = %session_id,
+            timeout_ms = state.process_exit_record_timeout.as_millis() as u64,
+            "reporting a process exit before the cluster API recorded it"
+        );
+    }
+}
+
+/// How many times a stream's exit record is sent before it is given up.
+const PROCESS_EXIT_RECORD_ATTEMPTS: u32 = 4;
+
+async fn record_process_exit(
+    state: &DataPlaneState,
+    session_id: DataPlaneSessionId,
+    request: RecordDataPlaneSessionProcessExitedRequest,
+    first_answer: tokio::sync::oneshot::Sender<()>,
+) {
+    let mut first_answer = Some(first_answer);
+    let mut delay = state.process_exit_record_retry_delay;
+    for attempt in 1..=PROCESS_EXIT_RECORD_ATTEMPTS {
+        let result = state
+            .cluster_api
+            .for_session(&session_id)
+            .record_data_plane_session_process_exited(request.clone())
+            .await;
+        if let Some(answer) = first_answer.take() {
+            let _ = answer.send(());
+        }
+        let Err(status) = result else {
+            return;
+        };
+        // The record is idempotent, so a refusal that may be temporary is
+        // worth repeating: the cluster API answers Internal when its database
+        // write fails.
+        let retryable = matches!(
+            status.code(),
+            tonic::Code::Unavailable
+                | tonic::Code::DeadlineExceeded
+                | tonic::Code::ResourceExhausted
+                | tonic::Code::Aborted
+                | tonic::Code::Internal
+        );
+        if !retryable || attempt == PROCESS_EXIT_RECORD_ATTEMPTS {
+            tracing::warn!(
+                session_id = %session_id,
+                code = ?status.code(),
+                message = status.message(),
+                attempt,
+                "failed to record a data-plane session's process exit"
+            );
+            return;
+        }
+        tracing::debug!(
+            session_id = %session_id,
+            code = ?status.code(),
+            attempt,
+            "retrying a data-plane session's process exit record"
+        );
+        tokio::time::sleep(delay).await;
+        delay = delay.saturating_mul(2);
+    }
+}
+
 /// A session's process binding, persisted while the stream keeps forwarding
 /// the process's events.
 ///
@@ -1143,7 +1280,11 @@ pub(super) async fn bind_session_process(
 /// commit it. Until it settles, nothing can start the command a second time:
 /// the binding holds the session's start permit, so another attach on this
 /// replica is refused, and a start of the derived process id the guest
-/// already holds connects to it instead (`initial_process_stream`).
+/// already holds connects to it instead (`initial_process_stream`). A guest
+/// that predates assigned ids mints its own id and never reports the derived
+/// one as taken, so for it an attach on another replica before the binding
+/// commits is held back only by the guest's handling of the start's
+/// idempotency key.
 ///
 /// The write runs in its own task so a client that disconnects mid-bind does
 /// not cancel it; the cluster API client's RPC timeout bounds it. Streams

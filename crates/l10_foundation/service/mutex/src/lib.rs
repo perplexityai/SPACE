@@ -5,9 +5,6 @@
 //! successor blocks on [`ServiceMutex::acquire`] until the predecessor
 //! releases the mutex — cooperatively on `SIGTERM` drain, or via kernel-level
 //! release on process death.
-//!
-//! It is its own crate so a service can take the mutex without the rest of
-//! `pplx-space-common-svc`, which re-exports it as `service_mutex`.
 
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
@@ -58,8 +55,9 @@ impl ServiceMutex {
     /// Mutex-owning daemons must use this when they cannot prove that every
     /// task touching the owned state has stopped. `process::exit` skips
     /// destructors, so the kernel releases the flock only at the process
-    /// boundary, after the runtime and its detached tasks are gone.
-    pub fn hard_exit(self, exit_code: i32, reason: &'static str) -> ! {
+    /// boundary, after the runtime and its detached tasks are gone. A shared
+    /// holder can call it too: its reference keeps the flock until the exit.
+    pub fn hard_exit(&self, exit_code: i32, reason: &'static str) -> ! {
         tracing::error!(
             service_mutex = %self.path.display(),
             reason,

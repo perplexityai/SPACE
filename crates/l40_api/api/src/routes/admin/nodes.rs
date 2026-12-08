@@ -1,4 +1,6 @@
-use pplx_space_common_core::types::NodeId;
+use pplx_space_accounts::NodeId;
+use pplx_space_node_drain::NodeDrainEngine;
+use pplx_space_node_registration_store::drain_v2 as node_drain_v2;
 
 use axum::{
     Extension, Json,
@@ -7,33 +9,57 @@ use axum::{
     http::StatusCode,
     response::IntoResponse,
 };
-use pplx_space_common_core::types::admin::{
-    AdminExecutionInventoryObservation, AdminNodeDrainability, AdminNodeHealthStatus,
+use pplx_space_admin_protocol::{
+    AdminExecutionInventoryObservation, AdminNodeDrain, AdminNodeDrainBlocked,
+    AdminNodeDrainEvacuated, AdminNodeDrainPending, AdminNodeDrainability, AdminNodeHealthStatus,
     AdminNodeNetworkSlots, AdminNodeResponse, AdminNodeSchedulingStatus, AdminNodeSort,
     AdminNodeStatusSnapshot, DrainRequest, ForceUploadFailure, ForceUploadLocalSnapshotsResponse,
     GetAdminNodeFilters, ListAdminNodesFilters,
 };
-use pplx_space_common_core::types::{
-    NodeDrainMode, NodeDrainPhase, NodeDrainState, NodeManagedBy, SandboxId,
+use pplx_space_node_model::{NodeDrain, NodeDrainMode, NodeDrainPhase, NodeManagedBy};
+use pplx_space_node_registration_store::direct;
+use pplx_space_postgres_pool::{DbError, DbErrorKind};
+use pplx_space_sandbox_model::SandboxId;
+use pplx_space_sandbox_residency::{NODE_CENSUS_RESIDENCY_ENV, ResidencyEvidence};
+use pplx_space_sandbox_store::StoredSandboxLifecycle;
+use pplx_space_sandbox_store::admin_occupancy;
+use pplx_space_sandbox_store::node_placements::{
+    self, NodePlacementChangeCursor, NodePlacementChangeRow, NodePlacementFilter,
 };
-use pplx_space_common_svc::sql::sandbox_residency::{NODE_CENSUS_RESIDENCY_ENV, ResidencyEvidence};
-use std::num::NonZeroUsize;
 use std::str::FromStr;
 use std::sync::OnceLock;
 use std::time::Duration;
 use time::OffsetDateTime;
 
-use super::audit::{self, AdminAuditEntry};
+use super::audit::{self, AdminAuditEntry, HandlerCommitted};
 use super::node_store::{self, AdminNodeRow, AdminNodeStore, NodeOccupancy, SandboxOccupancy};
 use super::support::{
-    api_error, db_error, format_optional_time, format_time, require_managing_org_admin,
+    api_error, db_error, format_optional_time, format_time, read_db_error,
+    require_managing_org_admin,
 };
 use crate::controllers::substrate::{NodeApiTarget, NodeSchedulability, NodeSchedulabilityRequest};
+use crate::metrics::admin::NodeTerminateGuardOutcome;
 use crate::middleware::auth::AuthUser;
 use crate::models::User;
 use crate::routes::AppState;
 
+mod drain_preview;
+mod drain_readiness;
+mod drain_v2;
+mod holds;
 mod read_state;
+pub use drain_preview::DrainPreviewError;
+pub(super) use drain_preview::preview_node_drain;
+use drain_v2::{
+    DRAIN_V2_CANCEL_PENDING_CODE, DrainV2Refusal, DrainV2Write, StoppedCheck,
+    drain_v2_node_refusals, drain_v2_write, start_needs_recheck, v1_drain_refusal,
+    v2_start_refusal, v2_start_stopped_refusal, v2_undrain_transition,
+};
+pub use drain_v2::{
+    DRAIN_V2_ENABLED_ENV, DRAIN_V2_MAX_EVACUATING_NODES_ENV, NodeApiV2DrainProbe, V2DrainPreview,
+    V2DrainProbe, drain_v2_max_evacuating_nodes,
+};
+pub(super) use holds::list_node_holds;
 use read_state::attach_node_read_state;
 
 /// Drain-phase states stored in `nodes.drain_phase`. NULL means the node is
@@ -432,7 +458,7 @@ fn admin_node_status(row: &AdminNodeRow) -> Option<AdminNodeStatusSnapshot> {
             .as_ref()
             .zip(row.execution_inventory_received_at)
             .map(|(status, received_at)| {
-                let (policy, policy_received_at) = match row.execution_policy() {
+                let (policy, policy_received_at) = match node_store::execution_policy(row) {
                     Some((policy, received_at)) => (Some(policy), received_at.map(format_time)),
                     None => (None, None),
                 };
@@ -455,15 +481,8 @@ fn admin_node_status(row: &AdminNodeRow) -> Option<AdminNodeStatusSnapshot> {
             reachable: row.status_reachable.unwrap_or(false),
             healthy: row.status_health_healthy.unwrap_or(false),
             error: row.status_error.clone(),
-            services: row
-                .status_services
-                .as_ref()
-                .map(|services| services.0.clone())
-                .unwrap_or_default(),
-            node_ctl: row
-                .status_node_ctl
-                .as_ref()
-                .map(|node_ctl| node_ctl.0.clone()),
+            services: row.status_services.clone().unwrap_or_default(),
+            node_ctl: row.status_node_ctl.clone(),
         }),
     })
 }
@@ -484,6 +503,7 @@ fn admin_node_response(
         None => (None, None),
     };
     let display_name = row.name.clone().or_else(|| row.substrate_node_id.clone());
+    let drain_phase = row.drain_phase.clone();
     let status = admin_node_status(&row);
     AdminNodeResponse {
         id: row.id,
@@ -495,7 +515,7 @@ fn admin_node_response(
         state: row.state,
         scheduling_status: row.scheduling_status,
         scheduling_reason: row.scheduling_reason,
-        drain_phase: row.drain_phase,
+        drain_phase: drain_phase.clone(),
         // NULL stays `None` — "no drain, so no mode" is worth distinguishing
         // from "gentle" on the operator surface. A present-but-unrecognized
         // value resolves to gentle (and logs a warn) rather than failing the
@@ -507,19 +527,25 @@ fn admin_node_response(
             .map(|raw| NodeDrainMode::from_column_str(Some(raw))),
         drain_started_at: format_optional_time(row.drain_started_at),
         drain_last_error: row.drain_last_error,
+        drain: drain_v2::v2_drain_view(
+            row.id,
+            row.drain_engine.as_deref(),
+            drain_phase.as_deref(),
+            row.drain_status.as_ref(),
+        ),
+        drain_engine: row.drain_engine,
         terminate_decrement_capacity: row.terminate_decrement_capacity,
         node_group_id: row.node_group_id,
         k8s_node_name: row.substrate_node_id,
-        metadata: row
-            .metadata
-            .map(|m| m.0)
-            .unwrap_or_else(|| serde_json::json!({})),
+        instance_id: row.instance_id,
+        metadata: row.metadata.unwrap_or_else(|| serde_json::json!({})),
         last_heartbeat: format_optional_time(row.last_heartbeat.or(row.status_observed_at)),
         created_at: format_time(row.created_at),
         updated_at: format_optional_time(row.updated_at),
         deleted_at: format_optional_time(row.deleted_at),
         sandboxes_active: occupancy.map(|counts| counts.active),
         sandboxes_local_snapshots: occupancy.map(|counts| counts.local_snapshots),
+        occupancy_unavailable: false,
         drainability,
         residency_evidence,
         network_slots: AdminNodeNetworkSlots {
@@ -588,6 +614,16 @@ pub async fn list_admin_nodes(
         .await
     {
         Ok(map) => map,
+        // A ranking without its counts would not be one, so only the plain
+        // listing degrades.
+        Err(err) if ranking.is_none() && occupancy_cancelled(&err, "list") => {
+            let mut responses: Vec<_> = nodes
+                .into_iter()
+                .map(occupancy_unavailable_response)
+                .collect();
+            attach_node_read_state(&state, &store, &mut responses).await;
+            return Json(responses).into_response();
+        }
         Err(err) => return db_error(err).into_response(),
     };
     let mut responses: Vec<_> = nodes
@@ -764,7 +800,7 @@ fn parse_sort(raw: Option<&str>) -> Result<AdminNodeSort, (StatusCode, Json<serd
 /// **Do not set the env var from a test and expect this to see it.** The first
 /// caller in a test binary fixes the value for every later test in that process,
 /// silently. Tests that need a specific policy pass it explicitly to
-/// [`node_store::sandbox_occupancy_for_node_in_tx`] and
+/// [`pplx_space_sandbox_store::admin_occupancy::terminate_occupancy`] and
 /// [`node_store::AdminNodeStore::occupancy_for_nodes`], which is why both take
 /// the evidence as a parameter rather than calling this.
 fn cluster_residency_evidence() -> ResidencyEvidence {
@@ -796,37 +832,275 @@ fn parse_long_runner_age(
     }
 }
 
+/// The single-valued parameters of `GET /nodes/{node_id}/sandboxes`.
+/// `lifecycle` repeats, so it is read from the query pairs instead; serde
+/// ignores it here. An empty value of a history parameter is unset, as
+/// leaving the name out is: the list ignored these names before it read them.
 #[derive(Debug, serde::Deserialize)]
 pub(super) struct NodeSandboxesQuery {
     after: Option<SandboxId>,
+    #[serde(default, deserialize_with = "super::sandbox_list::empty_as_unset")]
+    order: Option<NodeSandboxOrder>,
+    #[serde(default, deserialize_with = "super::sandbox_list::empty_as_unset")]
+    cursor: Option<String>,
+    #[serde(default, deserialize_with = "super::sandbox_list::empty_as_unset")]
+    changed_since: Option<String>,
+}
+
+/// How a node's sandbox list is ordered.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum NodeSandboxOrder {
+    /// By sandbox id, paged with `after`: the order the list always had.
+    #[default]
+    Id,
+    /// Newest `lifecycle_changed_at` first, then id descending, paged with
+    /// `cursor`.
+    LifecycleChangedDesc,
+}
+
+impl FromStr for NodeSandboxOrder {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "id" => Ok(Self::Id),
+            "lifecycle_changed_desc" => Ok(Self::LifecycleChangedDesc),
+            other => Err(format!(
+                "unknown order {other:?}; expected id or lifecycle_changed_desc"
+            )),
+        }
+    }
+}
+
+/// Where a node's sandbox page starts, by order.
+#[derive(Debug, Clone, Copy)]
+enum NodeSandboxPaging {
+    Id(Option<SandboxId>),
+    Change(Option<NodePlacementChangeCursor>),
+}
+
+const NODE_SANDBOX_PAGE: usize = 100;
+const NODE_SANDBOX_CURSOR_VERSION: &str = "v1";
+
+/// `v1:<lifecycle_changed_at unix microseconds>:<id>`, base64url without
+/// padding. Microseconds are what `timestamptz` keeps, so the position
+/// round-trips exactly.
+fn encode_node_sandbox_cursor(row: &NodePlacementChangeRow) -> String {
+    let micros = row.lifecycle_changed_at.unix_timestamp_nanos() / 1_000;
+    base64::Engine::encode(
+        &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+        format!("{NODE_SANDBOX_CURSOR_VERSION}:{micros}:{}", row.id),
+    )
+}
+
+fn decode_node_sandbox_cursor(
+    cursor: &str,
+) -> Result<NodePlacementChangeCursor, (StatusCode, Json<serde_json::Value>)> {
+    let invalid = || api_error(StatusCode::BAD_REQUEST, "invalid cursor");
+    let raw = base64::Engine::decode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, cursor)
+        .map_err(|_| invalid())?;
+    let raw = std::str::from_utf8(&raw).map_err(|_| invalid())?;
+    let mut parts = raw.splitn(3, ':');
+    let (Some(NODE_SANDBOX_CURSOR_VERSION), Some(micros), Some(id)) =
+        (parts.next(), parts.next(), parts.next())
+    else {
+        return Err(invalid());
+    };
+    let lifecycle_changed_at = micros
+        .parse::<i64>()
+        .ok()
+        .and_then(|micros| {
+            OffsetDateTime::from_unix_timestamp_nanos(i128::from(micros) * 1_000).ok()
+        })
+        .ok_or_else(invalid)?;
+    let id = SandboxId::from_str(id).map_err(|_| invalid())?;
+    Ok(NodePlacementChangeCursor {
+        lifecycle_changed_at,
+        id,
+    })
+}
+
+/// The history parameters of a node's sandbox list.
+#[derive(Debug)]
+struct NodeSandboxHistory {
+    filter: NodePlacementFilter,
+    paging: NodeSandboxPaging,
+}
+
+/// The request's history parameters, or `None` when it uses none of them
+/// and gets the list as it always was.
+fn node_sandbox_history(
+    query: NodeSandboxesQuery,
+    uri: &axum::http::Uri,
+) -> Result<Option<NodeSandboxHistory>, (StatusCode, Json<serde_json::Value>)> {
+    let pairs: Vec<(String, String)> = Query::try_from_uri(uri)
+        .map(|Query(pairs)| pairs)
+        .map_err(|rejection| api_error(StatusCode::BAD_REQUEST, rejection.body_text()))?;
+    let mut lifecycles = Vec::new();
+    for (_, value) in pairs
+        .iter()
+        .filter(|(name, value)| name == "lifecycle" && !value.is_empty())
+    {
+        for part in value.split(',') {
+            let lifecycle = StoredSandboxLifecycle::from_str(part).map_err(|_| {
+                api_error(
+                    StatusCode::BAD_REQUEST,
+                    format!("unknown lifecycle {part:?}"),
+                )
+            })?;
+            if !lifecycles.contains(&lifecycle) {
+                lifecycles.push(lifecycle);
+            }
+        }
+    }
+    let changed_since = query
+        .changed_since
+        .as_deref()
+        .map(|value| {
+            super::sandbox_list::parse_timestamp("changed_since", value).and_then(|since| {
+                super::sandbox_list::round_up_to_microsecond("changed_since", since)
+            })
+        })
+        .transpose()?;
+    let filter = NodePlacementFilter {
+        lifecycles: (!lifecycles.is_empty()).then_some(lifecycles),
+        changed_since,
+    };
+    let paging = match (query.order.unwrap_or_default(), query.after, query.cursor) {
+        (NodeSandboxOrder::Id, after, None) => NodeSandboxPaging::Id(after),
+        (NodeSandboxOrder::Id, _, Some(_)) => {
+            return Err(api_error(
+                StatusCode::BAD_REQUEST,
+                "cursor pages order=lifecycle_changed_desc; order=id pages with after",
+            ));
+        }
+        (NodeSandboxOrder::LifecycleChangedDesc, Some(_), _) => {
+            return Err(api_error(
+                StatusCode::BAD_REQUEST,
+                "after pages order=id; order=lifecycle_changed_desc pages with cursor",
+            ));
+        }
+        (NodeSandboxOrder::LifecycleChangedDesc, None, cursor) => NodeSandboxPaging::Change(
+            cursor
+                .as_deref()
+                .map(decode_node_sandbox_cursor)
+                .transpose()?,
+        ),
+    };
+    let unchanged = filter.lifecycles.is_none()
+        && filter.changed_since.is_none()
+        && matches!(paging, NodeSandboxPaging::Id(_));
+    Ok((!unchanged).then_some(NodeSandboxHistory { filter, paging }))
+}
+
+/// One row of the newest-change-first list.
+#[derive(Debug, serde::Serialize)]
+struct NodeSandboxChangeEntry {
+    id: SandboxId,
+    lifecycle: String,
+    active_node_id: Option<NodeId>,
+    target_node_id: Option<NodeId>,
+    lifecycle_changed_at: String,
 }
 
 pub(super) async fn list_node_sandboxes(
     State(state): State<AppState>,
     Extension(AuthUser(actor)): Extension<AuthUser>,
     Path(node_id): Path<NodeId>,
-    Query(query): Query<NodeSandboxesQuery>,
+    uri: axum::http::Uri,
 ) -> axum::response::Response {
+    // Parsed before authorization, where an extractor would run, so a
+    // malformed query answers axum's 400 whoever sends it.
+    let query = match Query::<NodeSandboxesQuery>::try_from_uri(&uri) {
+        Ok(Query(query)) => query,
+        Err(rejection) => return rejection.into_response(),
+    };
     if let Err(err) = require_managing_org_admin(&state.pool, &actor).await {
         return err.into_response();
     }
+    let legacy_after = query.after;
+    let history = match node_sandbox_history(query, &uri) {
+        Ok(history) => history,
+        Err(err) => return err.into_response(),
+    };
     let store = AdminNodeStore::new(state.pool.clone());
     match store.fetch(node_id).await {
         Ok(Some(_)) => {}
         Ok(None) => return api_error(StatusCode::NOT_FOUND, "Node not found").into_response(),
         Err(err) => return db_error(err).into_response(),
     }
-    let mut sandboxes = match store.list_sandboxes(node_id, query.after, 101).await {
-        Ok(rows) => rows,
-        Err(err) => return db_error(err).into_response(),
+    let page_rows = i64::try_from(NODE_SANDBOX_PAGE + 1).expect("page size fits in i64");
+    let NodeSandboxHistory { filter, paging } = match history {
+        Some(history) => history,
+        None => {
+            let mut sandboxes = match store.list_sandboxes(node_id, legacy_after, 101).await {
+                Ok(rows) => rows,
+                Err(err) => return db_error(err).into_response(),
+            };
+            let next_after = if sandboxes.len() > 100 {
+                sandboxes.truncate(100);
+                sandboxes.last().map(|row| row.id)
+            } else {
+                None
+            };
+            return Json(serde_json::json!({ "sandboxes": sandboxes, "next_after": next_after }))
+                .into_response();
+        }
     };
-    let next_after = if sandboxes.len() > 100 {
-        sandboxes.truncate(100);
-        sandboxes.last().map(|row| row.id)
-    } else {
-        None
-    };
-    Json(serde_json::json!({ "sandboxes": sandboxes, "next_after": next_after })).into_response()
+    match paging {
+        NodeSandboxPaging::Id(after) => {
+            let mut sandboxes: Vec<node_store::NodeSandboxRow> =
+                match node_placements::list_by_id(&state.pool, node_id, &filter, after, page_rows)
+                    .await
+                {
+                    Ok(rows) => rows
+                        .into_iter()
+                        .map(node_store::NodeSandboxRow::from)
+                        .collect(),
+                    Err(err) => return db_error(err).into_response(),
+                };
+            let next_after = if sandboxes.len() > NODE_SANDBOX_PAGE {
+                sandboxes.truncate(NODE_SANDBOX_PAGE);
+                sandboxes.last().map(|row| row.id)
+            } else {
+                None
+            };
+            Json(serde_json::json!({ "sandboxes": sandboxes, "next_after": next_after }))
+                .into_response()
+        }
+        NodeSandboxPaging::Change(cursor) => {
+            let mut rows = match node_placements::list_by_change(
+                &state.pool,
+                node_id,
+                &filter,
+                cursor,
+                page_rows,
+            )
+            .await
+            {
+                Ok(rows) => rows,
+                Err(err) => return db_error(err).into_response(),
+            };
+            let next_cursor = if rows.len() > NODE_SANDBOX_PAGE {
+                rows.truncate(NODE_SANDBOX_PAGE);
+                rows.last().map(encode_node_sandbox_cursor)
+            } else {
+                None
+            };
+            let sandboxes: Vec<NodeSandboxChangeEntry> = rows
+                .into_iter()
+                .map(|row| NodeSandboxChangeEntry {
+                    id: row.id,
+                    lifecycle: row.lifecycle.as_str().to_owned(),
+                    active_node_id: row.active_node_id,
+                    target_node_id: row.target_node_id,
+                    lifecycle_changed_at: format_time(row.lifecycle_changed_at),
+                })
+                .collect();
+            Json(serde_json::json!({ "sandboxes": sandboxes, "next_cursor": next_cursor }))
+                .into_response()
+        }
+    }
 }
 
 pub async fn get_admin_node(
@@ -868,6 +1142,10 @@ pub async fn get_admin_node(
         .await
     {
         Ok(map) => map.get(&node.id).copied().unwrap_or_default(),
+        Err(err) if occupancy_cancelled(&err, "node") => {
+            return single_node_read_response(&state, &store, occupancy_unavailable_response(node))
+                .await;
+        }
         Err(err) => return db_error(err).into_response(),
     };
     let occupancy = node_occupancy.occupancy;
@@ -881,6 +1159,29 @@ pub async fn get_admin_node(
         )),
     );
     single_node_read_response(&state, &store, response).await
+}
+
+/// Whether a failed occupancy read is a cancelled statement (`57014`), which
+/// the node reads answer with [`occupancy_unavailable_response`] instead of a
+/// 500. On large fleets the counting statement can outrun the role's
+/// `statement_timeout`; the nodes themselves are still worth listing. Logs
+/// once per request, so a degraded listing is visible without one line per
+/// node.
+fn occupancy_cancelled(err: &DbError, read: &'static str) -> bool {
+    if err.kind() != DbErrorKind::QueryCanceled {
+        return false;
+    }
+    tracing::warn!(read, error = %err, "admin node occupancy cancelled; serving nodes without counts");
+    true
+}
+
+/// A node whose occupancy was asked for and could not be counted: no counts,
+/// no drainability, and the marker that says so.
+fn occupancy_unavailable_response(row: AdminNodeRow) -> AdminNodeResponse {
+    AdminNodeResponse {
+        occupancy_unavailable: true,
+        ..admin_node_response(row, None, None)
+    }
 }
 
 async fn single_node_read_response(
@@ -966,8 +1267,23 @@ fn terminate_conflict_body(occupancy: &node_store::TerminateOccupancy) -> serde_
 /// `controllers::sandbox::lifecycle`. Both halves matter, and the
 /// `active` half is the one that was computed and not checked; see the call site
 /// for what that cost.
-fn terminate_blocked_by_occupancy(occupancy: &node_store::TerminateOccupancy) -> bool {
+pub(super) fn terminate_blocked_by_occupancy(occupancy: &node_store::TerminateOccupancy) -> bool {
     occupancy.active > 0 || occupancy.drain_blockers > 0
+}
+
+/// The `outcome` the `:terminate` occupancy guard is counted under. Whether it
+/// refused comes from [`terminate_blocked_by_occupancy`] itself; a refused node
+/// with residents counts as `refused_active` whatever its drain blockers.
+pub(super) fn terminate_guard_outcome(
+    occupancy: &node_store::TerminateOccupancy,
+) -> NodeTerminateGuardOutcome {
+    if !terminate_blocked_by_occupancy(occupancy) {
+        NodeTerminateGuardOutcome::Allowed
+    } else if occupancy.active > 0 {
+        NodeTerminateGuardOutcome::RefusedActive
+    } else {
+        NodeTerminateGuardOutcome::RefusedDrainBlockers
+    }
 }
 
 /// The 501 for an action [`DrainAction::runs_without_node_drain`] excludes,
@@ -1032,8 +1348,8 @@ fn refuse_without_node_drain(
 /// - **Written** gates the best-effort `drain_last_error` write. A divergence is
 ///   worth recording whenever this request wrote, even when nothing will repair
 ///   it — `:undrain` is that case, and the trace is all the operator gets.
-/// - **Will re-assert** is what the 502 body promises. It depends on the phase
-///   the node is *left* in, not on whether this request wrote it, and a 502 that
+/// - **Will re-assert** is what the 503 body promises. It depends on the phase
+///   the node is *left* in, not on whether this request wrote it, and a 503 that
 ///   says a retry is coming is an instruction to wait.
 ///
 /// They disagree on three reachable shapes, which is why they are computed
@@ -1049,13 +1365,13 @@ fn refuse_without_node_drain(
 ///
 /// Every row assumes `managed_by = 'k8s'`. On a direct-managed node the
 /// re-asserts column is `no` throughout, and separately every `:drain` against
-/// one 502s for want of a `node_k8s` row.
+/// one 503s for want of a `node_k8s` row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct RecoveryHints {
     /// Did this request write the drain columns? Gates the best-effort
     /// `drain_last_error` write.
     drain_columns_written: bool,
-    /// Will the node-drain reconciler re-assert cordon on its own? What the 502
+    /// Will the node-drain reconciler re-assert cordon on its own? What the 503
     /// body promises.
     reconciler_will_reassert: bool,
 }
@@ -1122,7 +1438,7 @@ fn persisted_decrement_capacity(request: &DrainRequest) -> bool {
 /// The 409 body for a `:drain` whose `replace_after_terminate` disagrees with
 /// the drain already in flight.
 ///
-/// Extracted for the same reason as [`force_upload_gate_open_message`]: it is a
+/// Extracted for the same reason as [`force_upload_refusal`]: it is a
 /// sentence an operator reads and acts on, and it has to say what to do instead.
 /// Its first draft shipped with two 22-space runs from a hand-wrapped literal
 /// missing its `\` continuations — invisible in review, obvious in a terminal,
@@ -1322,7 +1638,7 @@ fn in_flight_replace_conflict(
 /// disabled case explicitly; this predicate assumes it away.
 ///
 /// Extracted for the same reason as [`terminate_blocked_by_occupancy`] — this is
-/// what the 502 body promises an operator, and a 502 that says a retry is coming
+/// what the 503 body promises an operator, and a 503 that says a retry is coming
 /// is an instruction to wait. Three edges come apart here, and a predicate that
 /// asks "is a phase set?" gets two of them right:
 ///
@@ -1382,6 +1698,49 @@ async fn apply_drain_action(
         .substrate_capabilities()
         .supports_node_drain;
 
+    // The start of a v2 drain asks the node what it holds first, outside the
+    // row lock below: a v2 drain never moves a stopped sandbox, so a node
+    // whose own preview lists one is refused. Whether the check ran is kept:
+    // a start under the lock that it didn't run on is retried
+    // ([`start_needs_recheck`]).
+    let mut stopped_check_ran = false;
+    if state.drain_v2_enabled
+        && matches!(action, DrainAction::Drain)
+        && drain_request.engine == Some(NodeDrainEngine::V2)
+    {
+        let node = match AdminNodeStore::new(state.pool.clone()).fetch(node_id).await {
+            Ok(Some(node)) => node,
+            Ok(None) => return api_error(StatusCode::NOT_FOUND, "Node not found").into_response(),
+            Err(err) => return db_error(err).into_response(),
+        };
+        let refused = |error: &'static str| AdminAuditEntry {
+            actor: &actor,
+            action: action.label(),
+            node_id,
+            node_name: node.substrate_node_id.as_deref(),
+            from_phase: node.drain_phase.as_deref(),
+            to_phase: None,
+            from_drain_mode: None,
+            replace_after_terminate: requested_replace_after_terminate,
+            drain_mode: requested_mode,
+            success: false,
+            error: Some(error),
+            outcome_counts: None,
+        };
+        match v2_start_stopped_refusal(&state, &node).await {
+            StoppedCheck::NotAStart => {}
+            StoppedCheck::Ran => stopped_check_ran = true,
+            StoppedCheck::Refused(refusal) => {
+                audit::record(refused("conflict: the node holds stopped sandboxes"));
+                return refusal;
+            }
+            StoppedCheck::ReadFailed(err) => {
+                audit::record(refused("the stopped-sandbox check couldn't read Postgres"));
+                return read_db_error(err);
+            }
+        }
+    }
+
     // Phase 1 — DB transition under `FOR UPDATE`.
     //
     // Postgres is the source of truth. We validate the requested transition
@@ -1400,7 +1759,7 @@ async fn apply_drain_action(
         Err(err) => return db_error(err).into_response(),
     };
 
-    let current = match node_store::lock_node_for_update(&mut tx, node_id).await {
+    let current: AdminNodeRow = match direct::lock_admin_node(&mut tx, node_id).await {
         Ok(Some(row)) => row,
         Ok(None) => {
             return api_error(StatusCode::NOT_FOUND, "Node not found").into_response();
@@ -1412,6 +1771,105 @@ async fn apply_drain_action(
     let mode_in_progress =
         audited_mode_in_progress(action, current.drain_phase.as_deref(), current_mode);
 
+    // The drain v2 columns read an engine this build doesn't know as v1
+    // (`NodeDrainEngine::from_column`), and its `drain_status` may not read
+    // at all; this build is the old replica relative to it and can't tell
+    // what the drain needs. Every action that decides from the engine fails
+    // closed on it before that read, as the drain gates do; a cordon decides
+    // nothing from it and goes on.
+    if let Some(engine) = unknown_drain_engine(action, current.drain_engine.as_deref()) {
+        audit::record(AdminAuditEntry {
+            actor: &actor,
+            action: action.label(),
+            node_id,
+            node_name: current.substrate_node_id.as_deref(),
+            from_phase: current.drain_phase.as_deref(),
+            to_phase: None,
+            from_drain_mode: mode_in_progress,
+            replace_after_terminate: requested_replace_after_terminate,
+            drain_mode: requested_mode,
+            success: false,
+            error: Some("conflict: the node's drain engine is unknown to this build"),
+            outcome_counts: None,
+        });
+        return api_error(
+            StatusCode::CONFLICT,
+            format!(
+                "the node's drain runs under an engine this build doesn't know ({engine:?}), \
+                 which a newer release recorded; retry against a replica that knows it"
+            ),
+        )
+        .into_response();
+    }
+    // The drain v2 columns, read under the same lock as the phase write.
+    let v2_columns = match node_drain_v2::drain_v2_columns(&mut tx, node_id).await {
+        Ok(Some(columns)) => columns,
+        // The row is locked above, so it can't be gone here.
+        Ok(None) => return api_error(StatusCode::NOT_FOUND, "Node not found").into_response(),
+        Err(err) => return db_error(err).into_response(),
+    };
+    // With drain v2 on, v1 and v2 drains never run together: refuse every
+    // v1 `:drain`, before any check of a v1 drain's terms, so its answer
+    // names why.
+    if let Some(refusal) = v1_drain_refusal(
+        action,
+        drain_request
+            .engine
+            .filter(|_| matches!(action, DrainAction::Drain)),
+        v2_columns.engine,
+        // A `:drain` starts a drain exactly when the node has no phase.
+        current.drain_phase.is_none(),
+        state.drain_v2_enabled,
+    ) {
+        audit::record(AdminAuditEntry {
+            actor: &actor,
+            action: action.label(),
+            node_id,
+            node_name: current.substrate_node_id.as_deref(),
+            from_phase: current.drain_phase.as_deref(),
+            to_phase: None,
+            from_drain_mode: mode_in_progress,
+            replace_after_terminate: requested_replace_after_terminate,
+            drain_mode: requested_mode,
+            success: false,
+            error: Some("conflict: v1 drains are refused while drain v2 is on"),
+            outcome_counts: None,
+        });
+        return refusal;
+    }
+    // A v2 engine recorded with no phase is a cancel the controller hasn't
+    // finished on the node, which may still be sealed: only the controller
+    // lifts its cordon, once the cancel lands. A drain in a phase already
+    // refuses `:uncordon` (`validate_drain_transition`).
+    if matches!(action, DrainAction::Uncordon)
+        && v2_columns.engine == NodeDrainEngine::V2
+        && current.drain_phase.is_none()
+    {
+        audit::record(AdminAuditEntry {
+            actor: &actor,
+            action: action.label(),
+            node_id,
+            node_name: current.substrate_node_id.as_deref(),
+            from_phase: current.drain_phase.as_deref(),
+            to_phase: None,
+            from_drain_mode: mode_in_progress,
+            replace_after_terminate: requested_replace_after_terminate,
+            drain_mode: requested_mode,
+            success: false,
+            error: Some("conflict: the node's v2 drain is still being cancelled"),
+            outcome_counts: None,
+        });
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "error": "the node's v2 drain is still being cancelled on the node, which may \
+                          still be sealed; the cluster controller uncordons it once the cancel \
+                          lands",
+                "code": DRAIN_V2_CANCEL_PENDING_CODE,
+            })),
+        )
+            .into_response();
+    }
     // The start-only precondition, checked against the locked row so nothing
     // can start a drain between this read and the write below.
     if refuses_existing_drain(
@@ -1443,78 +1901,82 @@ async fn apply_drain_action(
             .into_response();
     }
 
-    let transition = match validate_drain_transition(
-        current.drain_phase.as_deref(),
-        current_mode,
-        action,
-        requested_mode,
-    ) {
-        Ok(transition) => transition,
-        Err(TransitionError::Conflict {
-            current: current_phase,
-            allowed,
-        }) => {
-            audit::record(AdminAuditEntry {
-                actor: &actor,
-                action: action.label(),
-                node_id,
-                node_name: current.substrate_node_id.as_deref(),
-                from_phase: current_phase.as_deref(),
-                to_phase: None,
-                from_drain_mode: mode_in_progress,
-                replace_after_terminate: requested_replace_after_terminate,
-                drain_mode: requested_mode,
-                success: false,
-                error: Some("conflict: invalid drain-phase transition"),
-                outcome_counts: None,
-            });
-            return (
-                StatusCode::CONFLICT,
-                Json(serde_json::json!({
-                    "error": "drain-phase transition not allowed",
-                    "current_drain_phase": current_phase,
-                    "allowed_from": allowed,
-                })),
-            )
-                .into_response();
-        }
-        Err(TransitionError::ModeDowngrade { current_mode }) => {
-            // The requested mode is this handler's own binding. It is `Some` on
-            // every `:drain`, which is the only action that can reach this arm.
-            let attempted = requested_mode.unwrap_or_default();
-            audit::record(AdminAuditEntry {
-                actor: &actor,
-                action: action.label(),
-                node_id,
-                node_name: current.substrate_node_id.as_deref(),
-                from_phase: current.drain_phase.as_deref(),
-                to_phase: None,
-                from_drain_mode: Some(current_mode),
-                replace_after_terminate: requested_replace_after_terminate,
-                drain_mode: requested_mode,
-                success: false,
-                error: Some("conflict: drain mode downgrade refused"),
-                outcome_counts: None,
-            });
-            return (
-                StatusCode::CONFLICT,
-                Json(serde_json::json!({
-                    "error": format!(
-                        "node is already draining in {current} mode; a drain cannot be \
-                         downgraded to {attempted} because the evacuation already in flight \
-                         cannot be un-run — suspends and cross-node restores have no inverse. \
-                         Use :undrain to abort the drain entirely.",
-                        current = current_mode.as_str(),
-                        attempted = attempted.as_str(),
-                    ),
-                    "current_drain_phase": current.drain_phase,
-                    "current_drain_mode": current_mode.as_str(),
-                    "requested_drain_mode": attempted.as_str(),
-                })),
-            )
-                .into_response();
-        }
-    };
+    let transition =
+        match v2_undrain_transition(action, current.drain_phase.as_deref(), &v2_columns)
+            .unwrap_or_else(|| {
+                validate_drain_transition(
+                    current.drain_phase.as_deref(),
+                    current_mode,
+                    action,
+                    requested_mode,
+                )
+            }) {
+            Ok(transition) => transition,
+            Err(TransitionError::Conflict {
+                current: current_phase,
+                allowed,
+            }) => {
+                audit::record(AdminAuditEntry {
+                    actor: &actor,
+                    action: action.label(),
+                    node_id,
+                    node_name: current.substrate_node_id.as_deref(),
+                    from_phase: current_phase.as_deref(),
+                    to_phase: None,
+                    from_drain_mode: mode_in_progress,
+                    replace_after_terminate: requested_replace_after_terminate,
+                    drain_mode: requested_mode,
+                    success: false,
+                    error: Some("conflict: invalid drain-phase transition"),
+                    outcome_counts: None,
+                });
+                return (
+                    StatusCode::CONFLICT,
+                    Json(serde_json::json!({
+                        "error": "drain-phase transition not allowed",
+                        "current_drain_phase": current_phase,
+                        "allowed_from": allowed,
+                    })),
+                )
+                    .into_response();
+            }
+            Err(TransitionError::ModeDowngrade { current_mode }) => {
+                // The requested mode is this handler's own binding. It is `Some` on
+                // every `:drain`, which is the only action that can reach this arm.
+                let attempted = requested_mode.unwrap_or_default();
+                audit::record(AdminAuditEntry {
+                    actor: &actor,
+                    action: action.label(),
+                    node_id,
+                    node_name: current.substrate_node_id.as_deref(),
+                    from_phase: current.drain_phase.as_deref(),
+                    to_phase: None,
+                    from_drain_mode: Some(current_mode),
+                    replace_after_terminate: requested_replace_after_terminate,
+                    drain_mode: requested_mode,
+                    success: false,
+                    error: Some("conflict: drain mode downgrade refused"),
+                    outcome_counts: None,
+                });
+                return (
+                    StatusCode::CONFLICT,
+                    Json(serde_json::json!({
+                        "error": format!(
+                            "node is already draining in {current} mode; a drain cannot be \
+                             downgraded to {attempted} because the evacuation already in flight \
+                             cannot be un-run — suspends and cross-node restores have no inverse. \
+                             Use :undrain to abort the drain entirely.",
+                            current = current_mode.as_str(),
+                            attempted = attempted.as_str(),
+                        ),
+                        "current_drain_phase": current.drain_phase,
+                        "current_drain_mode": current_mode.as_str(),
+                        "requested_drain_mode": attempted.as_str(),
+                    })),
+                )
+                    .into_response();
+            }
+        };
 
     // Refuse a `:drain` that would change the terms of a drain already in
     // flight. Read under the same lock as the write, so the pair named in the
@@ -1553,6 +2015,119 @@ async fn apply_drain_action(
             .into_response();
     }
 
+    // The drain v2 engine: refuse what it can't run, and decide its write,
+    // under the same lock as the phase write.
+    let v2_write = match drain_v2_write(
+        action,
+        drain_request
+            .engine
+            .filter(|_| matches!(action, DrainAction::Drain)),
+        drain_request.hold_seconds,
+        requested_mode,
+        current.managed_by,
+        current.role,
+        v2_columns.engine,
+        v2_columns.recorded_instance,
+        transition_starts_a_drain(&transition),
+        state.drain_v2_enabled,
+    ) {
+        Ok(write) => write,
+        Err(DrainV2Refusal {
+            status,
+            message,
+            code,
+        }) => {
+            audit::record(AdminAuditEntry {
+                actor: &actor,
+                action: action.label(),
+                node_id,
+                node_name: current.substrate_node_id.as_deref(),
+                from_phase: current.drain_phase.as_deref(),
+                to_phase: None,
+                from_drain_mode: mode_in_progress,
+                replace_after_terminate: requested_replace_after_terminate,
+                drain_mode: requested_mode,
+                success: false,
+                error: Some(message),
+                outcome_counts: None,
+            });
+            let body = match code {
+                Some(code) => serde_json::json!({ "error": message, "code": code }),
+                None => serde_json::json!({ "error": message }),
+            };
+            return (status, Json(body)).into_response();
+        }
+    };
+    // A v2 drain's start takes one of the cluster's evacuation slots, under
+    // the evacuation lock every v2 start takes, held until this transaction
+    // ends: the count and the start's write below are one decision. Only a
+    // start takes it; a repeat that shortens a drain in flight takes no
+    // other slot.
+    // A start the up-front stopped-sandbox check didn't run on: the node had
+    // a drain when it was read, and its cancel finished before the lock. The
+    // retry runs the check.
+    if start_needs_recheck(stopped_check_ran, &v2_write) {
+        audit::record(AdminAuditEntry {
+            actor: &actor,
+            action: action.label(),
+            node_id,
+            node_name: current.substrate_node_id.as_deref(),
+            from_phase: current.drain_phase.as_deref(),
+            to_phase: None,
+            from_drain_mode: mode_in_progress,
+            replace_after_terminate: requested_replace_after_terminate,
+            drain_mode: requested_mode,
+            success: false,
+            error: Some("conflict: the node's previous v2 drain finished cancelling meanwhile"),
+            outcome_counts: None,
+        });
+        let mut response = (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "error": "the node's previous v2 drain finished cancelling while this request \
+                          waited; retry to start it with its stopped-sandbox check",
+            })),
+        )
+            .into_response();
+        if let Some(value) = crate::controllers::retry_after_header_value(Duration::from_secs(1)) {
+            response
+                .headers_mut()
+                .insert(axum::http::header::RETRY_AFTER, value);
+        }
+        return response;
+    }
+    if matches!(v2_write, DrainV2Write::Start { .. }) {
+        let admission = match node_drain_v2::admit_v2_start(&mut tx, node_id).await {
+            Ok(admission) => admission,
+            Err(err) => return db_error(err).into_response(),
+        };
+        if let Some(refusal) = v2_start_refusal(admission, state.drain_v2_max_evacuating) {
+            audit::record(AdminAuditEntry {
+                actor: &actor,
+                action: action.label(),
+                node_id,
+                node_name: current.substrate_node_id.as_deref(),
+                from_phase: current.drain_phase.as_deref(),
+                to_phase: None,
+                from_drain_mode: mode_in_progress,
+                replace_after_terminate: requested_replace_after_terminate,
+                drain_mode: requested_mode,
+                success: false,
+                error: Some(if admission.heartbeat_fresh {
+                    "conflict: every v2 evacuation slot is held"
+                } else {
+                    "conflict: the node's heartbeat is stale"
+                }),
+                outcome_counts: None,
+            });
+            return refusal;
+        }
+    }
+    // A v2 node's `:terminate` is refused only on its phase: the cluster
+    // controller's terminating tick makes the fresh `DrainNode` call, fences
+    // only on an empty report and with nothing naming the node, and returns
+    // the node to `drained` with why otherwise. v1's occupancy count doesn't
+    // gate it.
     // Guard the destructive transition into `terminating`, on both halves of
     // occupancy. The check happens under the same `FOR UPDATE` lock as the phase
     // write, so it and the write agree on one snapshot.
@@ -1583,8 +2158,8 @@ async fn apply_drain_action(
     //   The sibling guard in `admin/node_groups.rs` also checks both halves,
     //   but reads `group_occupancy_in_tx`, which is not census-aware.
     //   Its refusal to move an organization can therefore count phantom rows.
-    if matches!(action, DrainAction::Terminate) {
-        let occupancy = match node_store::sandbox_occupancy_for_node_in_tx(
+    if matches!(action, DrainAction::Terminate) && v2_columns.engine == NodeDrainEngine::V1 {
+        let occupancy = match pplx_space_sandbox_store::admin_occupancy::terminate_occupancy(
             &mut tx,
             node_id,
             cluster_residency_evidence(),
@@ -1594,7 +2169,15 @@ async fn apply_drain_action(
             Ok(value) => value,
             Err(err) => return db_error(err).into_response(),
         };
+        crate::metrics::admin::node_terminate_guard(
+            &node_id.to_string(),
+            terminate_guard_outcome(&occupancy),
+        );
         if terminate_blocked_by_occupancy(&occupancy) {
+            let outcome_counts = format!(
+                "active={} drain_blockers={}",
+                occupancy.active, occupancy.drain_blockers
+            );
             audit::record(AdminAuditEntry {
                 actor: &actor,
                 action: action.label(),
@@ -1607,7 +2190,7 @@ async fn apply_drain_action(
                 drain_mode: requested_mode,
                 success: false,
                 error: Some("conflict: node still holds sandboxes"),
-                outcome_counts: None,
+                outcome_counts: Some(outcome_counts.as_str()),
             });
             return (
                 StatusCode::CONFLICT,
@@ -1667,11 +2250,65 @@ async fn apply_drain_action(
         }
         DrainTransition::NoChange => {}
     }
+    let v2_written = match v2_write {
+        DrainV2Write::None => Ok(None),
+        DrainV2Write::Start { hold_seconds } => {
+            node_drain_v2::start_v2_drain(&mut tx, node_id, hold_seconds)
+                .await
+                .map(|()| None)
+        }
+        DrainV2Write::Shorten { hold_seconds } => {
+            node_drain_v2::shorten_v2_hold(&mut tx, node_id, hold_seconds)
+                .await
+                .map(Some)
+        }
+        // The phase write above left the engine and the status: a v2 engine
+        // with no phase is the cancel the controller finishes.
+        DrainV2Write::Cancel => Ok(None),
+    };
+    match v2_written {
+        Ok(Some(node_drain_v2::HoldChange::Refused)) => {
+            audit::record(AdminAuditEntry {
+                actor: &actor,
+                action: action.label(),
+                node_id,
+                node_name: current.substrate_node_id.as_deref(),
+                from_phase: current.drain_phase.as_deref(),
+                to_phase: None,
+                from_drain_mode: mode_in_progress,
+                replace_after_terminate: requested_replace_after_terminate,
+                drain_mode: requested_mode,
+                success: false,
+                error: Some("conflict: a v2 drain's deadline only moves earlier"),
+                outcome_counts: None,
+            });
+            return (
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({
+                    "error": "a v2 drain's deadline only moves earlier: hold_seconds counts \
+                              from the drain's start, and this one would end it later; \
+                              :undrain and drain again for a longer one",
+                    "drain_started_at": format_optional_time(current.drain_started_at),
+                })),
+            )
+                .into_response();
+        }
+        Ok(_) => {}
+        Err(err) => return db_error(err).into_response(),
+    }
     let new_phase = phase_after(&transition, current.drain_phase.as_deref());
 
+    // A failed commit carries no `HandlerCommitted`: `db_error` answers a lost
+    // lock race only for a transaction Postgres rolled back, and anything else
+    // is a 500, which already advertises no retry.
     if let Err(err) = tx.commit().await {
         return db_error(err).into_response();
     }
+    // Every answer from here on carries `HandlerCommitted`, so a failed audit
+    // write advertises no retry (`require_admin_auth`): a repeat acts on the
+    // node as it is then, which another operator may have changed since. A
+    // v1 `:undrain` whose uncordon failed, repeated after a new `:drain`
+    // started, would accept the draining node and cancel that drain.
     let RecoveryHints {
         drain_columns_written,
         reconciler_will_reassert,
@@ -1697,12 +2334,17 @@ async fn apply_drain_action(
     // `require_undrained` doesn't: it is refused before the commit. Closing it
     // means holding the row lock across the substrate call, which inverts the
     // dependency this ordering exists to fix.
-    let substrate_outcome = if supports_node_drain {
-        converge_substrate_schedulability(&state, &current, action).await
-    } else {
+    let substrate_outcome = if !supports_node_drain {
         // Only `:undrain` gets here. The substrate has no cordon to lift: no
         // admin action could have applied one.
         Ok(())
+    } else if v2_write == DrainV2Write::Cancel {
+        // The node may still be sealed until the controller cancels the
+        // generation on it, and a pod placed there meanwhile would be refused:
+        // the controller lifts the cordon once the node answers unsealed.
+        Ok(())
+    } else {
+        converge_substrate_schedulability(&state, &current, action).await
     };
 
     if let Err(ref substrate_err) = substrate_outcome
@@ -1718,9 +2360,13 @@ async fn apply_drain_action(
     let refreshed = match store.fetch(node_id).await {
         Ok(Some(row)) => row,
         Ok(None) => {
-            return api_error(StatusCode::NOT_FOUND, "Node not found").into_response();
+            return (
+                Extension(HandlerCommitted),
+                api_error(StatusCode::NOT_FOUND, "Node not found"),
+            )
+                .into_response();
         }
-        Err(err) => return db_error(err).into_response(),
+        Err(err) => return (Extension(HandlerCommitted), db_error(err)).into_response(),
     };
     // No drainability on the action responses: this is a post-transition echo,
     // not a ranking, and the census probes would be work nobody reads.
@@ -1733,7 +2379,7 @@ async fn apply_drain_action(
         .await
     {
         Ok(map) => map.get(&node_id).copied().unwrap_or_default().occupancy,
-        Err(err) => return db_error(err).into_response(),
+        Err(err) => return (Extension(HandlerCommitted), db_error(err)).into_response(),
     };
 
     let success = substrate_outcome.is_ok();
@@ -1753,12 +2399,15 @@ async fn apply_drain_action(
     });
 
     if let Err(substrate_err) = substrate_outcome {
-        // DB transition succeeded; the substrate diverged. Surface a 502
+        // DB transition succeeded; the substrate diverged. Surface a 503
         // with the committed DB state in the body so operators can see the
-        // partial progress and either retry or wait for the drain
-        // reconciler to re-assert cordon.
+        // partial progress and decide from it, or wait for the drain
+        // reconciler to re-assert cordon. Not a 502: an edge proxy in front
+        // of the console may replace a 502 or 504 with its own page, and
+        // this body is what the operator needs.
         return (
-            StatusCode::BAD_GATEWAY,
+            StatusCode::SERVICE_UNAVAILABLE,
+            Extension(HandlerCommitted),
             Json(serde_json::json!({
                 "error": substrate_err.message,
                 "db_state": admin_node_response(refreshed, Some(occupancy), None),
@@ -1768,7 +2417,11 @@ async fn apply_drain_action(
             .into_response();
     }
 
-    Json(admin_node_response(refreshed, Some(occupancy), None)).into_response()
+    (
+        Extension(HandlerCommitted),
+        Json(admin_node_response(refreshed, Some(occupancy), None)),
+    )
+        .into_response()
 }
 
 struct SubstrateConvergeError {
@@ -1823,17 +2476,20 @@ const FORCE_UPLOAD_RPC_TIMEOUT: std::time::Duration = std::time::Duration::from_
 const FORCE_UPLOAD_MAX_PER_INVOCATION: usize = 32;
 
 /// Hard cap on how many pinned-local-only sandbox IDs the
-/// `list_pinned_local_only_sandboxes` query can enumerate per call.
+/// `admin_occupancy::pinned_local_only_sandboxes` query can enumerate per
+/// call.
 ///
 /// The handler processes the first `FORCE_UPLOAD_MAX_PER_INVOCATION`
 /// IDs and reports the remaining `ENUMERATION_CAP - MAX_PER_INVOCATION`
-/// IDs in `deferred[]` for operator visibility. The query passes
-/// `LIMIT cap + 1` so the response can flip `truncated: true` when
-/// the actual pinned-list size exceeds the cap, signalling that
-/// re-invoking will keep finding new work. Bounds the DB transfer
-/// and JSON response size to O(1) regardless of how big the pinned
-/// list is on a backlogged node.
+/// IDs in `deferred[]` for operator visibility. The query's page is
+/// `cap + 1` ([`admin_occupancy::FORCE_UPLOAD_PAGE`], a literal `LIMIT` in
+/// its statement, asserted below) so the response can flip
+/// `truncated: true` when the actual pinned-list size exceeds the cap,
+/// signalling that re-invoking will keep finding new work. Bounds the DB
+/// transfer and JSON response size to O(1) regardless of how big the
+/// pinned list is on a backlogged node.
 pub(super) const FORCE_UPLOAD_ENUMERATION_CAP: usize = 256;
+const _: () = assert!(FORCE_UPLOAD_ENUMERATION_CAP + 1 == admin_occupancy::FORCE_UPLOAD_PAGE.get());
 
 /// Maximum acceptable wall-clock for the handler. The
 /// `:force-upload-local-snapshots` route lives under the admin API,
@@ -1857,11 +2513,117 @@ const _: () = {
     );
 };
 
+/// The stable `code` of the 409 `:force-upload-local-snapshots` gets on a node
+/// whose drain is v2, in any phase, its cancel pending included.
+const FORCE_UPLOAD_DRAIN_V2_CODE: &str = "drain_v2_uploads_local_snapshots";
+
+/// Why `:force-upload-local-snapshots` is refused on a node: the audit's
+/// `error`, the JSON `error` an operator reads, and the stable `code` the
+/// refusal carries, if any.
+#[derive(Debug, PartialEq, Eq)]
+struct ForceUploadRefusal {
+    audit: &'static str,
+    detail: &'static str,
+    code: Option<&'static str>,
+}
+
+/// Why `:force-upload-local-snapshots` is refused under the node's `drain`,
+/// or `None` when it may run: under a v1 drain that refuses activations.
+///
+/// The upload reads the live on-disk snapshot directory, so it needs the wake
+/// gate closed ([`NodeDrain::refuses_activations`]): a gentle v1 drain keeps
+/// serving user traffic, and a wake plus re-suspend would let it register a
+/// torn snapshot. A v2 drain refuses activations too, but its cancel may have
+/// unsealed the node before the row says so, and nothing makes the cancel wait
+/// for an upload. Nor is it needed there: the sealed node itself uploads each
+/// local snapshot of a suspended resident that it has not recorded as backed
+/// up. A pin it has recorded as backed up that the catalog doesn't hold ready
+/// takes catalog loss outside the product's flow, and the drain keeps that row
+/// pending. So it is refused under v2 in every phase.
+///
+/// Both callers reject a drain this build can't read before asking: the entry
+/// guard with a 500 ([`force_upload_drain_state`]) and the fan-out's re-check
+/// with an abort ([`node_store::read_node_drain`]). The `Unknown` arm refuses
+/// only in case a future caller passes one: it is the fail-closed default.
+///
+/// Extracted from the handler so the decision and the emitted text are
+/// directly assertable. A multi-line literal here bakes its own source
+/// indentation into the message unless every line ends in a `\`
+/// continuation, which is invisible in review and shows up as runs of spaces
+/// in the API response.
+fn force_upload_refusal(drain: Option<NodeDrain>) -> Option<ForceUploadRefusal> {
+    match drain {
+        Some(drain @ NodeDrain::V1 { .. }) if drain.refuses_activations() => None,
+        None => Some(ForceUploadRefusal {
+            audit: "conflict: node is not draining",
+            detail: "node is not in a drain phase; force-upload-local-snapshots is only \
+                     valid while the drain gate is blocking concurrent user wake",
+            code: None,
+        }),
+        Some(NodeDrain::V1 { .. }) => Some(ForceUploadRefusal {
+            audit: "conflict: node is draining gently, so the wake gate is open",
+            detail: "node is draining in gentle mode, which deliberately keeps serving \
+                     user traffic, so the drain gate is not blocking wakes. The legacy \
+                     snapshot reupload this action performs reads the live on-disk \
+                     snapshot directory and a concurrent wake plus re-suspend would let \
+                     it register a torn snapshot. Escalate the drain to forced (or wait \
+                     for `drained`) before forcing uploads.",
+            code: None,
+        }),
+        Some(NodeDrain::V2 { .. }) => Some(ForceUploadRefusal {
+            audit: "conflict: a v2 drain uploads each snapshot not recorded as backed up",
+            detail: "the node is under a v2 drain, which itself uploads, while the node \
+                     is sealed, each local snapshot of a suspended resident that the node \
+                     has not recorded as backed up, so force-upload-local-snapshots is \
+                     refused in every phase of a v2 drain, its undrain's cancel included; \
+                     the drain's progress says what it still waits on",
+            code: Some(FORCE_UPLOAD_DRAIN_V2_CODE),
+        }),
+        Some(NodeDrain::Unknown) => Some(ForceUploadRefusal {
+            audit: "conflict: node's drain is unrecognized",
+            detail: "the node's drain is in a state this build doesn't know, so it can't \
+                     tell whether the drain gate is blocking wakes",
+            code: None,
+        }),
+    }
+}
+
+/// The node's recorded drain engine, when it is one this build doesn't know
+/// and `action` decides from the engine: every action but a cordon.
+fn unknown_drain_engine(action: DrainAction, engine: Option<&str>) -> Option<&str> {
+    if matches!(action, DrainAction::Cordon) {
+        return None;
+    }
+    engine.filter(|engine| Some(*engine) != NodeDrainEngine::V2.column())
+}
+
+/// The drain the force-upload gate reads from a node's columns, or why it
+/// can't read one: a phase this build doesn't know aborts the upload, as on
+/// a build without v2, and so does an engine it doesn't know. This build is
+/// the old replica relative to any newer engine, so it can't tell whether
+/// that drain refuses wakes, and the upload's byte-stability rests on it.
+fn force_upload_drain_state(
+    engine: Option<&str>,
+    phase: Option<&str>,
+    mode: Option<&str>,
+) -> Result<Option<NodeDrain>, String> {
+    let phase = phase
+        .map(NodeDrainPhase::parse)
+        .transpose()
+        .map_err(|err| format!("node has an unrecognized drain phase: {err}"))?;
+    match NodeDrain::from_columns(engine, phase.map(NodeDrainPhase::as_str), mode) {
+        Some(NodeDrain::Unknown) => {
+            Err(format!("node has an unrecognized drain engine: {engine:?}"))
+        }
+        drain_state => Ok(drain_state),
+    }
+}
+
 /// `:force-upload-local-snapshots` action handler.
 ///
 /// Enumerates every suspended sandbox whose `target_node_id` still pins
 /// it to this node **and** whose snapshot has not yet been registered
-/// to S3 (via [`node_store::list_pinned_local_only_sandboxes`]), then
+/// to S3 (via [`admin_occupancy::pinned_local_only_sandboxes`]), then
 /// calls the controller's `enqueue_suspended_snapshot_backup` per sandbox. That
 /// RPC enqueues a durable-worker upload on the on-node sbx-mgr; the
 /// worker lands a `state='ready'` row in `snapshots` +
@@ -1875,39 +2637,13 @@ const _: () = {
 /// gate freezes user-driven wake during drain, so on-disk artifacts
 /// don't change underneath us.
 ///
+/// Runs only under a v1 drain ([`force_upload_refusal`]): a v2 drain's sealed
+/// node itself uploads each local snapshot of a suspended resident that it
+/// has not recorded as backed up.
+///
 /// Latency contract enforced via [`FORCE_UPLOAD_RPC_TIMEOUT`],
 /// [`FORCE_UPLOAD_RPC_CONCURRENCY`], and
 /// [`FORCE_UPLOAD_MAX_PER_INVOCATION`].
-/// Operator-facing refusal for `:force-upload-local-snapshots` when the wake
-/// gate is open, as the JSON `error` / `detail` pair.
-///
-/// Extracted from the handler so the emitted text is directly assertable: the
-/// handler needs a full `AppState` that the test module has no harness for, and
-/// these strings are read by operators. A multi-line literal here bakes its own
-/// source indentation into the message unless every line ends in a `\`
-/// continuation, which is invisible in review and shows up as runs of spaces in
-/// the API response.
-fn force_upload_gate_open_message(
-    drain_state: Option<NodeDrainState>,
-) -> (&'static str, &'static str) {
-    match drain_state {
-        None => (
-            "conflict: node is not draining",
-            "node is not in a drain phase; force-upload-local-snapshots is only \
-             valid while the drain gate is blocking concurrent user wake",
-        ),
-        Some(_) => (
-            "conflict: node is draining gently, so the wake gate is open",
-            "node is draining in gentle mode, which deliberately keeps serving \
-             user traffic, so the drain gate is not blocking wakes. The legacy \
-             snapshot reupload this action performs reads the live on-disk \
-             snapshot directory and a concurrent wake plus re-suspend would let \
-             it register a torn snapshot. Escalate the drain to forced (or wait \
-             for `drained`) before forcing uploads.",
-        ),
-    }
-}
-
 async fn apply_force_upload_local_snapshots(
     State(state): State<AppState>,
     Extension(AuthUser(actor)): Extension<AuthUser>,
@@ -1943,30 +2679,25 @@ async fn apply_force_upload_local_snapshots(
     // canonical S3 copy.
     //
     // So the precondition is not "the node is draining" — it is "the gate is
-    // currently closed", which is exactly `NodeDrainState::blocks_placement`.
+    // currently closed", which is exactly `NodeDrain::refuses_activations`.
     // Those coincided until drain modes existed. They no longer do: a **gentle**
     // drain leaves the gate open on purpose, so it fails this check even though
     // its `drain_phase` is non-NULL. `drained` and `terminating` still pass in
     // either mode. Sharing the predicate with the gate is what keeps the two from
     // drifting — the whole hazard here is a reader that thinks wakes are blocked
-    // when they aren't.
-    let drain_state = match node
-        .drain_phase
-        .as_deref()
-        .map(NodeDrainPhase::parse)
-        .transpose()
-    {
-        Ok(phase) => NodeDrainState::from_columns(phase, node.drain_mode.as_deref()),
-        Err(err) => {
-            return api_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("node has an unrecognized drain phase: {err}"),
-            )
-            .into_response();
+    // when they aren't. A v2 drain refuses wakes but is refused anyway
+    // ([`force_upload_refusal`]): its cancel may already have unsealed the node.
+    let drain_state = match force_upload_drain_state(
+        node.drain_engine.as_deref(),
+        node.drain_phase.as_deref(),
+        node.drain_mode.as_deref(),
+    ) {
+        Ok(drain_state) => drain_state,
+        Err(message) => {
+            return api_error(StatusCode::INTERNAL_SERVER_ERROR, message).into_response();
         }
     };
-    if !drain_state.is_some_and(NodeDrainState::blocks_placement) {
-        let (error, detail) = force_upload_gate_open_message(drain_state);
+    if let Some(refusal) = force_upload_refusal(drain_state) {
         audit::record(AdminAuditEntry {
             actor: &actor,
             action: "force-upload-local-snapshots",
@@ -1976,33 +2707,28 @@ async fn apply_force_upload_local_snapshots(
             to_phase: None,
             from_drain_mode: None,
             replace_after_terminate: None,
-            drain_mode: drain_state.map(|state| state.mode),
+            drain_mode: drain_state.and_then(NodeDrain::mode),
             success: false,
-            error: Some(error),
+            error: Some(refusal.audit),
             outcome_counts: None,
         });
-        return (
-            StatusCode::CONFLICT,
-            Json(serde_json::json!({ "error": detail })),
-        )
-            .into_response();
+        let body = match refusal.code {
+            Some(code) => serde_json::json!({ "error": refusal.detail, "code": code }),
+            None => serde_json::json!({ "error": refusal.detail }),
+        };
+        return (StatusCode::CONFLICT, Json(body)).into_response();
     }
 
-    // `LIMIT cap + 1` so a returned slice of length `cap + 1` is the
-    // unambiguous "more pinned sandboxes exist beyond what's listed"
+    // The page is `cap + 1` rows so a returned slice of length `cap + 1` is
+    // the unambiguous "more pinned sandboxes exist beyond what's listed"
     // signal — we trim the sentinel row and flip `truncated: true`
     // on the response.
     // `cap + 1` so a full page is distinguishable from a page that merely
     // filled the cap exactly, which is what flips `truncated` below.
-    let enumeration_limit = NonZeroUsize::new(FORCE_UPLOAD_ENUMERATION_CAP + 1)
-        .expect("FORCE_UPLOAD_ENUMERATION_CAP + 1 is a positive constant");
-    let pinned =
-        match node_store::list_pinned_local_only_sandboxes(&state.pool, node_id, enumeration_limit)
-            .await
-        {
-            Ok(rows) => rows,
-            Err(err) => return db_error(err).into_response(),
-        };
+    let pinned = match admin_occupancy::pinned_local_only_sandboxes(&state.pool, node_id).await {
+        Ok(rows) => rows,
+        Err(err) => return db_error(err).into_response(),
+    };
 
     let mut response = ForceUploadLocalSnapshotsResponse {
         node_id,
@@ -2059,34 +2785,41 @@ async fn apply_force_upload_local_snapshots(
     };
     let target_ref = &target;
     let controller_ref = &state.sandbox_controller;
-    let pool_ref = &state.pool;
+    let db_ref = &state.pool;
     use futures_util::stream::{self, StreamExt};
     // Per-RPC wake-gate re-check closes a TOCTOU between the up-front guard and
     // the per-sandbox RPC dispatch: a concurrent `:undrain` — or an `:undrain`
     // followed by a *gentle* `:drain`, which leaves the phase non-NULL while
-    // reopening the gate — could otherwise let the user wake a sandbox while we
-    // still have uploads in flight. It asks the same question as the entry guard,
-    // through the same predicate, for exactly that reason. Cheap indexed PG
-    // point-read; the short-circuit almost never trips, and when it does the
-    // remaining sandboxes are reported in `failed[]` so the operator can
-    // re-invoke or accept the abort.
+    // reopening the gate, or by a v2 one, whose cancel clears the row on its
+    // own as soon as the node answers it, without waiting for an upload —
+    // could otherwise let the user wake a sandbox while we still have uploads
+    // in flight. It asks the same question as the entry guard, through the
+    // same predicate ([`force_upload_refusal`]), for exactly that reason. Cheap
+    // indexed PG point-read; the short-circuit almost never trips, and when it
+    // does the remaining sandboxes are reported in `failed[]` so the operator
+    // can re-invoke or accept the abort.
     let results: Vec<(SandboxId, Result<(), String>)> = stream::iter(to_process)
         .map(|sandbox_id| async move {
-            match node_store::is_node_wake_gate_closed(pool_ref, node_id).await {
-                Ok(true) => {}
-                Ok(false) => {
-                    return (
-                        sandbox_id,
-                        Err(
-                            "aborted: the node's wake gate opened during fan-out — it was \
-                             undrained, or re-drained in gentle mode, which keeps serving \
-                             user traffic. Re-invoke once the node is draining in forced \
-                             mode (or drained), or accept that the local-only snapshot \
-                             will be reuploaded by the next drain cycle"
-                                .to_string(),
-                        ),
-                    );
-                }
+            match node_store::read_node_drain(db_ref, node_id).await {
+                Ok(drain) => match force_upload_refusal(drain) {
+                    None => {}
+                    Some(refusal) if matches!(drain, Some(NodeDrain::V2 { .. })) => {
+                        return (sandbox_id, Err(format!("aborted: {}", refusal.detail)));
+                    }
+                    Some(_) => {
+                        return (
+                            sandbox_id,
+                            Err(
+                                "aborted: the node's wake gate opened during fan-out — it was \
+                                 undrained, or re-drained in gentle mode, which keeps serving \
+                                 user traffic. Re-invoke once the node is draining in forced \
+                                 mode (or drained), or accept that the local-only snapshot \
+                                 will be reuploaded by the next drain cycle"
+                                    .to_string(),
+                            ),
+                        );
+                    }
+                },
                 Err(err) => {
                     return (
                         sandbox_id,
@@ -2117,10 +2850,7 @@ async fn apply_force_upload_local_snapshots(
         match outcome {
             Ok(()) => {
                 response.reuploaded.push(sandbox_id);
-                pplx_space_metrics::node_drain::local_snapshot_promotion(
-                    &node_id_str,
-                    "reuploaded",
-                );
+                crate::metrics::node_drain::local_snapshot_promotion(&node_id_str, "reuploaded");
             }
             Err(err) => {
                 // Both markers carry the same terminal classification —
@@ -2132,15 +2862,15 @@ async fn apply_force_upload_local_snapshots(
                 // operator-facing outcomes once the on-node RPC starts
                 // emitting both strings.
                 let outcome_tag = if err.contains(
-                    pplx_space_common_core::node_drain_signals::REUPLOAD_ARTIFACT_MISSING_MARKER,
+                    pplx_space_rpc_contracts::node_drain_signals::REUPLOAD_ARTIFACT_MISSING_MARKER,
                 ) || err.contains(
-                    pplx_space_common_core::node_drain_signals::REUPLOAD_SANDBOX_UNKNOWN_MARKER,
+                    pplx_space_rpc_contracts::node_drain_signals::REUPLOAD_SANDBOX_UNKNOWN_MARKER,
                 ) {
                     "failed_artifact_missing"
                 } else {
                     "failed"
                 };
-                pplx_space_metrics::node_drain::local_snapshot_promotion(&node_id_str, outcome_tag);
+                crate::metrics::node_drain::local_snapshot_promotion(&node_id_str, outcome_tag);
                 response.failed.push(ForceUploadFailure {
                     sandbox_id,
                     error: err,

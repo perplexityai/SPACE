@@ -6,19 +6,34 @@ use super::*;
 /// a newer lifecycle label cannot be decoded by this binary.
 #[derive(Debug)]
 pub struct RawSandboxLifecycle {
-    pub state: String,
+    /// The stored lifecycle label.
+    pub lifecycle: String,
+    /// The label of the cleanup that owns the row, absent when none does.
+    pub cleanup_state: Option<String>,
     pub state_changed_at: String,
+    /// The recorded cleanup completion, absent when none is recorded or its
+    /// label can't be decoded. A consumer that must not mistake a failed stop
+    /// for a failed delete needs this even when another column of the row
+    /// can't be decoded.
+    pub cleanup_completion: Option<CleanupCompletion>,
 }
 
 db_private_outside_tests! {
     fn raw_sandbox_lifecycle(conn: &Connection, id: &str) -> Result<Option<RawSandboxLifecycle>> {
         conn.query_row(
-            "SELECT state, state_changed_at FROM sandboxes WHERE id = ?1",
+            "SELECT state, state_changed_at, cleanup_completion, cleanup_state
+             FROM sandboxes WHERE id = ?1",
             [id],
             |row| {
                 Ok(RawSandboxLifecycle {
-                    state: row.get(0)?,
+                    lifecycle: row.get(0)?,
+                    cleanup_state: row.get(3)?,
                     state_changed_at: timestamps::diagnostic_column(row, 1)?,
+                    cleanup_completion: row
+                        .get::<_, Option<String>>(2)
+                        .ok()
+                        .flatten()
+                        .and_then(|value| value.parse().ok()),
                 })
             },
         )
@@ -26,9 +41,15 @@ db_private_outside_tests! {
     }
 }
 
+/// Rows with one stored lifecycle, cleanup state and runtime. `cleanup_state`
+/// is the label of the cleanup that owns the rows (`required` or `failed`),
+/// absent when none does.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct SandboxLifecycleCount {
+pub struct SandboxStatusCount {
     pub state: SandboxState,
+    pub cleanup_state: Option<&'static str>,
+    pub runtime: Option<RuntimeKind>,
+    pub runtime_version: Option<RuntimeVersion>,
     pub count: u64,
 }
 
@@ -46,18 +67,61 @@ pub struct RuntimeFields<'a> {
     pub spaced_endpoint_proof: Option<&'a SpacedEndpointProof>,
 }
 
+/// The status a row is inserted with: a lifecycle, or a cleanup over
+/// `stopping`. An insert records no cleanup intent, and the cleanup triggers
+/// allow a cleanup over `deleting` or `suspending` only with the intent that
+/// names it, so neither can be inserted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InsertedStatus {
+    Lifecycle(SandboxState),
+    StoppingCleanup(CleanupState),
+}
+
+impl From<SandboxState> for InsertedStatus {
+    fn from(lifecycle: SandboxState) -> Self {
+        Self::Lifecycle(lifecycle)
+    }
+}
+
+impl From<InsertedStatus> for SandboxStatus {
+    fn from(status: InsertedStatus) -> Self {
+        match status {
+            InsertedStatus::Lifecycle(lifecycle) => lifecycle.into(),
+            InsertedStatus::StoppingCleanup(cleanup) => {
+                SandboxStatus::owned(Teardown::Stopping, cleanup)
+            }
+        }
+    }
+}
+
+/// A status an insert can't store is returned as the error.
+impl TryFrom<SandboxStatus> for InsertedStatus {
+    type Error = SandboxStatus;
+
+    fn try_from(status: SandboxStatus) -> std::result::Result<Self, SandboxStatus> {
+        match status {
+            SandboxStatus::Unowned(lifecycle) => Ok(Self::Lifecycle(lifecycle)),
+            SandboxStatus::Owned {
+                teardown: Teardown::Stopping,
+                cleanup,
+            } => Ok(Self::StoppingCleanup(cleanup)),
+            SandboxStatus::Owned { .. } => Err(status),
+        }
+    }
+}
+
 pub struct InsertSandboxParams<'a> {
-    pub guest_image: pplx_space_common_core::types::guest_image::GuestImageContract,
+    pub guest_image: pplx_space_execution_spec::guest_image::GuestImageContract,
     pub id: &'a str,
     pub uuid8: &'a SandboxRuntimeLabel,
-    pub state: SandboxState,
+    pub state: InsertedStatus,
     pub template: &'a str,
     pub template_hash: Option<&'a str>,
     pub user: &'a SandboxOwner,
     pub runtime: &'a str,
     pub snapshots_enabled: bool,
     pub rootfs_size_mb: Option<u32>,
-    pub disk_io_limits: pplx_space_common_core::types::DiskIoLimits,
+    pub disk_io_limits: pplx_space_execution_spec::DiskIoLimits,
     pub pool_template: Option<&'a str>,
     pub volume_encryption: bool,
     pub process_env: &'a BTreeMap<String, String>,
@@ -73,7 +137,7 @@ pub enum RestoreAdoptOrphanInsertError {
     #[error(transparent)]
     Sqlite(#[from] Error),
     #[error("restore sandbox row state must be restoring, got {state}")]
-    NonRestoringState { state: SandboxState },
+    NonRestoringState { state: SandboxStatus },
     #[error("existing sandbox row for id {id} is not a recoverable synthetic orphan")]
     ExistingRowNotSyntheticOrphan { id: String },
 }
@@ -83,46 +147,186 @@ pub enum InsertRecoveredSuspendedSandboxError {
     #[error(transparent)]
     Db(#[from] Error),
     #[error("recovered suspended sandbox insert must use suspended state, got {state}")]
-    NonSuspendedInsert { state: SandboxState },
+    NonSuspendedInsert { state: SandboxStatus },
     #[error("recovered suspended sandbox artifact pin updated {changed} rows instead of one")]
     ArtifactPinInvariant { changed: usize },
 }
 
 db_private_outside_tests! {
-    /// Count every durable sandbox-manager row by its bounded lifecycle. This stays
-    /// in SQL so the sampler's memory use is independent of the number of sandboxes
-    /// on the node.
-    fn sandbox_lifecycle_counts(conn: &Connection) -> Result<Vec<SandboxLifecycleCount>> {
-        let mut statement = conn.prepare(
-            "SELECT state, COUNT(*)
-           FROM sandboxes
-       GROUP BY state
-       ORDER BY state",
+    /// Count every durable sandbox-manager row by its stored lifecycle,
+    /// cleanup state and runtime, retaining only those buckets rather than
+    /// collecting each sandbox's complete execution metadata. A label this
+    /// binary does not know fails the count rather than being dropped from it.
+    fn sandbox_status_counts(conn: &Connection) -> Result<Vec<SandboxStatusCount>> {
+        // Use the row reader's full serde decoder, not a second description of
+        // its wire format in SQL. Only the validated runtime enters GROUP BY;
+        // complete metadata is decoded one row at a time and then discarded.
+        conn.raw().create_scalar_function(
+            "sandbox_execution_runtime",
+            1,
+            rusqlite::functions::FunctionFlags::SQLITE_UTF8
+                | rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC,
+            |context| {
+                let json: Option<String> = context.get(0)?;
+                json.as_deref()
+                    .and_then(|value| serde_json::from_str::<ExecutionMetadata>(value).ok())
+                    .map(|metadata| {
+                        serde_json::to_string(metadata.runtime())
+                            .map_err(|error| rusqlite::Error::UserFunctionError(Box::new(error)))
+                    })
+                    .transpose()
+            },
         )?;
+        let mut statement = conn.prepare(sql!(
+            "SELECT state, cleanup_state, runtime,
+                    sandbox_execution_runtime(execution_metadata_json) AS execution_runtime,
+                    COUNT(*)
+             FROM sandboxes
+             GROUP BY state, cleanup_state, runtime, execution_runtime"
+        ))?;
         let rows = statement.query_map([], |row| {
-            let state_label: String = row.get(0)?;
-            let state = state_label.parse::<SandboxState>().map_err(|_| {
+            let unknown = |column, label: &str| {
+                let kind = if column == 0 { "state" } else { "cleanup state" };
                 rusqlite::Error::FromSqlConversionFailure(
-                    0,
+                    column,
                     Type::Text,
-                    format!("unknown sandbox state '{state_label}'").into(),
+                    format!("unknown sandbox {kind} '{label}'").into(),
                 )
-            })?;
-            let count = row.get::<_, SqliteU64>(1)?.0;
-            Ok(SandboxLifecycleCount { state, count })
+            };
+            let state_label: String = row.get(0)?;
+            let state = state_label
+                .parse::<SandboxState>()
+                .map_err(|_| unknown(0, &state_label))?;
+            let cleanup_state = row
+                .get::<_, Option<String>>(1)?
+                .map(|label| {
+                    CleanupState::from_column(&label)
+                        .map(CleanupState::as_str)
+                        .ok_or_else(|| unknown(1, &label))
+                })
+                .transpose()?;
+            let runtime_label: String = row.get(2)?;
+            let execution_runtime: Option<String> = row.get(3)?;
+            let identity = execution_runtime
+                .as_deref()
+                .and_then(|value| serde_json::from_str::<RuntimeIdentity>(value).ok());
+            let runtime = identity
+                .as_ref()
+                .map(|identity| identity.kind)
+                .or_else(|| runtime_label.parse().ok());
+            let runtime_version = identity.map(|identity| identity.version);
+            let count = row.get::<_, SqliteU64>(4)?.0;
+            Ok(((state, cleanup_state, runtime, runtime_version), count))
         })?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        // Runtime aliases must share a bucket; absent or malformed metadata must
+        // not drop durable rows or invent a legacy runtime version.
+        let mut grouped = HashMap::new();
+        for row in rows {
+            let (key, count) = row?;
+            *grouped.entry(key).or_insert(0_u64) += count;
+        }
+        let mut counts: Vec<_> = grouped
+            .into_iter()
+            .map(
+                |((state, cleanup_state, runtime, runtime_version), count)| SandboxStatusCount {
+                    state,
+                    cleanup_state,
+                    runtime,
+                    runtime_version,
+                    count,
+                },
+            )
+            .collect();
+        counts.sort_by(|left, right| {
+            (
+                left.state.as_str(),
+                left.cleanup_state,
+                left.runtime,
+                &left.runtime_version,
+            )
+                .cmp(&(
+                    right.state.as_str(),
+                    right.cleanup_state,
+                    right.runtime,
+                    &right.runtime_version,
+                ))
+        });
+        Ok(counts)
     }
 }
 
-db_private_outside_tests! {
-    fn current_state_label(conn: &Connection, id: &str) -> Result<Option<String>> {
-        conn.query_row(
-            "SELECT state FROM sandboxes WHERE id = ?1",
+/// A row's `state` and `cleanup_state` as stored, when they name no status
+/// this binary knows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnknownStatus {
+    pub state: String,
+    pub cleanup_state: Option<String>,
+}
+
+impl fmt::Display for UnknownStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.cleanup_state {
+            None => f.write_str(&self.state),
+            Some(cleanup) => write!(f, "{}, cleanup {cleanup}", self.state),
+        }
+    }
+}
+
+/// A row's status, or its stored columns when they name none.
+pub type ReadStatus = std::result::Result<SandboxStatus, UnknownStatus>;
+
+/// The status label episodes record as `entered_from_state`, which predates
+/// the cleanup-state split: [`SandboxStatus::legacy_label`], or the stored
+/// `state` when the columns name no status.
+pub(crate) fn episode_status_label(status: &ReadStatus) -> String {
+    match status {
+        Ok(status) => status.legacy_label().to_owned(),
+        Err(unknown) => unknown.state.clone(),
+    }
+}
+
+/// The row's status or its unknown columns, `None` without a row. The other
+/// status readers answer from this one read.
+pub(crate) fn current_status_or_text(conn: &Connection, id: &str) -> Result<Option<ReadStatus>> {
+    Ok(conn
+        .query_row(
+            "SELECT state, cleanup_state FROM sandboxes WHERE id = ?1",
             params![id],
-            |row| row.get(0),
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
         )
-        .optional()
+        .optional()?
+        .map(|(state, cleanup_state)| {
+            SandboxStatus::from_columns(&state, cleanup_state.as_deref()).ok_or(UnknownStatus {
+                state,
+                cleanup_state,
+            })
+        }))
+}
+
+/// The row's status, `None` without a row or when its columns name no
+/// status this binary knows. A query failure is still an error.
+pub(crate) fn current_status_if_known(
+    conn: &Connection,
+    id: &str,
+) -> Result<Option<SandboxStatus>> {
+    Ok(current_status_or_text(conn, id)?.and_then(Result::ok))
+}
+
+db_private_outside_tests! {
+    /// The row's status, `None` without a row. Columns that name no status
+    /// are a conversion error.
+    fn current_status(conn: &Connection, id: &str) -> Result<Option<SandboxStatus>> {
+        current_status_or_text(conn, id)?
+            .map(|status| {
+                status.map_err(|unknown| {
+                    Error::from(rusqlite::Error::FromSqlConversionFailure(
+                        0,
+                        Type::Text,
+                        format!("unknown sandbox status '{unknown}'").into(),
+                    ))
+                })
+            })
+            .transpose()
     }
 }
 
@@ -174,9 +378,9 @@ pub fn replace_retryable_remote_restore_source(
 
 fn initial_auto_lifecycle_state(
     policy: &AutoLifecyclePolicy,
-    state: SandboxState,
+    state: SandboxStatus,
 ) -> AutoLifecycleRuntimeState {
-    if state == SandboxState::Started {
+    if state.is_unowned(SandboxState::Started) {
         return crate::auto_lifecycle::initial_runtime_state(
             policy,
             crate::auto_lifecycle::now_secs(),
@@ -207,6 +411,7 @@ pub fn insert_sandbox(conn: &Connection, params: InsertSandboxParams<'_>) -> Res
         network_policy_authority,
         auto_lifecycle_authority,
     } = params;
+    let state = SandboxStatus::from(state);
 
     let guest_image_json = (!guest_image.legacy_transport())
         .then_some(&guest_image)
@@ -226,12 +431,12 @@ pub fn insert_sandbox(conn: &Connection, params: InsertSandboxParams<'_>) -> Res
         .transpose()
         .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
     conn.execute(
-        "INSERT INTO sandboxes (id, uuid8, state, template, template_hash, user, runtime, snapshots_enabled, rootfs_size_mb, pool_template, process_env_json, auto_lifecycle_json, auto_lifecycle_state_json, next_auto_event_at, network_policy_override_json, network_policy_generation, network_policy_authority, auto_lifecycle_authority, volume_encryption, created_at, updated_at, state_changed_at, disk_io_max_operations_per_sec, disk_io_max_bandwidth_mib_per_sec, node_execution_id, node_execution_retired, guest_image_contract_json)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?21, ?22, ?23, ?24, 1, ?25)",
+        "INSERT INTO sandboxes (id, uuid8, state, template, template_hash, user, runtime, snapshots_enabled, rootfs_size_mb, pool_template, process_env_json, auto_lifecycle_json, auto_lifecycle_state_json, next_auto_event_at, network_policy_override_json, network_policy_generation, network_policy_authority, auto_lifecycle_authority, volume_encryption, created_at, updated_at, state_changed_at, disk_io_max_operations_per_sec, disk_io_max_bandwidth_mib_per_sec, node_execution_id, node_execution_retired, guest_image_contract_json, cleanup_state)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?21, ?22, ?23, ?24, 1, ?25, ?26)",
         params![
             id,
             uuid8.as_str(),
-            state.as_str(),
+            state.lifecycle().as_str(),
             template,
             template_hash,
             user.as_str(),
@@ -256,6 +461,7 @@ pub fn insert_sandbox(conn: &Connection, params: InsertSandboxParams<'_>) -> Res
             // a durable request identity, but not an allocated predecessor.
             SandboxActivationAttemptId::new().to_string(),
             guest_image_json,
+            state.cleanup().map(CleanupState::as_str),
         ],
     )?;
     Ok(())
@@ -359,7 +565,7 @@ pub fn acknowledge_node_cleanup(
 pub fn upsert_sandbox_execution_metadata(
     conn: &Connection,
     sandbox_id: &str,
-    execution: &pplx_space_common_core::types::ExecutionMetadata,
+    execution: &pplx_space_execution_spec::ExecutionMetadata,
 ) -> Result<()> {
     let tx = immediate_transaction(conn)?;
     upsert_sandbox_execution_metadata_in_transaction(&tx, sandbox_id, execution)?;
@@ -370,7 +576,7 @@ pub fn upsert_sandbox_execution_metadata(
 pub(super) fn upsert_sandbox_execution_metadata_in_transaction(
     conn: &Connection,
     sandbox_id: &str,
-    execution: &pplx_space_common_core::types::ExecutionMetadata,
+    execution: &pplx_space_execution_spec::ExecutionMetadata,
 ) -> Result<()> {
     let runtime: String = conn.query_row(
         "SELECT runtime FROM sandboxes WHERE id = ?1",
@@ -406,9 +612,9 @@ pub fn insert_recovered_suspended_sandbox_in_transaction(
     local_artifact_id: LocalArtifactId,
     local_path: &str,
 ) -> std::result::Result<(), InsertRecoveredSuspendedSandboxError> {
-    if params.state != SandboxState::Suspended {
+    if params.state != InsertedStatus::Lifecycle(SandboxState::Suspended) {
         return Err(InsertRecoveredSuspendedSandboxError::NonSuspendedInsert {
-            state: params.state,
+            state: params.state.into(),
         });
     }
     let sandbox_id = params.id.to_string();
@@ -483,9 +689,12 @@ pub fn restore_adopt_orphan_or_insert_sandbox_in_transaction(
         auto_lifecycle_authority,
     } = params;
 
-    if state != SandboxState::Restoring {
-        return Err(RestoreAdoptOrphanInsertError::NonRestoringState { state });
+    if state != InsertedStatus::Lifecycle(SandboxState::Restoring) {
+        return Err(RestoreAdoptOrphanInsertError::NonRestoringState {
+            state: state.into(),
+        });
     }
+    let state = SandboxStatus::from(state);
     let guest_image_json = (!guest_image.legacy_transport())
         .then_some(&guest_image)
         .map(serde_json::to_string)
@@ -672,7 +881,7 @@ pub fn startup_resident_witness_current(conn: &Connection, observed: &SandboxRow
 
 db_private_outside_tests! {
     fn sandbox_is_retryable_interrupted_restore(row: &SandboxRow) -> bool {
-        row.state == SandboxState::Restoring
+        row.state.is_unowned(SandboxState::Restoring)
             && row
                 .restore_operation
                 .as_ref()
@@ -692,9 +901,7 @@ db_private_outside_tests! {
         if sandbox_ids.is_empty() {
             return Ok(HashMap::new());
         }
-        let placeholders = std::iter::repeat_n("?", sandbox_ids.len())
-            .collect::<Vec<_>>()
-            .join(", ");
+        let placeholders = crate::db::sql_placeholders(sandbox_ids.len());
         let query = format!(
             "SELECT id, state_changed_at
          FROM sandboxes
@@ -925,7 +1132,8 @@ pub(super) fn update_runtime_fields_with_activation_owner(
            AND (
                (
                    ?19 IS NULL
-                   AND state NOT IN ('deleting', 'cleanup_failed')
+                   AND unowned_state IS NOT 'deleting'
+                   AND cleanup_state IS NOT 'failed'
                    AND cleanup_completion IS NULL
                    AND cleanup_keep_filesystem IS NULL
                    AND NOT EXISTS (
@@ -939,7 +1147,7 @@ pub(super) fn update_runtime_fields_with_activation_owner(
                     WHERE episode.sandbox_id = ?18
                       AND episode.cleanup_id = ?19
                       AND episode.phase = 'armed'
-                      AND episode.activation_state = sandboxes.state
+                      AND episode.activation_state = sandboxes.unowned_state
                       AND episode.completion = sandboxes.cleanup_completion
                       AND episode.keep_filesystem = sandboxes.cleanup_keep_filesystem
                )
@@ -1146,9 +1354,7 @@ db_private_outside_tests! {
         if sandbox_ids.is_empty() {
             return Ok(HashMap::new());
         }
-        let placeholders = std::iter::repeat_n("?", sandbox_ids.len())
-            .collect::<Vec<_>>()
-            .join(", ");
+        let placeholders = crate::db::sql_placeholders(sandbox_ids.len());
         let query = format!(
             "SELECT id,
                 space_api_route_generation,
@@ -1198,7 +1404,7 @@ db_private_outside_tests! {
 }
 
 pub(super) const GET_SANDBOX_SQL: &str =
-        "SELECT id, uuid8, state, template, template_hash, user, runtime, uid, slot, guest_cid, pid,
+        "SELECT id, uuid8, state, cleanup_state, template, template_hash, user, runtime, uid, slot, guest_cid, pid,
          spaced_host_pid, netgtw_pid, vsock_uds_path, api_socket_path, created_at, updated_at, snapshots_enabled, rootfs_size_mb, pool_template, guest_uptime_secs, process_env_json, auto_lifecycle_json, auto_lifecycle_state_json, next_auto_event_at, failure_reason, cleanup_completion, cleanup_keep_filesystem, network_policy_override_json, network_tx_bytes, network_rx_bytes, network_policy_generation, applied_network_policy_generation, applied_network_policy_source, network_policy_authority, auto_lifecycle_authority, current_local_artifact_id, current_local_artifact_kind, current_local_artifact_origin, execution_metadata_json, volume_encryption, space_api_route_generation, space_api_route_node_id, space_api_route_execution_generation, space_api_route_pod_uid, restore_origin, restore_phase, restore_storage_uri, space_api_route_substrate_kind, space_api_route_activation_attempt_id, spaced_endpoint_proof_json, disk_io_max_operations_per_sec, disk_io_max_bandwidth_mib_per_sec, node_execution_id, guest_image_contract_json
          FROM sandboxes WHERE id = ?1";
 
@@ -1222,7 +1428,7 @@ db_private_outside_tests! {
         let mut matches = Vec::new();
         while let Some(row) = rows.next()? {
             let id = row.get::<_, String>(0)?;
-            if pplx_space_common_core::ids::sandbox_id_matches(&id, prefix) {
+            if pplx_space_sandbox_model::ids::sandbox_id_matches(&id, prefix) {
                 matches.push(id);
                 if matches.len() == 2 {
                     break;
@@ -1234,7 +1440,7 @@ db_private_outside_tests! {
 }
 
 const LIST_SANDBOXES_SQL: &str =
-    "SELECT id, uuid8, state, template, template_hash, user, runtime, uid, slot, guest_cid, pid,
+    "SELECT id, uuid8, state, cleanup_state, template, template_hash, user, runtime, uid, slot, guest_cid, pid,
          spaced_host_pid, netgtw_pid, vsock_uds_path, api_socket_path, created_at, updated_at, snapshots_enabled, rootfs_size_mb, pool_template, guest_uptime_secs, process_env_json, auto_lifecycle_json, auto_lifecycle_state_json, next_auto_event_at, failure_reason, cleanup_completion, cleanup_keep_filesystem, network_policy_override_json, network_tx_bytes, network_rx_bytes, network_policy_generation, applied_network_policy_generation, applied_network_policy_source, network_policy_authority, auto_lifecycle_authority, current_local_artifact_id, current_local_artifact_kind, current_local_artifact_origin, execution_metadata_json, volume_encryption, space_api_route_generation, space_api_route_node_id, space_api_route_execution_generation, space_api_route_pod_uid, restore_origin, restore_phase, restore_storage_uri, space_api_route_substrate_kind, space_api_route_activation_attempt_id, spaced_endpoint_proof_json, disk_io_max_operations_per_sec, disk_io_max_bandwidth_mib_per_sec, node_execution_id, guest_image_contract_json
          FROM sandboxes ORDER BY created_at";
 
@@ -1324,7 +1530,7 @@ db_private_outside_tests! {
             return Ok(Vec::new());
         };
         let mut statement = conn.prepare(sql!(
-            "SELECT rowid, id, state, current_local_artifact_id FROM sandboxes
+            "SELECT rowid, id, state, current_local_artifact_id, cleanup_state FROM sandboxes
          WHERE rowid >= ?1 AND rowid <= ?2 ORDER BY rowid LIMIT 128"
         ))?;
         let mut rows = statement.query([scan.next, through])?;
@@ -1341,9 +1547,15 @@ db_private_outside_tests! {
                 // The upper witness is greater, so this cannot overflow.
                 scan.next = rowid + 1;
             }
-            let (id, state) = match (row.get::<_, String>(1), row.get::<_, String>(2)) {
-                (Ok(id), Ok(state)) => (id, state),
-                (Err(error), _) | (_, Err(error)) => {
+            let (id, state) = match (
+                row.get::<_, String>(1),
+                row.get::<_, String>(2),
+                row.get::<_, Option<String>>(4),
+            ) {
+                (Ok(id), Ok(state), Ok(cleanup)) => {
+                    (id, SandboxStatus::from_columns(&state, cleanup.as_deref()))
+                }
+                (Err(error), _, _) | (_, Err(error), _) | (_, _, Err(error)) => {
                     tracing::warn!(
                         rowid,
                         error = %describe_raw_error(&error),
@@ -1352,10 +1564,10 @@ db_private_outside_tests! {
                     continue;
                 }
             };
-            let eligible = match state.parse::<SandboxState>() {
-                Ok(SandboxState::Started) => scan.runtime_exits,
-                Ok(SandboxState::Paused | SandboxState::Resuming | SandboxState::Checkpointing) => !scan.runtime_exits,
-                Ok(SandboxState::Suspending) => {
+            let eligible = match state.and_then(SandboxStatus::unowned) {
+                Some(SandboxState::Started) => scan.runtime_exits,
+                Some(SandboxState::Paused | SandboxState::Resuming | SandboxState::Checkpointing) => !scan.runtime_exits,
+                Some(SandboxState::Suspending) => {
                     !scan.runtime_exits && matches!(row.get_ref(3)?, rusqlite::types::ValueRef::Null)
                 }
                 _ => false,
@@ -1397,12 +1609,12 @@ db_private_outside_tests! {
         uid: u32,
     ) -> Result<Vec<SandboxRow>> {
         let mut stmt = conn.prepare(
-            "SELECT id, uuid8, state, template, template_hash, user, runtime, uid, slot, guest_cid, pid,
+            "SELECT id, uuid8, state, cleanup_state, template, template_hash, user, runtime, uid, slot, guest_cid, pid,
          spaced_host_pid, netgtw_pid, vsock_uds_path, api_socket_path, created_at, updated_at, snapshots_enabled, rootfs_size_mb, pool_template, guest_uptime_secs, process_env_json, auto_lifecycle_json, auto_lifecycle_state_json, next_auto_event_at, failure_reason, cleanup_completion, cleanup_keep_filesystem, network_policy_override_json, network_tx_bytes, network_rx_bytes, network_policy_generation, applied_network_policy_generation, applied_network_policy_source, network_policy_authority, auto_lifecycle_authority, current_local_artifact_id, current_local_artifact_kind, current_local_artifact_origin, execution_metadata_json, volume_encryption, space_api_route_generation, space_api_route_node_id, space_api_route_execution_generation, space_api_route_pod_uid, restore_origin, restore_phase, restore_storage_uri, space_api_route_substrate_kind, space_api_route_activation_attempt_id, spaced_endpoint_proof_json, disk_io_max_operations_per_sec, disk_io_max_bandwidth_mib_per_sec, node_execution_id, guest_image_contract_json
          FROM sandboxes
          WHERE netgtw_pid = ?1 AND uid = ?2
-           AND state IN ('starting', 'started', 'stopping', 'pausing', 'paused',
-                         'resuming', 'checkpointing', 'suspending', 'restoring')
+           AND unowned_state IN ('starting', 'started', 'stopping', 'pausing', 'paused',
+                                 'resuming', 'checkpointing', 'suspending', 'restoring')
          LIMIT 2",
         )?;
         let rows = stmt.query_map(params![netgtw_pid, uid], row_to_sandbox)?;
@@ -1523,8 +1735,8 @@ pub fn delete_sandbox_if_inventory_witness_matches(
     // eviction, on-node Delete, or quarantine recovery) may release it;
     // eviction also refuses non-platform owners such as orphan rows.
     if matches!(
-        current.state,
-        SandboxState::Stopping | SandboxState::Deleting | SandboxState::Quarantined
+        current.state.unowned(),
+        Some(SandboxState::Stopping | SandboxState::Deleting | SandboxState::Quarantined)
     ) {
         return Ok(InventoryStaleRowMutation::Deferred(
             InventoryOwnershipReason::LifecycleOwned,

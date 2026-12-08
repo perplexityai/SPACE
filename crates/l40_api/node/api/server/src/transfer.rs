@@ -1,7 +1,7 @@
 use std::time::Duration;
 
-use pplx_space_common_svc::bootstrap::wrap_grpc_client_channel;
-use pplx_space_common_svc::template_lookup::TemplateLookupScope;
+use pplx_space_common_grpc::trace_grpc_client_transport as wrap_grpc_client_channel;
+use pplx_space_template_mgr_client::lookup_scope::TemplateLookupScope;
 use tokio_stream::StreamExt;
 use tonic::Status;
 use tonic::codegen::InterceptedService;
@@ -116,7 +116,7 @@ async fn connect_remote(
             // SPACE_INTERNAL_TOKEN). Read it only after registered-source admission;
             // the transfer stream authenticates its headers once when opened.
             let token = crate::auth::required_space_bearer_token(
-                pplx_space_common_svc::bearer_token::SpaceBearerToken::NodeApi,
+                pplx_space_bearer_token::SpaceBearerToken::NodeApi,
             )?;
             let endpoint = pplx_space_common_grpc::internal_transport::client_connect_endpoint(
                 pplx_space_common_grpc::internal_transport::Service::NodeApi,
@@ -164,13 +164,16 @@ async fn probe_cached_template(
     let mut request =
         tonic::Request::new(pplx_space_template_mgr_client::proto::GetTemplateRequest {
             caller_org_id: None,
+            cached_only: false,
             template: Some(pplx_space_template_mgr_client::proto::TemplateRef {
                 name: pull.template_id.clone(),
                 content_hash: Some(hash.to_owned()),
                 tag: None,
+                environment: None,
             }),
             vcpu: pull.snapshot_vcpu,
             memory_mib: pull.snapshot_memory_mib,
+            environment_required: false,
         });
     scope.attach(&mut request);
     let Ok(response) = pplx_space_common_grpc::fwd_retry!(
@@ -272,6 +275,7 @@ pub async fn pull_template(
             name: template_id.clone(),
             content_hash: req.content_hash.clone(),
             tag: req.tag.clone(),
+            environment: None,
         }),
         include_snapshot: false,
         snapshot_vcpu: None,
@@ -381,6 +385,7 @@ pub async fn pull_template(
                         name: template_id.clone(),
                         content_hash: Some(export_content_hash.to_string()),
                         tag: None,
+                        environment: None,
                     }),
                     metadata_json: export_header.metadata_json,
                     include_snapshot: false,

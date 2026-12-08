@@ -1,7 +1,8 @@
 use super::*;
 use crate::service::activation_support::internal_request;
-use pplx_space_common_core::types::{
-    ExecutionGeneration, NodeManagedBy, RouteGeneration, SandboxId, SandboxRuntimeLabel,
+use pplx_space_node_model::NodeManagedBy;
+use pplx_space_sandbox_model::{
+    ExecutionGeneration, RouteGeneration, SandboxId, SandboxRuntimeLabel,
 };
 use tokio::sync::oneshot;
 
@@ -18,14 +19,17 @@ fn live_sandbox_state_includes_network_namespace() {
 
 #[test]
 fn cached_runtime_state_only_refines_resident_lifecycle() {
-    for state in SandboxState::all() {
+    for state in SandboxStatus::sweep() {
         for pid_alive in [false, true] {
-            let expected =
-                if pid_alive && matches!(state, SandboxState::Started | SandboxState::Paused) {
-                    SandboxState::Paused
-                } else {
-                    state
-                };
+            let expected = if pid_alive
+                && matches!(
+                    state.unowned(),
+                    Some(SandboxState::Started | SandboxState::Paused)
+                ) {
+                SandboxState::Paused.into()
+            } else {
+                state
+            };
             assert_eq!(
                 sandbox_status_from_runtime_observation(state, pid_alive, Some(VmState::Paused),),
                 expected,
@@ -101,11 +105,13 @@ fn partial_direct_provenance_publishes_a_conservative_common_floor() {
 #[tokio::test]
 async fn full_snapshot_capture_serializes_resume_on_wake_lock() {
     let coordinator = AutoLifecycleCoordinator::default();
+    let gate = crate::service::write_gate::NodeWriteGate::unsealed_for_test(coordinator.clone());
     let sandbox_id = "sandbox-full-snapshot-race";
-    let (_wake_guard, _artifact_guard) = coordinator
-        .artifact_publication_locks(
+    let (_wake_guard, _artifact_guard) = gate
+        .lock_publication_for_read(
             sandbox_id,
-            pplx_space_common_core::types::ArtifactKind::Full,
+            pplx_space_snapshot_model::ArtifactKind::Full,
+            crate::service::write_gate::Reader::Test,
         )
         .await;
 
@@ -134,21 +140,19 @@ async fn full_snapshot_capture_serializes_resume_on_wake_lock() {
 #[tokio::test]
 async fn candidate_snapshot_admission_uses_durable_execution_before_checkpointing() {
     use crate::service::tests::service_tests::insert_test_sandbox;
-    use pplx_space_common_core::types::{
-        Arch, Digest, EnvironmentReference, ExecutionMetadata, RuntimeIdentity, RuntimeKind,
-        SandboxOwnerKind,
+    use pplx_space_accounts::SandboxOwnerKind;
+    use pplx_space_content_digest::Digest;
+    use pplx_space_cpu_arch::Arch;
+    use pplx_space_execution_spec::{
+        EnvironmentReference, ExecutionMetadata, RuntimeIdentity, RuntimeKind,
     };
     let conn = crate::db::test_conn();
     let id = SandboxId::new().to_string();
     insert_test_sandbox(&conn, &id, SandboxState::Paused);
-    conn.execute(
-        "UPDATE sandboxes SET user = ?1 WHERE id = ?2",
-        crate::db::fixture::params![
-            SandboxOwnerKind::TemplateManager
-                .reserved_owner_label()
-                .unwrap(),
-            id
-        ],
+    crate::db::update_user(
+        &conn,
+        &id,
+        SandboxOwnerKind::TemplateManager.reserved_owner().unwrap(),
     )
     .unwrap();
     let execution = ExecutionMetadata::new(
@@ -175,17 +179,65 @@ async fn candidate_snapshot_admission_uses_durable_execution_before_checkpointin
             sandbox_id: id.clone(),
             vcpu: 1,
             memory_mib: 128,
+            cache_partition: None,
         }))
         .await
         .unwrap_err();
     assert_eq!(error.code(), tonic::Code::FailedPrecondition);
     assert_eq!(
         service.lookup_sandbox(&id).unwrap().state,
-        SandboxState::Paused
+        SandboxStatus::from(SandboxState::Paused)
     );
 }
 
-fn sandbox_state(conn: &crate::db::Connection, id: &str) -> SandboxState {
+/// A refused cache partition fails before the sandbox enters checkpointing,
+/// so no memory capture runs for a snapshot that can't be published.
+#[tokio::test]
+async fn template_snapshot_refuses_its_partition_before_checkpointing() {
+    use crate::service::tests::service_tests::insert_test_sandbox;
+    use pplx_space_accounts::SandboxOwnerKind;
+    use pplx_space_cpu_arch::Arch;
+    use pplx_space_execution_spec::{ExecutionMetadata, RuntimeIdentity, RuntimeKind};
+    let conn = crate::db::test_conn();
+    let id = SandboxId::new().to_string();
+    insert_test_sandbox(&conn, &id, SandboxState::Paused);
+    crate::db::update_user(
+        &conn,
+        &id,
+        SandboxOwnerKind::TemplateManager.reserved_owner().unwrap(),
+    )
+    .unwrap();
+    let execution = ExecutionMetadata::new(
+        RuntimeIdentity {
+            kind: RuntimeKind::Firecracker,
+            version: "1.17.0".parse().unwrap(),
+        },
+        ExecutionMetadata::initial_firecracker(Arch::X86_64, vec![]).guest(),
+        None,
+        vec![],
+    )
+    .unwrap();
+    crate::db::upsert_sandbox_execution_metadata(&conn, &id, &execution).unwrap();
+    // A regression must stop before filesystem staging or dialing a host service.
+    conn.execute_batch("CREATE TEMP TRIGGER refuse_checkpoint BEFORE UPDATE OF state ON sandboxes WHEN NEW.state = 'checkpointing' BEGIN SELECT RAISE(ABORT, 'test checkpoint fence'); END;").unwrap();
+    let service = SandboxManagerService::for_test(conn);
+    let error = service
+        .create_template_base_snapshot(internal_request(CreateTemplateBaseSnapshotRequest {
+            sandbox_id: id.clone(),
+            vcpu: 1,
+            memory_mib: 128,
+            cache_partition: Some("not-a-partition".into()),
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::InvalidArgument, "{error:?}");
+    assert_eq!(
+        service.lookup_sandbox(&id).unwrap().state,
+        SandboxStatus::from(SandboxState::Paused)
+    );
+}
+
+fn sandbox_state(conn: &crate::db::Connection, id: &str) -> SandboxStatus {
     crate::db::get_sandbox(conn, id).unwrap().unwrap().state
 }
 
@@ -213,9 +265,15 @@ fn template_base_snapshot_writes_leave_a_stop_that_completed_during_capture_stop
             SandboxState::Paused,
         );
         begin_template_base_snapshot_state(&conn, &id).unwrap();
-        assert_eq!(sandbox_state(&conn, &id), SandboxState::Checkpointing);
+        assert_eq!(
+            sandbox_state(&conn, &id),
+            SandboxStatus::from(SandboxState::Checkpointing)
+        );
         crate::db::test_fixtures::state_write_fixtures::stop(&conn, &id);
-        assert_eq!(sandbox_state(&conn, &id), SandboxState::Stopped);
+        assert_eq!(
+            sandbox_state(&conn, &id),
+            SandboxStatus::from(SandboxState::Stopped)
+        );
         let before = crate::db::test_fixtures::database_rows(&conn);
         let db = crate::db::SharedConnection::new(conn);
 
@@ -246,36 +304,35 @@ fn template_base_snapshot_writes_leave_a_stop_that_completed_during_capture_stop
 /// is visible in every column it touches.
 #[test]
 fn template_base_snapshot_writes_return_only_a_checkpointing_row_to_paused() {
-    for state in SandboxState::all() {
-        let expected_error = match state {
-            SandboxState::Checkpointing => None,
+    for state in SandboxStatus::all() {
+        let expected_error = match state.unowned() {
+            Some(SandboxState::Checkpointing) => None,
             // The generic guards: a stopping or cleanup row is never revived,
             // and a deleting row owns its `delete_row` cleanup.
-            SandboxState::Stopping
-            | SandboxState::Deleting
-            | SandboxState::CleanupRequired
-            | SandboxState::CleanupFailed => Some(
+            Some(SandboxState::Stopping | SandboxState::Deleting) | None => Some(
                 "complete template checkpoint: sandbox state write was not applied: \
                  superseded_by_cleanup_episode"
                     .to_string(),
             ),
-            SandboxState::Quarantined => Some(
+            Some(SandboxState::Quarantined) => Some(
                 "complete template checkpoint: sandbox state write was not applied: \
                  blocked_by_quarantine"
                     .to_string(),
             ),
-            SandboxState::Creating
-            | SandboxState::Created
-            | SandboxState::Starting
-            | SandboxState::Started
-            | SandboxState::Stopped
-            | SandboxState::Pausing
-            | SandboxState::Paused
-            | SandboxState::Resuming
-            | SandboxState::Suspending
-            | SandboxState::Suspended
-            | SandboxState::Restoring
-            | SandboxState::Failed => Some(format!(
+            Some(
+                SandboxState::Creating
+                | SandboxState::Created
+                | SandboxState::Starting
+                | SandboxState::Started
+                | SandboxState::Stopped
+                | SandboxState::Pausing
+                | SandboxState::Paused
+                | SandboxState::Resuming
+                | SandboxState::Suspending
+                | SandboxState::Suspended
+                | SandboxState::Restoring
+                | SandboxState::Failed,
+            ) => Some(format!(
                 "complete template checkpoint: sandbox state write was superseded: sandbox is {state}"
             )),
         };
@@ -284,6 +341,10 @@ fn template_base_snapshot_writes_return_only_a_checkpointing_row_to_paused() {
             let id = SandboxId::new().to_string();
             crate::service::tests::service_tests::insert_test_sandbox_with_runtime(
                 &conn, &id, state,
+            );
+            assert_eq!(
+                crate::db::get_sandbox(&conn, &id).unwrap().unwrap().state,
+                state
             );
             crate::db::test_fixtures::state_write_fixtures::decorate(
                 &conn,
@@ -304,7 +365,10 @@ fn template_base_snapshot_writes_return_only_a_checkpointing_row_to_paused() {
             match &expected_error {
                 None => {
                     result.unwrap();
-                    assert_eq!(sandbox_state(&conn, &id), SandboxState::Paused);
+                    assert_eq!(
+                        sandbox_state(&conn, &id),
+                        SandboxStatus::from(SandboxState::Paused)
+                    );
                     assert_eq!(
                         sandbox_inventory_dirty(&conn, &id),
                         !completion,
@@ -333,42 +397,45 @@ fn template_base_snapshot_writes_return_only_a_checkpointing_row_to_paused() {
 /// Every other row keeps every table unchanged and reports why.
 #[test]
 fn template_base_snapshot_admission_writes_only_over_a_paused_row() {
-    for state in SandboxState::all() {
-        let expected_error = match state {
-            SandboxState::Paused => None,
+    for state in SandboxStatus::all() {
+        let expected_error = match state.unowned() {
+            Some(SandboxState::Paused) => None,
             // The generic guards: a stopping or cleanup row is never revived,
             // and a deleting row owns its `delete_row` cleanup.
-            SandboxState::Stopping
-            | SandboxState::Deleting
-            | SandboxState::CleanupRequired
-            | SandboxState::CleanupFailed => Some(
+            Some(SandboxState::Stopping | SandboxState::Deleting) | None => Some(
                 "begin template checkpoint: sandbox state write was not applied: \
                  superseded_by_cleanup_episode"
                     .to_string(),
             ),
-            SandboxState::Quarantined => Some(
+            Some(SandboxState::Quarantined) => Some(
                 "begin template checkpoint: sandbox state write was not applied: \
                  blocked_by_quarantine"
                     .to_string(),
             ),
-            SandboxState::Creating
-            | SandboxState::Created
-            | SandboxState::Starting
-            | SandboxState::Started
-            | SandboxState::Stopped
-            | SandboxState::Pausing
-            | SandboxState::Resuming
-            | SandboxState::Checkpointing
-            | SandboxState::Suspending
-            | SandboxState::Suspended
-            | SandboxState::Restoring
-            | SandboxState::Failed => Some(format!(
+            Some(
+                SandboxState::Creating
+                | SandboxState::Created
+                | SandboxState::Starting
+                | SandboxState::Started
+                | SandboxState::Stopped
+                | SandboxState::Pausing
+                | SandboxState::Resuming
+                | SandboxState::Checkpointing
+                | SandboxState::Suspending
+                | SandboxState::Suspended
+                | SandboxState::Restoring
+                | SandboxState::Failed,
+            ) => Some(format!(
                 "begin template checkpoint: sandbox state write was superseded: sandbox is {state}"
             )),
         };
         let conn = crate::db::test_conn();
         let id = SandboxId::new().to_string();
         crate::service::tests::service_tests::insert_test_sandbox_with_runtime(&conn, &id, state);
+        assert_eq!(
+            crate::db::get_sandbox(&conn, &id).unwrap().unwrap().state,
+            state
+        );
         let before = crate::db::test_fixtures::database_rows(&conn);
 
         let result = begin_template_base_snapshot_state(&conn, &id);
@@ -376,7 +443,10 @@ fn template_base_snapshot_admission_writes_only_over_a_paused_row() {
         match expected_error {
             None => {
                 result.unwrap();
-                assert_eq!(sandbox_state(&conn, &id), SandboxState::Checkpointing);
+                assert_eq!(
+                    sandbox_state(&conn, &id),
+                    SandboxStatus::from(SandboxState::Checkpointing)
+                );
             }
             Some(message) => {
                 let error = result.expect_err("a refused admission must fail");
@@ -389,5 +459,17 @@ fn template_base_snapshot_admission_writes_only_over_a_paused_row() {
                 );
             }
         }
+    }
+}
+
+#[test]
+fn cleanup_owner_names_the_cleanup_and_nothing_else() {
+    for status in SandboxStatus::all() {
+        let expected = match status.cleanup() {
+            None => crate::proto::SandboxCleanupState::Unspecified,
+            Some(CleanupState::Required) => crate::proto::SandboxCleanupState::Required,
+            Some(CleanupState::Failed) => crate::proto::SandboxCleanupState::Failed,
+        };
+        assert_eq!(cleanup_owner(status), expected, "{status}");
     }
 }

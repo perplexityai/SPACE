@@ -9,7 +9,7 @@ use std::{
     path::Path,
 };
 
-use pplx_space_common_core::types::Digest;
+use pplx_space_content_digest::Digest;
 
 use crate::{
     artifact_store::{VerifyError, verify_execution_directory},
@@ -33,7 +33,7 @@ pub enum Authentication {
 pub enum AuthenticationError {
     #[error(transparent)]
     Directory(#[from] VerifyError),
-    #[error(transparent)]
+    #[error("execution artifact: {0}")]
     Verity(#[from] VerityError),
     #[error(
         "execution source must be a regular, root-owned file without group or other write access"
@@ -54,7 +54,7 @@ impl AuthenticationError {
         match self {
             Self::Directory(error) => error.is_transient(),
             Self::Verity(VerityError::Io { source, .. }) | Self::Io { source, .. } => {
-                pplx_space_common_core::host::path_errors::host_path_io_error_is_transient(source)
+                pplx_space_host_linux::path_errors::host_path_io_error_is_transient(source)
             }
             _ => false,
         }

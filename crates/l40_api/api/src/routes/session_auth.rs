@@ -6,17 +6,18 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{delete, get, post},
 };
-use pplx_space_common_core::{sql, types::SubstrateKind};
+use pplx_space_accounts_store::{NewSession, clusters, organizations, sessions, users};
+use pplx_space_node_model::SubstrateKind;
+use pplx_space_postgres_pool::{Db, DbError};
 use serde::Serialize;
-use sqlx::PgPool;
 use uuid::Uuid;
 
 use super::AppState;
 use crate::{
-    auth::{generate_session_token, hash_token, verify_password},
-    external_console::ConsoleAuthConfig,
+    auth::{generate_session_token, hash_token},
+    external_console::{ConsoleAuthConfig, is_console_request},
     middleware::auth::{AuthOrg, AuthUser, bearer_token, require_auth},
-    models::{Cluster, LoginRequest, LoginResponse, Organization, User},
+    models::{Cluster, ConsoleSignIn, LoginRequest, LoginResponse, Organization, User},
 };
 
 const SESSION_TTL_SECONDS: i64 = 60 * 60 * 24 * 7;
@@ -50,14 +51,23 @@ enum AuthRouteError {
     InvalidCredentials,
     #[error("Missing or invalid Authorization header")]
     MissingBearerToken,
-    /// External console mode: identity comes from the console's sign-in
-    /// provider, so this process issues no password sessions.
+    /// External console mode, for a console request or an account not
+    /// listed for password sessions: identity comes from the console's
+    /// sign-in provider, so this process issues it no password session.
     #[error("Password sign-in is disabled; sign in through the console's identity provider")]
     PasswordLoginDisabled,
     #[error("Internal server error")]
-    Internal(#[source] sqlx::Error),
+    Internal(#[source] DbError),
+    /// The signed-in user's organization row is missing at login.
+    #[error("Internal server error")]
+    MissingOrganization(#[source] MissingRow),
+    /// The `clusters` row is missing.
+    #[error("Internal server error")]
+    MissingCluster(#[source] MissingRow),
     #[error("Internal server error")]
     Password(#[from] bcrypt::BcryptError),
+    #[error("Internal server error")]
+    Verifier(#[from] crate::auth::VerifierUnavailable),
     /// A statement lost a race for a lock. The login path reads `users` and
     /// inserts a `sessions` row, and the session delete takes a row lock, so
     /// any of them can abort with `55P03` under the role-level bound; the
@@ -71,11 +81,18 @@ enum AuthRouteError {
     Contended,
 }
 
+/// A row these routes read unconditionally is missing: the organization of
+/// the user signing in, or the `clusters` row. It displays as the driver's
+/// missing-row error.
+#[derive(Debug, thiserror::Error)]
+#[error("no rows returned by a query that expected to return at least one row")]
+struct MissingRow;
+
 /// Classify rather than derive `#[from]`: the derive would send every SQLSTATE
 /// to `Internal`, and a lost lock race is not an internal failure.
-impl From<sqlx::Error> for AuthRouteError {
-    fn from(error: sqlx::Error) -> Self {
-        if pplx_space_common_svc::sql::contention::is_lock_contention(&error) {
+impl From<DbError> for AuthRouteError {
+    fn from(error: DbError) -> Self {
+        if error.is_lock_contention() {
             tracing::warn!(%error, "session auth statement lost a lock race; retryable");
             return Self::Contended;
         }
@@ -88,7 +105,11 @@ impl AuthRouteError {
         match self {
             Self::InvalidCredentials | Self::MissingBearerToken => StatusCode::UNAUTHORIZED,
             Self::PasswordLoginDisabled => StatusCode::FORBIDDEN,
-            Self::Internal(_) | Self::Password(_) => StatusCode::INTERNAL_SERVER_ERROR,
+            Self::Internal(_)
+            | Self::MissingOrganization(_)
+            | Self::MissingCluster(_)
+            | Self::Password(_)
+            | Self::Verifier(_) => StatusCode::INTERNAL_SERVER_ERROR,
             Self::Contended => StatusCode::SERVICE_UNAVAILABLE,
         }
     }
@@ -148,14 +169,32 @@ async fn auth_config(State(state): State<AppState>) -> Response {
 
 async fn create_session(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(request): Json<LoginRequest>,
 ) -> Result<Json<LoginResponse>, AuthRouteError> {
-    if state.external_console.is_some() {
+    if state.external_console.is_none() {
+        return Ok(Json(
+            create_session_for_password(&state.pool, request).await?,
+        ));
+    }
+    // A console request in external mode authenticates with its assertion
+    // alone, so it never obtains a password session. Any other login must
+    // name a listed account; that is decided before the database is read, so
+    // an unlisted email is refused the same way and in the same time whether
+    // or not the account exists.
+    if is_console_request(&headers) || !state.password_session_allowed(&request.email) {
+        crate::metrics::auth::external_console_password_session("login_refused");
         return Err(AuthRouteError::PasswordLoginDisabled);
     }
-    Ok(Json(
-        create_session_for_password(&state.pool, request).await?,
-    ))
+    let result = create_session_for_password(&state.pool, request).await;
+    match &result {
+        Ok(_) => crate::metrics::auth::external_console_password_session("login_accepted"),
+        Err(AuthRouteError::InvalidCredentials) => {
+            crate::metrics::auth::external_console_password_session("login_invalid");
+        }
+        Err(_) => {}
+    }
+    Ok(Json(result?))
 }
 
 async fn me(
@@ -178,11 +217,16 @@ async fn delete_current_session(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<StatusCode, AuthRouteError> {
-    // External console mode has no SPACE session to revoke: the console ends
-    // the provider session through its logout URL. A bearer token sent
-    // anyway is left alone, because this request did not authenticate with
-    // it.
-    if state.external_console.is_some() {
+    // A console request in external mode has no SPACE session to revoke: the
+    // console ends the provider session through its logout URL. A bearer
+    // token sent anyway is left alone, because this request did not
+    // authenticate with it. With accounts listed for password sessions, a
+    // request without the console header authenticated with a listed
+    // account's bearer session in `require_auth`, so that session is the one
+    // to revoke.
+    if state.external_console.is_some()
+        && (is_console_request(&headers) || !state.password_sessions_possible())
+    {
         return Ok(StatusCode::NO_CONTENT);
     }
     let token = bearer_token(&headers).ok_or(AuthRouteError::MissingBearerToken)?;
@@ -191,63 +235,60 @@ async fn delete_current_session(
 }
 
 async fn create_session_for_password(
-    pool: &PgPool,
+    db: &Db,
     request: LoginRequest,
 ) -> Result<LoginResponse, AuthRouteError> {
-    let mut tx = pool.begin().await?;
+    // Taken before the transaction, so a login waiting for a slot holds no
+    // connection or lock; released when the password check ends.
+    let slot = crate::auth::password_verification_slot().await?;
+    let mut tx = db.begin().await?;
     // Hold the password read through session insertion so resets revoke every
     // session authenticated with the old password.
-    let Some(user) =
-        sqlx::query_as::<_, User>(sql!("SELECT * FROM users WHERE email = $1 FOR SHARE"))
-            .bind(&request.email)
-            .fetch_optional(&mut *tx)
-            .await?
-    else {
+    let Some(user) = users::share_lock_user_by_email(&mut tx, &request.email).await? else {
         return Err(AuthRouteError::InvalidCredentials);
     };
 
     if !user.password_login_configured()
-        || !verify_password(&request.password, &user.password_hash)?
+        || !crate::auth::verify_password_blocking(
+            request.password,
+            user.password_hash.clone(),
+            slot,
+        )
+        .await??
     {
         return Err(AuthRouteError::InvalidCredentials);
     }
 
-    let org = sqlx::query_as::<_, Organization>(sql!("SELECT * FROM organizations WHERE id = $1"))
-        .bind(user.org_id)
-        .fetch_one(&mut *tx)
-        .await?;
+    let org = organizations::get_organization(&mut tx, user.org_id)
+        .await?
+        .ok_or(AuthRouteError::MissingOrganization(MissingRow))?;
 
     let (token, token_hash) = generate_session_token();
-    sqlx::query(sql!(
-        "INSERT INTO sessions (id, user_id, token_hash, expires_at)
-         VALUES ($1, $2, $3, NOW() + ($4::bigint * INTERVAL '1 second'))"
-    ))
-    .bind(Uuid::now_v7())
-    .bind(user.id)
-    .bind(&token_hash)
-    .bind(SESSION_TTL_SECONDS)
-    .execute(&mut *tx)
+    sessions::create_session(
+        &mut tx,
+        NewSession {
+            id: Uuid::now_v7(),
+            user_id: user.id,
+            token_hash: &token_hash,
+            ttl_seconds: SESSION_TTL_SECONDS,
+        },
+    )
     .await?;
     tx.commit().await?;
 
     Ok(LoginResponse { token, user, org })
 }
 
-async fn delete_session(pool: &PgPool, raw_token: &str) -> Result<(), AuthRouteError> {
+async fn delete_session(db: &Db, raw_token: &str) -> Result<(), AuthRouteError> {
     let token_hash = hash_token(raw_token);
-    sqlx::query(sql!("DELETE FROM sessions WHERE token_hash = $1"))
-        .bind(token_hash)
-        .execute(pool)
-        .await?;
+    sessions::delete_session_by_token_hash(db, &token_hash).await?;
     Ok(())
 }
 
-async fn fetch_cluster(pool: &PgPool) -> Result<Cluster, AuthRouteError> {
-    Ok(
-        sqlx::query_as::<_, Cluster>(sql!("SELECT * FROM clusters WHERE singleton"))
-            .fetch_one(pool)
-            .await?,
-    )
+async fn fetch_cluster(db: &Db) -> Result<Cluster, AuthRouteError> {
+    clusters::get_cluster(db)
+        .await?
+        .ok_or(AuthRouteError::MissingCluster(MissingRow))
 }
 
 #[cfg(test)]

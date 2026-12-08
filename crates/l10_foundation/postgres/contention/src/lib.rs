@@ -18,8 +18,8 @@
 //! or not at all.
 //!
 //! It is its own crate because it depends only on SQLx's error types, so a
-//! crate that classifies these errors does not need `pplx-space-common-svc`,
-//! which re-exports it as `sql::contention`. It is a classification helper,
+//! crate that classifies these errors does not need `pplx-space-postgres-pool`,
+//! whose `contention` module delegates to it. It is a classification helper,
 //! not a storage layer: it owns no table and runs no statement, so the store
 //! boundary rules do not apply to it.
 
@@ -32,6 +32,18 @@
 /// `SELECT`/`UPDATE` statements that merely collided with DDL on the table.
 pub fn is_lock_not_available(error: &sqlx::Error) -> bool {
     sqlstate(error).is_some_and(|code| code == "55P03")
+}
+
+/// True when `error` is `40001` (`serialization_failure`): a `REPEATABLE READ`
+/// or `SERIALIZABLE` transaction conflicted with a concurrent one.
+pub fn is_serialization_failure(error: &sqlx::Error) -> bool {
+    sqlstate(error).is_some_and(|code| code == "40001")
+}
+
+/// True when `error` is `40P01` (`deadlock_detected`): Postgres aborted this
+/// transaction to break a lock cycle.
+pub fn is_deadlock_detected(error: &sqlx::Error) -> bool {
+    sqlstate(error).is_some_and(|code| code == "40P01")
 }
 
 /// True when `error` is a contention abort: `40001` (`serialization_failure`),

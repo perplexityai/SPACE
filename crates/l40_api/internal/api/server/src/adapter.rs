@@ -1,13 +1,13 @@
-use pplx_space_common_core::types::OrgId;
-use pplx_space_common_svc::template_lookup::TemplateLookupScope;
+use pplx_space_accounts::OrgId;
+use pplx_space_cluster_trigger_queue::ref_claims;
+use pplx_space_template_mgr_client::lookup_scope::TemplateLookupScope;
 
 use super::metadata::*;
+use super::release_registration::*;
 use super::status::*;
 use super::*;
-use pplx_space_common_core::sql;
-use pplx_space_common_core::types::{
-    BaseSnapshotShape, TemplateDesiredState as DomainTemplateDesiredState,
-};
+use pplx_space_snapshot_model::BaseSnapshotShape;
+use pplx_space_template_model::TemplateDesiredState as DomainTemplateDesiredState;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum TemplateOrg {
     System,
@@ -48,10 +48,9 @@ fn project_sandbox_network_policy_states(
         // Using the template generation on the inherited path wedged a clear
         // (see `sandbox_effective_policy_generation`).
         let generation = super::metadata::sandbox_effective_policy_generation(&row);
-        let own_policy = row.network_policy_json.map(|policy| policy.0);
+        let own_policy = row.network_policy_json;
         let template_policy = row
             .template_network_policy_json
-            .map(|policy| policy.0)
             .unwrap_or_else(NetworkPolicyV1::deny_all);
         let inherited = own_policy.is_none();
         let effective_policy = own_policy.unwrap_or(template_policy);
@@ -89,10 +88,10 @@ impl ClusterApiService {
         request: &Request<T>,
     ) -> Result<super::template_releases_store::TemplateReadScope, Status> {
         use super::template_releases_store::TemplateReadScope;
-        use pplx_space_common_svc::auth::{
+        use crate::metrics::auth::{TemplateNodeBinding, template_node_binding};
+        use pplx_space_rpc_auth::{
             AuthenticatedNodeIdentity, NodeApiAuthenticatedCaller, TemplateReleaseReadAuthority,
         };
-        use pplx_space_metrics::auth::{TemplateNodeBinding, template_node_binding};
 
         let Some(caller) = request.extensions().get::<NodeApiAuthenticatedCaller>() else {
             return Ok(TemplateReadScope::Unscoped);
@@ -144,174 +143,23 @@ impl ClusterApiService {
             .await
             .map_err(|err| Status::internal(format!("resolve caller nodes: {err}")))
     }
-}
 
-#[tonic::async_trait]
-impl ClusterApi for ClusterApiService {
-    async fn create_system_template_publication_grant(
-        &self,
-        request: Request<CreateSystemTemplatePublicationGrantRequest>,
-    ) -> Result<Response<CreateSystemTemplatePublicationGrantResponse>, Status> {
-        pplx_space_common_svc::auth::build::authorize_system_publication_grant(&request)?;
-        let template = template_publication::parse_template_name(&request.get_ref().template_name)?;
-        let mut tx = self.pool.begin().await.map_err(|error| {
-            Status::internal(format!("begin system publication grant: {error}"))
-        })?;
-        let grant = template_system_publication_grants::issue(&mut tx, &template)
-            .await
-            .map_err(|error| {
-                Status::internal(format!("issue system publication grant: {error}"))
-            })?;
-        tx.commit().await.map_err(|error| {
-            Status::internal(format!("commit system publication grant: {error}"))
-        })?;
-        Ok(Response::new(
-            CreateSystemTemplatePublicationGrantResponse {
-                grant_id: grant.to_string(),
-            },
-        ))
-    }
-
-    async fn list_nodes(
-        &self,
-        request: Request<ListNodesRequest>,
-    ) -> Result<Response<ListNodesResponse>, Status> {
-        let request = request.into_inner();
-        let role = request.role.map(db_role_from_proto).transpose()?;
-        // Inventory includes both substrates.
-        let mut rows = self.fetch_nodes(role, request.include_deleted).await?;
-        rows.extend(
-            crate::node_inventory::list_kubernetes(&self.pool, role, request.include_deleted)
-                .await
-                .map_err(|error| Status::internal(format!("query Kubernetes nodes: {error}")))?,
-        );
-        let nodes = rows
-            .into_iter()
-            .map(node_record)
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(Response::new(ListNodesResponse { nodes }))
-    }
-
-    async fn register_template(
-        &self,
-        request: Request<RegisterTemplateRequest>,
-    ) -> Result<Response<RegisterTemplateResponse>, Status> {
-        pplx_space_common_svc::auth::build::authorize_template_build(
-            &request,
-            request.get_ref().org_id.as_deref(),
-        )?;
-        let requires_grant =
-            pplx_space_common_svc::auth::build::system_publication_requires_grant(&request);
-        let requires_tenant_grant =
-            pplx_space_common_svc::auth::build::tenant_publication_requires_grant(&request);
-        let publisher_addr = request.remote_addr();
-        let publisher_node =
-            pplx_space_common_svc::auth::build::publication_node(&request).cloned();
-        let request = request.into_inner();
-        let name = template_publication::parse_template_name(&request.name)?;
-        let description = optional_trimmed(request.description.as_deref());
-        let template_org = TemplateOrg::parse(request.org_id.as_deref())?;
-        let tenant_grant = template_publication::tenant_publication_grant(
-            request.tenant_publication_grant_id.as_deref(),
-            template_org,
-            requires_tenant_grant,
-        )?;
-        let system_grant = template_publication::system_publication_grant(
-            request.system_publication_grant_id.as_deref(),
-            template_org,
-            requires_grant,
-        )?;
-        self.reserved_template_names
-            .authorize(&name, template_org)?;
-        let publisher_nodes = match tenant_grant {
-            Some(_) => {
-                self.publisher_nodes(publisher_addr, publisher_node.as_ref())
-                    .await?
-            }
-            None => Vec::new(),
-        };
-
-        let mut tx = self.pool.begin().await.map_err(|err| {
-            template_publication::storage_status("begin template registration", &err)
-        })?;
-
-        // Registration leaves the grant for the release that follows it.
-        if let Some(grant) = system_grant
-            && !template_system_publication_grants::covers(&mut *tx, &name, grant)
-                .await
-                .map_err(|err| {
-                    template_publication::storage_status("check system publication", err.as_sql())
-                })?
-        {
-            return Err(template_publication::missing_system_publication_grant());
-        }
-        if let (Some(grant), TemplateOrg::Owned { org_id }) = (tenant_grant, template_org)
-            && !template_tenant_publication_grants::covers(
-                &mut *tx,
-                &template_tenant_publication_grants::TenantPublication {
-                    grant,
-                    template: &name,
-                    org_id,
-                    caller_nodes: &publisher_nodes,
-                },
-            )
-            .await
-            .map_err(|err| {
-                template_publication::storage_status("check tenant publication", err.as_sql())
-            })?
-        {
-            return Err(template_publication::missing_tenant_publication_grant());
-        }
-
-        let inserted = template_registration_store::insert(
-            &mut *tx,
-            name.as_str(),
-            description.as_deref(),
-            template_org.org_id(),
-        )
-        .await
-        .map_err(|err| template_publication::storage_status("insert template", &err))?;
-        let row = match inserted {
-            Some(row) => row,
-            None => {
-                self.lock_template_for_publication(&mut tx, &name, template_org)
-                    .await?;
-                template_registration_store::fill_description(
-                    &mut *tx,
-                    name.as_str(),
-                    description.as_deref(),
-                )
-                .await
-                .map_err(|err| {
-                    template_publication::storage_status("update template description", &err)
-                })?
-            }
-        };
-
-        tx.commit().await.map_err(|err| {
-            template_publication::storage_status("commit template registration", &err)
-        })?;
-
-        Ok(Response::new(RegisterTemplateResponse {
-            template: Some(template_proto(row)),
-        }))
-    }
-
-    async fn register_template_release(
+    /// `RegisterTemplateRelease`, whose result the trait method records as one
+    /// `template.release_registration` outcome, whichever return it took.
+    async fn register_template_release_unrecorded(
         &self,
         request: Request<RegisterTemplateReleaseRequest>,
     ) -> Result<Response<RegisterTemplateReleaseResponse>, Status> {
-        pplx_space_common_svc::auth::build::authorize_template_build(
+        pplx_space_rpc_auth::build::authorize_template_build(
             &request,
             request.get_ref().org_id.as_deref(),
         )?;
         let requires_grant =
-            pplx_space_common_svc::auth::build::system_publication_requires_grant(&request);
+            pplx_space_rpc_auth::build::system_publication_requires_grant(&request);
         let requires_tenant_grant =
-            pplx_space_common_svc::auth::build::tenant_publication_requires_grant(&request);
+            pplx_space_rpc_auth::build::tenant_publication_requires_grant(&request);
         let publisher_addr = request.remote_addr();
-        let publisher_node =
-            pplx_space_common_svc::auth::build::publication_node(&request).cloned();
+        let publisher_node = pplx_space_rpc_auth::build::publication_node(&request).cloned();
         let request = request.into_inner();
         let template_name = template_publication::parse_template_name(&request.template_name)?;
         let runtime = validated_template_runtime(&request.runtime)?;
@@ -344,7 +192,7 @@ impl ClusterApi for ClusterApiService {
         let execution_metadata = validated_execution_metadata(request.execution.as_ref())?;
 
         let mut tx = self
-            .pool
+            .db
             .begin()
             .await
             .map_err(|err| template_publication::storage_status("begin tx", &err))?;
@@ -352,18 +200,22 @@ impl ClusterApi for ClusterApiService {
         // Consumed with the release it authorizes: a rolled-back publication
         // keeps its grant, and a committed one cannot be repeated.
         if let Some(grant) = system_grant
-            && !template_system_publication_grants::consume(&mut *tx, &template_name, grant)
-                .await
-                .map_err(|err| {
-                    template_publication::storage_status("consume system publication", err.as_sql())
-                })?
+            && !pplx_space_template_store::publication_grants::consume_system(
+                &mut tx,
+                &template_name,
+                grant,
+            )
+            .await
+            .map_err(|err| {
+                template_publication::storage_status("consume system publication", &err)
+            })?
         {
             return Err(template_publication::missing_system_publication_grant());
         }
         if let (Some(grant), TemplateOrg::Owned { org_id }) = (tenant_grant, template_org)
-            && !template_tenant_publication_grants::consume(
-                &mut *tx,
-                &template_tenant_publication_grants::TenantPublication {
+            && !pplx_space_template_store::publication_grants::consume_tenant(
+                &mut tx,
+                &pplx_space_template_store::publication_grants::TenantPublication {
                     grant,
                     template: &template_name,
                     org_id,
@@ -372,7 +224,7 @@ impl ClusterApi for ClusterApiService {
             )
             .await
             .map_err(|err| {
-                template_publication::storage_status("consume tenant publication", err.as_sql())
+                template_publication::storage_status("consume tenant publication", &err)
             })?
         {
             return Err(template_publication::missing_tenant_publication_grant());
@@ -380,7 +232,7 @@ impl ClusterApi for ClusterApiService {
         let release_org_id = self
             .lock_template_for_publication(&mut tx, &template_name, template_org)
             .await?;
-        let release = ensure_template_release(
+        let EnsuredRelease { release, twin_of } = ensure_template_release(
             &mut tx,
             template_name.as_str(),
             runtime,
@@ -391,9 +243,15 @@ impl ClusterApi for ClusterApiService {
         .await?;
 
         let mut tag_rows = Vec::with_capacity(tags.len());
-        for tag in &tags {
-            let row = ensure_template_release_tag(&mut tx, &release, tag).await?;
-            tag_rows.push(row);
+        if !tags.is_empty() {
+            let tagged = tag_release(&mut tx, &release).await?;
+            if tagged.id == release.id {
+                for tag in &tags {
+                    tag_rows.push(ensure_template_release_tag(&mut tx, &tagged, tag).await?);
+                }
+            } else {
+                tag_rows = twin_tags(&mut tx, &tagged, &tags).await?;
+            }
         }
 
         let mut location_rows = Vec::with_capacity(storage_locations.len());
@@ -410,6 +268,22 @@ impl ClusterApi for ClusterApiService {
         tx.commit()
             .await
             .map_err(|err| template_publication::storage_status("commit tx", &err))?;
+        // Logged once committed, so a refused registration's twin isn't.
+        // Template campaigns log the twins they insert with a message that
+        // contains this one.
+        // A twin keeps the `(template_name, hash)` index from being rebuilt,
+        // and binaries that read releases by template and hash alone can't
+        // tell it from its original. An unbound twin has no `environment`.
+        if let Some(original_release_id) = twin_of {
+            tracing::info!(
+                template_name = %release.template_name,
+                hash = %release.hash,
+                environment = release.environment.as_deref(),
+                release_id = %release.id,
+                %original_release_id,
+                "inserted template release twin"
+            );
+        }
 
         Ok(Response::new(RegisterTemplateReleaseResponse {
             release: Some(template_release_proto(release)),
@@ -423,6 +297,166 @@ impl ClusterApi for ClusterApiService {
                 .collect(),
         }))
     }
+}
+
+#[tonic::async_trait]
+impl ClusterApi for ClusterApiService {
+    async fn create_system_template_publication_grant(
+        &self,
+        request: Request<CreateSystemTemplatePublicationGrantRequest>,
+    ) -> Result<Response<CreateSystemTemplatePublicationGrantResponse>, Status> {
+        pplx_space_rpc_auth::build::authorize_system_publication_grant(&request)?;
+        let template = template_publication::parse_template_name(&request.get_ref().template_name)?;
+        let mut tx = self.db.begin().await.map_err(|error| {
+            Status::internal(format!("begin system publication grant: {error}"))
+        })?;
+        let grant = template_system_publication_grants::issue(&mut tx, &template)
+            .await
+            .map_err(|error| {
+                Status::internal(format!("issue system publication grant: {error}"))
+            })?;
+        tx.commit().await.map_err(|error| {
+            Status::internal(format!("commit system publication grant: {error}"))
+        })?;
+        Ok(Response::new(
+            CreateSystemTemplatePublicationGrantResponse {
+                grant_id: grant.to_string(),
+            },
+        ))
+    }
+
+    async fn list_nodes(
+        &self,
+        request: Request<ListNodesRequest>,
+    ) -> Result<Response<ListNodesResponse>, Status> {
+        let request = request.into_inner();
+        let role = request.role.map(db_role_from_proto).transpose()?;
+        // Inventory includes both substrates.
+        let mut rows = self.fetch_nodes(role, request.include_deleted).await?;
+        rows.extend(
+            crate::node_inventory::list_kubernetes(&self.db, role, request.include_deleted)
+                .await
+                .map_err(|error| Status::internal(format!("query Kubernetes nodes: {error}")))?,
+        );
+        let nodes = rows
+            .into_iter()
+            .map(node_record)
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Response::new(ListNodesResponse { nodes }))
+    }
+
+    async fn register_template(
+        &self,
+        request: Request<RegisterTemplateRequest>,
+    ) -> Result<Response<RegisterTemplateResponse>, Status> {
+        pplx_space_rpc_auth::build::authorize_template_build(
+            &request,
+            request.get_ref().org_id.as_deref(),
+        )?;
+        let requires_grant =
+            pplx_space_rpc_auth::build::system_publication_requires_grant(&request);
+        let requires_tenant_grant =
+            pplx_space_rpc_auth::build::tenant_publication_requires_grant(&request);
+        let publisher_addr = request.remote_addr();
+        let publisher_node = pplx_space_rpc_auth::build::publication_node(&request).cloned();
+        let request = request.into_inner();
+        let name = template_publication::parse_template_name(&request.name)?;
+        let description = optional_trimmed(request.description.as_deref());
+        let template_org = TemplateOrg::parse(request.org_id.as_deref())?;
+        let tenant_grant = template_publication::tenant_publication_grant(
+            request.tenant_publication_grant_id.as_deref(),
+            template_org,
+            requires_tenant_grant,
+        )?;
+        let system_grant = template_publication::system_publication_grant(
+            request.system_publication_grant_id.as_deref(),
+            template_org,
+            requires_grant,
+        )?;
+        self.reserved_template_names
+            .authorize(&name, template_org)?;
+        let publisher_nodes = match tenant_grant {
+            Some(_) => {
+                self.publisher_nodes(publisher_addr, publisher_node.as_ref())
+                    .await?
+            }
+            None => Vec::new(),
+        };
+
+        let mut tx = self.db.begin().await.map_err(|err| {
+            template_publication::storage_status("begin template registration", &err)
+        })?;
+
+        // Registration leaves the grant for the release that follows it.
+        if let Some(grant) = system_grant
+            && !pplx_space_template_store::publication_grants::system_grant_covers(
+                &mut tx, &name, grant,
+            )
+            .await
+            .map_err(|err| template_publication::storage_status("check system publication", &err))?
+        {
+            return Err(template_publication::missing_system_publication_grant());
+        }
+        if let (Some(grant), TemplateOrg::Owned { org_id }) = (tenant_grant, template_org)
+            && !pplx_space_template_store::publication_grants::tenant_grant_covers(
+                &mut tx,
+                &pplx_space_template_store::publication_grants::TenantPublication {
+                    grant,
+                    template: &name,
+                    org_id,
+                    caller_nodes: &publisher_nodes,
+                },
+            )
+            .await
+            .map_err(|err| template_publication::storage_status("check tenant publication", &err))?
+        {
+            return Err(template_publication::missing_tenant_publication_grant());
+        }
+
+        let inserted = template_registration_store::insert(
+            &mut tx,
+            name.as_str(),
+            description.as_deref(),
+            template_org.org_id(),
+        )
+        .await
+        .map_err(|err| template_publication::storage_status("insert template", &err))?;
+        let row = match inserted {
+            Some(row) => row,
+            None => {
+                self.lock_template_for_publication(&mut tx, &name, template_org)
+                    .await?;
+                template_registration_store::fill_description(
+                    &mut tx,
+                    name.as_str(),
+                    description.as_deref(),
+                )
+                .await
+                .map_err(|err| {
+                    template_publication::storage_status("update template description", &err)
+                })?
+            }
+        };
+
+        tx.commit().await.map_err(|err| {
+            template_publication::storage_status("commit template registration", &err)
+        })?;
+
+        Ok(Response::new(RegisterTemplateResponse {
+            template: Some(template_proto(row)),
+        }))
+    }
+
+    async fn register_template_release(
+        &self,
+        request: Request<RegisterTemplateReleaseRequest>,
+    ) -> Result<Response<RegisterTemplateReleaseResponse>, Status> {
+        let result = self.register_template_release_unrecorded(request).await;
+        crate::metrics::template::release_registration(
+            crate::metrics::template::TemplateReleaseRegistrationOutcome::of(&result),
+        );
+        result
+    }
 
     async fn find_template_release(
         &self,
@@ -431,12 +465,15 @@ impl ClusterApi for ClusterApiService {
         let scope = self.template_read_scope(&request).await?;
         let delegation = TemplateLookupScope::from_request(&request)?;
         if delegation.is_none() {
-            pplx_space_metrics::auth::template_lookup_compatibility("missing_scope");
+            pplx_space_template_mgr_client::lookup_scope::metrics::template_lookup_compatibility(
+                "missing_scope",
+            );
         }
         let request = request.into_inner();
         let template_name = trimmed_required(&request.template_name, "template_name")?;
         let runtime = validated_template_runtime(&request.runtime)?;
         let tag = trimmed_required(&request.tag, "tag")?;
+        let environment = environment_selector(request.environment.as_deref())?;
 
         // Authorization, release, and storage locations share one DB snapshot.
         // The cached visibility appended below is advisory, never an auth gate.
@@ -452,9 +489,12 @@ impl ClusterApi for ClusterApiService {
                 &template_name,
                 runtime,
                 &tag,
-                caller_org,
                 &scope,
-                request.generic_only,
+                crate::template_releases_store::ReleaseLookupFilter {
+                    caller_org,
+                    generic_only: request.generic_only,
+                    environment,
+                },
             )
             .await
             .map_err(|error| Status::internal(format!("query release: {error}")))?;
@@ -467,14 +507,21 @@ impl ClusterApi for ClusterApiService {
                 runtime: first.release_type.clone(),
                 hash: first.release_hash.clone(),
                 created_at: format_time(first.release_created_at),
+                environment: first.release_environment.clone(),
             },
             None => {
                 return Err(Status::not_found("template release not found"));
             }
         };
 
+        // A selected lookup answers with one release: where it matches a
+        // release under each spelling of the digest, only the first one's
+        // storage locations go with it. An unselected lookup gets only the
+        // digest original's rows from the store.
+        let release_id = rows.first().map(|first| first.release_id);
         let storage_locations = rows
             .into_iter()
+            .filter(|row| environment.is_none() || Some(row.release_id) == release_id)
             .filter_map(|row| {
                 let id = row.storage_id?;
                 let connection_string = row.storage_connection_string?;
@@ -488,7 +535,7 @@ impl ClusterApi for ClusterApiService {
             .collect();
 
         let visibility = template_visibility(
-            &self.visibility_pool,
+            &self.visibility_db,
             &self.template_visibility_cache,
             &self.visibility_observations,
             &template_name,
@@ -500,6 +547,7 @@ impl ClusterApi for ClusterApiService {
             release: Some(release),
             storage_locations,
             template_visibility: visibility.into(),
+            environment_applied: environment.is_some(),
         });
         if let Some(scope) = delegation {
             scope.receipt(&mut response);
@@ -514,19 +562,22 @@ impl ClusterApi for ClusterApiService {
         let scope = self.template_read_scope(&request).await?;
         let delegation = TemplateLookupScope::from_request(&request)?;
         if delegation.is_none() {
-            pplx_space_metrics::auth::template_lookup_compatibility("missing_scope");
+            pplx_space_template_mgr_client::lookup_scope::metrics::template_lookup_compatibility(
+                "missing_scope",
+            );
         }
         let request = request.into_inner();
         let template_name = trimmed_required(&request.template_name, "template_name")?;
         // Canonical `sha256:`-prefixed form.
         let hash = validated_release_hash(&request.hash)?;
+        let environment = environment_selector(request.environment.as_deref())?;
         // Bare form for tolerant column matching: `template_releases.hash`
         // is observed both bare and `sha256:`-prefixed, so match either
         // shape rather than rejecting a digest stored in the other form.
         let bare_hash = hash
             .strip_prefix(&format!(
                 "{}:",
-                pplx_space_common_core::types::HashAlg::Sha256.as_str()
+                pplx_space_content_digest::HashAlg::Sha256.as_str()
             ))
             .unwrap_or(&hash)
             .to_string();
@@ -545,9 +596,12 @@ impl ClusterApi for ClusterApiService {
                 &template_name,
                 &hash,
                 &bare_hash,
-                caller_org,
                 &scope,
-                request.generic_only,
+                crate::template_releases_store::ReleaseLookupFilter {
+                    caller_org,
+                    generic_only: request.generic_only,
+                    environment,
+                },
             )
             .await
             .map_err(|error| Status::internal(format!("query release: {error}")))?;
@@ -560,14 +614,33 @@ impl ClusterApi for ClusterApiService {
                 runtime: first.release_type.clone(),
                 hash: first.release_hash.clone(),
                 created_at: format_time(first.release_created_at),
+                environment: first.release_environment.clone(),
             },
             None => {
                 return Err(Status::not_found("template release not found"));
             }
         };
 
+        // A selected lookup answers with one release. Where it matches a
+        // release under each spelling of the digest, the other's storage
+        // locations go with it only if it records the same binding: both are
+        // builds of the digest for that environment, so either serves a pull
+        // that finds the first's copy gone. An unselected lookup keeps
+        // merging them, as it always has, but only within the first one's
+        // cache partition, so a pull never reads another partition's build.
+        let first_partition = rows.first().map(|first| {
+            release_cache_partition(first.release_environment.as_deref()).map(str::to_owned)
+        });
+        let first_environment = rows.first().map(|first| first.release_environment.clone());
         let storage_locations = rows
             .into_iter()
+            .filter(|row| match environment {
+                Some(_) => first_environment.as_ref() == Some(&row.release_environment),
+                None => {
+                    Some(release_cache_partition(row.release_environment.as_deref()))
+                        == first_partition.as_ref().map(Option::as_deref)
+                }
+            })
             .filter_map(|row| {
                 let id = row.storage_id?;
                 let connection_string = row.storage_connection_string?;
@@ -581,7 +654,7 @@ impl ClusterApi for ClusterApiService {
             .collect();
 
         let visibility = template_visibility(
-            &self.visibility_pool,
+            &self.visibility_db,
             &self.template_visibility_cache,
             &self.visibility_observations,
             &template_name,
@@ -593,6 +666,7 @@ impl ClusterApi for ClusterApiService {
             release: Some(release),
             storage_locations,
             template_visibility: visibility.into(),
+            environment_applied: environment.is_some(),
         });
         if let Some(scope) = delegation {
             scope.receipt(&mut response);
@@ -609,14 +683,21 @@ impl ClusterApi for ClusterApiService {
         let template_name = trimmed_required(&request.template_name, "template_name")?;
         let runtime = validated_template_runtime(&request.runtime)?;
         let limit = validated_list_limit(request.limit)?;
+        let environment = environment_selector(request.environment.as_deref())?;
 
         let releases = self
             .template_releases_store
-            .list_latest(&template_name, runtime, i64::from(limit), &scope)
+            .list_latest(
+                &template_name,
+                runtime,
+                i64::from(limit),
+                &scope,
+                environment,
+            )
             .await?;
 
         let visibility = template_visibility(
-            &self.visibility_pool,
+            &self.visibility_db,
             &self.template_visibility_cache,
             &self.visibility_observations,
             &template_name,
@@ -629,8 +710,9 @@ impl ClusterApi for ClusterApiService {
                     id: release.id.to_string(),
                     template_name: release.template_name,
                     runtime: release.runtime,
-                    hash: release.hash,
+                    hash: cached_build_hash(release.hash),
                     created_at: format_time(release.created_at),
+                    environment: release.environment,
                 }),
                 storage_locations: release
                     .storage_locations
@@ -648,6 +730,7 @@ impl ClusterApi for ClusterApiService {
         Ok(Response::new(ListLatestTemplateReleasesResponse {
             entries,
             template_visibility: visibility.into(),
+            environment_applied: environment.is_some(),
         }))
     }
 
@@ -673,7 +756,7 @@ impl ClusterApi for ClusterApiService {
         // release accumulates as a permanent GC pin — a frequently
         // republished template piles up hundreds of disabled configs and
         // its on-node builds are never reclaimed, filling `/space/cache`.
-        let rows = pplx_space_cluster_pool::WarmPoolStore::new(self.pool.clone())
+        let rows = pplx_space_cluster_pool::WarmPoolStore::new(self.db.clone())
             .protected_template_releases()
             .await
             .map_err(|err| Status::internal(format!("query warm pool releases: {err}")))?;
@@ -683,7 +766,7 @@ impl ClusterApi for ClusterApiService {
                 .into_iter()
                 .map(|release| WarmPoolTemplateRelease {
                     template_name: release.template_name,
-                    hash: release.content_hash,
+                    hash: cached_build_hash(release.content_hash),
                 })
                 .collect(),
         }))
@@ -704,57 +787,12 @@ impl ClusterApi for ClusterApiService {
         let template_rows = if templates.is_empty() {
             Vec::new()
         } else {
-            sqlx::query_as::<_, TemplatePolicyRow>(sql!(
-                "WITH requested AS (
-                     SELECT DISTINCT UNNEST($1::TEXT[]) AS template
-                 ),
-                 private_requested AS (
-                     SELECT t.name
-                     FROM requested r
-                     JOIN templates t ON t.name = r.template
-                     WHERE NOT (t.visibility = 'generic' AND t.desired_state = 'present')
-                 ),
-                 placed AS (
-                     SELECT sb.template_id
-                     FROM sandboxes sb
-                     WHERE sb.target_node_id = $3
-                       AND EXISTS (SELECT 1 FROM private_requested)
-                     UNION
-                     SELECT sb.template_id
-                     FROM sandboxes sb
-                     WHERE sb.active_node_id = $3
-                       AND EXISTS (SELECT 1 FROM private_requested)
-                 )
-                 SELECT r.template,
-                        COALESCE(t.network_policy_json, $2::JSONB) AS network_policy_json,
-                        COALESCE(t.network_policy_generation, 0) AS network_policy_generation
-                 FROM requested r
-                 LEFT JOIN templates t ON t.name = r.template
-                 WHERE (t.visibility = 'generic' AND t.desired_state = 'present')
-                    OR t.name IN (SELECT template_id FROM placed)
-                    OR ($4 = 'worker' AND EXISTS (
-                        SELECT 1
-                        FROM kubernetes_pool_configs pc
-                        JOIN template_releases pr ON pr.id = pc.template_release_id
-                        WHERE pc.enabled
-                          AND pr.template_name = t.name
-                    ))
-                    OR ($4 = 'builder' AND EXISTS (
-                        SELECT 1
-                        FROM template_build_base_grants g
-                        WHERE g.base_template_name = t.name
-                          AND g.org_id = t.org_id
-                          AND ((g.builder_node_id IS NULL
-                                AND g.granted_at > NOW() - INTERVAL '1 hour')
-                               OR (g.builder_node_id = $3
-                                   AND g.granted_at > NOW() - INTERVAL '7 days'))
-                    ))"
-            ))
-            .bind(&templates)
-            .bind(Json(NetworkPolicyV1::deny_all()))
-            .bind(origin.id)
-            .bind(origin.role.as_str())
-            .fetch_all(&self.pool)
+            pplx_space_template_store::templates::node_network_policies(
+                &self.db,
+                &templates,
+                origin.id,
+                origin.role,
+            )
             .await
             .map_err(|err| Status::internal(format!("query template policies: {err}")))?
         };
@@ -778,7 +816,7 @@ impl ClusterApi for ClusterApiService {
                 };
                 Some(TemplateNetworkPolicyState {
                     template,
-                    policy: Some(common_network_policy_to_proto(&row.network_policy_json.0)),
+                    policy: Some(common_network_policy_to_proto(&row.network_policy_json)),
                     generation: db_generation_to_proto(row.network_policy_generation),
                 })
             })
@@ -788,7 +826,7 @@ impl ClusterApi for ClusterApiService {
             Vec::new()
         } else {
             let rows = pplx_space_sandbox_store::network_policy_inputs_placed_on(
-                &self.pool,
+                &self.db,
                 origin.id,
                 &sandbox_ids,
             )
@@ -825,72 +863,12 @@ impl ClusterApi for ClusterApiService {
             ));
         }
 
-        let rows = sqlx::query_as::<_, NodeTemplateBaseSnapshotPolicyRow>(sql!(
-            "WITH requested AS (
-                 SELECT DISTINCT UNNEST($1::TEXT[]) AS template
-             ),
-             private_requested AS (
-                 SELECT t.name
-                 FROM requested r
-                 JOIN templates t ON t.name = r.template
-                 WHERE NOT (t.visibility = 'generic' AND t.desired_state = 'present')
-             ),
-             placed AS (
-                 SELECT sb.template_id
-                 FROM sandboxes sb
-                 WHERE sb.target_node_id = $2
-                   AND EXISTS (SELECT 1 FROM private_requested)
-                 UNION
-                 SELECT sb.template_id
-                 FROM sandboxes sb
-                 WHERE sb.active_node_id = $2
-                   AND EXISTS (SELECT 1 FROM private_requested)
-             ),
-             local_inventory AS (
-                 SELECT DISTINCT ON (nti.template_name)
-                        nti.template_name,
-                        nti.vcpu,
-                        nti.memory_mib
-                 FROM node_template_inventory nti
-                 WHERE nti.node_id = $2
-                   AND (nti.vcpu IS NOT NULL OR nti.memory_mib IS NOT NULL)
-                 ORDER BY nti.template_name,
-                          nti.observed_at DESC,
-                          nti.built_at DESC NULLS LAST,
-                          nti.content_hash ASC
-             )
-             SELECT r.template,
-                    COALESCE(p.ensure_base_snapshot, FALSE) AS ensure_base_snapshot,
-                    COALESCE(li.vcpu, p.snapshot_vcpu) AS snapshot_vcpu,
-                    COALESCE(li.memory_mib, p.snapshot_memory_mib) AS snapshot_memory_mib
-             FROM requested r
-             LEFT JOIN template_base_snapshot_policies p ON p.template = r.template
-             LEFT JOIN local_inventory li ON li.template_name = r.template
-             LEFT JOIN templates t ON t.name = r.template
-             WHERE (t.visibility = 'generic' AND t.desired_state = 'present')
-                OR t.name IN (SELECT template_id FROM placed)
-                OR ($3 = 'worker' AND EXISTS (
-                    SELECT 1
-                    FROM kubernetes_pool_configs pc
-                    JOIN template_releases pr ON pr.id = pc.template_release_id
-                    WHERE pc.enabled
-                      AND pr.template_name = t.name
-                ))
-                OR ($3 = 'builder' AND EXISTS (
-                    SELECT 1
-                    FROM template_build_base_grants g
-                    WHERE g.base_template_name = t.name
-                      AND g.org_id = t.org_id
-                      AND ((g.builder_node_id IS NULL
-                            AND g.granted_at > NOW() - INTERVAL '1 hour')
-                           OR (g.builder_node_id = $2
-                               AND g.granted_at > NOW() - INTERVAL '7 days'))
-                ))"
-        ))
-        .bind(&templates)
-        .bind(origin.id)
-        .bind(origin.role.as_str())
-        .fetch_all(&self.pool)
+        let rows = pplx_space_template_store::templates::node_base_snapshot_policies(
+            &self.db,
+            &templates,
+            origin.id,
+            origin.role,
+        )
         .await
         .map_err(|err| Status::internal(format!("query template base-snapshot policies: {err}")))?;
 
@@ -967,112 +945,12 @@ impl ClusterApi for ClusterApiService {
         // same snapshot as the admission it failed. Released templates are
         // limited to what the node reports holding, so the list says nothing
         // about templates the node does not already have.
-        let rows = sqlx::query_as::<_, TemplateDesiredStateRow>(
-            sql!("WITH requested AS (
-                 SELECT DISTINCT UNNEST($1::TEXT[]) AS template
-             ),
-             private_requested AS (
-                 SELECT t.name
-                 FROM requested r
-                 JOIN templates t ON t.name = r.template
-                 WHERE NOT (t.visibility = 'generic' AND t.desired_state = 'present')
-             ),
-             placed AS (
-                 SELECT sb.template_id
-                 FROM sandboxes sb
-                 WHERE sb.target_node_id = $3
-                   AND EXISTS (SELECT 1 FROM private_requested)
-                 UNION
-                 SELECT sb.template_id
-                 FROM sandboxes sb
-                 WHERE sb.active_node_id = $3
-                   AND EXISTS (SELECT 1 FROM private_requested)
-             ),
-             local_inventory AS (
-                 SELECT DISTINCT ON (nti.template_name)
-                        nti.template_name,
-                        nti.vcpu,
-                        nti.memory_mib
-                 FROM node_template_inventory nti
-                 WHERE nti.node_id = $3
-                   AND (nti.vcpu IS NOT NULL OR nti.memory_mib IS NOT NULL)
-                 ORDER BY nti.template_name,
-                          nti.observed_at DESC,
-                          nti.built_at DESC NULLS LAST,
-                          nti.content_hash ASC
-             )
-             SELECT r.template,
-                    t.desired_state,
-                    al.default_auto_lifecycle_json,
-                    CASE
-                        WHEN $2 = 'worker' AND t.desired_state = 'present'
-                        THEN pp.target_count
-                        ELSE NULL
-                    END AS pool_target,
-                    CASE
-                        WHEN $2 = 'worker' AND t.desired_state = 'present'
-                        THEN pp.boot_mode
-                        ELSE NULL
-                    END AS pool_boot_mode,
-                    CASE
-                        WHEN $2 = 'worker' AND t.desired_state = 'present' AND pp.boot_mode = 'snapshot'
-                        THEN COALESCE(li.vcpu, bsp.snapshot_vcpu)
-                        ELSE NULL
-                    END AS pool_vcpu,
-                    CASE
-                        WHEN $2 = 'worker' AND t.desired_state = 'present' AND pp.boot_mode = 'snapshot'
-                        THEN COALESCE(li.memory_mib, bsp.snapshot_memory_mib)
-                        ELSE NULL
-                    END AS pool_memory_mib,
-                    COALESCE(
-                        (t.visibility = 'generic' AND t.desired_state = 'present')
-                        OR t.name IN (SELECT template_id FROM placed)
-                        OR ($2 = 'worker' AND EXISTS (
-                            SELECT 1
-                            FROM kubernetes_pool_configs pc
-                            JOIN template_releases pr ON pr.id = pc.template_release_id
-                            WHERE pc.enabled
-                              AND pr.template_name = t.name
-                        ))
-                        OR ($2 = 'builder' AND EXISTS (
-                            SELECT 1
-                            FROM template_build_base_grants g
-                            WHERE g.base_template_name = t.name
-                              AND g.org_id = t.org_id
-                              AND ((g.builder_node_id IS NULL
-                                    AND g.granted_at > NOW() - INTERVAL '1 hour')
-                                   OR (g.builder_node_id = $3
-                                       AND g.granted_at > NOW() - INTERVAL '7 days'))
-                        ))
-                        OR (t.desired_state <> 'present' AND EXISTS (
-                            SELECT 1
-                            FROM node_template_inventory nti
-                            WHERE nti.template_name = r.template
-                              AND nti.node_id = $3
-                        )),
-                        FALSE
-                    ) AS admitted,
-                    EXISTS (
-                        SELECT 1
-                        FROM node_template_inventory nti
-                        WHERE nti.template_name = r.template
-                          AND nti.node_id = $3
-                    ) AS held_here
-             FROM requested r
-             JOIN templates t ON t.name = r.template
-             LEFT JOIN template_default_auto_lifecycle_policies al
-                    ON al.template = r.template
-             LEFT JOIN template_pool_policies pp
-                    ON pp.template = r.template
-             LEFT JOIN template_base_snapshot_policies bsp
-                    ON bsp.template = r.template
-             LEFT JOIN local_inventory li
-                    ON li.template_name = r.template"),
+        let rows = pplx_space_template_store::templates::node_desired_states(
+            &self.db,
+            &templates,
+            origin.id,
+            origin.role,
         )
-        .bind(&templates)
-        .bind(origin.role.as_str())
-        .bind(origin.id)
-        .fetch_all(&self.pool)
         .await
         .map_err(|err| Status::internal(format!("query template desired state: {err}")))?;
 
@@ -1109,44 +987,16 @@ impl ClusterApi for ClusterApiService {
                     Status::internal(format!("stored template desired state is invalid: {error}"))
                 })?;
             let present = desired_state == DomainTemplateDesiredState::Present;
-            let pool = if present {
-                match (row.pool_target, row.pool_boot_mode.as_deref()) {
-                    (Some(target_count), Some(boot_mode)) => {
-                        let shape = if boot_mode == "snapshot" {
-                            let shape = BaseSnapshotShape::from_optional_i32(
-                                row.pool_vcpu,
-                                row.pool_memory_mib,
-                            );
-                            (
-                                Some(shape.vcpu.get().get()),
-                                Some(
-                                    u32::try_from(shape.memory.as_mib_floor())
-                                        .expect("base snapshot memory is derived from i32 MiB"),
-                                ),
-                            )
-                        } else {
-                            (None, None)
-                        };
-                        Some(TemplatePoolPolicyState {
-                            target_count: u32::try_from(target_count).unwrap_or(0),
-                            boot_mode: boot_mode.to_string(),
-                            vcpu: shape.0,
-                            memory_mib: shape.1,
-                        })
-                    }
-                    _ => None,
-                }
-            } else {
-                None
-            };
             states.push(TemplateDesiredState {
                 template,
                 default_auto_lifecycle: row
                     .default_auto_lifecycle_json
                     .as_ref()
                     .filter(|_| present)
-                    .map(|policy| common_auto_lifecycle_to_proto(&policy.0)),
-                pool,
+                    .map(common_auto_lifecycle_to_proto),
+                // Always unset: node-ctl deletes a node's local pool for a
+                // template whose entry has none.
+                pool: None,
                 present: Some(present),
             });
         }
@@ -1187,12 +1037,13 @@ impl ClusterApi for ClusterApiService {
         // baseline in `deleted_sandbox_ids`. Read the reservations BEFORE
         // the sandboxes read — a slot claimed between the two reads is
         // then present in at least one of them, never in neither.
-        let pool_reserved = pplx_space_cluster_pool::WarmPoolStore::new(self.pool.clone())
-            .reserved_sandbox_ids(&sandbox_ids)
+        let pool_reserved = pplx_space_cluster_pool::WarmPoolStore::new(self.db.clone())
+            .pool_reservations(&sandbox_ids)
             .await
             .map_err(|err| Status::internal(format!("query pool slot reservations: {err}")))?;
         let pool_reserved = pool_reserved
             .into_iter()
+            .map(|reservation| reservation.sandbox_id)
             .collect::<std::collections::BTreeSet<_>>();
 
         // Deliberately unfiltered by node: one consistent read partitions
@@ -1205,19 +1056,11 @@ impl ClusterApi for ClusterApiService {
         // payload columns are projected only for assigned-here rows; other
         // rows contribute 17 bytes to the partition instead of their
         // jsonb policy.
-        let rows = sqlx::query_as::<_, SandboxDesiredStateRow>(sql!(
-            "SELECT id AS sandbox_id,
-                    (active_node_id = $2) IS TRUE AS assigned_here,
-                    CASE WHEN active_node_id = $2
-                         THEN snapshots_enabled_desired END AS snapshots_enabled_desired,
-                    CASE WHEN active_node_id = $2
-                         THEN auto_lifecycle_json END AS auto_lifecycle_json
-             FROM sandboxes
-             WHERE id = ANY($1)"
-        ))
-        .bind(&sandbox_ids)
-        .bind(origin.id)
-        .fetch_all(&self.pool)
+        let rows = pplx_space_sandbox_store::node_desired_state::partition(
+            &self.db,
+            &sandbox_ids,
+            origin.id,
+        )
         .await
         .map_err(|err| Status::internal(format!("query sandbox desired state: {err}")))?;
 
@@ -1242,36 +1085,11 @@ impl ClusterApi for ClusterApiService {
         // still says applied/healthy on this node, the next re-apply
         // detects the generation change and recovers. 60 s is a reasonable
         // upper bound on how long a 502 could persist in that scenario.
-        let exposure_rows = sqlx::query_as::<_, SandboxPortExposureDesiredStateRow>(sql!(
-            "SELECT spe.sandbox_id,
-                    spe.protocol,
-                    spe.guest_port,
-                    spe.desired_state
-             FROM sandbox_port_exposures spe
-             JOIN sandboxes s ON s.id = spe.sandbox_id
-             WHERE spe.sandbox_id = ANY($1)
-               AND s.active_node_id = $2
-               AND spe.source <> 'ecw'
-               AND (
-                   spe.apply_state != 'applied'
-                   OR (
-                       spe.desired_state = 'open'
-                       AND (
-                           spe.last_bridge_status IS NULL
-                           OR spe.last_bridge_status NOT IN
-                               ('direct', 'loopback_forwarded')
-                           OR spe.last_observed_at IS NULL
-                           OR spe.last_observed_at <
-                               NOW() - INTERVAL '60 seconds'
-                           OR spe.last_applied_node_id IS DISTINCT FROM $2
-                       )
-                   )
-               )
-             ORDER BY spe.sandbox_id, spe.guest_port ASC, spe.protocol ASC"
-        ))
-        .bind(&sandbox_ids)
-        .bind(origin.id)
-        .fetch_all(&self.pool)
+        let exposure_rows = pplx_space_sandbox_store::port_exposures::to_apply_on_node(
+            &self.db,
+            &sandbox_ids,
+            origin.id,
+        )
         .await
         .map_err(|err| Status::internal(format!("query sandbox port exposures: {err}")))?;
 
@@ -1319,7 +1137,7 @@ impl ClusterApi for ClusterApiService {
                     auto_lifecycle: row
                         .auto_lifecycle_json
                         .as_ref()
-                        .map(|policy| common_auto_lifecycle_to_proto(&policy.0)),
+                        .map(common_auto_lifecycle_to_proto),
                 })
             })
             .collect::<Vec<_>>();
@@ -1327,7 +1145,7 @@ impl ClusterApi for ClusterApiService {
         let suppress_threshold = deleted_partition_suppress_threshold(requested_count);
         let deleted_count = deleted_sandbox_ids.len();
         let should_suppress = deleted_partition_should_suppress(deleted_count, requested_count);
-        pplx_space_metrics::reconcile::sandbox_desired_state_deleted_reported(
+        crate::metrics::reconcile::sandbox_desired_state_deleted_reported(
             &origin.display_id,
             deleted_count as u64,
         );
@@ -1343,7 +1161,7 @@ impl ClusterApi for ClusterApiService {
                  deleted partition — investigate database staleness or misrouting before \
                  re-enabling cluster-deleted eviction"
             );
-            pplx_space_metrics::reconcile::sandbox_desired_state_deleted_suppressed();
+            crate::metrics::reconcile::sandbox_desired_state_deleted_suppressed();
             deleted_sandbox_ids.clear();
         } else if !deleted_sandbox_ids.is_empty() {
             let sample_sandbox_ids = deleted_sandbox_ids
@@ -1379,21 +1197,21 @@ impl ClusterApi for ClusterApiService {
             .metadata()
             .get("grpc-timeout")
             .and_then(|value| value.to_str().ok())
-            .and_then(pplx_space_common_core::types::parse_grpc_timeout)
-            .unwrap_or(pplx_space_common_svc::ingress_admission::preparation_timeout())
-            .min(pplx_space_common_svc::ingress_admission::preparation_timeout());
+            .and_then(pplx_space_durations::parse_grpc_timeout)
+            .unwrap_or(pplx_space_ingress_admission::preparation_timeout())
+            .min(pplx_space_ingress_admission::preparation_timeout());
         let refresh_authority = request
             .extensions()
-            .get::<pplx_space_common_svc::auth::NodeApiAuthenticatedCaller>()
+            .get::<pplx_space_rpc_auth::NodeApiAuthenticatedCaller>()
             .map(
-                pplx_space_common_svc::auth::NodeApiAuthenticatedCaller::data_plane_session_refresh_authority,
+                pplx_space_rpc_auth::NodeApiAuthenticatedCaller::data_plane_session_refresh_authority,
             );
         let response = tokio::time::timeout(
             budget,
             data_plane_sessions::resolve_session_route(
                 budget,
                 self.ingress_activation.as_deref(),
-                &self.pool,
+                &self.db,
                 self.route_ed25519_authority.as_deref(),
                 refresh_authority,
                 request.into_inner(),
@@ -1409,7 +1227,17 @@ impl ClusterApi for ClusterApiService {
         request: Request<BindDataPlaneSessionProcessRequest>,
     ) -> Result<Response<BindDataPlaneSessionProcessResponse>, Status> {
         let response =
-            data_plane_sessions::bind_session_process(&self.pool, request.into_inner()).await?;
+            data_plane_sessions::bind_session_process(&self.db, request.into_inner()).await?;
+        Ok(Response::new(response))
+    }
+
+    async fn record_data_plane_session_process_exited(
+        &self,
+        request: Request<RecordDataPlaneSessionProcessExitedRequest>,
+    ) -> Result<Response<RecordDataPlaneSessionProcessExitedResponse>, Status> {
+        let response =
+            data_plane_sessions::record_session_process_exited(&self.db, request.into_inner())
+                .await?;
         Ok(Response::new(response))
     }
 
@@ -1418,7 +1246,7 @@ impl ClusterApi for ClusterApiService {
         request: Request<RecordDataPlaneSessionReconnectRequest>,
     ) -> Result<Response<RecordDataPlaneSessionReconnectResponse>, Status> {
         let response =
-            data_plane_sessions::record_session_reconnect(&self.pool, request.into_inner()).await?;
+            data_plane_sessions::record_session_reconnect(&self.db, request.into_inner()).await?;
         Ok(Response::new(response))
     }
 
@@ -1427,7 +1255,7 @@ impl ClusterApi for ClusterApiService {
         request: Request<GetDataPlaneSessionRevocationStateRequest>,
     ) -> Result<Response<GetDataPlaneSessionRevocationStateResponse>, Status> {
         let response =
-            data_plane_sessions::revocation_state_for_session(&self.pool, request.into_inner())
+            data_plane_sessions::revocation_state_for_session(&self.db, request.into_inner())
                 .await?;
         Ok(Response::new(response))
     }
@@ -1440,15 +1268,15 @@ impl ClusterApi for ClusterApiService {
             .metadata()
             .get("grpc-timeout")
             .and_then(|value| value.to_str().ok())
-            .and_then(pplx_space_common_core::types::parse_grpc_timeout)
-            .unwrap_or(pplx_space_common_svc::ingress_admission::preparation_timeout())
-            .min(pplx_space_common_svc::ingress_admission::preparation_timeout());
+            .and_then(pplx_space_durations::parse_grpc_timeout)
+            .unwrap_or(pplx_space_ingress_admission::preparation_timeout())
+            .min(pplx_space_ingress_admission::preparation_timeout());
         let response = tokio::time::timeout(
             budget,
             data_plane_sessions::unstable_resolve_sandbox_service_route(
                 budget,
                 self.ingress_activation.as_deref(),
-                &self.pool,
+                &self.db,
                 self.route_ed25519_authority.as_deref(),
                 &self.ecw_credential_keyring,
                 request.into_inner(),
@@ -1464,7 +1292,7 @@ impl ClusterApi for ClusterApiService {
         request: Request<UnstableResetSandboxServiceRouteRequest>,
     ) -> Result<Response<UnstableResetSandboxServiceRouteResponse>, Status> {
         let response =
-            data_plane_sessions::reset_sandbox_service_route(&self.pool, request.into_inner())
+            data_plane_sessions::reset_sandbox_service_route(&self.db, request.into_inner())
                 .await?;
         Ok(Response::new(response))
     }
@@ -1474,7 +1302,7 @@ impl ClusterApi for ClusterApiService {
         request: Request<GetDataPlaneOrgRevocationEpochRequest>,
     ) -> Result<Response<GetDataPlaneOrgRevocationEpochResponse>, Status> {
         let response =
-            data_plane_sessions::org_revocation_epoch(&self.pool, request.into_inner()).await?;
+            data_plane_sessions::org_revocation_epoch(&self.db, request.into_inner()).await?;
         Ok(Response::new(response))
     }
 
@@ -1483,7 +1311,7 @@ impl ClusterApi for ClusterApiService {
         request: Request<GetSandboxRuntimeAccessRequest>,
     ) -> Result<Response<GetSandboxRuntimeAccessResponse>, Status> {
         let response =
-            data_plane_sessions::sandbox_runtime_access(&self.pool, request.into_inner()).await?;
+            data_plane_sessions::sandbox_runtime_access(&self.db, request.into_inner()).await?;
         Ok(Response::new(response))
     }
 
@@ -1503,40 +1331,13 @@ impl ClusterApi for ClusterApiService {
         };
 
         let claim_token = format!("{}-{}", origin.id, Uuid::now_v7());
-        let rows = sqlx::query_as::<_, ClaimedFacetRefRow>(sql!(
-            "WITH picked AS (
-                 SELECT node_id, facet, element, requested_at
-                 FROM node_reconcile_queue
-                 WHERE node_id = $1
-                   AND next_attempt_at <= NOW()
-                   AND dead_at IS NULL
-                   AND (
-                       claim_token = ''
-                       OR claimed_at <= NOW() - ($3 * INTERVAL '1 second')
-                   )
-                 ORDER BY requested_at ASC, facet ASC, element ASC
-                 LIMIT $2
-                 FOR UPDATE SKIP LOCKED
-             )
-             UPDATE node_reconcile_queue q
-             SET claim_token = $4,
-                 claim_generation = q.generation,
-                 claimed_at = NOW(),
-                 updated_at = NOW()
-             FROM picked
-             WHERE q.node_id = picked.node_id
-               AND q.facet = picked.facet
-               AND q.element = picked.element
-             RETURNING q.facet,
-                       NULLIF(q.element, '') AS element,
-                       q.traceparent,
-                       picked.requested_at"
-        ))
-        .bind(origin.id)
-        .bind(limit)
-        .bind(NODE_RECONCILE_CLAIM_STALE_SECS)
-        .bind(&claim_token)
-        .fetch_all(&self.pool)
+        let rows = ref_claims::claim_node_refs(
+            &self.db,
+            origin.id,
+            limit,
+            NODE_RECONCILE_CLAIM_STALE_SECS,
+            &claim_token,
+        )
         .await
         .map_err(|err| Status::internal(format!("claim node reconcile refs: {err}")))?;
 
@@ -1570,7 +1371,7 @@ impl ClusterApi for ClusterApiService {
         let claim_token = trimmed_required(&request.claim_token, "claim_token")?;
 
         let mut tx = self
-            .pool
+            .db
             .begin()
             .await
             .map_err(|err| Status::internal(format!("begin reconcile completion: {err}")))?;
@@ -1578,43 +1379,27 @@ impl ClusterApi for ClusterApiService {
         let mut succeeded = 0_u64;
         for reference in request.succeeded {
             let reference = proto_facet_ref_to_storage(reference)?;
-            let result = sqlx::query(sql!(
-                "DELETE FROM node_reconcile_queue
-                 WHERE node_id = $1
-                   AND facet = $2
-                   AND element = COALESCE($3, '')
-                   AND claim_token = $4
-                   AND generation = claim_generation"
-            ))
-            .bind(origin.id)
-            .bind(&reference.facet)
-            .bind(reference.element.as_deref())
-            .bind(&claim_token)
-            .execute(&mut *tx)
+            let completed = ref_claims::complete_claimed_ref(
+                &mut tx,
+                origin.id,
+                &reference.facet,
+                reference.element.as_deref(),
+                &claim_token,
+            )
             .await
             .map_err(|err| Status::internal(format!("complete reconcile success: {err}")))?;
-            succeeded = succeeded.saturating_add(result.rows_affected());
-            if result.rows_affected() != 0 {
+            succeeded = succeeded.saturating_add(completed);
+            if completed != 0 {
                 clear_facet_apply_failed_condition(&mut tx, origin.id, &reference).await?;
             }
 
-            sqlx::query(sql!(
-                "UPDATE node_reconcile_queue
-                 SET claim_token = '',
-                     claim_generation = 0,
-                     claimed_at = NULL,
-                     next_attempt_at = NOW(),
-                     updated_at = NOW()
-                 WHERE node_id = $1
-                   AND facet = $2
-                   AND element = COALESCE($3, '')
-                   AND claim_token = $4"
-            ))
-            .bind(origin.id)
-            .bind(&reference.facet)
-            .bind(reference.element.as_deref())
-            .bind(&claim_token)
-            .execute(&mut *tx)
+            ref_claims::release_claimed_ref(
+                &mut tx,
+                origin.id,
+                &reference.facet,
+                reference.element.as_deref(),
+                &claim_token,
+            )
             .await
             .map_err(|err| Status::internal(format!("release refreshed reconcile ref: {err}")))?;
         }
@@ -1629,99 +1414,56 @@ impl ClusterApi for ClusterApiService {
                 "node-ctl reconciliation failed without an error message".to_string()
             });
             let facet_for_metrics = reference.facet.clone();
-            let attempts = sqlx::query_scalar::<_, i32>(sql!(
-                "SELECT attempts
-                 FROM node_reconcile_queue
-                 WHERE node_id = $1
-                   AND facet = $2
-                   AND element = COALESCE($3, '')
-                   AND claim_token = $4"
-            ))
-            .bind(origin.id)
-            .bind(&reference.facet)
-            .bind(reference.element.as_deref())
-            .bind(&claim_token)
-            .fetch_optional(&mut *tx)
+            let attempts = pplx_space_cluster_trigger_queue::claimed_ref_attempts(
+                &mut tx,
+                origin.id,
+                &reference.facet,
+                reference.element.as_deref(),
+                &claim_token,
+            )
             .await
             .map_err(|err| Status::internal(format!("read reconcile retry count: {err}")))?
             .unwrap_or(0);
             let next_attempt = attempts.saturating_add(1);
-            let result = if next_attempt >= NODE_RECONCILE_MAX_ATTEMPTS {
-                sqlx::query(sql!(
-                    "UPDATE node_reconcile_queue
-                     SET attempts = attempts + 1,
-                         last_error = $5,
-                         dead_at = NOW(),
-                         dead_reason = $5,
-                         claim_token = '',
-                         claim_generation = 0,
-                         claimed_at = NULL,
-                         updated_at = NOW()
-                     WHERE node_id = $1
-                       AND facet = $2
-                       AND element = COALESCE($3, '')
-                       AND claim_token = $4
-                       AND generation = claim_generation"
-                ))
-                .bind(origin.id)
-                .bind(&reference.facet)
-                .bind(reference.element.as_deref())
-                .bind(&claim_token)
-                .bind(&error)
-                .execute(&mut *tx)
+            let transitioned = if next_attempt >= NODE_RECONCILE_MAX_ATTEMPTS {
+                ref_claims::dead_letter_claimed_ref(
+                    &mut tx,
+                    origin.id,
+                    &reference.facet,
+                    reference.element.as_deref(),
+                    &claim_token,
+                    &error,
+                )
                 .await
             } else {
                 let delay_secs = reconcile_retry_delay_secs(attempts);
-                sqlx::query(sql!(
-                    "UPDATE node_reconcile_queue
-                     SET attempts = attempts + 1,
-                         last_error = $5,
-                         claim_token = '',
-                         claim_generation = 0,
-                         claimed_at = NULL,
-                         next_attempt_at = NOW() + ($6 * INTERVAL '1 second'),
-                         updated_at = NOW()
-                     WHERE node_id = $1
-                       AND facet = $2
-                       AND element = COALESCE($3, '')
-                       AND claim_token = $4
-                       AND generation = claim_generation"
-                ))
-                .bind(origin.id)
-                .bind(&reference.facet)
-                .bind(reference.element.as_deref())
-                .bind(&claim_token)
-                .bind(&error)
-                .bind(delay_secs)
-                .execute(&mut *tx)
+                ref_claims::retry_claimed_ref(
+                    &mut tx,
+                    origin.id,
+                    &reference.facet,
+                    reference.element.as_deref(),
+                    &claim_token,
+                    &error,
+                    delay_secs,
+                )
                 .await
             }
             .map_err(|err| Status::internal(format!("complete reconcile failure: {err}")))?;
-            if next_attempt >= NODE_RECONCILE_MAX_ATTEMPTS && result.rows_affected() != 0 {
-                pplx_space_metrics::reconcile::queue_dead_letter(&facet_for_metrics);
+            if next_attempt >= NODE_RECONCILE_MAX_ATTEMPTS && transitioned != 0 {
+                pplx_space_reconcile_metrics::queue_dead_letter(&facet_for_metrics);
             }
-            if result.rows_affected() != 0 {
+            if transitioned != 0 {
                 record_facet_apply_failed_condition(&mut tx, origin.id, &reference, &error).await?;
             }
-            failed = failed.saturating_add(result.rows_affected());
+            failed = failed.saturating_add(transitioned);
 
-            sqlx::query(sql!(
-                "UPDATE node_reconcile_queue
-                 SET claim_token = '',
-                     claim_generation = 0,
-                     claimed_at = NULL,
-                     next_attempt_at = NOW(),
-                     updated_at = NOW()
-                 WHERE node_id = $1
-                   AND facet = $2
-                   AND element = COALESCE($3, '')
-                   AND claim_token = $4"
-            ))
-            .bind(origin.id)
-            .bind(&reference.facet)
-            .bind(reference.element.as_deref())
-            .bind(&claim_token)
-            .execute(&mut *tx)
+            ref_claims::release_claimed_ref(
+                &mut tx,
+                origin.id,
+                &reference.facet,
+                reference.element.as_deref(),
+                &claim_token,
+            )
             .await
             .map_err(|err| Status::internal(format!("release refreshed failed ref: {err}")))?;
         }
@@ -1759,94 +1501,24 @@ impl ClusterApi for ClusterApiService {
             }));
         }
 
-        let sandbox_ids = states
+        let reports = states
             .iter()
-            .map(|state| state.sandbox_id.as_uuid())
-            .collect::<Vec<_>>();
-        let protocols = states
-            .iter()
-            .map(|state| state.protocol.as_str())
-            .collect::<Vec<_>>();
-        let guest_ports = states
-            .iter()
-            .map(|state| i32::from(state.guest_port))
-            .collect::<Vec<_>>();
-        let apply_states = states
-            .iter()
-            .map(|state| state.apply_state.as_str())
-            .collect::<Vec<_>>();
-        let errors = states
-            .iter()
-            .map(|state| state.error.as_deref())
-            .collect::<Vec<_>>();
-        let bridge_statuses = states
-            .iter()
-            .map(|state| state.bridge_status.as_deref())
-            .collect::<Vec<_>>();
-        let service_generations = states
-            .iter()
-            .map(|state| state.service_generation.as_deref())
+            .map(
+                |state| pplx_space_sandbox_store::port_exposures::ApplyStateReport {
+                    sandbox_id: state.sandbox_id,
+                    protocol: state.protocol.as_str(),
+                    guest_port: i32::from(state.guest_port),
+                    apply_state: state.apply_state.as_str(),
+                    error: state.error.as_deref(),
+                    bridge_status: state.bridge_status.as_deref(),
+                    service_generation: state.service_generation.as_deref(),
+                },
+            )
             .collect::<Vec<_>>();
 
-        let missed = sqlx::query_as::<_, PortExposureApplyMissRow>(sql!(
-            "WITH input AS (
-                 SELECT *
-                 FROM UNNEST(
-                     $1::UUID[],
-                     $2::TEXT[],
-                     $3::INT[],
-                     $4::TEXT[],
-                     $5::TEXT[],
-                     $7::TEXT[],
-                     $8::TEXT[]
-                 ) AS input(sandbox_id, protocol, guest_port, apply_state, error,
-                            bridge_status, service_generation)
-             ),
-             updated AS (
-                 UPDATE sandbox_port_exposures spe
-                 SET apply_state = input.apply_state,
-                     last_applied_node_id =
-                         CASE WHEN input.apply_state = 'applied'
-                              THEN $6
-                              ELSE spe.last_applied_node_id
-                         END,
-                     last_error =
-                         CASE WHEN input.apply_state = 'failed'
-                              THEN input.error
-                              ELSE NULL
-                         END,
-                     last_bridge_status =
-                         COALESCE(input.bridge_status, spe.last_bridge_status),
-                     last_applied_bridge_generation =
-                         COALESCE(input.service_generation, spe.last_applied_bridge_generation),
-                     last_observed_at = NOW(),
-                     updated_at = NOW()
-                 FROM input
-                 JOIN sandboxes s ON s.id = input.sandbox_id
-                 WHERE spe.sandbox_id = input.sandbox_id
-                   AND spe.protocol = input.protocol
-                   AND spe.guest_port = input.guest_port
-                   AND spe.sandbox_id = s.id
-                   AND s.active_node_id = $6
-                 RETURNING spe.sandbox_id, spe.protocol, spe.guest_port
-             )
-             SELECT input.sandbox_id, input.protocol, input.guest_port
-             FROM input
-             LEFT JOIN updated
-               ON updated.sandbox_id = input.sandbox_id
-              AND updated.protocol = input.protocol
-              AND updated.guest_port = input.guest_port
-             WHERE updated.sandbox_id IS NULL"
-        ))
-        .bind(sandbox_ids)
-        .bind(protocols)
-        .bind(guest_ports)
-        .bind(apply_states)
-        .bind(errors)
-        .bind(origin.id)
-        .bind(bridge_statuses)
-        .bind(service_generations)
-        .fetch_all(&self.pool)
+        let missed = pplx_space_sandbox_store::port_exposures::record_apply_states(
+            &self.db, origin.id, &reports,
+        )
         .await
         .map_err(|err| Status::internal(format!("update sandbox port exposure states: {err}")))?;
 
@@ -1929,4 +1601,40 @@ impl ClusterApi for ClusterApiService {
     ) -> Result<Response<crate::proto::GetExecutionCurrencyResponse>, Status> {
         ClusterApiService::get_execution_currency(self, request).await
     }
+
+    async fn fetch_firewall_rules(
+        &self,
+        request: Request<crate::proto::FetchFirewallRulesRequest>,
+    ) -> Result<Response<crate::proto::FetchFirewallRulesResponse>, Status> {
+        ClusterApiService::fetch_firewall_rules(self, request).await
+    }
+
+    async fn report_firewall_rules(
+        &self,
+        request: Request<crate::proto::ReportFirewallRulesRequest>,
+    ) -> Result<Response<crate::proto::ReportFirewallRulesResponse>, Status> {
+        ClusterApiService::report_firewall_rules(self, request).await
+    }
+}
+
+/// The node cache partition a release's stored binding puts its build in:
+/// `None` for the legacy partition, which holds unbound builds and builds bound
+/// to the initial environment, or the environment otherwise. Compared as the
+/// stored text, so a binding that doesn't parse is its own partition.
+fn release_cache_partition(environment: Option<&str>) -> Option<&str> {
+    environment.filter(|environment| {
+        *environment
+            != pplx_space_execution_catalog::catalog::initial_environment_reference().to_string()
+    })
+}
+
+/// The spelling template-manager keys its cached builds, release pins and GC
+/// protections on: a bare digest gains its `sha256:` prefix, as the
+/// manager's pull records it. The latest listing and the warm-pool set name
+/// one release per digest, which can be the bare spelling's, so returning
+/// `template_releases.hash` as stored would leave that build unpinned and
+/// unprotected on the node. A value that doesn't parse goes out as stored.
+fn cached_build_hash(hash: String) -> String {
+    hash.parse::<pplx_space_content_digest::ContentHash>()
+        .map_or(hash, |parsed| parsed.to_string())
 }

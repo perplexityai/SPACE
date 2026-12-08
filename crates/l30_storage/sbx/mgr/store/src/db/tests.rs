@@ -137,12 +137,19 @@ fn node_execution_cleanup_acknowledgements_are_retryable_and_fenced() {
         Some(fourth.current())
     );
 }
-use pplx_space_common_core::types::{
-    Arch, ArtifactComponentKind, ArtifactComponentMetadata, ArtifactFormat, ArtifactVersion,
+use pplx_space_accounts::UserId;
+use pplx_space_auto_lifecycle::{
     AutoLifecycleConditionSet, AutoLifecycleConditionSetId, AutoLifecycleIdleAction,
-    AutoLifecycleStage, Digest, ExecutionMetadata, LinuxPid, LinuxUid, SandboxActivationAttemptId,
-    SandboxId, UserId, VsockCid,
+    AutoLifecycleStage,
 };
+use pplx_space_content_digest::Digest;
+use pplx_space_cpu_arch::Arch;
+use pplx_space_execution_spec::{
+    ArtifactComponentKind, ArtifactComponentMetadata, ExecutionMetadata,
+};
+use pplx_space_execution_spec::{ArtifactFormat, ArtifactVersion};
+use pplx_space_linux_ids::{LinuxPid, LinuxUid, VsockCid};
+use pplx_space_sandbox_model::{SandboxActivationAttemptId, SandboxId};
 use uuid::Uuid;
 
 #[test]
@@ -223,7 +230,11 @@ fn periodic_recovery_bounds_discovery_and_advances_past_retained_or_malformed_ro
     let mut exits = PeriodicLifecycleRecoveryScan::runtime_exits();
     let running = periodic_lifecycle_recovery_batch(&conn, &mut exits).unwrap();
     assert_eq!(running.len(), 128);
-    assert!(running.iter().all(|row| row.state == SandboxState::Started));
+    assert!(
+        running
+            .iter()
+            .all(|row| row.state.is_unowned(SandboxState::Started))
+    );
     let mut cursor = PeriodicLifecycleRecoveryScan::default();
     assert!(
         periodic_lifecycle_recovery_batch(&conn, &mut cursor)
@@ -271,9 +282,9 @@ fn periodic_recovery_bounds_discovery_and_advances_past_retained_or_malformed_ro
 fn cleanup_intent_cannot_be_replaced_by_suspend_or_resident_completion() {
     let conn = test_conn();
     for cleanup_state in [
-        SandboxState::Deleting,
-        SandboxState::CleanupRequired,
-        SandboxState::CleanupFailed,
+        SandboxStatus::from(SandboxState::Deleting),
+        SandboxStatus::CLEANUP_REQUIRED,
+        SandboxStatus::CLEANUP_FAILED,
     ] {
         let id = SandboxId::new().to_string();
         insert_test_sandbox(
@@ -281,6 +292,10 @@ fn cleanup_intent_cannot_be_replaced_by_suspend_or_resident_completion() {
             TestSandboxInsert::new(&id, "sandbox1", cleanup_state),
         );
         assert!(set_cleanup_intent(&conn, &id, false, CleanupCompletion::DeleteRow).unwrap());
+        let expected = match cleanup_state.cleanup() {
+            Some(cleanup) => SandboxStatus::owned(Teardown::Deleting, cleanup),
+            None => SandboxState::Deleting.into(),
+        };
         for stale_completion in [
             &edges::PAUSE_BEGIN,
             &edges::PAUSE_COMPLETE,
@@ -290,13 +305,13 @@ fn cleanup_intent_cannot_be_replaced_by_suspend_or_resident_completion() {
             assert_eq!(
                 update_state_from(&conn, &id, stale_completion).unwrap(),
                 StateWriteOutcome::Refused {
-                    found: cleanup_state,
+                    found: expected,
                     refusal: StateWriteRefusal::Guard(StateWriteGuard::CleanupOwned),
                 }
             );
-            assert!(!begin_suspend(&conn, &id).unwrap());
+            assert!(!begin_suspend(&conn, &id, LocalArtifactId::new()).unwrap());
             let row = get_sandbox(&conn, &id).unwrap().unwrap();
-            assert_eq!(row.state, cleanup_state);
+            assert_eq!(row.state, expected);
             assert_eq!(row.cleanup_completion, Some(CleanupCompletion::DeleteRow));
         }
     }
@@ -305,8 +320,8 @@ fn cleanup_intent_cannot_be_replaced_by_suspend_or_resident_completion() {
         &conn,
         TestSandboxInsert::new(&id, "sandbox2", SandboxState::Paused),
     );
-    assert!(begin_suspend(&conn, &id).unwrap());
-    assert!(!begin_suspend(&conn, &id).unwrap());
+    assert!(begin_suspend(&conn, &id, LocalArtifactId::new()).unwrap());
+    assert!(!begin_suspend(&conn, &id, LocalArtifactId::new()).unwrap());
 }
 
 #[test]
@@ -366,14 +381,14 @@ fn application_state_write_updates_only_state_changed_at() {
     assert_eq!(
         outcome,
         StateWriteOutcome::Applied {
-            from: SandboxState::Started
+            from: SandboxStatus::from(SandboxState::Started)
         }
     );
     assert_eq!(after_transition.0, after_transition.1);
     assert_eq!(
         retry_outcome,
         StateWriteOutcome::Applied {
-            from: SandboxState::Paused
+            from: SandboxStatus::from(SandboxState::Paused)
         }
     );
     assert_eq!(after_retry, after_transition.0);
@@ -416,7 +431,7 @@ fn every_allowed_state_transition_tracks_the_change_time() {
                 assert_eq!(
                     update_state_from_states(&conn, &sandbox_id, StateSet::of(&[from]), to)
                         .unwrap(),
-                    StateWriteOutcome::Applied { from },
+                    StateWriteOutcome::Applied { from: from.into() },
                     "{from} -> {to}"
                 );
             }
@@ -424,9 +439,12 @@ fn every_allowed_state_transition_tracks_the_change_time() {
             // Assert
             let (state, state_changed_at, updated_at): (String, String, String) = conn
                 .query_row(
-                    "SELECT state, state_changed_at, updated_at
+                    &format!(
+                        "SELECT {}, state_changed_at, updated_at
                      FROM sandboxes
                      WHERE id = ?1",
+                        crate::db::fixture::STATUS_LABEL_SQL
+                    ),
                     params![sandbox_id],
                     |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                 )
@@ -479,20 +497,23 @@ fn specialized_state_writers_track_the_change_time() {
 
     // Assert
     for (id, expected_state) in [
-        ("restore", SandboxState::Paused),
-        ("cleanup", SandboxState::CleanupRequired),
-        ("quarantine", SandboxState::Quarantined),
+        ("restore", SandboxStatus::from(SandboxState::Paused)),
+        ("cleanup", SandboxStatus::CLEANUP_REQUIRED),
+        ("quarantine", SandboxStatus::from(SandboxState::Quarantined)),
     ] {
         let (state, state_changed_at, updated_at): (String, String, String) = conn
             .query_row(
-                "SELECT state, state_changed_at, updated_at
+                &format!(
+                    "SELECT {}, state_changed_at, updated_at
                  FROM sandboxes
                  WHERE id = ?1",
+                    crate::db::fixture::STATUS_LABEL_SQL
+                ),
                 params![id],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .unwrap();
-        assert_eq!(state, expected_state.as_str(), "{id}");
+        assert_eq!(state, expected_state.legacy_label(), "{id}");
         assert_ne!(state_changed_at, "123", "{id}");
         assert_eq!(state_changed_at, updated_at, "{id}");
     }
@@ -711,8 +732,8 @@ fn a_type_mismatched_column_makes_one_row_malformed_not_the_whole_scan() {
 fn quarantine_recovery_candidate_scan_propagates_statement_failures() {
     let directory = tempfile::tempdir().unwrap();
     let database_path = directory.path().join("sandbox-manager.db");
-    let mut conn = Connection::open_at(&database_path).unwrap();
-    create_test_schema(&mut conn);
+    create_test_schema_on_disk(&database_path);
+    let conn = Connection::open_at(&database_path).unwrap();
     setup_quarantine_recovery_episode(
         &conn,
         SandboxQuarantineReasonCode::RestoreFirecrackerLaunchFailed,
@@ -1039,38 +1060,225 @@ fn access_idle_policy() -> AutoLifecyclePolicy {
 }
 
 #[test]
-fn sandbox_lifecycle_counts_groups_durable_rows() {
+fn sandbox_status_counts_preserve_rows_across_runtime_versions_and_legacy_metadata() {
     let conn = test_conn();
+    let versions = [
+        ("old-a", "abc00101", SandboxState::Started, "fc", "1.15.1"),
+        (
+            "old-b",
+            "abc00102",
+            SandboxState::Started,
+            "firecracker",
+            "1.15.1",
+        ),
+        ("new", "abc00103", SandboxState::Started, "fc", "1.17.0"),
+        (
+            "stored",
+            "abc00104",
+            SandboxState::Suspended,
+            "fc",
+            "1.17.0",
+        ),
+        ("other", "abc00110", SandboxState::Started, "ch", "49.0"),
+    ];
+    for (id, uuid8, state, runtime, version) in versions {
+        insert_test_sandbox(&conn, TestSandboxInsert::new(id, uuid8, state));
+        conn.execute(
+            sql!("UPDATE sandboxes SET runtime = ?2 WHERE id = ?1"),
+            params![id, runtime],
+        )
+        .unwrap();
+        let execution = ExecutionMetadata::new(
+            RuntimeIdentity {
+                kind: runtime.parse().unwrap(),
+                version: RuntimeVersion::parse(version).unwrap(),
+            },
+            ExecutionMetadata::initial_firecracker(Arch::Aarch64, vec![]).guest(),
+            None,
+            vec![],
+        )
+        .unwrap();
+        upsert_sandbox_execution_metadata(&conn, id, &execution).unwrap();
+        assert_eq!(
+            get_sandbox(&conn, id).unwrap().unwrap().execution_metadata,
+            Some(execution),
+        );
+    }
+
+    // Raw JSON is reserved for legacy and corrupt rows that the typed writer
+    // cannot produce. A valid runtime alone is not valid execution metadata.
+    let legacy = [
+        ("missing", "abc00105", SandboxState::Started, "fc", None),
+        (
+            "corrupt",
+            "abc00106",
+            SandboxState::Started,
+            "fc",
+            Some("{"),
+        ),
+        (
+            "scalar",
+            "abc00107",
+            SandboxState::Started,
+            "fc",
+            Some(r#"{"runtime":42}"#),
+        ),
+        (
+            "invalid",
+            "abc00108",
+            SandboxState::Started,
+            "fc",
+            Some(r#"{"runtime":{"kind":"firecracker","version":""}}"#),
+        ),
+        (
+            "unknown",
+            "abc00109",
+            SandboxState::Started,
+            "unrecognized",
+            None,
+        ),
+        (
+            "missing-guest",
+            "abc00111",
+            SandboxState::Started,
+            "fc",
+            Some(r#"{"runtime":{"kind":"firecracker","version":"1.17.0"}}"#),
+        ),
+    ];
+    for (id, uuid8, state, runtime, execution) in legacy {
+        insert_test_sandbox(&conn, TestSandboxInsert::new(id, uuid8, state));
+        conn.execute(
+            sql!("UPDATE sandboxes SET runtime = ?2, execution_metadata_json = ?3 WHERE id = ?1"),
+            params![id, runtime, execution],
+        )
+        .unwrap();
+        assert!(
+            get_sandbox(&conn, id)
+                .unwrap()
+                .unwrap()
+                .execution_metadata
+                .is_none()
+        );
+    }
+
+    let counts = sandbox_status_counts(&conn).unwrap();
+    assert_eq!(counts.iter().map(|count| count.count).sum::<u64>(), 11);
+    let actual: Vec<_> = counts
+        .iter()
+        .map(|count| {
+            (
+                count.state,
+                count.cleanup_state,
+                count.runtime,
+                count
+                    .runtime_version
+                    .as_ref()
+                    .map(|version| version.as_str()),
+                count.count,
+            )
+        })
+        .collect();
+    assert_eq!(
+        actual,
+        vec![
+            (SandboxState::Started, None, None, None, 1),
+            (
+                SandboxState::Started,
+                None,
+                Some(RuntimeKind::Firecracker),
+                None,
+                5
+            ),
+            (
+                SandboxState::Started,
+                None,
+                Some(RuntimeKind::Firecracker),
+                Some("1.15.1"),
+                2
+            ),
+            (
+                SandboxState::Started,
+                None,
+                Some(RuntimeKind::Firecracker),
+                Some("1.17.0"),
+                1
+            ),
+            (
+                SandboxState::Started,
+                None,
+                Some(RuntimeKind::CloudHypervisor),
+                Some("49.0"),
+                1
+            ),
+            (
+                SandboxState::Suspended,
+                None,
+                Some(RuntimeKind::Firecracker),
+                Some("1.17.0"),
+                1
+            ),
+        ]
+    );
+
+    conn.execute(sql!("DELETE FROM sandboxes WHERE id = ?1"), ["new"])
+        .unwrap();
+    let counts = sandbox_status_counts(&conn).unwrap();
+    assert_eq!(counts.iter().map(|count| count.count).sum::<u64>(), 10);
+    assert!(!counts.iter().any(|count| {
+        count.state == SandboxState::Started
+            && count
+                .runtime_version
+                .as_ref()
+                .is_some_and(|version| version.as_str() == "1.17.0")
+    }));
+}
+
+#[test]
+fn sandbox_status_counts_keep_each_lifecycle_and_cleanup_pair_apart() {
+    let conn = test_conn();
+    // Plain, required and failed rows share `stopping`; plain and failed rows
+    // share `deleting`.
     for (id, uuid8, state) in [
-        ("started-1", "abc00001", SandboxState::Started),
-        ("started-2", "abc00002", SandboxState::Started),
-        ("cleanup-suspend", "abc00003", SandboxState::CleanupFailed),
-        ("cleanup-delete", "abc00004", SandboxState::CleanupFailed),
+        (
+            "started",
+            "abc00001",
+            SandboxStatus::from(SandboxState::Started),
+        ),
+        (
+            "stopping",
+            "abc00002",
+            SandboxStatus::from(SandboxState::Stopping),
+        ),
+        ("stop-required", "abc00003", SandboxStatus::CLEANUP_REQUIRED),
+        ("stop-failed", "abc00004", SandboxStatus::CLEANUP_FAILED),
+        (
+            "deleting",
+            "abc00005",
+            SandboxStatus::from(SandboxState::Deleting),
+        ),
+        ("delete-failed", "abc00006", SandboxStatus::CLEANUP_FAILED),
     ] {
         insert_test_sandbox(&conn, TestSandboxInsert::new(id, uuid8, state));
     }
-    set_cleanup_intent(
-        &conn,
-        "cleanup-suspend",
-        true,
-        CleanupCompletion::MarkSuspended,
-    )
-    .unwrap();
-    set_cleanup_intent(&conn, "cleanup-delete", false, CleanupCompletion::DeleteRow).unwrap();
+    set_cleanup_intent(&conn, "stop-failed", true, CleanupCompletion::MarkStopped).unwrap();
+    set_cleanup_intent(&conn, "delete-failed", false, CleanupCompletion::DeleteRow).unwrap();
 
-    let counts = sandbox_lifecycle_counts(&conn).unwrap();
-
+    let status = |state, cleanup_state| SandboxStatusCount {
+        state,
+        cleanup_state,
+        runtime: Some(RuntimeKind::Firecracker),
+        runtime_version: None,
+        count: 1,
+    };
     assert_eq!(
-        counts,
+        sandbox_status_counts(&conn).unwrap(),
         vec![
-            SandboxLifecycleCount {
-                state: SandboxState::CleanupFailed,
-                count: 2,
-            },
-            SandboxLifecycleCount {
-                state: SandboxState::Started,
-                count: 2,
-            },
+            status(SandboxState::Deleting, None),
+            status(SandboxState::Deleting, Some("failed")),
+            status(SandboxState::Started, None),
+            status(SandboxState::Stopping, None),
+            status(SandboxState::Stopping, Some("failed")),
+            status(SandboxState::Stopping, Some("required")),
         ]
     );
 }
@@ -1104,7 +1312,10 @@ fn suspend_publication_protects_live_and_retry_owned_suspend() {
         );
     }
 
-    for state in [SandboxState::CleanupRequired, SandboxState::CleanupFailed] {
+    for state in [
+        SandboxStatus::CLEANUP_REQUIRED,
+        SandboxStatus::CLEANUP_FAILED,
+    ] {
         assert_eq!(
             sandbox_erase_safety(state, Some(CleanupCompletion::MarkSuspended), None,),
             SandboxEraseSafety::SuspendPublicationPending,
@@ -1194,9 +1405,8 @@ fn recovered_suspended_insert_rejects_non_suspended_state_without_writing() {
 
     assert!(matches!(
         error,
-        InsertRecoveredSuspendedSandboxError::NonSuspendedInsert {
-            state: SandboxState::Quarantined
-        }
+        InsertRecoveredSuspendedSandboxError::NonSuspendedInsert { state }
+            if state.is_unowned(SandboxState::Quarantined)
     ));
     assert!(get_sandbox(&conn, &sandbox_id_string).unwrap().is_none());
 }
@@ -1451,7 +1661,7 @@ fn restore_adopt_insert_binds_volume_encryption() {
             guest_image: Default::default(),
             id,
             uuid8,
-            state: SandboxState::Restoring,
+            state: SandboxState::Restoring.into(),
             template: "seed",
             template_hash: None,
             user,
@@ -1475,7 +1685,7 @@ fn restore_adopt_insert_binds_volume_encryption() {
     let user = SandboxOwner::parse("user".to_string()).unwrap();
     let env = BTreeMap::new();
     let lifecycle = AutoLifecyclePolicy::disabled();
-    let restore_source: pplx_space_common_core::types::ExactStorageUri =
+    let restore_source: pplx_space_artifact_model::ExactStorageUri =
         "s3://snapshots/suspend/restore?region=us-east-1"
             .parse()
             .unwrap();
@@ -1535,7 +1745,7 @@ fn restore_adoption_clears_obsolete_auto_lifecycle_delete_block() {
         guest_image: Default::default(),
         id: &sandbox_id_string,
         uuid8: &uuid8,
-        state: SandboxState::Restoring,
+        state: SandboxState::Restoring.into(),
         template: "seed",
         template_hash: None,
         user: &user,
@@ -1558,7 +1768,7 @@ fn restore_adoption_clears_obsolete_auto_lifecycle_delete_block() {
             guest_image: Default::default(),
             id: &sandbox_id_string,
             uuid8: &uuid8,
-            state: SandboxState::Created,
+            state: SandboxState::Created.into(),
             template: ORPHANED_SANDBOX_TEMPLATE,
             template_hash: None,
             user: &ORPHANED_SANDBOX_OWNER,
@@ -1595,7 +1805,7 @@ fn restore_adoption_clears_obsolete_auto_lifecycle_delete_block() {
     )
     .unwrap();
 
-    let restore_source: pplx_space_common_core::types::ExactStorageUri =
+    let restore_source: pplx_space_artifact_model::ExactStorageUri =
         "s3://snapshots/suspend/restore?region=us-east-1"
             .parse()
             .unwrap();
@@ -1753,7 +1963,7 @@ fn insert_sandbox_persists_only_explicit_rootfs_size_override() {
 #[test]
 fn insert_sandbox_persists_effective_disk_io_limits() {
     let conn = crate::db::test_conn();
-    let expected = pplx_space_common_core::types::DiskIoLimits::try_new(5_000, 200).unwrap();
+    let expected = pplx_space_execution_spec::DiskIoLimits::try_new(5_000, 200).unwrap();
 
     insert_test_sandbox(
         &conn,
@@ -1788,9 +1998,12 @@ fn suspend_snapshot_publication_exposes_identity_only_with_terminal_state() {
         crate::auto_lifecycle_delete_receipts::RouteIdentityProvenance::Unfenced,
     )
     .unwrap();
-    begin_suspend(&conn, &sandbox_id).unwrap();
+    begin_suspend(&conn, &sandbox_id, LocalArtifactId::new()).unwrap();
     let accepted = get_sandbox(&conn, &sandbox_id).unwrap().unwrap();
-    assert_eq!(accepted.state, SandboxState::Suspending);
+    assert_eq!(
+        accepted.state,
+        SandboxStatus::from(SandboxState::Suspending)
+    );
     assert!(accepted.current_local_artifact_id.is_none());
     assert!(accepted.current_local_artifact_kind.is_none());
     assert!(accepted.current_local_artifact_origin.is_none());
@@ -1805,7 +2018,10 @@ fn suspend_snapshot_publication_exposes_identity_only_with_terminal_state() {
     .unwrap();
 
     let published = get_sandbox(&conn, &sandbox_id).unwrap().unwrap();
-    assert_eq!(published.state, SandboxState::Suspended);
+    assert_eq!(
+        published.state,
+        SandboxStatus::from(SandboxState::Suspended)
+    );
     assert_eq!(published.current_local_artifact_id, Some(local_artifact_id));
     assert_eq!(
         published.current_local_artifact_kind,
@@ -1844,7 +2060,27 @@ fn teardown_suspend_keeps_the_runtime_until_the_staged_artifact_is_durable() {
     let local_artifact_id = LocalArtifactId::new();
     let generation = ExecutionGeneration::new(1).unwrap();
 
-    begin_teardown_suspend(&conn, "sandbox-1", generation).unwrap();
+    begin_teardown_suspend(&conn, "sandbox-1", generation, local_artifact_id).unwrap();
+    let wrong = LocalArtifactId::new();
+    let before = get_sandbox(&conn, "sandbox-1").unwrap().unwrap();
+    assert!(
+        stage_teardown_suspend_artifact(
+            &conn,
+            "sandbox-1",
+            generation,
+            wrong,
+            "/cache/sandbox-1/wrong",
+        )
+        .is_err()
+    );
+    let after = get_sandbox(&conn, "sandbox-1").unwrap().unwrap();
+    assert_eq!(after.state, before.state);
+    assert_eq!(
+        after.current_local_artifact_id,
+        before.current_local_artifact_id
+    );
+    assert_eq!(after.updated_at, before.updated_at);
+    assert!(get_local_artifact(&conn, wrong).unwrap().is_none());
     stage_teardown_suspend_artifact(
         &conn,
         "sandbox-1",
@@ -1855,7 +2091,7 @@ fn teardown_suspend_keeps_the_runtime_until_the_staged_artifact_is_durable() {
     .unwrap();
 
     let staged = get_sandbox(&conn, "sandbox-1").unwrap().unwrap();
-    assert_eq!(staged.state, SandboxState::Suspending);
+    assert_eq!(staged.state, SandboxStatus::from(SandboxState::Suspending));
     assert_eq!(staged.current_local_artifact_id, Some(local_artifact_id));
     assert!(
         teardown_suspend_status(&conn, "sandbox-1")
@@ -1921,7 +2157,7 @@ fn retried_suspend_cleanup_retains_publication_identity_for_pinned_artifact() {
     )
     .unwrap();
     let local_artifact_id = LocalArtifactId::new();
-    begin_teardown_suspend(&conn, &sandbox_id, generation).unwrap();
+    begin_teardown_suspend(&conn, &sandbox_id, generation, local_artifact_id).unwrap();
     stage_teardown_suspend_artifact(
         &conn,
         &sandbox_id,
@@ -1935,7 +2171,10 @@ fn retried_suspend_cleanup_retains_publication_identity_for_pinned_artifact() {
         .unwrap();
 
     let published = get_sandbox(&conn, &sandbox_id).unwrap().unwrap();
-    assert_eq!(published.state, SandboxState::Suspended);
+    assert_eq!(
+        published.state,
+        SandboxStatus::from(SandboxState::Suspended)
+    );
     assert_eq!(published.current_local_artifact_id, Some(local_artifact_id));
     assert_eq!(
         published.space_api_route_identity.execution_generation,
@@ -1951,7 +2190,13 @@ fn teardown_suspend_journal_persists_the_local_execution_lease() {
         &conn,
         TestSandboxInsert::new("sandbox-1", "sandbox1", SandboxState::Paused),
     );
-    begin_teardown_suspend(&conn, "sandbox-1", ExecutionGeneration::new(7).unwrap()).unwrap();
+    begin_teardown_suspend(
+        &conn,
+        "sandbox-1",
+        ExecutionGeneration::new(7).unwrap(),
+        LocalArtifactId::new(),
+    )
+    .unwrap();
 
     let (payload, dedup_key): (String, String) = conn
         .query_row(
@@ -2081,7 +2326,7 @@ fn restaging_the_same_teardown_artifact_preserves_its_durability_marker() {
     let local_artifact_id = LocalArtifactId::new();
     let generation = ExecutionGeneration::new(1).unwrap();
 
-    begin_teardown_suspend(&conn, "sandbox-1", generation).unwrap();
+    begin_teardown_suspend(&conn, "sandbox-1", generation, local_artifact_id).unwrap();
     stage_teardown_suspend_artifact(
         &conn,
         "sandbox-1",
@@ -2134,7 +2379,7 @@ fn suspended_cleanup_completion_dedupes_prior_suspend_row() {
     );
 
     // First suspend: Paused -> Suspending -> Suspended pinned on A1.
-    begin_suspend(&conn, "sandbox-1").unwrap();
+    begin_suspend(&conn, "sandbox-1", LocalArtifactId::new()).unwrap();
     let a1 = LocalArtifactId::new();
     complete_row_intent_cleanup(
         &conn,
@@ -2147,7 +2392,7 @@ fn suspended_cleanup_completion_dedupes_prior_suspend_row() {
 
     // Simulate a wake-and-resuspend cycle, including its stable paused state.
     state_write_fixtures::force_state(&conn, "sandbox-1", SandboxState::Paused);
-    assert!(begin_suspend(&conn, "sandbox-1").unwrap());
+    assert!(begin_suspend(&conn, "sandbox-1", LocalArtifactId::new()).unwrap());
     let a2 = LocalArtifactId::new();
     complete_row_intent_cleanup(
         &conn,
@@ -2204,7 +2449,7 @@ fn publish_restored_suspended_artifact_dedupes_prior_suspend_row() {
         &conn,
         TestSandboxInsert::new("sandbox-1", "sandbox1", SandboxState::Paused),
     );
-    begin_suspend(&conn, "sandbox-1").unwrap();
+    begin_suspend(&conn, "sandbox-1", LocalArtifactId::new()).unwrap();
     let a1 = LocalArtifactId::new();
     complete_row_intent_cleanup(
         &conn,
@@ -2287,7 +2532,7 @@ fn materializing_a_stopped_sandbox_keeps_the_artifact_pin_it_was_evacuated_with(
         insert_restore_transfer_scope(
             &conn,
             "sandbox-1",
-            pplx_space_common_core::types::TransferScopeId::new(),
+            pplx_space_snapshot_model::TransferScopeId::new(),
             None,
             None,
             "/space/cache/restore-staging/evacuated-stopped",
@@ -2301,9 +2546,12 @@ fn materializing_a_stopped_sandbox_keeps_the_artifact_pin_it_was_evacuated_with(
 
     let (state, pin, kind, origin): (String, Option<String>, Option<String>, Option<String>) = conn
         .query_row(
-            "SELECT state, current_local_artifact_id, current_local_artifact_kind,
+            &format!(
+                "SELECT {}, current_local_artifact_id, current_local_artifact_kind,
                     current_local_artifact_origin
              FROM sandboxes WHERE id = 'sandbox-1'",
+                crate::db::fixture::STATUS_LABEL_SQL
+            ),
             [],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
@@ -2587,7 +2835,10 @@ fn materializing_a_stopped_sandbox_replaces_a_row_already_holding_that_artifact(
     assert_eq!(row.local_path, stop_path);
     assert_eq!(
         conn.query_row(
-            "SELECT state FROM sandboxes WHERE id = 'sandbox-1'",
+            &format!(
+                "SELECT {} FROM sandboxes WHERE id = 'sandbox-1'",
+                crate::db::fixture::STATUS_LABEL_SQL
+            ),
             [],
             |row| row.get::<_, String>(0),
         )
@@ -2653,7 +2904,10 @@ fn materializing_a_stopped_sandbox_refuses_a_row_that_left_restoring() {
     assert!(error.is_no_rows(), "{error:?}");
     let state: String = conn
         .query_row(
-            "SELECT state FROM sandboxes WHERE id = 'sandbox-1'",
+            &format!(
+                "SELECT {} FROM sandboxes WHERE id = 'sandbox-1'",
+                crate::db::fixture::STATUS_LABEL_SQL
+            ),
             [],
             |row| row.get(0),
         )
@@ -2737,7 +2991,7 @@ fn restored_disk_as_new_becomes_a_stopped_sandbox_without_donor_runtime_identity
         insert_restore_transfer_scope(
             &conn,
             "sandbox-1",
-            pplx_space_common_core::types::TransferScopeId::new(),
+            pplx_space_snapshot_model::TransferScopeId::new(),
             None,
             None,
             "/space/cache/restore-staging/artifact-as-new",
@@ -2754,8 +3008,11 @@ fn restored_disk_as_new_becomes_a_stopped_sandbox_without_donor_runtime_identity
         Option<String>,
     ) = conn
         .query_row(
-            "SELECT state, pid, space_api_route_generation, restore_storage_uri
+            &format!(
+                "SELECT {}, pid, space_api_route_generation, restore_storage_uri
              FROM sandboxes WHERE id = 'sandbox-1'",
+                crate::db::fixture::STATUS_LABEL_SQL
+            ),
             [],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
@@ -2853,7 +3110,7 @@ fn stopped_publication_commits_disk_identity_with_terminal_state() {
     .unwrap();
 
     let row = get_sandbox(&conn, "sandbox-1").unwrap().unwrap();
-    assert_eq!(row.state, SandboxState::Stopped);
+    assert_eq!(row.state, SandboxStatus::from(SandboxState::Stopped));
     assert_eq!(row.current_local_artifact_id, Some(local_artifact_id));
     assert_eq!(row.current_local_artifact_kind, Some(ArtifactKind::Disk));
     assert_eq!(
@@ -3371,7 +3628,7 @@ fn claim_pool_sandbox_claims_matching_required_user() {
     insert_test_sandbox(
         &conn,
         TestSandboxInsert {
-            user: pplx_space_common_core::types::TEMPLATE_MANAGER_SANDBOX_OWNER.to_string(),
+            user: pplx_space_accounts::TEMPLATE_MANAGER_SANDBOX_OWNER.to_string(),
             pool_template: Some("pool-seed".to_string()),
             ..TestSandboxInsert::new("tmplmgr-pool", "tmplpool", SandboxState::Paused)
         },
@@ -3393,7 +3650,7 @@ fn claim_pool_sandbox_claims_matching_required_user() {
         "tmplmgr-pool",
         "pool-seed",
         Some("hash"),
-        Some(&pplx_space_common_core::types::TEMPLATE_MANAGER_SANDBOX_OWNER),
+        Some(&pplx_space_accounts::TEMPLATE_MANAGER_SANDBOX_OWNER),
         &adopter_owner,
         &adopted_env,
     )
@@ -3433,13 +3690,13 @@ fn pool_adoption_rollback_restores_donor_route_identity() {
     insert_test_sandbox(
         &conn,
         TestSandboxInsert {
-            user: pplx_space_common_core::types::TEMPLATE_MANAGER_SANDBOX_OWNER.to_string(),
+            user: pplx_space_accounts::TEMPLATE_MANAGER_SANDBOX_OWNER.to_string(),
             pool_template: Some("pool-seed".to_string()),
             ..TestSandboxInsert::new(&sandbox_id, "tmplpool", SandboxState::Paused)
         },
     );
     let donor_identity_update = SpaceApiRouteIdentity {
-        route_generation: Some(pplx_space_common_core::types::RouteGeneration::new(7).unwrap()),
+        route_generation: Some(pplx_space_sandbox_model::RouteGeneration::new(7).unwrap()),
         ..Default::default()
     };
     update_space_api_route_identity(
@@ -3460,14 +3717,14 @@ fn pool_adoption_rollback_restores_donor_route_identity() {
         &sandbox_id,
         "pool-seed",
         Some("hash"),
-        Some(&pplx_space_common_core::types::TEMPLATE_MANAGER_SANDBOX_OWNER),
+        Some(&pplx_space_accounts::TEMPLATE_MANAGER_SANDBOX_OWNER),
         &adopter_owner,
         &BTreeMap::new(),
     )
     .unwrap()
     .unwrap();
     let adopted_identity = SpaceApiRouteIdentity {
-        route_generation: Some(pplx_space_common_core::types::RouteGeneration::new(8).unwrap()),
+        route_generation: Some(pplx_space_sandbox_model::RouteGeneration::new(8).unwrap()),
         ..Default::default()
     };
     update_space_api_route_identity(
@@ -3490,7 +3747,7 @@ fn pool_adoption_rollback_restores_donor_route_identity() {
         &sandbox_id,
         "pool-seed",
         Some("hash"),
-        Some(&pplx_space_common_core::types::TEMPLATE_MANAGER_SANDBOX_OWNER),
+        Some(&pplx_space_accounts::TEMPLATE_MANAGER_SANDBOX_OWNER),
         &adopter_owner,
         &BTreeMap::new(),
     )
@@ -3516,7 +3773,10 @@ fn pool_adoption_rollback_restores_donor_route_identity() {
         "a transient lifecycle fence must not look like a never-adopted row"
     );
     let cleanup_owned = get_sandbox(&conn, &sandbox_id).unwrap().unwrap();
-    assert_eq!(cleanup_owned.state, SandboxState::Suspending);
+    assert_eq!(
+        cleanup_owned.state,
+        SandboxStatus::from(SandboxState::Suspending)
+    );
     assert_eq!(
         cleanup_owned.space_api_route_identity,
         adopted_before_fence.space_api_route_identity
@@ -3552,7 +3812,7 @@ fn claim_pool_sandbox_returns_none_without_required_user_match() {
         "tenant-pool",
         "pool-seed",
         Some("hash"),
-        Some(&pplx_space_common_core::types::TEMPLATE_MANAGER_SANDBOX_OWNER),
+        Some(&pplx_space_accounts::TEMPLATE_MANAGER_SANDBOX_OWNER),
         &adopter_owner,
         &BTreeMap::new(),
     )
@@ -3834,7 +4094,7 @@ fn update_auto_lifecycle_resets_runtime_state_and_next_event() {
 }
 
 #[test]
-fn mark_quarantined_persists_current_state_and_history() {
+fn mark_quarantined_persists_current_state() {
     let conn = test_conn();
     insert_test_sandbox(
         &conn,
@@ -3850,7 +4110,7 @@ fn mark_quarantined_persists_current_state_and_history() {
     .unwrap();
 
     let row = get_sandbox(&conn, "sandbox-1").unwrap().unwrap();
-    assert_eq!(row.state, SandboxState::Quarantined);
+    assert_eq!(row.state, SandboxStatus::from(SandboxState::Quarantined));
     assert_eq!(
         row.failure_reason.as_deref(),
         Some("firecracker launch and cleanup failed")
@@ -3884,38 +4144,6 @@ fn mark_quarantined_persists_current_state_and_history() {
     assert_eq!(current.4, "firecracker launch and cleanup failed");
     assert_eq!(
         current.5,
-        SandboxQuarantineNextAction::RequiresOperatorAttention.as_str()
-    );
-
-    let history: (String, String, String, String, String) = conn
-        .query_row(
-            "SELECT quarantine_id, source, action, reason_code, next_action
-             FROM sandbox_quarantine_history
-             WHERE sandbox_id = ?1",
-            params!["sandbox-1"],
-            |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get(4)?,
-                ))
-            },
-        )
-        .unwrap();
-    assert_eq!(history.0, current.0);
-    assert_eq!(history.1, SandboxQuarantineSource::SbxManager.as_str());
-    assert_eq!(
-        history.2,
-        SandboxQuarantineHistoryAction::EnteredQuarantine.as_str()
-    );
-    assert_eq!(
-        history.3,
-        SandboxQuarantineReasonCode::ColdActivationFirecrackerLaunchFailed.as_str()
-    );
-    assert_eq!(
-        history.4,
         SandboxQuarantineNextAction::RequiresOperatorAttention.as_str()
     );
 }
@@ -3977,11 +4205,11 @@ fn activation_entry_rollbacks_and_quarantines_do_not_overwrite_newer_state() {
     );
     assert_eq!(
         get_sandbox(&conn, "cold").unwrap().unwrap().state,
-        SandboxState::Starting
+        SandboxStatus::from(SandboxState::Starting)
     );
     assert_eq!(
         get_sandbox(&conn, "restore").unwrap().unwrap().state,
-        SandboxState::Restoring
+        SandboxStatus::from(SandboxState::Restoring)
     );
     assert!(rollback_restoring(&conn, "restore", SandboxState::Suspended).unwrap());
     assert!(
@@ -3991,7 +4219,7 @@ fn activation_entry_rollbacks_and_quarantines_do_not_overwrite_newer_state() {
     );
     assert_eq!(
         get_sandbox(&conn, "restore").unwrap().unwrap().state,
-        SandboxState::Restoring
+        SandboxStatus::from(SandboxState::Restoring)
     );
     assert_eq!(
         get_sandbox(&conn, "restore")
@@ -4024,7 +4252,7 @@ fn activation_entry_rollbacks_and_quarantines_do_not_overwrite_newer_state() {
     );
     assert_eq!(
         get_sandbox(&conn, "cold").unwrap().unwrap().state,
-        SandboxState::Starting
+        SandboxStatus::from(SandboxState::Starting)
     );
 
     assert!(!rollback_restoring(&conn, "restore", SandboxState::Suspended).unwrap());
@@ -4039,7 +4267,7 @@ fn activation_entry_rollbacks_and_quarantines_do_not_overwrite_newer_state() {
     );
     assert_eq!(
         get_sandbox(&conn, "restore").unwrap().unwrap().state,
-        SandboxState::Quarantined
+        SandboxStatus::from(SandboxState::Quarantined)
     );
     assert!(
         get_sandbox(&conn, "restore")
@@ -4100,8 +4328,11 @@ fn quarantine_cleanup_records_the_current_failure() {
     );
 
     let row = get_sandbox(&conn, "failed").unwrap().unwrap();
-    assert_eq!(row.state, SandboxState::Quarantined);
-    assert_eq!(episode.completion.target_state(), Some(row.state));
+    assert_eq!(row.state, SandboxStatus::from(SandboxState::Quarantined));
+    assert_eq!(
+        episode.completion.target_state(),
+        Some(row.state.lifecycle())
+    );
     assert_eq!(row.failure_reason.as_deref(), Some("retry failed"));
     assert!(cleanup_episode(&conn, "failed").unwrap().is_none());
     assert!(
@@ -4143,12 +4374,12 @@ fn repeated_cleanup_request_preserves_failure_and_missing_artifact_evidence() {
         .unwrap();
     assert_eq!(
         get_sandbox(&conn, "suspended").unwrap().unwrap().state,
-        SandboxState::CleanupRequired,
+        SandboxStatus::CLEANUP_REQUIRED,
         "a legacy completion must not finalize a requested cleanup episode"
     );
     assert_eq!(
         get_sandbox(&conn, "suspended").unwrap().unwrap().state,
-        SandboxState::CleanupRequired,
+        SandboxStatus::CLEANUP_REQUIRED,
         "a requested cleanup episode must retain lifecycle ownership"
     );
     assert!(
@@ -4167,7 +4398,7 @@ fn repeated_cleanup_request_preserves_failure_and_missing_artifact_evidence() {
     );
 
     let row = get_sandbox(&conn, "suspended").unwrap().unwrap();
-    assert_eq!(row.state, SandboxState::CleanupFailed);
+    assert_eq!(row.state, SandboxStatus::CLEANUP_FAILED);
     assert_eq!(row.failure_reason.as_deref(), Some("inner start failed"));
     assert_eq!(
         cleanup_episode(&conn, "suspended")
@@ -4329,7 +4560,7 @@ fn a_failed_restore_naming_no_artifact_is_correctly_left_for_an_operator() {
             .unwrap(),
     );
     let row = get_sandbox(&conn, &sandbox_id).unwrap().unwrap();
-    assert_eq!(row.state, SandboxState::Quarantined);
+    assert_eq!(row.state, SandboxStatus::from(SandboxState::Quarantined));
     assert!(
         row.current_local_artifact_id.is_none(),
         "this case is the one where nothing is named, so the eligibility \
@@ -4480,7 +4711,10 @@ fn a_publishing_orphan_restore_never_becomes_an_adoption_candidate() {
     );
     let state: String = conn
         .query_row(
-            "SELECT state FROM sandboxes WHERE id = ?1",
+            &format!(
+                "SELECT {} FROM sandboxes WHERE id = ?1",
+                crate::db::fixture::STATUS_LABEL_SQL
+            ),
             params![sandbox_id.to_string()],
             |row| row.get(0),
         )
@@ -4852,7 +5086,7 @@ fn quarantine_recovery_stops_only_after_an_unbroken_run_of_plan_rejections() {
         get_sandbox(&conn, &sandbox_id.to_string())
             .unwrap()
             .map(|row| row.state),
-        Some(SandboxState::Quarantined),
+        Some(SandboxStatus::from(SandboxState::Quarantined)),
         "stopping recovery keeps the hold"
     );
     let scan = scan_quarantine_recovery_candidates(&conn).unwrap();
@@ -5742,7 +5976,7 @@ fn quarantine_adoption_completes_with_the_authority_receipt_id() {
             .is_some()
     );
     let row = get_sandbox(&conn, &sandbox_id_string).unwrap().unwrap();
-    assert_eq!(row.state, SandboxState::Suspended);
+    assert_eq!(row.state, SandboxStatus::from(SandboxState::Suspended));
     assert!(
         cleanup_episode(&conn, &sandbox_id_string)
             .unwrap()
@@ -5829,7 +6063,7 @@ fn orphan_quarantine_recovery_clears_staging_failure() {
         is_orphan_quarantine_recovery_state(&conn, &sandbox_id_string, SandboxState::Restoring,)
             .unwrap()
     );
-    let transfer_scope_id = pplx_space_common_core::types::TransferScopeId::new();
+    let transfer_scope_id = pplx_space_snapshot_model::TransferScopeId::new();
     assert!(
         insert_restore_transfer_scope(
             &conn,
@@ -5877,7 +6111,10 @@ fn orphan_quarantine_recovery_clears_staging_failure() {
     );
     let (state, failure_reason): (String, Option<String>) = conn
         .query_row(
-            "SELECT state, failure_reason FROM sandboxes WHERE id = ?1",
+            &format!(
+                "SELECT {}, failure_reason FROM sandboxes WHERE id = ?1",
+                crate::db::fixture::STATUS_LABEL_SQL
+            ),
             params![sandbox_id_string],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
@@ -5910,7 +6147,7 @@ fn canonical_restore_reclaim_requires_the_exact_attempt_and_no_runtime() {
     .unwrap();
     let generation = ExecutionGeneration::new(7).unwrap();
     let activation_attempt_id = SandboxActivationAttemptId::new();
-    let transfer_scope_id = pplx_space_common_core::types::TransferScopeId::new();
+    let transfer_scope_id = pplx_space_snapshot_model::TransferScopeId::new();
     assert!(
         insert_restore_transfer_scope(
             &conn,
@@ -5996,7 +6233,7 @@ fn retryable_restore_scope_handoff_rejects_a_after_b_and_admits_c() {
     let attempt_c = SandboxActivationAttemptId::from_uuid(
         Uuid::parse_str("019c0000-0000-7000-8000-000000000003").unwrap(),
     );
-    let scope_a = pplx_space_common_core::types::TransferScopeId::new();
+    let scope_a = pplx_space_snapshot_model::TransferScopeId::new();
     assert!(
         insert_restore_transfer_scope(
             &conn,
@@ -6090,7 +6327,7 @@ fn retryable_restore_scope_handoff_rejects_a_after_b_and_admits_c() {
             .unwrap()
             .unwrap()
             .state,
-        SandboxState::Suspended,
+        SandboxStatus::from(SandboxState::Suspended),
         "restore completion must commit lifecycle convergence"
     );
     assert!(
@@ -6124,7 +6361,7 @@ fn authoritative_restore_attempt_claims_legacy_unowned_retryable_scope() {
     )
     .unwrap();
 
-    let legacy_scope = pplx_space_common_core::types::TransferScopeId::new();
+    let legacy_scope = pplx_space_snapshot_model::TransferScopeId::new();
     assert!(
         insert_restore_transfer_scope(
             &conn,
@@ -6210,7 +6447,7 @@ fn exchanged_restore_cleanup_owner_advances_without_moving_the_scope() {
     let attempt_c = SandboxActivationAttemptId::from_uuid(
         Uuid::parse_str("019c0000-0000-7000-8000-000000000003").unwrap(),
     );
-    let exchanged_scope = pplx_space_common_core::types::TransferScopeId::new();
+    let exchanged_scope = pplx_space_snapshot_model::TransferScopeId::new();
     let staging_dir = "/space/cache/restore-staging/exchanged";
     assert!(
         insert_restore_transfer_scope(
@@ -6309,7 +6546,7 @@ fn orphan_quarantine_recovery_supports_legacy_snapshot_without_artifact_identity
     );
 
     let row = get_sandbox(&conn, &sandbox_id_string).unwrap().unwrap();
-    assert_eq!(row.state, SandboxState::Suspended);
+    assert_eq!(row.state, SandboxStatus::from(SandboxState::Suspended));
     assert_eq!(row.current_local_artifact_id, None);
     assert_eq!(row.current_local_artifact_kind, None);
     assert_eq!(row.current_local_artifact_origin, None);
@@ -6395,7 +6632,7 @@ fn mark_cleanup_required_if_no_intent_preserves_foreign_intent() {
 
     assert!(!wrote, "a persisted foreign intent must not be overwritten");
     let row = get_sandbox(&conn, "sandbox-1").unwrap().unwrap();
-    assert_eq!(row.state, SandboxState::Restoring);
+    assert_eq!(row.state, SandboxStatus::from(SandboxState::Restoring));
     assert_eq!(row.cleanup_completion, Some(CleanupCompletion::DeleteRow));
     assert_eq!(row.cleanup_keep_filesystem, Some(false));
 
@@ -6411,7 +6648,7 @@ fn mark_cleanup_required_if_no_intent_preserves_foreign_intent() {
 
     assert!(wrote);
     let row = get_sandbox(&conn, "sandbox-1").unwrap().unwrap();
-    assert_eq!(row.state, SandboxState::CleanupRequired);
+    assert_eq!(row.state, SandboxStatus::CLEANUP_REQUIRED);
     assert_eq!(
         row.cleanup_completion,
         Some(CleanupCompletion::MarkSuspended)
@@ -6461,11 +6698,11 @@ fn mark_start_succeeded_requires_starting_state() {
 
     let started = get_sandbox(&conn, "starting-sandbox").unwrap().unwrap();
     let deleting = get_sandbox(&conn, "deleting-sandbox").unwrap().unwrap();
-    assert_eq!(started.state, SandboxState::Started);
+    assert_eq!(started.state, SandboxStatus::from(SandboxState::Started));
     assert!(started.current_local_artifact_id.is_none());
     assert!(started.current_local_artifact_kind.is_none());
     assert!(started.current_local_artifact_origin.is_none());
-    assert_eq!(deleting.state, SandboxState::Deleting);
+    assert_eq!(deleting.state, SandboxStatus::from(SandboxState::Deleting));
     let receipt =
         sandbox_state_publication_metadata(&conn, std::slice::from_ref(&receipt_sandbox_id))
             .unwrap()
@@ -6583,8 +6820,8 @@ fn start_arms_access_idle_only_after_guest_readiness() {
 fn legacy_equal_route_and_operation_receipt_survives_restart_without_split_field() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("manager.sqlite");
-    let mut conn = Connection::open_at(&path).unwrap();
-    create_test_schema(&mut conn);
+    create_test_schema_on_disk(&path);
+    let conn = Connection::open_at(&path).unwrap();
     let sandbox_id = SandboxId::new().to_string();
     insert_test_sandbox(
         &conn,
@@ -6760,7 +6997,7 @@ fn generic_lifecycle_writers_reject_failed_targets() {
     ));
     assert_eq!(
         get_sandbox(&conn, "starting").unwrap().unwrap().state,
-        SandboxState::Starting
+        SandboxStatus::from(SandboxState::Starting)
     );
 }
 
@@ -6785,8 +7022,8 @@ fn mark_restore_succeeded_requires_restoring_state() {
 
     let paused = get_sandbox(&conn, "restoring-sandbox").unwrap().unwrap();
     let deleting = get_sandbox(&conn, "deleting-sandbox").unwrap().unwrap();
-    assert_eq!(paused.state, SandboxState::Paused);
-    assert_eq!(deleting.state, SandboxState::Deleting);
+    assert_eq!(paused.state, SandboxStatus::from(SandboxState::Paused));
+    assert_eq!(deleting.state, SandboxStatus::from(SandboxState::Deleting));
 }
 
 #[test]
@@ -6808,14 +7045,14 @@ fn cleanup_recovery_owns_failure_clearance_not_stale_resident_completion() {
     assert_eq!(
         update_state_from(&conn, "sandbox-1", &edges::PAUSE_ROLLBACK).unwrap(),
         StateWriteOutcome::Refused {
-            found: SandboxState::CleanupFailed,
+            found: SandboxStatus::CLEANUP_FAILED,
             refusal: StateWriteRefusal::Guard(StateWriteGuard::CleanupOwned),
         }
     );
     complete_row_intent_cleanup(&conn, "sandbox-1", CleanupCompletion::MarkStopped, None).unwrap();
 
     let row = get_sandbox(&conn, "sandbox-1").unwrap().unwrap();
-    assert_eq!(row.state, SandboxState::Stopped);
+    assert_eq!(row.state, SandboxStatus::from(SandboxState::Stopped));
     assert!(row.failure_reason.is_none());
 }
 
@@ -6840,13 +7077,13 @@ fn quarantined_state_is_not_exited_by_generic_failure_writers() {
     assert_eq!(
         update_state_from(&conn, "sandbox-1", &edges::PAUSE_ROLLBACK).unwrap(),
         StateWriteOutcome::Refused {
-            found: SandboxState::Quarantined,
+            found: SandboxStatus::from(SandboxState::Quarantined),
             refusal: StateWriteRefusal::Guard(StateWriteGuard::Quarantined),
         }
     );
 
     let row = get_sandbox(&conn, "sandbox-1").unwrap().unwrap();
-    assert_eq!(row.state, SandboxState::Quarantined);
+    assert_eq!(row.state, SandboxStatus::from(SandboxState::Quarantined));
     assert_eq!(
         row.failure_reason.as_deref(),
         Some("runtime evidence is inconsistent")
@@ -6854,7 +7091,7 @@ fn quarantined_state_is_not_exited_by_generic_failure_writers() {
 
     state_write_fixtures::apply_edge(&conn, "sandbox-1", &edges::DELETE_ADMISSION);
     let row = get_sandbox(&conn, "sandbox-1").unwrap().unwrap();
-    assert_eq!(row.state, SandboxState::Deleting);
+    assert_eq!(row.state, SandboxStatus::from(SandboxState::Deleting));
 }
 
 #[test]
@@ -6896,7 +7133,7 @@ fn direct_failure_quarantine_reasons_are_expected_state_fenced() {
             .unwrap()
         );
         let row = get_sandbox(&conn, id).unwrap().unwrap();
-        assert_eq!(row.state, SandboxState::Quarantined);
+        assert_eq!(row.state, SandboxStatus::from(SandboxState::Quarantined));
         assert_eq!(
             current_quarantine_reason_wire_value(&conn, id)
                 .unwrap()
@@ -6923,7 +7160,7 @@ fn direct_failure_quarantine_reasons_are_expected_state_fenced() {
     );
     assert_eq!(
         get_sandbox(&conn, "raced").unwrap().unwrap().state,
-        SandboxState::Deleting
+        SandboxStatus::from(SandboxState::Deleting)
     );
 }
 
@@ -6938,23 +7175,23 @@ fn net_gateway_lookup_matches_only_states_that_can_authorize_a_gateway() {
     let conn = test_conn();
 
     let states = [
-        SandboxState::Creating,
-        SandboxState::Created,
-        SandboxState::Starting,
-        SandboxState::Started,
-        SandboxState::Stopping,
-        SandboxState::Stopped,
-        SandboxState::Deleting,
-        SandboxState::Pausing,
-        SandboxState::Paused,
-        SandboxState::Resuming,
-        SandboxState::Checkpointing,
-        SandboxState::Suspending,
-        SandboxState::Suspended,
-        SandboxState::Restoring,
-        SandboxState::CleanupRequired,
-        SandboxState::CleanupFailed,
-        SandboxState::Failed,
+        SandboxStatus::from(SandboxState::Creating),
+        SandboxStatus::from(SandboxState::Created),
+        SandboxStatus::from(SandboxState::Starting),
+        SandboxStatus::from(SandboxState::Started),
+        SandboxStatus::from(SandboxState::Stopping),
+        SandboxStatus::from(SandboxState::Stopped),
+        SandboxStatus::from(SandboxState::Deleting),
+        SandboxStatus::from(SandboxState::Pausing),
+        SandboxStatus::from(SandboxState::Paused),
+        SandboxStatus::from(SandboxState::Resuming),
+        SandboxStatus::from(SandboxState::Checkpointing),
+        SandboxStatus::from(SandboxState::Suspending),
+        SandboxStatus::from(SandboxState::Suspended),
+        SandboxStatus::from(SandboxState::Restoring),
+        SandboxStatus::CLEANUP_REQUIRED,
+        SandboxStatus::CLEANUP_FAILED,
+        SandboxStatus::from(SandboxState::Failed),
     ];
 
     for (index, state) in states.into_iter().enumerate() {
@@ -7015,43 +7252,21 @@ fn pause_failed_quarantine_recovers_to_definitive_runtime_state() {
         let sandbox_id = pause_failed_test_row(&conn);
         let id = sandbox_id.to_string();
         assert!(recover_pause_failed_quarantine(&conn, &sandbox_id, target).unwrap());
-        let recovered: (String, Option<String>, Option<String>, Option<String>, bool) = conn
+        let recovered: (String, Option<String>, bool) = conn
             .query_row(
-                "SELECT s.state,
+                "SELECT CASE WHEN s.cleanup_state IS NULL THEN s.state ELSE 'cleanup_' || s.cleanup_state END,
                         s.failure_reason,
-                        history.action,
-                        history.next_action,
                         NOT EXISTS (
                             SELECT 1 FROM sandbox_quarantine_state
                              WHERE sandbox_id = s.id
                         )
                    FROM sandboxes s
-                   LEFT JOIN sandbox_quarantine_history history
-                     ON history.sandbox_id = s.id
-                    AND history.action IN ('recovered_to_started', 'recovered_to_paused')
                   WHERE s.id = ?1",
                 params![id],
-                |row| {
-                    Ok((
-                        row.get(0)?,
-                        row.get(1)?,
-                        row.get(2)?,
-                        row.get(3)?,
-                        row.get(4)?,
-                    ))
-                },
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .unwrap();
-        assert_eq!(
-            recovered,
-            (
-                target.sandbox_state().to_string(),
-                None,
-                Some(target.history_action().to_string()),
-                None,
-                true,
-            )
-        );
+        assert_eq!(recovered, (target.sandbox_state().to_string(), None, true));
         assert!(!recover_pause_failed_quarantine(&conn, &sandbox_id, target).unwrap());
     }
 }
@@ -7386,7 +7601,10 @@ fn startup_resident_settlement_keeps_only_current_receipts_atomically() {
             }
         }
         let row = get_sandbox(&conn, &id).unwrap().unwrap();
-        assert_eq!(row.state, if committed { target } else { initial });
+        assert_eq!(
+            row.state,
+            SandboxStatus::from(if committed { target } else { initial })
+        );
         assert_eq!(
             current_quarantine_reason_wire_value(&conn, &id)
                 .unwrap()
@@ -7464,7 +7682,7 @@ fn startup_recovery_reconciles_interrupted_states_without_runtime_fields() {
 
         if let Some((keep_filesystem, completion)) = expected_cleanup {
             let record = record.expect("expected startup recovery record");
-            assert_eq!(record.previous_state, *state);
+            assert_eq!(record.previous_state, SandboxStatus::from(*state));
             assert_eq!(
                 record.outcome,
                 StartupRecoveryOutcome::CleanupRequired {
@@ -7472,7 +7690,10 @@ fn startup_recovery_reconciles_interrupted_states_without_runtime_fields() {
                     completion
                 }
             );
-            assert_eq!(row.state, SandboxState::CleanupRequired);
+            assert_eq!(
+                row.state,
+                SandboxStatus::owned(Teardown::of(*state).unwrap(), CleanupState::Required)
+            );
             assert_eq!(row.cleanup_keep_filesystem, Some(keep_filesystem));
             assert_eq!(row.cleanup_completion, Some(completion));
             assert!(row.failure_reason.as_deref().is_some_and(|reason| {
@@ -7481,7 +7702,7 @@ fn startup_recovery_reconciles_interrupted_states_without_runtime_fields() {
         } else {
             match state {
                 SandboxState::Started if !current_pid_has_proc => {
-                    assert_eq!(row.state, SandboxState::Started);
+                    assert_eq!(row.state, SandboxStatus::from(SandboxState::Started));
                     assert!(row.cleanup_completion.is_none());
                     assert_eq!(record.unwrap().outcome, StartupRecoveryOutcome::Deferred);
                 }
@@ -7492,22 +7713,22 @@ fn startup_recovery_reconciles_interrupted_states_without_runtime_fields() {
                 | SandboxState::Checkpointing
                 | SandboxState::Suspending => {
                     let record = record.expect("expected deferred startup recovery record");
-                    assert_eq!(record.previous_state, *state);
+                    assert_eq!(record.previous_state, SandboxStatus::from(*state));
                     assert_eq!(record.outcome, StartupRecoveryOutcome::Deferred);
-                    assert_eq!(row.state, *state);
+                    assert_eq!(row.state, SandboxStatus::from(*state));
                 }
                 SandboxState::Restoring => {
                     let record = record.expect("expected startup recovery record");
-                    assert_eq!(record.previous_state, *state);
+                    assert_eq!(record.previous_state, SandboxStatus::from(*state));
                     assert_eq!(
                         record.outcome,
                         StartupRecoveryOutcome::State(SandboxState::Suspended)
                     );
-                    assert_eq!(row.state, SandboxState::Suspended);
+                    assert_eq!(row.state, SandboxStatus::from(SandboxState::Suspended));
                 }
                 _ => {
                     assert!(record.is_none(), "did not expect {state:?} to be recovered");
-                    assert_eq!(row.state, *state);
+                    assert_eq!(row.state, SandboxStatus::from(*state));
                 }
             }
         }
@@ -7539,7 +7760,7 @@ fn startup_missing_runtime_defers_fenced_rows_and_quarantines_missing_identity()
         } else {
             SandboxState::Quarantined
         };
-        assert_eq!(row.state, expected);
+        assert_eq!(row.state, SandboxStatus::from(expected));
         assert_eq!(
             recovered[0].outcome,
             if runtime_fields {
@@ -7599,12 +7820,12 @@ fn startup_recovery_defers_staging_failed_restore() {
         recovered,
         vec![StartupRecoveryRecord {
             id: id.clone(),
-            previous_state: SandboxState::Restoring,
+            previous_state: SandboxState::Restoring.into(),
             outcome: StartupRecoveryOutcome::Deferred,
         }]
     );
     let row = get_sandbox(&conn, &id).unwrap().unwrap();
-    assert_eq!(row.state, SandboxState::Restoring);
+    assert_eq!(row.state, SandboxStatus::from(SandboxState::Restoring));
     assert_eq!(row.failure_reason.as_deref(), Some(staging_failure));
 }
 
@@ -7641,7 +7862,7 @@ fn startup_recovery_uses_runtime_fields_to_choose_cleanup_destination() {
             .iter()
             .find(|record| record.id == id)
             .unwrap_or_else(|| panic!("expected recovery record for {label}"));
-        assert_eq!(record.previous_state, state);
+        assert_eq!(record.previous_state, SandboxStatus::from(state));
         assert_eq!(
             record.outcome,
             StartupRecoveryOutcome::CleanupRequired {
@@ -7651,7 +7872,7 @@ fn startup_recovery_uses_runtime_fields_to_choose_cleanup_destination() {
         );
 
         let row = get_sandbox(&conn, &id).unwrap().unwrap();
-        assert_eq!(row.state, SandboxState::CleanupRequired);
+        assert_eq!(row.state, SandboxStatus::CLEANUP_REQUIRED);
         assert_eq!(row.cleanup_keep_filesystem, Some(true));
         assert_eq!(row.cleanup_completion, Some(completion));
     }
@@ -8098,7 +8319,10 @@ fn publishing_a_recovered_orphan_leaves_no_quarantine_row() {
     // sandbox as quarantined.
     let state: String = conn
         .query_row(
-            "SELECT state FROM sandboxes WHERE id = ?1",
+            &format!(
+                "SELECT {} FROM sandboxes WHERE id = ?1",
+                crate::db::fixture::STATUS_LABEL_SQL
+            ),
             params![sandbox_id.to_string()],
             |row| row.get(0),
         )
@@ -9657,7 +9881,7 @@ fn activation_policy_failure_rolls_back_the_execution_claim() {
     .expect_err("injected policy failure must abort activation");
     assert_eq!(
         get_sandbox(&conn, &id).unwrap().unwrap().state,
-        SandboxState::Suspended
+        SandboxStatus::from(SandboxState::Suspended)
     );
     assert!(cleanup_episode(&conn, &id).unwrap().is_none());
 }
@@ -9704,7 +9928,7 @@ fn resident_policy_resume_is_generation_fenced_and_arms_only_after_thaw() {
         let row = get_sandbox(&conn, &id.to_string()).unwrap().unwrap();
         assert_eq!(row.next_auto_event_at, None);
         if let Some(seconds) = expected {
-            assert_eq!(row.state, SandboxState::Resuming);
+            assert_eq!(row.state, SandboxStatus::from(SandboxState::Resuming));
             assert_eq!(row.auto_lifecycle.stages[0].at, seconds);
             assert!(
                 restore_resident_resume_state(&conn, &id.to_string(), SandboxState::Started)
@@ -9726,7 +9950,7 @@ fn resident_policy_resume_is_generation_fenced_and_arms_only_after_thaw() {
                 .unwrap()
             );
         } else {
-            assert_eq!(row.state, SandboxState::Paused);
+            assert_eq!(row.state, SandboxStatus::from(SandboxState::Paused));
             assert_eq!(row.auto_lifecycle.stages[0].at, 30);
         }
     }
@@ -10018,15 +10242,140 @@ fn teardown_suspend_reconciliation_skips_healthy_and_retained_jobs_and_bounds_cl
 mod accepted_shapes_cleanup_episodes;
 mod accepted_shapes_quarantine;
 mod accepted_shapes_single_statement;
+mod cleanup_delete_receipt;
 mod cleanup_quarantine_refusal;
+mod cleanup_state_split;
+mod delete_quarantine_history;
 mod local_network_policy_clear;
 mod network_policy_live_gateway;
 mod pinned_artifact_capture;
 mod pool_donors;
 mod state_write_table;
 mod stopped_artifact_pin;
+mod test_fixture_reads;
 mod thin_writer_coverage;
 mod update_state_from;
 mod update_state_matrix;
 
 mod execution_binding;
+
+/// A status read that named no status still reports where the row came from.
+#[test]
+fn an_unknown_previous_status_is_reported_as_stored() {
+    let unknown = UnknownStatus {
+        state: "future_state".to_owned(),
+        cleanup_state: Some("future_cleanup".to_owned()),
+    };
+    let details = with_from_read(SandboxEventDetails::default(), Some(Err(unknown)));
+    assert_eq!(details.from_state.as_deref(), Some("future_state"));
+    assert_eq!(details.from_cleanup_state.as_deref(), Some("unknown"));
+    let details = with_from_read(
+        SandboxEventDetails::default(),
+        Some(Ok(SandboxStatus::CLEANUP_FAILED)),
+    );
+    assert_eq!(details.from_state.as_deref(), Some("stopping"));
+    assert_eq!(details.from_cleanup_state.as_deref(), Some("failed"));
+}
+
+#[test]
+fn suspend_attempt_is_atomic_immutable_and_cleared_only_on_resolution() {
+    let conn = test_conn();
+    let id = SandboxId::new().to_string();
+    insert_test_sandbox(
+        &conn,
+        TestSandboxInsert::new(&id, "attempt1", SandboxState::Paused),
+    );
+    assert!(read::suspend_attempt(&conn, &id).unwrap().is_none());
+    let artifact = LocalArtifactId::new();
+    assert!(begin_suspend(&conn, &id, artifact).unwrap());
+    let attempt = read::suspend_attempt(&conn, &id).unwrap().unwrap();
+    assert_eq!(attempt.artifact_id, artifact);
+    assert!(!begin_suspend(&conn, &id, LocalArtifactId::new()).unwrap());
+    conn.execute(
+        "UPDATE sandboxes SET updated_at = updated_at + 3600 WHERE id = ?1",
+        [&id],
+    )
+    .unwrap();
+    assert_eq!(read::suspend_attempt(&conn, &id).unwrap(), Some(attempt));
+    let down = include_str!(
+        "../../../../../../../db/sandbox-manager/20261112160000_suspend_attempt.down.sql"
+    );
+    // A rollback cannot silently discard unresolved ownership.
+    assert!(conn.execute_batch(down).is_err());
+    conn.execute_batch("DROP TABLE IF EXISTS temp.suspend_attempt_rollback_guard")
+        .unwrap();
+    assert!(rollback_suspending_to_paused(&conn, &id).unwrap());
+    assert!(read::suspend_attempt(&conn, &id).unwrap().is_none());
+    assert!(begin_suspend(&conn, &id, artifact).unwrap());
+    pin_suspended_artifact_for_cleanup(&conn, &id, artifact, "/synthetic/snapshot").unwrap();
+    assert!(
+        read::suspend_attempt(&conn, &id).unwrap().is_some(),
+        "cleanup retains the attempt"
+    );
+}
+
+#[test]
+fn cleanup_and_eviction_keep_the_capture_attempt_until_physical_work_settles() {
+    for completion in [
+        CleanupCompletion::DeleteRow,
+        CleanupCompletion::MarkStopped,
+        CleanupCompletion::MarkSuspended,
+    ] {
+        let conn = test_conn();
+        let id = SandboxId::new().to_string();
+        insert_test_sandbox(
+            &conn,
+            TestSandboxInsert::new(&id, "cleanup1", SandboxState::Paused),
+        );
+        assert!(begin_suspend(&conn, &id, LocalArtifactId::new()).unwrap());
+        let attempt = read::suspend_attempt(&conn, &id).unwrap();
+        mark_cleanup_required(
+            &conn,
+            &id,
+            true,
+            completion,
+            "synthetic interrupted cleanup",
+        )
+        .unwrap();
+        assert_eq!(
+            read::suspend_attempt(&conn, &id).unwrap(),
+            attempt,
+            "{completion:?}"
+        );
+    }
+    let conn = test_conn();
+    let id = SandboxId::new().to_string();
+    insert_test_sandbox(
+        &conn,
+        TestSandboxInsert::new(&id, "evict001", SandboxState::Paused),
+    );
+    let generation = ExecutionGeneration::new(1).unwrap();
+    let artifact = LocalArtifactId::new();
+    begin_teardown_suspend(&conn, &id, generation, artifact).unwrap();
+    let attempt = read::suspend_attempt(&conn, &id).unwrap();
+    stage_teardown_suspend_artifact(&conn, &id, generation, artifact, "/synthetic/snapshot")
+        .unwrap();
+    fail_teardown_suspend_backup_operation(&conn, &id, generation, artifact).unwrap();
+    let changed_at: String = conn
+        .query_row(
+            "SELECT state_changed_at FROM sandboxes WHERE id = ?1",
+            [&id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(
+        claim_teardown_suspend_failed_sandbox_for_eviction(&conn, &id, artifact, &changed_at)
+            .unwrap()
+    );
+    assert_eq!(read::suspend_attempt(&conn, &id).unwrap(), attempt);
+    assert_eq!(
+        sandbox_erase_safety(
+            SandboxState::Quarantined,
+            None,
+            Some(SUSPEND_CAPTURE_UNRESOLVED)
+        ),
+        SandboxEraseSafety::RetainedFilesystemOnlyCopy
+    );
+}
+
+mod published_suspend;

@@ -1,9 +1,10 @@
 use super::retention::{
     KEEP_D_1M, KEEP_D_5M, KEEP_F_1H, KEEP_F_6H, KEEP_F_10M, retention_candidate,
 };
-use pplx_space_common_core::types::SandboxId;
+use pplx_space_sandbox_model::SandboxId;
 
 use super::*;
+use crate::state::SandboxStatus;
 
 #[tokio::test]
 async fn checkpoint_retries_preserve_disk_cadence_and_replacement_registration() {
@@ -134,20 +135,18 @@ fn snapshot_names_use_utc_calendar_time() {
     }
 }
 
-fn checkpoint_context(state: SandboxState) -> (CheckpointContext, String) {
+fn checkpoint_context(state: impl Into<SandboxStatus>) -> (CheckpointContext, String) {
     let conn = crate::db::test_conn();
     let sandbox_id = SandboxId::new().to_string();
-    conn.execute(
-        "INSERT INTO sandboxes (id, uuid8, state, template, user, created_at, updated_at)
-         VALUES (?1, 'runtime1', ?2, 'seed',
-                 'user:00000000-0000-0000-0000-000000000001', '1', '1')",
-        crate::db::fixture::params![sandbox_id, state.as_str()],
-    )
-    .unwrap();
+    crate::db::fixture::insert_test_sandbox(&conn, &sandbox_id, state);
+    let auto_lifecycle = crate::auto_lifecycle::AutoLifecycleCoordinator::default();
     (
         CheckpointContext {
             db: crate::db::SharedConnection::new(conn),
-            auto_lifecycle: crate::auto_lifecycle::AutoLifecycleCoordinator::default(),
+            write_gate: crate::service::write_gate::NodeWriteGate::unsealed_for_test(
+                auto_lifecycle.clone(),
+            ),
+            auto_lifecycle,
             health_lifecycle: crate::watchdog::HealthLifecycleEpochs::default(),
             node_manager: crate::node_manager_transport::fake::unbound_in_absent_dir(),
         },
@@ -160,31 +159,30 @@ fn checkpoint_context(state: SandboxState) -> (CheckpointContext, String) {
 /// Every other row keeps every table unchanged and reports why.
 #[test]
 fn checkpoint_admission_writes_only_over_a_started_or_paused_row() {
-    for state in SandboxState::all() {
-        let expected_error = match state {
-            SandboxState::Started | SandboxState::Paused => None,
+    for state in SandboxStatus::sweep() {
+        let expected_error = match state.unowned() {
+            Some(SandboxState::Started | SandboxState::Paused) => None,
             // The generic guards: a stopping or cleanup row is never revived,
             // and a deleting row owns its `delete_row` cleanup.
-            SandboxState::Stopping
-            | SandboxState::Deleting
-            | SandboxState::CleanupRequired
-            | SandboxState::CleanupFailed => Some(
+            Some(SandboxState::Stopping | SandboxState::Deleting) | None => Some(
                 "sandbox state write was not applied: superseded_by_cleanup_episode".to_string(),
             ),
-            SandboxState::Quarantined => {
+            Some(SandboxState::Quarantined) => {
                 Some("sandbox state write was not applied: blocked_by_quarantine".to_string())
             }
-            SandboxState::Creating
-            | SandboxState::Created
-            | SandboxState::Starting
-            | SandboxState::Stopped
-            | SandboxState::Pausing
-            | SandboxState::Resuming
-            | SandboxState::Checkpointing
-            | SandboxState::Suspending
-            | SandboxState::Suspended
-            | SandboxState::Restoring
-            | SandboxState::Failed => Some(format!(
+            Some(
+                SandboxState::Creating
+                | SandboxState::Created
+                | SandboxState::Starting
+                | SandboxState::Stopped
+                | SandboxState::Pausing
+                | SandboxState::Resuming
+                | SandboxState::Checkpointing
+                | SandboxState::Suspending
+                | SandboxState::Suspended
+                | SandboxState::Restoring
+                | SandboxState::Failed,
+            ) => Some(format!(
                 "sandbox state write was superseded: sandbox is {state}"
             )),
         };
@@ -198,7 +196,11 @@ fn checkpoint_admission_writes_only_over_a_started_or_paused_row() {
             None => {
                 result.unwrap();
                 let row = crate::db::get_sandbox(&db, &sandbox_id).unwrap().unwrap();
-                assert_eq!(row.state, SandboxState::Checkpointing, "{state}");
+                assert_eq!(
+                    row.state,
+                    SandboxStatus::from(SandboxState::Checkpointing),
+                    "{state}"
+                );
             }
             Some(message) => {
                 assert_eq!(result.unwrap_err(), message, "{state}");
@@ -227,18 +229,25 @@ fn checkpoint_admission_of_a_missing_row_reports_it() {
 
 #[tokio::test]
 async fn skipped_checkpoint_never_publishes_an_artifact() {
-    let cases = SandboxState::all()
+    let cases = SandboxStatus::sweep()
         .into_iter()
-        .filter(|state| !matches!(state, SandboxState::Started | SandboxState::Paused))
+        .filter(|state| {
+            !matches!(
+                state.unowned(),
+                Some(SandboxState::Started | SandboxState::Paused)
+            )
+        })
         .map(|state| (state, false))
-        .chain([(SandboxState::Started, true), (SandboxState::Paused, true)]);
+        .chain([
+            (SandboxState::Started.into(), true),
+            (SandboxState::Paused.into(), true),
+        ]);
     for (state, pool_member) in cases {
         let (ctx, sandbox_id) = checkpoint_context(state);
         if pool_member {
-            ctx.db.lock().unwrap().execute(
-                "UPDATE sandboxes SET pool_template = 'seed', snapshots_enabled = 1 WHERE id = ?1",
-                [&sandbox_id],
-            ).unwrap();
+            let db = ctx.db.lock().unwrap();
+            crate::db::set_pool_template(&db, &sandbox_id, Some("seed")).unwrap();
+            crate::db::update_snapshots_enabled(&db, &sandbox_id, true).unwrap();
         }
         let completion = do_checkpoint(&ctx, &sandbox_id, "f-10m-20260916T120000Z")
             .await
@@ -254,13 +263,11 @@ async fn skipped_checkpoint_never_publishes_an_artifact() {
         let row = crate::db::get_sandbox(&db, &sandbox_id).unwrap().unwrap();
         assert_eq!(row.state, state);
         assert!(!pool_member || !row.snapshots_enabled);
-        let artifacts: i64 = db
-            .query_row(
-                "SELECT COUNT(*) FROM local_artifacts WHERE sandbox_id = ?1",
-                [&sandbox_id],
-                |row| row.get(0),
-            )
-            .unwrap();
+        // The sandbox is the database's only one, so every row is its own.
+        let artifacts = crate::db::snapshot_gc::ArtifactScan::default()
+            .next_page(&db)
+            .unwrap()
+            .examined;
         assert_eq!(artifacts, 0, "{state:?}, pool={pool_member}");
     }
 }
@@ -274,7 +281,7 @@ fn checkpoint_failure_restores_the_previous_stable_state() {
 
         let db = ctx.db.lock().unwrap();
         let row = crate::db::get_sandbox(&db, &sandbox_id).unwrap().unwrap();
-        assert_eq!(row.state, stable_state);
+        assert_eq!(row.state, SandboxStatus::from(stable_state));
         assert!(row.failure_reason.is_none());
     }
 
@@ -285,7 +292,7 @@ fn checkpoint_failure_restores_the_previous_stable_state() {
             .unwrap()
             .unwrap()
             .state,
-        SandboxState::Deleting
+        SandboxStatus::from(SandboxState::Deleting)
     );
 }
 
@@ -308,7 +315,7 @@ fn checkpoint_resume_ambiguity_quarantines_and_queues_publication() {
 
     let db = ctx.db.lock().unwrap();
     let row = crate::db::get_sandbox(&db, &sandbox_id).unwrap().unwrap();
-    assert_eq!(row.state, SandboxState::Quarantined);
+    assert_eq!(row.state, SandboxStatus::from(SandboxState::Quarantined));
     assert_eq!(row.failure_reason.as_deref(), Some(reason));
     assert_eq!(
         crate::db::current_quarantine_reason_wire_value(&db, &sandbox_id)
@@ -336,7 +343,7 @@ fn checkpoint_pause_error_restores_started_only_after_resume_succeeds() {
     let row = crate::db::get_sandbox(&ctx.db.lock().unwrap(), &sandbox_id)
         .unwrap()
         .unwrap();
-    assert_eq!(row.state, SandboxState::Started);
+    assert_eq!(row.state, SandboxStatus::from(SandboxState::Started));
 
     let (ctx, sandbox_id) = checkpoint_context(SandboxState::Checkpointing);
     let reason = finish_checkpoint_rollback(
@@ -357,7 +364,7 @@ fn checkpoint_pause_error_restores_started_only_after_resume_succeeds() {
             .unwrap()
             .unwrap()
             .state,
-        SandboxState::Quarantined
+        SandboxStatus::from(SandboxState::Quarantined)
     );
     assert_eq!(
         crate::db::current_quarantine_reason_wire_value(&db, &sandbox_id)
@@ -381,7 +388,7 @@ fn checkpoint_pause_error_restores_started_only_after_resume_succeeds() {
             .unwrap()
             .unwrap()
             .state,
-        SandboxState::Paused
+        SandboxStatus::from(SandboxState::Paused)
     );
     assert!(
         crate::db::current_quarantine_reason_wire_value(&db, &sandbox_id)
@@ -405,7 +412,7 @@ fn completed_checkpoint_remains_publishable_when_state_restore_is_superseded() {
             .unwrap()
             .unwrap()
             .state,
-        SandboxState::Deleting,
+        SandboxStatus::from(SandboxState::Deleting),
         "checkpoint completion must not overwrite the newer lifecycle state"
     );
 }
@@ -425,7 +432,7 @@ fn completed_checkpoint_only_succeeds_when_started_state_is_restored() {
             .unwrap()
             .unwrap()
             .state,
-        SandboxState::Started
+        SandboxStatus::from(SandboxState::Started)
     );
 
     let (ctx, sandbox_id) = checkpoint_context(SandboxState::Checkpointing);
@@ -441,7 +448,7 @@ fn completed_checkpoint_only_succeeds_when_started_state_is_restored() {
             .unwrap()
             .unwrap()
             .state,
-        SandboxState::Paused,
+        SandboxStatus::from(SandboxState::Paused),
         "a determinate Paused VM remains healthy but checkpoint completion is partial"
     );
 }
@@ -495,7 +502,9 @@ fn retention_keeps_newest_per_tier_without_waiting_for_the_whole_census() {
 /// test rather than letting it compare `None` with `None`.
 #[test]
 fn checkpoint_sidecar_execution_metadata_records_the_capturing_host_cpu() {
-    use pplx_space_common_core::types::{Arch, ExecutionMetadata, HostCpu, TemplateName};
+    use pplx_space_cpu_arch::Arch;
+    use pplx_space_execution_spec::{ExecutionMetadata, HostCpu};
+    use pplx_space_template_model::TemplateName;
 
     #[cfg(target_os = "linux")]
     assert!(
@@ -509,9 +518,7 @@ fn checkpoint_sidecar_execution_metadata_records_the_capturing_host_cpu() {
         TemplateName::parse("seed").unwrap(),
         None,
     )
-    .with_guest_memory(Some(
-        pplx_space_common_core::types::MemorySize::mib(2048).unwrap(),
-    ));
+    .with_guest_memory(Some(pplx_space_byte_size::MemorySize::mib(2048).unwrap()));
     let execution = checkpoint_sidecar_execution_metadata(metadata).unwrap();
 
     assert_eq!(execution.host_cpu(), HostCpu::current());
@@ -519,9 +526,9 @@ fn checkpoint_sidecar_execution_metadata_records_the_capturing_host_cpu() {
 }
 
 /// Retention maps each `delete_named_snapshot` outcome to its own policy;
-/// that helper's tests own the row and byte ordering. A pinned or leased
-/// snapshot is kept, and so is one whose row cannot be read or names another
-/// path, without stopping the rest of the prune: it runs before every
+/// that helper's tests own the row and byte ordering. A leased snapshot is
+/// kept, and so is one whose checkout fails or whose row names another path,
+/// without stopping the rest of the prune: it runs before every
 /// scheduled capture. A catalogued snapshot is renamed to its GC staging
 /// sibling, which DeleteCacheArtifact deletes once the artifact lock is
 /// released; the guest flush follows, still unlocked, and the capture then
@@ -531,8 +538,7 @@ fn checkpoint_sidecar_execution_metadata_records_the_capturing_host_cpu() {
 /// of a snapshot without a row stops the prune at that snapshot, and the
 /// capture with it, but staging the prune already made is still deleted.
 #[tokio::test]
-async fn retention_prune_skips_pinned_and_leased_snapshot_artifacts() {
-    use crate::db::OptionalExtension as _;
+async fn retention_prune_skips_leased_snapshot_artifacts() {
     use crate::local_artifacts::LocalArtifacts;
     use pplx_space_node_mgr_client::proto::{
         BtrfsSnapshotInfo, DeleteBtrfsSnapshotRequest, DeleteBtrfsSnapshotResponse,
@@ -543,10 +549,10 @@ async fn retention_prune_skips_pinned_and_leased_snapshot_artifacts() {
 
     #[derive(Clone, Copy, Debug, PartialEq)]
     enum Setup {
-        Pinned,
         Restoring,
-        UnreadableRow,
         PathDiffers,
+        /// Its checkout's write fails, as on a database error.
+        CheckoutFails,
         Uncatalogued,
         Deletable,
     }
@@ -555,17 +561,12 @@ async fn retention_prune_skips_pinned_and_leased_snapshot_artifacts() {
         Removes,
         FailsPartway,
     }
-    // The six oldest of eleven 1m snapshots fall outside retention and are
+    // The five oldest of ten 1m snapshots fall outside retention and are
     // considered oldest first. When the snapshot without a row precedes the
     // deletable one, a failing delete stops before any row is checked out;
     // when it follows, the deletable one is already staged.
-    let kept = [
-        Setup::Pinned,
-        Setup::Restoring,
-        Setup::UnreadableRow,
-        Setup::PathDiffers,
-    ];
-    let names: Vec<String> = (0..11)
+    let kept = [Setup::Restoring, Setup::PathDiffers, Setup::CheckoutFails];
+    let names: Vec<String> = (0..10)
         .map(|minute| format!("d-1m-20260101T00{minute:02}00Z"))
         .collect();
     // (whether the uncatalogued snapshot precedes the deletable one, the
@@ -595,7 +596,7 @@ async fn retention_prune_skips_pinned_and_leased_snapshot_artifacts() {
             [Setup::Deletable, Setup::Uncatalogued]
         };
         let candidates = kept.into_iter().chain(last);
-        let (uncatalogued, deletable) = if uncatalogued_first { (4, 5) } else { (5, 4) };
+        let (uncatalogued, deletable) = if uncatalogued_first { (3, 4) } else { (4, 3) };
         let by_name = vec![names[uncatalogued].clone()];
         let root = tempfile::TempDir::new().unwrap();
         let cache_root = root.path().to_str().unwrap().to_owned();
@@ -606,7 +607,7 @@ async fn retention_prune_skips_pinned_and_leased_snapshot_artifacts() {
         for (name, setup) in names.iter().zip(candidates) {
             let id = LocalArtifactId::new();
             ids.push(id);
-            let local_path = pplx_space_common_core::host::linux::paths::sandbox_snapshot_dir_in(
+            let local_path = pplx_space_host_layout::paths::sandbox_snapshot_dir_in(
                 &cache_root,
                 &sandbox_id,
                 name,
@@ -618,7 +619,7 @@ async fn retention_prune_skips_pinned_and_leased_snapshot_artifacts() {
             paths.push(local_path.clone());
             if matches!(
                 setup,
-                Setup::Pinned | Setup::Restoring | Setup::PathDiffers | Setup::Deletable
+                Setup::Restoring | Setup::PathDiffers | Setup::CheckoutFails | Setup::Deletable
             ) {
                 let published = if setup == Setup::PathDiffers {
                     format!("{local_path}-elsewhere")
@@ -635,30 +636,19 @@ async fn retention_prune_skips_pinned_and_leased_snapshot_artifacts() {
                     )
                     .unwrap();
             }
-            let db = ctx.db.lock().unwrap();
-            match setup {
-                Setup::Pinned => {
-                    db.execute(
-                        "UPDATE sandboxes SET suspend_predecessor_artifact_id = ?1",
-                        [id.to_string()],
-                    )
+            if setup == Setup::CheckoutFails {
+                ctx.db
+                    .lock()
+                    .unwrap()
+                    .execute_batch(&format!(
+                        "CREATE TEMP TRIGGER refuse_checkout BEFORE UPDATE ON local_artifacts
+                         WHEN OLD.local_artifact_id = '{id}' AND NEW.state = 'deleting'
+                         BEGIN SELECT RAISE(ABORT, 'injected checkout failure'); END;"
+                    ))
                     .unwrap();
-                }
-                // An id that is not a UUID does not decode.
-                Setup::UnreadableRow => {
-                    db.execute(
-                        "INSERT INTO local_artifacts (local_artifact_id, sandbox_id,
-                             artifact_kind, artifact_origin, snapshot_name, local_path,
-                             created_at)
-                         VALUES ('not-a-uuid', ?1, 'disk', 'snapshot', ?2, ?3, '0')",
-                        [sandbox_id.clone(), name.clone(), local_path],
-                    )
-                    .unwrap();
-                }
-                Setup::Restoring | Setup::PathDiffers | Setup::Uncatalogued | Setup::Deletable => {}
             }
         }
-        let reader = artifacts.check_out_for_restore(ids[1]).unwrap();
+        let reader = artifacts.check_out_for_restore(ids[0]).unwrap();
         let deletable = (paths[deletable].clone(), ids[deletable]);
         let staging = format!(
             "{cache_root}/{sandbox_id}/snapshots/.gc-pending-{}",
@@ -667,7 +657,7 @@ async fn retention_prune_skips_pinned_and_leased_snapshot_artifacts() {
         // Whether the sandbox's artifact lock was free while each staging
         // delete ran, and whether it was held while the capture ran.
         let lock_free_at_staging_delete = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let coordinator = ctx.auto_lifecycle.clone();
+        let gate = ctx.write_gate.clone();
         let deleted_by_name = Arc::new(std::sync::Mutex::new(Vec::new()));
         let deleted_by_path = Arc::new(std::sync::Mutex::new(Vec::new()));
         let listed = names.clone();
@@ -697,17 +687,18 @@ async fn retention_prune_skips_pinned_and_leased_snapshot_artifacts() {
             .unary("DeleteCacheArtifact", {
                 let (deleted_by_path, root) =
                     (Arc::clone(&deleted_by_path), root.path().to_owned());
-                let (lock_free, coordinator, sandbox_id) = (
+                let (lock_free, gate, sandbox_id) = (
                     Arc::clone(&lock_free_at_staging_delete),
-                    coordinator.clone(),
+                    gate.clone(),
                     sandbox_id.clone(),
                 );
                 move |request: DeleteCacheArtifactRequest| {
                     lock_free.lock().unwrap().push(
-                        coordinator
-                            .artifact_lock(&sandbox_id)
-                            .try_lock_owned()
-                            .is_ok(),
+                        gate.try_lock_for_read(
+                            &sandbox_id,
+                            crate::service::write_gate::Reader::Test,
+                        )
+                        .is_some(),
                     );
                     let path = Path::new(&request.local_path);
                     assert!(path.starts_with(&root));
@@ -732,7 +723,7 @@ async fn retention_prune_skips_pinned_and_leased_snapshot_artifacts() {
         let prepared = std::sync::Mutex::new(None);
         let captured_under_lock = std::sync::Mutex::new(None);
         let mut recorded = None;
-        let counters = pplx_space_metrics::test_capture::capture_counters_guard();
+        let counters = pplx_space_metrics_emit::test_capture::capture_counters_guard();
         let result = super::retention::prune_and_capture(
             &mut node_manager.connector().lazy(),
             &ctx,
@@ -741,18 +732,16 @@ async fn retention_prune_skips_pinned_and_leased_snapshot_artifacts() {
             1,
             &mut recorded,
             async |_| {
-                let free = coordinator
-                    .artifact_lock(&sandbox_id)
-                    .try_lock_owned()
-                    .is_ok();
+                let free = gate
+                    .try_lock_for_read(&sandbox_id, crate::service::write_gate::Reader::Test)
+                    .is_some();
                 *prepared.lock().unwrap() = Some((free, deleted_by_path.lock().unwrap().len()));
                 Ok(())
             },
             async |_, ()| {
-                let held = coordinator
-                    .artifact_lock(&sandbox_id)
-                    .try_lock_owned()
-                    .is_err();
+                let held = gate
+                    .try_lock_for_read(&sandbox_id, crate::service::write_gate::Reader::Test)
+                    .is_none();
                 *captured_under_lock.lock().unwrap() = Some(held);
                 Ok(())
             },
@@ -796,24 +785,19 @@ async fn retention_prune_skips_pinned_and_leased_snapshot_artifacts() {
         };
         assert_eq!(*deleted_by_path.lock().unwrap(), by_path, "{case}");
         // The kept snapshots were not renamed or touched.
-        for path in &paths[..4] {
+        for path in &paths[..kept.len()] {
             assert_eq!(
                 std::fs::read(Path::new(path).join("memory")).unwrap(),
                 b"memory",
                 "{case}: {path}"
             );
         }
-        let row: Option<String> = ctx
-            .db
-            .lock()
-            .unwrap()
-            .query_row(
-                "SELECT state FROM local_artifacts WHERE local_artifact_id = ?1",
-                [deletable.1.to_string()],
-                |row| row.get(0),
-            )
-            .optional()
-            .unwrap();
+        let row = crate::db::local_artifact_leases::artifact_path_and_state(
+            &ctx.db.lock().unwrap(),
+            &deletable.1.to_string(),
+        )
+        .unwrap()
+        .map(|(_, state)| state);
         if staged {
             assert_eq!(row, None, "{case}");
             assert!(!Path::new(&deletable.0).exists(), "{case}");
@@ -833,7 +817,9 @@ async fn retention_prune_skips_pinned_and_leased_snapshot_artifacts() {
     }
 }
 
-fn capture_skips(counters: Vec<pplx_space_metrics::test_capture::CapturedCounter>) -> Vec<String> {
+fn capture_skips(
+    counters: Vec<pplx_space_metrics_emit::test_capture::CapturedCounter>,
+) -> Vec<String> {
     counters
         .into_iter()
         .filter(|counter| counter.name == "snapshot.scheduler.capture_skipped")
@@ -1066,8 +1052,8 @@ impl StagingHarness {
     /// scheduler loop does it.
     async fn tick(&self) -> StagingTick {
         self.deletes.lock().unwrap().clear();
-        let counters = pplx_space_metrics::test_capture::capture_counters_guard();
-        let values = pplx_space_metrics::test_capture::capture_values_guard();
+        let counters = pplx_space_metrics_emit::test_capture::capture_counters_guard();
+        let values = pplx_space_metrics_emit::test_capture::capture_values_guard();
         let (mut ticked, mut recorded) = (None, None);
         let mut captured = false;
         let result = run_scheduled_tick(&self.states, &self.sandbox_id, async |tick, _| {
@@ -1634,5 +1620,89 @@ fn gc_staging_ids_are_canonical() {
             staging.then_some(id),
             "{name}"
         );
+    }
+}
+
+mod incomplete_checkpoint;
+
+/// `ctx` with its own seal, read from its database, sealed when `sealed`.
+fn with_seal(mut ctx: CheckpointContext, sealed: bool) -> CheckpointContext {
+    let seal = Arc::new(crate::activation_seal::ActivationSeal::load(
+        &ctx.db.lock().unwrap(),
+    ));
+    if sealed {
+        seal.seal(&ctx.db, 3).unwrap();
+    }
+    ctx.write_gate = crate::service::write_gate::NodeWriteGate::new(
+        seal,
+        ctx.db.clone(),
+        ctx.auto_lifecycle.clone(),
+    );
+    ctx
+}
+
+/// On a sealed node, the scheduler's disk capture and its checkpoint of a
+/// sandbox that no longer has a VM are refused once they hold the artifact
+/// lock, before anything is captured or published. A started sandbox's
+/// capture runs, its producer in flight meanwhile.
+#[tokio::test]
+async fn a_sealed_node_refuses_the_scheduled_capture_of_a_sandbox_without_a_vm() {
+    use pplx_space_node_mgr_client::proto::{
+        ListBtrfsSnapshotsRequest, ListBtrfsSnapshotsResponse,
+    };
+
+    let node_manager = crate::node_manager_transport::fake::FakeNodeManager::default()
+        .unary("ListBtrfsSnapshots", |_: ListBtrfsSnapshotsRequest| {
+            Ok(ListBtrfsSnapshotsResponse::default())
+        })
+        .serve();
+    for state in [
+        SandboxState::Stopped,
+        SandboxState::Suspended,
+        SandboxState::Started,
+    ] {
+        let root = tempfile::TempDir::new().unwrap();
+        let (ctx, sandbox_id) = checkpoint_context(state);
+        let ctx = with_seal(ctx, true);
+        let before = crate::db::test_fixtures::database_rows(&ctx.db.lock().unwrap());
+        let mut in_flight = None;
+        let captured = super::retention::prune_and_capture(
+            &mut node_manager.connector().lazy(),
+            &ctx,
+            &sandbox_id,
+            root.path().to_str().unwrap(),
+            1,
+            &mut None,
+            async |_| Ok(()),
+            async |_, ()| {
+                in_flight = Some(ctx.write_gate.seal().status().producers_in_flight);
+                Ok(())
+            },
+        )
+        .await;
+        if state == SandboxState::Started {
+            captured.unwrap();
+            assert_eq!(in_flight, Some(vec![sandbox_id.clone()]));
+        } else {
+            let refused = captured.unwrap_err();
+            assert!(
+                refused.starts_with(crate::activation_seal::ACTIVATIONS_SEALED_MARKER),
+                "{state}: {refused}"
+            );
+            assert_eq!(in_flight, None, "{state}");
+            let refused = do_scheduled_checkpoint(&ctx, &sandbox_id, "f-10m-20260916T120000Z")
+                .await
+                .unwrap_err();
+            assert!(
+                refused.starts_with(crate::activation_seal::ACTIVATIONS_SEALED_MARKER),
+                "{state}: {refused}"
+            );
+            assert_eq!(
+                crate::db::test_fixtures::database_rows(&ctx.db.lock().unwrap()),
+                before,
+                "{state}"
+            );
+        }
+        ctx.write_gate.seal().assert_quiesced();
     }
 }

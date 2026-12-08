@@ -1,7 +1,7 @@
-use pplx_space_common_core::env::{Environment, ProcessEnvironment};
-use pplx_space_common_core::types::{
-    LocalArtifactId, NodeId, OrgId, SandboxId, SnapshotId, UserId,
-};
+use pplx_space_accounts::{NodeId, OrgId, UserId};
+use pplx_space_env_vars::{Environment, ProcessEnvironment};
+use pplx_space_sandbox_model::SandboxId;
+use pplx_space_snapshot_model::{LocalArtifactId, SnapshotId};
 
 use std::error::Error;
 use std::fmt::Display;
@@ -9,13 +9,17 @@ use std::io::{self, Write};
 use std::path::Path;
 use std::sync::{Arc, Weak};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use sqlx::PgPool;
-use sqlx::postgres::PgPoolOptions;
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use testcontainers::{ContainerAsync, ImageExt, runners::AsyncRunner};
 use testcontainers_modules::postgres::Postgres as PostgresImage;
+use testcontainers_modules::redis::Redis;
 use tokio::sync::{Mutex, OnceCell};
 use uuid::Uuid;
+
+pub mod plan;
 
 const DEFAULT_POSTGRES_IMAGE: &str = "public.ecr.aws/docker/library/postgres:16-alpine";
 /// Default Redis test image. Mirrored on AWS's public ECR for the same reason
@@ -41,6 +45,108 @@ static SHARED_POSTGRES: OnceCell<Mutex<Weak<SharedPostgres>>> = OnceCell::const_
 
 pub type TestDbResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
 
+/// Names the [`SchemaVariant`] the migrated template takes on. Unset or empty
+/// leaves the template exactly as the migrations make it.
+pub const SCHEMA_VARIANT_ENV: &str = "SPACE_TEST_POSTGRES_SCHEMA_VARIANT";
+
+/// A candidate schema change the migrated template takes on after the
+/// migrations, so the existing suites can run against it before it is written
+/// as a migration. Each variant's SQL lives in this crate's `schema-variants/`
+/// directory and is never applied to a real database.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SchemaVariant {
+    /// `sandbox_k8s_executions` and `node_k8s` renamed to
+    /// `sandbox_execution_records` and `node_identities`, with compatibility
+    /// views under the old names.
+    ExecutionRecordViews,
+}
+
+impl SchemaVariant {
+    pub const ALL: &[Self] = &[Self::ExecutionRecordViews];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ExecutionRecordViews => "execution-record-views",
+        }
+    }
+
+    /// The statements that turn a migrated database into this variant.
+    pub const fn sql(self) -> &'static str {
+        match self {
+            Self::ExecutionRecordViews => {
+                include_str!("../schema-variants/execution_record_views.sql")
+            }
+        }
+    }
+
+    /// The physical table behind `relation` in this variant: the renamed
+    /// table where `relation` is now a compatibility view, `relation` itself
+    /// otherwise. For test DDL that only a table accepts, such as a row
+    /// trigger.
+    pub fn physical_table(self, relation: &'static str) -> &'static str {
+        match (self, relation) {
+            (Self::ExecutionRecordViews, "sandbox_k8s_executions") => "sandbox_execution_records",
+            (Self::ExecutionRecordViews, "node_k8s") => "node_identities",
+            (Self::ExecutionRecordViews, _) => relation,
+        }
+    }
+
+    /// The variant this run selected with [`SCHEMA_VARIANT_ENV`]. An unknown
+    /// name or a value that is not UTF-8 is an error rather than the default
+    /// schema, so a misspelled variant cannot pass as a run against it.
+    pub fn from_env() -> TestDbResult<Option<Self>> {
+        Self::from_environment(&ProcessEnvironment)
+    }
+
+    fn from_environment(env: &dyn Environment) -> TestDbResult<Option<Self>> {
+        match env.var(SCHEMA_VARIANT_ENV) {
+            Ok(value) => Self::parse(Some(&value)),
+            Err(std::env::VarError::NotPresent) => Ok(None),
+            Err(std::env::VarError::NotUnicode(value)) => Err(FixtureError::boxed(format!(
+                "{SCHEMA_VARIANT_ENV}={value:?} is not valid UTF-8, so it names no schema variant"
+            ))),
+        }
+    }
+
+    fn parse(value: Option<&str>) -> TestDbResult<Option<Self>> {
+        match value {
+            None | Some("") => Ok(None),
+            Some(value) => value.parse().map(Some),
+        }
+    }
+}
+
+impl Display for SchemaVariant {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for SchemaVariant {
+    type Err = Box<dyn Error + Send + Sync>;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::ALL
+            .iter()
+            .copied()
+            .find(|variant| variant.as_str() == value)
+            .ok_or_else(|| {
+                let known: Vec<&str> = Self::ALL.iter().map(|variant| variant.as_str()).collect();
+                FixtureError::boxed(format!(
+                    "{SCHEMA_VARIANT_ENV}={value:?} names no schema variant; known: {}",
+                    known.join(", ")
+                ))
+            })
+    }
+}
+
+/// The physical table behind `relation` in this run's schema variant, or
+/// `relation` itself when the run selected none. See
+/// [`SchemaVariant::physical_table`].
+pub fn physical_table(relation: &'static str) -> TestDbResult<&'static str> {
+    Ok(SchemaVariant::from_env()?.map_or(relation, |variant| variant.physical_table(relation)))
+}
+
 /// Split an image reference into the `(name, tag)` pair
 /// [`testcontainers::ImageExt`] wants, taking `env_var` as an override of
 /// `default`.
@@ -60,6 +166,40 @@ pub fn test_image_ref(env_var: &str, default: &str) -> TestDbResult<(String, Str
 /// `TESTCONTAINERS_REDIS_IMAGE`.
 pub fn redis_image_ref() -> TestDbResult<(String, String)> {
     test_image_ref("TESTCONTAINERS_REDIS_IMAGE", DEFAULT_REDIS_IMAGE)
+}
+
+/// A Redis URL for a test, plus an optional container handle that must be kept
+/// alive for as long as the URL is used.
+///
+/// Prefers `SPACE_TEST_REDIS_URL` (e.g. a locally running `redis-server`) so
+/// Redis-backed tests run without Docker; otherwise starts a throwaway Redis
+/// container from [`redis_image_ref`]. Returns `None` (skips the test) only
+/// when neither is available and the run opted out of required test
+/// dependencies (see [`report_unavailable_dependency`]).
+pub async fn try_redis_url() -> TestDbResult<Option<(Option<ContainerAsync<Redis>>, String)>> {
+    if let Ok(url) = std::env::var("SPACE_TEST_REDIS_URL")
+        && !url.trim().is_empty()
+    {
+        return Ok(Some((None, url.trim().to_string())));
+    }
+    // Start from the mirrored image: the default `redis:5.0` would be an
+    // anonymous Docker Hub pull, whose per-IP quota is shared by every job on
+    // a CI agent.
+    let (image_name, image_tag) = redis_image_ref()?;
+    let node = match Redis::default()
+        .with_name(image_name)
+        .with_tag(image_tag)
+        .start()
+        .await
+    {
+        Ok(node) => node,
+        Err(error) => {
+            report_unavailable_dependency("redis", &error)?;
+            return Ok(None);
+        }
+    };
+    let port = node.get_host_port_ipv4(6379).await?;
+    Ok(Some((Some(node), format!("redis://127.0.0.1:{port}"))))
 }
 
 pub struct TestDb {
@@ -88,10 +228,25 @@ impl Drop for DatabaseCleanup {
                 })?;
 
             runtime.block_on(async move {
+                // No warnings: ending a connection that has just exited on
+                // its own warns that it is not a backend.
+                let admin_options = admin_database_url
+                    .parse::<PgConnectOptions>()?
+                    .options([("client_min_messages", "error")]);
                 let admin_pool = PgPoolOptions::new()
                     .max_connections(1)
-                    .connect(&admin_database_url)
+                    .connect_with(admin_options)
                     .await?;
+                // Only for speed: the drop below ends whatever this leaves,
+                // so it runs whatever this returns.
+                if let Err(error) =
+                    end_connections(&admin_pool, &database_name, CONNECTION_EXIT_TIMEOUT).await
+                {
+                    eprintln!(
+                        "failed to end the connections to postgres test database \
+                         {database_name} before dropping it: {error}"
+                    );
+                }
                 let drop_database = format!(
                     "DROP DATABASE IF EXISTS {} WITH (FORCE)",
                     quote_ident(&database_name)
@@ -110,6 +265,85 @@ impl Drop for DatabaseCleanup {
             Err(_) => {
                 eprintln!("failed to clean up postgres test database: cleanup thread panicked")
             }
+        }
+    }
+}
+
+/// How long a test database's cleanup polls for its connections to exit
+/// before dropping it. They take a millisecond or two. One still there is
+/// left to the drop, which waits for it as it always has. A polling budget of
+/// about one of the drop's own 100 ms polls, not a hard limit: it starts after
+/// the `ALTER DATABASE`, whose lock wait has its own 100 ms bound, and it is
+/// checked only between queries, so a query in flight at the deadline can run
+/// past it.
+const CONNECTION_EXIT_TIMEOUT: Duration = Duration::from_millis(100);
+
+/// End every connection to `database_name` and wait up to about `timeout` for
+/// them to exit, so the `DROP DATABASE ... WITH (FORCE)` that follows finds
+/// none. The drop ends them itself, but then checks for them only every
+/// 100 ms, and the test's own pool is often still connected when it runs.
+/// Returns whether none was left.
+async fn end_connections(
+    admin_pool: &PgPool,
+    database_name: &str,
+    timeout: Duration,
+) -> TestDbResult<bool> {
+    // First refuse new connections, so a pool the test still holds cannot
+    // reconnect between the ones ended here and the drop. It runs before any
+    // connection is ended, so a session still in a transaction that changed
+    // the database's `pg_database` row (a `GRANT CONNECT`, `OWNER TO` or
+    // `CONNECTION LIMIT`) would make it wait for as long as that session
+    // stays; the drop would have ended it. So its lock wait is bounded, in a
+    // transaction to leave the drop's unbounded, and on a timeout the drop
+    // ends that session as before.
+    let mut transaction = admin_pool.begin().await?;
+    let refuse_connections = async {
+        sqlx::query("SET LOCAL lock_timeout = '100ms'")
+            .execute(&mut *transaction)
+            .await?;
+        let refuse_connections = format!(
+            "ALTER DATABASE {} WITH ALLOW_CONNECTIONS false",
+            quote_ident(database_name)
+        );
+        sqlx::query(sqlx::AssertSqlSafe(refuse_connections.as_str()))
+            .execute(&mut *transaction)
+            .await
+    }
+    .await;
+    match refuse_connections {
+        Ok(_) => transaction.commit().await?,
+        // Already gone: `DROP DATABASE IF EXISTS` skips it, as it always has.
+        Err(sqlx::Error::Database(error)) if error.code().as_deref() == Some("3D000") => {
+            transaction.rollback().await?;
+            return Ok(true);
+        }
+        Err(error) => {
+            transaction.rollback().await?;
+            return Err(error.into());
+        }
+    }
+
+    let deadline = Instant::now() + timeout;
+    loop {
+        // Ends any connection still there, again for those already ended,
+        // and counts them. Each check's round trip is long enough for most
+        // of them to exit; a sleep, which tokio rounds up to whole
+        // milliseconds, made the cleanup slower. The activity function rather
+        // than the pg_stat_activity view, which a new connection takes about
+        // a millisecond longer to plan.
+        let remaining: i64 = sqlx::query_scalar(
+            "SELECT count(pg_terminate_backend(pid)) FROM pg_stat_get_activity(NULL)
+             WHERE datid = (SELECT oid FROM pg_database WHERE datname = $1)
+               AND pid <> pg_backend_pid()",
+        )
+        .bind(database_name)
+        .fetch_one(admin_pool)
+        .await?;
+        if remaining == 0 {
+            return Ok(true);
+        }
+        if Instant::now() >= deadline {
+            return Ok(false);
         }
     }
 }
@@ -136,7 +370,7 @@ pub async fn raise_sqlstate(pool: &PgPool, sqlstate: &str) -> sqlx::Error {
         sqlstate.len() == 5 && sqlstate.bytes().all(|byte| byte.is_ascii_alphanumeric()),
         "a SQLSTATE is five alphanumeric characters, got {sqlstate:?}"
     );
-    // No `sql!` locator: this crate has `pplx-space-common-core` only as a
+    // No `sql!` locator: this crate has `pplx-space-sql-locator` only as a
     // dev-dependency, which is also why its other runtime-built statements go
     // unwrapped. The locator exists to attribute production SQL in
     // `pg_stat_activity`; nothing here runs outside a test.
@@ -150,7 +384,12 @@ pub async fn raise_sqlstate(pool: &PgPool, sqlstate: &str) -> sqlx::Error {
 }
 
 /// Insert a `ready`, `k8s`-managed worker node row at `127.0.0.1` with the
-/// given id.
+/// given id, and no `node_k8s` row: a shape no writer produces. It stays for
+/// store crates' tests, some of which can't depend on
+/// `pplx-space-node-test-fixtures` without a dependency cycle, and for a test
+/// that needs a Kubernetes worker without a `node_k8s` row on purpose; other
+/// tests use `pplx_space_node_test_fixtures::insert_ready_worker_node`, which
+/// registers the node through `register_k8s_node`.
 ///
 /// This is the fixed shape re-declared verbatim across several suites that
 /// only need a node row to satisfy a foreign key or placement lookup; suites
@@ -797,6 +1036,9 @@ async fn create_template_database(
     admin_pool: &PgPool,
     template_database_url: &str,
 ) -> Result<(), InitError> {
+    // Resolved first, so a misspelled variant fails before a full migration run.
+    let variant =
+        SchemaVariant::from_env().map_err(|error| InitError::failed(error.to_string()))?;
     let create_template = format!("CREATE DATABASE {}", quote_ident(TEMPLATE_DATABASE));
     sqlx::query(sqlx::AssertSqlSafe(create_template.as_str()))
         .execute(admin_pool)
@@ -825,6 +1067,17 @@ async fn create_template_database(
                 "failed to migrate postgres template database: {error}"
             ))
         })?;
+    if let Some(variant) = variant {
+        sqlx::raw_sql(variant.sql())
+            .execute(&template_pool)
+            .await
+            .map_err(|error| {
+                InitError::failed(format!(
+                    "failed to apply schema variant {variant} to the postgres template \
+                     database: {error}"
+                ))
+            })?;
+    }
     // Cross-organization tests use these stable IDs independently of production seeds.
     sqlx::query(
         "INSERT INTO organizations (id, name, slug) VALUES

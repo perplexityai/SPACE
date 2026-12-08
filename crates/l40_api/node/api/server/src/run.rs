@@ -3,7 +3,6 @@
 //! assembly. This is what the `space-node-api-svc` binary's `main` used to
 //! hold; the binary now only parses flags and calls [`run`].
 
-use std::io::ErrorKind;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
@@ -13,12 +12,16 @@ use crate::clients::{BackendClientError, BackendClients};
 use crate::drain::NodeApiDrainLayer;
 use crate::node_info::NodeInfoService;
 use crate::worker::WorkerApiService;
-use pplx_space_common_core::types::{K8sNodeNameParseError, NodeId, NodeRole as SpaceNodeRole};
-use pplx_space_common_svc::bearer_token::SPACE_INTERNAL_TOKEN_ENV;
-use pplx_space_common_svc::types::k8s::space_node_id;
+use pplx_space_accounts::NodeId;
+use pplx_space_bearer_token::SPACE_INTERNAL_TOKEN_ENV;
+use pplx_space_k8s_ids::K8sNodeNameParseError;
+use pplx_space_k8s_node_id::space_node_id;
 use pplx_space_node_api_client::proto::NodeRole;
 use pplx_space_node_api_client::proto::node_info_server::NodeInfoServer;
 use pplx_space_node_api_client::proto::worker_api_internal_server::WorkerApiInternalServer;
+pub use pplx_space_node_id_file::NodeIdError;
+use pplx_space_node_id_file::resolve_node_id;
+use pplx_space_node_model::NodeRole as SpaceNodeRole;
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 use tokio_stream::wrappers::UnixListenerStream;
@@ -34,7 +37,6 @@ use tonic_health::server::HealthReporter;
 // API substrate reaches it remotely on worker pods. Keep it off the normal
 // worker auth surface with a distinct bearer token.
 const SPACE_INTERNAL_CONTROL_TOKEN_ENV: &str = "SPACE_INTERNAL_CONTROL_TOKEN";
-const SPACE_NODE_ID_ENV: &str = "SPACE_NODE_ID";
 const NODE_ID_PATH: &str = "/space/etc/node-id";
 /// The service name node-api reports to telemetry and names its local
 /// health surface with.
@@ -73,6 +75,14 @@ pub struct NodeApiRunConfig {
     pub health_socket: Option<PathBuf>,
     /// Maximum time to wait for in-flight gRPC requests after SIGTERM.
     pub shutdown_grace: std::time::Duration,
+    /// How long file-watch and process event streams keep flowing after
+    /// SIGTERM before node-api ends them with its drain status; `None` leaves
+    /// them the whole `shutdown_grace`. These streams have no natural end, and
+    /// while one is open the drain cannot finish: the node refuses every new
+    /// call, and the delete-first rollout cannot start the successor. Callers
+    /// answer the drain status by reconnecting; a process keeps running in the
+    /// guest and its output resumes from the caller's cursor.
+    pub open_stream_drain_grace: Option<std::time::Duration>,
 }
 
 /// Why [`run`] returned without a clean shutdown.
@@ -102,7 +112,7 @@ pub enum RunNodeApiError {
     #[error(transparent)]
     BindListener(#[from] BindListenerError),
     #[error("failed to bind the node-api health socket: {0}")]
-    HealthSocket(#[source] pplx_space_common_svc::bootstrap::BindUnixSocketError),
+    HealthSocket(#[source] pplx_space_unix_socket_bind::BindUnixSocketError),
     #[error("failed to connect node-api backends for {role} role: {source}")]
     BackendClients {
         role: String,
@@ -117,50 +127,6 @@ pub enum RunNodeApiError {
     Reflection(#[from] tonic_reflection::server::Error),
     #[error("node-api server exited with an error: {0}")]
     Serve(#[from] tonic::transport::Error),
-}
-
-/// Why node-api could not resolve or persist the node identity it serves under.
-#[derive(Debug, thiserror::Error)]
-pub enum NodeIdError {
-    #[error("failed to create node-id directory {path}: {source}")]
-    CreateDirectory {
-        path: PathBuf,
-        #[source]
-        source: std::io::Error,
-    },
-    #[error("failed to write temporary node-id {path}: {source}")]
-    WriteTemporary {
-        path: PathBuf,
-        #[source]
-        source: std::io::Error,
-    },
-    #[error("failed to replace node-id at {path}: {source}")]
-    Replace {
-        path: PathBuf,
-        #[source]
-        source: std::io::Error,
-    },
-    #[error(
-        "failed to write node-id at {path} after atomic write failed ({atomic_error}): {source}"
-    )]
-    WriteAfterAtomicFailure {
-        path: PathBuf,
-        atomic_error: Box<NodeIdError>,
-        #[source]
-        source: std::io::Error,
-    },
-    #[error("failed to read node-id {path}: {source}")]
-    Read {
-        path: PathBuf,
-        #[source]
-        source: std::io::Error,
-    },
-    #[error("invalid node-id in {path}: {source}")]
-    Invalid {
-        path: PathBuf,
-        #[source]
-        source: uuid::Error,
-    },
 }
 
 /// Why the node-api TCP listener could not be bound.
@@ -290,27 +256,25 @@ async fn sandbox_manager_capability_serving(
         )
         .await
         .map_err(|source| CapabilityProbeError::Connect { capability, source })?;
-        HealthClient::new(pplx_space_common_svc::bootstrap::wrap_grpc_client_channel(
-            channel,
-        ))
-        .check(HealthCheckRequest {
-            service: capability.to_string(),
-        })
-        .await
-        .map(|response| response.into_inner().status == HealthStatus::Serving as i32)
-        .or_else(|status| {
-            if matches!(
-                status.code(),
-                tonic::Code::NotFound | tonic::Code::Unimplemented
-            ) {
-                Ok(false)
-            } else {
-                Err(CapabilityProbeError::Check {
-                    capability,
-                    source: status,
-                })
-            }
-        })
+        HealthClient::new(pplx_space_common_grpc::trace_grpc_client_transport(channel))
+            .check(HealthCheckRequest {
+                service: capability.to_string(),
+            })
+            .await
+            .map(|response| response.into_inner().status == HealthStatus::Serving as i32)
+            .or_else(|status| {
+                if matches!(
+                    status.code(),
+                    tonic::Code::NotFound | tonic::Code::Unimplemented
+                ) {
+                    Ok(false)
+                } else {
+                    Err(CapabilityProbeError::Check {
+                        capability,
+                        source: status,
+                    })
+                }
+            })
     })
     .await
     .map_err(|_| CapabilityProbeError::Timeout { capability })?
@@ -408,93 +372,6 @@ fn role_requires_sandbox_manager_capabilities(role: auth::NodeRole) -> bool {
     role == auth::NodeRole::Worker
 }
 
-fn write_node_id_atomically(path: &Path, node_id: NodeId) -> Result<(), NodeIdError> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|source| NodeIdError::CreateDirectory {
-            path: parent.to_path_buf(),
-            source,
-        })?;
-    }
-
-    let temp_path = path.with_extension(format!("{}.tmp", std::process::id()));
-    std::fs::write(&temp_path, format!("{node_id}\n")).map_err(|source| {
-        NodeIdError::WriteTemporary {
-            path: temp_path.clone(),
-            source,
-        }
-    })?;
-    std::fs::rename(&temp_path, path).map_err(|source| NodeIdError::Replace {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    Ok(())
-}
-
-fn write_node_id(path: &Path, node_id: NodeId) -> Result<(), NodeIdError> {
-    match write_node_id_atomically(path, node_id) {
-        Ok(()) => Ok(()),
-        Err(atomic_error) if path.exists() => {
-            std::fs::write(path, format!("{node_id}\n")).map_err(|source| {
-                NodeIdError::WriteAfterAtomicFailure {
-                    path: path.to_path_buf(),
-                    atomic_error: Box::new(atomic_error),
-                    source,
-                }
-            })
-        }
-        Err(error) => Err(error),
-    }
-}
-
-fn read_node_id(path: &Path) -> Result<Option<uuid::Uuid>, NodeIdError> {
-    let content = match std::fs::read_to_string(path) {
-        Ok(content) => content,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(source) => {
-            return Err(NodeIdError::Read {
-                path: path.to_path_buf(),
-                source,
-            });
-        }
-    };
-
-    let content = content.trim();
-    if content.is_empty() {
-        return Ok(None);
-    }
-
-    uuid::Uuid::parse_str(content)
-        .map(Some)
-        .map_err(|source| NodeIdError::Invalid {
-            path: path.to_path_buf(),
-            source,
-        })
-}
-
-fn resolve_node_id_with_env(
-    path: &Path,
-    env_node_id: Option<String>,
-) -> Result<(String, String), NodeIdError> {
-    if let Some(node_id) = env_node_id
-        .map(|node_id| node_id.trim().to_string())
-        .filter(|node_id| !node_id.is_empty())
-    {
-        return Ok((node_id, SPACE_NODE_ID_ENV.to_string()));
-    }
-
-    if let Some(node_id) = read_node_id(path)? {
-        return Ok((node_id.to_string(), path.display().to_string()));
-    }
-
-    let node_id = NodeId::new();
-    write_node_id(path, node_id)?;
-    Ok((node_id.to_string(), path.display().to_string()))
-}
-
-fn resolve_node_id(path: &Path) -> Result<(String, String), NodeIdError> {
-    resolve_node_id_with_env(path, std::env::var(SPACE_NODE_ID_ENV).ok())
-}
-
 fn builder_node_id(value: &str) -> Result<NodeId, RunNodeApiError> {
     space_node_id(value, SpaceNodeRole::Builder).map_err(|source| RunNodeApiError::BuilderNodeId {
         node_id: value.to_string(),
@@ -583,12 +460,12 @@ async fn spawn_local_health(
         return Ok(None);
     };
 
-    let listener = pplx_space_common_svc::bind_unix_socket(
+    let listener = pplx_space_unix_socket_bind::bind_unix_socket(
         health_socket,
-        pplx_space_common_svc::UnixSocketOptions::new(0o660),
+        pplx_space_unix_socket_bind::UnixSocketOptions::new(0o660),
     )
     .map_err(RunNodeApiError::HealthSocket)?;
-    let (health_reporter, health_service) = pplx_space_common_svc::grpc_health_service();
+    let (health_reporter, health_service) = pplx_space_grpc_server::grpc_health_service();
     health_reporter
         .set_service_status("", ReporterServingStatus::NotServing)
         .await;
@@ -599,8 +476,8 @@ async fn spawn_local_health(
         .set_service_status(LIVENESS_SERVICE, ReporterServingStatus::Serving)
         .await;
     let handle = tokio::spawn(async move {
-        let result = pplx_space_common_svc::grpc_server_builder()
-            .layer(pplx_space_common_svc::grpc_trace_layer())
+        let result = pplx_space_grpc_server::grpc_server_builder()
+            .layer(pplx_space_grpc_server::grpc_trace_layer())
             .add_service(health_service)
             .serve_with_incoming_shutdown(UnixListenerStream::new(listener), async move {
                 shutdown_token.cancelled().await
@@ -693,7 +570,7 @@ async fn start_local_health_and_await_capabilities(
 /// token only says that shutdown started. The task also exits when the service
 /// token is cancelled directly, which is how [`run`] stops it on the way out.
 fn drain_before_shutdown(
-    drain_signal: pplx_space_common_svc::DrainSignal,
+    drain_signal: pplx_space_service_lifecycle::DrainSignal,
     shutdown_token: CancellationToken,
 ) -> CancellationToken {
     let service_token = CancellationToken::new();
@@ -711,6 +588,28 @@ fn drain_before_shutdown(
         }
     });
     service_token
+}
+
+/// A token cancelled `grace` after `shutdown_token` is, or never without a
+/// grace.
+fn open_stream_drain_token(
+    shutdown_token: &CancellationToken,
+    grace: Option<std::time::Duration>,
+) -> CancellationToken {
+    let token = CancellationToken::new();
+    let Some(grace) = grace else {
+        return token;
+    };
+    tokio::spawn({
+        let shutdown_token = shutdown_token.clone();
+        let token = token.clone();
+        async move {
+            shutdown_token.cancelled().await;
+            tokio::time::sleep(grace).await;
+            token.cancel();
+        }
+    });
+    token
 }
 
 /// Run node-api until `shutdown_token` fires or a fatal condition ends it.
@@ -746,7 +645,7 @@ pub async fn run(
         NodeApiRole::Builder => None,
     };
 
-    let drain_signal = pplx_space_common_svc::DrainSignal::new();
+    let drain_signal = pplx_space_service_lifecycle::DrainSignal::new();
     let shutdown_token = drain_before_shutdown(drain_signal.clone(), shutdown_token);
     let drain_timeout = config.shutdown_grace;
     let health_server = match start_local_health_and_await_capabilities(
@@ -782,7 +681,7 @@ pub async fn run(
             // service. The drain gate runs after auth and before WorkerApi /
             // BuilderApi dispatch, so rejected drain-time requests never reach
             // node-local backends.
-            .layer(pplx_space_common_svc::grpc_trace_layer())
+            .layer(pplx_space_grpc_server::grpc_trace_layer())
             .layer(auth_layer)
             .layer(NodeApiDrainLayer::new(drain_signal.clone()));
 
@@ -795,7 +694,7 @@ pub async fn run(
                     )
                     .build_v1()?;
                 let (health_reporter, health_service) =
-                    pplx_space_common_svc::grpc_health_service();
+                    pplx_space_grpc_server::grpc_health_service();
                 health_reporter
                     .set_service_status(
                         pplx_space_sbx_mgr_client::OPERATION_ACTIVATION_RECEIPT_HEALTH_SERVICE,
@@ -815,16 +714,21 @@ pub async fn run(
                     shutdown_token.clone(),
                 );
                 let resource_status_reader = crate::NodeResourceStatusReader::new();
+                let open_stream_drain_token =
+                    open_stream_drain_token(&shutdown_token, config.open_stream_drain_grace);
                 let svc = WorkerApiService::with_resource_status_reader_and_shutdown_token(
                     clients.clone(),
                     resource_status_reader.clone(),
                     shutdown_token.clone(),
-                );
-                let internal_svc = WorkerApiService::with_resource_status_reader_and_shutdown_token(
-                    clients.clone(),
-                    resource_status_reader.clone(),
-                    shutdown_token.clone(),
-                );
+                )
+                .with_open_stream_drain_token(open_stream_drain_token.clone());
+                let internal_svc =
+                    WorkerApiService::with_resource_status_reader_and_shutdown_token(
+                        clients.clone(),
+                        resource_status_reader.clone(),
+                        shutdown_token.clone(),
+                    )
+                    .with_open_stream_drain_token(open_stream_drain_token);
                 let node_info = NodeInfoService::with_resource_status_reader(
                     NodeRole::Worker,
                     node_id.clone(),
@@ -845,7 +749,7 @@ pub async fn run(
                     ),
                     std::future::pending(),
                 );
-                let serve_result = pplx_space_common_svc::drain_server(
+                let serve_result = pplx_space_service_lifecycle::drain_server(
                     SERVICE_NAME,
                     &shutdown_token,
                     drain_timeout,
@@ -871,7 +775,7 @@ pub async fn run(
                         pplx_space_node_api_client::proto::BUILDER_FILE_DESCRIPTOR_SET,
                     )
                     .build_v1()?;
-                let (_, health_service) = pplx_space_common_svc::grpc_health_service();
+                let (_, health_service) = pplx_space_grpc_server::grpc_health_service();
                 // One budget is shared by all clones of the routed service.
                 // Additional builder listeners must reuse this same pool.
                 let upload_slots = std::sync::Arc::new(tokio::sync::Semaphore::new(32));
@@ -898,7 +802,7 @@ pub async fn run(
                     ),
                     std::future::pending(),
                 );
-                let serve_result = pplx_space_common_svc::drain_server(
+                let serve_result = pplx_space_service_lifecycle::drain_server(
                     SERVICE_NAME,
                     &shutdown_token,
                     drain_timeout,

@@ -1,7 +1,11 @@
-use pplx_space_common_core::sql;
-use pplx_space_common_core::types::{LocalArtifactId, OrgId, UserId};
-use pplx_space_common_core::types::{NodeId, SandboxId, SubstrateKind};
+use crate::StoredSandboxLifecycle;
+use pplx_space_accounts::NodeId;
+use pplx_space_accounts::{OrgId, UserId};
 use pplx_space_db_test_fixtures::try_pg_test_db;
+use pplx_space_node_model::SubstrateKind;
+use pplx_space_sandbox_model::{SandboxId, SandboxLifecycle};
+use pplx_space_snapshot_model::LocalArtifactId;
+use pplx_space_sql_locator::sql;
 use pplx_space_test_env::TestResult;
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -12,8 +16,17 @@ use super::{
     update_desired_state, user_sandbox_rows,
 };
 
+use super::sweeper::{EvacuationRestoreTarget, EvacuationRestoreTargetParseError};
+
+mod activity_tests;
 mod create_finish_tests;
+mod direct_tests;
 mod insert_unplaced_tests;
+mod read_modules_tests;
+mod row_locks_tests;
+mod sibling_tables_tests;
+mod uuid_codec_tests;
+mod widened_reads_tests;
 
 /// The three desired-state columns, read back raw.
 async fn read_desired_state(
@@ -117,7 +130,7 @@ fn proves_no_execution_only_for_kubernetes_rows() {
             execution_generation: None,
             has_direct_route: false,
             has_activation_lease: false,
-            policy: sqlx::types::Json(Default::default()),
+            policy: Default::default(),
         };
         assert_eq!(execution.proves_no_execution(), proves, "{managed_by:?}");
     }
@@ -151,8 +164,7 @@ async fn get_returns_the_inserted_row() -> TestResult {
     // A populated artifact marker decodes back out (the drain-promotion
     // caller reads exactly this). The marker is a three-column identity —
     // `sandboxes_current_local_artifact_identity_check` forbids setting the
-    // id without its kind and origin — so the seed writes a valid triple even
-    // though the record currently exposes only the id.
+    // id without its kind and origin — so the seed writes a valid triple.
     let artifact_id = Uuid::now_v7();
     sqlx::query(sql!(
         "UPDATE sandboxes
@@ -182,6 +194,87 @@ async fn get_returns_none_for_a_missing_row() -> TestResult {
     };
     let missing = get(&db.pool, SandboxId::new()).await?;
     assert!(missing.is_none());
+    Ok(())
+}
+
+/// The restore, evacuation, readiness and artifact columns the record carries
+/// read back as stored. The seed keeps the row `restoring` with its lifecycle
+/// unchanged, and sets the evacuation restore target in the same statement as
+/// the next restore attempt, so no `sandboxes` update trigger clears or
+/// restamps a value written here.
+#[tokio::test(flavor = "current_thread")]
+async fn get_reads_the_restore_and_artifact_columns() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let id = insert_sandbox(&db.pool, None, "restoring").await?;
+
+    let record = get(&db.pool, SandboxId::from_uuid(id))
+        .await?
+        .expect("inserted row must be found");
+    assert_eq!(record.placement_changed_at, None);
+    assert_eq!(record.evacuation_restore_target, None);
+    assert_eq!(record.restore_lease_token, None);
+    assert_eq!(record.restore_lease_expires_at, None);
+    assert!(!record.command_ready_pending);
+    assert_eq!(record.current_local_artifact_kind, None);
+    assert_eq!(record.current_local_artifact_origin, None);
+    assert!(!record.preserve_local_artifact_on_restore_failure);
+    assert_eq!(record.next_restore_attempt_at, None);
+
+    let at = |secs| time::OffsetDateTime::from_unix_timestamp(secs).expect("valid timestamp");
+    let placement_changed_at = at(1_900_000_001);
+    let lifecycle_changed_at = at(1_900_000_002);
+    let restore_lease_expires_at = at(1_900_000_003);
+    let next_restore_attempt_at = at(1_900_000_004);
+    let lease_token = Uuid::now_v7();
+    sqlx::query(sql!(
+        "UPDATE sandboxes
+            SET placement_changed_at = $2,
+                lifecycle_changed_at = $3,
+                evacuation_restore_target = 'paused',
+                restore_lease_token = $4,
+                restore_lease_expires_at = $5,
+                command_ready_pending = TRUE,
+                current_local_artifact_id = $6,
+                current_local_artifact_kind = 'disk',
+                current_local_artifact_origin = 'stop',
+                preserve_local_artifact_on_restore_failure = TRUE,
+                next_restore_attempt_at = $7
+          WHERE id = $1"
+    ))
+    .bind(id)
+    .bind(placement_changed_at)
+    .bind(lifecycle_changed_at)
+    .bind(lease_token)
+    .bind(restore_lease_expires_at)
+    .bind(Uuid::now_v7())
+    .bind(next_restore_attempt_at)
+    .execute(&db.pool)
+    .await?;
+
+    let record = get(&db.pool, SandboxId::from_uuid(id))
+        .await?
+        .expect("row still present");
+    assert_eq!(record.placement_changed_at, Some(placement_changed_at));
+    assert_eq!(record.lifecycle_changed_at, lifecycle_changed_at);
+    assert_eq!(record.evacuation_restore_target.as_deref(), Some("paused"));
+    assert_eq!(record.restore_lease_token, Some(lease_token));
+    assert_eq!(
+        record.restore_lease_expires_at,
+        Some(restore_lease_expires_at)
+    );
+    assert!(record.command_ready_pending);
+    assert_eq!(record.current_local_artifact_kind.as_deref(), Some("disk"));
+    assert_eq!(
+        record.current_local_artifact_origin.as_deref(),
+        Some("stop")
+    );
+    assert!(record.preserve_local_artifact_on_restore_failure);
+    assert_eq!(
+        record.next_restore_attempt_at,
+        Some(next_restore_attempt_at)
+    );
     Ok(())
 }
 
@@ -387,8 +480,9 @@ async fn update_desired_state_writes_an_empty_metadata_document() -> TestResult 
 /// Pins the hazard the verb documents: an all-`Unchanged` patch names no
 /// column, but it is still an `UPDATE`, so the row's guardless `BEFORE
 /// UPDATE` triggers fire. `sandboxes_clear_restore_lease` nulls the lease
-/// columns whenever `lifecycle <> 'restoring'` — with no check that the
-/// lifecycle changed, or that this statement touched them.
+/// columns whenever `lifecycle <> 'restoring'` — with no check that this
+/// statement touched them, and no check that the lifecycle changed except
+/// on a `suspended` row that stays `suspended`, where it keeps them.
 ///
 /// This is the `pids_max`-only request path: the runtime call carries the
 /// change and nothing here needs writing, yet the write still happens.
@@ -499,6 +593,42 @@ async fn update_desired_state_leaves_updated_at_to_the_trigger() -> TestResult {
     .await?;
     assert!(
         read_updated_at(&db.pool, id).await? > after_first,
+        "a real change must bump updated_at"
+    );
+    Ok(())
+}
+
+/// The idle deadline a node publishes moves whenever the sandbox is used, so
+/// like the activity clocks it is an observation, not a change: writing it
+/// leaves `updated_at` alone, while a real change still stamps it.
+#[tokio::test(flavor = "current_thread")]
+async fn writing_the_idle_deadline_leaves_updated_at_alone() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let id = insert_sandbox(&db.pool, Some("idle-deadline"), "started").await?;
+    let before = read_updated_at(&db.pool, id).await?;
+
+    sqlx::query(sql!(
+        "UPDATE sandboxes SET next_auto_event_at = 1893456000 WHERE id = $1"
+    ))
+    .bind(id)
+    .execute(&db.pool)
+    .await?;
+    assert_eq!(
+        read_updated_at(&db.pool, id).await?,
+        before,
+        "a published idle deadline must not bump updated_at"
+    );
+
+    sqlx::query(sql!(
+        "UPDATE sandboxes SET name = 'idle-deadline-renamed' WHERE id = $1"
+    ))
+    .bind(id)
+    .execute(&db.pool)
+    .await?;
+    assert!(
+        read_updated_at(&db.pool, id).await? > before,
         "a real change must bump updated_at"
     );
     Ok(())
@@ -896,7 +1026,7 @@ async fn an_active_fork_source_is_found_by_either_target_id_form() -> TestResult
         };
         let mut tx = db.pool.begin().await?;
         assert!(
-            !crate::fork_source_lifecycle::active_fork_source_operation_exists(&mut tx, source)
+            !crate::fork_source_lifecycle::active_fork_source_operation_exists(&mut *tx, source)
                 .await?
         );
         sqlx::query(sql!(
@@ -910,7 +1040,7 @@ async fn an_active_fork_source_is_found_by_either_target_id_form() -> TestResult
         .execute(&mut *tx)
         .await?;
         assert!(
-            crate::fork_source_lifecycle::active_fork_source_operation_exists(&mut tx, source)
+            crate::fork_source_lifecycle::active_fork_source_operation_exists(&mut *tx, source)
                 .await?,
             "{target_id}"
         );
@@ -954,5 +1084,72 @@ async fn user_sandbox_rows_reports_when_deleted_rows_leave_retention() -> TestRe
         user_sandbox_rows(&db.pool, user).await?,
         UserSandboxRows::Live
     );
+    Ok(())
+}
+
+/// Whether the `evacuation_restore_target` CHECK admits `raw`, written to
+/// row `id` in a transaction that is rolled back.
+async fn column_admits_marker(pool: &PgPool, id: Uuid, raw: &str) -> TestResult<bool> {
+    let mut tx = pool.begin().await?;
+    let written = sqlx::query(sql!(
+        "UPDATE sandboxes SET evacuation_restore_target = $2 WHERE id = $1"
+    ))
+    .bind(id)
+    .bind(raw)
+    .execute(&mut *tx)
+    .await;
+    tx.rollback().await?;
+    match written {
+        Ok(done) => {
+            assert_eq!(done.rows_affected(), 1, "{raw:?}");
+            Ok(true)
+        }
+        Err(sqlx::Error::Database(database))
+            if database.constraint() == Some("sandboxes_evacuation_restore_target_check") =>
+        {
+            Ok(false)
+        }
+        Err(err) => Err(err.into()),
+    }
+}
+
+/// The marker parses exactly the values its column's CHECK admits, each to
+/// the lifecycle a plain [`SandboxLifecycle`] parse gives, and round-trips
+/// through `as_str`. A value that isn't a lifecycle at all reports the
+/// lifecycle parse's own error, so nothing is trimmed or case-folded. Sweeps
+/// every stored lifecycle and the three targets in other spellings.
+#[tokio::test(flavor = "current_thread")]
+async fn evacuation_restore_target_parses_exactly_what_its_column_admits() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let id = insert_sandbox(&db.pool, None, "suspended").await?;
+    let respelled = ["Started", "PAUSED", " stopped", "stopped\n", ""];
+    let mut parsed_values = Vec::new();
+    for raw in StoredSandboxLifecycle::all_as_str().chain(respelled) {
+        let admitted = column_admits_marker(&db.pool, id, raw).await?;
+        match (
+            raw.parse::<EvacuationRestoreTarget>(),
+            raw.parse::<SandboxLifecycle>(),
+        ) {
+            (Ok(target), Ok(lifecycle)) => {
+                assert!(admitted, "{raw:?} parses but the column refuses it");
+                assert_eq!(target.lifecycle(), lifecycle, "{raw:?}");
+                assert_eq!(target.as_str(), raw);
+                assert_eq!(target.to_string(), raw);
+                parsed_values.push(raw);
+            }
+            (Err(EvacuationRestoreTargetParseError::NotATarget(rejected)), Ok(lifecycle)) => {
+                assert!(!admitted, "the column admits {raw:?} but it doesn't parse");
+                assert_eq!(rejected, lifecycle);
+            }
+            (Err(EvacuationRestoreTargetParseError::UnknownLifecycle(err)), Err(expected)) => {
+                assert!(!admitted, "the column admits {raw:?} but it doesn't parse");
+                assert_eq!(err, expected);
+            }
+            mismatch => panic!("{raw:?}: {mismatch:?}"),
+        }
+    }
+    assert_eq!(parsed_values, ["started", "paused", "stopped"]);
     Ok(())
 }

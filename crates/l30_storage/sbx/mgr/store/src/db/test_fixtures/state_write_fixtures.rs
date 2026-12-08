@@ -9,11 +9,16 @@
 use std::collections::BTreeMap;
 
 use crate::db::Connection;
-use pplx_space_common_core::types::{
-    Arch, AutoLifecyclePolicy, ExecutionGeneration, LinuxPid, LinuxUid, LocalArtifactId,
-    RuntimeKind, SandboxActivationAttemptId, SandboxCleanupEpisodeId, SandboxId, SandboxOwner,
-    SandboxQuarantineReasonCode, SandboxRuntimeLabel, VsockCid,
+use pplx_space_accounts::SandboxOwner;
+use pplx_space_auto_lifecycle::AutoLifecyclePolicy;
+use pplx_space_cpu_arch::Arch;
+use pplx_space_execution_spec::RuntimeKind;
+use pplx_space_linux_ids::{LinuxPid, LinuxUid, VsockCid};
+use pplx_space_sandbox_model::{
+    ExecutionGeneration, SandboxActivationAttemptId, SandboxCleanupEpisodeId, SandboxId,
+    SandboxQuarantineReasonCode, SandboxRuntimeLabel,
 };
+use pplx_space_snapshot_model::LocalArtifactId;
 use rusqlite::params;
 use rusqlite::types::Value;
 
@@ -27,7 +32,7 @@ use crate::db::{
     insert_sandbox_with_cleanup_episode_and_route_evidence, set_cleanup_intent, update_state_from,
     update_state_superseding_activation_in_transaction,
 };
-use crate::state::SandboxState;
+use crate::state::{CleanupState, SandboxState, SandboxStatus};
 
 pub type Row = BTreeMap<String, Value>;
 
@@ -64,20 +69,20 @@ pub fn snapshot(conn: &Connection) -> Snapshot {
                     .unwrap();
                 let names: Vec<String> = statement
                     .column_names()
-                    .into_iter()
                     .skip(1)
                     .map(str::to_owned)
                     .collect();
                 let rows = statement
                     .query_map([], |row| {
                         let rowid: i64 = row.get(0)?;
-                        let values = names
+                        let mut values = names
                             .iter()
                             .enumerate()
                             .map(|(index, name)| {
                                 Ok((name.clone(), row.get::<_, Value>(index + 1)?))
                             })
                             .collect::<rusqlite::Result<Row>>()?;
+                        fold_sandbox_status(&table, &mut values);
                         let identity = if key.is_empty() {
                             format!("rowid {rowid}")
                         } else {
@@ -357,7 +362,7 @@ pub fn assert_unchanged(case: &str, before: &Snapshot, conn: &Connection) {
 }
 
 /// Insert a plain sandbox row in `state`.
-pub fn insert_row(conn: &Connection, state: SandboxState) -> String {
+pub fn insert_row(conn: &Connection, state: impl Into<SandboxStatus>) -> String {
     let sandbox_id = SandboxId::new();
     let id = sandbox_id.to_string();
     insert_test_sandbox(
@@ -373,19 +378,90 @@ pub fn insert_row(conn: &Connection, state: SandboxState) -> String {
 
 /// Move a seeded row to `state` without any writer's side effects. A
 /// `restoring` row carries a remote restore's three restore columns, which the
-/// table's `CHECK` ties to that state.
-pub fn force_state(conn: &Connection, id: &str, state: SandboxState) {
-    let restoring = state == SandboxState::Restoring;
+/// table's `CHECK` ties to that state. A cleanup status is stored as its
+/// cleanup state over the teardown transition the row's intent names.
+pub fn force_state(conn: &Connection, id: &str, state: impl Into<SandboxStatus>) {
+    let state = state.into();
+    let restoring = state.is_unowned(SandboxState::Restoring);
     conn.execute(
         "UPDATE sandboxes
-            SET state = ?1,
+            SET state = CASE
+                    WHEN ?5 IS NULL THEN ?1
+                    WHEN cleanup_completion IN ('delete_row', 'delete_pool_clone') THEN 'deleting'
+                    WHEN cleanup_completion = 'mark_suspended' AND state = 'suspending'
+                        THEN 'suspending'
+                    ELSE 'stopping'
+                END,
+                cleanup_state = ?5,
                 restore_origin = CASE WHEN ?2 THEN 'remote' END,
                 restore_phase = CASE WHEN ?2 THEN 'metadata_staging' END,
                 restore_storage_uri = CASE WHEN ?2 THEN ?4 END
           WHERE id = ?3",
-        params![state.as_str(), restoring, id, RESTORE_STORAGE_URI],
+        params![
+            state.lifecycle().as_str(),
+            restoring,
+            id,
+            RESTORE_STORAGE_URI,
+            state.cleanup().map(CleanupState::as_str)
+        ],
     )
     .unwrap();
+}
+
+/// The `(state, cleanup_state)` columns a row inserted with `status` stores,
+/// for fixtures that insert rows with their own SQL.
+pub fn stored_columns(status: impl Into<SandboxStatus>) -> (&'static str, Option<&'static str>) {
+    let status = status.into();
+    (
+        status.lifecycle().as_str(),
+        status.cleanup().map(CleanupState::as_str),
+    )
+}
+
+/// Store `state` on a seeded row without any writer's side effects: a
+/// lifecycle state as itself, a cleanup status as its cleanup state over the
+/// teardown transition the row's intent names.
+pub fn write_status(conn: &Connection, id: &str, state: impl Into<SandboxStatus>) {
+    let state = state.into();
+    let changed = conn
+        .execute(
+            "UPDATE sandboxes
+                SET state = CASE
+                        WHEN ?2 IS NULL THEN ?1
+                        WHEN cleanup_completion IN ('delete_row', 'delete_pool_clone')
+                            THEN 'deleting'
+                        WHEN cleanup_completion = 'mark_suspended' AND state = 'suspending'
+                            THEN 'suspending'
+                        ELSE 'stopping'
+                    END,
+                    cleanup_state = ?2
+              WHERE id = ?3",
+            params![
+                state.lifecycle().as_str(),
+                state.cleanup().map(CleanupState::as_str),
+                id
+            ],
+        )
+        .unwrap();
+    assert_eq!(changed, 1, "{id}");
+}
+
+/// A snapshot shows a `sandboxes` row's combined status as `state`, as rows
+/// stored it before cleanup ownership moved to its own column, so a write's
+/// expected diff names one status. The split columns are pinned by the
+/// migration and writer tests. `unowned_state` is generated from the two, so
+/// a snapshot leaves it out.
+fn fold_sandbox_status(table: &str, values: &mut Row) {
+    if table != "sandboxes" {
+        return;
+    }
+    values.remove("unowned_state");
+    if let Some(Value::Text(cleanup)) = values.remove("cleanup_state") {
+        values.insert(
+            "state".to_owned(),
+            Value::Text(format!("cleanup_{cleanup}")),
+        );
+    }
 }
 
 /// Write `edge` with `update_state_from`, which must apply.
@@ -423,7 +499,7 @@ pub fn stop(conn: &Connection, id: &str) {
 pub const RESTORE_STORAGE_URI: &str = "s3://snapshots/suspend/restore?region=us-east-1";
 
 /// The remote snapshot a seeded cross-node restore stages from.
-pub fn restore_source() -> pplx_space_common_core::types::ExactStorageUri {
+pub fn restore_source() -> pplx_space_artifact_model::ExactStorageUri {
     RESTORE_STORAGE_URI.parse().unwrap()
 }
 
@@ -682,7 +758,7 @@ pub fn begin_cold_start(conn: &Connection, id: &str) -> CleanupEpisode {
 /// A `suspended` row pinning its published suspend artifact.
 pub fn insert_suspended_with_artifact(conn: &Connection) -> (String, LocalArtifactId) {
     let id = insert_row(conn, SandboxState::Paused);
-    assert!(begin_suspend(conn, &id).unwrap());
+    assert!(begin_suspend(conn, &id, LocalArtifactId::new()).unwrap());
     let artifact = LocalArtifactId::new();
     complete_row_intent_cleanup_for_job(
         conn,
@@ -706,7 +782,7 @@ pub fn decorate(conn: &Connection, id: &str, receipt: SandboxState) {
 /// `customize` adjust them, and pass them to `insert`.
 pub fn with_sandbox_params<T>(
     id: &str,
-    state: SandboxState,
+    state: impl Into<SandboxStatus>,
     customize: impl FnOnce(&mut InsertSandboxParams<'_>),
     insert: impl FnOnce(InsertSandboxParams<'_>) -> T,
 ) -> T {
@@ -718,7 +794,10 @@ pub fn with_sandbox_params<T>(
         guest_image: Default::default(),
         id,
         uuid8: &uuid8,
-        state,
+        state: crate::db::InsertedStatus::try_from(state.into()).expect(
+            "an insert stores a cleanup only over stopping; record a delete or suspend \
+             cleanup with its writer",
+        ),
         template: "seed",
         template_hash: Some("hash"),
         user: &user,
@@ -815,30 +894,6 @@ pub fn quarantine_state_entered(
         ("claim_token", NULL),
         ("claim_expires_at", NULL),
         ("last_error", NULL),
-    ]
-}
-
-/// Every column of the history row a fresh quarantine episode records.
-pub fn quarantine_history_entered(
-    id: &str,
-    reason: SandboxQuarantineReasonCode,
-    message: &str,
-) -> Vec<(&'static str, Cell)> {
-    vec![
-        ("id", Cell::Fresh),
-        ("quarantine_id", Cell::Fresh),
-        ("sandbox_id", text(id)),
-        ("occurred_at", Cell::NowText),
-        ("source", text("sbx_manager")),
-        ("action", text("entered_quarantine")),
-        ("reason_code", text(reason.as_str())),
-        ("message", text(message)),
-        ("next_action", text("requires_operator_attention")),
-        ("next_action_after", NULL),
-        ("attempt_count", NULL),
-        ("claim_token", NULL),
-        ("evidence_json", text("{}")),
-        ("error", NULL),
     ]
 }
 

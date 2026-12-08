@@ -63,7 +63,7 @@ mod slot_pool_tests {
                                 .unwrap_err();
                         }
                         "pid-write-failure" => {
-                            pool.db.lock().unwrap().execute_batch(
+                            pool.db.lock().unwrap().raw().execute_batch(
                                 "CREATE TRIGGER reject_pid BEFORE UPDATE OF pid ON network_slots
                                  BEGIN SELECT RAISE(ABORT, 'injected PID write failure'); END;",
                             ).unwrap();
@@ -71,6 +71,7 @@ mod slot_pool_tests {
                             pool.db
                                 .lock()
                                 .unwrap()
+                                .raw()
                                 .execute_batch("DROP TRIGGER reject_pid")
                                 .unwrap();
                         }
@@ -108,11 +109,7 @@ mod slot_pool_tests {
         let pool = test_pool(NetworkPoolConfig::new(1));
         {
             let conn = pool.db.lock().unwrap();
-            conn.execute_batch(
-                "UPDATE network_slots SET state = 'leasing', sandbox_id = 'sandbox-a',
-                generation = 7, memory_reservation_mib = 8320",
-            )
-            .unwrap();
+            claim_ephemeral_slot(&conn, 0, 7, "sandbox-a", net::sandbox_uid_for_slot(0), 8320);
             *pool.startup_leasing.lock().unwrap() = query_startup_leasing(&conn).unwrap();
             *pool.startup_leases.lock().unwrap() = query_startup_leases(&conn).unwrap();
         }
@@ -144,7 +141,7 @@ mod slot_pool_tests {
             query_startup_leases(&pool.db.lock().unwrap()).unwrap();
         for _ in 0..=MAX_SLOT_TRANSIENT_VALIDATION_RETRIES {
             let ValidationTaskResult::RuntimeUnknown(update) =
-                validate_startup_runtime(info.clone(), false, LeaseLiveness::Live)
+                validate_startup_runtime(info.clone(), false, LeaseLiveness::Live, false)
             else {
                 panic!("host readiness must defer rather than validate the missing namespace");
             };
@@ -193,19 +190,25 @@ mod slot_pool_tests {
                 std::sync::Arc::get_mut(&mut pool).unwrap().job_tx = sender;
                 {
                     let conn = pool.db.lock().unwrap();
-                    conn.execute_batch(
-                        "UPDATE network_slots SET state = 'leasing', sandbox_id = 'sandbox-a',
-                             generation = 7, memory_reservation_mib = 8320 WHERE slot_id = 0;",
-                    )
-                    .unwrap();
+                    claim_ephemeral_slot(
+                        &conn,
+                        0,
+                        7,
+                        "sandbox-a",
+                        net::sandbox_uid_for_slot(0),
+                        8320,
+                    );
                     *pool.startup_leasing.lock().unwrap() = query_startup_leasing(&conn).unwrap();
                     *pool.startup_leases.lock().unwrap() = query_startup_leases(&conn).unwrap();
                     // A request admitted after startup is not recovery work.
-                    conn.execute_batch(
-                        "UPDATE network_slots SET state = 'leasing', sandbox_id = 'sandbox-new',
-                             generation = 1, memory_reservation_mib = 4096 WHERE slot_id = 1;",
-                    )
-                    .unwrap();
+                    claim_ephemeral_slot(
+                        &conn,
+                        1,
+                        1,
+                        "sandbox-new",
+                        net::sandbox_uid_for_slot(1),
+                        4096,
+                    );
                 }
                 assert!(reprobe_startup_leasing_with(&pool, |_| LeaseLiveness::Unknown).unwrap());
                 assert_eq!(record(&pool, 0).state, SlotState::Leasing);
@@ -217,6 +220,7 @@ mod slot_pool_tests {
                     pool.db
                         .lock()
                         .unwrap()
+                        .raw()
                         .execute_batch(
                             "CREATE TRIGGER reject_recovery BEFORE UPDATE ON network_slots
                          BEGIN SELECT RAISE(ABORT, 'injected recovery write failure'); END;",
@@ -229,6 +233,7 @@ mod slot_pool_tests {
                     pool.db
                         .lock()
                         .unwrap()
+                        .raw()
                         .execute_batch("DROP TRIGGER reject_recovery")
                         .unwrap();
                 }
@@ -238,18 +243,21 @@ mod slot_pool_tests {
                     // Supersede after the read/probe, before the guarded write.
                     let conn = pool.db.lock().unwrap();
                     match supersession {
+                        // The lease is released and reset, and the sandbox
+                        // takes the slot again at the next generation.
                         "generation" => {
-                            conn.execute_batch(
-                                "UPDATE network_slots SET generation = 8 WHERE slot_id = 0",
-                            )
-                            .unwrap();
+                            release_slot(&conn, 0, 7, "sandbox-a");
+                            reset_ephemeral_slot(&conn, 0, 7);
+                            claim_ephemeral_slot(
+                                &conn,
+                                0,
+                                8,
+                                "sandbox-a",
+                                net::sandbox_uid_for_slot(0),
+                                8320,
+                            );
                         }
-                        "release" => {
-                            conn.execute_batch(
-                                "UPDATE network_slots SET state = 'dirty' WHERE slot_id = 0",
-                            )
-                            .unwrap();
-                        }
+                        "release" => release_slot(&conn, 0, 7, "sandbox-a"),
                         _ => {}
                     }
                     evidence
@@ -264,9 +272,22 @@ mod slot_pool_tests {
                 };
                 assert_eq!(recovered.state, expected);
                 let gone = supersession == "none" && evidence == LeaseLiveness::Gone;
+                // A release clears the reservation itself, so only the gone
+                // write's error shows whether recovery wrote the row.
                 assert_eq!(
-                    recovered.memory_reservation_mib,
-                    if gone { None } else { Some(8320) }
+                    (
+                        recovered.memory_reservation_mib,
+                        recovered.last_error.as_deref()
+                            == Some("interrupted lease runtime is gone after startup re-probe")
+                    ),
+                    (
+                        if gone || supersession == "release" {
+                            None
+                        } else {
+                            Some(8320)
+                        },
+                        gone
+                    )
                 );
                 if gone {
                     assert!(matches!(jobs.try_recv(), Ok(())));
@@ -276,11 +297,16 @@ mod slot_pool_tests {
                 assert_eq!(record(&pool, 1).memory_reservation_mib, Some(4096));
                 if retry {
                     // Release resolves uncertainty without probing a newer owner.
-                    pool.db
-                        .lock()
-                        .unwrap()
-                        .execute_batch("UPDATE network_slots SET state = 'dirty' WHERE slot_id = 0")
-                        .unwrap();
+                    // A lease the supersession already released stays dirty.
+                    let held = record(&pool, 0).info;
+                    slots::release_lease(
+                        &pool.db.lock().unwrap(),
+                        0,
+                        held.generation,
+                        &held.sandbox_id,
+                        now_secs(),
+                    )
+                    .unwrap();
                     assert!(
                         !reprobe_startup_leasing_with(&pool, |_| panic!("released lease probed"))
                             .unwrap()
@@ -337,23 +363,209 @@ mod slot_pool_tests {
         assert!(record(&pool, 0).memory_reservation_mib.is_some());
     }
 
+    /// A leased slot with no runtime, as an activation leaves it between its
+    /// allocation and its launch, last written `age` before now.
+    fn runtimeless_startup_lease(age: Duration) -> std::sync::Arc<NetworkPool> {
+        let config = NetworkPoolConfig::new(1);
+        let mut pool = test_pool(config.clone());
+        let leases = {
+            let mut conn = pool.db.lock().unwrap();
+            lease_pooled_slot(
+                &mut conn,
+                0,
+                7,
+                &SandboxId::new().to_string(),
+                8320,
+                now_secs() - age.as_secs(),
+            );
+            // The startup steps NetworkPool::open runs on it.
+            let young =
+                query_startup_young_leases(&conn, now_secs(), STARTUP_YOUNG_LEASE_GRACE).unwrap();
+            reconcile_runtime_state(&mut conn, &config, &young).unwrap();
+            (query_startup_leases(&conn).unwrap(), young)
+        };
+        let mutable_pool = std::sync::Arc::get_mut(&mut pool).unwrap();
+        mutable_pool.startup_leases = Mutex::new(leases.0);
+        mutable_pool.startup_young_leases = leases.1;
+        pool
+    }
+
+    // The runtime reconcile at open leaves a young lease without a runtime for
+    // startup validation, and dirties one older than the grace as before.
+    #[test]
+    fn startup_reconcile_leaves_a_young_runtimeless_lease_leased() {
+        let young = runtimeless_startup_lease(Duration::from_secs(1));
+        assert_eq!(record(&young, 0).state, SlotState::Leased);
+        let old = runtimeless_startup_lease(STARTUP_YOUNG_LEASE_GRACE + Duration::from_secs(1));
+        assert_eq!(record(&old, 0).state, SlotState::Dirty);
+    }
+
+    // A lease the predecessor allocated moments before this process started
+    // belongs to an activation that has not launched yet: startup validation
+    // keeps it for that activation instead of resetting the slot under it, and
+    // the activation launches on it after the grace ends.
+    #[tokio::test]
+    async fn startup_validation_keeps_a_lease_allocated_just_before_startup() {
+        let mut pool = runtimeless_startup_lease(Duration::from_secs(1));
+        assert!(
+            validate_live_leased_slots(pool.clone()).await.unwrap(),
+            "a young lease is rechecked later"
+        );
+        let row = record(&pool, 0);
+        assert_eq!(row.state, SlotState::Leased);
+        assert_eq!(row.memory_reservation_mib, Some(8320));
+        // The recheck writes nothing: a successor's grace is still fixed by the
+        // allocation, and the lease keeps the allocation's health.
+        assert_eq!(row.health, SlotHealth::Healthy);
+        assert_eq!(row.last_error, None);
+        let regranted = {
+            let conn = pool.db.lock().unwrap();
+            query_startup_young_leases(&conn, now_secs(), STARTUP_YOUNG_LEASE_GRACE).unwrap()
+        };
+        let pid = std::process::id() + 1;
+        pool.set_pid(&row.info.sandbox_id, pid).unwrap();
+        // The grace was fixed when the pool opened; let it run out.
+        let mutable_pool = std::sync::Arc::get_mut(&mut pool).unwrap();
+        assert_eq!(regranted, mutable_pool.startup_young_leases);
+        for grace_ends in mutable_pool.startup_young_leases.values_mut() {
+            *grace_ends = now_secs();
+        }
+        assert!(!validate_live_leased_slots(pool.clone()).await.unwrap());
+        let row = record(&pool, 0);
+        assert_eq!(row.state, SlotState::Leased);
+        assert_eq!(row.info.pid, Some(pid));
+        assert_eq!(row.memory_reservation_mib, Some(8320));
+    }
+
+    // Inside its grace a lease without live runtime evidence is rechecked
+    // without a write, whether the evidence says gone or cannot tell, so no
+    // write renews the grace a successor computes. Live evidence is validated
+    // as before.
+    #[test]
+    fn startup_validation_rechecks_a_young_lease_without_a_write_unless_it_is_live() {
+        let pool = runtimeless_startup_lease(Duration::from_secs(1));
+        let info = record(&pool, 0).info;
+        for evidence in [LeaseLiveness::Gone, LeaseLiveness::Unknown] {
+            assert!(matches!(
+                validate_startup_runtime(info.clone(), true, evidence, true),
+                ValidationTaskResult::Deferred
+            ));
+        }
+        assert!(matches!(
+            validate_startup_runtime(info.clone(), false, LeaseLiveness::Live, true),
+            ValidationTaskResult::RuntimeUnknown(_)
+        ));
+        // Once the grace ends the same evidence is recorded and acted on.
+        assert!(matches!(
+            validate_startup_runtime(info.clone(), true, LeaseLiveness::Unknown, false),
+            ValidationTaskResult::RuntimeUnknown(_)
+        ));
+        assert!(matches!(
+            validate_startup_runtime(info, true, LeaseLiveness::Gone, false),
+            ValidationTaskResult::Update(StartupLeaseUpdate::Gone(_))
+        ));
+    }
+
+    // Once its grace ends, a lease that still has no runtime is an orphan and
+    // is reset, as one older than the grace is at once.
+    #[tokio::test]
+    async fn startup_validation_resets_a_runtimeless_lease_once_its_grace_ends() {
+        let old = runtimeless_startup_lease(STARTUP_YOUNG_LEASE_GRACE + Duration::from_secs(1));
+        assert!(!validate_live_leased_slots(old.clone()).await.unwrap());
+        assert_eq!(record(&old, 0).state, SlotState::Dirty);
+
+        let mut young = runtimeless_startup_lease(Duration::from_secs(1));
+        assert!(validate_live_leased_slots(young.clone()).await.unwrap());
+        // The grace was fixed when the pool opened; let it run out.
+        for grace_ends in std::sync::Arc::get_mut(&mut young)
+            .unwrap()
+            .startup_young_leases
+            .values_mut()
+        {
+            *grace_ends = now_secs();
+        }
+        assert!(!validate_live_leased_slots(young.clone()).await.unwrap());
+        assert_eq!(record(&young, 0).state, SlotState::Dirty);
+    }
+
+    #[test]
+    fn only_leases_written_within_the_grace_are_young() {
+        let pool = test_pool(NetworkPoolConfig::new(5));
+        let mut conn = pool.db.lock().unwrap();
+        let now = now_secs();
+        let pid = std::process::id() + 1;
+        // Each row is last written `age` seconds ago, with the clock its
+        // writer passes.
+        for (slot, age, state, pid) in [
+            (0, 10, "leased", None),
+            (1, 91, "leased", None),
+            // Released: it keeps its sandbox as previous-lease metadata, so
+            // only its state rules it out.
+            (2, 10, "dirty", None),
+            // Launched: a missing runtime means it died, not that it is pending.
+            (3, 10, "leased", Some(pid)),
+            // Interrupted mid-setup: its allocation failed, so it is repaired.
+            (4, 10, "leasing", None),
+        ] {
+            let sandbox_id = format!("sandbox-{slot}");
+            let written = now - age;
+            if state == "leasing" {
+                wrote_one(
+                    "claim_ephemeral_lease",
+                    slots::claim_ephemeral_lease(
+                        &conn,
+                        &slots::EphemeralClaim {
+                            slot_id: slot,
+                            read_generation: 0,
+                            read_state: SlotState::Missing.as_str(),
+                            generation: 1,
+                            sandbox_id: &sandbox_id,
+                            sandbox_uid: net::sandbox_uid_for_slot(slot),
+                            pod_netns_path: None,
+                            memory_reservation_mib: 8320,
+                            now: written,
+                        },
+                    )
+                    .unwrap(),
+                );
+                continue;
+            }
+            lease_pooled_slot(&mut conn, slot, 1, &sandbox_id, 8320, written);
+            if let Some(pid) = pid {
+                wrote_one(
+                    "record_lease_pid",
+                    slots::record_lease_pid(&conn, slot, 1, &sandbox_id, pid, written).unwrap(),
+                );
+            }
+            if state == "dirty" {
+                wrote_one(
+                    "release_lease",
+                    slots::release_lease(&conn, slot, 1, &sandbox_id, written).unwrap(),
+                );
+            }
+        }
+        let young = query_startup_young_leases(&conn, now, STARTUP_YOUNG_LEASE_GRACE).unwrap();
+        let slots: Vec<_> = young
+            .iter()
+            .map(|(key, ends)| (key.slot_id, *ends))
+            .collect();
+        assert_eq!(slots, vec![(0, now - 10 + 90)]);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn startup_health_recovery_retries_uncertainty_without_releasing_ownership() {
         for resolution in ["gone", "generation", "release"] {
             let mut pool = test_pool(NetworkPoolConfig::new(1));
             let (sender, mut jobs) = mpsc::channel(1);
+            let sandbox_id = SandboxId::new().to_string();
             let (startup_leases, startup_leasing) = {
                 let conn = pool.db.lock().unwrap();
-                conn.execute(
-                    "UPDATE network_slots SET state = 'leased', sandbox_id = ?1,
-                         generation = 7, pid = 0, memory_reservation_mib = 8320 WHERE slot_id = 0",
-                    [SandboxId::new().to_string()],
-                )
-                .unwrap();
-                if resolution == "gone" {
-                    conn.execute_batch("UPDATE network_slots SET state = 'leasing'")
-                        .unwrap();
-                }
+                // A lease whose setup startup finds unfinished; the live
+                // re-probe below promotes it to leased with unknown health.
+                claim_ephemeral_slot(&conn, 0, 7, &sandbox_id, net::sandbox_uid_for_slot(0), 8320);
+                // An invalid tracked PID gives Unknown evidence without
+                // relying on host processes.
+                record_pid(&conn, 0, 7, &sandbox_id, 0);
                 (
                     query_startup_leases(&conn).unwrap(),
                     query_startup_leasing(&conn).unwrap(),
@@ -381,24 +593,28 @@ mod slot_pool_tests {
                 assert!(jobs.try_recv().is_err());
             }
             {
-                let conn = pool.db.lock().unwrap();
+                let mut conn = pool.db.lock().unwrap();
                 match resolution {
                     "gone" => {
-                        conn.execute_batch(
-                            "UPDATE network_slots SET pid = NULL;
-                            CREATE TRIGGER reject_recovery BEFORE UPDATE ON network_slots
+                        // A relaunch publishes a PID whose process has exited.
+                        record_pid(&conn, 0, 7, &sandbox_id, EXITED_PID);
+                        conn.raw()
+                            .execute_batch(
+                                "CREATE TRIGGER reject_recovery BEFORE UPDATE ON network_slots
                             BEGIN SELECT RAISE(ABORT, 'injected recovery write failure'); END;",
-                        )
-                        .unwrap();
+                            )
+                            .unwrap();
                     }
+                    // The ephemeral lease is released and torn down, the slot
+                    // is created again, and the sandbox takes it at the next
+                    // generation, not yet launched.
                     "generation" => {
-                        conn.execute_batch("UPDATE network_slots SET generation = 8, pid = NULL")
-                            .unwrap();
+                        release_slot(&conn, 0, 7, &sandbox_id);
+                        reset_ephemeral_slot(&conn, 0, 7);
+                        create_ready_slot(&conn, 0, None);
+                        lease_ready_slot(&mut conn, 0, 8, &sandbox_id, 8320, now_secs());
                     }
-                    "release" => {
-                        conn.execute_batch("UPDATE network_slots SET state = 'dirty'")
-                            .unwrap();
-                    }
+                    "release" => release_slot(&conn, 0, 7, &sandbox_id),
                     _ => unreachable!(),
                 }
             }
@@ -410,6 +626,7 @@ mod slot_pool_tests {
                 pool.db
                     .lock()
                     .unwrap()
+                    .raw()
                     .execute_batch("DROP TRIGGER reject_recovery")
                     .unwrap();
             }
@@ -421,8 +638,33 @@ mod slot_pool_tests {
                 assert_eq!(record(&pool, 0).memory_reservation_mib, None);
                 assert!(matches!(jobs.try_recv(), Ok(())));
             } else {
-                assert_eq!(record(&pool, 0).memory_reservation_mib, Some(8320));
-                assert_eq!(record(&pool, 0).health, SlotHealth::Unknown);
+                // A release clears the reservation itself, so only the gone
+                // write's error shows whether recovery wrote the row.
+                let row = record(&pool, 0);
+                assert_eq!(
+                    (
+                        row.memory_reservation_mib,
+                        row.last_error.as_deref() == Some("startup runtime gone; cleanup queued")
+                    ),
+                    (
+                        if resolution == "release" {
+                            None
+                        } else {
+                            Some(8320)
+                        },
+                        false
+                    )
+                );
+                // The new lease keeps the health its allocation wrote; a
+                // release leaves the slot's health unknown.
+                assert_eq!(
+                    record(&pool, 0).health,
+                    if resolution == "generation" {
+                        SlotHealth::Healthy
+                    } else {
+                        SlotHealth::Unknown
+                    }
+                );
                 assert_eq!(
                     record(&pool, 0).state,
                     if resolution == "generation" {
@@ -448,13 +690,10 @@ mod slot_pool_tests {
         std::sync::Arc::get_mut(&mut pool).unwrap().job_tx = sender;
         {
             let conn = pool.db.lock().unwrap();
+            let sandbox_id = SandboxId::new().to_string();
+            claim_ephemeral_slot(&conn, 0, 7, &sandbox_id, net::sandbox_uid_for_slot(0), 8320);
             // Invalid tracked PID gives Unknown without relying on host processes.
-            conn.execute(
-                "UPDATE network_slots SET state = 'leasing', sandbox_id = ?1,
-                     generation = 7, pid = 0, memory_reservation_mib = 8320 WHERE slot_id = 0",
-                [SandboxId::new().to_string()],
-            )
-            .unwrap();
+            record_pid(&conn, 0, 7, &sandbox_id, 0);
             *pool.startup_leasing.lock().unwrap() = query_startup_leasing(&conn).unwrap();
             *pool.startup_leases.lock().unwrap() = query_startup_leases(&conn).unwrap();
         }
@@ -467,11 +706,13 @@ mod slot_pool_tests {
             jobs.try_recv().is_err(),
             "periodic pump, not a sleeper, owns retry"
         );
-        pool.db
-            .lock()
-            .unwrap()
-            .execute_batch("UPDATE network_slots SET state = 'dirty' WHERE slot_id = 0")
-            .unwrap();
+        let held = record(&pool, 0).info;
+        release_slot(
+            &pool.db.lock().unwrap(),
+            0,
+            held.generation,
+            &held.sandbox_id,
+        );
         fill_ready_slots(pool.clone()).await;
         assert!(pool.startup_leasing.lock().unwrap().is_empty());
         tokio::time::advance(POOL_FILL_RETRY_DELAY).await;
@@ -509,7 +750,7 @@ mod slot_pool_tests {
                     assert_lease_process_stopped_with(&record.info, liveness).is_ok(),
                     liveness == LeaseLiveness::Gone
                 );
-                let updates = runtime_reconcile_updates(vec![record], |_| liveness);
+                let updates = runtime_reconcile_updates(vec![record], |_| liveness, |_| false);
                 match (state, liveness) {
                     (_, LeaseLiveness::Gone) => assert!(matches!(
                         updates.as_slice(),
@@ -549,15 +790,15 @@ mod slot_pool_tests {
             {
                 let conn = pool.db.lock().unwrap();
                 match failure {
-                    "execute" => conn.execute_batch(
+                    "execute" => conn.raw().execute_batch(
                         "CREATE TRIGGER reject_claim BEFORE UPDATE ON network_slots
                          BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
                     ).unwrap(),
-                    "unchanged" => conn.execute_batch(
+                    "unchanged" => conn.raw().execute_batch(
                         "CREATE TRIGGER ignore_claim BEFORE UPDATE ON network_slots
                          BEGIN SELECT RAISE(IGNORE); END;",
                     ).unwrap(),
-                    "commit" => conn.execute_batch(
+                    "commit" => conn.raw().execute_batch(
                         "CREATE TABLE parent (id INTEGER PRIMARY KEY);
                          CREATE TABLE child (id INTEGER REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED);
                          CREATE TRIGGER fail_commit AFTER UPDATE ON network_slots
@@ -645,6 +886,7 @@ mod slot_pool_tests {
         pool.db
             .lock()
             .unwrap()
+            .raw()
             .execute_batch(
                 "CREATE TRIGGER reject_completion BEFORE UPDATE ON network_slots
              BEGIN SELECT RAISE(FAIL, 'injected storage failure'); END;",
@@ -663,6 +905,7 @@ mod slot_pool_tests {
             pool.db
                 .lock()
                 .unwrap()
+                .raw()
                 .execute_batch("DROP TRIGGER reject_completion")
                 .unwrap();
             tokio::time::advance(POOL_FILL_RETRY_DELAY).await;
@@ -685,12 +928,17 @@ mod slot_pool_tests {
         holder.disarm();
         // The holder is about to exit after observing a non-resettable row.
         // A release can enqueue another attempt before that holder drops.
-        pool.db
-            .lock()
-            .unwrap()
-            .execute_batch("UPDATE network_slots SET state = 'dirty', generation = 7")
-            .unwrap();
-        reset_slot(pool.clone(), 0).await;
+        // An ephemeral row reaches host networking only through the teardown.
+        {
+            let conn = pool.db.lock().unwrap();
+            lease_ephemeral_slot(&conn, 0, 7, "sandbox-a", None, 8320);
+            release_slot(&conn, 0, 7, "sandbox-a");
+        }
+        let (teardown, teardowns) = refusing_teardown!();
+        let (reset_in_place, _) = refusing_reset!();
+        let (cleanup, _) = refusing_cleanup!();
+        reset_slot_with_in_place(pool.clone(), 0, teardown, reset_in_place, cleanup).await;
+        assert_eq!(teardowns.load(Ordering::SeqCst), 0);
         assert!(
             reset_candidates(&pool, u32::MAX)
                 .unwrap()
@@ -710,16 +958,53 @@ mod slot_pool_tests {
         // owned by blocking work whose async waiter may already have gone.
         for state in ["dirty", "resetting", "creating", "destroying"] {
             let pool = test_pool(NetworkPoolConfig::new(48));
-            pool.db
-                .lock()
-                .unwrap()
-                .execute(
-                    "UPDATE network_slots SET state = ?1, generation = 7",
-                    [state],
-                )
-                .unwrap();
+            {
+                // Every slot's generation-7 lease was released; the reset
+                // worker then claimed it, or finished it and the maintenance
+                // worker claimed the slot.
+                let mut conn = pool.db.lock().unwrap();
+                for slot in 0..48 {
+                    let sandbox_id = format!("sandbox-{slot}");
+                    lease_pooled_slot(&mut conn, slot, 7, &sandbox_id, 8320, now_secs());
+                    release_slot(&conn, slot, 7, &sandbox_id);
+                    match state {
+                        "resetting" => wrote_one(
+                            "begin_reset",
+                            slots::reset::begin_reset(&conn, slot, 7, now_secs()).unwrap(),
+                        ),
+                        "creating" => {
+                            reset_ephemeral_slot(&conn, slot, 7);
+                            wrote_one(
+                                "claim_missing_for_create",
+                                slots::worker::claim_missing_for_create(
+                                    &conn,
+                                    slot,
+                                    7,
+                                    "unknown",
+                                    now_secs(),
+                                )
+                                .unwrap(),
+                            );
+                        }
+                        "destroying" => {
+                            reset_pooled_slot(&conn, slot, 7);
+                            wrote_one(
+                                "claim_for_destroy",
+                                slots::worker::claim_for_destroy(&conn, slot, now_secs()).unwrap(),
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            // Neutral guards share the registry, so they hide slots the same way.
             let owners: Vec<_> = (0..20)
+                .step_by(2)
                 .map(|slot| ResetClaim::acquire(&pool, slot).unwrap())
+                .collect();
+            let neutral_owners: Vec<_> = (1..20)
+                .step_by(2)
+                .map(|slot| SlotGuard::try_acquire(&pool, slot).unwrap())
                 .collect();
             let mut cursor = u32::MAX;
             let mut discovered = std::collections::BTreeSet::new();
@@ -754,43 +1039,57 @@ mod slot_pool_tests {
             for owner in owners {
                 owner.disarm();
             }
+            drop(neutral_owners);
         }
     }
 
     #[tokio::test]
     async fn reset_claim_survives_cancelled_waiter_until_blocking_work_finishes() {
-        let pool = test_pool(NetworkPoolConfig::new(1));
-        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
-        let (release_tx, release_rx) = std::sync::mpsc::channel();
-        let (finished_tx, finished_rx) = tokio::sync::oneshot::channel();
-        let owned = pool.clone();
-        let waiter = tokio::spawn(async move {
-            let claim = ResetClaim::acquire(&owned, 0).unwrap();
-            let blocking_claim = claim.clone();
-            tokio::task::spawn_blocking(move || {
-                let _claim = blocking_claim;
-                entered_tx.send(()).unwrap();
-                release_rx.recv().unwrap();
-                drop(_claim);
-                finished_tx.send(()).unwrap();
-            })
-            .await
-            .unwrap();
-        });
-        entered_rx.await.unwrap();
-        assert!(ResetClaim::acquire(&pool, 0).is_none());
-        waiter.abort();
-        assert!(waiter.await.unwrap_err().is_cancelled());
-        assert!(
-            ResetClaim::acquire(&pool, 0).is_none(),
-            "host work still owns the slot"
-        );
-        release_tx.send(()).unwrap();
-        finished_rx.await.unwrap();
-        assert!(
-            ResetClaim::acquire(&pool, 0).is_some(),
-            "abandoned durable claim is recoverable"
-        );
+        // A neutral guard is moved, not cloned, into the blocking work.
+        for neutral in [false, true] {
+            let mut pool = test_pool(NetworkPoolConfig::new(1));
+            let (sender, mut jobs) = mpsc::channel(1);
+            std::sync::Arc::get_mut(&mut pool).unwrap().job_tx = sender;
+            let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let (finished_tx, finished_rx) = tokio::sync::oneshot::channel();
+            let owned = pool.clone();
+            let waiter = tokio::spawn(async move {
+                let claim = (!neutral).then(|| ResetClaim::acquire(&owned, 0).unwrap());
+                let guard = neutral.then(|| SlotGuard::try_acquire(&owned, 0).unwrap());
+                let blocking_owner = (claim.clone(), guard);
+                tokio::task::spawn_blocking(move || {
+                    let _owner = blocking_owner;
+                    entered_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                    drop(_owner);
+                    finished_tx.send(()).unwrap();
+                })
+                .await
+                .unwrap();
+            });
+            let held = || {
+                ResetClaim::acquire(&pool, 0).is_none()
+                    && SlotGuard::try_acquire(&pool, 0).is_none()
+            };
+            entered_rx.await.unwrap();
+            assert!(held(), "neutral {neutral}");
+            waiter.abort();
+            assert!(waiter.await.unwrap_err().is_cancelled());
+            assert!(held(), "host work still owns the slot; neutral {neutral}");
+            assert!(jobs.try_recv().is_err(), "neutral {neutral}");
+            release_tx.send(()).unwrap();
+            finished_rx.await.unwrap();
+            assert_eq!(
+                jobs.try_recv().is_ok(),
+                !neutral,
+                "only the armed claim retries"
+            );
+            assert!(
+                SlotGuard::try_acquire(&pool, 0).is_some(),
+                "abandoned durable claim is recoverable; neutral {neutral}"
+            );
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -846,6 +1145,17 @@ mod slot_pool_tests {
         NetworkPool::open_in_memory_for_test(config)
     }
 
+    /// Resets slot 0 skipping the host-cache cleanup, so only the ownership
+    /// check sees the test's cache, refusing `teardown` and the in-place host reset.
+    async fn reset_checking_retained_cache(
+        pool: &std::sync::Arc<NetworkPool>,
+        teardown: fn(&str, &NetId, Option<&str>) -> Result<(), net::NetworkTeardownError>,
+    ) -> ResetAttempt {
+        let (reset_in_place, _) = refusing_reset!();
+        let cleanup = |_: &SlotInfo| Ok(());
+        reset_slot_with_in_place(pool.clone(), 0, teardown, reset_in_place, cleanup).await
+    }
+
     #[test]
     fn startup_preflight_rejects_unsafe_capacity_without_repairing_the_store() {
         let dir = tempfile::tempdir().unwrap();
@@ -854,48 +1164,89 @@ mod slot_pool_tests {
         // Preflight must not create a missing authoritative store.
         NetworkPool::validate_startup(&config, &path).unwrap_err();
         assert!(!path.exists());
-        let mut conn = Connection::open(&path).unwrap();
+        let mut conn = Connection::from_raw(rusqlite::Connection::open(&path).unwrap());
         init_in_memory_db(&mut conn, &config).unwrap();
-        for state in ["leased", "ready", "creating", "future-state"] {
-            conn.execute(
-                "UPDATE network_slots SET state = ?1 WHERE slot_id = 1",
-                [state],
-            )
-            .unwrap();
+        // Slot 1 is created, leased, then released and torn down, then holds
+        // a state a newer release wrote.
+        for state in ["creating", "ready", "leased", "missing", "future-state"] {
+            match state {
+                "creating" => wrote_one(
+                    "claim_missing_for_create",
+                    slots::worker::claim_missing_for_create(&conn, 1, 0, "unknown", now_secs())
+                        .unwrap(),
+                ),
+                "ready" => wrote_one(
+                    "mark_created_ready",
+                    slots::worker::mark_created_ready(&conn, 1, 0, None, now_secs()).unwrap(),
+                ),
+                "leased" => lease_ready_slot(&mut conn, 1, 1, "sandbox-a", 8320, now_secs()),
+                "missing" => {
+                    release_slot(&conn, 1, 1, "sandbox-a");
+                    reset_ephemeral_slot(&conn, 1, 1);
+                }
+                _ => {
+                    conn.raw()
+                        .execute(
+                            "UPDATE network_slots SET state = ?1 WHERE slot_id = 1",
+                            [state],
+                        )
+                        .unwrap();
+                }
+            }
+            if state == "missing" {
+                NetworkPool::validate_startup(&NetworkPoolConfig::new(1), &path).unwrap();
+                continue;
+            }
             NetworkPool::validate_startup(&NetworkPoolConfig::new(1), &path).unwrap_err();
-            let persisted: String = conn
-                .query_row(
-                    "SELECT state FROM network_slots WHERE slot_id = 1",
-                    [],
-                    |r| r.get(0),
-                )
-                .unwrap();
-            assert_eq!(persisted, state);
+            // Slot 0 stays missing, so slot 1's state is the only other one.
+            let persisted: Vec<String> = slots::state_health_counts(&conn)
+                .unwrap()
+                .into_iter()
+                .map(|(state, _, _)| state)
+                .filter(|state| state != "missing")
+                .collect();
+            assert_eq!(persisted, [state]);
         }
-        conn.execute("UPDATE network_slots SET state = 'missing'", [])
-            .unwrap();
-        NetworkPool::validate_startup(&NetworkPoolConfig::new(1), &path).unwrap();
     }
 
     #[test]
     fn startup_repair_does_not_turn_partial_host_work_into_safe_shrink() {
-        for state in [
-            "creating",
-            "destroying",
-            "resetting",
-            "missing",
-            "old-schema",
-        ] {
+        for state in ["creating", "destroying", "missing", "old-schema"] {
             let pool = test_pool(NetworkPoolConfig::new(2));
             let mut conn = pool.db.lock().unwrap();
-            if state == "old-schema" {
-                conn.execute_batch("UPDATE network_slots SET state = 'ready', schema_version = 0 WHERE slot_id = 1").unwrap();
-            } else {
-                conn.execute(
-                    "UPDATE network_slots SET state = ?1, health = 'degraded' WHERE slot_id = 1",
-                    [state],
-                )
-                .unwrap();
+            match state {
+                "creating" | "missing" => {
+                    wrote_one(
+                        "claim_missing_for_create",
+                        slots::worker::claim_missing_for_create(&conn, 1, 0, "unknown", now_secs())
+                            .unwrap(),
+                    );
+                    if state == "missing" {
+                        wrote_one(
+                            "degrade_failed_create",
+                            slots::worker::degrade_failed_create(
+                                &conn,
+                                1,
+                                0,
+                                "create failed",
+                                now_secs(),
+                            )
+                            .unwrap(),
+                        );
+                    }
+                }
+                "destroying" => {
+                    create_ready_slot(&conn, 1, None);
+                    wrote_one(
+                        "claim_for_destroy",
+                        slots::worker::claim_for_destroy(&conn, 1, now_secs()).unwrap(),
+                    );
+                }
+                _ => {
+                    // The pool's slots, as a binary on schema 0 stamps them.
+                    create_ready_slot(&conn, 1, None);
+                    slots::stamp_schema_version(&conn, 0, now_secs()).unwrap();
+                }
             }
             init_db(&mut conn, &NetworkPoolConfig::new(2)).unwrap();
             let pending = query_record_by_slot(&conn, 1).unwrap().unwrap();
@@ -908,7 +1259,16 @@ mod slot_pool_tests {
                 },
                 "{state}"
             );
-            assert_eq!(pending.health, SlotHealth::Degraded, "{state}");
+            // A destroy claim resets health to unknown, and repair keeps it.
+            assert_eq!(
+                pending.health,
+                if state == "destroying" {
+                    SlotHealth::Unknown
+                } else {
+                    SlotHealth::Degraded
+                },
+                "{state}"
+            );
             assert!(
                 init_db(&mut conn, &NetworkPoolConfig::new(1)).is_err(),
                 "{state}"
@@ -921,13 +1281,51 @@ mod slot_pool_tests {
         for state in ["leasing", "leased", "dirty", "resetting", "quarantined"] {
             let pool = test_pool(NetworkPoolConfig::new(2));
             let mut conn = pool.db.lock().unwrap();
-            conn.execute(
-                "UPDATE network_slots SET state = ?1, sandbox_id = 'sandbox-a',
-                 sandbox_uid = 1234, generation = 7, memory_reservation_mib = 8320
-                 WHERE slot_id = 1",
-                params![state],
-            )
-            .unwrap();
+            if state == "leasing" {
+                claim_ephemeral_slot(&conn, 1, 7, "sandbox-a", 1234, 8320);
+            } else if state == "leased" {
+                lease_pooled_slot(&mut conn, 1, 7, "sandbox-a", 8320, now_secs());
+            } else {
+                // Only a lease that recorded a pod namespace is retired for
+                // losing it.
+                lease_ephemeral_slot(&conn, 1, 7, "sandbox-a", Some("/run/netns/pod-a"), 8320);
+            }
+            // A lease whose pod namespace disappeared keeps its reservation
+            // through cleanup, and a failed reset can quarantine it with the
+            // lease still recorded.
+            if matches!(state, "dirty" | "resetting" | "quarantined") {
+                wrote_one(
+                    "retire_stale_pod_namespace_lease",
+                    slots::retire_stale_pod_namespace_lease(
+                        &conn,
+                        1,
+                        7,
+                        "sandbox-a",
+                        "pod namespace disappeared",
+                        now_secs(),
+                    )
+                    .unwrap(),
+                );
+            }
+            if matches!(state, "resetting" | "quarantined") {
+                wrote_one(
+                    "begin_reset",
+                    slots::reset::begin_reset(&conn, 1, 7, now_secs()).unwrap(),
+                );
+            }
+            if state == "quarantined" {
+                wrote_one(
+                    "quarantine_reset_preserving_lease",
+                    slots::reset::quarantine_reset_preserving_lease(
+                        &conn,
+                        1,
+                        7,
+                        "reset failed",
+                        now_secs(),
+                    )
+                    .unwrap(),
+                );
+            }
             assert!(
                 init_db(&mut conn, &NetworkPoolConfig::new(1)).is_err(),
                 "{state}"
@@ -945,11 +1343,26 @@ mod slot_pool_tests {
         for state in ["ready", "creating", "destroying"] {
             let pool = test_pool(NetworkPoolConfig::new(2));
             let mut conn = pool.db.lock().unwrap();
-            conn.execute(
-                "UPDATE network_slots SET state = ?1 WHERE slot_id = 1",
-                [state],
-            )
-            .unwrap();
+            if state == "creating" {
+                wrote_one(
+                    "claim_missing_for_create",
+                    slots::worker::claim_missing_for_create(&conn, 1, 0, "unknown", now_secs())
+                        .unwrap(),
+                );
+            } else {
+                create_ready_slot(&conn, 1, None);
+            }
+            if state == "ready" {
+                // Unknown health, as startup repair leaves a ready slot, so
+                // only the state makes the shrink unsafe.
+                slots::mark_ready_slots_unvalidated(&conn, now_secs()).unwrap();
+            }
+            if state == "destroying" {
+                wrote_one(
+                    "claim_for_destroy",
+                    slots::worker::claim_for_destroy(&conn, 1, now_secs()).unwrap(),
+                );
+            }
             assert!(
                 init_db(&mut conn, &NetworkPoolConfig::new(1)).is_err(),
                 "{state}"
@@ -969,6 +1382,7 @@ mod slot_pool_tests {
         pool.db
             .lock()
             .unwrap()
+            .raw()
             .execute_batch("DROP TABLE network_slots; DROP TABLE network_pool_meta;")
             .unwrap();
         pool.get("sandbox-a").unwrap_err();
@@ -992,7 +1406,12 @@ mod slot_pool_tests {
             "UPDATE network_slots SET lease_kind = 'future-kind'",
         ] {
             let pool = test_pool(NetworkPoolConfig::new(1));
-            pool.db.lock().unwrap().execute_batch(statement).unwrap();
+            pool.db
+                .lock()
+                .unwrap()
+                .raw()
+                .execute_batch(statement)
+                .unwrap();
             assert!(pool.all_records().is_err(), "{statement}");
             assert!(
                 init_db(&mut pool.db.lock().unwrap(), &NetworkPoolConfig::new(1)).is_err(),
@@ -1013,20 +1432,214 @@ mod slot_pool_tests {
         query_record_by_slot(&conn, slot_id).unwrap().unwrap()
     }
 
-    fn cleanup_reset_attempts(pool: &NetworkPool, slot_id: u32) -> u32 {
-        let conn = pool.db.lock().unwrap();
-        conn.query_row(
-            "SELECT cleanup_reset_attempts FROM network_slots WHERE slot_id = ?1",
-            params![slot_id],
-            |row| row.get::<_, u32>(0),
-        )
-        .unwrap()
-    }
-
     fn memory_admission() -> Option<NewLeaseMemoryReservation> {
         Some(NewLeaseMemoryReservation {
             memory_reservation_mib: 8320,
         })
+    }
+
+    /// A valid PID no process can have: Linux allocates PIDs below its
+    /// `PID_MAX_LIMIT` of 2^22.
+    const EXITED_PID: u32 = 1 << 22;
+
+    /// Panics unless the guarded store write `what` matched one row.
+    fn wrote_one(what: &str, rows: usize) {
+        if rows != 1 {
+            panic!("{what} matched {rows} rows");
+        }
+    }
+
+    /// Makes missing slot `slot_id` a healthy ready pooled slot on
+    /// `pod_netns_path`, as a pool fill creates it.
+    fn create_ready_slot(conn: &Connection, slot_id: u32, pod_netns_path: Option<&str>) {
+        let slot = slots::slot_by_id(conn, slot_id).unwrap().unwrap();
+        let now = now_secs();
+        wrote_one(
+            "claim_missing_for_create",
+            slots::worker::claim_missing_for_create(
+                conn,
+                slot_id,
+                slot.generation,
+                slot.health.as_str(),
+                now,
+            )
+            .unwrap(),
+        );
+        wrote_one(
+            "mark_created_ready",
+            slots::worker::mark_created_ready(conn, slot_id, slot.generation, pod_netns_path, now)
+                .unwrap(),
+        );
+    }
+
+    /// Leases missing slot `slot_id` to `sandbox_id` at `generation` as a
+    /// healthy pooled lease last written at `now`, as an allocation does:
+    /// the slot is created, then leased as the lowest ready slot.
+    fn lease_pooled_slot(
+        conn: &mut Connection,
+        slot_id: u32,
+        generation: u64,
+        sandbox_id: &str,
+        memory_reservation_mib: u64,
+        now: u64,
+    ) {
+        create_ready_slot(conn, slot_id, None);
+        lease_ready_slot(
+            conn,
+            slot_id,
+            generation,
+            sandbox_id,
+            memory_reservation_mib,
+            now,
+        );
+    }
+
+    /// Leases ready slot `slot_id`, the lowest ready one, to `sandbox_id` at
+    /// `generation` as a healthy pooled lease last written at `now`, as an
+    /// allocation does.
+    fn lease_ready_slot(
+        conn: &mut Connection,
+        slot_id: u32,
+        generation: u64,
+        sandbox_id: &str,
+        memory_reservation_mib: u64,
+        now: u64,
+    ) {
+        let tx = Transaction::deferred(conn).unwrap();
+        let ready = slots::ready_slot_to_lease(&tx, None)
+            .unwrap()
+            .filter(|ready| ready.slot_id() == slot_id)
+            .expect("the slot is the lowest ready slot");
+        ready
+            .lease(&slots::PooledLease {
+                generation,
+                sandbox_id,
+                sandbox_uid: net::sandbox_uid_for_slot(slot_id),
+                memory_reservation_mib,
+                now,
+            })
+            .unwrap();
+        tx.commit().unwrap();
+    }
+
+    /// Claims missing slot `slot_id` for an ephemeral lease of `sandbox_id`
+    /// at `generation`, keeping the namespace it read and leaving it
+    /// `leasing`, as a dynamic allocation does.
+    fn claim_ephemeral_slot(
+        conn: &Connection,
+        slot_id: u32,
+        generation: u64,
+        sandbox_id: &str,
+        sandbox_uid: u32,
+        memory_reservation_mib: u64,
+    ) {
+        let slot = slots::slot_by_id(conn, slot_id).unwrap().unwrap();
+        wrote_one(
+            "claim_ephemeral_lease",
+            slots::claim_ephemeral_lease(
+                conn,
+                &slots::EphemeralClaim {
+                    slot_id,
+                    read_generation: slot.generation,
+                    read_state: slot.state.as_str(),
+                    generation,
+                    sandbox_id,
+                    sandbox_uid,
+                    pod_netns_path: slot.pod_netns_path.as_deref(),
+                    memory_reservation_mib,
+                    now: now_secs(),
+                },
+            )
+            .unwrap(),
+        );
+    }
+
+    /// [`claim_ephemeral_slot`], then the completed setup: the network is
+    /// handed off to `pod_netns_path` when one is given, and the slot is a
+    /// healthy `leased` ephemeral lease.
+    fn lease_ephemeral_slot(
+        conn: &Connection,
+        slot_id: u32,
+        generation: u64,
+        sandbox_id: &str,
+        pod_netns_path: Option<&str>,
+        memory_reservation_mib: u64,
+    ) {
+        claim_ephemeral_slot(
+            conn,
+            slot_id,
+            generation,
+            sandbox_id,
+            net::sandbox_uid_for_slot(slot_id),
+            memory_reservation_mib,
+        );
+        if let Some(target) = pod_netns_path {
+            wrote_one(
+                "hand_off_namespace",
+                slots::hand_off_namespace(
+                    conn,
+                    slot_id,
+                    generation,
+                    SlotState::Leasing,
+                    None,
+                    Some(target),
+                    now_secs(),
+                )
+                .unwrap(),
+            );
+        }
+        wrote_one(
+            "mark_ephemeral_leased",
+            slots::mark_ephemeral_leased(conn, slot_id, generation, sandbox_id, now_secs())
+                .unwrap(),
+        );
+    }
+
+    /// Releases the lease `sandbox_id` holds on slot `slot_id` at
+    /// `generation`: the slot turns dirty and keeps the lease's sandbox and
+    /// UID for its reset.
+    fn release_slot(conn: &Connection, slot_id: u32, generation: u64, sandbox_id: &str) {
+        wrote_one(
+            "release_lease",
+            slots::release_lease(conn, slot_id, generation, sandbox_id, now_secs()).unwrap(),
+        );
+    }
+
+    /// Resets dirty slot `slot_id` at `generation` as the reset worker tears
+    /// down an ephemeral lease: the slot is a missing pooled slot again.
+    fn reset_ephemeral_slot(conn: &Connection, slot_id: u32, generation: u64) {
+        wrote_one(
+            "begin_reset",
+            slots::reset::begin_reset(conn, slot_id, generation, now_secs()).unwrap(),
+        );
+        wrote_one(
+            "finish_ephemeral_reset",
+            slots::reset::finish_ephemeral_reset(conn, slot_id, generation, now_secs()).unwrap(),
+        );
+    }
+
+    /// Resets dirty slot `slot_id` at `generation` as the reset worker scrubs
+    /// a pooled lease: the slot is a healthy ready pooled slot in the root
+    /// namespace again.
+    fn reset_pooled_slot(conn: &Connection, slot_id: u32, generation: u64) {
+        wrote_one(
+            "begin_reset",
+            slots::reset::begin_reset(conn, slot_id, generation, now_secs()).unwrap(),
+        );
+        wrote_one(
+            "finish_pooled_reset",
+            slots::reset::finish_pooled_reset(conn, slot_id, generation, None, now_secs()).unwrap(),
+        );
+    }
+
+    /// Records `pid` on the leasing or leased lease of `sandbox_id` on slot
+    /// `slot_id` at `generation`, as a launch publishes it.
+    fn record_pid(conn: &Connection, slot_id: u32, generation: u64, sandbox_id: &str, pid: u32) {
+        wrote_one(
+            "record_lease_pid",
+            slots::record_lease_pid(conn, slot_id, generation, sandbox_id, pid, now_secs())
+                .unwrap(),
+        );
     }
 
     #[test]
@@ -1140,17 +1753,7 @@ mod slot_pool_tests {
         config.retained_ready_slots = 0;
         config.min_ready_slots = 0;
         let pool = test_pool(config);
-        {
-            let conn = pool.db.lock().unwrap();
-            conn.execute(
-                "UPDATE network_slots
-                 SET state = 'ready', health = 'healthy', pod_netns_path = 'old-pod',
-                     lease_kind = ?1
-                 WHERE slot_id = 0",
-                params![LeaseKind::Pooled.as_str()],
-            )
-            .unwrap();
-        }
+        create_ready_slot(&pool.db.lock().unwrap(), 0, Some("old-pod"));
 
         let claim = pool
             .claim_ephemeral_slot_for_setup(
@@ -1311,19 +1914,14 @@ mod slot_pool_tests {
         config.retained_ready_slots = 0;
         config.min_ready_slots = 0;
         let pool = test_pool(config);
-        {
-            let conn = pool.db.lock().unwrap();
-            conn.execute(
-                "UPDATE network_slots
-                 SET generation = 1, state = 'leased', health = 'healthy',
-                     sandbox_id = 'sandbox-a', sandbox_uid = ?1, pid = NULL,
-                     pod_netns_path = 'space-test-missing-netns-old',
-                     lease_kind = ?2
-                 WHERE slot_id = 0",
-                params![net::sandbox_uid_for_slot(0), LeaseKind::Ephemeral.as_str()],
-            )
-            .unwrap();
-        }
+        lease_ephemeral_slot(
+            &pool.db.lock().unwrap(),
+            0,
+            1,
+            "sandbox-a",
+            Some("space-test-missing-netns-old"),
+            8320,
+        );
 
         let claim = pool
             .claim_ephemeral_slot_for_setup(
@@ -1366,20 +1964,18 @@ mod slot_pool_tests {
         let child = SandboxMarkerProcess::spawn("sandbox-a");
         {
             let conn = pool.db.lock().unwrap();
-            conn.execute(
-                "UPDATE network_slots
-                 SET generation = 1, state = 'leased', health = 'healthy',
-                     sandbox_id = 'sandbox-a', sandbox_uid = ?1, pid = ?2,
-                     pod_netns_path = 'space-test-missing-netns-old',
-                     lease_kind = ?3
-                 WHERE slot_id = 0",
-                params![
-                    net::sandbox_uid_for_slot(0),
-                    child.id(),
-                    LeaseKind::Ephemeral.as_str()
-                ],
-            )
-            .unwrap();
+            lease_ephemeral_slot(
+                &conn,
+                0,
+                1,
+                "sandbox-a",
+                Some("space-test-missing-netns-old"),
+                8320,
+            );
+            wrote_one(
+                "record_lease_pid",
+                slots::record_lease_pid(&conn, 0, 1, "sandbox-a", child.id(), now_secs()).unwrap(),
+            );
         }
 
         let error = pool
@@ -1401,18 +1997,14 @@ mod slot_pool_tests {
         config.retained_ready_slots = 0;
         config.min_ready_slots = 0;
         let pool = test_pool(config);
-        {
-            let conn = pool.db.lock().unwrap();
-            conn.execute(
-                "UPDATE network_slots
-                 SET generation = 1, state = 'leased', health = 'healthy',
-                     sandbox_id = 'sandbox-a', sandbox_uid = ?1, lease_kind = ?2,
-                     memory_reservation_mib = 8320
-                 WHERE slot_id = 0",
-                params![net::sandbox_uid_for_slot(0), LeaseKind::Pooled.as_str()],
-            )
-            .unwrap();
-        }
+        lease_pooled_slot(
+            &mut pool.db.lock().unwrap(),
+            0,
+            1,
+            "sandbox-a",
+            8320,
+            now_secs(),
+        );
         let released = pool.release("sandbox-a").unwrap().unwrap();
         assert_eq!(released.slot, 0);
         assert_eq!(record(&pool, 0).info.sandbox_id, "sandbox-a");
@@ -1454,31 +2046,6 @@ mod slot_pool_tests {
     }
 
     #[test]
-    fn active_legacy_lease_is_backfilled_with_configured_memory_reservation() {
-        let mut config = NetworkPoolConfig::new(1);
-        config.target_ready_slots = 0;
-        config.retained_ready_slots = 0;
-        config.min_ready_slots = 0;
-        let pool = test_pool(config);
-        {
-            let conn = pool.db.lock().unwrap();
-            conn.execute(
-                "UPDATE network_slots
-                 SET generation = 1, state = 'leased', health = 'healthy',
-                     sandbox_id = 'sandbox-a', sandbox_uid = ?1, lease_kind = ?2,
-                     memory_reservation_mib = NULL
-                 WHERE slot_id = 0",
-                params![net::sandbox_uid_for_slot(0), LeaseKind::Ephemeral.as_str()],
-            )
-            .unwrap();
-
-            backfill_active_memory_reservations(&conn, 8320).unwrap();
-        }
-
-        assert_eq!(record(&pool, 0).memory_reservation_mib, Some(8320));
-    }
-
-    #[test]
     fn release_targets_current_lease_when_previous_slot_is_dirty() {
         let mut config = NetworkPoolConfig::new(2);
         config.target_ready_slots = 0;
@@ -1486,23 +2053,10 @@ mod slot_pool_tests {
         config.min_ready_slots = 0;
         let pool = test_pool(config);
         {
-            let conn = pool.db.lock().unwrap();
-            conn.execute(
-                "UPDATE network_slots
-                 SET generation = 1, state = 'dirty', health = 'unknown',
-                     sandbox_id = 'sandbox-a', sandbox_uid = ?1, lease_kind = ?2
-                 WHERE slot_id = 0",
-                params![net::sandbox_uid_for_slot(0), LeaseKind::Pooled.as_str()],
-            )
-            .unwrap();
-            conn.execute(
-                "UPDATE network_slots
-                 SET generation = 1, state = 'leased', health = 'healthy',
-                     sandbox_id = 'sandbox-a', sandbox_uid = ?1, lease_kind = ?2
-                 WHERE slot_id = 1",
-                params![net::sandbox_uid_for_slot(1), LeaseKind::Ephemeral.as_str()],
-            )
-            .unwrap();
+            let mut conn = pool.db.lock().unwrap();
+            lease_pooled_slot(&mut conn, 0, 1, "sandbox-a", 8320, now_secs());
+            release_slot(&conn, 0, 1, "sandbox-a");
+            lease_ephemeral_slot(&conn, 1, 1, "sandbox-a", None, 8320);
         }
 
         let released = pool.release("sandbox-a").unwrap().unwrap();
@@ -1515,6 +2069,41 @@ mod slot_pool_tests {
     }
 
     #[test]
+    fn current_lease_prefix_lookup_matches_literally() {
+        let mut config = NetworkPoolConfig::new(4);
+        config.target_ready_slots = 0;
+        config.retained_ready_slots = 0;
+        config.min_ready_slots = 0;
+        let pool = test_pool(config);
+        let conn = pool.db.lock().unwrap();
+        let lease = |slot_id: u32, sandbox_id: &str| {
+            lease_ephemeral_slot(&conn, slot_id, 1, sandbox_id, None, 8320);
+        };
+        lease(0, "abcd1234-5678-4abc-8def-000000000001");
+        lease(1, "feed0000-5678-4abc-8def-000000000001");
+        lease(2, "feed0000-5678-4abc-8def-000000000002");
+        lease(3, "ab\\cd_9");
+        let slot = |lookup: &str| {
+            query_current_lease_by_sandbox(&conn, lookup)
+                .unwrap()
+                .map(|record| record.info.slot)
+        };
+
+        assert_eq!(slot("abcd1234"), Some(0));
+        assert_eq!(slot("ABCD1234"), Some(0));
+        assert_eq!(slot("abcd_234"), None);
+        assert_eq!(slot("abcd%234"), None);
+        assert_eq!(slot("abc%"), None);
+        assert_eq!(slot("abcd1234-5678-4abc-8def-00000000000_"), None);
+        assert_eq!(slot("feed0000"), None);
+        assert_eq!(slot("feed0000-5678-4abc-8def-000000000002"), Some(2));
+        assert_eq!(slot("ab\\cd_"), Some(3));
+        assert_eq!(slot("ab\\c"), Some(3));
+        assert_eq!(slot("ab\\"), Some(3));
+        assert_eq!(slot("ab\\cd%"), None);
+    }
+
+    #[test]
     fn startup_reconcile_does_not_dirty_pidless_lease_before_runtime_reconcile() {
         let mut config = NetworkPoolConfig::new(1);
         config.target_ready_slots = 0;
@@ -1522,16 +2111,8 @@ mod slot_pool_tests {
         config.min_ready_slots = 0;
         let pool = test_pool(config.clone());
         {
-            let conn = pool.db.lock().unwrap();
-            conn.execute(
-                "UPDATE network_slots
-                 SET generation = 1, state = 'leased', health = 'healthy',
-                     sandbox_id = 'sandbox-a', sandbox_uid = ?1, pid = NULL,
-                     lease_kind = ?2
-                 WHERE slot_id = 0",
-                params![net::sandbox_uid_for_slot(0), LeaseKind::Pooled.as_str()],
-            )
-            .unwrap();
+            let mut conn = pool.db.lock().unwrap();
+            lease_pooled_slot(&mut conn, 0, 1, "sandbox-a", 8320, now_secs());
 
             reconcile_startup(&conn, &config).unwrap();
         }
@@ -1551,18 +2132,10 @@ mod slot_pool_tests {
         let pool = test_pool(config.clone());
         {
             let mut conn = pool.db.lock().unwrap();
-            conn.execute(
-                "UPDATE network_slots
-                 SET generation = 1, state = 'leased', health = 'healthy',
-                     sandbox_id = 'sandbox-a', sandbox_uid = ?1, pid = NULL,
-                     lease_kind = ?2
-                 WHERE slot_id = 0",
-                params![net::sandbox_uid_for_slot(0), LeaseKind::Pooled.as_str()],
-            )
-            .unwrap();
+            lease_pooled_slot(&mut conn, 0, 1, "sandbox-a", 8320, now_secs());
 
             reconcile_startup(&conn, &config).unwrap();
-            reconcile_runtime_state(&mut conn, &config).unwrap();
+            reconcile_runtime_state(&mut conn, &config, &HashMap::new()).unwrap();
         }
 
         let stale = record(&pool, 0);
@@ -1592,18 +2165,10 @@ mod slot_pool_tests {
         let pool = test_pool(config.clone());
         {
             let mut conn = pool.db.lock().unwrap();
-            conn.execute(
-                "UPDATE network_slots
-                 SET generation = 1, state = 'leasing', health = 'unknown',
-                     sandbox_id = 'sandbox-a', sandbox_uid = ?1, pid = NULL,
-                     lease_kind = ?2
-                 WHERE slot_id = 0",
-                params![net::sandbox_uid_for_slot(0), LeaseKind::Ephemeral.as_str()],
-            )
-            .unwrap();
+            claim_ephemeral_slot(&conn, 0, 1, "sandbox-a", net::sandbox_uid_for_slot(0), 8320);
 
             reconcile_startup(&conn, &config).unwrap();
-            reconcile_runtime_state(&mut conn, &config).unwrap();
+            reconcile_runtime_state(&mut conn, &config, &HashMap::new()).unwrap();
         }
 
         let stale = record(&pool, 0);
@@ -1632,7 +2197,7 @@ mod slot_pool_tests {
             memory_reservation_mib: Some(8320),
         };
 
-        let updates = runtime_reconcile_updates(vec![record], |_| LeaseLiveness::Live);
+        let updates = runtime_reconcile_updates(vec![record], |_| LeaseLiveness::Live, |_| false);
 
         assert!(matches!(
             updates.as_slice(),
@@ -1649,16 +2214,11 @@ mod slot_pool_tests {
         let pool = test_pool(config.clone());
         {
             let conn = pool.db.lock().unwrap();
-            conn.execute(
-                "UPDATE network_slots
-                 SET generation = 8, state = 'leased', health = 'healthy',
-                     sandbox_id = 'sandbox-new', sandbox_uid = ?1, pid = 4242,
-                     pod_netns_path = 'pod-new', lease_kind = ?2,
-                     memory_reservation_mib = 4096, last_error = NULL
-                 WHERE slot_id = 0",
-                params![net::sandbox_uid_for_slot(0), LeaseKind::Ephemeral.as_str()],
-            )
-            .unwrap();
+            lease_ephemeral_slot(&conn, 0, 8, "sandbox-new", Some("pod-new"), 4096);
+            wrote_one(
+                "record_lease_pid",
+                slots::record_lease_pid(&conn, 0, 8, "sandbox-new", 4242, now_secs()).unwrap(),
+            );
         }
 
         let stale_generation = 7;
@@ -1710,7 +2270,7 @@ mod slot_pool_tests {
             memory_reservation_mib: Some(8320),
         };
 
-        let updates = runtime_reconcile_updates(vec![record], |_| LeaseLiveness::Live);
+        let updates = runtime_reconcile_updates(vec![record], |_| LeaseLiveness::Live, |_| false);
 
         assert!(matches!(
             updates.as_slice(),
@@ -1727,15 +2287,12 @@ mod slot_pool_tests {
         let pool = test_pool(config.clone());
         {
             let conn = pool.db.lock().unwrap();
-            conn.execute(
-                "UPDATE network_slots
-                 SET generation = 7, state = 'creating', health = 'unknown',
-                     pod_netns_path = NULL, lease_kind = ?1,
-                     cleanup_reset_attempts = 3, last_reset_retry_at = 42
-                 WHERE slot_id = 0",
-                params![LeaseKind::Pooled.as_str()],
-            )
-            .unwrap();
+            // A create the previous process claimed and never finished.
+            wrote_one(
+                "claim_missing_for_create",
+                slots::worker::claim_missing_for_create(&conn, 0, 0, "unknown", now_secs())
+                    .unwrap(),
+            );
 
             reconcile_startup(&conn, &config).unwrap();
             let candidates = query_startup_recoverable_idle_records(&conn, &config).unwrap();
@@ -1746,7 +2303,6 @@ mod slot_pool_tests {
         let recovered = record(&pool, 0);
         assert_eq!(recovered.state, SlotState::Missing);
         assert_eq!(recovered.health, SlotHealth::Degraded);
-        assert_eq!(cleanup_reset_attempts(&pool, 0), 0);
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -1759,15 +2315,43 @@ mod slot_pool_tests {
         let pool = test_pool(config.clone());
         let candidates = {
             let conn = pool.db.lock().unwrap();
-            conn.execute(
-                "UPDATE network_slots
-                 SET generation = 4, state = 'creating', health = 'unknown',
-                     pod_netns_path = 'space-test-missing-pod-netns', lease_kind = ?1,
-                     last_error = 'root cause from interrupted create'
-                 WHERE slot_id = 0",
-                params![LeaseKind::Pooled.as_str()],
-            )
-            .unwrap();
+            // A create claimed on the pod namespace after an ephemeral setup
+            // at generation 4 failed, keeping that failure's error.
+            claim_ephemeral_slot(&conn, 0, 4, "sandbox-a", net::sandbox_uid_for_slot(0), 8320);
+            wrote_one(
+                "fail_ephemeral_setup",
+                slots::fail_ephemeral_setup(
+                    &conn,
+                    &slots::EphemeralSetupFailure {
+                        slot_id: 0,
+                        generation: 4,
+                        sandbox_id: "sandbox-a",
+                        state: SlotState::Missing,
+                        health: SlotHealth::Unknown,
+                        error: "root cause from interrupted create",
+                        now: now_secs(),
+                    },
+                )
+                .unwrap(),
+            );
+            wrote_one(
+                "claim_missing_for_create",
+                slots::worker::claim_missing_for_create(&conn, 0, 4, "unknown", now_secs())
+                    .unwrap(),
+            );
+            wrote_one(
+                "hand_off_namespace",
+                slots::hand_off_namespace(
+                    &conn,
+                    0,
+                    4,
+                    SlotState::Creating,
+                    None,
+                    Some("space-test-missing-pod-netns"),
+                    now_secs(),
+                )
+                .unwrap(),
+            );
 
             reconcile_startup(&conn, &config).unwrap();
             query_startup_recoverable_idle_records(&conn, &config).unwrap()
@@ -1788,7 +2372,7 @@ mod slot_pool_tests {
 
         {
             let mut conn = pool.db.lock().unwrap();
-            apply_ready_validation_updates(&mut conn, &config, &[update]).unwrap();
+            apply_ready_validation_updates(&mut conn, &config, None, &[update]).unwrap();
         }
 
         let recovered = record(&pool, 0);
@@ -1816,16 +2400,29 @@ mod slot_pool_tests {
         let pool = test_pool(config.clone());
         {
             let conn = pool.db.lock().unwrap();
-            conn.execute(
-                "UPDATE network_slots
-                 SET generation = 4, state = 'creating', health = 'unknown',
-                     pod_netns_path = NULL, lease_kind = ?1,
-                     cleanup_reset_attempts = 3, last_reset_retry_at = 42,
-                     last_error = 'original interrupted create error'
-                 WHERE slot_id = 0",
-                params![LeaseKind::Pooled.as_str()],
-            )
-            .unwrap();
+            // A failed create left its error; the retry's create was claimed
+            // and never finished.
+            wrote_one(
+                "claim_missing_for_create",
+                slots::worker::claim_missing_for_create(&conn, 0, 0, "unknown", now_secs())
+                    .unwrap(),
+            );
+            wrote_one(
+                "degrade_failed_create",
+                slots::worker::degrade_failed_create(
+                    &conn,
+                    0,
+                    0,
+                    "original interrupted create error",
+                    now_secs(),
+                )
+                .unwrap(),
+            );
+            wrote_one(
+                "claim_missing_for_create",
+                slots::worker::claim_missing_for_create(&conn, 0, 0, "degraded", now_secs())
+                    .unwrap(),
+            );
 
             reconcile_startup(&conn, &config).unwrap();
         }
@@ -1833,7 +2430,6 @@ mod slot_pool_tests {
         let recovered = record(&pool, 0);
         assert_eq!(recovered.state, SlotState::Missing);
         assert_eq!(recovered.health, SlotHealth::Degraded);
-        assert_eq!(cleanup_reset_attempts(&pool, 0), 0);
         assert_eq!(
             recovered.last_error.as_deref(),
             Some("original interrupted create error")
@@ -1853,25 +2449,12 @@ mod slot_pool_tests {
             config.retained_ready_slots = 0;
             config.min_ready_slots = 0;
             let pool = test_pool(config.clone());
-            {
-                let conn = pool.db.lock().unwrap();
-                conn.execute(
-                    "UPDATE network_slots
-                 SET generation = 2, state = 'ready', health = 'healthy',
-                     lease_kind = ?1, pod_netns_path = 'old-pod'
-                 WHERE slot_id = 0",
-                    params![LeaseKind::Pooled.as_str()],
-                )
-                .unwrap();
-            }
+            create_ready_slot(&pool.db.lock().unwrap(), 0, Some("old-pod"));
             assert_eq!(claim_ready_for_destroy(&pool).unwrap(), Some(0));
             {
                 let conn = pool.db.lock().unwrap();
-                conn.execute(
-                    "UPDATE network_slots SET schema_version = ?1 WHERE slot_id = 0",
-                    [schema_version],
-                )
-                .unwrap();
+                // The pool's one slot, as a binary on `schema_version` stamps it.
+                slots::stamp_schema_version(&conn, schema_version, now_secs()).unwrap();
                 reconcile_startup(&conn, &config).unwrap();
                 let candidates = query_startup_recoverable_idle_records(&conn, &config).unwrap();
                 assert!(candidates.is_empty());
@@ -1923,10 +2506,45 @@ mod slot_pool_tests {
             ("creating", "unknown"),
         ] {
             let pool = test_pool(NetworkPoolConfig::new(2));
-            pool.db.lock().unwrap().execute(
-                "UPDATE network_slots SET state = ?1, health = ?2, pod_netns_path = 'old-pod' WHERE slot_id = 0",
-                params![state, health],
-            ).unwrap();
+            {
+                let conn = pool.db.lock().unwrap();
+                if state == "creating" {
+                    wrote_one(
+                        "claim_missing_for_create",
+                        slots::worker::claim_missing_for_create(&conn, 0, 0, "unknown", now_secs())
+                            .unwrap(),
+                    );
+                    wrote_one(
+                        "hand_off_namespace",
+                        slots::hand_off_namespace(
+                            &conn,
+                            0,
+                            0,
+                            SlotState::Creating,
+                            None,
+                            Some("old-pod"),
+                            now_secs(),
+                        )
+                        .unwrap(),
+                    );
+                } else {
+                    create_ready_slot(&conn, 0, Some("old-pod"));
+                    match health {
+                        "unknown" => {
+                            slots::mark_ready_slots_unvalidated(&conn, now_secs()).unwrap()
+                        }
+                        "degraded" => slots::degrade_slot_for_rebuild(
+                            &conn,
+                            0,
+                            2,
+                            "slot needs rebuild",
+                            now_secs(),
+                        )
+                        .unwrap(),
+                        _ => {}
+                    }
+                }
+            }
             pool.set_draining(true).unwrap();
             pool.update_config(NetworkPoolConfigUpdate {
                 target_ready_slots: Some(0),
@@ -1966,27 +2584,14 @@ mod slot_pool_tests {
         let pool = test_pool(config.clone());
         {
             let conn = pool.db.lock().unwrap();
-            conn.execute(
-                "UPDATE network_slots
-                 SET state = 'ready', health = 'unknown', lease_kind = ?1
-                 WHERE slot_id = 0",
-                params![LeaseKind::Pooled.as_str()],
-            )
-            .unwrap();
-            conn.execute(
-                "UPDATE network_slots
-                 SET state = 'creating', health = 'unknown', lease_kind = ?1
-                 WHERE slot_id = 1",
-                params![LeaseKind::Pooled.as_str()],
-            )
-            .unwrap();
-            conn.execute(
-                "UPDATE network_slots
-                 SET state = 'missing', health = 'degraded', lease_kind = ?1
-                 WHERE slot_id = 2",
-                params![LeaseKind::Pooled.as_str()],
-            )
-            .unwrap();
+            create_ready_slot(&conn, 0, None);
+            slots::mark_ready_slots_unvalidated(&conn, now_secs()).unwrap();
+            wrote_one(
+                "claim_missing_for_create",
+                slots::worker::claim_missing_for_create(&conn, 1, 0, "unknown", now_secs())
+                    .unwrap(),
+            );
+            slots::degrade_slot_for_rebuild(&conn, 2, 3, "slot needs rebuild", now_secs()).unwrap();
 
             let recurring = query_adoptable_ready_records(&conn, &config).unwrap();
             assert_eq!(recurring.len(), 1);
@@ -1998,74 +2603,6 @@ mod slot_pool_tests {
     }
 
     #[test]
-    fn startup_adoption_marks_invalid_recoverable_slot_for_rebuild() {
-        let mut config = NetworkPoolConfig::new(1);
-        config.target_ready_slots = 1;
-        config.retained_ready_slots = 1;
-        config.min_ready_slots = 0;
-        let pool = test_pool(config.clone());
-        {
-            let mut conn = pool.db.lock().unwrap();
-            conn.execute(
-                "UPDATE network_slots
-                 SET generation = 3, state = 'resetting', health = 'unknown',
-                     pod_netns_path = NULL, lease_kind = ?1,
-                     cleanup_reset_attempts = 4, last_reset_retry_at = 42
-                 WHERE slot_id = 0",
-                params![LeaseKind::Pooled.as_str()],
-            )
-            .unwrap();
-
-            apply_ready_validation_updates(
-                &mut conn,
-                &config,
-                &[ReadyValidationUpdate::Degraded {
-                    slot_id: 0,
-                    generation: 3,
-                    previous_state: SlotState::Resetting,
-                    error: "missing namespace sns-000000".to_string(),
-                }],
-            )
-            .unwrap();
-        }
-
-        let degraded = record(&pool, 0);
-        assert_eq!(degraded.state, SlotState::Missing);
-        assert_eq!(degraded.health, SlotHealth::Degraded);
-        assert_eq!(
-            degraded.last_error.as_deref(),
-            Some("missing namespace sns-000000")
-        );
-        assert_eq!(cleanup_reset_attempts(&pool, 0), 0);
-    }
-
-    #[test]
-    fn rebuild_claim_clears_stale_cleanup_retry_budget() {
-        let mut config = NetworkPoolConfig::new(1);
-        config.target_ready_slots = 1;
-        config.retained_ready_slots = 1;
-        config.min_ready_slots = 0;
-        let pool = test_pool(config);
-        {
-            let conn = pool.db.lock().unwrap();
-            conn.execute(
-                "UPDATE network_slots
-                 SET state = 'missing', health = 'degraded',
-                     cleanup_reset_attempts = 4, last_reset_retry_at = 42
-                 WHERE slot_id = 0",
-                [],
-            )
-            .unwrap();
-        }
-
-        assert_eq!(claim_missing_for_create(&pool, true), Some((0, 0)));
-
-        let claimed = record(&pool, 0);
-        assert_eq!(claimed.state, SlotState::Creating);
-        assert_eq!(cleanup_reset_attempts(&pool, 0), 0);
-    }
-
-    #[test]
     fn startup_adoption_write_is_generation_fenced() {
         let mut config = NetworkPoolConfig::new(1);
         config.target_ready_slots = 1;
@@ -2074,22 +2611,40 @@ mod slot_pool_tests {
         let pool = test_pool(config.clone());
         {
             let mut conn = pool.db.lock().unwrap();
-            conn.execute(
-                "UPDATE network_slots
-                 SET generation = 9, state = 'creating', health = 'unknown',
-                     pod_netns_path = NULL, lease_kind = ?1
-                 WHERE slot_id = 0",
-                params![LeaseKind::Pooled.as_str()],
-            )
-            .unwrap();
+            // An unowned create at generation 9, after an ephemeral setup at
+            // that generation failed, so a validation for generation 8 is stale.
+            claim_ephemeral_slot(&conn, 0, 9, "sandbox-a", net::sandbox_uid_for_slot(0), 8320);
+            wrote_one(
+                "fail_ephemeral_setup",
+                slots::fail_ephemeral_setup(
+                    &conn,
+                    &slots::EphemeralSetupFailure {
+                        slot_id: 0,
+                        generation: 9,
+                        sandbox_id: "sandbox-a",
+                        state: SlotState::Missing,
+                        health: SlotHealth::Unknown,
+                        error: "ephemeral setup failed",
+                        now: now_secs(),
+                    },
+                )
+                .unwrap(),
+            );
+            wrote_one(
+                "claim_missing_for_create",
+                slots::worker::claim_missing_for_create(&conn, 0, 9, "unknown", now_secs())
+                    .unwrap(),
+            );
 
             apply_ready_validation_updates(
                 &mut conn,
                 &config,
+                None,
                 &[ReadyValidationUpdate::Healthy {
                     slot_id: 0,
                     generation: 8,
                     previous_state: SlotState::Creating,
+                    installed: None,
                 }],
             )
             .unwrap();
@@ -2109,14 +2664,20 @@ mod slot_pool_tests {
         let pool = test_pool(config);
         {
             let conn = pool.db.lock().unwrap();
-            conn.execute(
-                "UPDATE network_slots
-                 SET generation = 7, state = 'leased', health = 'unknown',
-                     sandbox_id = 'sandbox-a', sandbox_uid = ?1, lease_kind = ?2
-                 WHERE slot_id = 0",
-                params![net::sandbox_uid_for_slot(0), LeaseKind::Ephemeral.as_str()],
-            )
-            .unwrap();
+            // A leased lease whose health startup has not validated yet.
+            claim_ephemeral_slot(&conn, 0, 7, "sandbox-a", net::sandbox_uid_for_slot(0), 8320);
+            wrote_one(
+                "promote_live_startup_leasing",
+                slots::worker::promote_live_startup_leasing(
+                    &conn,
+                    0,
+                    7,
+                    "sandbox-a",
+                    None,
+                    now_secs(),
+                )
+                .unwrap(),
+            );
 
             apply_live_lease_validation_updates(
                 &conn,
@@ -2161,24 +2722,20 @@ mod slot_pool_tests {
         let pool = test_pool(config);
         let reset_key = {
             let conn = pool.db.lock().unwrap();
-            conn.execute(
-                "UPDATE network_slots
-                 SET generation = 5, state = 'resetting', health = 'unknown',
-                     sandbox_id = 'sandbox-a', sandbox_uid = ?1, lease_kind = ?2
-                 WHERE slot_id = 0",
-                params![net::sandbox_uid_for_slot(0), LeaseKind::Ephemeral.as_str()],
-            )
-            .unwrap();
+            claim_ephemeral_slot(&conn, 0, 5, "sandbox-a", net::sandbox_uid_for_slot(0), 8320);
+            release_slot(&conn, 0, 5, "sandbox-a");
+            wrote_one(
+                "begin_reset",
+                slots::reset::begin_reset(&conn, 0, 5, now_secs()).unwrap(),
+            );
             ResetKey::from_record(&query_record_by_slot(&conn, 0).unwrap().unwrap())
         };
 
-        {
-            let conn = pool.db.lock().unwrap();
-            assert_eq!(record_cleanup_reset_failure(&conn, &reset_key).unwrap(), 1);
-            assert_eq!(record_cleanup_reset_failure(&conn, &reset_key).unwrap(), 2);
-        }
-
-        assert_eq!(cleanup_reset_attempts(&pool, 0), 2);
+        // Each write returns the stored counter, so the second write's 2 shows
+        // the first one persisted.
+        let conn = pool.db.lock().unwrap();
+        assert_eq!(record_cleanup_reset_failure(&conn, &reset_key).unwrap(), 1);
+        assert_eq!(record_cleanup_reset_failure(&conn, &reset_key).unwrap(), 2);
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -2213,13 +2770,16 @@ mod slot_pool_tests {
         let pool = test_pool(config);
         if repair {
             let conn = pool.db.lock().unwrap();
-            conn.execute(
-                "UPDATE network_slots
-                 SET state = 'missing', health = 'degraded'
-                 WHERE slot_id IN (0, 1)",
-                [],
-            )
-            .unwrap();
+            for slot_id in [0, 1] {
+                slots::degrade_slot_for_rebuild(
+                    &conn,
+                    slot_id,
+                    2,
+                    "slot needs rebuild",
+                    now_secs(),
+                )
+                .unwrap();
+            }
         }
 
         fill_ready_slots(pool).await;
@@ -2239,7 +2799,7 @@ mod slot_pool_tests {
             .store(true, std::sync::atomic::Ordering::SeqCst);
         {
             let conn = pool.db.lock().unwrap();
-            conn.execute("DROP TABLE network_slots", []).unwrap();
+            conn.raw().execute("DROP TABLE network_slots", []).unwrap();
         }
 
         fill_ready_slots(pool.clone()).await;
@@ -2304,6 +2864,7 @@ mod slot_pool_tests {
             apply_ready_validation_updates(
                 &mut conn,
                 &config,
+                None,
                 &[ReadyValidationUpdate::Degraded {
                     slot_id: 0,
                     generation: 0,
@@ -2449,14 +3010,26 @@ mod slot_pool_tests {
         );
         assert_eq!(record_transient_setup_failure_for_key(&pool, other_slot), 1);
         {
+            // A failed ephemeral setup leaves the slot missing at its claim's
+            // generation.
             let conn = pool.db.lock().unwrap();
-            conn.execute(
-                "UPDATE network_slots
-                 SET generation = 2, state = 'missing', health = 'unknown'
-                 WHERE slot_id = 0",
-                [],
-            )
-            .unwrap();
+            claim_ephemeral_slot(&conn, 0, 2, "sandbox-a", net::sandbox_uid_for_slot(0), 8320);
+            wrote_one(
+                "fail_ephemeral_setup",
+                slots::fail_ephemeral_setup(
+                    &conn,
+                    &slots::EphemeralSetupFailure {
+                        slot_id: 0,
+                        generation: 2,
+                        sandbox_id: "sandbox-a",
+                        state: SlotState::Missing,
+                        health: SlotHealth::Unknown,
+                        error: "ephemeral setup failed",
+                        now: now_secs(),
+                    },
+                )
+                .unwrap(),
+            );
         }
 
         pool.update_config(NetworkPoolConfigUpdate {
@@ -2506,22 +3079,19 @@ mod slot_pool_tests {
         let pool = test_pool(config);
         {
             let conn = pool.db.lock().unwrap();
-            conn.execute(
-                "UPDATE network_slots
-                 SET generation = 1, state = 'dirty', health = 'unknown',
-                     sandbox_id = ?1, sandbox_uid = ?2, pid = NULL, lease_kind = ?3
-                 WHERE slot_id = 0",
-                params![sandbox_id, lease_uid, LeaseKind::Ephemeral.as_str()],
-            )
-            .unwrap();
-            conn.execute(
-                "ALTER TABLE network_slots DROP COLUMN cleanup_reset_attempts",
-                [],
-            )
-            .unwrap();
+            claim_ephemeral_slot(&conn, 0, 1, sandbox_id, lease_uid, 8320);
+            release_slot(&conn, 0, 1, sandbox_id);
+            conn.raw()
+                .execute(
+                    "ALTER TABLE network_slots DROP COLUMN cleanup_reset_attempts",
+                    [],
+                )
+                .unwrap();
         }
 
-        reset_slot(std::sync::Arc::clone(&pool), 0).await;
+        let (teardown, teardowns) = refusing_teardown!();
+        reset_checking_retained_cache(&pool, teardown).await;
+        assert_eq!(teardowns.load(Ordering::SeqCst), 0);
 
         let stale = record(&pool, 0);
         assert_eq!(stale.state, SlotState::Resetting);
@@ -2562,17 +3132,13 @@ mod slot_pool_tests {
         let pool = test_pool(config);
         {
             let conn = pool.db.lock().unwrap();
-            conn.execute(
-                "UPDATE network_slots
-                 SET generation = 1, state = 'dirty', health = 'unknown',
-                     sandbox_id = ?1, sandbox_uid = ?2, pid = NULL, lease_kind = ?3
-                 WHERE slot_id = 0",
-                params![sandbox_id, lease_uid, LeaseKind::Ephemeral.as_str()],
-            )
-            .unwrap();
+            claim_ephemeral_slot(&conn, 0, 1, sandbox_id, lease_uid, 8320);
+            release_slot(&conn, 0, 1, sandbox_id);
         }
 
-        reset_slot(std::sync::Arc::clone(&pool), 0).await;
+        let (teardown, teardowns) = refusing_teardown!();
+        reset_checking_retained_cache(&pool, teardown).await;
+        assert_eq!(teardowns.load(Ordering::SeqCst), 0);
 
         let stale = record(&pool, 0);
         assert_eq!(stale.state, SlotState::Dirty);
@@ -2617,24 +3183,21 @@ mod slot_pool_tests {
         let pool = test_pool(config);
         {
             let conn = pool.db.lock().unwrap();
-            conn.execute(
-                "UPDATE network_slots
-                 SET generation = 1, state = 'dirty', health = 'unknown',
-                     sandbox_id = ?1, sandbox_uid = ?2, pid = NULL, lease_kind = ?3
-                 WHERE slot_id = 0",
-                params![sandbox_id, lease_uid, LeaseKind::Ephemeral.as_str()],
-            )
-            .unwrap();
+            claim_ephemeral_slot(&conn, 0, 1, sandbox_id, lease_uid, 8320);
+            release_slot(&conn, 0, 1, sandbox_id);
         }
 
+        let (teardown, teardowns) = refusing_teardown!();
         for _ in 1..MAX_SLOT_CLEANUP_RESET_RETRIES {
-            reset_slot(std::sync::Arc::clone(&pool), 0).await;
+            reset_checking_retained_cache(&pool, teardown).await;
+            assert_eq!(teardowns.load(Ordering::SeqCst), 0);
             let stale = record(&pool, 0);
             assert_eq!(stale.state, SlotState::Dirty);
             assert_eq!(stale.health, SlotHealth::Degraded);
         }
 
-        reset_slot(std::sync::Arc::clone(&pool), 0).await;
+        reset_checking_retained_cache(&pool, teardown).await;
+        assert_eq!(teardowns.load(Ordering::SeqCst), 0);
 
         let quarantined = record(&pool, 0);
         let expected_error = format!(
@@ -2673,31 +3236,17 @@ mod slot_pool_tests {
         let (sender, wake) = mpsc::channel(1);
         std::sync::Arc::get_mut(&mut pool).unwrap().job_tx = sender;
         let sandbox_id = SandboxId::new().to_string();
-        pool.db
-            .lock()
-            .unwrap()
-            .execute(
-                "UPDATE network_slots
-                 SET generation = 1, state = 'leased', health = 'healthy',
-                     sandbox_id = ?1, sandbox_uid = ?2, pid = NULL, lease_kind = ?3,
-                     memory_reservation_mib = 8320
-                 WHERE slot_id = 0",
-                params![
-                    sandbox_id,
-                    net::sandbox_uid_for_slot(0),
-                    LeaseKind::Ephemeral.as_str()
-                ],
-            )
-            .unwrap();
-        // Long-running owners hold the backlog, so scans page past it.
-        pool.db
-            .lock()
-            .unwrap()
-            .execute(
-                "UPDATE network_slots SET state = 'dirty' WHERE slot_id BETWEEN 1 AND ?1",
-                [BACKLOG],
-            )
-            .unwrap();
+        lease_ephemeral_slot(&pool.db.lock().unwrap(), 0, 1, &sandbox_id, None, 8320);
+        // Long-running owners hold the backlog of released leases, so scans
+        // page past it.
+        {
+            let conn = pool.db.lock().unwrap();
+            for slot in 1..=BACKLOG {
+                let released = format!("released-{slot}");
+                lease_ephemeral_slot(&conn, slot, 1, &released, None, 8320);
+                release_slot(&conn, slot, 1, &released);
+            }
+        }
         pool.active_resets.lock().unwrap().extend(1..=BACKLOG);
         // With no ready-slot target and an ephemeral lease, the reset and
         // maintenance reach host networking only through this teardown.

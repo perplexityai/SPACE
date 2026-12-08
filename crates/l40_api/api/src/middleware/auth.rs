@@ -1,5 +1,5 @@
 use crate::routes::public::error::database_error;
-use pplx_space_common_core::types::OrgId;
+use pplx_space_accounts::OrgId;
 
 use crate::api_surface::ApiSurface;
 use crate::e2b::errors::E2bApiError;
@@ -31,9 +31,8 @@ pub struct AuthOrg(pub Organization);
 #[derive(Debug, Clone)]
 pub struct AuthApiKey(pub ApiKey);
 
-/// Actor resolved alongside the API key. `None` when the key has
-/// `created_by` set but the user no longer exists, or when the org has no
-/// users at all. Handlers that need an actor are responsible for deciding
+/// Actor resolved alongside the API key, as `ApiKeyAuthContext::actor`
+/// describes. Handlers that need an actor are responsible for deciding
 /// whether the missing-actor case is fatal and returning a domain error.
 #[derive(Debug, Clone)]
 pub struct AuthEcwActor(pub Option<User>);
@@ -84,27 +83,29 @@ async fn run_as_console_user(
 
 /// Console session auth for the `/auth/v1` routes.
 ///
-/// With an external console authenticator installed, only a console request
-/// with an admitted assertion passes: a bearer session token is ignored, so an
-/// old password session cannot bypass the mode.
+/// With an external console authenticator installed, a console request
+/// passes only with an admitted assertion. Any other request is refused, and a
+/// bearer session token is ignored so an old password session cannot bypass
+/// the mode, unless some account is listed for password sessions: then a
+/// request without the console header authenticates with a session of a
+/// listed account as in password mode, and any other session is invalid.
 pub async fn require_auth(State(state): State<AppState>, request: Request, next: Next) -> Response {
-    let pool = &state.pool;
-
     if let Some(external_console) = &state.external_console {
         let method = request.method().clone();
-        return match external_console
-            .resolve(pool, &method, request.headers())
+        match external_console
+            .resolve(&state.pool, &method, request.headers())
             .await
         {
             ExternalConsoleAuth::Principal(principal) => {
                 let (user, org) = *principal;
-                run_as_console_user(request, next, user, org).await
+                return run_as_console_user(request, next, user, org).await;
             }
+            ExternalConsoleAuth::NotConsole if state.password_sessions_possible() => {}
             ExternalConsoleAuth::NotConsole => {
-                PublicApiError::unauthorized("Console sign-in is required").into_response()
+                return PublicApiError::unauthorized("Console sign-in is required").into_response();
             }
-            ExternalConsoleAuth::Denied(error) => error.into_response(),
-        };
+            ExternalConsoleAuth::Denied(error) => return error.into_response(),
+        }
     }
 
     let token = bearer_token(request.headers());
@@ -116,7 +117,7 @@ pub async fn require_auth(State(state): State<AppState>, request: Request, next:
         .into_response();
     };
 
-    match crate::auth::get_session_user(pool, token).await {
+    match state.session_user(token).await {
         Ok(Some((user, org))) => run_as_console_user(request, next, user, org).await,
         Ok(None) => {
             crate::routes::public::error::PublicApiError::unauthorized("Invalid or expired session")
@@ -290,19 +291,18 @@ fn federated_identity_error(
 /// from the verified assertion instead of a session. A console request is
 /// decided by its assertion alone: a missing or refused assertion is final,
 /// and an admitted one may not also present a bearer credential. Any other
-/// request may still authenticate with a service credential, but never with a
-/// session token; the proxy's assertion on it is not consulted.
+/// request may still authenticate with a service credential, and with a
+/// session token only of an account listed for password sessions; the
+/// proxy's assertion on it is not consulted.
 pub async fn require_native_auth(
     State(state): State<AppState>,
     mut request: Request,
     next: Next,
 ) -> Response {
-    let pool = &state.pool;
-
     if let Some(external_console) = &state.external_console {
         let method = request.method().clone();
         match external_console
-            .resolve(pool, &method, request.headers())
+            .resolve(&state.pool, &method, request.headers())
             .await
         {
             ExternalConsoleAuth::Principal(principal) => {
@@ -334,8 +334,8 @@ pub async fn require_native_auth(
         .into_response();
     };
 
-    if state.external_console.is_none() {
-        match crate::auth::get_session_user(pool, token).await {
+    if state.password_sessions_possible() {
+        match state.session_user(token).await {
             Ok(Some((user, org))) => {
                 if owner_headers_present(request.headers()) {
                     return PublicApiError::forbidden("sessions may not assert an owner")
@@ -353,7 +353,7 @@ pub async fn require_native_auth(
     // A backend service has no session, so the same bearer slot also carries a
     // service credential. Sessions are tried first because they are the common
     // case; only a miss costs the second lookup.
-    match crate::auth::get_api_key_org(pool, token, ApiSurface::Native).await {
+    match crate::auth::get_api_key_org(&state.pool, token, ApiSurface::Native).await {
         Ok(Some(mut context)) => {
             let federated_owner = match native_federated_owner(&state, &context, request.headers())
             {
@@ -365,7 +365,7 @@ pub async fn require_native_auth(
             // integration key's tenant. The public router additionally enforces
             // subject scope before any sandbox/session/operation handler runs.
             if let Some(owner) = &federated_owner {
-                match crate::federated_identity::resolve_principal(pool, owner)
+                match crate::federated_identity::resolve_principal(&state.pool, owner)
                     .await
                     .map_err(federated_identity_error)
                 {
@@ -412,14 +412,13 @@ pub async fn require_e2b_api_key(
     mut request: Request,
     next: Next,
 ) -> Response {
-    let pool = &state.pool;
     let key = api_key(request.headers());
 
     let Some(key) = key else {
         return E2bApiError::unauthorized().into_response();
     };
 
-    match crate::auth::get_api_key_org(pool, key, ApiSurface::Ecw).await {
+    match crate::auth::get_api_key_org(&state.pool, key, ApiSurface::Ecw).await {
         Ok(Some(context)) => {
             let identity = EcwCallerIdentity {
                 api_key_id: context.api_key.id,
@@ -469,7 +468,7 @@ pub async fn require_e2b_api_key(
         // race on the api-key/org lookup 500s the request before any of the
         // handler-level contention mappings can be reached.
         Err(error) => {
-            if pplx_space_common_svc::sql::contention::is_lock_contention(&error) {
+            if error.is_lock_contention() {
                 tracing::warn!(%error, "ecw api-key lookup lost a lock race; retryable");
                 return E2bApiError::lock_contention().into_response();
             }

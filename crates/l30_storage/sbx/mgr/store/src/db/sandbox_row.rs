@@ -6,27 +6,32 @@
 
 use std::collections::BTreeMap;
 
-use pplx_space_common_core::types::{
-    ArtifactKind, ArtifactOrigin, AutoLifecyclePolicy, AutoLifecycleRuntimeState,
-    ExecutionGeneration, ExecutionMetadata, LocalArtifactId, NodeManagedBy, PolicyAuthority,
-    RouteGeneration, SandboxActivationAttemptId, SandboxId, SandboxOwner, SandboxRuntimeLabel,
-    SpaceApiRouteIdentity,
-};
+use pplx_space_accounts::SandboxOwner;
+use pplx_space_auto_lifecycle::{AutoLifecyclePolicy, AutoLifecycleRuntimeState};
+use pplx_space_execution_spec::ExecutionMetadata;
 use pplx_space_net_common::{NetworkPolicy, NetworkPolicyV1};
+use pplx_space_node_model::NodeManagedBy;
+use pplx_space_policy_authority::PolicyAuthority;
+use pplx_space_sandbox_model::{
+    ExecutionGeneration, RouteGeneration, SandboxActivationAttemptId, SandboxId,
+    SandboxRuntimeLabel, SpaceApiRouteIdentity,
+};
+use pplx_space_snapshot_model::{ArtifactKind, ArtifactOrigin, LocalArtifactId};
 use rusqlite::types::Type;
 
 use super::{CleanupCompletion, NetworkPolicyAppliedSource, parse_policy_authority};
 use crate::endpoint_proof::SpacedEndpointProof;
 use crate::restore_operation::RestoreOperation;
-use crate::state::SandboxState;
+use crate::state::{CleanupState, SandboxState, SandboxStatus};
 
 #[derive(Clone)]
 pub struct SandboxRow {
-    pub guest_image: pplx_space_common_core::types::guest_image::GuestImageContract,
+    pub guest_image: pplx_space_execution_spec::guest_image::GuestImageContract,
     pub node_execution_id: Option<SandboxActivationAttemptId>,
     pub id: String,
     pub uuid8: SandboxRuntimeLabel,
-    pub state: SandboxState,
+    /// The lifecycle and the cleanup that owns the row, if one does.
+    pub state: SandboxStatus,
     pub restore_operation: Option<RestoreOperation>,
     pub failure_reason: Option<String>,
     pub template: String,
@@ -45,7 +50,7 @@ pub struct SandboxRow {
     pub updated_at: String,
     pub snapshots_enabled: bool,
     pub rootfs_size_mb: Option<u32>,
-    pub disk_io_limits: pplx_space_common_core::types::DiskIoLimits,
+    pub disk_io_limits: pplx_space_execution_spec::DiskIoLimits,
     pub pool_template: Option<String>,
     /// BYOK: this sandbox runs on dm-crypt encrypted volumes. Immutable for
     /// the sandbox's lifetime — stamped at create by the control plane and
@@ -91,13 +96,15 @@ impl SandboxRow {
 /// runtime and policy document on the row.
 pub struct SandboxListRow {
     pub id: String,
-    pub state: SandboxState,
+    /// The lifecycle and the cleanup that owns the row, if one does.
+    pub state: SandboxStatus,
     pub template: String,
     pub template_hash: Option<String>,
     pub user: SandboxOwner,
     pub runtime: String,
     pub created_at: String,
     pub pool_template: Option<String>,
+    pub cleanup_completion: Option<CleanupCompletion>,
 }
 
 pub(super) fn row_to_list_sandbox(row: &rusqlite::Row) -> rusqlite::Result<SandboxListRow> {
@@ -114,10 +121,58 @@ pub(super) fn row_to_list_sandbox(row: &rusqlite::Row) -> rusqlite::Result<Sandb
             .get::<_, super::timestamps::EpochSeconds>("created_at")?
             .to_string(),
         pool_template: row.get("pool_template")?,
+        cleanup_completion: row
+            .get::<_, Option<String>>("cleanup_completion")?
+            .and_then(|value| value.parse().ok()),
     })
 }
 
-fn state_column(row: &rusqlite::Row<'_>) -> rusqlite::Result<SandboxState> {
+/// The row's status, from the `state` and `cleanup_state` a row select reads.
+/// A cleanup over a lifecycle no cleanup can be over names no status.
+pub(super) fn state_column(row: &rusqlite::Row<'_>) -> rusqlite::Result<SandboxStatus> {
+    let lifecycle = lifecycle_column(row)?;
+    let Some(cleanup) = cleanup_state_column(row)? else {
+        return Ok(lifecycle.into());
+    };
+    let teardown = crate::state::Teardown::of(lifecycle).ok_or_else(|| {
+        column_error(
+            row,
+            "cleanup_state",
+            Type::Text,
+            Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "cleanup {} over sandbox state {lifecycle}",
+                    cleanup.as_str()
+                ),
+            )),
+        )
+    })?;
+    Ok(SandboxStatus::owned(teardown, cleanup))
+}
+
+/// The cleanup that owns the row, which a row select reads as
+/// `cleanup_state`.
+fn cleanup_state_column(row: &rusqlite::Row<'_>) -> rusqlite::Result<Option<CleanupState>> {
+    row.get::<_, Option<String>>("cleanup_state")?
+        .map(|value| {
+            CleanupState::from_column(&value).ok_or_else(|| {
+                column_error(
+                    row,
+                    "cleanup_state",
+                    Type::Text,
+                    Box::new(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("unknown sandbox cleanup state {value:?}"),
+                    )),
+                )
+            })
+        })
+        .transpose()
+}
+
+/// The row's stored lifecycle, which a row select reads as `state`.
+fn lifecycle_column(row: &rusqlite::Row<'_>) -> rusqlite::Result<SandboxState> {
     let state_str: String = row.get("state")?;
     state_str.parse::<SandboxState>().map_err(|_| {
         column_error(
@@ -126,7 +181,7 @@ fn state_column(row: &rusqlite::Row<'_>) -> rusqlite::Result<SandboxState> {
             Type::Text,
             Box::new(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
-                format!("unknown sandbox state {state_str:?}"),
+                format!("unknown sandbox lifecycle {state_str:?}"),
             )),
         )
     })
@@ -201,7 +256,7 @@ pub(super) fn row_to_sandbox(row: &rusqlite::Row) -> rusqlite::Result<SandboxRow
                         row,
                         "space_api_route_generation",
                         Type::Integer,
-                        Box::new(pplx_space_common_core::types::RouteGenerationParseError),
+                        Box::new(pplx_space_sandbox_model::RouteGenerationParseError),
                     )
                 })
         })
@@ -283,7 +338,7 @@ pub(super) fn row_to_sandbox(row: &rusqlite::Row) -> rusqlite::Result<SandboxRow
         .ok()
         .zip(u64::try_from(disk_io_bandwidth).ok())
         .and_then(|(operations, bandwidth)| {
-            pplx_space_common_core::types::DiskIoLimits::try_new(operations, bandwidth).ok()
+            pplx_space_execution_spec::DiskIoLimits::try_new(operations, bandwidth).ok()
         })
         .ok_or_else(|| {
             column_error(row, "disk_io_max_operations_per_sec",

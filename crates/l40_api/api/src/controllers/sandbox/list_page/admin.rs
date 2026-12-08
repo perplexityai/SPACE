@@ -1,72 +1,38 @@
 //! The admin sandbox list's filters and pages, and its count of sandboxes by
 //! template and `spaced` version.
 //!
-//! A page is the ECW list's page walk ([`super`]) over the admin
-//! candidate statement below, composed with the same full-row select
-//! (`org::scoped_page_sql`), so both lists resolve rows and stop at the byte
-//! budget the same way. The admin route's legacy unpaged array has no cursor
-//! to continue from, so it runs a plain list statement with the same filters
-//! and no size walk.
+//! A page is the list page walk ([`super`]) over the admin filters, run by
+//! `pplx_space_sandbox_store::direct::sandbox_listing::admin`, which returns
+//! the same full rows as the ECW list and stops at the byte budget the same
+//! way. The admin route's legacy unpaged array has no cursor to continue
+//! from, so it runs a plain list statement with the same filters and no size
+//! walk.
+//!
+//! A [`SandboxSearch`] runs its own pair of statements, the same filters
+//! with the search required rather than optional, so that a search reads the
+//! rows it matches rather than the list in order; the store's admin module
+//! says why and pins it with a plan test.
 
-use std::str::FromStr;
-use std::sync::LazyLock;
-
-use pplx_space_common_core::sql;
-use pplx_space_common_core::types::{
-    NodeId, OrgId, SandboxId, SandboxLifecycle, SandboxLifecycleParseError, SemVer, TemplateName,
-    UserId,
-};
+use pplx_space_accounts::{NodeId, OrgId, UserId};
+use pplx_space_cluster_pool::WarmPoolStore;
+use pplx_space_postgres_pool::{Db, DbError};
 use pplx_space_public_api::PUBLIC_SANDBOX_ID_PREFIX;
+use pplx_space_sandbox_model::SandboxId;
+use pplx_space_sandbox_store::StoredSandboxLifecycle;
+use pplx_space_sandbox_store::direct::sandbox_listing::PageWalk;
+use pplx_space_sandbox_store::direct::sandbox_listing::admin::{
+    self as admin_listing, AdminIdSearch, AdminListFilter,
+};
+use pplx_space_semver::SemVer;
+use pplx_space_template_model::TemplateName;
 use serde::Serialize;
-use sqlx::PgPool;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use super::super::org::{ScopedPageRow, scoped_page_sql};
-use super::{ListPage, PageWalkParams, SANDBOX_LIST_ROW_OVERHEAD_BYTES};
-use crate::controllers::sandbox::{SandboxController, SandboxPageCursor, sandbox_query};
-use crate::controllers::substrate::direct::reported_node::{reported_on_a_node, reported_on_node};
-use crate::controllers::{ControllerError, db_contention_error};
+use super::{ListPage, SANDBOX_LIST_ROW_OVERHEAD_BYTES};
+use crate::controllers::sandbox::{SandboxController, SandboxPageCursor};
+use crate::controllers::{ControllerError, db_contention_error, pool_store_error};
 use crate::models::{Sandbox, SandboxResourceType};
-
-const DELETED_LIFECYCLE: &str = "deleted";
-
-/// The `sandboxes.lifecycle` values outside [`SandboxLifecycle`].
-const TOMBSTONE_LIFECYCLES: [&str; 2] = [DELETED_LIFECYCLE, "cleanup_required"];
-
-/// A stored lifecycle (`sandboxes.lifecycle`) the admin list filters on: a
-/// [`SandboxLifecycle`] state or a tombstone, in the column's form.
-///
-/// `pplx-space-placement`'s `StoredSandboxLifecycle` names the same values,
-/// but this crate is not one of that store's users; the tests pin this parse
-/// to it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct AdminStoredLifecycle(&'static str);
-
-impl AdminStoredLifecycle {
-    pub const fn as_str(self) -> &'static str {
-        self.0
-    }
-}
-
-impl FromStr for AdminStoredLifecycle {
-    type Err = SandboxLifecycleParseError;
-
-    /// Normalizes case and surrounding whitespace, as `StoredSandboxLifecycle`
-    /// does.
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        let normalized = value.trim().to_ascii_lowercase();
-        if let Some(tombstone) = TOMBSTONE_LIFECYCLES
-            .into_iter()
-            .find(|tombstone| *tombstone == normalized)
-        {
-            return Ok(Self(tombstone));
-        }
-        normalized
-            .parse::<SandboxLifecycle>()
-            .map(|lifecycle| Self(lifecycle.as_str()))
-    }
-}
 
 /// What the admin sandbox list narrows to. Every field that is set must
 /// match; an unset field matches every row.
@@ -76,7 +42,7 @@ pub struct AdminSandboxFilter {
     /// The stored lifecycle (`sandboxes.lifecycle`), any of these. No
     /// response field shows it: `lifecycle` and `status` report the node's
     /// observed status when there is one. Never empty.
-    pub lifecycles: Option<Vec<AdminStoredLifecycle>>,
+    pub lifecycles: Option<Vec<StoredSandboxLifecycle>>,
     /// The row's own template (`sandboxes.template_id`), not the fallbacks
     /// the response's `template` resolves when the row has none.
     pub template: Option<TemplateName>,
@@ -88,6 +54,8 @@ pub struct AdminSandboxFilter {
     pub created_before: Option<OffsetDateTime>,
     /// Sandbox rows only: a prefix can start a node-reported row's ID, but
     /// like every filter it leaves those rows out.
+    pub prefix: Option<SandboxPrefix>,
+    /// Sandbox rows only, as `prefix`.
     pub search: Option<SandboxSearch>,
 }
 
@@ -108,6 +76,7 @@ impl AdminSandboxFilter {
             user_id,
             created_after,
             created_before,
+            prefix,
             search,
         } = self;
         org_id.is_none()
@@ -117,6 +86,7 @@ impl AdminSandboxFilter {
             && user_id.is_none()
             && created_after.is_none()
             && created_before.is_none()
+            && prefix.is_none()
             && search.is_none()
     }
 }
@@ -138,7 +108,7 @@ pub enum NodeAssignment {
 /// where a UUID has them, is the start of its ID. The node-reported rows
 /// never match (see [`AdminSandboxFilter::is_unfiltered`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SandboxSearch {
+pub struct SandboxPrefix {
     prefix: String,
     /// The lowest and highest IDs that start with the prefix, when it can
     /// start an ID. Postgres compares UUIDs byte by byte, so a hex prefix is
@@ -146,20 +116,74 @@ pub struct SandboxSearch {
     id_range: Option<(SandboxId, SandboxId)>,
 }
 
-impl SandboxSearch {
+impl SandboxPrefix {
     pub fn new(prefix: String) -> Self {
         let id_range = id_prefix_range(&prefix);
         Self { prefix, id_range }
     }
 }
 
+/// What the console's search box finds: a sandbox row whose ID ends or starts
+/// with the text's hex digits. The ID's end is what the console labels a
+/// sandbox with, since a UUIDv7 starts with its creation time. Names are
+/// matched by [`SandboxPrefix`] instead.
+///
+/// The text is trimmed, and its hex digits are those left after an optional
+/// `sbx_` in either case and its dashes; any other character, or fewer than
+/// [`MIN_ID_SUFFIX_DIGITS`] or more than 32 digits, is [`NotAnIdSearch`]. IDs
+/// that end with them match from [`MIN_ID_SUFFIX_DIGITS`] digits, which are
+/// random. IDs that start with them match from [`MIN_ID_PREFIX_DIGITS`]: a
+/// UUIDv7 starts with its creation time in milliseconds, so four digits span
+/// about 50 days of sandboxes and eight about a minute. The node-reported
+/// rows never match (see [`AdminSandboxFilter::is_unfiltered`]).
+///
+/// The `sbx_` marker and the empty search are the api's; the digits and the
+/// ranges they bind are the store's [`AdminIdSearch::from_id_digits`], which
+/// the store's plan test explains the search statements with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SandboxSearch {
+    /// The digits' ranges, as the store's search statements bind them.
+    ids: AdminIdSearch,
+}
+
+/// A search text that, once trimmed, is not [`MIN_ID_SUFFIX_DIGITS`] to 32
+/// of an ID's hex digits (see [`SandboxSearch`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "search takes {MIN_ID_SUFFIX_DIGITS} to {UNDASHED_UUID_LEN} hex digits of a sandbox ID, after \
+     an optional sbx_ and with dashes left out: IDs that end with them match, and from \
+     {MIN_ID_PREFIX_DIGITS} digits IDs that start with them too. To match the start of a name, \
+     use prefix, which is case-sensitive"
+)]
+pub struct NotAnIdSearch;
+
+impl SandboxSearch {
+    /// `None` for a text that is empty once trimmed, which is no search.
+    pub fn new(text: &str) -> Result<Option<Self>, NotAnIdSearch> {
+        let text = text.trim();
+        if text.is_empty() {
+            return Ok(None);
+        }
+        let marker = PUBLIC_SANDBOX_ID_PREFIX.len();
+        let digits = match (text.get(..marker), text.get(marker..)) {
+            (Some(prefix), Some(rest)) if prefix.eq_ignore_ascii_case(PUBLIC_SANDBOX_ID_PREFIX) => {
+                rest
+            }
+            _ => text,
+        };
+        let ids = AdminIdSearch::from_id_digits(digits).ok_or(NotAnIdSearch)?;
+        Ok(Some(Self { ids }))
+    }
+}
+
+const MIN_ID_SUFFIX_DIGITS: usize = AdminIdSearch::MIN_SUFFIX_DIGITS;
+const MIN_ID_PREFIX_DIGITS: usize = AdminIdSearch::MIN_PREFIX_DIGITS;
+
 const DASHED_UUID_DASH_POSITIONS: [usize; 4] = [8, 13, 18, 23];
 const UNDASHED_UUID_LEN: usize = 32;
 
 fn id_prefix_range(prefix: &str) -> Option<(SandboxId, SandboxId)> {
-    let id = prefix
-        .strip_prefix(PUBLIC_SANDBOX_ID_PREFIX)
-        .unwrap_or(prefix);
+    let id = prefix.trim_prefix(PUBLIC_SANDBOX_ID_PREFIX);
     let dashed = id.contains('-');
     let mut hex = String::with_capacity(UNDASHED_UUID_LEN);
     for (position, character) in id.chars().enumerate() {
@@ -183,77 +207,6 @@ fn id_prefix_range(prefix: &str) -> Option<(SandboxId, SandboxId)> {
     };
     Some((bound('0')?, bound('f')?))
 }
-
-/// The admin list's sandboxes ($1-$11) after the cursor, for the page walk.
-/// The filters are the same as [`ADMIN_LIST_SQL`]'s. This statement reads
-/// `sandboxes` alone, so the node filters ($10, $11) take Direct's predicates
-/// for the node the response reports. Built once: every input is a literal or
-/// a bind placeholder.
-static ADMIN_CANDIDATE_ROWS: LazyLock<String> = LazyLock::new(|| {
-    let on_node = reported_on_node("s", "$10");
-    let on_a_node = reported_on_a_node("s");
-    format!(
-        "SELECT s.id, s.created_at
-         FROM sandboxes s
-         WHERE ($1::UUID IS NULL OR s.org_id = $1)
-           AND ($2::TEXT[] IS NULL OR s.lifecycle = ANY($2::TEXT[]))
-           AND ($3::TEXT IS NULL OR s.template_id = $3)
-           AND ($4::UUID IS NULL OR s.user_id = $4)
-           AND ($5::TIMESTAMPTZ IS NULL OR s.created_at > $5)
-           AND ($6::TIMESTAMPTZ IS NULL OR s.created_at < $6)
-           AND ($7::TEXT IS NULL
-                OR starts_with(s.name, $7)
-                OR s.id BETWEEN $8::UUID AND $9::UUID)
-           AND ($10::UUID IS NULL OR {on_node})
-           AND ($11::BOOLEAN IS NULL OR {on_a_node} = $11)
-           AND {{after_cursor}}
-         ORDER BY s.created_at DESC, s.id DESC
-         LIMIT {{max_rows}}"
-    )
-});
-
-static ADMIN_PAGE_SQL: LazyLock<String> = LazyLock::new(|| {
-    scoped_page_sql(
-        &ADMIN_CANDIDATE_ROWS,
-        &PageWalkParams {
-            cursor_created_at: "$12",
-            cursor_id: "$13",
-            max_rows: "$14",
-            max_bytes: "$15",
-            row_overhead_bytes: "$16",
-            // The admin response carries no `env`.
-            lists_env: false,
-        },
-    )
-});
-
-/// The legacy unpaged list: at most $12 sandboxes matching the filters
-/// ($1-$11, as [`ADMIN_CANDIDATE_ROWS`]'s), newest first. `{sandbox_from}`
-/// joins the Direct route, so `assigned` ($11) tests the response's own
-/// `active_node_id` expression; `node_id` ($10) takes Direct's predicate,
-/// whose narrowing conjunct reaches a node's few sandboxes by index where the
-/// joined expression tests every row. Built once, as above.
-static ADMIN_LIST_SQL: LazyLock<String> = LazyLock::new(|| {
-    let on_node = reported_on_node("s", "$10");
-    sandbox_query(&format!(
-        "SELECT {{sandbox_columns}}
-         FROM {{sandbox_from}}
-         WHERE ($1::UUID IS NULL OR s.org_id = $1)
-           AND ($2::TEXT[] IS NULL OR s.lifecycle = ANY($2::TEXT[]))
-           AND ($3::TEXT IS NULL OR s.template_id = $3)
-           AND ($4::UUID IS NULL OR s.user_id = $4)
-           AND ($5::TIMESTAMPTZ IS NULL OR s.created_at > $5)
-           AND ($6::TIMESTAMPTZ IS NULL OR s.created_at < $6)
-           AND ($7::TEXT IS NULL
-                OR starts_with(s.name, $7)
-                OR s.id BETWEEN $8::UUID AND $9::UUID)
-           AND ($10::UUID IS NULL OR {on_node})
-           AND ($11::BOOLEAN IS NULL
-                OR (COALESCE(direct_route.current_node_id, s.active_node_id) IS NOT NULL) = $11)
-         ORDER BY s.created_at DESC, s.id DESC
-         LIMIT $12"
-    ))
-});
 
 /// Whether a page stops at the list byte budget.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -282,14 +235,28 @@ pub struct SpacedVersionCount {
     pub count: i64,
 }
 
-#[derive(sqlx::FromRow)]
-struct SpacedVersionCountRow {
-    template: Option<String>,
-    spaced_version: Option<SemVer>,
-    status: Option<String>,
-    has_row: bool,
-    pool_slot: bool,
-    count: i64,
+impl AdminSandboxFilter {
+    /// The filters as the store's admin list statements bind them.
+    fn store_filter(&self) -> AdminListFilter<'_> {
+        let (node_id, assigned) = match self.node {
+            Some(NodeAssignment::Node(node_id)) => (Some(node_id), None),
+            Some(NodeAssignment::Assigned) => (None, Some(true)),
+            Some(NodeAssignment::Unassigned) => (None, Some(false)),
+            None => (None, None),
+        };
+        AdminListFilter {
+            org_id: self.org_id,
+            lifecycles: self.lifecycles.as_deref(),
+            template: self.template.as_ref().map(TemplateName::as_str),
+            user_id: self.user_id,
+            created_after: self.created_after,
+            created_before: self.created_before,
+            prefix: self.prefix.as_ref().map(|prefix| prefix.prefix.as_str()),
+            prefix_id_range: self.prefix.as_ref().and_then(|prefix| prefix.id_range),
+            node_id,
+            assigned,
+        }
+    }
 }
 
 impl SandboxController {
@@ -299,69 +266,41 @@ impl SandboxController {
     /// follow.
     pub(crate) async fn admin_sandbox_page(
         &self,
-        pool: &PgPool,
+        db: &Db,
         filter: &AdminSandboxFilter,
         cursor: Option<SandboxPageCursor>,
         limit: u32,
         budget: PageBudget,
-    ) -> Result<ListPage<Sandbox>, sqlx::Error> {
-        let lifecycles = filter.lifecycles.as_ref().map(|lifecycles| {
-            lifecycles
-                .iter()
-                .map(|lifecycle| lifecycle.as_str())
-                .collect::<Vec<_>>()
-        });
-        let id_range = filter.search.as_ref().and_then(|search| search.id_range);
-        let template = filter.template.as_ref().map(TemplateName::as_str);
-        let prefix = filter.search.as_ref().map(|search| search.prefix.as_str());
-        let (node_id, assigned) = match filter.node {
-            Some(NodeAssignment::Node(node_id)) => (Some(node_id), None),
-            Some(NodeAssignment::Assigned) => (None, Some(true)),
-            Some(NodeAssignment::Unassigned) => (None, Some(false)),
-            None => (None, None),
+    ) -> Result<ListPage<Sandbox>, DbError> {
+        let store_filter = filter.store_filter();
+        let walk = PageWalk {
+            after: cursor.map(|cursor| (cursor.created_at, cursor.id)),
+            max_rows: i64::from(limit.saturating_add(1)),
+            max_bytes: self.list_page_max_bytes,
+            row_overhead_bytes: SANDBOX_LIST_ROW_OVERHEAD_BYTES,
         };
-        if budget == PageBudget::Unbounded {
-            let rows =
-                sqlx::query_as::<_, Sandbox>(sqlx::AssertSqlSafe(sql!(ADMIN_LIST_SQL.as_str())))
-                    .bind(filter.org_id)
-                    .bind(lifecycles)
-                    .bind(template)
-                    .bind(filter.user_id)
-                    .bind(filter.created_after)
-                    .bind(filter.created_before)
-                    .bind(prefix)
-                    .bind(id_range.map(|(low, _)| low))
-                    .bind(id_range.map(|(_, high)| high))
-                    .bind(node_id)
-                    .bind(assigned)
-                    .bind(i64::from(limit))
-                    .fetch_all(pool)
-                    .await?;
-            return Ok(ListPage {
-                rows,
-                has_more: false,
-            });
-        }
-        let rows =
-            sqlx::query_as::<_, ScopedPageRow>(sqlx::AssertSqlSafe(sql!(ADMIN_PAGE_SQL.as_str())))
-                .bind(filter.org_id)
-                .bind(lifecycles)
-                .bind(template)
-                .bind(filter.user_id)
-                .bind(filter.created_after)
-                .bind(filter.created_before)
-                .bind(prefix)
-                .bind(id_range.map(|(low, _)| low))
-                .bind(id_range.map(|(_, high)| high))
-                .bind(node_id)
-                .bind(assigned)
-                .bind(cursor.map(|cursor| cursor.created_at))
-                .bind(cursor.map(|cursor| cursor.id))
-                .bind(i64::from(limit.saturating_add(1)))
-                .bind(self.list_page_max_bytes)
-                .bind(SANDBOX_LIST_ROW_OVERHEAD_BYTES)
-                .fetch_all(pool)
-                .await?;
+        let rows = match (budget, &filter.search) {
+            (PageBudget::Unbounded, None) => {
+                let rows = admin_listing::list(db, store_filter, i64::from(limit)).await?;
+                return Ok(ListPage {
+                    rows,
+                    has_more: false,
+                });
+            }
+            (PageBudget::Unbounded, Some(search)) => {
+                let rows =
+                    admin_listing::search_list(db, store_filter, &search.ids, i64::from(limit))
+                        .await?;
+                return Ok(ListPage {
+                    rows,
+                    has_more: false,
+                });
+            }
+            (PageBudget::Bounded, None) => admin_listing::page(db, store_filter, &walk).await?,
+            (PageBudget::Bounded, Some(search)) => {
+                admin_listing::search_page(db, store_filter, &search.ids, &walk).await?
+            }
+        };
         let page = ListPage::from_rows(rows, limit as usize, |row| row.has_next);
         Ok(ListPage {
             rows: page.rows.into_iter().map(|row| row.sandbox).collect(),
@@ -387,50 +326,42 @@ impl SandboxController {
     /// once the observed rows outgrow `hash_mem`.
     pub async fn admin_spaced_version_counts(
         &self,
-        pool: &PgPool,
+        db: &Db,
         org_id: Option<OrgId>,
     ) -> Result<Vec<SpacedVersionCount>, ControllerError> {
-        let rows = sqlx::query_as::<_, SpacedVersionCountRow>(sql!(
-            "SELECT counted.template,
-                    counted.spaced_version,
-                    counted.status,
-                    counted.has_row,
-                    counted.pool_slot,
-                    COUNT(*)::BIGINT AS count
-             FROM (
-                 SELECT COALESCE(s.template_id, sos.template, observed_template.template_name,
-                                 sos.pool_template) AS template,
-                        sos.spaced_version,
-                        COALESCE(sos.status, s.lifecycle) AS status,
-                        s.id IS NOT NULL AS has_row,
-                        s.id IS NULL AND sos.pool_template IS NOT NULL AS pool_slot
-                 FROM sandboxes s
-                 FULL JOIN sandbox_observed_states sos ON sos.sandbox_id = s.id
-                 LEFT JOIN LATERAL (
-                     SELECT nti.template_name
-                     FROM node_template_inventory nti
-                     WHERE nti.node_id = sos.node_id
-                       AND sos.image_hash IS NOT NULL
-                       AND nti.content_hash = sos.image_hash
-                     ORDER BY nti.observed_at DESC, nti.template_name ASC
-                     LIMIT 1
-                 ) observed_template ON TRUE
-                 WHERE ($1::UUID IS NULL OR s.org_id = $1)
-             ) counted
-             WHERE counted.status IS DISTINCT FROM $2
-             GROUP BY 1, 2, 3, 4, 5
-             ORDER BY 1 NULLS LAST, 2 NULLS LAST, 3 NULLS LAST, 4 DESC, 5"
-        ))
-        .bind(org_id)
-        .bind(DELETED_LIFECYCLE)
-        .fetch_all(pool)
+        // A row nodes report with no sandbox row is a pool slot as
+        // `observed_only_sandbox_response` decides it: by its node's
+        // `pool_template`, or by a warm-pool slot reserving its ID. The
+        // org-scoped count has no such rows. A row that appears between the
+        // two reads counts as observed-local until the next count.
+        let pool_reserved = if org_id.is_none() {
+            let rowless = pplx_space_sandbox_teardown::observed_states::rowless_sandbox_ids(db)
+                .await
+                .map_err(|err| db_contention_error("list the rowless observed sandboxes", &err))?;
+            WarmPoolStore::new(db.clone())
+                .pool_reservations(&rowless)
+                .await
+                .map_err(|err| {
+                    pool_store_error("query the warm-pool slots of node-reported sandboxes", &err)
+                })?
+                .into_iter()
+                .map(|reservation| reservation.sandbox_id)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let rows = pplx_space_sandbox_store::spaced_version_counts::count_by_spaced_version(
+            db,
+            org_id,
+            &pool_reserved,
+        )
         .await
         .map_err(|err| db_contention_error("count sandboxes by spaced version", &err))?;
         Ok(rows
             .into_iter()
             .map(|row| SpacedVersionCount {
                 template: row.template,
-                spaced_version: row.spaced_version,
+                spaced_version: row.version.spaced_version,
                 status: row.status,
                 resource_type: match (row.has_row, row.pool_slot) {
                     (true, _) => SandboxResourceType::Sandbox,

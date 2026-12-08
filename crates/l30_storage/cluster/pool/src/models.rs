@@ -1,8 +1,9 @@
-use pplx_space_common_core::types::SandboxId;
+use pplx_space_sandbox_model::SandboxId;
 
-use pplx_space_common_core::types::{
-    ContentHash, DiskIoLimits, MemorySize, TemplateName, VcpuCount,
-};
+use pplx_space_byte_size::MemorySize;
+use pplx_space_content_digest::ContentHash;
+use pplx_space_execution_spec::{DiskIoLimits, VcpuCount};
+use pplx_space_template_model::TemplateName;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -114,7 +115,7 @@ pub enum AutoscaleRead {
 }
 
 impl AutoscaleRead {
-    pub const fn as_str(self) -> &'static str {
+    const fn as_str(self) -> &'static str {
         match self {
             Self::RetainedPolicyReleases => "retained-policy-releases",
             Self::DemandedPolicyReleases => "demanded-policy-releases",
@@ -222,6 +223,16 @@ pub struct ClaimedSlotBindSource {
     pub k8s_node_name: Option<String>,
 }
 
+/// A config [`crate::WarmPoolStore::disable_config`] disabled: its release
+/// and shape.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DisabledPoolConfig {
+    pub template_release_id: uuid::Uuid,
+    pub vcpu: i32,
+    pub memory_mib: i32,
+    pub encryptable: bool,
+}
+
 /// Operator-requested (`managed_by = 'manual'`) pool config shape for
 /// [`crate::WarmPoolStore::upsert_manual_config`]. Numeric fields are already
 /// range-validated by the API boundary; they keep the storage width here.
@@ -291,6 +302,15 @@ pub struct ClaimedPoolSlot {
     pub k8s_node_name: Option<String>,
 }
 
+/// A pool slot's reservation of a sandbox id
+/// ([`crate::WarmPoolStore::pool_reservations`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::FromRow)]
+pub struct PoolReservation {
+    pub sandbox_id: SandboxId,
+    /// The slot's pool config: the warm pool's id.
+    pub config_id: Uuid,
+}
+
 /// The slot reserving a given sandbox ID, read under a row lock for a create
 /// that was admitted against that slot. `state` and `claim_id` are what the
 /// caller checks before adopting: only a `claimed` slot carrying the admitted
@@ -321,6 +341,64 @@ pub struct NewPoolSlot<'a> {
 pub struct PoolSlotCounts {
     pub warming: i64,
     pub ready: i64,
+}
+
+/// Warm-pool state that still uses a template, read by
+/// [`crate::WarmPoolStore::template_usage`]. A template delete is refused
+/// until this is empty: enabled configs and slots hold its releases through
+/// `ON DELETE RESTRICT` keys, and an enabled policy would keep materializing
+/// configs for the name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TemplateWarmPoolUsage {
+    /// Enabled configs on any of the template's releases, oldest first.
+    pub enabled_configs: Vec<WarmPoolConfigRef>,
+    /// `warming`, `ready`, `claimed` and `cleanup_pending` slots on any of
+    /// the template's releases, whatever their config's state. `warming` and
+    /// `ready` ones drain once their config is disabled, and
+    /// `cleanup_pending` ones drain regardless. A `claimed` one belongs to a
+    /// create still in flight: it is bound, returned to `ready`, sent to
+    /// cleanup, or reaped by the stale-claim sweep within minutes.
+    pub open_slots: i64,
+    /// `bound` slots on any of the template's releases: the receipts of
+    /// sandboxes created from the pool. Each stays until its sandbox's pod
+    /// is retired, whatever its config's state.
+    pub sandbox_held_slots: i64,
+    /// Up to `TEMPLATE_USAGE_SANDBOX_ID_LIMIT` of the sandboxes holding
+    /// those slots, oldest claim first, then by id.
+    pub sandbox_ids: Vec<SandboxId>,
+    /// Enabled policies for the template name, by shape.
+    pub enabled_policies: Vec<WarmPoolPolicyShape>,
+}
+
+/// How many sandbox ids [`TemplateWarmPoolUsage::sandbox_ids`] names.
+pub(crate) const TEMPLATE_USAGE_SANDBOX_ID_LIMIT: usize = 5;
+
+impl TemplateWarmPoolUsage {
+    pub fn is_empty(&self) -> bool {
+        self.enabled_configs.is_empty()
+            && self.open_slots == 0
+            && self.sandbox_held_slots == 0
+            && self.enabled_policies.is_empty()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::FromRow)]
+pub struct WarmPoolConfigRef {
+    pub id: Uuid,
+    pub managed_by: PoolConfigOwner,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::FromRow)]
+pub struct WarmPoolPolicyShape {
+    pub vcpu: i32,
+    pub memory_mib: i32,
+}
+
+/// Rows removed by [`crate::WarmPoolStore::delete_disabled_for_template`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DeletedDisabledWarmPools {
+    pub configs: u64,
+    pub policies: u64,
 }
 
 #[derive(Debug, Clone)]

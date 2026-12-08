@@ -6,7 +6,8 @@ use pplx_space_data_plane_server::{
     DEFAULT_MAX_ATTACHED_STREAMS, DEFAULT_MAX_ATTACHED_STREAMS_PER_ORG,
     DEFAULT_MAX_ATTACHED_STREAMS_PER_SANDBOX, DEFAULT_REVOCATION_CHECK_INTERVAL_MS,
     DEFAULT_ROUTE_CACHE_TTL_MS, DEFAULT_UNAUTHENTICATED_UPGRADE_CAP_PER_IP, DataPlaneConfig,
-    MAX_REVOCATION_CHECK_INTERVAL_MS, MIN_SHUTDOWN_GRACE, NativeFilesMode, UploadAdmissionArgs,
+    MAX_REVOCATION_CHECK_INTERVAL_MS, MIN_SHUTDOWN_GRACE, NativeFilesMode,
+    NativeUploadAdmissionArgs, UploadAdmissionArgs,
 };
 
 // Same allocator choice as space-api-svc: glibc arenas keep the peak of an
@@ -113,6 +114,9 @@ struct Cli {
         default_value_t = NativeFilesMode::Off
     )]
     native_files: NativeFilesMode,
+
+    #[command(flatten)]
+    native_upload: NativeUploadAdmissionArgs,
 }
 
 impl From<Cli> for DataPlaneConfig {
@@ -132,6 +136,7 @@ impl From<Cli> for DataPlaneConfig {
             upload_admission: cli.upload.config(),
             shutdown_grace: cli.shutdown_grace_secs.map(Duration::from_secs),
             native_files: cli.native_files,
+            native_upload_admission: cli.native_upload.config(),
         }
     }
 }
@@ -139,11 +144,11 @@ impl From<Cli> for DataPlaneConfig {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
-    let telemetry = pplx_space_common_svc::init_service(SERVICE_NAME)?;
-    let stop = pplx_space_common_svc::stop_tokens();
+    let telemetry = pplx_space_service_host::init_service(SERVICE_NAME)?;
+    let stop = pplx_space_service_lifecycle::shutdown::stop_tokens();
 
     let result = pplx_space_data_plane_server::run(cli.into(), stop).await;
-    pplx_space_common_svc::shutdown_telemetry(telemetry).await;
+    pplx_space_service_host::shutdown_telemetry(telemetry).await;
     Ok(result?)
 }
 

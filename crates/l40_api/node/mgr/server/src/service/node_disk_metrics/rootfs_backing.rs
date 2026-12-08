@@ -8,7 +8,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use nix::fcntl::{OFlag, openat};
 use nix::sys::stat::Mode;
-use pplx_space_common_core::types::SandboxId;
+use pplx_space_sandbox_model::SandboxId;
 
 use super::super::{disk::DirectoryBudget, trusted_paths};
 
@@ -134,8 +134,9 @@ fn collect(sandboxes: &Path, templates: &Path) -> io::Result<Inventory> {
                 let name = name.to_string_lossy();
                 // Import, republish and replaced-generation siblings append
                 // dot-separated markers; they are not canonical cache entries.
-                name.parse::<pplx_space_common_core::types::Digest>()
-                    .is_ok()
+                // Every cache partition's build dir is one.
+                pplx_space_template_model::TemplateCachePartition::parse_build_dir_name(&name)
+                    .is_some()
             }) {
                 inventory.record(Kind::Template, &digest)?;
             }
@@ -165,7 +166,7 @@ fn collect(sandboxes: &Path, templates: &Path) -> io::Result<Inventory> {
 }
 
 pub(super) fn emit_inventory(sandboxes: &Path, templates: &Path) {
-    use pplx_space_metrics::node_disk;
+    use crate::metrics::node_disk;
 
     let observed_at = SystemTime::now();
     match collect(sandboxes, templates) {

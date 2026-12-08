@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use pplx_space_common_core::types::{
+use pplx_space_auto_lifecycle::{
     AutoLifecycleConditionSet, AutoLifecycleConditionSetId, AutoLifecycleIdleAction,
     AutoLifecyclePolicy, AutoLifecycleRuntimeState, AutoLifecycleStage,
 };
@@ -86,8 +86,8 @@ fn policy_from_proto_returns_normalized_policy() {
     assert_eq!(
         policy.wake.on,
         vec![
-            pplx_space_common_core::types::AutoLifecycleWakeSource::Access,
-            pplx_space_common_core::types::AutoLifecycleWakeSource::Command,
+            pplx_space_auto_lifecycle::AutoLifecycleWakeSource::Access,
+            pplx_space_auto_lifecycle::AutoLifecycleWakeSource::Command,
         ]
     );
     assert_eq!(
@@ -582,22 +582,38 @@ fn last_wake_completed_records_per_sandbox_and_clears_on_remove() {
 
 #[tokio::test]
 async fn retired_sandbox_keeps_existing_lock_owners_and_waiters_serialized() {
-    use super::AutoLifecycleCoordinator;
+    use super::{AutoLifecycleCoordinator, LifecycleLocks};
 
     let coord = AutoLifecycleCoordinator::default();
+    let artifact_locks = LifecycleLocks::default();
     let sandbox_id = "019e31ec-5633-7111-b27c-1b6ac5cb170a";
 
     for family in 0..3 {
         let acquire = || match family {
             0 => coord.wake_lock(sandbox_id),
-            1 => coord.artifact_lock(sandbox_id),
+            1 => artifact_locks.get(sandbox_id),
             _ => coord.staging_lock(sandbox_id),
         };
         let before = acquire();
         let weak = std::sync::Arc::downgrade(&before);
         let owner = before.clone().lock_owned().await;
-        let mut waiter = Box::pin(before.clone().lock_owned());
+        let mut contention = before.subscribe_capture_requests();
+        assert!(!contention.has_changed().unwrap());
+        let mut reader = Box::pin(before.clone().lock_owned());
+        assert!(futures_util::poll!(&mut reader).is_pending());
+        assert!(
+            !contention.has_changed().unwrap(),
+            "inventory reads cannot preempt maintenance"
+        );
+        drop(reader);
+        let capture_lock = before.clone();
+        let mut waiter = Box::pin(capture_lock.lock_for_capture());
         assert!(futures_util::poll!(&mut waiter).is_pending());
+        assert!(
+            contention.has_changed().unwrap(),
+            "maintenance must see queued capture"
+        );
+        contention.borrow_and_update();
         coord.remove_sandbox(sandbox_id);
         let after = acquire();
         assert!(std::sync::Arc::ptr_eq(&before, &after));
@@ -605,7 +621,7 @@ async fn retired_sandbox_keeps_existing_lock_owners_and_waiters_serialized() {
         drop(owner);
         let waiter_guard = waiter.await;
         after.try_lock().unwrap_err();
-        drop((before, after));
+        drop((before, after, capture_lock));
         assert!(
             weak.upgrade().is_some(),
             "the guard must retain lock identity"
@@ -756,4 +772,39 @@ fn connect_floor_survives_activity_without_changing_policy_or_other_clocks() {
     // An unresolved connect can linearize after reset using its fixed minimum.
     super::extend_access_deadline(&mut reset, &policy, 1000).unwrap();
     assert_eq!(compute_next_auto_event(&policy, &reset), Some(1000));
+}
+
+#[test]
+fn connect_floor_extends_suspend_and_keeps_trailing_delete_stage() {
+    let mut policy = sample_policy();
+    policy.stages[0].action = AutoLifecycleIdleAction::Suspend;
+    policy.stages[1].action = AutoLifecycleIdleAction::Delete;
+    let mut state = initial_runtime_state(&policy, 100);
+    assert!(super::extend_access_deadline(&mut state, &policy, 800).unwrap());
+    assert_eq!(compute_next_auto_event(&policy, &state), Some(800));
+    let suspend = due_stage(&policy, &state, 800).unwrap();
+    assert_eq!(
+        (suspend.2, suspend.3),
+        (AutoLifecycleIdleAction::Suspend, 800)
+    );
+    let delete = due_stage(&policy, &state, 1000).unwrap();
+    assert_eq!(
+        (delete.2, delete.3),
+        (AutoLifecycleIdleAction::Delete, 1000)
+    );
+    // A floor at the delete window keeps the Suspend first.
+    assert!(super::extend_access_deadline(&mut state, &policy, 1000).unwrap());
+    let suspend = due_stage(&policy, &state, 1000).unwrap();
+    assert_eq!(
+        (suspend.2, suspend.3),
+        (AutoLifecycleIdleAction::Suspend, 1000)
+    );
+    let delete = due_stage(&policy, &state, 1001).unwrap();
+    assert_eq!(
+        (delete.2, delete.3),
+        (AutoLifecycleIdleAction::Delete, 1001)
+    );
+
+    policy.stages[0].action = AutoLifecycleIdleAction::Pause;
+    super::extend_access_deadline(&mut state, &policy, 1000).unwrap_err();
 }

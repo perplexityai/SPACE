@@ -22,8 +22,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use pplx_space_common_core::types::SandboxId;
-use pplx_space_common_svc::PeerIdentity;
+use pplx_space_sandbox_model::SandboxId;
+use pplx_space_uds_peer_auth::PeerIdentity;
 use tonic::Request;
 
 use super::{
@@ -33,7 +33,7 @@ use super::{
 use crate::db::CleanupCompletion;
 use crate::db::test_fixtures::state_write_fixtures::{assert_unchanged, snapshot};
 use crate::service::tests::service_tests::insert_test_sandbox;
-use crate::state::SandboxState;
+use crate::state::{CleanupState, SandboxState, SandboxStatus};
 
 const WAIT: Duration = Duration::from_secs(30);
 
@@ -68,18 +68,69 @@ async fn shutdown(service: SandboxManagerService) {
         .expect("cleanup tasks stop within 30 seconds of shutdown");
 }
 
-/// A row in `state`, with a local restore's columns when it is `restoring`.
-fn insert_row(conn: &crate::db::Connection, state: SandboxState) -> SandboxId {
+/// A row in `state`; a `restoring` row is begun as a local restore of a
+/// suspended row.
+/// Cleanup over deleting or suspending carries the corresponding intent;
+/// cleanup over stopping retains the intent-less recovery case.
+fn insert_row(conn: &crate::db::Connection, state: impl Into<SandboxStatus>) -> SandboxId {
+    let state = state.into();
     let sandbox_id = SandboxId::new();
     let id = sandbox_id.to_string();
-    insert_test_sandbox(conn, &id, state);
-    if state == SandboxState::Restoring {
-        conn.execute(
-            "UPDATE sandboxes SET restore_origin = 'local', restore_phase = 'activation'
-              WHERE id = ?1",
-            [&id],
+    let intent = match (state.lifecycle(), state.cleanup()) {
+        (SandboxState::Deleting, Some(_)) => Some(CleanupCompletion::DeleteRow),
+        (SandboxState::Suspending, Some(_)) => Some(CleanupCompletion::MarkSuspended),
+        _ => None,
+    };
+    let restoring = state.is_unowned(SandboxState::Restoring);
+    insert_test_sandbox(
+        conn,
+        &id,
+        if restoring {
+            SandboxState::Suspended.into()
+        } else if intent.is_some() {
+            state.lifecycle().into()
+        } else {
+            state
+        },
+    );
+    if let Some(completion) = intent {
+        let keep_filesystem = completion == CleanupCompletion::MarkSuspended;
+        match state.cleanup().unwrap() {
+            CleanupState::Required => crate::db::mark_cleanup_required(
+                conn,
+                &id,
+                keep_filesystem,
+                completion,
+                "cleanup admission fixture",
+            )
+            .unwrap(),
+            CleanupState::Failed => assert!(
+                crate::db::mark_cleanup_failed(
+                    conn,
+                    &id,
+                    keep_filesystem,
+                    completion,
+                    "cleanup admission fixture",
+                )
+                .unwrap()
+            ),
+        }
+        let row = crate::db::get_sandbox(conn, &id).unwrap().unwrap();
+        assert_eq!(row.state, state);
+        assert_eq!(row.cleanup_completion, Some(completion));
+    }
+    if restoring {
+        // A local restore's activation writes `restoring` with its columns.
+        crate::db::begin_activation(
+            conn,
+            &id,
+            SandboxState::Suspended,
+            crate::db::ActivationKind::Restore,
+            None,
+            None,
         )
-        .unwrap();
+        .unwrap()
+        .expect("the restore's activation begins");
     }
     sandbox_id
 }
@@ -98,8 +149,12 @@ enum Admission {
 
 /// What Stop admission answers for a plain row in `state`. Wildcard-free, so
 /// a new lifecycle state does not compile until it is placed.
-fn admission(state: SandboxState) -> Admission {
-    match state {
+fn admission(state: SandboxStatus) -> Admission {
+    // Stop takes over teardown, but not the fixture's current delete intent.
+    if state.is_cleanup_owned() && state.lifecycle() != SandboxState::Deleting {
+        return Admission::Admitted;
+    }
+    match state.lifecycle() {
         SandboxState::Starting
         | SandboxState::Started
         | SandboxState::Stopping
@@ -109,8 +164,6 @@ fn admission(state: SandboxState) -> Admission {
         | SandboxState::Checkpointing
         | SandboxState::Suspending
         | SandboxState::Restoring
-        | SandboxState::CleanupRequired
-        | SandboxState::CleanupFailed
         | SandboxState::Failed => Admission::Admitted,
         SandboxState::Creating
         | SandboxState::Created
@@ -131,8 +184,12 @@ fn admission(state: SandboxState) -> Admission {
 
 /// What Delete admission answers for a plain row in `state`. Wildcard-free,
 /// so a new lifecycle state does not compile until it is placed.
-fn delete_admission(state: SandboxState) -> Admission {
-    match state {
+fn delete_admission(state: SandboxStatus) -> Admission {
+    // The suspending cleanup fixture still owns a pending suspend publication.
+    if state.is_cleanup_owned() && state.lifecycle() != SandboxState::Suspending {
+        return Admission::Admitted;
+    }
+    match state.lifecycle() {
         SandboxState::Creating
         | SandboxState::Created
         | SandboxState::Starting
@@ -146,8 +203,6 @@ fn delete_admission(state: SandboxState) -> Admission {
         | SandboxState::Checkpointing
         | SandboxState::Suspended
         | SandboxState::Restoring
-        | SandboxState::CleanupRequired
-        | SandboxState::CleanupFailed
         | SandboxState::Quarantined
         | SandboxState::Failed => Admission::Admitted,
         // Its suspend state has not reached the cluster yet.
@@ -184,7 +239,7 @@ impl Cleanup {
         }
     }
 
-    fn admission(self, state: SandboxState) -> Admission {
+    fn admission(self, state: SandboxStatus) -> Admission {
         match self {
             Self::Stop => admission(state),
             Self::Delete => delete_admission(state),
@@ -195,7 +250,7 @@ impl Cleanup {
     /// Stop, with exactly `message`.
     fn refused(
         self,
-        state: SandboxState,
+        state: SandboxStatus,
         message: Option<&str>,
         result: Result<CleanupAdmission, CleanupAdmissionError>,
     ) -> bool {
@@ -213,8 +268,8 @@ impl Cleanup {
     }
 }
 
-/// Admit `cleanup` over a plain row in every source state, with and without
-/// a persisted intent. An admitted cleanup leaves the row in its target state
+/// Admit `cleanup` over every source status, with and without persisting the
+/// new intent. An admitted cleanup leaves the row in its target state
 /// with its intent and cleanup job; a refused one changes nothing.
 ///
 /// Admission never consults the shutdown token, but the cleanup executor it
@@ -226,7 +281,7 @@ impl Cleanup {
 /// checks that.
 async fn sweep_every_source_state(cleanup: Cleanup) {
     for persist_intent in [true, false] {
-        for state in SandboxState::all() {
+        for state in SandboxStatus::all() {
             let case = format!(
                 "{cleanup:?} of {state} ({:?}), persist intent {persist_intent}",
                 cleanup.admission(state)
@@ -234,6 +289,16 @@ async fn sweep_every_source_state(cleanup: Cleanup) {
             let conn = crate::db::test_conn();
             let sandbox_id = insert_row(&conn, state);
             let id = sandbox_id.to_string();
+            let original = crate::db::get_sandbox(&conn, &id).unwrap().unwrap();
+            // Admission supersedes an activation, whose intent goes with it.
+            let original_intent = if crate::db::cleanup_episode(&conn, &id).unwrap().is_some() {
+                (None, None)
+            } else {
+                (
+                    original.cleanup_completion,
+                    original.cleanup_keep_filesystem,
+                )
+            };
             let scratch = tempfile::tempdir().unwrap();
             let service = isolated_service(conn, scratch.path());
             // The service's own background tasks exit on cancellation; once
@@ -280,13 +345,13 @@ async fn sweep_every_source_state(cleanup: Cleanup) {
                         "{case}: expected a persisted admission"
                     );
                     let row = crate::db::get_sandbox(&db, &id).unwrap().unwrap();
-                    assert_eq!(row.state, cleanup.target(), "{case}");
+                    assert_eq!(row.state, SandboxStatus::from(cleanup.target()), "{case}");
                     assert_eq!(
                         (row.cleanup_completion, row.cleanup_keep_filesystem),
                         if persist_intent {
                             (Some(cleanup.completion()), Some(cleanup.keep_filesystem()))
                         } else {
-                            (None, None)
+                            original_intent
                         },
                         "{case}"
                     );
@@ -329,6 +394,45 @@ async fn delete_admission_answers_every_source_state() {
     sweep_every_source_state(Cleanup::Delete).await;
 }
 
+/// A Stop sandbox-manager refuses while shutting down answers `Unavailable`,
+/// as a dropped connection does, so it carries the not-admitted mark that
+/// lets the shim tell the two apart.
+#[tokio::test(flavor = "current_thread")]
+async fn stop_refused_before_admission_is_marked_not_admitted() {
+    if !crate::service::tests::enter_route_test_process(&[
+        ("EPPO_SDK_KEY", None),
+        ("SPACE_FLAGD_ENABLED", None),
+    ]) {
+        return;
+    }
+    let conn = crate::db::test_conn();
+    let sandbox_id = insert_row(&conn, SandboxState::Started);
+    let scratch = tempfile::tempdir().unwrap();
+    let service = isolated_service(conn, scratch.path());
+    service.shutdown_token.cancel();
+    let mut request = Request::new(StopRequest {
+        sandbox_id: sandbox_id.to_string(),
+        template_filter: None,
+        blocking: false,
+        immediate_kill: false,
+    });
+    request
+        .extensions_mut()
+        .insert(PeerIdentity::new(0, 0, None));
+
+    let status = tokio::time::timeout(WAIT, service.stop(request))
+        .await
+        .expect("a refused Stop answers at once")
+        .unwrap_err();
+
+    assert_eq!(status.code(), tonic::Code::Unavailable, "{status:?}");
+    assert!(
+        pplx_space_sbx_mgr_client::is_stop_not_admitted(&status),
+        "{status:?}"
+    );
+    shutdown(service).await;
+}
+
 /// The Stop RPC selects nothing without a live runtime, whatever the row's
 /// state, and admits nothing. A live runtime is admitted, as
 /// `stop_selects_only_a_live_runtime_and_both_treat_an_empty_template_filter_as_none`
@@ -342,7 +446,7 @@ async fn stop_rpc_admits_nothing_without_a_live_runtime() {
         return;
     }
     for blocking in [true, false] {
-        for state in SandboxState::all() {
+        for state in SandboxStatus::all() {
             let case = format!("{state}, blocking {blocking}");
             let conn = crate::db::test_conn();
             let sandbox_id = insert_row(&conn, state);
@@ -414,7 +518,7 @@ async fn exited_runtime_recovery_requires_death_and_the_current_execution() {
         let mut observed = service.lookup_sandbox(&id.to_string()).unwrap();
         if stale {
             observed.node_execution_id =
-                Some(pplx_space_common_core::types::SandboxActivationAttemptId::new());
+                Some(pplx_space_sandbox_model::SandboxActivationAttemptId::new());
         }
         if exited {
             child.kill().unwrap();
@@ -452,11 +556,11 @@ async fn exited_runtime_recovery_requires_death_and_the_current_execution() {
         assert_eq!(admission.is_some(), exited && !stale && !busy);
         assert_eq!(
             service.lookup_sandbox(&id.to_string()).unwrap().state,
-            if exited && !stale && !busy {
+            SandboxStatus::from(if exited && !stale && !busy {
                 SandboxState::Stopping
             } else {
                 SandboxState::Started
-            }
+            })
         );
         drop(admission);
         if !exited {
@@ -469,7 +573,7 @@ async fn exited_runtime_recovery_requires_death_and_the_current_execution() {
 
 #[test]
 fn stop_flush_requires_qualification_even_after_catalog_retirement() {
-    use pplx_space_common_core::types::guest_image::{
+    use pplx_space_execution_spec::guest_image::{
         GuestAgent, GuestDiskLayout, GuestImageContract, GuestNetwork, GuestReadiness,
     };
     let windows = GuestImageContract::new(

@@ -16,7 +16,7 @@ use pplx_space_node_mgr_client::execution_fence::{ExecutionFence, InstanceTarget
 use pplx_space_node_mgr_client::proto::{
     BtrfsCreateSandboxInstanceRequest, BtrfsDeleteSandboxInstanceRequest,
     BtrfsEncodeRootfsSendRequest, BtrfsEncodeSnapshotRootfsSendRequest,
-    BtrfsInspectSendSourceRequest, BtrfsReceiveInstanceRequest, GetBtrfsSendCapabilitiesRequest,
+    BtrfsInspectSendSourceRequest, BtrfsReceiveInstanceRequest,
 };
 use thiserror::Error;
 use tonic::Status;
@@ -127,6 +127,26 @@ impl CapturedRootfs {
     }
 }
 
+/// The parent build's partition for a sandbox codec request: set for a
+/// sandbox bound to an environment outside the legacy layout, whose template
+/// build lives in that environment's partition; `None` for a legacy build.
+/// The request keeps `content_hash` too, so an older node-manager still
+/// resolves the legacy build.
+pub(crate) fn codec_environment_build(
+    content_hash: &str,
+    environment: Option<pplx_space_execution_spec::EnvironmentReference>,
+) -> Option<pplx_space_node_mgr_client::proto::EnvironmentTemplateBuild> {
+    let environment = environment?;
+    (pplx_space_node_runtime_core::catalog::template_cache_partition(Some(environment))
+        != pplx_space_template_model::TemplateCachePartition::Legacy)
+        .then(
+            || pplx_space_node_mgr_client::proto::EnvironmentTemplateBuild {
+                content_hash: content_hash.to_string(),
+                environment: environment.to_string(),
+            },
+        )
+}
+
 /// Encode a sandbox's rootfs as a `btrfs send -p` stream via
 /// node-manager. The output stream lands in `snapshot_dir`; nodemgr also
 /// cleans up the intermediate `instance.ro` subvolume on success.
@@ -134,6 +154,7 @@ pub(crate) async fn encode_rootfs_send(
     sandbox_id: &str,
     template_name: &str,
     content_hash: &str,
+    environment: Option<pplx_space_execution_spec::EnvironmentReference>,
     snapshot_dir: &str,
     execution_fence: ExecutionFence,
     node_manager: &NodeManagerConnector,
@@ -143,7 +164,7 @@ pub(crate) async fn encode_rootfs_send(
         .connect()
         .await
         .map_err(|e| BtrfsViaNodemgrError::Connect(e.to_string()))?;
-    let defer = defer_send(node_manager).await;
+    let defer = defer_send().await;
     let response = client
         .btrfs_encode_rootfs_send(BtrfsEncodeRootfsSendRequest {
             sandbox_id: sandbox_id.to_string(),
@@ -153,6 +174,7 @@ pub(crate) async fn encode_rootfs_send(
             execution_fence: Some(execution_fence.into()),
             retain_source: retain_send_sources(),
             defer_send: defer,
+            environment_build: codec_environment_build(content_hash, environment),
         })
         .await
         .map_err(|status| BtrfsViaNodemgrError::Rpc { rpc: RPC, status })?
@@ -175,6 +197,7 @@ pub(crate) async fn encode_snapshot_rootfs_send(
     sandbox_id: &str,
     template_name: &str,
     content_hash: &str,
+    environment: Option<pplx_space_execution_spec::EnvironmentReference>,
     snapshot_name: &str,
     dest_dir: &str,
     node_manager: &NodeManagerConnector,
@@ -192,6 +215,7 @@ pub(crate) async fn encode_snapshot_rootfs_send(
             dest_dir: dest_dir.to_string(),
             retain_source: false,
             defer_send: false,
+            environment_build: codec_environment_build(content_hash, environment),
         })
         .await
         .map_err(|status| BtrfsViaNodemgrError::Rpc {
@@ -212,6 +236,7 @@ pub(crate) async fn receive_instance(
     sandbox_id: &str,
     template_name: &str,
     content_hash: &str,
+    environment: Option<pplx_space_execution_spec::EnvironmentReference>,
     target: InstanceTarget,
     node_manager: &NodeManagerConnector,
 ) -> Result<(), BtrfsViaNodemgrError> {
@@ -225,6 +250,7 @@ pub(crate) async fn receive_instance(
             template_name: template_name.to_string(),
             content_hash: content_hash.to_string(),
             target: Some(target.into()),
+            environment_build: codec_environment_build(content_hash, environment),
         })
         .await
         .map_err(|status| BtrfsViaNodemgrError::Rpc {
@@ -243,8 +269,6 @@ pub(crate) enum PreparedInstance {
     /// A plain directory: one already there, or one made on a filesystem that
     /// isn't btrfs. It boots, but nothing can snapshot it.
     PlainDirectory,
-    /// Nothing: the node-manager predates the RPC.
-    Unsupported,
 }
 
 /// Create a sandbox's empty `instance/` as a btrfs subvolume, for a restore
@@ -267,9 +291,6 @@ pub(crate) async fn create_sandbox_instance(
     {
         Ok(response) if response.get_ref().subvolume => Ok(PreparedInstance::Subvolume),
         Ok(_) => Ok(PreparedInstance::PlainDirectory),
-        Err(status) if status.code() == tonic::Code::Unimplemented => {
-            Ok(PreparedInstance::Unsupported)
-        }
         Err(status) => Err(BtrfsViaNodemgrError::Rpc {
             rpc: "BtrfsCreateSandboxInstance",
             status,
@@ -316,10 +337,9 @@ fn retain_send_sources() -> bool {
 }
 
 /// Deferred capture is the default; a deployment opts out with a falsy value.
-/// Capture still defers only when volume-manager and node-manager advertise
-/// the capabilities it needs.
+/// Capture still defers only when volume-manager advertises streaming.
 fn retain_send_sources_from(raw: Option<&str>) -> bool {
-    pplx_space_common_core::env::env_flag(raw, true)
+    pplx_space_env_vars::env_flag(raw, true)
 }
 
 pub(crate) async fn materialize_rootfs_send(
@@ -460,47 +480,15 @@ async fn probe_volume_manager_streams_btrfs_send() -> bool {
     }
 }
 
-/// Whether node-manager can inspect retained sources and report their size.
-/// A deferred artifact is unverifiable without both.
-async fn node_manager_inspects_send_sources(node_manager: &NodeManagerConnector) -> bool {
-    node_manager
-        .inspects_send_sources_cache()
-        .get(probe_node_manager_inspects_send_sources(node_manager))
-        .await
+/// Node-manager isn't asked. This relies on volume-manager advertising
+/// streaming only when node-manager's own `GetBtrfsSendCapabilities` answers
+/// `supported`, so a node-manager that is down or can't send still gets a
+/// materialized capture, and on every node-manager that answers `supported`
+/// also returning a deferred capture's `rootfs_bytes`: without it
+/// [`CapturedRootfs::from_response`] fails the capture.
+async fn defer_send() -> bool {
+    retain_send_sources() && volume_manager_streams_btrfs_send().await
 }
 
-async fn probe_node_manager_inspects_send_sources(node_manager: &NodeManagerConnector) -> bool {
-    let probe = async {
-        let mut client = node_manager.lazy();
-        client
-            .get_btrfs_send_capabilities(GetBtrfsSendCapabilitiesRequest {})
-            .await
-            .map(|response| response.into_inner().inspect_send_source)
-    };
-    match tokio::time::timeout(CAPABILITY_PROBE_TIMEOUT, probe).await {
-        Ok(Ok(supported)) => supported,
-        result => {
-            tracing::debug!(
-                ?result,
-                "using materialized send without retained-source inspection"
-            );
-            false
-        }
-    }
-}
-
-async fn defer_send(node_manager: &NodeManagerConnector) -> bool {
-    if !retain_send_sources() {
-        return false;
-    }
-    let (streams, inspects) = tokio::join!(
-        volume_manager_streams_btrfs_send(),
-        node_manager_inspects_send_sources(node_manager)
-    );
-    streams && inspects
-}
-
-#[cfg(test)]
-mod capability_cache_tests;
 #[cfg(test)]
 mod tests;

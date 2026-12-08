@@ -1,0 +1,365 @@
+use super::*;
+use std::os::unix::fs::{FileExt, symlink};
+
+#[cfg(target_os = "linux")]
+#[test]
+fn staging_preserves_nocow_sparse_files_and_clone_isolation() {
+    use rustix::fs::{IFlags, fstatfs, ioctl_getflags, ioctl_setflags};
+
+    let Some(root) = std::env::var_os("SPACE_NOCOW_TEST_BTRFS_DIR") else {
+        assert!(
+            std::env::var_os("CI").is_none()
+                && std::env::var_os("SPACE_CI_REQUIRE_TEST_DEPS").is_none(),
+            "CI must provide the disposable NoCoW btrfs fixture"
+        );
+        eprintln!("not opted in: set SPACE_NOCOW_TEST_BTRFS_DIR to a disposable btrfs directory");
+        return;
+    };
+    let tmp = tempfile::tempdir_in(root).unwrap();
+    let directory = File::open(tmp.path()).unwrap();
+    assert_eq!(fstatfs(&directory).unwrap().f_type, libc::BTRFS_SUPER_MAGIC);
+    let source_path = tmp.path().join("source");
+    let source = File::options()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&source_path)
+        .unwrap();
+    ioctl_setflags(&source, ioctl_getflags(&source).unwrap() | IFlags::NOCOW).unwrap();
+    source.set_len(16 * 1024 * 1024).unwrap();
+    source.write_all_at(b"original", 1024 * 1024).unwrap();
+    source.sync_all().unwrap();
+
+    for (name, policy) in [
+        ("default", IFlags::empty()),
+        ("nocow", IFlags::NOCOW),
+        ("compressed", IFlags::COMPRESSED),
+        ("uncompressed", IFlags::from_bits_retain(0x0000_0400)),
+    ] {
+        let path = tmp.path().join(name);
+        std::fs::create_dir(&path).unwrap();
+        let destination = File::open(&path).unwrap();
+        ioctl_setflags(&destination, policy).unwrap();
+        let copied = stage_open_file(&source, &destination, "copy".as_ref()).unwrap();
+        assert!(ioctl_getflags(&copied).unwrap().contains(IFlags::NOCOW));
+        assert_eq!(
+            copied.metadata().unwrap().len(),
+            source.metadata().unwrap().len()
+        );
+        assert!(copied.metadata().unwrap().blocks() * 512 < 1024 * 1024);
+        copied.write_all_at(b"modified", 1024 * 1024).unwrap();
+        copied.sync_all().unwrap();
+        let mut bytes = [0; 8];
+        source.read_exact_at(&mut bytes, 1024 * 1024).unwrap();
+        assert_eq!(&bytes, b"original");
+        File::open(path.join("copy"))
+            .unwrap()
+            .read_exact_at(&mut bytes, 1024 * 1024)
+            .unwrap();
+        assert_eq!(&bytes, b"modified");
+    }
+}
+
+#[test]
+fn descriptor_staging_keeps_pins_and_preserves_output_on_failure() {
+    let (_tmp, root) = setup();
+    let src_path = root.join("staging/state");
+    let dst_path = root.join("work/state");
+    std::fs::write(&src_path, b"staged").unwrap();
+    std::fs::write(&dst_path, b"previous").unwrap();
+    let source = File::open(&src_path).unwrap();
+    let destination = File::open(root.join("work")).unwrap();
+    // A real failed read occurs after creation/truncation of the staging file.
+    let unreadable = File::options().write(true).open(&src_path).unwrap();
+    stage_open_file(&unreadable, &destination, "state".as_ref()).unwrap_err();
+    assert_eq!(std::fs::read(&dst_path).unwrap(), b"previous");
+    assert_eq!(std::fs::read_dir(root.join("work")).unwrap().count(), 1);
+
+    let outside = root.join("outside");
+    std::fs::create_dir(&outside).unwrap();
+    std::fs::write(outside.join("state"), b"private").unwrap();
+    std::fs::rename(&src_path, root.join("staging/original")).unwrap();
+    symlink(outside.join("state"), &src_path).unwrap();
+    std::fs::rename(root.join("work"), root.join("pinned-work")).unwrap();
+    symlink(&outside, root.join("work")).unwrap();
+    let copied = stage_open_file(&source, &destination, "state".as_ref()).unwrap();
+    assert_eq!(
+        std::fs::read(root.join("pinned-work/state")).unwrap(),
+        b"staged"
+    );
+    assert_eq!(std::fs::read(outside.join("state")).unwrap(), b"private");
+    std::fs::remove_file(root.join("staging/original")).unwrap();
+    assert_eq!(source.metadata().unwrap().nlink(), 0);
+    stage_open_file(&source, &destination, "unlinked".as_ref()).unwrap();
+    assert_eq!(
+        std::fs::read(root.join("pinned-work/unlinked")).unwrap(),
+        b"staged"
+    );
+    assert_eq!(
+        copied.metadata().unwrap().ino(),
+        std::fs::metadata(root.join("pinned-work/state"))
+            .unwrap()
+            .ino()
+    );
+
+    // Destination replacement after publication must not redirect the returned
+    // descriptor used for privileged ownership changes.
+    std::fs::rename(
+        root.join("pinned-work/state"),
+        root.join("pinned-work/copied"),
+    )
+    .unwrap();
+    symlink(outside.join("state"), root.join("pinned-work/state")).unwrap();
+    assert_eq!(
+        copied.metadata().unwrap().ino(),
+        std::fs::metadata(root.join("pinned-work/copied"))
+            .unwrap()
+            .ino()
+    );
+}
+
+fn setup() -> (tempfile::TempDir, PathBuf) {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    std::fs::create_dir_all(root.join("work")).unwrap();
+    std::fs::create_dir_all(root.join("staging")).unwrap();
+    (tmp, root)
+}
+
+fn assert_escape(result: Result<File, ContainedCopyError>, what: &str) {
+    match result {
+        Err(ContainedCopyError::Escape { .. }) => {}
+        other => panic!("{what} must be rejected as containment escape, got {other:?}"),
+    }
+}
+
+#[test]
+fn copies_content_and_overwrites_existing_destination() {
+    let (_tmp, root) = setup();
+    let src = root.join("staging").join("artifact.luks");
+    let dst = root.join("work").join("artifact.luks");
+    std::fs::write(&src, b"sealed-bytes").unwrap();
+    std::fs::write(&dst, b"stale-and-longer-content").unwrap();
+
+    stage_file_contained(&root, &src, &dst).unwrap();
+    assert_eq!(std::fs::read(&dst).unwrap(), b"sealed-bytes");
+}
+
+#[test]
+fn preserves_length_of_sparse_source() {
+    let (_tmp, root) = setup();
+    let src = root.join("work").join("sparse.luks");
+    let dst = root.join("staging").join("sparse.luks");
+    // 1 MiB leading hole, then a data tail.
+    let file = std::fs::File::create(&src).unwrap();
+    file.set_len(1024 * 1024).unwrap();
+    file.write_all_at(b"tail-data", 1024 * 1024).unwrap();
+    drop(file);
+
+    stage_file_contained(&root, &src, &dst).unwrap();
+    let out = std::fs::read(&dst).unwrap();
+    assert_eq!(out.len(), 1024 * 1024 + 9);
+    assert!(out[..1024 * 1024].iter().all(|b| *b == 0));
+    assert_eq!(&out[1024 * 1024..], b"tail-data");
+}
+
+#[test]
+fn src_equal_dst_preserves_content_instead_of_truncating() {
+    // The caller controls both validated paths, so a same-file copy must not
+    // truncate the (root-only) source before reading it.
+    let (_tmp, root) = setup();
+    let path = root.join("work").join("artifact.luks");
+    std::fs::write(&path, b"sealed-artifact-bytes").unwrap();
+
+    stage_file_contained(&root, &path, &path).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), b"sealed-artifact-bytes");
+}
+
+#[test]
+fn failed_copy_leaves_no_partial_at_destination() {
+    // A destination that already holds a good backing must be untouched if
+    // staging fails (here: source is a directory, so the open fails after
+    // the temp is created) — no partial/truncated canonical file survives.
+    let (_tmp, root) = setup();
+    let dst = root.join("work").join("artifact.luks");
+    std::fs::write(&dst, b"previous-good-backing").unwrap();
+    std::fs::create_dir(root.join("staging").join("dir.luks")).unwrap();
+
+    let result = stage_file_contained(&root, &root.join("staging").join("dir.luks"), &dst);
+    assert!(result.is_err(), "copying a directory source must fail");
+    assert_eq!(
+        std::fs::read(&dst).unwrap(),
+        b"previous-good-backing",
+        "the prior destination backing must be preserved on failure"
+    );
+    // No staging temp left behind in the destination directory.
+    let leftover: Vec<_> = std::fs::read_dir(root.join("work"))
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().starts_with(".stage-tmp."))
+        .collect();
+    assert!(
+        leftover.is_empty(),
+        "staging temp must be cleaned up on failure"
+    );
+}
+
+#[test]
+fn rejects_symlink_source_final_component() {
+    let (tmp, root) = setup();
+    let outside = tmp.path().join("outside-secret");
+    std::fs::write(&outside, b"host-secret").unwrap();
+    let src = root.join("staging").join("artifact.luks");
+    symlink(&outside, &src).unwrap();
+
+    assert_escape(
+        stage_file_contained(&root, &src, &root.join("work").join("artifact.luks")),
+        "symlinked source file",
+    );
+}
+
+#[test]
+fn rejects_symlinked_intermediate_directory_in_source() {
+    // Models the caller renaming a copier-derived directory (`work/`)
+    // into a symlink pointing outside the root.
+    let (tmp, root) = setup();
+    let outside = tmp.path().join("outside-dir");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("cow.luks"), b"host-file").unwrap();
+    std::fs::remove_dir(root.join("work")).unwrap();
+    symlink(&outside, root.join("work")).unwrap();
+
+    assert_escape(
+        stage_file_contained(
+            &root,
+            &root.join("work").join("cow.luks"),
+            &root.join("staging").join("cow.luks"),
+        ),
+        "symlinked intermediate source directory",
+    );
+}
+
+#[test]
+fn rejects_symlinked_stage_dir_destination() {
+    // A symlinked staging *directory* must not let the copy land outside
+    // the root (arbitrary host write as root).
+    let (tmp, root) = setup();
+    let outside = tmp.path().join("outside-stage");
+    std::fs::create_dir_all(&outside).unwrap();
+    let src = root.join("work").join("artifact.luks");
+    std::fs::write(&src, b"sealed-bytes").unwrap();
+    std::fs::remove_dir(root.join("staging")).unwrap();
+    symlink(&outside, root.join("staging")).unwrap();
+
+    assert_escape(
+        stage_file_contained(&root, &src, &root.join("staging").join("artifact.luks")),
+        "symlinked destination staging dir",
+    );
+    assert!(
+        !outside.join("artifact.luks").exists(),
+        "no bytes may land outside the root"
+    );
+}
+
+#[test]
+fn fifo_at_destination_name_is_replaced_without_blocking() {
+    // A FIFO planted at the destination *name* (parent dir is legit) must
+    // not wedge root's write: we never open that name, we rename over it.
+    let (_tmp, root) = setup();
+    let src = root.join("work").join("artifact.luks");
+    std::fs::write(&src, b"sealed-bytes").unwrap();
+    let dst = root.join("staging").join("artifact.luks");
+    nix::unistd::mkfifo(&dst, Mode::from_bits_truncate(0o644)).unwrap();
+
+    stage_file_contained(&root, &src, &dst).unwrap();
+    let meta = std::fs::symlink_metadata(&dst).unwrap();
+    assert!(
+        meta.file_type().is_file(),
+        "FIFO must be replaced by a regular file"
+    );
+    assert_eq!(std::fs::read(&dst).unwrap(), b"sealed-bytes");
+}
+
+#[test]
+fn rejects_hard_linked_source() {
+    // A hard link the caller planted inside the root can alias an inode
+    // whose other name is outside; refuse any multiply-linked source.
+    let (tmp, root) = setup();
+    let outside = tmp.path().join("host-target");
+    std::fs::write(&outside, b"host-secret").unwrap();
+    let src = root.join("work").join("artifact.luks");
+    std::fs::hard_link(&outside, &src).unwrap();
+
+    assert_escape(
+        stage_file_contained(&root, &src, &root.join("staging").join("out.luks")),
+        "hard-linked source",
+    );
+}
+
+#[test]
+fn rejects_paths_not_beneath_the_root() {
+    let (tmp, root) = setup();
+    let src = root.join("work").join("artifact.luks");
+    std::fs::write(&src, b"sealed-bytes").unwrap();
+
+    assert_escape(
+        stage_file_contained(&root, &src, &tmp.path().join("outside.luks")),
+        "destination outside the root",
+    );
+    assert_escape(
+        stage_file_contained(&root, &tmp.path().join("outside.luks"), &src),
+        "source outside the root",
+    );
+    assert_escape(
+        stage_file_contained(&root, &root, &src),
+        "the root itself as source",
+    );
+    assert_escape(
+        stage_file_contained(&root, &root.join("work").join("..").join("secret"), &src),
+        "parent-dir traversal",
+    );
+}
+
+#[test]
+fn rejects_non_regular_source_without_blocking() {
+    let (_tmp, root) = setup();
+    let fifo = root.join("work").join("pipe.luks");
+    nix::unistd::mkfifo(&fifo, Mode::from_bits_truncate(0o644)).unwrap();
+
+    assert_escape(
+        stage_file_contained(&root, &fifo, &root.join("staging").join("out.luks")),
+        "FIFO source",
+    );
+}
+
+/// A disk file is never empty. An empty source is refused before anything
+/// replaces the destination, so the destination's bytes survive the refusal
+/// and its retry; a non-empty source is copied over them as before, and the
+/// general copy still copies an empty file.
+#[test]
+fn a_disk_file_copy_refuses_an_empty_source_and_keeps_the_destination() {
+    let (_tmp, root) = setup();
+    let src = root.join("staging").join("cow.luks");
+    let dst = root.join("work").join("cow.luks");
+    std::fs::write(&src, b"").unwrap();
+    std::fs::write(&dst, b"retained writes").unwrap();
+
+    for attempt in ["first attempt", "retry"] {
+        assert_escape(stage_disk_file_contained(&root, &src, &dst), attempt);
+        assert_eq!(
+            std::fs::read(&dst).unwrap(),
+            b"retained writes",
+            "{attempt}"
+        );
+    }
+
+    std::fs::write(&src, b"sealed replacement writes").unwrap();
+    stage_disk_file_contained(&root, &src, &dst).unwrap();
+    assert_eq!(std::fs::read(&dst).unwrap(), b"sealed replacement writes");
+
+    let empty = root.join("staging").join("empty");
+    std::fs::write(&empty, b"").unwrap();
+    let out = root.join("work").join("out");
+    stage_file_contained(&root, &empty, &out).unwrap();
+    assert_eq!(std::fs::read(&out).unwrap(), b"");
+}

@@ -5,7 +5,7 @@ mod incoming;
 pub use incoming::Incoming;
 
 use http::Uri;
-use pplx_space_common_core::env::{Environment, ProcessEnvironment};
+use pplx_space_env_vars::{Environment, ProcessEnvironment};
 use std::path::PathBuf;
 use tonic::transport::{Certificate, ClientTlsConfig, Endpoint, Identity, ServerTlsConfig};
 
@@ -69,7 +69,7 @@ pub enum TransportError {
 }
 
 fn insecure(env: &dyn Environment) -> bool {
-    pplx_space_common_core::env::env_flag(env.var(INSECURE_DEV_ENV).ok().as_deref(), false)
+    pplx_space_env_vars::env_flag(env.var(INSECURE_DEV_ENV).ok().as_deref(), false)
 }
 
 pub fn default_scheme() -> &'static str {
@@ -216,10 +216,7 @@ impl ClientTransport {
                         uri.host().map(|host| {
                             // URI authorities bracket IPv6 literals; rustls expects
                             // the IP address itself when checking an IP SAN.
-                            host.strip_prefix('[')
-                                .and_then(|host| host.strip_suffix(']'))
-                                .unwrap_or(host)
-                                .to_owned()
+                            host.strip_circumfix('[', ']').unwrap_or(host).to_owned()
                         })
                     })
                     .ok_or(TransportError::Missing(service.name_env()))?;
@@ -296,6 +293,23 @@ impl ConnectEndpoint {
     /// bound.
     pub fn connect_lazy(self) -> tonic::transport::Channel {
         crate::connect::lazy_tcp_channel(self.endpoint, self.tls_handshake_timeout)
+    }
+
+    /// [`Self::connect_lazy`] for a channel that answers the calls waiting
+    /// on a failed dial together. For `hold` after a dial fails, the channel
+    /// fails each dial it would make at once, without dialing, so every call
+    /// queued behind the failed one fails with it, as do calls made in that
+    /// time, rather than each after a dial bound of its own. The first call
+    /// once `hold` has passed dials again.
+    pub fn connect_lazy_holding_failed_dials(
+        self,
+        hold: std::time::Duration,
+    ) -> tonic::transport::Channel {
+        crate::connect::lazy_tcp_channel_holding_failed_dials(
+            self.endpoint,
+            self.tls_handshake_timeout,
+            hold,
+        )
     }
 
     /// [`crate::RotatingChannel::connect`] with this endpoint's handshake

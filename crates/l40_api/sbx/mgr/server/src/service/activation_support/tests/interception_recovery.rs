@@ -2,12 +2,11 @@ use super::*;
 use std::convert::Infallible;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use pplx_space_common_core::host::linux::gateway::LAUNCH_CAPABILITY_ENV;
-use pplx_space_common_core::types::{ExecutionGeneration, RouteGeneration};
 use pplx_space_credmgr::node_ca::NodeCa;
 use pplx_space_credmgr_client::proto::{
     IssueIntermediateCertificateRequest, IssueIntermediateCertificateResponse,
 };
+use pplx_space_host_layout::gateway::LAUNCH_CAPABILITY_ENV;
 use pplx_space_net_common::{
     EffectiveNetworkPolicyRef, EffectiveNetworkPolicyRefScope, NetworkPolicyV1, TlsInterception,
 };
@@ -22,7 +21,8 @@ use pplx_space_net_gateway::state::{
     GatewayNetworkState, NetworkCredentialSnapshot, PolicyLoader, PolicyNotReady,
     PulledNetworkPolicy, TrafficPolicy,
 };
-use pplx_space_spaced_common::proto::host_control::host_control_server::HostControlServer;
+use pplx_space_sandbox_model::{ExecutionGeneration, RouteGeneration};
+use pplx_space_spaced_protocol::proto::host_control::host_control_server::HostControlServer;
 
 use rcgen::{
     BasicConstraints, CertificateParams, CertificateSigningRequestParams, IsCa, KeyPair,
@@ -267,7 +267,7 @@ async fn exercise_recovery(restore: bool) {
                 async move {
                     // Stand in for the authenticated manager on this local control call.
                     let mut request = Request::new(message);
-                    request.extensions_mut().insert(pplx_space_common_svc::PeerIdentity::new(0, 0, Some(std::process::id().try_into().unwrap())));
+                    request.extensions_mut().insert(pplx_space_uds_peer_auth::PeerIdentity::new(0, 0, Some(std::process::id().try_into().unwrap())));
                     control.refresh_network_policy(request).await.map(Response::into_inner)
                         .map_err(super::super::super::network_runtime::NetworkPolicyRefreshAttemptError::Rpc)
                 }
@@ -422,7 +422,7 @@ fn assert_same_execution(
 ) {
     let db = service.db.lock().unwrap();
     let row = crate::db::get_sandbox(&db, id).unwrap().unwrap();
-    assert_eq!(row.state, SandboxState::Started);
+    assert_eq!(row.state, SandboxStatus::from(SandboxState::Started));
     assert_eq!(&row.space_api_route_identity, identity);
     assert_eq!(row.netgtw_pid, Some(gateway_pid));
     assert_eq!(row.pid, Some(4242));

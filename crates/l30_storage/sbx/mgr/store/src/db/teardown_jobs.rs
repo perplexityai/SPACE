@@ -7,10 +7,10 @@
 
 use super::{active_teardown_suspend_operation, db_private_outside_tests, immediate_transaction};
 use crate::db::{Connection, Result};
-use pplx_space_common_core::{
-    sql,
-    types::{ExecutionGeneration, JobId, LocalArtifactId},
-};
+use pplx_space_accounts::JobId;
+use pplx_space_sandbox_model::ExecutionGeneration;
+use pplx_space_snapshot_model::LocalArtifactId;
+use pplx_space_sql_locator::sql;
 use rusqlite::params;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -153,7 +153,8 @@ pub fn reconcile_terminal_teardown_suspend_jobs(conn: &Connection) -> Result<usi
              SELECT 1 FROM jobs j LEFT JOIN sandboxes s ON s.id = j.subject_id
               WHERE j.kind = ?1 AND j.status IN ('pending', 'running', 'cancelling')
                 AND j.status != 'cancelling'
-                AND (s.id IS NULL OR s.state IN ('quarantined', 'deleting'))
+                AND (s.id IS NULL OR s.state = 'quarantined'
+                     OR s.unowned_state = 'deleting')
          )"
         ),
         params![super::TEARDOWN_SUSPEND_JOB_KIND],
@@ -167,7 +168,8 @@ pub fn reconcile_terminal_teardown_suspend_jobs(conn: &Connection) -> Result<usi
         "SELECT j.job_id FROM jobs j LEFT JOIN sandboxes s ON s.id = j.subject_id
           WHERE j.kind = ?1 AND j.status IN ('pending', 'running', 'cancelling')
             AND j.status != 'cancelling'
-            AND (s.id IS NULL OR s.state IN ('quarantined', 'deleting'))
+            AND (s.id IS NULL OR s.state = 'quarantined'
+                 OR s.unowned_state = 'deleting')
           LIMIT 128"
     ))?;
     let jobs = statement

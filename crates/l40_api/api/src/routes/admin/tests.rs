@@ -61,8 +61,11 @@ fn admin_route_patterns_are_valid() {
                     .route("/runtime-environments/nodes", get(h))
                     .route("/runtime-environments/population", get(h))
                     .route("/runtime-environments/{environment_ref}/state", put(h))
+                    .route("/runtime-environments/{environment_ref}/memory", put(h))
+                    .route("/runtime-upgrade-campaigns", get(h).post(h))
+                    .route("/runtime-upgrade-campaigns/{spec}", get(h).post(h))
                     .route("/warm-pools", get(h).put(h))
-                    .route("/warm-pools/{pool_id}", axum::routing::delete(h))
+                    .route("/warm-pools/{spec}", axum::routing::delete(h).post(h))
                     .route("/warm-pool-policies", get(h).put(h))
                     .route("/warm-pool-policy-capabilities", get(h))
                     .route("/templates", get(h).post(h))
@@ -135,8 +138,11 @@ fn admin_route_patterns_are_valid() {
                 .route("/runtime-environments/nodes", get(h))
                 .route("/runtime-environments/population", get(h))
                 .route("/runtime-environments/{environment_ref}/state", put(h))
+                .route("/runtime-environments/{environment_ref}/memory", put(h))
+                .route("/runtime-upgrade-campaigns", get(h).post(h))
+                .route("/runtime-upgrade-campaigns/{spec}", get(h).post(h))
                 .route("/warm-pools", get(h).put(h))
-                .route("/warm-pools/{pool_id}", axum::routing::delete(h))
+                .route("/warm-pools/{spec}", axum::routing::delete(h).post(h))
                 .route("/warm-pool-policies", get(h).put(h))
                 .route("/warm-pool-policy-capabilities", get(h))
                 .route("/templates", get(h).post(h))
@@ -205,7 +211,9 @@ fn admin_route_patterns_are_valid() {
 #[tokio::test(flavor = "current_thread")]
 async fn admin_db_errors_separate_a_lock_wait_from_a_write_interleave()
 -> pplx_space_test_env::TestResult {
-    type Classifier = fn(sqlx::Error) -> (axum::http::StatusCode, axum::Json<serde_json::Value>);
+    type Classifier = fn(
+        pplx_space_postgres_pool::DbError,
+    ) -> (axum::http::StatusCode, axum::Json<serde_json::Value>);
 
     let Some(db) = pplx_space_db_test_fixtures::try_pg_test_db().await? else {
         return Ok(());
@@ -228,8 +236,9 @@ async fn admin_db_errors_separate_a_lock_wait_from_a_write_interleave()
     ];
 
     for (name, classify, unique_violation_status) in classifiers {
-        let (status, _) =
-            classify(pplx_space_db_test_fixtures::raise_sqlstate(&db.pool, "55P03").await);
+        let (status, _) = classify(pplx_space_postgres_pool::DbError::from(
+            pplx_space_db_test_fixtures::raise_sqlstate(&db.pool, "55P03").await,
+        ));
         assert_eq!(
             status,
             axum::http::StatusCode::SERVICE_UNAVAILABLE,
@@ -237,8 +246,9 @@ async fn admin_db_errors_separate_a_lock_wait_from_a_write_interleave()
         );
 
         for sqlstate in ["40001", "40P01"] {
-            let (status, _) =
-                classify(pplx_space_db_test_fixtures::raise_sqlstate(&db.pool, sqlstate).await);
+            let (status, _) = classify(pplx_space_postgres_pool::DbError::from(
+                pplx_space_db_test_fixtures::raise_sqlstate(&db.pool, sqlstate).await,
+            ));
             assert_eq!(
                 status,
                 axum::http::StatusCode::CONFLICT,
@@ -246,8 +256,9 @@ async fn admin_db_errors_separate_a_lock_wait_from_a_write_interleave()
             );
         }
 
-        let (status, _) =
-            classify(pplx_space_db_test_fixtures::raise_sqlstate(&db.pool, "23505").await);
+        let (status, _) = classify(pplx_space_postgres_pool::DbError::from(
+            pplx_space_db_test_fixtures::raise_sqlstate(&db.pool, "23505").await,
+        ));
         assert_eq!(
             status, unique_violation_status,
             "{name}: a unique violation is a real conflict, not contention"
@@ -301,7 +312,8 @@ async fn a_read_only_statement_is_never_blamed_for_a_write_interleave()
     };
     let scopes = [ContentionScope::ReadOnly, ContentionScope::Writing];
 
-    let lock_wait = raise_sqlstate(&db.pool, "55P03").await;
+    let lock_wait =
+        pplx_space_postgres_pool::DbError::from(raise_sqlstate(&db.pool, "55P03").await);
     for scope in scopes {
         assert_eq!(
             contention_disposition(scope, &lock_wait).map(|(status, _)| status),
@@ -311,7 +323,7 @@ async fn a_read_only_statement_is_never_blamed_for_a_write_interleave()
     }
 
     for sqlstate in ["40001", "40P01"] {
-        let err = raise_sqlstate(&db.pool, sqlstate).await;
+        let err = pplx_space_postgres_pool::DbError::from(raise_sqlstate(&db.pool, sqlstate).await);
         assert_eq!(
             contention_disposition(ContentionScope::Writing, &err).map(|(status, _)| status),
             Some(StatusCode::CONFLICT),
@@ -327,7 +339,8 @@ async fn a_read_only_statement_is_never_blamed_for_a_write_interleave()
         );
     }
 
-    let violation = raise_sqlstate(&db.pool, "23505").await;
+    let violation =
+        pplx_space_postgres_pool::DbError::from(raise_sqlstate(&db.pool, "23505").await);
     for scope in scopes {
         assert!(
             contention_disposition(scope, &violation).is_none(),
@@ -336,13 +349,14 @@ async fn a_read_only_statement_is_never_blamed_for_a_write_interleave()
     }
 
     // The same table through the store enum, which wraps the database error one
-    // layer down. A classifier that only saw a bare `sqlx::Error` would leave
+    // layer down. A classifier that only saw a bare `DbError` would leave
     // every store-backed admin arm on a 500.
     for sqlstate in ["55P03", "40001", "40P01", "23505"] {
-        let bare = raise_sqlstate(&db.pool, sqlstate).await;
+        let bare =
+            pplx_space_postgres_pool::DbError::from(raise_sqlstate(&db.pool, sqlstate).await);
         let expected = contention_disposition(ContentionScope::Writing, &bare);
         let wrapped = crate::public_operations::PublicOperationStoreError::Sql(
-            raise_sqlstate(&db.pool, sqlstate).await,
+            raise_sqlstate(&db.pool, sqlstate).await.into(),
         );
         assert_eq!(
             support::store_contention_disposition(ContentionScope::Writing, &wrapped),
@@ -404,7 +418,8 @@ async fn the_admin_auth_middleware_answers_a_lock_wait_as_retryable()
         return Ok(());
     };
 
-    let lock_wait = raise_sqlstate(&db.pool, "55P03").await;
+    let lock_wait =
+        pplx_space_postgres_pool::DbError::from(raise_sqlstate(&db.pool, "55P03").await);
     let response = super::read_contention_response(&lock_wait)
         .expect("a lock timeout on the admin gate is contention");
     assert_eq!(
@@ -419,7 +434,7 @@ async fn the_admin_auth_middleware_answers_a_lock_wait_as_retryable()
         "the gate's 503 tells the caller when to come back"
     );
 
-    let deadlock = raise_sqlstate(&db.pool, "40P01").await;
+    let deadlock = pplx_space_postgres_pool::DbError::from(raise_sqlstate(&db.pool, "40P01").await);
     assert_eq!(
         super::read_contention_response(&deadlock).map(|response| response.status()),
         Some(StatusCode::SERVICE_UNAVAILABLE),
@@ -427,10 +442,38 @@ async fn the_admin_auth_middleware_answers_a_lock_wait_as_retryable()
     );
 
     // Outside the contention set, so the gate still answers a real 500.
-    let violation = raise_sqlstate(&db.pool, "23505").await;
+    let violation =
+        pplx_space_postgres_pool::DbError::from(raise_sqlstate(&db.pool, "23505").await);
     assert!(
         super::read_contention_response(&violation).is_none(),
         "a unique violation in the gate is a real failure"
+    );
+
+    // The gate classifies the `AuthLookupFailure` `session_user` returns as
+    // it comes, so a lock wait it wraps is still the retryable 503, and a missing
+    // organization, which no retry creates, is a real failure.
+    let wrapped_lock_wait = crate::routes::AuthLookupFailure(crate::auth::AuthLookupError::Db(
+        pplx_space_postgres_pool::DbError::from(raise_sqlstate(&db.pool, "55P03").await),
+    ));
+    let response = super::read_contention_response(&wrapped_lock_wait)
+        .expect("a lock timeout in the session lookup is contention");
+    assert_eq!(
+        response.status(),
+        StatusCode::SERVICE_UNAVAILABLE,
+        "a lock wait in the session lookup is retryable, not internal"
+    );
+    assert!(
+        response
+            .headers()
+            .contains_key(axum::http::header::RETRY_AFTER),
+        "the session lookup's 503 tells the caller when to come back"
+    );
+    assert!(
+        super::read_contention_response(&crate::routes::AuthLookupFailure(
+            crate::auth::AuthLookupError::MissingOrganization
+        ))
+        .is_none(),
+        "a user without an organization is a real failure"
     );
 
     // Closed for the reason on the disposition table above: each
@@ -460,21 +503,43 @@ async fn the_admin_auth_middleware_answers_a_lock_wait_as_retryable()
 ///   `templates` do — so a client that stamps it on everything was told a
 ///   committed org create was safe to replay.
 ///
-/// What survives: any 4xx or a 503 keeps the retry; a 2xx or a 500/502/504
-/// withholds it. See `audit_failure_response` for the cost that leaves on the
-/// idempotency-keyed surfaces.
+/// What survives: without `HandlerCommitted`, any 4xx or a 503 keeps the
+/// retry; a 2xx or a 500/502/504 withholds it. See `audit_failure_response`
+/// for the cost that leaves on the idempotency-keyed surfaces. A node RPC
+/// whose outcome is unknown answers 500 so no retry is advertised:
+/// `node_rpc_error` maps a template pull or delete that timed out, was
+/// cancelled, lost the node mid-call or was reset by an HTTP/2
+/// `ENHANCE_YOUR_CALM` to 500, because the node may have applied it.
+///
+/// Unless the handler committed: a response carrying `HandlerCommitted`
+/// withholds the retry whatever its status. `nodes.rs` `apply_drain_action`
+/// returns it on every answer after its transaction commits, among them the
+/// 503 for a substrate cordon or uncordon that failed after the database
+/// transition and the 503 for a lock timeout (`55P03`) on the re-read after
+/// the commit, which `:terminate` reaches too. Without the marker both kept
+/// the retry as any 503 does, and a repeat isn't always safe: it acts on the
+/// node as it is then, which another operator may have changed since. A v1
+/// `:undrain` whose uncordon failed, repeated after a new `:drain` started,
+/// accepts the draining node, clears its phase and cancels that drain.
 ///
 /// Asserts `audit_failure_response` itself, not the middleware arm that calls
 /// it — reverting that one line to `PublicApiError::internal()` leaves this
 /// green, as it does for the other wrapper-level tests in this change.
 #[tokio::test(flavor = "current_thread")]
-async fn the_audit_persist_failure_keeps_the_retry_only_when_the_status_says_so()
+async fn the_audit_persist_failure_keeps_the_retry_only_when_the_handler_says_so()
 -> pplx_space_test_env::TestResult {
     use axum::body::to_bytes;
     use axum::http::StatusCode;
+    use axum::response::IntoResponse;
 
-    async fn retryable(handler_status: StatusCode) -> bool {
-        let response = super::audit_failure_response(handler_status);
+    async fn retryable(handler_status: StatusCode, committed: bool) -> bool {
+        let mut handler = handler_status.into_response();
+        if committed {
+            handler
+                .extensions_mut()
+                .insert(super::audit::HandlerCommitted);
+        }
+        let response = super::audit_failure_response(&handler);
         assert_eq!(
             response.status(),
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -497,7 +562,7 @@ async fn the_audit_persist_failure_keeps_the_retry_only_when_the_status_says_so(
         StatusCode::SERVICE_UNAVAILABLE,
     ] {
         assert!(
-            retryable(handler_status).await,
+            retryable(handler_status, false).await,
             "{handler_status}: the handler already told the caller to come back"
         );
     }
@@ -511,8 +576,21 @@ async fn the_audit_persist_failure_keeps_the_retry_only_when_the_status_says_so(
         StatusCode::GATEWAY_TIMEOUT,
     ] {
         assert!(
-            !retryable(handler_status).await,
+            !retryable(handler_status, false).await,
             "{handler_status}: it committed, or whether it committed is not knowable"
+        );
+    }
+
+    for handler_status in [
+        StatusCode::OK,
+        StatusCode::NOT_FOUND,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        StatusCode::SERVICE_UNAVAILABLE,
+    ] {
+        assert!(
+            !retryable(handler_status, true).await,
+            "{handler_status}: the handler said its write committed, so a repeat \
+             can act on state another operator has changed since"
         );
     }
 

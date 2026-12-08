@@ -1,10 +1,12 @@
 use std::collections::VecDeque;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use futures_util::stream::iter;
 use pplx_space_build_mgr_client::proto::{
     BuildOptions, ClientContext, Recipe as ProtoRecipe, UploadBlobChunk, UploadBlobPhase, recipe,
 };
+use rusqlite::params;
 use tonic::Code;
 
 use super::*;
@@ -45,9 +47,8 @@ impl BuildManagerDaemonService {
         max_concurrent_builds: usize,
         backend: Arc<dyn BuildBackend>,
     ) -> Result<Self, NewServiceError> {
-        let conn = open_in_memory_db().map_err(NewServiceError::OpenDb)?;
         Ok(Self::from_backend(
-            Arc::new(Mutex::new(conn)),
+            SharedConnection::new(open_in_memory_db()),
             max_concurrent_builds,
             backend,
             blob::BlobStore::local(),
@@ -59,10 +60,10 @@ impl BuildManagerDaemonService {
         max_concurrent_builds: usize,
         backend: Arc<dyn BuildBackend>,
     ) -> Result<Self, NewServiceError> {
-        let mut conn = open_db(db_path).map_err(NewServiceError::OpenDb)?;
-        initialize_schema(&mut conn);
+        let conn = database::open(Path::new(db_path)).map_err(NewServiceError::OpenDb)?;
+        initialize_schema(conn.raw());
         Ok(Self::from_backend(
-            Arc::new(Mutex::new(conn)),
+            SharedConnection::new(conn),
             max_concurrent_builds,
             backend,
             blob::BlobStore::local(),
@@ -70,13 +71,13 @@ impl BuildManagerDaemonService {
     }
 }
 
-fn open_in_memory_db() -> rusqlite::Result<Connection> {
-    let mut conn = Connection::open_in_memory()?;
-    initialize_schema(&mut conn);
-    Ok(conn)
+fn open_in_memory_db() -> database::Connection {
+    let conn = database::Connection::open_in_memory();
+    initialize_schema(conn.raw());
+    conn
 }
 
-pub(super) fn initialize_schema(conn: &mut Connection) {
+pub(super) fn initialize_schema(conn: &rusqlite::Connection) {
     if conn
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name = 'jobs')",
@@ -102,11 +103,12 @@ pub(super) fn initialize_schema(conn: &mut Connection) {
 struct MockBuildBackend {
     build_results: Mutex<VecDeque<Result<BuildOutcome, BuildError>>>,
     build_calls: Mutex<Vec<String>>,
-    environment_calls: Mutex<Vec<Option<pplx_space_common_core::types::EnvironmentReference>>>,
+    environment_calls: Mutex<Vec<Option<pplx_space_execution_spec::EnvironmentReference>>>,
     cluster_template_results: Mutex<VecDeque<Result<(), PublishError>>>,
     cluster_template_calls: Mutex<Vec<(String, TemplatePublication)>>,
     publish_results: Mutex<VecDeque<Result<(), PublishError>>>,
     publish_calls: Mutex<Vec<PublishCall>>,
+    publish_environments: Mutex<Vec<Option<pplx_space_execution_spec::EnvironmentReference>>>,
     prune_calls: Mutex<Vec<(String, String)>>,
 }
 
@@ -188,9 +190,9 @@ impl BuildBackend for MockBuildBackend {
         _recipe_label: &str,
         _recipe: pplx_space_build_mgr::PreparedRecipe,
         template_id: &str,
-        _job_id: &pplx_space_common_jobs::JobId,
+        _job_id: &JobId,
         template_org: Option<TemplateOrg>,
-        environment: Option<pplx_space_common_core::types::EnvironmentReference>,
+        environment: Option<pplx_space_execution_spec::EnvironmentReference>,
     ) -> Result<BuildOutcome, BuildError> {
         assert!(
             self.cluster_template_calls
@@ -208,16 +210,23 @@ impl BuildBackend for MockBuildBackend {
             .lock()
             .unwrap()
             .pop_front()
-            .unwrap_or_else(|| Ok(BuildOutcome { content_hash: None }))
+            .unwrap_or_else(|| {
+                Ok(BuildOutcome {
+                    content_hash: None,
+                    environment: None,
+                })
+            })
     }
 
     async fn publish(
         &self,
         template_id: &str,
         content_hash: &str,
+        environment: Option<pplx_space_execution_spec::EnvironmentReference>,
         publish_tags: &[String],
         publication: TemplatePublication,
     ) -> Result<(), PublishError> {
+        self.publish_environments.lock().unwrap().push(environment);
         self.publish_calls.lock().unwrap().push((
             template_id.to_string(),
             content_hash.to_string(),
@@ -249,9 +258,9 @@ impl BuildBackend for BlockingBuildBackend {
         _recipe_label: &str,
         _recipe: pplx_space_build_mgr::PreparedRecipe,
         _template_id: &str,
-        _job_id: &pplx_space_common_jobs::JobId,
+        _job_id: &JobId,
         _template_org: Option<TemplateOrg>,
-        _environment: Option<pplx_space_common_core::types::EnvironmentReference>,
+        _environment: Option<pplx_space_execution_spec::EnvironmentReference>,
     ) -> Result<BuildOutcome, BuildError> {
         self.started.fetch_add(1, Ordering::SeqCst);
         while !self.released.load(Ordering::SeqCst) {
@@ -262,6 +271,7 @@ impl BuildBackend for BlockingBuildBackend {
                 "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
                     .to_string(),
             ),
+            environment: None,
         })
     }
 
@@ -269,6 +279,7 @@ impl BuildBackend for BlockingBuildBackend {
         &self,
         _template_id: &str,
         _content_hash: &str,
+        _environment: Option<pplx_space_execution_spec::EnvironmentReference>,
         _publish_tags: &[String],
         _publication: TemplatePublication,
     ) -> Result<(), PublishError> {
@@ -304,7 +315,7 @@ async fn stalled_empty_data_marker_does_not_start_blob_upload() -> TestResult {
     let tempdir = tempfile::tempdir()?;
     let blob_dir = tempdir.path().join("blobs");
     let service = BuildManagerDaemonService::from_backend(
-        Arc::new(Mutex::new(open_in_memory_db()?)),
+        SharedConnection::new(open_in_memory_db()),
         1,
         Arc::new(MockBuildBackend::default()),
         blob::BlobStore::local_in(blob_dir.clone()),
@@ -341,7 +352,7 @@ async fn interrupted_explicit_blob_upload_is_not_published() -> TestResult {
     let tempdir = tempfile::tempdir()?;
     let blob_dir = tempdir.path().join("blobs");
     let service = BuildManagerDaemonService::from_backend(
-        Arc::new(Mutex::new(open_in_memory_db()?)),
+        SharedConnection::new(open_in_memory_db()),
         1,
         Arc::new(MockBuildBackend::default()),
         blob::BlobStore::local_in(blob_dir.clone()),
@@ -363,7 +374,7 @@ async fn committed_blob_upload_is_published() -> TestResult {
     let tempdir = tempfile::tempdir()?;
     let blob_dir = tempdir.path().join("blobs");
     let service = BuildManagerDaemonService::from_backend(
-        Arc::new(Mutex::new(open_in_memory_db()?)),
+        SharedConnection::new(open_in_memory_db()),
         1,
         Arc::new(MockBuildBackend::default()),
         blob::BlobStore::local_in(blob_dir.clone()),
@@ -393,7 +404,7 @@ async fn unspecified_blob_upload_phase_is_rejected() -> TestResult {
     let tempdir = tempfile::tempdir()?;
     let blob_dir = tempdir.path().join("blobs");
     let service = BuildManagerDaemonService::from_backend(
-        Arc::new(Mutex::new(open_in_memory_db()?)),
+        SharedConnection::new(open_in_memory_db()),
         1,
         Arc::new(MockBuildBackend::default()),
         blob::BlobStore::local_in(blob_dir.clone()),
@@ -445,9 +456,9 @@ fn test_recipe() -> ProtoRecipe {
 
 fn authorized_request<T>(body: T) -> Request<T> {
     let mut request = Request::new(body);
-    request.extensions_mut().insert(
-        pplx_space_common_svc::auth::build::BuildAuthenticatedCaller::trusted_by_configuration(),
-    );
+    request
+        .extensions_mut()
+        .insert(pplx_space_rpc_auth::build::BuildAuthenticatedCaller::trusted_by_configuration());
     request
 }
 
@@ -488,12 +499,41 @@ fn build_job_payload(template_id: &str) -> BuildJobPayload {
     }
 }
 
+/// The executor of a worker with no concurrency, which starts no job.
+#[derive(Clone)]
+struct StartsNoJob;
+
+#[async_trait]
+impl JobExecutor for StartsNoJob {
+    async fn execute(&self, _job: &Job, _cancellation: CancellationToken) -> Result<i64, JobError> {
+        unreachable!("a worker with no concurrency starts no job")
+    }
+}
+
+/// Submit a build of `template_id` that stays pending, as a build queued
+/// behind a full build-manager does: the worker it goes through has no
+/// concurrency, so the job waits for a slot that never frees.
+pub(crate) fn submit_queued_build(db: &SharedConnection, template_id: &str) -> JobId {
+    db.background_worker(
+        StartsNoJob,
+        WorkerConfig::new(0, BUILD_JOB_TIMEOUT, BUILD_JOB_MAX_ATTEMPTS),
+    )
+    .submit_json(
+        BUILD_JOB_KIND,
+        &build_job_payload(template_id),
+        Some(template_id),
+        None,
+    )
+    .expect("submit a queued build")
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn prune_runs_after_success_when_no_sibling_active() -> TestResult {
     let backend = MockBuildBackend::with_build_result(Ok(BuildOutcome {
         content_hash: Some(
             "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
         ),
+        environment: None,
     }));
     backend.push_publish_result(Ok(()));
     let service = BuildManagerDaemonService::with_backend(1, backend.clone())?;
@@ -528,20 +568,14 @@ async fn prune_skipped_while_sibling_same_template_job_active() -> TestResult {
         content_hash: Some(
             "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
         ),
+        environment: None,
     }));
     backend.push_publish_result(Ok(()));
     let service = BuildManagerDaemonService::with_backend(2, backend.clone())?;
     // A queued sibling build for the same template: it may later register
     // and publish an artifact the prune would delete, so prune must wait
     // for a build that finishes with no siblings in flight.
-    {
-        let conn = service.db.lock().expect("test db lock");
-        conn.execute(
-            "INSERT INTO jobs (job_id, kind, payload, subject_id, status)
-             VALUES ('sibling-job', ?1, '{}', 'seed', 'pending')",
-            params![jobs::BUILD_JOB_KIND],
-        )?;
-    }
+    submit_queued_build(&service.db, "seed");
 
     let response = service
         .start_build(authorized_request(start_build_request(
@@ -570,6 +604,7 @@ async fn build_defaults_to_publish_enabled() -> TestResult {
         content_hash: Some(
             "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
         ),
+        environment: None,
     }));
     backend.push_publish_result(Ok(()));
     let service = BuildManagerDaemonService::with_backend(1, backend.clone())?;
@@ -615,6 +650,7 @@ async fn build_publish_carries_publication_authority() -> TestResult {
         let hash = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
         let backend = MockBuildBackend::with_build_result(Ok(BuildOutcome {
             content_hash: Some(hash.to_string()),
+            environment: None,
         }));
         let service = BuildManagerDaemonService::with_backend(1, backend.clone())?;
         let mut request = start_build_request(
@@ -648,12 +684,46 @@ async fn build_publish_carries_publication_authority() -> TestResult {
     Ok(())
 }
 
+/// Publishing reads the registered build from the cache partition of the
+/// environment template-manager reported for it, so the executor hands that
+/// environment to `publish` unchanged.
+#[tokio::test(flavor = "current_thread")]
+async fn publish_receives_the_registered_build_s_environment() -> TestResult {
+    let environment = pplx_space_execution_spec::EnvironmentReference::new(
+        pplx_space_content_digest::Digest::sha256([2; 32]),
+    );
+    let backend = MockBuildBackend::with_build_result(Ok(BuildOutcome {
+        content_hash: Some(
+            "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string(),
+        ),
+        environment: Some(environment),
+    }));
+    let service = BuildManagerDaemonService::with_backend(1, backend.clone())?;
+    let request = start_build_request(
+        Some(test_recipe()),
+        "bound-output",
+        vec!["latest".to_string()],
+    );
+    let response = service
+        .start_build(authorized_request(request))
+        .await?
+        .into_inner();
+    let status = wait_for_terminal_status(&service, &response.job_id).await?;
+    assert_eq!(BuildState::try_from(status.state)?, BuildState::Succeeded);
+    assert_eq!(
+        backend.publish_environments.lock().unwrap().as_slice(),
+        &[Some(environment)]
+    );
+    Ok(())
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn template_registration_failure_stops_before_local_build() -> TestResult {
     let backend = MockBuildBackend::with_build_result(Ok(BuildOutcome {
         content_hash: Some(
             "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string(),
         ),
+        environment: None,
     }));
     backend.push_cluster_template_result(Err(PublishError::RegisterTemplate(
         Status::permission_denied("template belongs to a different organization"),
@@ -712,6 +782,7 @@ async fn build_materializes_blob_inputs_before_calling_backend() -> TestResult {
         content_hash: Some(
             "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
         ),
+        environment: None,
     }));
     let service = BuildManagerDaemonService::with_backend(1, backend)?;
     let mut recipe = test_recipe();
@@ -774,6 +845,7 @@ async fn publish_failure_is_distinct_terminal_state_and_keeps_hash() -> TestResu
         content_hash: Some(
             "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc".to_string(),
         ),
+        environment: None,
     }));
     backend.push_publish_result(Err(PublishError::RegisterTemplateRelease(
         tonic::Status::new(Code::AlreadyExists, "tag 'latest' already exists"),
@@ -886,6 +958,7 @@ async fn terminal_job_status_survives_service_recreation() -> TestResult {
         content_hash: Some(
             "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee".to_string(),
         ),
+        environment: None,
     }));
     let service =
         BuildManagerDaemonService::with_backend_and_db_path(&db_path, 1, backend.clone())?;
@@ -929,34 +1002,34 @@ async fn terminal_job_status_survives_service_recreation() -> TestResult {
 
 #[tokio::test(flavor = "current_thread")]
 async fn expired_running_job_lease_is_marked_failed() -> TestResult {
-    let backend = MockBuildBackend::with_build_result(Ok(BuildOutcome {
-        content_hash: Some(
-            "sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff".to_string(),
-        ),
-    }));
-    let service = BuildManagerDaemonService::with_backend(1, backend)?;
-    let job_id = pplx_space_common_jobs::JobId::new();
-    let payload = serde_json::to_string(&build_job_payload("seed"))?;
+    let backend = Arc::new(BlockingBuildBackend::default());
+    let service = BuildManagerDaemonService::with_backend(1, backend.clone())?;
+    let response = service
+        .start_build(authorized_request(start_build_request(
+            Some(test_recipe()),
+            "seed",
+            vec![],
+        )))
+        .await?
+        .into_inner();
+    backend.wait_started().await;
+    // The running build's lease runs out (backdated here).
     {
         let conn = service.db.lock().unwrap();
-        conn.execute(
-            "INSERT INTO jobs (
-                job_id, kind, status, payload, subject_id, dedup_key,
-                max_attempts, lease_owner, lease_expires_at
-             )
-             VALUES (?1, ?2, 'running', ?3, ?4, ?4, 1, 'dead-worker',
-                     datetime('now', '-1 second'))",
-            params![job_id, jobs::BUILD_JOB_KIND, payload, "seed"],
+        conn.raw().execute(
+            "UPDATE jobs SET lease_expires_at = datetime('now', '-1 second') WHERE job_id = ?1",
+            params![response.job_id],
         )?;
     }
 
     assert_eq!(service.mark_expired_build_leases_failed(), 1);
     let status = service
         .get_build_status(Request::new(GetBuildStatusRequest {
-            job_id: job_id.to_string(),
+            job_id: response.job_id.clone(),
         }))
         .await?
         .into_inner();
+    backend.release();
 
     assert_eq!(
         BuildState::try_from(status.state).expect("known build state"),
@@ -1178,24 +1251,27 @@ async fn stale_lease_owner_cannot_write_build_result() -> TestResult {
         .await?
         .into_inner();
     backend.wait_started().await;
+    // The worker loses its lease the way build-manager can: the lease runs
+    // out (backdated here) and the reaper fails the job under it.
     {
         let conn = service.db.lock().unwrap();
-        conn.execute(
-            "UPDATE jobs SET lease_owner = 'other-worker' WHERE job_id = ?1",
+        conn.raw().execute(
+            "UPDATE jobs SET lease_expires_at = datetime('now', '-1 second') WHERE job_id = ?1",
             params![response.job_id],
         )?;
+    }
+    let reaped = service.mark_expired_build_leases_failed();
+    if reaped != 1 {
+        return Err(format!("the reaper failed {reaped} builds, expected the running one").into());
     }
 
     backend.release();
     tokio::time::sleep(Duration::from_millis(100)).await;
     {
         let conn = service.db.lock().unwrap();
-        let result_count: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM build_job_results WHERE job_id = ?1",
-            params![response.job_id],
-            |row| row.get(0),
-        )?;
-        assert_eq!(result_count, 0);
+        let result =
+            pplx_space_build_mgr_store::get_build_result(&conn, &response.job_id.parse()?)?;
+        assert!(result.is_none());
     }
     Ok(())
 }
@@ -1306,6 +1382,7 @@ async fn unauthenticated_owner_claim_does_not_enqueue_a_build() -> TestResult {
         content_hash: Some(
             "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
         ),
+        environment: None,
     }));
     let service = BuildManagerDaemonService::with_backend(1, backend.clone())?;
 
@@ -1366,7 +1443,10 @@ async fn environment_preflight_precedes_blob_and_publication_effects() -> TestRe
         return Ok(());
     }
     for with_blob in [true, false] {
-        let backend = MockBuildBackend::with_build_result(Ok(BuildOutcome { content_hash: None }));
+        let backend = MockBuildBackend::with_build_result(Ok(BuildOutcome {
+            content_hash: None,
+            environment: None,
+        }));
         let service = BuildManagerDaemonService::with_backend(1, backend.clone())?;
         let mut recipe = test_recipe();
         recipe.steps.push(recipe::Step {
@@ -1415,7 +1495,10 @@ async fn selected_build_survives_queue_and_old_wire_readers_reject_before_enqueu
     }
     let reference =
         "sha256:959f1181ac69f0dde7125fbc81be6fcd75b64e9e06e7a393f067b96eb6fb2ac4".parse()?;
-    let backend = MockBuildBackend::with_build_result(Ok(BuildOutcome { content_hash: None }));
+    let backend = MockBuildBackend::with_build_result(Ok(BuildOutcome {
+        content_hash: None,
+        environment: None,
+    }));
     let service = BuildManagerDaemonService::with_backend(1, backend.clone())?;
     let mut request = start_build_request(Some(test_recipe()), "benchmark-c", vec![]);
     pplx_space_build_mgr_client::environment::bind(&mut request, reference);

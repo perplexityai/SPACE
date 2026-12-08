@@ -4,7 +4,7 @@
 
 use crate::db::db_private_outside_tests;
 use crate::db::{Connection, Error};
-use pplx_space_common_core::inventory::{
+use pplx_space_rpc_contracts::inventory::{
     InventoryBudget, InventoryLimitExceeded, MAX_ITEMS, MAX_RAW_BYTES,
 };
 use rusqlite::{Row, types::ValueRef};
@@ -35,15 +35,19 @@ impl InventoryReadError {
     }
 }
 
+/// The bytes one column value costs an inventory budget, whatever its type.
+pub(in crate::db) fn value_raw_bytes(value: ValueRef<'_>) -> usize {
+    match value {
+        ValueRef::Text(value) | ValueRef::Blob(value) => value.len(),
+        ValueRef::Null => 0,
+        ValueRef::Integer(_) | ValueRef::Real(_) => 8,
+    }
+}
+
 fn row_raw_bytes(row: &Row<'_>) -> rusqlite::Result<usize> {
     let mut bytes = 0usize;
     for index in 0..row.as_ref().column_count() {
-        let size = match row.get_ref(index)? {
-            ValueRef::Text(value) | ValueRef::Blob(value) => value.len(),
-            ValueRef::Null => 0,
-            ValueRef::Integer(_) | ValueRef::Real(_) => 8,
-        };
-        bytes = bytes.saturating_add(size);
+        bytes = bytes.saturating_add(value_raw_bytes(row.get_ref(index)?));
     }
     Ok(bytes)
 }
@@ -88,14 +92,14 @@ impl UnaryListUsage {
                     max_raw_bytes = MAX_RAW_BYTES,
                     "unary sandbox list exceeds its inventory budget; serving the complete list"
                 );
-                pplx_space_metrics::sandbox::worker::unary_list_budget_exceeded(rpc, limit);
+                crate::metrics::unary_list_budget_exceeded(rpc, limit);
             }
         }
     }
 }
 
-const LIST_COLUMNS: &str =
-    "id, state, template, template_hash, user, runtime, created_at, pool_template";
+const LIST_COLUMNS: &str = "id, state, cleanup_state, template, template_hash, user, runtime, created_at, pool_template, \
+     cleanup_completion";
 
 db_private_outside_tests! {
     fn list(
@@ -123,7 +127,11 @@ pub enum ListPageRow {
     Decoded(super::SandboxListRow),
     Undecodable {
         id: String,
-        state: Option<String>,
+        /// The stored lifecycle label, when it reads as text.
+        lifecycle: Option<String>,
+        /// The label of the cleanup that owns the row; `Ok(None)` when none
+        /// does, `Err` when it doesn't read as text.
+        cleanup_state: std::result::Result<Option<String>, ()>,
         error: Error,
     },
 }
@@ -228,7 +236,8 @@ db_private_outside_tests! {
                 Ok(row) => ListPageRow::Decoded(row),
                 Err(error) => ListPageRow::Undecodable {
                     id: row.get("id")?,
-                    state: row.get::<_, String>("state").ok(),
+                    lifecycle: row.get::<_, String>("state").ok(),
+                    cleanup_state: row.get::<_, Option<String>>("cleanup_state").map_err(|_| ()),
                     error: error.into(),
                 },
             });
@@ -272,7 +281,7 @@ db_private_outside_tests! {
         while let Some(row) = rows.next()? {
             check_row(row, &mut budget)?;
             let id: String = row.get(0)?;
-            if pplx_space_common_core::ids::sandbox_id_matches(&id, selector) {
+            if pplx_space_sandbox_model::ids::sandbox_id_matches(&id, selector) {
                 if matched.is_some() {
                     return Err(InventoryReadError::Ambiguous);
                 }

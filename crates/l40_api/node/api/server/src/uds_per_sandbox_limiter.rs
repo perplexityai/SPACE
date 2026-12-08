@@ -4,8 +4,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
-use pplx_space_common_core::types::SandboxId;
 use pplx_space_common_grpc::uds_per_sandbox_limit_exceeded_status;
+use pplx_space_sandbox_model::SandboxId;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
 use tokio::time::timeout;
 use tonic::{Code, Status};
@@ -77,8 +77,8 @@ impl SandboxSlots {
 pub enum SandboxBudget {
     /// Streams and every unary call not on the reserved budget.
     Shared,
-    /// Calls that stop or inspect a sandbox's processes, routed through
-    /// `fwd_sbx_reserved!` in `worker.rs`.
+    /// Calls that stop or inspect a sandbox's processes, so that streams and
+    /// other calls cannot use up the permits they need.
     Reserved,
 }
 
@@ -573,27 +573,25 @@ impl LimiterMetricScope {
 
     fn record_in_flight(self, value: usize) {
         match self {
-            Self::Control => pplx_space_metrics::node_api::uds_per_sandbox_in_flight(value),
+            Self::Control => crate::metrics::node_api::uds_per_sandbox_in_flight(value),
             Self::ServicePortIngress => {
-                pplx_space_metrics::node_api::service_port_ingress_in_flight(value);
+                crate::metrics::node_api::service_port_ingress_in_flight(value);
             }
         }
     }
 
     fn record_rejected(self, scope: SlotScope) {
         match self {
-            Self::Control => pplx_space_metrics::node_api::uds_per_sandbox_rejected(scope.as_str()),
-            Self::ServicePortIngress => {
-                pplx_space_metrics::node_api::service_port_ingress_rejected()
-            }
+            Self::Control => crate::metrics::node_api::uds_per_sandbox_rejected(scope.as_str()),
+            Self::ServicePortIngress => crate::metrics::node_api::service_port_ingress_rejected(),
         }
     }
 
     fn record_handler_ms(self, value_ms: f64) {
         match self {
-            Self::Control => pplx_space_metrics::node_api::uds_per_sandbox_handler_ms(value_ms),
+            Self::Control => crate::metrics::node_api::uds_per_sandbox_handler_ms(value_ms),
             Self::ServicePortIngress => {
-                pplx_space_metrics::node_api::service_port_ingress_handler_ms(value_ms);
+                crate::metrics::node_api::service_port_ingress_handler_ms(value_ms);
             }
         }
     }

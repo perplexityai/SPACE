@@ -3,7 +3,12 @@ pub mod boot;
 pub mod cgroup;
 pub mod cgroup_paths;
 pub mod control;
-pub mod fc_api;
+/// Firecracker's API client, with the host's translations between SPACE's
+/// balloon and rate-limiter settings and Firecracker's objects.
+pub mod fc_api {
+    pub use crate::boot::firecracker::{balloon_json, balloon_mode, rate_limiter_json};
+    pub use pplx_space_firecracker_api::*;
+}
 #[cfg(feature = "host-runtime")]
 pub mod gateway_launch;
 #[cfg(feature = "host-runtime")]
@@ -14,12 +19,13 @@ pub mod artifact_store;
 #[cfg(all(feature = "artifact-store", feature = "host-runtime"))]
 pub mod authenticated_source;
 pub mod catalog;
-pub mod file_delta;
 
 pub mod launch_admission;
+#[cfg(feature = "host-runtime")]
+pub mod metrics;
 pub mod runtime_inventory;
 pub mod selection;
-pub mod verity;
+pub use pplx_space_fs_verity as verity;
 
 pub mod snapshot_files;
 
@@ -33,7 +39,7 @@ use pplx_space_common_grpc::{
 use tonic::transport::{Channel, Endpoint};
 
 pub const RUNTIME_SUPERVISOR_SOCKET: &str =
-    pplx_space_common_core::host::linux::paths::RUNTIME_SUPERVISOR_SOCKET;
+    pplx_space_host_layout::paths::RUNTIME_SUPERVISOR_SOCKET;
 const LOCAL_ENDPOINT_URI: &str = "http://[::]:50051";
 
 pub type RuntimeSupervisorGrpcClient =
@@ -53,12 +59,11 @@ fn endpoint() -> Result<Endpoint, tonic::transport::Error> {
 
 pub async fn connect_runtime_supervisor_channel() -> Result<Channel, RuntimeSupervisorConnectError>
 {
-    Ok(endpoint()?
-        .connect_with_connector(tower::service_fn(|_| async {
-            let stream = tokio::net::UnixStream::connect(RUNTIME_SUPERVISOR_SOCKET).await?;
-            Ok::<_, std::io::Error>(hyper_util::rt::TokioIo::new(stream))
-        }))
-        .await?)
+    Ok(pplx_space_common_grpc::connect_uds_endpoint(
+        std::path::Path::new(RUNTIME_SUPERVISOR_SOCKET),
+        endpoint()?,
+    )
+    .await?)
 }
 
 pub fn runtime_supervisor_client(channel: Channel) -> RuntimeSupervisorGrpcClient {
@@ -78,7 +83,7 @@ pub async fn connect_runtime_supervisor()
 pub fn reflink_copy(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
     #[cfg(target_os = "linux")]
     {
-        pplx_space_common_io::reflink::copy_file(src, dst).map(|_| ())
+        pplx_space_reflink::copy_file(src, dst).map(|_| ())
     }
 
     #[cfg(target_os = "macos")]

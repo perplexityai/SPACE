@@ -19,20 +19,6 @@ tokio::task_local! {
     static CALLER_CANCELLED: CancellationToken;
 }
 
-/// Preserve cancellation at passive admission boundaries in an owned child.
-/// This never aborts already admitted mutation or cleanup work.
-pub(super) fn inherit_admission_cancellation<T>(
-    future: impl Future<Output = T>,
-) -> impl Future<Output = T> {
-    let cancelled = CALLER_CANCELLED.try_with(Clone::clone).ok();
-    async move {
-        match cancelled {
-            Some(cancelled) => CALLER_CANCELLED.scope(cancelled, future).await,
-            None => future.await,
-        }
-    }
-}
-
 /// Wait at a cancellation-safe activation admission boundary for at most five
 /// seconds. A disconnected caller loses its queue position immediately; a live
 /// caller gets a retryable contention error. Internal callers have the same cap.
@@ -161,8 +147,6 @@ macro_rules! restart_rpcs {
                         | Self::SandboxSpacedWatch
                         | Self::SandboxSpacedStartProcess
                         | Self::SandboxSpacedConnectProcess
-                        | Self::SandboxExportSnapshot
-                        | Self::SandboxExportSandbox
                         | Self::SandboxScanCleanupTargets
                         | Self::SandboxServicePortIngress
                 )
@@ -205,6 +189,9 @@ macro_rules! restart_rpcs {
 }
 
 restart_rpcs! {
+    SandboxGuestUpdateStatus => ("/space.sandbox.manager.v1.SandboxManager/GuestUpdateStatus", ReadOnly),
+    SandboxApplyGuestUpdate => ("/space.sandbox.manager.v1.SandboxManager/ApplyGuestUpdate", StateWriter),
+    SandboxRestartGuest => ("/space.sandbox.manager.v1.SandboxManager/RestartGuest", StateWriter),
     SandboxGetExecutionCapabilities => ("/space.sandbox.manager.v1.SandboxManager/GetExecutionCapabilities", ReadOnly),
     HealthCheck => ("/grpc.health.v1.Health/Check", ReadOnly),
     HealthWatch => ("/grpc.health.v1.Health/Watch", ReadOnly),
@@ -216,6 +203,14 @@ restart_rpcs! {
     SandboxListAutoLifecycleDeleteReceipts => ("/space.sandbox.manager.v1.SandboxManager/ListAutoLifecycleDeleteReceipts", ReadOnlyWithNarrowStateWrites),
     SandboxAcknowledgeAutoLifecycleDeleteReceipts => ("/space.sandbox.manager.v1.SandboxManager/AcknowledgeAutoLifecycleDeleteReceipts", StateWriter),
     SandboxListPendingLocalBackups => ("/space.sandbox.manager.v1.SandboxManager/ListPendingLocalBackups", ReadOnly),
+    // The call itself writes only the seal row, under its own state-writer
+    // lease, so its reads and the orphan inventory don't hold one. Each
+    // suspend, disk publication or upload it starts runs as a detached state
+    // writer.
+    SandboxDrainNode => ("/space.sandbox.manager.v1.SandboxManager/DrainNode", ReadOnlyWithNarrowStateWrites),
+    // Reads the rows, the drain's memory and node-manager's orphan
+    // inventory, and starts nothing.
+    SandboxPreviewDrainNode => ("/space.sandbox.manager.v1.SandboxManager/PreviewDrainNode", ReadOnly),
     SandboxState => ("/space.sandbox.manager.v1.SandboxManager/State", ReadOnly),
     SandboxGetHealth => ("/space.sandbox.manager.v1.SandboxManager/GetSandboxHealth", ReadOnly),
     SandboxGetEnv => ("/space.sandbox.manager.v1.SandboxManager/GetEnv", ReadOnly),
@@ -223,8 +218,6 @@ restart_rpcs! {
     SandboxScanCleanupTargets => ("/space.sandbox.manager.v1.SandboxManager/ScanCleanupTargets", ReadOnly),
     SandboxListBuildReferencingSandboxes => ("/space.sandbox.manager.v1.SandboxManager/ListBuildReferencingSandboxes", ReadOnly),
     SandboxGetDiskUsage => ("/space.sandbox.manager.v1.SandboxManager/GetDiskUsage", ReadOnly),
-    SandboxCleanup => ("/space.sandbox.manager.v1.SandboxManager/Cleanup", StateWriter),
-    SandboxListTemplates => ("/space.sandbox.manager.v1.SandboxManager/ListTemplates", ReadOnly),
     SandboxPause => ("/space.sandbox.manager.v1.SandboxManager/Pause", StateWriter),
     SandboxResume => ("/space.sandbox.manager.v1.SandboxManager/Resume", StateWriter),
     SandboxWake => ("/space.sandbox.manager.v1.SandboxManager/Wake", StateWriter),
@@ -236,12 +229,17 @@ restart_rpcs! {
     SandboxEnqueueArtifactBackup => ("/space.sandbox.manager.v1.SandboxManager/EnqueueArtifactBackup", StateWriter),
     SandboxEvictClusterDeletedSandbox => ("/space.sandbox.manager.v1.SandboxManager/EvictClusterDeletedSandbox", StateWriter),
     SandboxUpgradeRuntime => ("/space.sandbox.manager.v1.SandboxManager/UpgradeRuntime", StateWriter),
+    SandboxGetRuntimeUpgrade => ("/space.sandbox.manager.v1.SandboxManager/GetRuntimeUpgrade", ReadOnly),
+    SandboxAbandonRuntimeUpgrade => ("/space.sandbox.manager.v1.SandboxManager/AbandonRuntimeUpgrade", StateWriter),
     SandboxEnableSnapshots => ("/space.sandbox.manager.v1.SandboxManager/EnableSnapshots", StateWriter),
     SandboxDisableSnapshots => ("/space.sandbox.manager.v1.SandboxManager/DisableSnapshots", StateWriter),
     SandboxListSnapshots => ("/space.sandbox.manager.v1.SandboxManager/ListSnapshots", ReadOnly),
     SandboxDeleteSnapshots => ("/space.sandbox.manager.v1.SandboxManager/DeleteSnapshots", StateWriter),
     SandboxRollback => ("/space.sandbox.manager.v1.SandboxManager/Rollback", StateWriter),
-    SandboxStats => ("/space.sandbox.manager.v1.SandboxManager/Stats", StateWriter),
+    // Container stats polls read cgroup and gateway counters. The only write
+    // raises the persisted network counters monotonically, so polls neither
+    // take nor wait for a lifecycle state-writer slot.
+    SandboxStats => ("/space.sandbox.manager.v1.SandboxManager/Stats", ReadOnlyWithNarrowStateWrites),
     SandboxUpdate => ("/space.sandbox.manager.v1.SandboxManager/Update", StateWriter),
     SandboxSetAutoLifecyclePolicy => ("/space.sandbox.manager.v1.SandboxManager/SetAutoLifecyclePolicy", StateWriter),
     SandboxTouchAutoLifecycle => ("/space.sandbox.manager.v1.SandboxManager/TouchAutoLifecycle", StateWriter),
@@ -279,12 +277,7 @@ restart_rpcs! {
     SandboxSpacedOpenLoopbackBridge => ("/space.sandbox.manager.v1.SandboxManager/SpacedOpenLoopbackBridge", StateWriter),
     SandboxSpacedCloseLoopbackBridge => ("/space.sandbox.manager.v1.SandboxManager/SpacedCloseLoopbackBridge", StateWriter),
     SandboxAdoptPoolSandbox => ("/space.sandbox.manager.v1.SandboxManager/AdoptPoolSandbox", StateWriter),
-    SandboxWait => ("/space.sandbox.manager.v1.SandboxManager/Wait", ReadOnly),
     SandboxCloneFromDonor => ("/space.sandbox.manager.v1.SandboxManager/CloneFromDonor", StateWriter),
-    SandboxExportSnapshot => ("/space.sandbox.manager.v1.SandboxManager/ExportSnapshot", ReadOnly),
-    SandboxImportSnapshot => ("/space.sandbox.manager.v1.SandboxManager/ImportSnapshot", StateWriter),
-    SandboxExportSandbox => ("/space.sandbox.manager.v1.SandboxManager/ExportSandbox", ReadOnly),
-    SandboxImportSandbox => ("/space.sandbox.manager.v1.SandboxManager/ImportSandbox", StateWriter),
     SandboxResolveSandboxMemory => ("/space.sandbox.manager.v1.SandboxManager/ResolveSandboxMemory", ReadOnly),
     SandboxServicePortIngress => ("/space.sandbox.manager.v1.SandboxManager/ServicePortIngress", ReadOnlyWithNarrowStateWrites),
     HostSetActivityState => ("/space.spaced.host.control.v1.HostControl/SetActivityState", StateWriter),

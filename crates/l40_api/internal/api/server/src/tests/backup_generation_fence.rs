@@ -3,10 +3,14 @@
 
 use super::*;
 
-use pplx_space_common_core::types::{
-    AbandonedRestoreRetirement, ExecutionGeneration, SandboxQuarantineReasonCode,
-};
+use pplx_space_k8s_ids::PodUid;
 use pplx_space_node_api_client::cluster::backup_execution_superseded_generation;
+use pplx_space_sandbox_model::{
+    AbandonedRestoreRetirement, ExecutionGeneration, SandboxActivationAttemptId, SandboxLifecycle,
+    SandboxQuarantineReasonCode, SandboxTransitionTargetState,
+};
+use pplx_space_sandbox_store::k8s_executions::{activation_fence, claim, materialize, retire};
+use pplx_space_sandbox_store::{ingest, pod_tracking, quarantine, restore_lease, row_locks, wake};
 
 fn teardown_backup_request(
     sandbox_id: SandboxId,
@@ -25,6 +29,7 @@ fn teardown_backup_request(
         execution: Some(test_snapshot_execution()),
         capture_host_cpu: None,
         execution_generation: Some(execution_generation),
+        execution_generation_names_capture: true,
         fence_verdict_only: false,
     }
 }
@@ -70,60 +75,104 @@ async fn begin_teardown_backup_of(
         .map(|_| ())
 }
 
-async fn insert_execution(
-    executor: impl sqlx::PgExecutor<'_>,
+/// The one live node registered at `address`, such as a node
+/// `seed_sandbox_on_source_node` registered.
+pub(super) async fn node_at(pool: &sqlx::PgPool, address: std::net::IpAddr) -> TestResult<NodeId> {
+    match pplx_space_node_registration_store::lookup::live_nodes_at_address(pool, address)
+        .await?
+        .as_slice()
+    {
+        [node_id] => Ok(*node_id),
+        nodes => Err(format!("expected one node at {address}, found {nodes:?}").into()),
+    }
+}
+
+/// Claim `generation` as the sandbox's active `creating` execution, as the
+/// substrate's execution claim inserts it.
+async fn claim_execution(
+    executor: impl pplx_space_postgres_pool::Executor<'_>,
+    sandbox_id: SandboxId,
+    generation: i64,
+) -> TestResult {
+    claim::insert_creating_claim(
+        executor,
+        sandbox_id,
+        generation,
+        &format!("space-sbx-{}-g{generation}", sandbox_id.as_uuid().simple()),
+        "space",
+    )
+    .await?
+    .ok_or("the execution claim conflicted")?;
+    Ok(())
+}
+
+/// The pod UID [`run_execution`] records for `generation`.
+fn pod_uid(sandbox_id: SandboxId, generation: i64) -> String {
+    format!("pod-{}-g{generation}", sandbox_id.as_uuid().simple())
+}
+
+/// Claim `generation` and record its pod's UID and IP, which moves the
+/// active execution to `running`, as the pod's materialization does.
+async fn run_execution(pool: &sqlx::PgPool, sandbox_id: SandboxId, generation: i64) -> TestResult {
+    claim_execution(pool, sandbox_id, generation).await?;
+    materialize::record_pod_metadata(
+        pool,
+        sandbox_id,
+        generation,
+        Some(&pod_uid(sandbox_id, generation)),
+        Some("10.80.0.40"),
+    )
+    .await?
+    .then_some(())
+    .ok_or("the claimed execution recorded no pod")?;
+    Ok(())
+}
+
+/// Claim `generation` and retire it as `state` before it creates a pod.
+async fn retired_execution(
+    pool: &sqlx::PgPool,
     sandbox_id: SandboxId,
     generation: i64,
     state: &str,
-    active: bool,
 ) -> TestResult {
-    sqlx::query(sql!(
-        "INSERT INTO sandbox_k8s_executions (
-                 sandbox_id, generation, pod_name, pod_namespace, state, active
-             )
-             VALUES ($1, $2, $3, 'space', $4, $5)"
-    ))
-    .bind(sandbox_id)
-    .bind(generation)
-    .bind(format!(
-        "space-sbx-{}-g{generation}",
-        sandbox_id.as_uuid().simple()
-    ))
-    .bind(state)
-    .bind(active)
-    .execute(executor)
-    .await?;
+    claim_execution(pool, sandbox_id, generation).await?;
+    retire::finish_generation(pool, sandbox_id, generation, state)
+        .await?
+        .then_some(())
+        .ok_or("no active execution at that generation")?;
     Ok(())
 }
 
 /// The suspended row a rolled-back restore leaves: the VM's source node is
 /// still `target_node_id`, so the node check alone admits it.
-async fn suspend_on_source_node(pool: &sqlx::PgPool, sandbox_id: SandboxId) -> TestResult {
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-            SET lifecycle = 'suspended', active_node_id = NULL
-          WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .execute(pool)
-    .await?;
+async fn suspend_on_source_node(
+    pool: &sqlx::PgPool,
+    sandbox_id: SandboxId,
+    source_ip: std::net::IpAddr,
+) -> TestResult {
+    let node_id = node_at(pool, source_ip).await?;
+    quarantine::converge_activation_rollback(
+        &mut *pool.acquire().await?,
+        node_id,
+        sandbox_id,
+        SandboxTransitionTargetState::Suspended,
+        true,
+    )
+    .await?
+    .then_some(())
+    .ok_or("the rollback didn't converge the row")?;
     Ok(())
 }
 
 async fn retire_execution(
-    executor: impl sqlx::PgExecutor<'_>,
+    executor: impl pplx_space_postgres_pool::Executor<'_>,
     sandbox_id: SandboxId,
     generation: i64,
 ) -> TestResult {
-    sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions
-            SET active = FALSE, state = 'replaced'
-          WHERE sandbox_id = $1 AND generation = $2"
-    ))
-    .bind(sandbox_id)
-    .bind(generation)
-    .execute(executor)
-    .await?;
+    retire::finish_generation(executor, sandbox_id, generation, "replaced")
+        .await?
+        .then_some(())
+        .ok_or("no active execution at that generation")?;
     Ok(())
 }
 
@@ -146,11 +195,11 @@ async fn row_reverted_reap_cannot_register_a_teardown_snapshot() -> TestResult {
     let Some(fixture) = cluster_fixture().await? else {
         return Ok(());
     };
-    let pool = &fixture.service.pool;
+    let pool = &fixture.db.pool;
     let (sandbox_id, source_ip, _) = seed_sandbox_on_source_node(pool).await?;
-    insert_execution(pool, sandbox_id, 1, "suspended", false).await?;
-    insert_execution(pool, sandbox_id, 2, "replaced", false).await?;
-    suspend_on_source_node(pool, sandbox_id).await?;
+    retired_execution(pool, sandbox_id, 1, "suspended").await?;
+    retired_execution(pool, sandbox_id, 2, "replaced").await?;
+    suspend_on_source_node(pool, sandbox_id, source_ip).await?;
 
     let backup_attempt_id = SnapshotId::new();
     let error = begin_teardown_backup(
@@ -175,10 +224,10 @@ async fn teardown_backup_below_the_active_generation_is_refused() -> TestResult 
     let Some(fixture) = cluster_fixture().await? else {
         return Ok(());
     };
-    let pool = &fixture.service.pool;
+    let pool = &fixture.db.pool;
     let (sandbox_id, source_ip, _) = seed_sandbox_on_source_node(pool).await?;
-    insert_execution(pool, sandbox_id, 1, "forgotten", false).await?;
-    insert_execution(pool, sandbox_id, 2, "running", true).await?;
+    retired_execution(pool, sandbox_id, 1, "forgotten").await?;
+    claim_execution(pool, sandbox_id, 2).await?;
 
     let stale_attempt = SnapshotId::new();
     let error = begin_teardown_backup(&fixture.service, source_ip, sandbox_id, stale_attempt, 1)
@@ -201,15 +250,19 @@ async fn teardown_backup_of_the_active_generation_registers_and_replays() -> Tes
     let Some(fixture) = cluster_fixture().await? else {
         return Ok(());
     };
-    let pool = &fixture.service.pool;
+    let pool = &fixture.db.pool;
     let (sandbox_id, source_ip, _) = seed_sandbox_on_source_node(pool).await?;
-    insert_execution(pool, sandbox_id, 3, "running", true).await?;
-    sqlx::query(sql!(
-        "UPDATE sandboxes SET lifecycle = 'suspending' WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .execute(pool)
-    .await?;
+    run_execution(pool, sandbox_id, 3).await?;
+    pplx_space_sandbox_store::suspend::claim(
+        pool,
+        sandbox_id,
+        ExecutionGeneration::new(3)?,
+        &PodUid::parse(pod_uid(sandbox_id, 3))?,
+        SandboxLifecycle::Started,
+    )
+    .await?
+    .then_some(())
+    .ok_or("the suspend claim didn't flip the row")?;
 
     let backup_attempt_id = SnapshotId::new();
     let request = teardown_backup_request(sandbox_id, LocalArtifactId::new(), backup_attempt_id, 3);
@@ -237,9 +290,9 @@ async fn teardown_backup_racing_a_retire_sees_the_retired_execution() -> TestRes
     let Some(fixture) = cluster_fixture_with_max_connections(5).await? else {
         return Ok(());
     };
-    let pool = &fixture.service.pool;
+    let pool = &fixture.db.pool;
     let (sandbox_id, source_ip, _) = seed_sandbox_on_source_node(pool).await?;
-    insert_execution(pool, sandbox_id, 4, "creating", true).await?;
+    claim_execution(pool, sandbox_id, 4).await?;
 
     let mut retire = pool.begin().await?;
     retire_execution(&mut *retire, sandbox_id, 4).await?;
@@ -291,27 +344,23 @@ async fn teardown_backup_racing_a_newer_execution_sees_it() -> TestResult {
     let Some(fixture) = cluster_fixture_with_max_connections(5).await? else {
         return Ok(());
     };
-    let pool = &fixture.service.pool;
+    let pool = &fixture.db.pool;
     let (sandbox_id, source_ip, _) = seed_sandbox_on_source_node(pool).await?;
-    insert_execution(pool, sandbox_id, 4, "creating", true).await?;
+    claim_execution(pool, sandbox_id, 4).await?;
 
     // The substrate's claim of a newer execution: lock the sandbox row, retire
     // the current execution for a reason the own-row check doesn't refuse, and
     // insert its successor.
     let mut claim = pool.begin().await?;
-    sqlx::query(sql!("SELECT 1 FROM sandboxes WHERE id = $1 FOR UPDATE"))
-        .bind(sandbox_id)
-        .execute(&mut *claim)
-        .await?;
-    sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions
-            SET active = FALSE, state = 'suspended'
-          WHERE sandbox_id = $1 AND generation = 4"
-    ))
-    .bind(sandbox_id)
-    .execute(&mut *claim)
-    .await?;
-    insert_execution(&mut *claim, sandbox_id, 5, "creating", true).await?;
+    pplx_space_sandbox_store::row_locks::lock_exists(&mut *claim, sandbox_id)
+        .await?
+        .then_some(())
+        .ok_or("no sandbox row to lock")?;
+    retire::finish_generation(&mut *claim, sandbox_id, 4, "suspended")
+        .await?
+        .then_some(())
+        .ok_or("no active execution at generation 4")?;
+    claim_execution(&mut *claim, sandbox_id, 5).await?;
 
     let backup_attempt_id = SnapshotId::new();
     let begin = begin_teardown_backup(
@@ -360,9 +409,9 @@ async fn retry_of_an_admitted_capture_registers_after_its_execution_is_supersede
     let Some(fixture) = cluster_fixture().await? else {
         return Ok(());
     };
-    let pool = &fixture.service.pool;
+    let pool = &fixture.db.pool;
     let (sandbox_id, source_ip, _) = seed_sandbox_on_source_node(pool).await?;
-    insert_execution(pool, sandbox_id, 4, "running", true).await?;
+    run_execution(pool, sandbox_id, 4).await?;
 
     let captured = LocalArtifactId::new();
     let admitted = SnapshotId::new();
@@ -375,14 +424,20 @@ async fn retry_of_an_admitted_capture_registers_after_its_execution_is_supersede
         4,
     )
     .await?;
-    sqlx::query(sql!("UPDATE snapshots SET state = 'failed' WHERE id = $1"))
-        .bind(admitted)
-        .execute(pool)
-        .await?;
+    snapshot_store::upload::finalize_attempt(pool, admitted, SnapshotState::Failed, None, None)
+        .await?
+        .ok_or("the admitted attempt is not open")?;
     // Started recovery's handoff: the current execution is replaced and its
     // successor claimed.
     retire_execution(pool, sandbox_id, 4).await?;
-    insert_execution(pool, sandbox_id, 5, "recovering", true).await?;
+    claim_execution(pool, sandbox_id, 5).await?;
+    (pplx_space_sandbox_store::k8s_executions::started_recovery::hand_off_to_successor(
+        pool, sandbox_id, 5, None, None, 60,
+    )
+    .await?
+        == 1)
+        .then_some(())
+        .ok_or("the successor isn't a creating claim")?;
 
     let retry = SnapshotId::new();
     begin_teardown_backup_of(&fixture.service, source_ip, sandbox_id, captured, retry, 4).await?;
@@ -405,10 +460,10 @@ async fn registration_without_a_generation_is_not_fenced() -> TestResult {
     let Some(fixture) = cluster_fixture().await? else {
         return Ok(());
     };
-    let pool = &fixture.service.pool;
+    let pool = &fixture.db.pool;
     let (sandbox_id, source_ip, _) = seed_sandbox_on_source_node(pool).await?;
-    insert_execution(pool, sandbox_id, 1, "replaced", false).await?;
-    insert_execution(pool, sandbox_id, 2, "running", true).await?;
+    retired_execution(pool, sandbox_id, 1, "replaced").await?;
+    run_execution(pool, sandbox_id, 2).await?;
 
     let fenced = SnapshotId::new();
     let error = begin_teardown_backup(&fixture.service, source_ip, sandbox_id, fenced, 1)
@@ -435,9 +490,9 @@ async fn non_positive_generation_is_invalid() -> TestResult {
     let Some(fixture) = cluster_fixture().await? else {
         return Ok(());
     };
-    let pool = &fixture.service.pool;
+    let pool = &fixture.db.pool;
     let (sandbox_id, source_ip, _) = seed_sandbox_on_source_node(pool).await?;
-    insert_execution(pool, sandbox_id, 1, "running", true).await?;
+    run_execution(pool, sandbox_id, 1).await?;
 
     for generation in [0, -1] {
         let backup_attempt_id = SnapshotId::new();
@@ -469,10 +524,10 @@ async fn retired_teardown_off_the_source_node_is_told_it_was_superseded() -> Tes
     let Some(fixture) = cluster_fixture().await? else {
         return Ok(());
     };
-    let pool = &fixture.service.pool;
+    let pool = &fixture.db.pool;
     let (sandbox_id, _, other_ip) = seed_sandbox_on_source_node(pool).await?;
-    insert_execution(pool, sandbox_id, 1, "forgotten", false).await?;
-    insert_execution(pool, sandbox_id, 2, "running", true).await?;
+    retired_execution(pool, sandbox_id, 1, "forgotten").await?;
+    run_execution(pool, sandbox_id, 2).await?;
 
     let stale_attempt = SnapshotId::new();
     let error = begin_teardown_backup(&fixture.service, other_ip, sandbox_id, stale_attempt, 1)
@@ -498,9 +553,9 @@ async fn retired_execution_without_a_successor_still_registers() -> TestResult {
     let Some(fixture) = cluster_fixture().await? else {
         return Ok(());
     };
-    let pool = &fixture.service.pool;
+    let pool = &fixture.db.pool;
     let (sandbox_id, source_ip, _) = seed_sandbox_on_source_node(pool).await?;
-    insert_execution(pool, sandbox_id, 5, "forgotten", false).await?;
+    retired_execution(pool, sandbox_id, 5, "forgotten").await?;
 
     let backup_attempt_id = SnapshotId::new();
     begin_teardown_backup(
@@ -518,41 +573,64 @@ async fn retired_execution_without_a_successor_still_registers() -> TestResult {
 /// A newer claim abandoned before it materialized a pod never ran, so it
 /// doesn't supersede the execution below it. One that materialized does, even
 /// after it retired: by its `pod_uid` alone while the materialization record
-/// is unset (a row from before the record, until the backfill stamps it), and
-/// by the record once its `pod_uid` is cleared, as pod re-materialization and
-/// failed-recovery pod absence clear it after the pod may have run.
+/// is unset (a row from before the record), and by the record once its
+/// `pod_uid` is cleared, as pod re-materialization and failed-recovery pod
+/// absence clear it after the pod may have run.
 #[tokio::test(flavor = "current_thread")]
 async fn only_a_newer_execution_that_ran_supersedes() -> TestResult {
     let Some(fixture) = cluster_fixture().await? else {
         return Ok(());
     };
-    let pool = &fixture.service.pool;
+    let pool = &fixture.db.pool;
     let (sandbox_id, source_ip, _) = seed_sandbox_on_source_node(pool).await?;
-    insert_execution(pool, sandbox_id, 5, "forgotten", false).await?;
-    insert_execution(pool, sandbox_id, 6, "replaced", false).await?;
+    retired_execution(pool, sandbox_id, 5, "forgotten").await?;
+    retired_execution(pool, sandbox_id, 6, "replaced").await?;
 
     let admitted = SnapshotId::new();
     begin_teardown_backup(&fixture.service, source_ip, sandbox_id, admitted, 5).await?;
     assert_eq!(snapshot_state(pool, admitted).await?, "creating");
 
-    for (case, update) in [
-        (
-            "a recorded pod UID with no materialization record",
-            sql!(
-                "UPDATE sandbox_k8s_executions SET pod_uid = 'pod-uid-6'
-                  WHERE sandbox_id = $1 AND generation = 6"
-            ),
-        ),
-        (
-            "a materialization record whose pod UID was cleared",
-            sql!(
-                "UPDATE sandbox_k8s_executions
-                    SET pod_uid = NULL, pod_materialized_at = NOW()
-                  WHERE sandbox_id = $1 AND generation = 6"
-            ),
-        ),
+    // Each case is its own sandbox on the same node, so one case's execution
+    // can't supersede in the other.
+    let source_node = node_at(pool, source_ip).await?;
+    for (case, recorded_before_the_record) in [
+        ("a recorded pod UID with no materialization record", true),
+        ("a materialization record whose pod UID was cleared", false),
     ] {
-        sqlx::query(update).bind(sandbox_id).execute(pool).await?;
+        let sandbox_id = SandboxId::new();
+        seed_active_k8s_sandbox(pool, sandbox_id, source_node).await?;
+        retired_execution(pool, sandbox_id, 5, "forgotten").await?;
+        if recorded_before_the_record {
+            // The execution store before `pod_materialized_at` existed
+            // recorded a pod UID without stamping it.
+            retired_execution(pool, sandbox_id, 6, "replaced").await?;
+            pplx_space_sandbox_test_fixtures::other_release::generation_6_pod_uid_recorded_unstamped(
+                pool, sandbox_id,
+            )
+            .await?;
+        } else {
+            // The pod is recorded, then the claim is reset to `creating`,
+            // which clears the UID and keeps the record, and abandoned.
+            claim_execution(pool, sandbox_id, 6).await?;
+            materialize::record_pod_metadata(
+                pool,
+                sandbox_id,
+                6,
+                Some(&pod_uid(sandbox_id, 6)),
+                None,
+            )
+            .await?
+            .then_some(())
+            .ok_or("the claim recorded no pod")?;
+            claim::reset_to_creating(pool, sandbox_id, 6, None)
+                .await?
+                .then_some(())
+                .ok_or("the claim wasn't reset")?;
+            retire::abandon_unmaterialized_create_claim(pool, sandbox_id, 6, None)
+                .await?
+                .then_some(())
+                .ok_or("the reset claim wasn't abandoned")?;
+        }
         let refused = SnapshotId::new();
         let error = begin_teardown_backup(&fixture.service, source_ip, sandbox_id, refused, 5)
             .await
@@ -574,28 +652,35 @@ async fn last_execution_on_no_node_keeps_its_capture() -> TestResult {
     let Some(fixture) = cluster_fixture().await? else {
         return Ok(());
     };
-    let pool = &fixture.service.pool;
+    let pool = &fixture.db.pool;
     let (sandbox_id, source_ip, _) = seed_sandbox_on_source_node(pool).await?;
-    insert_execution(pool, sandbox_id, 1, "running", true).await?;
+    run_execution(pool, sandbox_id, 1).await?;
     let earlier = SnapshotId::new();
     begin_teardown_backup(&fixture.service, source_ip, sandbox_id, earlier, 1).await?;
-    finalize_artifact_backup_from_node(&fixture.service, source_ip, earlier).await?;
-    sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions SET active = FALSE, state = 'forgotten'
-          WHERE sandbox_id = $1 AND generation = 1"
-    ))
-    .bind(sandbox_id)
-    .execute(pool)
-    .await?;
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-            SET lifecycle = 'suspended', placement = 'unplaced',
-                active_node_id = NULL, target_node_id = NULL, placement_changed_at = NULL
-          WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .execute(pool)
-    .await?;
+    // The node didn't commit the suspend that captured it, so the execution
+    // stays active.
+    finalize_artifact_backup_reporting_suspend(&fixture.service, source_ip, earlier, true).await?;
+    // The substrate forgets the pod's tracking: it retires the execution as
+    // `forgotten`, unplaces the row keeping its placement clock, and, with
+    // nothing left running, recovers the `started` row to `suspended`.
+    let mut forget = pool.begin().await?;
+    row_locks::lock_exists(&mut *forget, sandbox_id)
+        .await?
+        .then_some(())
+        .ok_or("no sandbox row to lock")?;
+    retire::finish_active(&mut *forget, sandbox_id, "forgotten")
+        .await?
+        .then_some(())
+        .ok_or("no active execution to forget")?;
+    pod_tracking::unplace_after_pod_teardown_preserving_placement_clock(&mut *forget, sandbox_id)
+        .await?
+        .then_some(())
+        .ok_or("the row wasn't unplaced")?;
+    pod_tracking::recover_started_after_execution_retired(&mut *forget, sandbox_id)
+        .await?
+        .then_some(())
+        .ok_or("the row wasn't recovered to suspended")?;
+    forget.commit().await?;
     assert!(
         pplx_space_sandbox_store::durably_restorable(pool, sandbox_id).await?,
         "the earlier snapshot makes the sandbox restorable without the capture"
@@ -625,9 +710,9 @@ async fn verdict_only_registration_persists_nothing() -> TestResult {
     let Some(fixture) = cluster_fixture().await? else {
         return Ok(());
     };
-    let pool = &fixture.service.pool;
+    let pool = &fixture.db.pool;
     let (sandbox_id, source_ip, _) = seed_sandbox_on_source_node(pool).await?;
-    insert_execution(pool, sandbox_id, 1, "running", true).await?;
+    run_execution(pool, sandbox_id, 1).await?;
     let ready_attempt = SnapshotId::new();
     begin_teardown_backup(&fixture.service, source_ip, sandbox_id, ready_attempt, 1).await?;
     finalize_artifact_backup_from_node(&fixture.service, source_ip, ready_attempt).await?;
@@ -658,8 +743,9 @@ async fn verdict_only_registration_persists_nothing() -> TestResult {
         "an admitted probe leaves no newer row"
     );
 
-    retire_execution(pool, sandbox_id, 1).await?;
-    insert_execution(pool, sandbox_id, 2, "running", true).await?;
+    // The ready suspend's projection already retired generation 1; a newer
+    // execution supersedes it.
+    run_execution(pool, sandbox_id, 2).await?;
     let refused = SnapshotId::new();
     let error = fixture
         .service
@@ -695,9 +781,9 @@ async fn the_reply_says_whether_the_fence_admitted_the_registration() -> TestRes
     let Some(fixture) = cluster_fixture().await? else {
         return Ok(());
     };
-    let pool = &fixture.service.pool;
+    let pool = &fixture.db.pool;
     let (sandbox_id, source_ip, _) = seed_sandbox_on_source_node(pool).await?;
-    insert_execution(pool, sandbox_id, 1, "running", true).await?;
+    run_execution(pool, sandbox_id, 1).await?;
     let begin = |request: BeginArtifactBackupRequest| {
         fixture
             .service
@@ -752,70 +838,57 @@ async fn apply_rollback_of_a_restore_with_a_durable_source(
     fixture: &ClusterFixture,
     retirement: AbandonedRestoreRetirement,
 ) -> TestResult<(SandboxId, std::net::IpAddr, String)> {
-    let pool = &fixture.service.pool;
+    let pool = &fixture.db.pool;
     let (sandbox_id, source_ip, _) = seed_sandbox_on_source_node(pool).await?;
-    let node_id: NodeId = sqlx::query_scalar(sql!("SELECT id FROM nodes WHERE host(address) = $1"))
-        .bind(source_ip.to_string())
-        .fetch_one(pool)
-        .await?;
-    insert_execution(pool, sandbox_id, 2, "suspended", false).await?;
-    // The pre-restore snapshot generation 2's suspend made durable, taken
-    // before the wake moved the row to `restoring`.
+    let node_id = node_at(pool, source_ip).await?;
+    // Generation 2 runs on the source node, and its suspend registers the
+    // pre-restore snapshot, makes it durable, and leaves the row
+    // `suspended`, before the wake moves it to `restoring`.
+    run_execution(pool, sandbox_id, 2).await?;
     let pre_restore = SnapshotId::new();
-    sqlx::query(sql!(
-        "INSERT INTO snapshots (
-             id, sandbox_id, type, state, source_node_id, org_id,
-             local_artifact_id, artifact_kind, artifact_origin, timestamp
-         )
-         VALUES (
-             $1, $2, 'full', 'ready', $3, $4::uuid, $5, 'full', 'suspend',
-             NOW() - INTERVAL '1 minute'
-         )"
-    ))
-    .bind(pre_restore)
-    .bind(sandbox_id)
-    .bind(node_id)
-    .bind(SEEDED_ORG_ID)
-    .bind(LocalArtifactId::new())
-    .execute(pool)
+    begin_teardown_backup(&fixture.service, source_ip, sandbox_id, pre_restore, 2).await?;
+    finalize_artifact_backup_from_node(&fixture.service, source_ip, pre_restore).await?;
+    let mut suspend = pool.begin().await?;
+    let finalized = ingest::finalize_suspended(
+        &mut *suspend,
+        &[ingest::SuspendedFinalizationCandidate {
+            sandbox_id,
+            clear_marker: false,
+            published_artifact: None,
+            published_execution_identity: None,
+        }],
+    )
     .await?;
-    sqlx::query(sql!(
-        "INSERT INTO snapshot_storage_locations
-             (snapshot_id, storage_connection_string, org_id)
-         VALUES ($1, 's3://space-test/pre-restore', $2::uuid)"
-    ))
-    .bind(pre_restore)
-    .bind(SEEDED_ORG_ID)
-    .execute(pool)
-    .await?;
-    // The wake claims the row, creates generation 3's execution, and its pod
-    // is placed, which moves the placement clock past the pre-restore
-    // snapshot.
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-            SET lifecycle = 'restoring', lifecycle_changed_at = NOW()
-          WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .execute(pool)
-    .await?;
-    insert_execution(pool, sandbox_id, 3, "creating", true).await?;
+    suspend.commit().await?;
+    (finalized.len() == 1)
+        .then_some(())
+        .ok_or("the suspend didn't finalize the row")?;
+    // The wake claims the row, creates generation 3's execution under an
+    // activation attempt, and its pod is placed on the source node, which
+    // moves the placement clock past the pre-restore snapshot.
+    restore_lease::claim_user_restore(pool, sandbox_id, 300, Uuid::now_v7(), 60, None)
+        .await?
+        .ok_or("the wake didn't claim the row")?;
+    claim_execution(pool, sandbox_id, 3).await?;
     let activation_attempt_id = Uuid::now_v7();
-    sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions
-            SET activation_attempt_id = $2
-          WHERE sandbox_id = $1 AND generation = 3"
-    ))
-    .bind(sandbox_id)
-    .bind(activation_attempt_id)
-    .execute(pool)
-    .await?;
-    sqlx::query(sql!(
-        "UPDATE sandboxes SET placement_changed_at = NOW() WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .execute(pool)
-    .await?;
+    activation_fence::claim_attempt_initializing_route(
+        &mut *pool.acquire().await?,
+        sandbox_id,
+        3,
+        SandboxActivationAttemptId::from_uuid(activation_attempt_id),
+        "started",
+        300,
+    )
+    .await?
+    .ok_or("generation 3 took no activation attempt")?;
+    wake::record_pod_node_placement(&mut *pool.acquire().await?, sandbox_id, node_id).await?;
+    (pplx_space_sandbox_store::get(pool, sandbox_id)
+        .await?
+        .ok_or("no sandbox row")?
+        .active_node_id
+        == Some(node_id))
+    .then_some(())
+    .ok_or("the restore's pod wasn't placed on the source node")?;
 
     let rollback = PublishedSandboxState {
         transition_receipt: Some(pplx_space_sbx_mgr_client::proto::TransitionReceipt {
@@ -828,20 +901,21 @@ async fn apply_rollback_of_a_restore_with_a_durable_source(
         }),
         ..published_sandbox_state(sandbox_id, "suspended")
     };
-    let mut conn = pool.acquire().await?;
+    let mut tx = Db::from(pool.clone()).begin().await?;
     let outcome =
-        publish_sandbox_states_with_retirement(&mut conn, node_id, &[rollback], retirement).await?;
-    drop(conn);
+        publish_sandbox_states_with_retirement(&mut tx, node_id, &[rollback], retirement).await?;
+    tx.commit().await?;
     assert_eq!(outcome.post_commit_events.len(), 1, "the rollback applies");
-    let (lifecycle, state): (String, String) = sqlx::query_as(sql!(
-        "SELECT s.lifecycle, e.state
-           FROM sandboxes s
-           JOIN sandbox_k8s_executions e ON e.sandbox_id = s.id AND e.generation = 3
-          WHERE s.id = $1"
-    ))
-    .bind(sandbox_id)
-    .fetch_one(pool)
-    .await?;
+    let lifecycle = pplx_space_sandbox_store::get(pool, sandbox_id)
+        .await?
+        .ok_or("no sandbox row")?
+        .lifecycle;
+    let state = pplx_space_sandbox_store::debug_reads::executions(pool, sandbox_id)
+        .await?
+        .into_iter()
+        .find(|execution| execution.generation == 3)
+        .ok_or("no generation-3 execution")?
+        .state;
     assert_eq!(lifecycle, "suspended");
     Ok((sandbox_id, source_ip, state))
 }
@@ -857,7 +931,7 @@ async fn a_rolled_back_restore_cannot_register_a_teardown_snapshot() -> TestResu
     let Some(fixture) = cluster_fixture().await? else {
         return Ok(());
     };
-    let pool = &fixture.service.pool;
+    let pool = &fixture.db.pool;
     let (sandbox_id, source_ip, state) = apply_rollback_of_a_restore_with_a_durable_source(
         &fixture,
         AbandonedRestoreRetirement::Enabled,
@@ -866,16 +940,13 @@ async fn a_rolled_back_restore_cannot_register_a_teardown_snapshot() -> TestResu
     assert_eq!(state, "replaced");
     // The retirement cleared the placement clock the restore's pod moved, so
     // the suspended selector still takes the pre-restore snapshot.
-    let restorable: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(sql!(
-        format!(
-            "SELECT {} FROM sandboxes s WHERE s.id = $1",
-            pplx_space_sandbox_portability::fresh_ready_snapshot_exists("s")
-        )
-        .as_str()
-    )))
-    .bind(sandbox_id)
-    .fetch_one(pool)
-    .await?;
+    let restorable = pplx_space_sandbox_store::restore_source::suspend_restore_storage_uri(
+        pool,
+        sandbox_id,
+        pplx_space_sandbox_store::restore_source::SuspendRestoreSnapshot::PlacementFresh,
+    )
+    .await?
+    .is_some();
     assert!(
         restorable,
         "the next wake must restore from the pre-restore snapshot"
@@ -921,8 +992,177 @@ async fn a_rolled_back_restore_keeps_its_capture_with_retirement_disabled() -> T
     )
     .await?;
     assert_eq!(
-        snapshot_state(&fixture.service.pool, relaunched_capture).await?,
+        snapshot_state(&fixture.db.pool, relaunched_capture).await?,
         "creating"
     );
+    Ok(())
+}
+
+/// A registration records the generation of the execution that captured it,
+/// and the readiness check orders two captures by it, not by when their
+/// backups registered: the older capture, backed up again after a newer one,
+/// still orders before it.
+#[tokio::test(flavor = "current_thread")]
+async fn captures_order_by_the_generation_that_took_them() -> TestResult {
+    use crate::proto::backup_readiness_query::Artifact;
+    use crate::proto::{
+        BackupReadinessQuery, LocalArtifactBackupIdentity, LocalArtifactCapturedAfter,
+    };
+    let Some(fixture) = cluster_fixture().await? else {
+        return Ok(());
+    };
+    let pool = &fixture.db.pool;
+    let (sandbox_id, source_ip, _) = seed_sandbox_on_source_node(pool).await?;
+    run_execution(pool, sandbox_id, 4).await?;
+    let (older, newer) = (LocalArtifactId::new(), LocalArtifactId::new());
+    let ready = |attempt: SnapshotId| async move {
+        snapshot_store::upload::finalize_attempt(pool, attempt, SnapshotState::Ready, None, None)
+            .await?
+            .ok_or("the attempt is not open")?;
+        TestResult::Ok(())
+    };
+
+    let first = SnapshotId::new();
+    begin_teardown_backup_of(&fixture.service, source_ip, sandbox_id, older, first, 4).await?;
+    ready(first).await?;
+    retire_execution(pool, sandbox_id, 4).await?;
+    run_execution(pool, sandbox_id, 5).await?;
+    let later = SnapshotId::new();
+    begin_teardown_backup_of(&fixture.service, source_ip, sandbox_id, newer, later, 5).await?;
+    ready(later).await?;
+    // The older capture backed up again, after the newer one registered.
+    let again = SnapshotId::new();
+    begin_teardown_backup_of(&fixture.service, source_ip, sandbox_id, older, again, 4).await?;
+    ready(again).await?;
+
+    for (attempt, generation) in [(first, 4), (later, 5), (again, 4)] {
+        let recorded = snapshot_store::get(pool, attempt)
+            .await?
+            .ok_or("no snapshot row")?
+            .generation()
+            .map(ExecutionGeneration::get);
+        assert_eq!(recorded, Some(generation));
+    }
+    let full = pplx_space_sbx_mgr_client::proto::ArtifactKind::Full as i32;
+    let identity = |id: LocalArtifactId| LocalArtifactBackupIdentity {
+        local_artifact_id: id.to_string(),
+        artifact_kind: full,
+    };
+    let captured_after = |later: LocalArtifactId, earlier: LocalArtifactId| {
+        let service = &fixture.service;
+        async move {
+            service
+                .get_artifact_backup_location(request_from_node(
+                    GetArtifactBackupLocationRequest {
+                        sandbox_id: sandbox_id.to_string(),
+                        readiness: Some(BackupReadinessQuery {
+                            artifact: Some(Artifact::CapturedAfter(LocalArtifactCapturedAfter {
+                                later: Some(identity(later)),
+                                earlier: Some(identity(earlier)),
+                            })),
+                        }),
+                        ..Default::default()
+                    },
+                    source_ip,
+                ))
+                .await
+                .map(|response| response.into_inner().ready)
+        }
+    };
+    assert_eq!(captured_after(newer, older).await?, Some(true));
+    assert_eq!(captured_after(older, newer).await?, Some(false));
+    assert_eq!(
+        captured_after(LocalArtifactId::new(), older).await?,
+        Some(false)
+    );
+    Ok(())
+}
+
+/// A registration whose node doesn't vouch that the generation is the
+/// capture's own is still admitted under it, but records no capture
+/// generation, so it orders nothing: a capture registered unvouched under a
+/// later generation doesn't read as captured after one vouched for under an
+/// earlier generation.
+#[tokio::test(flavor = "current_thread")]
+async fn an_unvouched_generation_fences_but_orders_nothing() -> TestResult {
+    use crate::proto::backup_readiness_query::Artifact;
+    use crate::proto::{
+        BackupReadinessQuery, LocalArtifactBackupIdentity, LocalArtifactCapturedAfter,
+    };
+    let Some(fixture) = cluster_fixture().await? else {
+        return Ok(());
+    };
+    let pool = &fixture.db.pool;
+    let (sandbox_id, source_ip, _) = seed_sandbox_on_source_node(pool).await?;
+    run_execution(pool, sandbox_id, 4).await?;
+    let (older, newer) = (LocalArtifactId::new(), LocalArtifactId::new());
+    let register = |local_artifact_id: LocalArtifactId, generation: i64, names_capture: bool| {
+        let service = &fixture.service;
+        async move {
+            let attempt = SnapshotId::new();
+            service
+                .begin_artifact_backup(request_from_node(
+                    BeginArtifactBackupRequest {
+                        execution_generation_names_capture: names_capture,
+                        ..teardown_backup_request(
+                            sandbox_id,
+                            local_artifact_id,
+                            attempt,
+                            generation,
+                        )
+                    },
+                    source_ip,
+                ))
+                .await?;
+            snapshot_store::upload::finalize_attempt(
+                pool,
+                attempt,
+                SnapshotState::Ready,
+                None,
+                None,
+            )
+            .await
+            .map_err(|error| tonic::Status::internal(error.to_string()))?
+            .ok_or_else(|| tonic::Status::internal("the attempt is not open"))?;
+            Ok::<_, tonic::Status>(attempt)
+        }
+    };
+    let vouched = register(older, 4, true).await?;
+    retire_execution(pool, sandbox_id, 4).await?;
+    run_execution(pool, sandbox_id, 5).await?;
+    let unvouched = register(newer, 5, false).await?;
+
+    for (attempt, recorded) in [(vouched, Some(4)), (unvouched, None)] {
+        let generation = snapshot_store::get(pool, attempt)
+            .await?
+            .ok_or("no snapshot row")?
+            .generation()
+            .map(ExecutionGeneration::get);
+        assert_eq!(generation, recorded);
+    }
+    let full = pplx_space_sbx_mgr_client::proto::ArtifactKind::Full as i32;
+    let identity = |id: LocalArtifactId| LocalArtifactBackupIdentity {
+        local_artifact_id: id.to_string(),
+        artifact_kind: full,
+    };
+    let ready = fixture
+        .service
+        .get_artifact_backup_location(request_from_node(
+            GetArtifactBackupLocationRequest {
+                sandbox_id: sandbox_id.to_string(),
+                readiness: Some(BackupReadinessQuery {
+                    artifact: Some(Artifact::CapturedAfter(LocalArtifactCapturedAfter {
+                        later: Some(identity(newer)),
+                        earlier: Some(identity(older)),
+                    })),
+                }),
+                ..Default::default()
+            },
+            source_ip,
+        ))
+        .await?
+        .into_inner()
+        .ready;
+    assert_eq!(ready, Some(false));
     Ok(())
 }

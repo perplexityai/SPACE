@@ -75,6 +75,11 @@ struct Cli {
     #[arg(long)]
     sandbox_cgroup_vcpu_count: Option<u32>,
 
+    /// Host memory reserved outside the parent sandbox cgroup, in MiB.
+    /// Defaults to 10% of host RAM when omitted.
+    #[arg(long)]
+    sandbox_cgroup_parent_memory_reserve_mib: Option<u64>,
+
     /// Node memory kept available in addition to a new sandbox cgroup demand, in MiB.
     #[arg(long)]
     memory_admission_reserve_mib: Option<u64>,
@@ -95,6 +100,7 @@ impl From<Cli> for NodeMgrRunConfig {
             service_port_ingress_isolation: cli.service_port_ingress_isolation,
             sandbox_cgroup_memory_mib: cli.sandbox_cgroup_memory_mib,
             sandbox_cgroup_vcpu_count: cli.sandbox_cgroup_vcpu_count,
+            sandbox_cgroup_parent_memory_reserve_mib: cli.sandbox_cgroup_parent_memory_reserve_mib,
             memory_admission_reserve_mib: cli.memory_admission_reserve_mib,
         }
     }
@@ -106,16 +112,16 @@ fn main() -> anyhow::Result<()> {
     #[cfg(target_os = "linux")]
     let signals = pplx_space_node_mgr::process_signals::ProcessShutdownSignals::install()
         .context("failed to route node-manager shutdown signals")?;
-    let runtime = pplx_space_common_svc::tokio_runtime::build_multi_thread_runtime()
+    let runtime = pplx_space_tokio_runtime::build_multi_thread_runtime()
         .context("failed to configure node-manager Tokio runtime")?;
     runtime.block_on(async {
-        let telemetry = pplx_space_common_svc::init_service(SERVICE_NAME)?;
+        let telemetry = pplx_space_service_host::init_service(SERVICE_NAME)?;
         #[cfg(target_os = "linux")]
         let shutdown_token = signals.shutdown_token();
         #[cfg(not(target_os = "linux"))]
-        let shutdown_token = pplx_space_common_svc::shutdown_token();
+        let shutdown_token = pplx_space_service_lifecycle::shutdown::shutdown_token();
         let result = pplx_space_node_mgr::run(cli.into(), shutdown_token).await;
-        pplx_space_common_svc::shutdown_telemetry(telemetry).await;
+        pplx_space_service_host::shutdown_telemetry(telemetry).await;
         Ok(result?)
     })
 }

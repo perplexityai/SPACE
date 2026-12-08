@@ -1,4 +1,4 @@
-use pplx_space_common_core::types::SandboxId;
+use pplx_space_sandbox_model::SandboxId;
 
 use super::*;
 use std::sync::{
@@ -14,11 +14,9 @@ use crate::{
     worker::WorkerApiService,
 };
 use axum::{Router, body::Body, routing::any};
-use pplx_space_common_svc::{
-    auth::{NodeApiAuthConfig, NodeApiAuthLayer, NodeRole},
-    bootstrap::wrap_grpc_client_channel,
-};
+use pplx_space_common_grpc::trace_grpc_client_transport as wrap_grpc_client_channel;
 use pplx_space_net_common::{NetworkPolicyV1, proto::PolicyAuthority};
+use pplx_space_rpc_auth::{NodeApiAuthConfig, NodeApiAuthLayer, NodeRole};
 use pplx_space_sbx_mgr_client::proto as sbx;
 use pplx_space_template_mgr_client::proto as tmpl;
 
@@ -136,6 +134,7 @@ enum Rpc {
     Adopt,
     Network,
     Lifecycle,
+    DurableCopy,
 }
 
 #[tokio::test]
@@ -149,7 +148,13 @@ async fn policy_rpc_authentication_reaches_handlers() {
         (true, "space-api", STATIC_TOKEN, false),
         (false, "space-api", STATIC_TOKEN, true),
     ] {
-        for rpc in [Rpc::Create, Rpc::Adopt, Rpc::Network, Rpc::Lifecycle] {
+        for rpc in [
+            Rpc::Create,
+            Rpc::Adopt,
+            Rpc::Network,
+            Rpc::Lifecycle,
+            Rpc::DurableCopy,
+        ] {
             let reviews = Arc::new(AtomicUsize::new(0));
             let auth = auth_layer(NodeRole::Worker, k8s, username, reviews.clone());
             let routes = tonic::service::Routes::new(WorkerApiServer::new(WorkerApiService::new(
@@ -167,6 +172,11 @@ async fn policy_rpc_authentication_reaches_handlers() {
                 (false, true, 0),
                 (false, true, 1_000_000),
             ] {
+                // A durable copy carries none of these policy fields, so it
+                // runs once per authentication mode.
+                if matches!(rpc, Rpc::DurableCopy) && (network || lifecycle || generation != 0) {
+                    continue;
+                }
                 let network_policy = network.then(|| (&NetworkPolicyV1::allow_all()).into());
                 let auto_lifecycle = lifecycle.then(sbx::AutoLifecyclePolicy::default);
                 let authority = PolicyAuthority::Cluster as i32;
@@ -225,9 +235,26 @@ async fn policy_rpc_authentication_reaches_handlers() {
                         ))
                         .await
                         .map(|_| ()),
+                    Rpc::DurableCopy => WorkerApiClient::new(service.clone())
+                        .create_sandbox_snapshot(bearer(
+                            sbx::CreateSnapshotRequest {
+                                sandbox_id: SandboxId::new().to_string(),
+                                source: Some(sbx::CreateSnapshotSource {
+                                    source: Some(
+                                        sbx::create_snapshot_source::Source::DurableArtifact(
+                                            Default::default(),
+                                        ),
+                                    ),
+                                }),
+                                ..Default::default()
+                            },
+                            token,
+                        ))
+                        .await
+                        .map(|_| ()),
                 };
                 if matches!(rpc, Rpc::Create) && result.is_ok() {
-                    use pplx_space_common_svc::template_lookup::TemplateLookupScope;
+                    use pplx_space_template_mgr_client::lookup_scope::TemplateLookupScope;
                     let expected = if trusted {
                         TemplateLookupScope::Cluster
                     } else {
@@ -236,7 +263,7 @@ async fn policy_rpc_authentication_reaches_handlers() {
                     assert_eq!(*forwarded_scope.lock().unwrap(), Some(expected.to_string()));
                 }
                 let requires_authority = match rpc {
-                    Rpc::Network | Rpc::Lifecycle => true,
+                    Rpc::Network | Rpc::Lifecycle | Rpc::DurableCopy => true,
                     Rpc::Create | Rpc::Adopt => network || lifecycle || generation != 0,
                 };
                 let allowed = trusted || !requires_authority;
@@ -323,6 +350,7 @@ async fn backend_with_scope(
                         name: "example-template".into(),
                         content_hash: Some(format!("sha256:{}", "a".repeat(64))),
                         tag: None,
+                        environment: None,
                     }),
                     state: "ready".into(),
                     ..Default::default()
@@ -369,10 +397,13 @@ async fn backend_with_scope(
         .expect("connect backend");
     let clients = BackendClients {
         sbx: SandboxManagerGrpcClient::new(wrap_grpc_client_channel(channel.clone())),
+        sbx_streams: SandboxManagerGrpcClient::new(wrap_grpc_client_channel(channel.clone())),
         node: NodeManagerGrpcClient::new(wrap_grpc_client_channel(channel.clone())),
         tmpl: TemplateManagerGrpcClient::new(wrap_grpc_client_channel(channel.clone())),
         build_mgr: pplx_space_build_mgr_client::client_with_token(channel, STATIC_TOKEN)
             .expect("backend bearer"),
+        sbx_successor: None,
+        write_handoff: Default::default(),
     };
     (clients, calls, shutdown, servers)
 }

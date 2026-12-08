@@ -1,11 +1,8 @@
 //! Internal activation RPCs hosted beside the API's existing lifecycle owner:
 //! ingress activation, and the native file access RPCs
 //! ([`crate::native_file_access`]).
-use pplx_space_common_core::types::{SandboxId, parse_grpc_timeout};
-use pplx_space_common_svc::{
-    auth,
-    ingress_admission::{IngressPreparationPermit, preparation_timeout},
-};
+use pplx_space_durations::parse_grpc_timeout;
+use pplx_space_ingress_admission::{IngressPreparationPermit, preparation_timeout};
 use pplx_space_node_api_client::{
     activation::IngressActivation,
     proto::{
@@ -14,6 +11,12 @@ use pplx_space_node_api_client::{
         ingress_activation_api_server::{IngressActivationApi, IngressActivationApiServer},
     },
 };
+use pplx_space_postgres_pool::Db;
+use pplx_space_rpc_auth as auth;
+use pplx_space_sandbox_lifecycle::implicit_wake::{ImplicitWakeQueue, ImplicitWakeQueueError};
+use pplx_space_sandbox_model::SandboxId;
+use pplx_space_sandbox_store::direct::sandbox_listing::Sandbox;
+use pplx_space_substrate::ExecutionActivityKind;
 use std::{future::Future, pin::Pin, sync::Arc};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use tonic::{Request, Response, Status};
@@ -77,6 +80,33 @@ impl IngressActivationApi for ActivationService {
     }
 }
 
+/// The session routes' implicit wake, which ingress queues through
+/// [`ImplicitWakeQueue`].
+struct SessionWakes {
+    db: Db,
+    /// Runs a wake it queues in this process when offered.
+    inline: crate::inline_operations::InlineLifecycle,
+}
+#[tonic::async_trait]
+impl ImplicitWakeQueue for SessionWakes {
+    async fn queue_implicit_wake(
+        &self,
+        sandbox: &Sandbox,
+        activity: ExecutionActivityKind,
+    ) -> Result<bool, ImplicitWakeQueueError> {
+        // The switch is read on every call, as the session routes read it.
+        crate::routes::public::sessions::queue_implicit_wake(
+            &self.db,
+            Some(&self.inline),
+            sandbox,
+            activity,
+            crate::public_sandbox_operations::implicit_wake_activity_enabled(),
+        )
+        .await
+        .map_err(ImplicitWakeQueueError::new)
+    }
+}
+
 pub(crate) type ActivationServer = Pin<Box<dyn Future<Output = Result<(), Status>> + Send>>;
 
 /// Only configured API deployments host the internal listener. Existing public
@@ -109,7 +139,10 @@ pub(crate) async fn server(
         activation: crate::controllers::sandbox::ingress_activation(
             state.pool.clone(),
             state.sandbox_controller.clone(),
-            state.inline_lifecycle.clone(),
+            Arc::new(SessionWakes {
+                db: state.pool.clone(),
+                inline: state.inline_lifecycle.clone(),
+            }),
             tasks,
             shutdown.clone(),
         ),
@@ -134,7 +167,7 @@ fn serve(
         .map_err(|error| Status::failed_precondition(error.to_string()))?;
     Ok(Box::pin(async move {
         server
-            .layer(pplx_space_common_svc::grpc_trace_layer())
+            .layer(pplx_space_grpc_server::grpc_trace_layer())
             .layer(auth_layer)
             .add_service(
                 IngressActivationApiServer::new(service)

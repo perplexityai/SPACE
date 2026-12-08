@@ -102,12 +102,13 @@ impl DecodeSandboxStatePublicationMetadataError {
 impl RawSandboxStatePublicationMetadata {
     pub fn decode(
         self,
-        state: SandboxState,
+        state: impl Into<SandboxStatus>,
     ) -> std::result::Result<
         SandboxStatePublicationMetadata,
         DecodeSandboxStatePublicationMetadataError,
     > {
-        if state == SandboxState::Quarantined {
+        let state = state.into();
+        if state.is_unowned(SandboxState::Quarantined) {
             let reason = required_trimmed(
                 self.quarantine_reason_code,
                 SandboxStatePublicationMetadataField::QuarantineReasonCode,
@@ -134,7 +135,7 @@ impl RawSandboxStatePublicationMetadata {
         )?
         .parse()
         .map_err(
-            |error: pplx_space_common_core::types::SandboxTransitionReceiptKindParseError| {
+            |error: pplx_space_sandbox_model::SandboxTransitionReceiptKindParseError| {
                 DecodeSandboxStatePublicationMetadataError::Invalid {
                     field: SandboxStatePublicationMetadataField::TransitionReceiptKind,
                     message: error.to_string(),
@@ -147,14 +148,14 @@ impl RawSandboxStatePublicationMetadata {
         )?
         .parse()
         .map_err(
-            |error: pplx_space_common_core::types::SandboxTransitionTargetStateParseError| {
+            |error: pplx_space_sandbox_model::SandboxTransitionTargetStateParseError| {
                 DecodeSandboxStatePublicationMetadataError::Invalid {
                     field: SandboxStatePublicationMetadataField::TransitionReceiptTargetState,
                     message: error.to_string(),
                 }
             },
         )?;
-        if target_state.as_str() != state.as_str() {
+        if state.unowned().map(|state| state.as_str()) != Some(target_state.as_str()) {
             return Err(DecodeSandboxStatePublicationMetadataError::Invalid {
                 field: SandboxStatePublicationMetadataField::TransitionReceiptTargetState,
                 message: format!("target {target_state} does not match row state {state}"),
@@ -262,7 +263,7 @@ pub enum MarkQuarantinedError {
     #[error("illegal transition into quarantined: {0}")]
     IllegalTransition(#[from] StateTransitionError),
     #[error("quarantined sandbox insert must use quarantined state, got {state}")]
-    NonQuarantinedInsert { state: SandboxState },
+    NonQuarantinedInsert { state: SandboxStatus },
 }
 
 pub(super) struct QuarantineEpisode<'a> {
@@ -273,33 +274,6 @@ pub(super) struct QuarantineEpisode<'a> {
     pub(super) reason_message: Option<&'a str>,
     pub(super) next_action: SandboxQuarantineNextAction,
     pub(super) timestamp: &'a str,
-}
-
-fn insert_quarantine_history(
-    conn: &Connection,
-    episode: &QuarantineEpisode<'_>,
-    quarantine_id: &str,
-    action: SandboxQuarantineHistoryAction,
-) -> Result<()> {
-    conn.execute(
-        "INSERT INTO sandbox_quarantine_history (
-             id, quarantine_id, sandbox_id, occurred_at, source, action,
-             reason_code, message, next_action, evidence_json
-         )
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, '{}')",
-        params![
-            uuid::Uuid::now_v7().to_string(),
-            quarantine_id,
-            episode.sandbox_id,
-            episode.timestamp,
-            episode.source.as_str(),
-            action.as_str(),
-            episode.reason_code.as_str(),
-            episode.reason_message,
-            episode.next_action.as_str()
-        ],
-    )?;
-    Ok(())
 }
 
 /// Cleanup can discard resident memory while retaining newer filesystem data.
@@ -450,12 +424,7 @@ pub(super) fn insert_new_quarantine_episode(
             episode.next_action.as_str()
         ],
     )?;
-    insert_quarantine_history(
-        conn,
-        episode,
-        &quarantine_id,
-        SandboxQuarantineHistoryAction::EnteredQuarantine,
-    )
+    Ok(())
 }
 
 pub fn insert_quarantined_sandbox_in_transaction(
@@ -466,9 +435,9 @@ pub fn insert_quarantined_sandbox_in_transaction(
     reason_message: &str,
     next_action: SandboxQuarantineNextAction,
 ) -> std::result::Result<(), MarkQuarantinedError> {
-    if params.state != SandboxState::Quarantined {
+    if params.state != InsertedStatus::Lifecycle(SandboxState::Quarantined) {
         return Err(MarkQuarantinedError::NonQuarantinedInsert {
-            state: params.state,
+            state: params.state.into(),
         });
     }
     let sandbox_id = params.id.to_string();
@@ -521,10 +490,13 @@ pub fn mark_quarantined(
         conn,
         id,
         None,
-        source,
-        reason_code,
-        reason_message,
-        next_action,
+        QuarantineEntry {
+            source,
+            reason_code,
+            reason_message,
+            failure_reason: None,
+            next_action,
+        },
     )?;
     Ok(())
 }
@@ -569,13 +541,6 @@ impl PauseFailedRecoveryTarget {
             Self::Paused => SandboxState::Paused,
         }
     }
-
-    pub(super) const fn history_action(self) -> SandboxQuarantineHistoryAction {
-        match self {
-            Self::Started => SandboxQuarantineHistoryAction::RecoveredToStarted,
-            Self::Paused => SandboxQuarantineHistoryAction::RecoveredToPaused,
-        }
-    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -584,11 +549,6 @@ pub enum PauseFailedRecoveryError {
     Database(#[from] Error),
     #[error("pause-failed sandbox state CAS affected {changed} rows for {sandbox_id}")]
     SandboxStateInvariant {
-        sandbox_id: SandboxId,
-        changed: usize,
-    },
-    #[error("pause-failed recovery history CAS affected {changed} rows for {sandbox_id}")]
-    HistoryInvariant {
         sandbox_id: SandboxId,
         changed: usize,
     },
@@ -659,35 +619,6 @@ pub fn recover_pause_failed_quarantine(
             changed,
         });
     }
-    let recorded = tx.execute(
-        "INSERT INTO sandbox_quarantine_history (
-             id, quarantine_id, sandbox_id, occurred_at, source, action,
-             reason_code, message, next_action, evidence_json
-         )
-         SELECT ?1, quarantine_id, sandbox_id, ?2, source, ?3,
-                reason_code, 'runtime state became definitive after pause failure',
-                NULL, evidence_json
-           FROM sandbox_quarantine_state
-          WHERE sandbox_id = ?4
-            AND quarantine_id = ?5
-            AND source = ?6
-            AND reason_code = ?7",
-        params![
-            uuid::Uuid::now_v7().to_string(),
-            now()?,
-            target.history_action().as_str(),
-            &sandbox_id,
-            &quarantine_id,
-            source,
-            reason
-        ],
-    )?;
-    if recorded != 1 {
-        return Err(PauseFailedRecoveryError::HistoryInvariant {
-            sandbox_id: *id,
-            changed: recorded,
-        });
-    }
     let cleared = tx.execute(
         "DELETE FROM sandbox_quarantine_state
           WHERE sandbox_id = ?1
@@ -706,7 +637,7 @@ pub fn recover_pause_failed_quarantine(
     emit_sandbox_state_event(
         &sandbox_id,
         SandboxEventType::QuarantineRecovered,
-        Some(SandboxState::Quarantined.as_str()),
+        Some(Ok(SandboxState::Quarantined.into())),
         reason,
         "recover_pause_failed_quarantine",
         target_state,
@@ -782,47 +713,91 @@ pub fn mark_quarantined_from_state(
     mark_quarantined_inner(
         conn,
         id,
-        Some(expected_state),
-        source,
-        reason_code,
-        reason_message,
-        next_action,
+        Some(expected_state.into()),
+        QuarantineEntry {
+            source,
+            reason_code,
+            reason_message,
+            failure_reason: None,
+            next_action,
+        },
     )
+}
+
+/// [`mark_quarantined_from_state`] for a suspend that lost its runtime
+/// without a capture of its own: the row records
+/// [`SUSPEND_PUBLISH_FAILED_NO_ARTIFACT_RUNTIME_GONE`] as its failure, so erase
+/// safety holds its retained filesystem as possibly the only copy, while the
+/// quarantine keeps `cause` as its message.
+pub fn mark_suspending_quarantined_retaining_only_copy(
+    conn: &Connection,
+    id: &str,
+    cause: &str,
+) -> std::result::Result<bool, MarkQuarantinedError> {
+    mark_quarantined_inner(
+        conn,
+        id,
+        Some(SandboxState::Suspending.into()),
+        QuarantineEntry {
+            source: SandboxQuarantineSource::SbxManager,
+            reason_code: SandboxQuarantineReasonCode::SuspendSnapshotPublicationFailed,
+            reason_message: cause,
+            failure_reason: Some(SUSPEND_PUBLISH_FAILED_NO_ARTIFACT_RUNTIME_GONE),
+            next_action: SandboxQuarantineNextAction::RequiresOperatorAttention,
+        },
+    )
+}
+
+/// What a quarantine records about why it was entered.
+struct QuarantineEntry<'a> {
+    source: SandboxQuarantineSource,
+    reason_code: SandboxQuarantineReasonCode,
+    reason_message: &'a str,
+    /// What the row records as its failure, which erase safety reads; `None`
+    /// records the reason message, as every quarantine but a suspend's
+    /// lost-runtime one does.
+    failure_reason: Option<&'a str>,
+    next_action: SandboxQuarantineNextAction,
 }
 
 fn mark_quarantined_inner(
     conn: &Connection,
     id: &str,
-    expected_state: Option<SandboxState>,
-    source: SandboxQuarantineSource,
-    reason_code: SandboxQuarantineReasonCode,
-    reason_message: &str,
-    next_action: SandboxQuarantineNextAction,
+    expected_state: Option<SandboxStatus>,
+    entry: QuarantineEntry<'_>,
 ) -> std::result::Result<bool, MarkQuarantinedError> {
+    let QuarantineEntry {
+        source,
+        reason_code,
+        reason_message,
+        failure_reason,
+        next_action,
+    } = entry;
     let reason_message = reason_message.trim();
     let reason_message = (!reason_message.is_empty()).then_some(reason_message);
-    let previous_state = current_state_label(conn, id)?;
-    if expected_state.is_some_and(|expected| {
-        previous_state
-            .as_deref()
-            .and_then(|state| state.parse::<SandboxState>().ok())
-            != Some(expected)
-    }) {
+    let failure_reason = failure_reason.or(reason_message);
+    // One read: the episode records the status label it entered from, the
+    // event the status or its stored text, and decisions read the status.
+    let previous_read = current_status_or_text(conn, id)?;
+    let previous_state = previous_read.as_ref().map(episode_status_label);
+    let previous_status = previous_read.clone().and_then(Result::ok);
+    if expected_state.is_some_and(|expected| previous_status != Some(expected)) {
         return Ok(false);
     }
     // A quarantined row keeps its episode. No production caller passes
     // `quarantined` as the expected state, so the check above already refuses
     // one there; only the test-only `mark_quarantined` reaches this.
-    if previous_state.as_deref() == Some(SandboxState::Quarantined.as_str()) {
+    if previous_status.is_some_and(|status| status.is_unowned(SandboxState::Quarantined)) {
         return Ok(false);
     }
-    if let Some(previous_state_label) = previous_state.as_deref() {
-        let previous_state_value = previous_state_label.parse::<SandboxState>().map_err(|_| {
-            MarkQuarantinedError::UnknownCurrentState {
-                state: previous_state_label.to_string(),
-            }
-        })?;
-        previous_state_value.transition(SandboxState::Quarantined)?;
+    if let Some(previous) = &previous_read {
+        let previous_status =
+            previous
+                .as_ref()
+                .map_err(|unknown| MarkQuarantinedError::UnknownCurrentState {
+                    state: unknown.to_string(),
+                })?;
+        previous_status.transition(SandboxState::Quarantined)?;
     }
     let ts = now()?;
 
@@ -830,6 +805,7 @@ fn mark_quarantined_inner(
     let changed = tx.execute(
         "UPDATE sandboxes
          SET state = 'quarantined',
+             cleanup_state = NULL,
              failure_reason = ?1,
              suspend_predecessor_artifact_id = NULL,
              restore_origin = NULL,
@@ -843,8 +819,17 @@ fn mark_quarantined_inner(
              transition_receipt_reason_code = NULL,
              state_changed_at = CASE WHEN state != 'quarantined' THEN ?2 ELSE state_changed_at END,
              updated_at = ?2
-         WHERE id = ?3 AND (?4 IS NULL OR state = ?4)",
-        params![reason_message, ts, id, previous_state.as_deref()],
+         WHERE id = ?3
+           AND (?4 IS NULL OR (state = ?4 AND cleanup_state IS ?5))",
+        params![
+            failure_reason,
+            ts,
+            id,
+            previous_status.map(|status| status.lifecycle().as_str()),
+            previous_status
+                .and_then(|status| status.cleanup())
+                .map(CleanupState::as_str),
+        ],
     )?;
     if changed == 0 {
         tracing::warn!(
@@ -871,13 +856,7 @@ fn mark_quarantined_inner(
     tx.commit()?;
 
     if changed != 0 {
-        emit_sandbox_quarantined_event(
-            id,
-            previous_state.as_deref(),
-            reason_code,
-            "mark_quarantined",
-            None,
-        );
+        emit_sandbox_quarantined_event(id, previous_read, reason_code, "mark_quarantined", None);
     }
     Ok(changed != 0)
 }

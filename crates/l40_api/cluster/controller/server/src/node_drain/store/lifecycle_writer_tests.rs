@@ -27,19 +27,26 @@
 
 use std::sync::{Arc, Mutex};
 
-use pplx_space_common_core::types::{LocalArtifactId, NodeId, SandboxId, SandboxLifecycle};
+use pplx_space_accounts::NodeId;
 use pplx_space_db_test_fixtures::{pg_test_db, pg_test_db_with_max_connections};
-use pplx_space_placement::StoredSandboxLifecycle;
-use pplx_space_placement::test_support::stored_lifecycle_matrix;
+use pplx_space_node_model::NodeRole;
+use pplx_space_node_registration_store::{K8sNodeRegistration, register_k8s_node};
+use pplx_space_sandbox_model::{SandboxId, SandboxLifecycle};
+use pplx_space_sandbox_store::StoredSandboxLifecycle;
+use pplx_space_sandbox_store::test_support::stored_lifecycle_matrix;
+use pplx_space_sandbox_test_fixtures::{DbError, matrix};
+use pplx_space_snapshot_model::LocalArtifactId;
 use pplx_space_test_env::TestResult;
 use sqlx::PgPool;
 
 use super::*;
 use crate::lifecycle_writer_test_support::{
-    ExecutionSeed, SandboxSeed, bounded, insert_execution, insert_node, insert_sandbox,
-    insert_snapshot, keeps_marker, kubernetes_substrate, pin_local_artifact, single_backend_pool,
+    ExecutionSeed, SandboxSeed, bounded, insert_execution, insert_sandbox, insert_snapshot,
+    keeps_marker, kubernetes_substrate, pin_local_artifact, pod_uid, single_backend_pool,
     wait_until_blocked,
 };
+use crate::node_drain::PHASE_TERMINATING;
+use pplx_space_sandbox_store::action_stamp::ActionStamp;
 
 mod restore_finalize;
 
@@ -47,7 +54,7 @@ mod restore_finalize;
 const LISTED: [SandboxLifecycle; 2] = [SandboxLifecycle::Started, SandboxLifecycle::Paused];
 
 /// The Postgres `sandboxes` columns a drain write moves.
-#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct Row {
     lifecycle: String,
     evacuation_restore_target: Option<String>,
@@ -73,21 +80,44 @@ impl Row {
             .to_owned(),
         }
     }
+
+    /// The columns of `record` a drain write moves.
+    fn of(record: sandbox_store::SandboxRecord) -> Self {
+        Self {
+            lifecycle: record.lifecycle,
+            evacuation_restore_target: record.evacuation_restore_target,
+            active_node_id: record.active_node_id,
+            placement: record.placement,
+        }
+    }
 }
 
 async fn row(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<Row> {
-    Ok(sqlx::query_as::<_, Row>(sql!(
-        "SELECT lifecycle, evacuation_restore_target, active_node_id, placement
-           FROM sandboxes WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .fetch_one(pool)
-    .await?)
+    let record = sandbox_store::get(pool, sandbox_id)
+        .await?
+        .ok_or_else(|| format!("sandbox {sandbox_id} has no row"))?;
+    Ok(Row::of(record))
 }
 
 async fn insert_forced_draining_node(pool: &PgPool) -> TestResult<NodeId> {
-    insert_node(pool, Some("draining"), Some("forced")).await
+    let node_id = NodeId::new();
+    super::tests::seed::register_node(
+        pool,
+        node_id,
+        &format!("synthetic-node-{node_id}"),
+        OBSERVED_UID,
+        "10.0.0.99",
+        "registered",
+    )
+    .await?;
+    super::tests::seed::start_drain(pool, node_id, PHASE_DRAINING, Some(NodeDrainMode::Forced))
+        .await?;
+    Ok(node_id)
 }
+
+/// The Kubernetes Node UID [`insert_forced_draining_node`] registers its
+/// worker under, which the gone-node give-ups are told they observed.
+const OBSERVED_UID: &str = "uid-observed";
 
 /// A `k8s` row in `lifecycle`, resident on `node_id` with a running
 /// execution, carrying `marker`.
@@ -151,17 +181,14 @@ fn evacuation_sink(
         let pool = suspend_pool.clone();
         let recorded = Arc::clone(&recorded);
         async move {
-            let to_substrate = |error: sqlx::Error| SubstrateError::Failed {
+            let to_substrate = |error: DbError| SubstrateError::Failed {
                 message: error.to_string(),
             };
-            let observed = sqlx::query_as::<_, Row>(sql!(
-                "SELECT lifecycle, evacuation_restore_target, active_node_id, placement
-                   FROM sandboxes WHERE id = $1"
-            ))
-            .bind(sandbox_id)
-            .fetch_one(&pool)
-            .await
-            .map_err(to_substrate)?;
+            let seed_failed =
+                |error: Box<dyn std::error::Error + Send + Sync>| SubstrateError::Failed {
+                    message: error.to_string(),
+                };
+            let observed = row(&pool, sandbox_id).await.map_err(seed_failed)?;
             recorded.lock().expect("recorder lock").push(observed);
             let (concurrent_lifecycle, outcome) = match suspend {
                 Suspend::Fails {
@@ -169,14 +196,9 @@ fn evacuation_sink(
                     commits_execution,
                 } => {
                     if commits_execution {
-                        sqlx::query(sql!(
-                            "UPDATE sandbox_k8s_executions SET state = 'suspended'
-                              WHERE sandbox_id = $1 AND active"
-                        ))
-                        .bind(sandbox_id)
-                        .execute(&pool)
-                        .await
-                        .map_err(to_substrate)?;
+                        commit_execution_suspend(&pool, sandbox_id)
+                            .await
+                            .map_err(seed_failed)?;
                     }
                     (
                         concurrent_lifecycle,
@@ -189,38 +211,12 @@ fn evacuation_sink(
                     concurrent_lifecycle,
                 } => {
                     let artifact_id = LocalArtifactId::new();
-                    let mut tx = pool.begin().await.map_err(to_substrate)?;
-                    sqlx::query(sql!(
-                        "UPDATE sandbox_k8s_executions
-                            SET active = FALSE, state = 'suspended', pod_ip = NULL,
-                                terminated_at = COALESCE(terminated_at, NOW()),
-                                updated_at = NOW()
-                          WHERE sandbox_id = $1 AND active"
-                    ))
-                    .bind(sandbox_id)
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(to_substrate)?;
-                    sqlx::query(sql!(
-                        "UPDATE sandboxes
-                            SET lifecycle = 'suspended', placement = 'unplaced',
-                                active_node_id = NULL, command_ready_pending = FALSE,
-                                current_local_artifact_id = $2,
-                                current_local_artifact_kind = 'full',
-                                current_local_artifact_origin = 'suspend'
-                          WHERE id = $1"
-                    ))
-                    .bind(sandbox_id)
-                    .bind(artifact_id)
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(to_substrate)?;
-                    tx.commit().await.map_err(to_substrate)?;
-                    sqlx::query(sql!("DELETE FROM nodes WHERE id = $1"))
-                        .bind(node_id)
-                        .execute(&pool)
+                    hand_off_suspend(&pool, sandbox_id, artifact_id)
                         .await
-                        .map_err(to_substrate)?;
+                        .map_err(seed_failed)?;
+                    remove_source_node(&pool, node_id)
+                        .await
+                        .map_err(seed_failed)?;
                     (
                         concurrent_lifecycle,
                         Ok(Some(PublishedLocalArtifact {
@@ -231,10 +227,7 @@ fn evacuation_sink(
                 }
             };
             if let Some(lifecycle) = concurrent_lifecycle {
-                sqlx::query(sql!("UPDATE sandboxes SET lifecycle = $2 WHERE id = $1"))
-                    .bind(sandbox_id)
-                    .bind(lifecycle)
-                    .execute(&pool)
+                matrix::stored_lifecycle(&pool, sandbox_id, lifecycle)
                     .await
                     .map_err(to_substrate)?;
             }
@@ -242,6 +235,66 @@ fn evacuation_sink(
         }
     });
     (sink, seen)
+}
+
+/// The node's commit of the suspend, as the Kubernetes substrate records it:
+/// the active generation-1 execution moves from `running` to `suspended`.
+async fn commit_execution_suspend(pool: &PgPool, sandbox_id: SandboxId) -> TestResult {
+    let committed = sandbox_store::k8s_executions::suspend::mark_committed(
+        pool,
+        sandbox_id,
+        1,
+        &pod_uid(sandbox_id, 1),
+        "suspended",
+        "running",
+    )
+    .await?;
+    if committed != 1 {
+        return Err(format!("sandbox {sandbox_id}: the active execution must commit").into());
+    }
+    Ok(())
+}
+
+/// `finish_suspended_execution`'s persisted handoff: in one transaction,
+/// record `artifact_id` (a full `suspend` artifact) on the `suspending` row
+/// and finalize it, which retires the active execution `suspended` and leaves
+/// the row `suspended` and unplaced without an active node.
+async fn hand_off_suspend(
+    pool: &PgPool,
+    sandbox_id: SandboxId,
+    artifact_id: LocalArtifactId,
+) -> TestResult {
+    let mut tx = pool.begin().await?;
+    if !sandbox_store::suspend::record_committed_artifact(
+        &mut *tx,
+        sandbox_id,
+        artifact_id,
+        ArtifactKind::Full,
+    )
+    .await?
+    {
+        return Err(format!("sandbox {sandbox_id}: the claimed row must be suspending").into());
+    }
+    sandbox_store::suspend::finalize_with_committed_artifact(
+        &mut *tx,
+        sandbox_id,
+        artifact_id,
+        ArtifactKind::Full,
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Terminate the source node under the evacuation, as an admin terminate
+/// does: move its drain to `terminating`, then delete the node with its
+/// tombstone.
+async fn remove_source_node(pool: &PgPool, node_id: NodeId) -> TestResult {
+    super::tests::seed::start_drain(pool, node_id, PHASE_TERMINATING, None).await?;
+    if !delete_terminating_node_and_record_tombstone(pool, node_id).await? {
+        return Err(format!("node {node_id} must be deleted").into());
+    }
+    Ok(())
 }
 
 fn seen(recorder: &Arc<Mutex<Vec<Row>>>) -> Vec<Row> {
@@ -314,6 +367,12 @@ async fn evacuation_claim_requires_residency_on_a_draining_node() -> TestResult 
         OnNode,
         OnOtherNode,
         Unplaced,
+        /// Targeting the draining node but active elsewhere: a pooled
+        /// sandbox woken onto another node.
+        TargetOnlyActiveElsewhere,
+        /// Targeting the draining node, active on no node: a pooled sandbox
+        /// woken by a substrate that records no node.
+        TargetOnlyNoActive,
     }
     let cases = [
         ("draining node", Some("draining"), Residency::OnNode, true),
@@ -336,28 +395,80 @@ async fn evacuation_claim_requires_residency_on_a_draining_node() -> TestResult 
             false,
         ),
         ("node not draining", None, Residency::OnNode, false),
+        (
+            "targeting the node, active on another",
+            Some("draining"),
+            Residency::TargetOnlyActiveElsewhere,
+            false,
+        ),
+        (
+            "targeting the node, active on none",
+            Some("draining"),
+            Residency::TargetOnlyNoActive,
+            false,
+        ),
     ];
 
     let db = pg_test_db().await?;
     let pool = &db.pool;
     for (case, phase, residency, claims) in cases {
-        let node_id = insert_node(pool, phase, Some("forced")).await?;
-        let sandbox_id = insert_resident(pool, node_id, "started", None).await?;
+        let node_id = match phase {
+            Some(phase) => {
+                super::tests::seed::draining_worker(
+                    pool,
+                    "10.0.0.99",
+                    phase,
+                    Some(NodeDrainMode::Forced),
+                )
+                .await?
+            }
+            None => super::tests::seed::worker(pool, "10.0.0.99").await?,
+        };
+        let sandbox_id = match residency {
+            // The claim must read the active node only: these rows name the
+            // draining node as their target alone.
+            Residency::TargetOnlyActiveElsewhere => {
+                super::tests::seed::pooled_and_woken(pool, node_id, Some(NodeId::new())).await?
+            }
+            Residency::TargetOnlyNoActive => {
+                super::tests::seed::pooled_and_woken(pool, node_id, None).await?
+            }
+            _ => insert_resident(pool, node_id, "started", None).await?,
+        };
         let active_node_id = match residency {
-            Residency::OnNode => Some(node_id),
+            // Already seeded where they end up.
+            Residency::OnNode
+            | Residency::TargetOnlyActiveElsewhere
+            | Residency::TargetOnlyNoActive => Some(node_id),
             Residency::OnOtherNode => Some(NodeId::new()),
             Residency::Unplaced => None,
         };
-        sqlx::query(sql!(
-            "UPDATE sandboxes
-                SET active_node_id = $2,
-                    placement = CASE WHEN $2::uuid IS NULL THEN 'unplaced' ELSE 'on_node' END
-              WHERE id = $1"
-        ))
-        .bind(sandbox_id)
-        .bind(active_node_id)
-        .execute(pool)
-        .await?;
+        match active_node_id {
+            // The pod was rescheduled onto another node.
+            Some(other) if other != node_id => {
+                sandbox_store::wake::record_pod_node_placement(
+                    &mut *pool.acquire().await?,
+                    sandbox_id,
+                    other,
+                )
+                .await?;
+            }
+            Some(_) => {}
+            // The pod was torn down: its execution retired, then the row
+            // unplaced.
+            None => {
+                sandbox_store::k8s_executions::retire::finish_active(pool, sandbox_id, "forgotten")
+                    .await?;
+                if !sandbox_store::pod_tracking::unplace_after_pod_teardown(
+                    &mut *pool.acquire().await?,
+                    sandbox_id,
+                )
+                .await?
+                {
+                    return Err(format!("{case}: the row must unplace").into());
+                }
+            }
+        }
         let before = row(pool, sandbox_id).await?;
         let (sink, recorder) = evacuation_sink(pool, pool, node_id, Suspend::FAILS);
 
@@ -477,12 +588,12 @@ async fn evacuation_after_the_suspend_handoff_leaves_the_handed_off_row() -> Tes
 #[tokio::test(flavor = "current_thread")]
 async fn evacuation_claim_waiting_on_a_row_lock_decides_on_the_committed_row() -> TestResult {
     enum Concurrent {
-        CommitLifecycle(&'static str),
+        CommitLifecycle(ActionStamp),
         CommitResidencyElsewhere,
         Rollback,
     }
     let cases = [
-        Concurrent::CommitLifecycle("stopped"),
+        Concurrent::CommitLifecycle(ActionStamp::Stop),
         Concurrent::CommitResidencyElsewhere,
         Concurrent::Rollback,
     ];
@@ -499,20 +610,23 @@ async fn evacuation_claim_waiting_on_a_row_lock_decides_on_the_committed_row() -
             .fetch_one(&mut *writer)
             .await?;
         match concurrent {
-            Concurrent::CommitLifecycle(lifecycle) => {
-                sqlx::query(sql!("UPDATE sandboxes SET lifecycle = $2 WHERE id = $1"))
-                    .bind(sandbox_id)
-                    .bind(lifecycle)
-                    .execute(&mut *writer)
-                    .await?;
+            Concurrent::CommitLifecycle(stamp) => {
+                if !sandbox_store::action_stamp::stamp_action_lifecycle(
+                    &mut *writer,
+                    sandbox_id,
+                    stamp,
+                )
+                .await?
+                {
+                    return Err(format!("the {stamp:?} stamp must land").into());
+                }
             }
             Concurrent::CommitResidencyElsewhere | Concurrent::Rollback => {
-                sqlx::query(sql!(
-                    "UPDATE sandboxes SET active_node_id = $2 WHERE id = $1"
-                ))
-                .bind(sandbox_id)
-                .bind(other_node_id)
-                .execute(&mut *writer)
+                sandbox_store::wake::record_pod_node_placement(
+                    &mut *writer,
+                    sandbox_id,
+                    other_node_id,
+                )
                 .await?;
             }
         }
@@ -527,9 +641,9 @@ async fn evacuation_claim_waiting_on_a_row_lock_decides_on_the_committed_row() -
         });
         bounded(wait_until_blocked(pool, claim_pid, writer_pid)).await?;
         let expected = match concurrent {
-            Concurrent::CommitLifecycle(lifecycle) => {
+            Concurrent::CommitLifecycle(stamp) => {
                 writer.commit().await?;
-                Row::new(lifecycle, None, Some(node_id))
+                Row::new(stamp.lifecycle().as_str(), None, Some(node_id))
             }
             Concurrent::CommitResidencyElsewhere => {
                 writer.commit().await?;
@@ -677,13 +791,7 @@ async fn cohort_restore_defers_rows_the_restore_sweep_would_not_list() -> TestRe
 // ---------------------------------------------------------------------------
 
 async fn set_target_node(pool: &PgPool, sandbox_id: SandboxId, node_id: NodeId) -> TestResult {
-    sqlx::query(sql!(
-        "UPDATE sandboxes SET target_node_id = $2 WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .bind(node_id)
-    .execute(pool)
-    .await?;
+    matrix::target_node(pool, sandbox_id, node_id).await?;
     Ok(())
 }
 
@@ -747,12 +855,13 @@ async fn mark_lost_fails_only_suspended_rows_without_a_durable_copy() -> TestRes
     Ok(())
 }
 
-/// The gone-node bulk give-up fails, and unmarks, every unmarked row
-/// resident on the node in a resident lifecycle, and no row resident
-/// elsewhere.
+/// The gone-node bulk give-up fails the ten VM/transition resident lifecycles
+/// by default, releases `created` rows to `unplaced` without failing them,
+/// spares `stopped` rows while `fail_gone_node_stopped_residents` is off, and
+/// fails unbacked `stopped` rows once enabled.
 #[tokio::test(flavor = "current_thread")]
 async fn gone_node_give_up_fails_only_resident_rows_of_the_node() -> TestResult {
-    fn resident(lifecycle: &str) -> bool {
+    fn failable_without_stopped(lifecycle: &str) -> bool {
         matches!(
             lifecycle,
             "creating"
@@ -772,56 +881,61 @@ async fn gone_node_give_up_fails_only_resident_rows_of_the_node() -> TestResult 
     let pool = &db.pool;
     let sink = sink_without_suspend(pool);
     let node_id = insert_forced_draining_node(pool).await?;
-    sqlx::query(sql!(
-        "INSERT INTO node_k8s (node_id, k8s_node_name, k8s_node_uid) VALUES ($1, $2, 'uid-observed')"
-    ))
-    .bind(node_id)
-    .bind(format!("synthetic-node-{node_id}"))
-    .execute(pool)
-    .await?;
 
-    let mut cases: Vec<(SandboxId, Row, bool)> = Vec::new();
+    let mut cases: Vec<(SandboxId, &'static str, Row)> = Vec::new();
     for stored in StoredSandboxLifecycle::all_as_str() {
         let sandbox_id = insert_resident(pool, node_id, stored, None).await?;
-        cases.push((sandbox_id, row(pool, sandbox_id).await?, resident(stored)));
+        cases.push((sandbox_id, stored, row(pool, sandbox_id).await?));
     }
     let elsewhere = insert_resident(pool, NodeId::new(), "started", None).await?;
-    cases.push((elsewhere, row(pool, elsewhere).await?, false));
+    cases.push((elsewhere, "elsewhere", row(pool, elsewhere).await?));
 
     let flipped = sink
-        .fail_resident_sandboxes_on_gone_node(node_id, Some("uid-observed"))
+        .fail_resident_sandboxes_on_gone_node(node_id, Some(OBSERVED_UID))
         .await?;
 
     let mut mismatches = Vec::new();
     let mut expected_flips = 0_u64;
-    for (sandbox_id, before, fails) in cases {
-        let expected = if fails {
+    let mut stopped_id = None;
+    for (sandbox_id, label, before) in &cases {
+        let expected = if *label == "elsewhere" {
+            before.clone()
+        } else if failable_without_stopped(label) {
             expected_flips += 1;
-            Row::new("failed", None, before.active_node_id)
+            given_up()
+        } else if *label == "created" {
+            Row::new("created", None, None)
         } else {
+            if *label == "stopped" {
+                stopped_id = Some(*sandbox_id);
+            }
             before.clone()
         };
-        let actual = row(pool, sandbox_id).await?;
+        let actual = row(pool, *sandbox_id).await?;
         if actual != expected {
-            mismatches.push(format!("{before:?}: row {actual:?}"));
+            mismatches.push(format!("{label} ({before:?}): row {actual:?}"));
         }
     }
     assert!(mismatches.is_empty(), "{mismatches:#?}");
-    assert_eq!(flipped, expected_flips);
+    assert_eq!(
+        flipped,
+        super::GoneNodeResidentGiveup::complete(expected_flips)
+    );
+
+    let sink_on = sink_without_suspend(pool).with_fail_gone_node_stopped_residents(true);
+    let flipped_on = sink_on
+        .fail_resident_sandboxes_on_gone_node(node_id, Some(OBSERVED_UID))
+        .await?;
+    assert_eq!(flipped_on, super::GoneNodeResidentGiveup::complete(1));
+    assert_eq!(row(pool, stopped_id.unwrap()).await?, given_up());
     Ok(())
 }
 
-/// The gone-node mark-lost fails a row targeted at the node only out of
-/// `suspended`, from every stored lifecycle; the trigger clears the marker
-/// with it. One column per seed: an unmarked row active and targeted on the
-/// node, then a row marked `started` and only targeted there. `A`: failed;
-/// `.`: refused, the row as it was. The lifecycle is compared exactly, so
-/// neither non-canonical value is failed.
-///
-/// Today's behaviour, pinned rather than endorsed: a failed `on_node` row
-/// keeps its active node and its `on_node` placement. The drained-node
-/// terminator's mark-lost does the opposite: it retires and unplaces such
-/// rows, and calls a dangling `active_node_id` a hazard.
+/// The gone-node mark-lost fails, retires, and unplaces a row targeted at the
+/// node only out of `suspended`, from every stored lifecycle; the trigger
+/// clears the marker with it. One column per seed: an unmarked row active and
+/// targeted on the node, then a row marked `started` and only targeted there.
+/// `A`: failed and unplaced; `.`: refused, the row as it was.
 #[tokio::test(flavor = "current_thread")]
 async fn gone_node_mark_lost_fails_only_suspended_rows() -> TestResult {
     const EXPECTED: &[&str] = &[
@@ -843,7 +957,6 @@ async fn gone_node_mark_lost_fails_only_suspended_rows() -> TestResult {
         "quarantined          .        .",
         "failed               .        .",
         "deleted              .        .",
-        "cleanup_required     .        .",
         "bogus                .        .",
         "_Suspended_          .        .",
     ];
@@ -851,13 +964,6 @@ async fn gone_node_mark_lost_fails_only_suspended_rows() -> TestResult {
     let pool = &db.pool;
     let sink = sink_without_suspend(pool);
     let node_id = insert_forced_draining_node(pool).await?;
-    sqlx::query(sql!(
-        "INSERT INTO node_k8s (node_id, k8s_node_name, k8s_node_uid) VALUES ($1, $2, 'uid-observed')"
-    ))
-    .bind(node_id)
-    .bind(format!("synthetic-node-{node_id}"))
-    .execute(pool)
-    .await?;
 
     let mut mismatches = Vec::new();
     for (stored, cells) in stored_lifecycle_matrix([None, Some("started")], EXPECTED) {
@@ -874,12 +980,12 @@ async fn gone_node_mark_lost_fails_only_suspended_rows() -> TestResult {
             set_target_node(pool, sandbox_id, node_id).await?;
 
             let flipped = sink
-                .mark_sandbox_lost_on_gone_node(sandbox_id, node_id, Some("uid-observed"))
+                .mark_sandbox_lost_on_gone_node(sandbox_id, node_id, Some(OBSERVED_UID))
                 .await?;
 
             let accepts = fails.applies();
             let expected = if accepts {
-                Row::new("failed", None, active_node_id)
+                given_up()
             } else {
                 Row::new(stored, marker, active_node_id)
             };
@@ -959,7 +1065,6 @@ async fn failed_on_node_give_up_claims_only_started_or_paused_residents() -> Tes
         "quarantined          .        .",
         "failed               .        .",
         "deleted              .        .",
-        "cleanup_required     .        .",
         "bogus                .        .",
         "_Suspended_          .        .",
     ];
@@ -1021,7 +1126,6 @@ async fn abandon_stale_claims_only_aged_unmarked_transients_of_the_node() -> Tes
         "quarantined          .        .",
         "failed               .        .",
         "deleted              .        .",
-        "cleanup_required     .        .",
         "bogus                .        .",
         "_Suspended_          .        .",
     ];
@@ -1131,10 +1235,12 @@ async fn give_up_claims_skip_a_locked_row() -> TestResult {
         let before = row(pool, sandbox_id).await?;
 
         let mut holder = pool.begin().await?;
-        sqlx::query(sql!("SELECT 1 FROM sandboxes WHERE id = $1 FOR UPDATE"))
-            .bind(sandbox_id)
-            .execute(&mut *holder)
-            .await?;
+        if sandbox_store::row_locks::lock_id(&mut *holder, sandbox_id)
+            .await?
+            .is_none()
+        {
+            return Err(format!("{give_up:?}: the holder must lock the row").into());
+        }
         let skipped = bounded(run(&sink, give_up, sandbox_id, node_id)).await?;
         assert_eq!(skipped, 0, "{give_up:?}");
         assert_eq!(row(pool, sandbox_id).await?, before, "{give_up:?}");

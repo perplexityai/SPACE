@@ -3,9 +3,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use super::write_gate::VmActivationAdmission;
 use super::*;
-use pplx_space_common_core::env::valid_positive_f64;
-use pplx_space_metrics::sandbox::admission::{
+use crate::activation_seal::ActivationInFlightToken;
+use pplx_space_env_vars::valid_positive_f64;
+use pplx_space_sandbox_metrics::admission::{
     AdmissionDecision, AdmissionOperationClass, AdmissionPermitOutcome, AdmissionQueueOutcome,
     AdmissionRejectReason,
 };
@@ -33,6 +35,10 @@ pub(super) struct ActivationCleanupGuard {
     runtime_label: SandboxRuntimeLabel,
     cleanup: Option<ActivationCleanup>,
     permit: Option<ActivationAdmissionPermit>,
+    /// Held until the guard is consumed or dropped, which is when the
+    /// activation's last step, its detached finalizer included, has finished
+    /// or handed its failure to cleanup.
+    in_flight: Option<ActivationInFlightToken>,
     interrupted_reason_code: SandboxQuarantineReasonCode,
     interrupted_reason: &'static str,
     failure_reason: Option<String>,
@@ -55,6 +61,7 @@ impl ActivationCleanupGuard {
             runtime_label,
             cleanup: Some(Box::new(cleanup)),
             permit: None,
+            in_flight: None,
             interrupted_reason_code,
             interrupted_reason,
             failure_reason: None,
@@ -65,8 +72,15 @@ impl ActivationCleanupGuard {
         self.runtime_label = runtime_label;
     }
 
+    #[cfg(test)]
     pub(super) fn admit(&mut self, permit: ActivationAdmissionPermit) {
         self.permit = Some(permit);
+    }
+
+    pub(super) fn admit_activation(&mut self, admission: VmActivationAdmission) {
+        let (permit, in_flight) = admission.into_parts();
+        self.permit = Some(permit);
+        self.in_flight = Some(in_flight);
     }
 
     pub(super) fn cleanup(mut self) {
@@ -115,7 +129,7 @@ impl ActivationCleanupGuard {
 
     pub(super) fn mark_permit_failed(&mut self) {
         if let Some(permit) = self.permit.as_mut() {
-            permit.outcome = AdmissionPermitOutcome::Failed;
+            permit.mark_failed();
         }
     }
 
@@ -262,12 +276,42 @@ impl SandboxStartExecutionPath {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum ActivationAdmissionKind {
+pub(crate) enum ActivationAdmissionKind {
+    Cold,
+    Restore,
+    ResidentResume,
+}
+
+impl ActivationAdmissionKind {
+    #[cfg(test)]
+    pub(super) const ALL: [Self; 3] = [Self::Cold, Self::Restore, Self::ResidentResume];
+
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Cold => "cold",
+            Self::Restore => "restore",
+            Self::ResidentResume => "resident_resume",
+        }
+    }
+
+    /// The limiter class that meters this kind, if one does.
+    pub(super) const fn limited(self) -> Option<LimitedActivationKind> {
+        match self {
+            Self::Cold => Some(LimitedActivationKind::Cold),
+            Self::Restore => Some(LimitedActivationKind::Restore),
+            Self::ResidentResume => None,
+        }
+    }
+}
+
+/// The activation kinds [`ActivationAdmissionLimiter`] meters.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum LimitedActivationKind {
     Cold,
     Restore,
 }
 
-impl ActivationAdmissionKind {
+impl LimitedActivationKind {
     fn as_str(self) -> &'static str {
         match self {
             Self::Cold => "cold_activation",
@@ -290,6 +334,28 @@ impl ActivationAdmissionKind {
     }
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    /// Records each kind [`SandboxManagerService::admit_vm_activation`] is
+    /// asked to admit, so a test can see which launch path reached it.
+    pub(super) static REQUESTED_VM_ACTIVATIONS: Arc<std::sync::Mutex<Vec<ActivationAdmissionKind>>>;
+}
+
+/// `future` under the caller's [`REQUESTED_VM_ACTIVATIONS`], if it has one,
+/// for work a request hands to a spawned task, which doesn't inherit it.
+#[cfg(test)]
+pub(super) fn inherit_requested_vm_activations<F: std::future::Future>(
+    future: F,
+) -> impl std::future::Future<Output = F::Output> {
+    let requested = REQUESTED_VM_ACTIVATIONS.try_with(Arc::clone).ok();
+    async move {
+        match requested {
+            Some(requested) => REQUESTED_VM_ACTIVATIONS.scope(requested, future).await,
+            None => future.await,
+        }
+    }
+}
+
 #[derive(Debug)]
 struct ActivationInFlight {
     cold: AtomicUsize,
@@ -297,10 +363,10 @@ struct ActivationInFlight {
 }
 
 impl ActivationInFlight {
-    fn counter(&self, kind: ActivationAdmissionKind) -> &AtomicUsize {
+    fn counter(&self, kind: LimitedActivationKind) -> &AtomicUsize {
         match kind {
-            ActivationAdmissionKind::Cold => &self.cold,
-            ActivationAdmissionKind::Restore => &self.restore,
+            LimitedActivationKind::Cold => &self.cold,
+            LimitedActivationKind::Restore => &self.restore,
         }
     }
 }
@@ -326,14 +392,14 @@ struct ActivationAdmissionRejection {
 }
 
 struct AdmissionQueueMetricGuard {
-    kind: ActivationAdmissionKind,
+    kind: LimitedActivationKind,
     started_at: Instant,
     outcome: AdmissionQueueOutcome,
     reason: AdmissionRejectReason,
 }
 
 impl AdmissionQueueMetricGuard {
-    fn new(kind: ActivationAdmissionKind, started_at: Instant) -> Self {
+    fn new(kind: LimitedActivationKind, started_at: Instant) -> Self {
         Self {
             kind,
             started_at,
@@ -351,7 +417,7 @@ impl AdmissionQueueMetricGuard {
 
 impl Drop for AdmissionQueueMetricGuard {
     fn drop(&mut self) {
-        pplx_space_metrics::sandbox::admission::node_queue_wait(
+        pplx_space_sandbox_metrics::admission::node_queue_wait(
             self.kind.metric_class(),
             self.outcome,
             self.reason,
@@ -373,8 +439,8 @@ impl ActivationAdmissionLimiter {
 
     pub(super) fn with_config(config: ActivationAdmissionConfig) -> Self {
         let config = sanitize_config(config);
-        pplx_space_metrics::sandbox::admission::node_refill_rps(config.refill_rps);
-        pplx_space_metrics::sandbox::admission::node_max_concurrent(
+        pplx_space_sandbox_metrics::admission::node_refill_rps(config.refill_rps);
+        pplx_space_sandbox_metrics::admission::node_max_concurrent(
             config.max_concurrent_activations,
         );
         Self {
@@ -397,13 +463,13 @@ impl ActivationAdmissionLimiter {
     }
 
     #[cfg(test)]
-    pub(super) fn in_flight_for(&self, kind: ActivationAdmissionKind) -> usize {
+    pub(super) fn in_flight_for(&self, kind: LimitedActivationKind) -> usize {
         self.in_flight_by_kind.counter(kind).load(Ordering::SeqCst)
     }
 
     pub(super) async fn acquire(
         &self,
-        kind: ActivationAdmissionKind,
+        kind: LimitedActivationKind,
         sandbox_id: &str,
     ) -> Result<ActivationAdmissionPermit, Status> {
         self.acquire_with_timeout(kind, sandbox_id, DEFAULT_WAIT_TIMEOUT)
@@ -412,12 +478,12 @@ impl ActivationAdmissionLimiter {
 
     async fn acquire_with_timeout(
         &self,
-        kind: ActivationAdmissionKind,
+        kind: LimitedActivationKind,
         sandbox_id: &str,
         wait_timeout: Duration,
     ) -> Result<ActivationAdmissionPermit, Status> {
-        pplx_space_metrics::sandbox::admission::node_refill_rps(self.config.refill_rps);
-        pplx_space_metrics::sandbox::admission::node_max_concurrent(
+        pplx_space_sandbox_metrics::admission::node_refill_rps(self.config.refill_rps);
+        pplx_space_sandbox_metrics::admission::node_max_concurrent(
             self.config.max_concurrent_activations,
         );
         let queued_at = Instant::now();
@@ -476,7 +542,7 @@ impl ActivationAdmissionLimiter {
     #[cfg(test)]
     pub(super) fn try_acquire(
         &self,
-        kind: ActivationAdmissionKind,
+        kind: LimitedActivationKind,
     ) -> Result<ActivationAdmissionPermit, Status> {
         match self.try_acquire_inner(kind) {
             Ok(permit) => Ok(permit),
@@ -489,7 +555,7 @@ impl ActivationAdmissionLimiter {
 
     fn try_acquire_inner(
         &self,
-        kind: ActivationAdmissionKind,
+        kind: LimitedActivationKind,
     ) -> Result<ActivationAdmissionPermit, ActivationAdmissionRejection> {
         let metric_class = kind.metric_class();
         let permit = match self.semaphore.clone().try_acquire_owned() {
@@ -530,34 +596,36 @@ impl ActivationAdmissionLimiter {
             .counter(kind)
             .fetch_add(1, Ordering::SeqCst)
             + 1;
-        pplx_space_metrics::sandbox::admission::node_decision(
+        pplx_space_sandbox_metrics::admission::node_decision(
             metric_class,
             AdmissionDecision::Accepted,
             AdmissionRejectReason::None,
         );
-        pplx_space_metrics::sandbox::admission::node_in_flight(in_flight);
-        pplx_space_metrics::sandbox::admission::node_operation_in_flight(
+        pplx_space_sandbox_metrics::admission::node_in_flight(in_flight);
+        pplx_space_sandbox_metrics::admission::node_operation_in_flight(
             metric_class,
             operation_in_flight,
         );
-        Ok(ActivationAdmissionPermit {
-            _permit: permit,
-            in_flight: self.in_flight.clone(),
-            in_flight_by_kind: Arc::clone(&self.in_flight_by_kind),
-            kind,
-            started_at: Instant::now(),
-            outcome: AdmissionPermitOutcome::Cancelled,
-        })
+        Ok(ActivationAdmissionPermit::Limited(
+            LimitedActivationPermit {
+                _permit: permit,
+                in_flight: self.in_flight.clone(),
+                in_flight_by_kind: Arc::clone(&self.in_flight_by_kind),
+                kind,
+                started_at: Instant::now(),
+                outcome: AdmissionPermitOutcome::Cancelled,
+            },
+        ))
     }
 
-    fn emit_rejection(&self, kind: ActivationAdmissionKind, reason: AdmissionRejectReason) {
-        pplx_space_metrics::sandbox::admission::node_refill_rps(self.config.refill_rps);
-        pplx_space_metrics::sandbox::admission::node_decision(
+    fn emit_rejection(&self, kind: LimitedActivationKind, reason: AdmissionRejectReason) {
+        pplx_space_sandbox_metrics::admission::node_refill_rps(self.config.refill_rps);
+        pplx_space_sandbox_metrics::admission::node_decision(
             kind.metric_class(),
             AdmissionDecision::Rejected,
             reason,
         );
-        pplx_space_metrics::sandbox::admission::node_in_flight(self.in_flight());
+        pplx_space_sandbox_metrics::admission::node_in_flight(self.in_flight());
     }
 
     fn consume_token(&self) -> Result<(), Duration> {
@@ -580,23 +648,47 @@ impl ActivationAdmissionLimiter {
     }
 }
 
+/// Launch-time admission for one VM launch or resume, from
+/// [`SandboxManagerService::admit_vm_activation`].
 #[derive(Debug)]
-pub(super) struct ActivationAdmissionPermit {
+pub(super) enum ActivationAdmissionPermit {
+    /// Holds a slot of [`ActivationAdmissionLimiter`] until dropped.
+    Limited(LimitedActivationPermit),
+    /// Holds no limiter capacity.
+    Unlimited,
+}
+
+impl ActivationAdmissionPermit {
+    pub(super) fn finish(self, outcome: AdmissionPermitOutcome) {
+        if let Self::Limited(permit) = self {
+            permit.finish(outcome);
+        }
+    }
+
+    fn mark_failed(&mut self) {
+        if let Self::Limited(permit) = self {
+            permit.outcome = AdmissionPermitOutcome::Failed;
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct LimitedActivationPermit {
     _permit: OwnedSemaphorePermit,
     in_flight: Arc<AtomicUsize>,
     in_flight_by_kind: Arc<ActivationInFlight>,
-    kind: ActivationAdmissionKind,
+    kind: LimitedActivationKind,
     started_at: Instant,
     outcome: AdmissionPermitOutcome,
 }
 
-impl ActivationAdmissionPermit {
-    pub(super) fn finish(mut self, outcome: AdmissionPermitOutcome) {
+impl LimitedActivationPermit {
+    fn finish(mut self, outcome: AdmissionPermitOutcome) {
         self.outcome = outcome;
     }
 }
 
-impl Drop for ActivationAdmissionPermit {
+impl Drop for LimitedActivationPermit {
     fn drop(&mut self) {
         let in_flight = self
             .in_flight
@@ -607,12 +699,12 @@ impl Drop for ActivationAdmissionPermit {
             .counter(self.kind)
             .fetch_sub(1, Ordering::SeqCst)
             .saturating_sub(1);
-        pplx_space_metrics::sandbox::admission::node_in_flight(in_flight);
-        pplx_space_metrics::sandbox::admission::node_operation_in_flight(
+        pplx_space_sandbox_metrics::admission::node_in_flight(in_flight);
+        pplx_space_sandbox_metrics::admission::node_operation_in_flight(
             self.kind.metric_class(),
             operation_in_flight,
         );
-        pplx_space_metrics::sandbox::admission::node_permit_hold(
+        pplx_space_sandbox_metrics::admission::node_permit_hold(
             self.kind.metric_class(),
             self.outcome,
             elapsed_ms(self.started_at),

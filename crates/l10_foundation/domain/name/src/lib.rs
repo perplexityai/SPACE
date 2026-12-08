@@ -1,0 +1,159 @@
+//! Validated DNS host names.
+//!
+//! `DomainName` is a lowercased host name of at least two labels; parsing
+//! trims surrounding whitespace and trailing dots. `WildcardDomainName` is a
+//! `*.suffix` pattern that matches names strictly below its suffix.
+
+#[cfg(feature = "serde")]
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
+
+use std::fmt;
+use std::str::FromStr;
+
+#[derive(Debug, thiserror::Error)]
+pub enum DomainNameParseError {
+    #[error("domain '{0}' must be a valid DNS name")]
+    InvalidDomain(String),
+    #[error("wildcard domain '{0}' must be in the form *.example.com")]
+    InvalidWildcardDomain(String),
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct DomainName(String);
+
+impl DomainName {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl FromStr for DomainName {
+    type Err = DomainNameParseError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        normalize_domain(value)
+            .map(Self)
+            .ok_or_else(|| DomainNameParseError::InvalidDomain(value.to_string()))
+    }
+}
+
+impl fmt::Display for DomainName {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+#[cfg(feature = "serde")]
+impl Serialize for DomainName {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_str(&self.0)
+    }
+}
+
+#[cfg(feature = "serde")]
+impl<'de> Deserialize<'de> for DomainName {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        String::deserialize(deserializer)?
+            .parse()
+            .map_err(de::Error::custom)
+    }
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct WildcardDomainName(DomainName);
+
+impl WildcardDomainName {
+    pub fn matches(&self, domain: &str) -> bool {
+        domain
+            .parse::<DomainName>()
+            .is_ok_and(|domain| self.matches_domain_name(&domain))
+    }
+
+    pub fn matches_domain_name(&self, domain: &DomainName) -> bool {
+        let suffix = self.0.as_str();
+        domain
+            .as_str()
+            .strip_suffix(suffix)
+            .is_some_and(|prefix| prefix.ends_with('.') && prefix.len() > 1)
+    }
+}
+
+impl FromStr for WildcardDomainName {
+    type Err = DomainNameParseError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        let Some(suffix) = value.strip_prefix("*.") else {
+            return Err(DomainNameParseError::InvalidWildcardDomain(
+                value.to_string(),
+            ));
+        };
+        let suffix = DomainName::from_str(suffix)
+            .map_err(|_| DomainNameParseError::InvalidWildcardDomain(value.to_string()))?;
+        Ok(Self(suffix))
+    }
+}
+
+impl fmt::Display for WildcardDomainName {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "*.{}", self.0)
+    }
+}
+
+#[cfg(feature = "serde")]
+impl Serialize for WildcardDomainName {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_str(&self.to_string())
+    }
+}
+
+#[cfg(feature = "serde")]
+impl<'de> Deserialize<'de> for WildcardDomainName {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        String::deserialize(deserializer)?
+            .parse()
+            .map_err(de::Error::custom)
+    }
+}
+
+fn normalize_domain(value: &str) -> Option<String> {
+    let value = value.trim().trim_end_matches('.').to_ascii_lowercase();
+    if value.is_empty() || value.len() > 253 || value.contains('*') {
+        return None;
+    }
+    let labels = value.split('.').collect::<Vec<_>>();
+    if labels.len() < 2 {
+        return None;
+    }
+    if labels.iter().all(|label| valid_domain_label(label)) {
+        Some(value)
+    } else {
+        None
+    }
+}
+
+fn valid_domain_label(label: &str) -> bool {
+    if label.is_empty() || label.len() > 63 {
+        return false;
+    }
+    let bytes = label.as_bytes();
+    bytes.first().is_some_and(u8::is_ascii_alphanumeric)
+        && bytes.last().is_some_and(u8::is_ascii_alphanumeric)
+        && bytes
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'-')
+}
+
+#[cfg(test)]
+mod tests;

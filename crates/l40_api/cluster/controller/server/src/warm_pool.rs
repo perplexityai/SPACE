@@ -1,9 +1,15 @@
-use std::any::Any;
+mod node_health;
+mod pass;
+mod probe;
+mod slot_lifecycle;
+mod sweeps;
+mod telemetry;
+mod template_annotations;
+
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
-use std::net::{IpAddr, SocketAddr};
 use std::panic::AssertUnwindSafe;
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -11,65 +17,73 @@ use futures_util::{
     FutureExt,
     stream::{self, StreamExt},
 };
-use k8s_openapi::api::core::v1::{Node, Pod};
-use kube::{
-    Api, Client, Error as KubeError,
-    api::{DeleteParams, ListParams, Patch, PatchParams, PostParams},
-    runtime::reflector::Store,
-};
-use pplx_space_api::controllers::substrate::kubernetes::{SandboxPodKey, SandboxPodView};
-use pplx_space_api::controllers::substrate::{
-    ReflectorReady, Substrate, SubstrateAdapter, connect_worker,
-};
+use k8s_openapi::api::core::v1::Node;
+#[cfg(test)]
+use k8s_openapi::api::core::v1::Pod;
+#[cfg(test)]
+use kube::Api;
+use kube::{Client, Error as KubeError, runtime::reflector::Store};
+use pplx_space_api::controllers::substrate::environment_placement::pool_pod_environment;
+use pplx_space_api::controllers::substrate::kubernetes::SandboxPodView;
+use pplx_space_api::controllers::substrate::{ReflectorReady, Substrate};
 use pplx_space_api::node_group_placement::{
     NodeGroupPlacementResolveError, NodeGroupPlacementResolver, PlacementSubject,
     ResolvePath as NodeGroupResolvePath, ResolvedPlacement,
 };
 use pplx_space_cluster_pool::{
-    AutoscaleRun, InvalidPoolConfigRow, NewPoolSlot, PoolConfig, PoolConfigRead, PoolSlot,
-    PoolSlotCounts, PoolSlotState, WarmPoolStore,
+    PoolConfig, PoolConfigRead, PoolSlot, PoolSlotCounts, WarmPoolStore,
 };
-use pplx_space_common_core::kubernetes::NodeGroupPlacement;
-use pplx_space_common_core::{
-    kubernetes::{
-        DEFAULT_SANDBOX_PROXY_PORT, SANDBOX_POOL_ROLE_WARM, SandboxPodConfigValues,
-        TEMPLATE_PRESENT_LABEL_VALUE, template_build_presence_label_key,
-        template_write_annotation_key_for,
-    },
-    types::{SandboxId, TemplateArtifactDigest, TemplateReference},
-};
-use pplx_space_common_svc::space_api_route::wait_ready_lifecycle_request;
-use pplx_space_metrics::warm_pool::{
-    ProbeOutcome, ProbeStep, ProbeStepOutcome, PromoteOutcome, SlotDeleteReason,
-};
-use pplx_space_sandbox_store::delete::delete_with_dependents;
-use pplx_space_sbx_mgr_client::proto::SpacedWaitReadyRequest;
+use pplx_space_postgres_pool::Db;
+use pplx_space_sandbox_pod::{DEFAULT_SANDBOX_PROXY_PORT, PodEnvironment, SandboxPodConfigValues};
 use time::{Duration as TimeDuration, OffsetDateTime};
 use tokio::{
     sync::Semaphore,
     time::{MissedTickBehavior, interval},
 };
 use tokio_util::sync::CancellationToken;
-use tonic::{Code, transport::Endpoint};
 use tracing::Instrument;
 use uuid::Uuid;
 
-use self::pass::{AutoscaleOutcome, ConfigStage, PassReport};
+use crate::env_config::EnvConfig;
 
-use crate::pod::{build_pool_pod, pool_pod_name, ready_pod_metadata};
+use self::node_health::{NodeEvictionScope, NodeHealthSnapshot};
+use self::pass::{AutoscaleOutcome, ConfigStage, PassReport};
+use self::probe::SbxManagerWarmSlotReadyProbe;
+use self::slot_lifecycle::{
+    DeferredConfigRefill, ObserveWarmingOutcome, UnscheduledReapBackoffState,
+    cached_warm_pods_by_name, unscheduled_warming_slot_timeout_from,
+};
+#[cfg(test)]
+use self::slot_lifecycle::{
+    UNSCHEDULED_WARMING_TIMEOUT_ENV, create_warming_slots, effective_warming_slot_timeout,
+    pod_is_scheduler_unschedulable, should_cleanup_warming_slot_after_create_error,
+};
+use self::sweeps::ReceiptBackstopState;
+use self::telemetry::{
+    ConfigInventoryPublication, ConfigInventoryState, ConfigReconcileResult, emit_config_inventory,
+    emit_reconcile_config_states, emit_slot_gauges, panic_payload_message, report_autoscale_run,
+    report_invalid_config_rows, retired_configs_to_emit,
+};
+use self::template_annotations::{required_pool_environment, template_write_annotation_result};
 
 /// Why a warm-pool tick, stage, or startup read failed. `Io` is every
 /// Postgres, Kubernetes, and substrate failure with its type erased: the tick
 /// loop only logs and counts them, and a per-source variant for each of the
-/// dozen sources would be an enum nobody matches on.
+/// dozen sources would be an enum nobody matches on. `Shutdown` signals clean
+/// cancellation via `shutdown_token` so in-flight passes stop promptly on
+/// `SIGTERM` without recording synthetic failure metrics.
 #[derive(Debug, thiserror::Error)]
 pub enum WarmPoolError {
     #[error(transparent)]
-    PodConfig(#[from] pplx_space_common_core::kubernetes::NodeSelectorLabelsParseError),
+    PodConfig(#[from] pplx_space_sandbox_pod::NodeSelectorLabelsParseError),
     #[error("warm slot create semaphore closed")]
     CreatePermitsClosed(#[source] tokio::sync::AcquireError),
+    #[error("warm slot observe semaphore closed")]
+    ObservePermitsClosed(#[source] tokio::sync::AcquireError),
     #[error("warm pool config reconcile worker panicked: {0}")]
     WorkerPanicked(String),
+    #[error("warm pool reconcile cancelled by shutdown")]
+    Shutdown,
     #[error(transparent)]
     Io(Box<dyn std::error::Error + Send + Sync + 'static>),
 }
@@ -78,6 +92,10 @@ impl WarmPoolError {
     fn io(source: impl std::error::Error + Send + Sync + 'static) -> Self {
         Self::Io(Box::new(source))
     }
+
+    fn is_shutdown(&self) -> bool {
+        matches!(self, Self::Shutdown)
+    }
 }
 
 impl<E> From<TimedIoError<E>> for WarmPoolError
@@ -85,7 +103,10 @@ where
     E: std::error::Error + Send + Sync + 'static,
 {
     fn from(source: TimedIoError<E>) -> Self {
-        Self::io(source)
+        match source {
+            TimedIoError::Shutdown => Self::Shutdown,
+            other => Self::io(other),
+        }
     }
 }
 
@@ -99,11 +120,10 @@ pub const DEFAULT_MAX_CONCURRENT_CONFIGS: usize = 8;
 pub const MAX_RECONCILE_CONFIG_CONCURRENCY: usize = 16;
 const RECONCILE_CONFIG_RETIREMENT_GRACE: Duration = Duration::from_secs(10 * 60);
 const CONFIG_INVENTORY_HEARTBEAT: Duration = Duration::from_secs(5 * 60);
-const WARM_SLOT_STARTED_PROBE_TIMEOUT: Duration = Duration::from_millis(300);
-const WARM_SLOT_STARTED_CONNECT_TIMEOUT: Duration = Duration::from_millis(150);
-const WARM_SLOT_STARTED_PROBE_MAX_RETRIES: usize = 2;
-const WARM_SLOT_STARTED_PROBE_RETRY_BASE_DELAY: Duration = Duration::from_millis(40);
-const WARM_SLOT_STARTED_PROBE_RETRY_JITTER: Duration = Duration::from_millis(40);
+/// Short uncancelled budget bounding post-`SIGTERM` Kubernetes pod cleanup and
+/// DB row finalization after an in-flight pod mutation, preventing leaked rows
+/// while staying well within the controller's 10s lease-drain window.
+const FINALIZE_AFTER_K8S_MUTATION_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Hard ceiling on warm-slot creations kept in flight across all concurrently
 /// reconciled pool configs.
@@ -115,34 +135,24 @@ const WARM_SLOT_STARTED_PROBE_RETRY_JITTER: Duration = Duration::from_millis(40)
 /// workers from multiplying Kubernetes and node-manager pressure.
 pub const MAX_WARM_SLOT_CREATE_CONCURRENCY: usize = 16;
 
+/// Hard ceiling on warming-slot readiness observations kept in flight across
+/// all concurrently reconciled pool configs.
+///
+/// Each observation probes the warming pod's guest runtime and may update
+/// Postgres on promotion or delete a timed-out pod. Bounding concurrency with a
+/// shared semaphore prevents slow or unready pods from stalling the reconcile
+/// tick while capping concurrent worker probes and database writes.
+pub const MAX_WARM_SLOT_OBSERVE_CONCURRENCY: usize = 32;
+
 const SANDBOX_NAMESPACE_ENV: &str = "SPACE_SANDBOX_NAMESPACE";
 const POD_NAMESPACE_ENV: &str = "POD_NAMESPACE";
-const STALE_CLAIMED_SLOT_SWEEP_LIMIT: i64 = 100;
-const CLEANUP_PENDING_SLOT_SWEEP_LIMIT: i64 = 100;
-/// Generous relative to any in-flight sandbox-delete transaction: the sweep
-/// only backstops receipts the delete paths' inline retire missed, so there
-/// is no urgency, and staying far behind the deleting transaction removes any
-/// chance of sampling its uncommitted absence.
-const ORPHANED_RECEIPT_DRAIN_GRACE: Duration = Duration::from_secs(60 * 60);
-/// The receipt backstops (dead-claimed and orphaned-bound sweeps) catch
-/// receipts the inline retires in suspend finalization and sandbox delete
-/// missed — steady-state matches are ~zero, so they run at a slow cadence
-/// with a bounded scan window per run instead of rescanning the table every
-/// reconcile tick. At 10k rows per 5 minutes a 700k-row table is fully
-/// revisited in ~6 hours, which bounds how long a missed receipt can linger;
-/// per-run Postgres cost stays constant as the table grows.
-const RECEIPT_BACKSTOP_INTERVAL: Duration = Duration::from_secs(5 * 60);
-const RECEIPT_BACKSTOP_SCAN_WINDOW: i64 = 10_000;
-/// Windows per backstop per gated run: 100k rows every 5 minutes sweeps a
-/// 700k-row table in ~35 minutes while each individual query stays bounded
-/// at [`RECEIPT_BACKSTOP_SCAN_WINDOW`] rows.
-const RECEIPT_BACKSTOP_WINDOWS_PER_RUN: usize = 10;
 
 #[derive(Debug, Clone)]
 pub struct Config {
     pub namespace: String,
     pub reconcile_interval: Duration,
     pub warming_slot_timeout: Duration,
+    pub unscheduled_warming_slot_timeout: Option<Duration>,
     pub max_concurrent_configs: usize,
     io_timeouts: ReconcileIoTimeouts,
     pub pod: SandboxPodConfigValues,
@@ -152,10 +162,12 @@ pub struct Config {
 
 impl Config {
     pub fn from_env() -> Result<Self, WarmPoolError> {
+        let env = EnvConfig(&pplx_space_env_vars::ProcessEnvironment);
         Ok(Self {
             namespace: sandbox_namespace_from_env(),
             reconcile_interval: DEFAULT_RECONCILE_INTERVAL,
             warming_slot_timeout: DEFAULT_WARMING_SLOT_TIMEOUT,
+            unscheduled_warming_slot_timeout: unscheduled_warming_slot_timeout_from(&env),
             max_concurrent_configs: DEFAULT_MAX_CONCURRENT_CONFIGS,
             io_timeouts: ReconcileIoTimeouts {
                 postgres: DEFAULT_RECONCILE_POSTGRES_IO_TIMEOUT,
@@ -171,7 +183,7 @@ impl Config {
 pub(crate) async fn run(
     kube: Client,
     cache: WarmPoolKubeCache,
-    store: WarmPoolStore,
+    pool: impl Into<Db>,
     substrate: Arc<Substrate>,
     shutdown_token: CancellationToken,
 ) -> Result<(), WarmPoolError> {
@@ -179,16 +191,18 @@ pub(crate) async fn run(
     let reconciler = Reconciler::new(
         kube,
         cache,
-        store,
+        pool,
         substrate,
         config.namespace,
         config.pod,
         ReconcilerTuning {
             warming_slot_timeout: config.warming_slot_timeout,
+            unscheduled_warming_slot_timeout: config.unscheduled_warming_slot_timeout,
             claimed_slot_timeout: DEFAULT_CLAIMED_SLOT_TIMEOUT,
             max_concurrent_configs: config.max_concurrent_configs,
             io_timeouts: config.io_timeouts,
             orphan_sweep: config.orphan_sweep,
+            shutdown_token: shutdown_token.clone(),
         },
     );
     let mut reconcile_tick = interval(config.reconcile_interval);
@@ -197,18 +211,26 @@ pub(crate) async fn run(
     tracing::info!(
         reconcile_interval_ms = config.reconcile_interval.as_millis(),
         warming_slot_timeout_ms = config.warming_slot_timeout.as_millis(),
+        unscheduled_warming_slot_timeout_ms = config
+            .unscheduled_warming_slot_timeout
+            .map(|d| d.as_millis()),
         max_concurrent_configs = config.max_concurrent_configs,
         "warm pool reconciler starting"
     );
 
     loop {
         tokio::select! {
+            biased;
             () = shutdown_token.cancelled() => {
                 tracing::info!("warm pool reconciler shutting down");
                 return Ok(());
             }
             _ = reconcile_tick.tick() => {
                 run_pass(&reconciler).instrument(pass::span()).await;
+                if shutdown_token.is_cancelled() {
+                    tracing::info!("warm pool reconciler shutting down");
+                    return Ok(());
+                }
             }
         }
     }
@@ -220,11 +242,20 @@ async fn run_pass(reconciler: &Reconciler) {
     let started_at = Instant::now();
     let result = reconciler.reconcile_once().await;
     let report = reconciler.take_pass_report();
-    let result_ok = result.is_ok();
-    pplx_space_metrics::warm_pool::reconcile_tick_duration(started_at);
-    pplx_space_metrics::warm_pool::reconcile_tick(result_ok);
-    pass::record_outcome(&tracing::Span::current(), &report, result_ok);
     let total_duration_ms = started_at.elapsed().as_millis();
+
+    if matches!(&result, Err(err) if err.is_shutdown()) {
+        tracing::info!(
+            total_duration_ms,
+            "warm pool reconcile pass interrupted by shutdown"
+        );
+        return;
+    }
+
+    let result_ok = result.is_ok();
+    crate::metrics::warm_pool::reconcile_tick_duration(started_at);
+    crate::metrics::warm_pool::reconcile_tick(result_ok);
+    pass::record_outcome(&tracing::Span::current(), &report, result_ok);
 
     match result {
         Ok(summary) => {
@@ -247,6 +278,8 @@ async fn run_pass(reconciler: &Reconciler) {
                 deleted_orphaned_receipts = summary.deleted_orphaned_receipts,
                 deleted_cleanup_pending_slots = summary.deleted_cleanup_pending_slots,
                 deleted_cordoned_slots = summary.deleted_cordoned_slots,
+                deleted_unhealthy_node_slots = summary.deleted_unhealthy_node_slots,
+                deferred_refill_configs = summary.deferred_refill_configs,
                 "warm pool reconcile completed"
             );
         }
@@ -262,7 +295,7 @@ async fn run_pass(reconciler: &Reconciler) {
     }
 }
 
-fn reconcile_config_concurrency(value: usize) -> usize {
+pub(super) fn reconcile_config_concurrency(value: usize) -> usize {
     value.clamp(1, MAX_RECONCILE_CONFIG_CONCURRENCY)
 }
 
@@ -300,9 +333,33 @@ enum TimedIoError<E> {
     Operation(#[from] E),
     #[error(transparent)]
     Timeout(ReconcileIoTimeout),
+    #[error("warm pool reconcile I/O cancelled by shutdown")]
+    Shutdown,
 }
 
+/// A read of the environment a pool config's pods run under, bounded by the
+/// Postgres I/O timeout.
+type PoolEnvironmentRead = Result<
+    Option<PodEnvironment>,
+    TimedIoError<
+        pplx_space_api::controllers::substrate::environment_placement::BoundEnvironmentError,
+    >,
+>;
+
+#[cfg(test)]
 async fn timed_io<T, E, F>(
+    operation: &'static str,
+    timeout_duration: Duration,
+    future: F,
+) -> Result<T, TimedIoError<E>>
+where
+    E: std::error::Error + 'static,
+    F: Future<Output = Result<T, E>>,
+{
+    timed_io_uncancelled(operation, timeout_duration, future).await
+}
+
+async fn timed_io_uncancelled<T, E, F>(
     operation: &'static str,
     timeout_duration: Duration,
     future: F,
@@ -321,14 +378,60 @@ where
     }
 }
 
+async fn timed_io_cancellable<T, E, F>(
+    operation: &'static str,
+    timeout_duration: Duration,
+    shutdown_token: &CancellationToken,
+    future: F,
+) -> Result<T, TimedIoError<E>>
+where
+    E: std::error::Error + 'static,
+    F: Future<Output = Result<T, E>>,
+{
+    tokio::select! {
+        biased;
+        () = shutdown_token.cancelled() => Err(TimedIoError::Shutdown),
+        result = timed_io_uncancelled(operation, timeout_duration, future) => result,
+    }
+}
+
+#[cfg(test)]
 async fn with_create_permit<T, F>(create_permits: &Semaphore, future: F) -> Result<T, WarmPoolError>
 where
     F: Future<Output = Result<T, WarmPoolError>>,
 {
-    let _permit = create_permits
-        .acquire()
-        .await
-        .map_err(WarmPoolError::CreatePermitsClosed)?;
+    with_create_permit_cancellable(create_permits, &CancellationToken::new(), future).await
+}
+
+async fn with_create_permit_cancellable<T, F>(
+    create_permits: &Semaphore,
+    shutdown_token: &CancellationToken,
+    future: F,
+) -> Result<T, WarmPoolError>
+where
+    F: Future<Output = Result<T, WarmPoolError>>,
+{
+    let _permit = tokio::select! {
+        biased;
+        () = shutdown_token.cancelled() => return Err(WarmPoolError::Shutdown),
+        permit = create_permits.acquire() => permit.map_err(WarmPoolError::CreatePermitsClosed)?,
+    };
+    future.await
+}
+
+async fn with_observe_permit_cancellable<T, F>(
+    observe_permits: &Semaphore,
+    shutdown_token: &CancellationToken,
+    future: F,
+) -> Result<T, WarmPoolError>
+where
+    F: Future<Output = Result<T, WarmPoolError>>,
+{
+    let _permit = tokio::select! {
+        biased;
+        () = shutdown_token.cancelled() => return Err(WarmPoolError::Shutdown),
+        permit = observe_permits.acquire() => permit.map_err(WarmPoolError::ObservePermitsClosed)?,
+    };
     future.await
 }
 
@@ -346,11 +449,11 @@ fn pool_pod_config_from_env() -> Result<SandboxPodConfigValues, WarmPoolError> {
 }
 
 fn sandbox_namespace_from_env() -> String {
-    sandbox_namespace_from_environment(&pplx_space_common_core::env::ProcessEnvironment)
+    sandbox_namespace_from_environment(&pplx_space_env_vars::ProcessEnvironment)
 }
 
 pub(crate) fn sandbox_namespace_from_environment(
-    env: &dyn pplx_space_common_core::env::Environment,
+    env: &dyn pplx_space_env_vars::Environment,
 ) -> String {
     env.var(SANDBOX_NAMESPACE_ENV)
         .or_else(|_| env.var(POD_NAMESPACE_ENV))
@@ -362,13 +465,17 @@ struct Reconciler {
     pod_cache: PodCache,
     node_store: Store<Node>,
     store: WarmPoolStore,
+    /// The pool `store` wraps, for the reads and transactions outside it.
+    pool: Db,
     substrate: Arc<Substrate>,
     namespace: String,
     pod_config: SandboxPodConfigValues,
     warming_slot_timeout: Duration,
+    unscheduled_warming_slot_timeout: Option<Duration>,
     claimed_slot_timeout: Duration,
     max_concurrent_configs: usize,
     create_permits: Arc<Semaphore>,
+    observe_permits: Arc<Semaphore>,
     io_timeouts: ReconcileIoTimeouts,
     ready_probe: SbxManagerWarmSlotReadyProbe,
     inventory_publications: Mutex<HashMap<Uuid, ConfigInventoryPublication>>,
@@ -376,8 +483,12 @@ struct Reconciler {
     /// Persisted fairness cursor for the orphan sweep, so successive ticks
     /// rotate across the whole backlog instead of re-processing the same prefix.
     orphan_sweep_cursor: AtomicUsize,
+    /// Round-robin cursor rotating `configs` across ticks for `network-slots` fairness.
+    config_reconcile_cursor: AtomicUsize,
+    /// Per-config exponential cooldown across consecutive unscheduled warming reaps.
+    unscheduled_reap_backoff: Mutex<UnscheduledReapBackoffState>,
     /// Cross-tick keyset cursors and cadence gate for the two receipt
-    /// backstops; see [`RECEIPT_BACKSTOP_INTERVAL`]. Reset to the table
+    /// backstops; see [`sweeps::RECEIPT_BACKSTOP_INTERVAL`]. Reset to the table
     /// start on process restart, which only shortens the current lap.
     receipt_backstops: Mutex<ReceiptBackstopState>,
     /// Resolves each config's node-group candidate set, once per config per
@@ -388,30 +499,10 @@ struct Reconciler {
     node_group_placement: NodeGroupPlacementResolver,
     /// The running pass's stage results, which its summary line reports.
     pass_report: Mutex<PassReport>,
-}
-
-#[derive(Default)]
-struct ReceiptBackstopState {
-    last_run: Option<Instant>,
-    dead_claimed_lap: Option<BackstopLap>,
-    orphaned_lap: Option<BackstopLap>,
-}
-
-/// One in-progress sweep lap: resume position plus the high-water id captured
-/// when the lap started. Slot ids are UUIDv7, so pinning the lap to the ids
-/// that existed at its start keeps lap length independent of the insert rate;
-/// rows born mid-lap wait for the next lap. `None` in
-/// [`ReceiptBackstopState`] means the next run starts a fresh lap.
-#[derive(Clone, Copy)]
-struct BackstopLap {
-    cursor: Uuid,
-    high_water: Uuid,
-}
-
-#[derive(Clone, Copy)]
-enum ReceiptBackstop {
-    DeadClaimed,
-    Orphaned,
+    /// Optional upper bound overriding post-`SIGTERM` grace budgets in tests.
+    shutdown_grace: Option<Duration>,
+    /// Cancelled when the controller loses leadership or receives `SIGTERM`.
+    shutdown_token: CancellationToken,
 }
 
 /// Slot-lifecycle tuning knobs for the reconciler. Grouped so
@@ -419,10 +510,12 @@ enum ReceiptBackstop {
 /// knobs are added.
 struct ReconcilerTuning {
     warming_slot_timeout: Duration,
+    unscheduled_warming_slot_timeout: Option<Duration>,
     claimed_slot_timeout: Duration,
     max_concurrent_configs: usize,
     io_timeouts: ReconcileIoTimeouts,
     orphan_sweep: crate::warm_pool_orphan_sweep::SweepConfig,
+    shutdown_token: CancellationToken,
 }
 
 pub(crate) struct PodCache {
@@ -433,407 +526,6 @@ pub(crate) struct PodCache {
 pub(crate) struct WarmPoolKubeCache {
     pub(crate) pods: PodCache,
     pub(crate) nodes: Store<Node>,
-}
-
-trait WarmSlotReadyProbe {
-    async fn slot_started(
-        &self,
-        slot: &PoolSlot,
-        metadata: &crate::pod::ReadyPodMetadata,
-        content_hash: &str,
-    ) -> bool;
-}
-
-#[derive(Debug, Clone, Copy)]
-struct SbxManagerWarmSlotReadyProbe {
-    sandbox_proxy_port: u16,
-    probe_timeout: Duration,
-}
-
-#[derive(Debug, thiserror::Error)]
-enum WarmSlotProbeError {
-    #[error(transparent)]
-    InvalidEndpoint(#[from] WarmSlotRuntimeEndpointError),
-    #[error("warm slot runtime is not reachable: {0}")]
-    RuntimeNotReachable(#[source] pplx_space_api::controllers::ControllerError),
-    #[error("warm slot sandbox readiness check returned status: {0}")]
-    WaitReadyStatus(#[source] tonic::Status),
-}
-
-#[derive(Debug, thiserror::Error)]
-enum WarmSlotProbeAttemptError {
-    #[error(transparent)]
-    Probe(#[from] WarmSlotProbeError),
-    #[error(transparent)]
-    Timeout(#[from] ReconcileIoTimeout),
-}
-
-#[derive(Debug)]
-struct WarmSlotProbeProgress {
-    current: Mutex<WarmSlotProbeCurrentStep>,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct WarmSlotProbeCurrentStep {
-    step: ProbeStep,
-    started_at: Instant,
-}
-
-impl WarmSlotProbeProgress {
-    fn new() -> Self {
-        Self {
-            current: Mutex::new(WarmSlotProbeCurrentStep {
-                step: ProbeStep::Connect,
-                started_at: Instant::now(),
-            }),
-        }
-    }
-
-    fn start_step(&self, step: ProbeStep) -> Instant {
-        let started_at = Instant::now();
-        *self.current.lock().expect("probe progress mutex poisoned") =
-            WarmSlotProbeCurrentStep { step, started_at };
-        started_at
-    }
-
-    fn current_step(&self) -> WarmSlotProbeCurrentStep {
-        *self.current.lock().expect("probe progress mutex poisoned")
-    }
-}
-
-impl SbxManagerWarmSlotReadyProbe {
-    fn new(sandbox_proxy_port: u16) -> Self {
-        Self {
-            sandbox_proxy_port,
-            probe_timeout: WARM_SLOT_STARTED_PROBE_TIMEOUT,
-        }
-    }
-
-    async fn probe_once(
-        &self,
-        slot: &PoolSlot,
-        metadata: &crate::pod::ReadyPodMetadata,
-        content_hash: &str,
-        progress: &WarmSlotProbeProgress,
-    ) -> Result<(), WarmSlotProbeError> {
-        let endpoint = warm_slot_runtime_endpoint(
-            &metadata.pod_ip,
-            self.sandbox_proxy_port,
-            WARM_SLOT_STARTED_CONNECT_TIMEOUT,
-        )
-        .map_err(WarmSlotProbeError::InvalidEndpoint)?;
-        let connect_started_at = progress.start_step(ProbeStep::Connect);
-        let mut client = match connect_worker(endpoint).await {
-            Ok(client) => {
-                emit_promote_probe_step(
-                    content_hash,
-                    ProbeStep::Connect,
-                    ProbeStepOutcome::Success,
-                    connect_started_at,
-                );
-                client
-            }
-            Err(err) => {
-                emit_promote_probe_step(
-                    content_hash,
-                    ProbeStep::Connect,
-                    ProbeStepOutcome::Error,
-                    connect_started_at,
-                );
-                return Err(WarmSlotProbeError::RuntimeNotReachable(err));
-            }
-        };
-
-        let wait_ready_started_at = progress.start_step(ProbeStep::WaitReady);
-        match client
-            .spaced_wait_ready(wait_ready_lifecycle_request(SpacedWaitReadyRequest {
-                sandbox_id: slot.reserved_sandbox_id.to_string(),
-                timeout: prost_types::Duration::try_from(self.probe_timeout).ok(),
-            }))
-            .await
-        {
-            Ok(_) => {
-                emit_promote_probe_step(
-                    content_hash,
-                    ProbeStep::WaitReady,
-                    ProbeStepOutcome::Success,
-                    wait_ready_started_at,
-                );
-                Ok(())
-            }
-            Err(status) => {
-                emit_promote_probe_step(
-                    content_hash,
-                    ProbeStep::WaitReady,
-                    ProbeStepOutcome::Error,
-                    wait_ready_started_at,
-                );
-                Err(WarmSlotProbeError::WaitReadyStatus(status))
-            }
-        }
-    }
-}
-
-impl WarmSlotReadyProbe for SbxManagerWarmSlotReadyProbe {
-    async fn slot_started(
-        &self,
-        slot: &PoolSlot,
-        metadata: &crate::pod::ReadyPodMetadata,
-        content_hash: &str,
-    ) -> bool {
-        let max_attempts = WARM_SLOT_STARTED_PROBE_MAX_RETRIES + 1;
-        for retry_index in 0..=WARM_SLOT_STARTED_PROBE_MAX_RETRIES {
-            let attempt = retry_index + 1;
-            let started_at = Instant::now();
-            let progress = WarmSlotProbeProgress::new();
-            let result = match tokio::time::timeout(
-                self.probe_timeout,
-                self.probe_once(slot, metadata, content_hash, &progress),
-            )
-            .await
-            {
-                Ok(result) => result.map_err(WarmSlotProbeAttemptError::Probe),
-                Err(_) => Err(WarmSlotProbeAttemptError::Timeout(ReconcileIoTimeout {
-                    operation: "warm-slot-started-probe",
-                    timeout_ms: self.probe_timeout.as_millis(),
-                })),
-            };
-
-            match result {
-                Ok(()) => {
-                    emit_promote_probe(content_hash, ProbeOutcome::Ready, started_at);
-                    tracing::debug!(
-                        slot_id = %slot.id,
-                        sandbox_id = %slot.reserved_sandbox_id,
-                        pod = %slot.pod_name,
-                        pod_ip = %metadata.pod_ip,
-                        node_name = %metadata.node_name,
-                        attempt,
-                        max_attempts,
-                        duration_ms = started_at.elapsed().as_millis(),
-                        "warm pool: sandbox start readiness probe succeeded"
-                    );
-                    return true;
-                }
-                Err(err) => {
-                    let outcome = warm_slot_probe_outcome(&err);
-                    emit_promote_probe(content_hash, outcome, started_at);
-                    if outcome == ProbeOutcome::Timeout {
-                        let step = progress.current_step();
-                        emit_promote_probe_step(
-                            content_hash,
-                            step.step,
-                            ProbeStepOutcome::Timeout,
-                            step.started_at,
-                        );
-                    }
-
-                    if retry_index < WARM_SLOT_STARTED_PROBE_MAX_RETRIES
-                        && is_retryable_warm_slot_probe_error(&err)
-                    {
-                        let retry_delay = warm_slot_probe_retry_delay(slot.id, retry_index);
-                        let step = progress.current_step();
-                        tracing::warn!(
-                            slot_id = %slot.id,
-                            sandbox_id = %slot.reserved_sandbox_id,
-                            pod = %slot.pod_name,
-                            pod_ip = %metadata.pod_ip,
-                            node_name = %metadata.node_name,
-                            probe_step = %step.step,
-                            attempt,
-                            max_attempts,
-                            num_retries = retry_index,
-                            max_retries = WARM_SLOT_STARTED_PROBE_MAX_RETRIES,
-                            retry_in_ms = retry_delay.as_millis(),
-                            reason = warm_slot_probe_failure_reason(&err),
-                            error = %err,
-                            "warm pool: sandbox start readiness probe failed, retrying"
-                        );
-                        tokio::time::sleep(retry_delay).await;
-                        continue;
-                    }
-
-                    log_terminal_warm_slot_probe_failure(
-                        slot,
-                        metadata,
-                        WarmSlotProbeFailureLogContext {
-                            err: &err,
-                            outcome,
-                            attempt,
-                            max_attempts,
-                            probe_timeout: self.probe_timeout,
-                            progress: &progress,
-                        },
-                    );
-                    return false;
-                }
-            }
-        }
-
-        false
-    }
-}
-
-fn warm_slot_probe_outcome(err: &WarmSlotProbeAttemptError) -> ProbeOutcome {
-    match err {
-        WarmSlotProbeAttemptError::Timeout(_) => ProbeOutcome::Timeout,
-        WarmSlotProbeAttemptError::Probe(WarmSlotProbeError::WaitReadyStatus(status))
-            if is_warm_slot_not_started_status(status) =>
-        {
-            ProbeOutcome::NotStarted
-        }
-        WarmSlotProbeAttemptError::Probe(_) => ProbeOutcome::Error,
-    }
-}
-
-fn is_retryable_warm_slot_probe_error(err: &WarmSlotProbeAttemptError) -> bool {
-    match err {
-        WarmSlotProbeAttemptError::Timeout(_) => true,
-        WarmSlotProbeAttemptError::Probe(WarmSlotProbeError::RuntimeNotReachable(_)) => true,
-        WarmSlotProbeAttemptError::Probe(WarmSlotProbeError::WaitReadyStatus(status)) => {
-            is_retryable_warm_slot_wait_ready_status(status)
-        }
-        WarmSlotProbeAttemptError::Probe(WarmSlotProbeError::InvalidEndpoint(_)) => false,
-    }
-}
-
-fn warm_slot_probe_failure_reason(err: &WarmSlotProbeAttemptError) -> &'static str {
-    match err {
-        WarmSlotProbeAttemptError::Timeout(_) => "probe_timeout",
-        WarmSlotProbeAttemptError::Probe(WarmSlotProbeError::RuntimeNotReachable(_)) => {
-            "runtime_unreachable"
-        }
-        WarmSlotProbeAttemptError::Probe(WarmSlotProbeError::WaitReadyStatus(status)) => {
-            match status.code() {
-                Code::Unavailable => "wait_ready_unavailable",
-                Code::DeadlineExceeded => "wait_ready_deadline_exceeded",
-                Code::Unknown => "wait_ready_unknown",
-                Code::Cancelled => "wait_ready_cancelled",
-                Code::FailedPrecondition => "sandbox_not_started",
-                _ => "wait_ready_status",
-            }
-        }
-        WarmSlotProbeAttemptError::Probe(WarmSlotProbeError::InvalidEndpoint(_)) => {
-            "invalid_endpoint"
-        }
-    }
-}
-
-fn is_retryable_warm_slot_wait_ready_status(status: &tonic::Status) -> bool {
-    matches!(
-        status.code(),
-        Code::Unavailable
-            | Code::DeadlineExceeded
-            | Code::Unknown
-            | Code::Cancelled
-            | Code::FailedPrecondition
-    )
-}
-
-fn is_warm_slot_not_started_status(status: &tonic::Status) -> bool {
-    status.code() == Code::FailedPrecondition
-}
-
-fn warm_slot_probe_retry_delay(slot_id: Uuid, retry_index: usize) -> Duration {
-    let base_ms =
-        WARM_SLOT_STARTED_PROBE_RETRY_BASE_DELAY.as_millis() as u64 * (retry_index as u64 + 1);
-    let jitter_bound_ms = WARM_SLOT_STARTED_PROBE_RETRY_JITTER.as_millis() as u64;
-    let jitter_ms = if jitter_bound_ms == 0 {
-        0
-    } else {
-        let rotated = slot_id
-            .as_u128()
-            .rotate_right(((retry_index % 8) * 16) as u32);
-        (rotated % (jitter_bound_ms as u128 + 1)) as u64
-    };
-    Duration::from_millis(base_ms + jitter_ms)
-}
-
-struct WarmSlotProbeFailureLogContext<'a> {
-    err: &'a WarmSlotProbeAttemptError,
-    outcome: ProbeOutcome,
-    attempt: usize,
-    max_attempts: usize,
-    probe_timeout: Duration,
-    progress: &'a WarmSlotProbeProgress,
-}
-
-impl WarmSlotProbeFailureLogContext<'_> {
-    fn num_retries(&self) -> usize {
-        self.attempt.saturating_sub(1)
-    }
-
-    fn retries_exhausted(&self) -> bool {
-        self.attempt == self.max_attempts && is_retryable_warm_slot_probe_error(self.err)
-    }
-}
-
-fn log_terminal_warm_slot_probe_failure(
-    slot: &PoolSlot,
-    metadata: &crate::pod::ReadyPodMetadata,
-    context: WarmSlotProbeFailureLogContext<'_>,
-) {
-    match context.outcome {
-        ProbeOutcome::Timeout => {
-            let step = context.progress.current_step();
-            tracing::warn!(
-                slot_id = %slot.id,
-                sandbox_id = %slot.reserved_sandbox_id,
-                pod = %slot.pod_name,
-                pod_ip = %metadata.pod_ip,
-                node_name = %metadata.node_name,
-                probe_step = %step.step,
-                attempt = context.attempt,
-                max_attempts = context.max_attempts,
-                num_retries = context.num_retries(),
-                max_retries = WARM_SLOT_STARTED_PROBE_MAX_RETRIES,
-                retries_exhausted = context.retries_exhausted(),
-                reason = warm_slot_probe_failure_reason(context.err),
-                timeout_ms = context.probe_timeout.as_millis(),
-                error = %context.err,
-                "warm pool: timed out probing sandbox start readiness"
-            );
-        }
-        ProbeOutcome::NotStarted => {
-            let step = context.progress.current_step();
-            tracing::warn!(
-                slot_id = %slot.id,
-                sandbox_id = %slot.reserved_sandbox_id,
-                pod = %slot.pod_name,
-                pod_ip = %metadata.pod_ip,
-                node_name = %metadata.node_name,
-                probe_step = %step.step,
-                attempt = context.attempt,
-                max_attempts = context.max_attempts,
-                num_retries = context.num_retries(),
-                max_retries = WARM_SLOT_STARTED_PROBE_MAX_RETRIES,
-                retries_exhausted = context.retries_exhausted(),
-                reason = warm_slot_probe_failure_reason(context.err),
-                error = %context.err,
-                "warm pool: slot pod is running but sandbox is not started"
-            );
-        }
-        ProbeOutcome::Error => {
-            let step = context.progress.current_step();
-            tracing::warn!(
-                slot_id = %slot.id,
-                sandbox_id = %slot.reserved_sandbox_id,
-                pod = %slot.pod_name,
-                pod_ip = %metadata.pod_ip,
-                node_name = %metadata.node_name,
-                probe_step = %step.step,
-                attempt = context.attempt,
-                max_attempts = context.max_attempts,
-                num_retries = context.num_retries(),
-                max_retries = WARM_SLOT_STARTED_PROBE_MAX_RETRIES,
-                retries_exhausted = context.retries_exhausted(),
-                reason = warm_slot_probe_failure_reason(context.err),
-                error = %context.err,
-                "warm pool: sandbox start readiness probe failed"
-            );
-        }
-        ProbeOutcome::Ready => {}
-    }
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -851,6 +543,8 @@ pub struct ReconcileSummary {
     pub deleted_orphaned_receipts: usize,
     pub deleted_cleanup_pending_slots: usize,
     pub deleted_cordoned_slots: usize,
+    pub deleted_unhealthy_node_slots: usize,
+    pub deferred_refill_configs: usize,
     reconciled_slot_counts: Option<PoolSlotCounts>,
     failed_required_operations: usize,
 }
@@ -859,35 +553,47 @@ impl Reconciler {
     fn new(
         kube: Client,
         cache: WarmPoolKubeCache,
-        store: WarmPoolStore,
+        pool: impl Into<Db>,
         substrate: Arc<Substrate>,
         namespace: String,
         pod_config: SandboxPodConfigValues,
         tuning: ReconcilerTuning,
     ) -> Self {
+        let pool = pool.into();
         let node_group_placement =
-            NodeGroupPlacementResolver::new(store.pool().clone(), pod_config.node_group_placement);
+            NodeGroupPlacementResolver::new(pool.clone(), pod_config.node_group_placement);
         Self {
             kube,
             pod_cache: cache.pods,
             node_store: cache.nodes,
-            store,
+            store: WarmPoolStore::new(pool.clone()),
+            pool,
             substrate,
             namespace,
             pod_config,
             warming_slot_timeout: tuning.warming_slot_timeout,
+            unscheduled_warming_slot_timeout: tuning.unscheduled_warming_slot_timeout,
             claimed_slot_timeout: tuning.claimed_slot_timeout,
             max_concurrent_configs: tuning.max_concurrent_configs,
             create_permits: Arc::new(Semaphore::new(MAX_WARM_SLOT_CREATE_CONCURRENCY)),
+            observe_permits: Arc::new(Semaphore::new(MAX_WARM_SLOT_OBSERVE_CONCURRENCY)),
             io_timeouts: tuning.io_timeouts,
             ready_probe: SbxManagerWarmSlotReadyProbe::new(DEFAULT_SANDBOX_PROXY_PORT),
             inventory_publications: Mutex::new(HashMap::new()),
             orphan_sweep: tuning.orphan_sweep,
             orphan_sweep_cursor: AtomicUsize::new(0),
+            config_reconcile_cursor: AtomicUsize::new(0),
+            unscheduled_reap_backoff: Mutex::new(UnscheduledReapBackoffState::default()),
             receipt_backstops: Mutex::new(ReceiptBackstopState::default()),
             node_group_placement,
             pass_report: Mutex::new(PassReport::default()),
+            shutdown_grace: None,
+            shutdown_token: tuning.shutdown_token,
         }
+    }
+
+    pub(super) fn post_sigterm_grace(&self, default: Duration) -> Duration {
+        self.shutdown_grace.map_or(default, |cap| default.min(cap))
     }
 
     /// The finished pass's report, leaving an empty one for the next pass.
@@ -908,7 +614,66 @@ impl Reconciler {
         E: std::error::Error + Send + Sync + 'static,
         F: Future<Output = Result<T, E>>,
     {
-        Ok(timed_io(operation, self.io_timeouts.postgres(), future).await?)
+        Ok(timed_io_cancellable(
+            operation,
+            self.io_timeouts.postgres(),
+            &self.shutdown_token,
+            future,
+        )
+        .await?)
+    }
+
+    /// Postgres operation keeping `io_timeouts.postgres()` in steady state and
+    /// bounding post-`SIGTERM` drain to `FINALIZE_AFTER_K8S_MUTATION_TIMEOUT`.
+    pub(super) async fn timed_postgres_finalize<T, E, F>(
+        &self,
+        operation: &'static str,
+        future: F,
+    ) -> Result<T, WarmPoolError>
+    where
+        E: std::error::Error + Send + Sync + 'static,
+        F: Future<Output = Result<T, E>>,
+    {
+        self.timed_finalize_block(operation, 1, async {
+            future.await.map_err(WarmPoolError::io)
+        })
+        .await
+    }
+
+    /// Multi-statement DB finalize block (`steps * io_timeouts.postgres()` in
+    /// steady state; `FINALIZE_AFTER_K8S_MUTATION_TIMEOUT` post-`SIGTERM`).
+    pub(super) async fn timed_finalize_block<T, F>(
+        &self,
+        operation: &'static str,
+        steps: u32,
+        future: F,
+    ) -> Result<T, WarmPoolError>
+    where
+        F: Future<Output = Result<T, WarmPoolError>>,
+    {
+        let steady = self.io_timeouts.postgres().saturating_mul(steps.max(1));
+        let grace = self
+            .io_timeouts
+            .postgres()
+            .min(self.post_sigterm_grace(FINALIZE_AFTER_K8S_MUTATION_TIMEOUT));
+        let fut = tokio::time::timeout(steady, future);
+        tokio::pin!(fut);
+        let to_err = |d: std::time::Duration| {
+            WarmPoolError::io(ReconcileIoTimeout {
+                operation,
+                timeout_ms: d.as_millis(),
+            })
+        };
+        tokio::select! {
+            biased;
+            () = self.shutdown_token.cancelled() => {
+                tokio::time::timeout(grace, &mut fut)
+                    .await
+                    .map_err(|_| to_err(grace))?
+                    .map_err(|_| to_err(steady))?
+            }
+            inner = &mut fut => inner.map_err(|_| to_err(steady))?,
+        }
     }
 
     async fn timed_k8s<T, F>(
@@ -919,7 +684,13 @@ impl Reconciler {
     where
         F: Future<Output = Result<T, KubeError>>,
     {
-        timed_io(operation, self.io_timeouts.k8s(), future).await
+        timed_io_cancellable(
+            operation,
+            self.io_timeouts.k8s(),
+            &self.shutdown_token,
+            future,
+        )
+        .await
     }
 
     async fn timed_grpc_substrate<T, E, F>(
@@ -931,22 +702,39 @@ impl Reconciler {
         E: std::error::Error + Send + Sync + 'static,
         F: Future<Output = Result<T, E>>,
     {
-        Ok(timed_io(operation, self.io_timeouts.grpc_substrate(), future).await?)
+        Ok(timed_io_cancellable(
+            operation,
+            self.io_timeouts.grpc_substrate(),
+            &self.shutdown_token,
+            future,
+        )
+        .await?)
     }
 
     /// Runs the autoscale step and reports what it skipped. Autoscaling adds,
     /// resizes and retires policy-owned configs; the configs already stored
     /// still need their slots reconciled, so a failed step does not end the
-    /// pass. Returns the configs it retired.
-    async fn autoscale(&self) -> PoolConfigRead {
+    /// pass unless the reconciler is shutting down. Returns the configs it retired.
+    async fn autoscale(&self) -> Result<PoolConfigRead, WarmPoolError> {
+        // Pools follow the release creates of each build resolve to, which
+        // may be a twin, where creates boot the twin they resolve to;
+        // unbound releases count as the initial environment's. Anywhere else
+        // creates run the named release, and its pools stay.
+        let initial_environment =
+            pplx_space_execution_catalog::catalog::initial_environment_reference().to_string();
+        let resolving = self
+            .substrate
+            .boots_template_twins()
+            .then_some(initial_environment.as_str());
         let (outcome, retired) = match self
             .timed_postgres(
                 "autoscale-configs",
-                self.store.autoscale_configs(&self.namespace),
+                self.store.autoscale_configs(&self.namespace, resolving),
             )
             .await
         {
             Ok(run) => (report_autoscale_run(&run), run.retired),
+            Err(err) if err.is_shutdown() => return Err(WarmPoolError::Shutdown),
             Err(error) => {
                 tracing::warn!(
                     %error,
@@ -956,12 +744,15 @@ impl Reconciler {
             }
         };
         self.pass_report().autoscale = outcome;
-        pplx_space_metrics::warm_pool::autoscale(outcome.as_str());
-        retired
+        crate::metrics::warm_pool::autoscale(outcome.as_str());
+        Ok(retired)
     }
 
     async fn reconcile_once(&self) -> Result<ReconcileSummary, WarmPoolError> {
-        let deleted_configs = self.autoscale().await;
+        if self.shutdown_token.is_cancelled() {
+            return Err(WarmPoolError::Shutdown);
+        }
+        let deleted_configs = self.autoscale().await?;
         let reconcilable = self
             .timed_postgres("reconcilable-configs", self.store.reconcilable_configs())
             .await?;
@@ -977,7 +768,9 @@ impl Reconciler {
         report_invalid_config_rows("autoscale-configs", &deleted_configs.invalid_rows);
         report_invalid_config_rows("reconcilable-configs", &reconcilable.invalid_rows);
         report_invalid_config_rows("recently-disabled-configs", &recently_disabled.invalid_rows);
-        let invalid_reconcilable_rows = reconcilable.invalid_rows.len();
+        let invalid_config_ids: Vec<Uuid> =
+            reconcilable.invalid_rows.iter().map(|row| row.id).collect();
+        let invalid_reconcilable_rows = invalid_config_ids.len();
         let deleted_configs = deleted_configs.configs;
         let mut configs = reconcilable.configs;
         let recently_disabled_configs = recently_disabled.configs;
@@ -999,6 +792,7 @@ impl Reconciler {
             .lock()
             .expect("config inventory publication mutex poisoned")
             .retain(|config_id, _| inventory_config_ids.contains(config_id));
+        self.prune_unscheduled_reap_backoff(&reconcilable_config_ids);
         configs.sort_by(|left, right| {
             left.template_name
                 .as_str()
@@ -1006,6 +800,10 @@ impl Reconciler {
                 .then_with(|| right.created_at.cmp(&left.created_at))
                 .then_with(|| right.id.cmp(&left.id))
         });
+        if !configs.is_empty() {
+            let off = self.config_reconcile_cursor.fetch_add(1, Ordering::Relaxed) % configs.len();
+            configs.rotate_left(off);
+        }
         let mut summary = ReconcileSummary {
             enabled_pool_configs: configs.iter().filter(|config| config.enabled).count(),
             ..Default::default()
@@ -1014,17 +812,25 @@ impl Reconciler {
         summary += self.delete_stale_claimed_slots().await?;
         summary += self.sweep_receipt_backstops().await?;
 
-        // Build the cordoned-node set once per tick from the shared Node
-        // reflector. Missing or stale observations are tolerated by retrying
-        // next tick, matching the old LIST-failure fallback of treating the
-        // cluster as having no cordoned nodes for this pass.
-        let cordoned = self.cordoned_node_names();
-
-        let config_results = reconcile_configs(configs, self.max_concurrent_configs, |config| {
-            let cordoned = &cordoned;
-            async move { self.reconcile_config(&config, cordoned).await }
+        let nh =
+            NodeHealthSnapshot::capture(&self.node_store, &self.pod_cache.store, &self.pod_config);
+        self.record_invalid_configs_unbound_warming_slots(&invalid_config_ids, &nh)
+            .await?;
+        let mut config_results = reconcile_configs(configs, self.max_concurrent_configs, |c| {
+            let nh = &nh;
+            async move { self.reconcile_config_deferred(&c, nh, None).await }
         })
         .await;
+        if self.shutdown_token.is_cancelled()
+            || config_results
+                .iter()
+                .any(ConfigReconcileResult::is_shutdown)
+        {
+            return Err(WarmPoolError::Shutdown);
+        }
+        config_results.sort_by_key(|entry| entry.rotated_order);
+        summary.deferred_refill_configs +=
+            self.finalize_pass_creates(&mut config_results, &nh).await?;
         {
             let mut report = self.pass_report();
             report.configs = config_results.len() + invalid_reconcilable_rows;
@@ -1034,8 +840,9 @@ impl Reconciler {
                 .count()
                 + invalid_reconcilable_rows;
         }
+        let emitted_at = Instant::now();
         for config_result in config_results {
-            self.emit_config_result(&config_result, Instant::now());
+            self.emit_config_result(&config_result, emitted_at);
             let (config, result) = config_result.into_parts();
             match result {
                 Ok(config_summary) => summary += config_summary,
@@ -1053,7 +860,7 @@ impl Reconciler {
         // the pool no longer tracks. A bounded stage reusing this reconciler's
         // reflector cache, store, kube client, and cadence. Runs independently
         // of pool configs (it scans all warm pods); no-op unless enabled.
-        self.reconcile_orphan_pods().await;
+        self.reconcile_orphan_pods().await?;
 
         Ok(summary)
     }
@@ -1081,7 +888,7 @@ impl Reconciler {
         let should_emit = publications.get(&config.id).is_none_or(|previous| {
             previous.config != config_state
                 || previous.succeeded != succeeded
-                || now.duration_since(previous.emitted_at) >= CONFIG_INVENTORY_HEARTBEAT
+                || now.saturating_duration_since(previous.emitted_at) >= CONFIG_INVENTORY_HEARTBEAT
         });
         if should_emit {
             publications.insert(
@@ -1108,12 +915,12 @@ impl Reconciler {
     /// Invoke the orphan-pod sweep stage with this reconciler's handles and
     /// log its summary. Kept as a thin method so `reconcile_once` reads as a
     /// list of stages; the logic lives in [`crate::warm_pool_orphan_sweep`].
-    async fn reconcile_orphan_pods(&self) {
+    async fn reconcile_orphan_pods(&self) -> Result<(), WarmPoolError> {
         if !self.orphan_sweep.enabled {
-            return;
+            return Ok(());
         }
         let started = Instant::now();
-        let report = crate::warm_pool_orphan_sweep::sweep(
+        let sweep_fut = crate::warm_pool_orphan_sweep::sweep(
             &self.kube,
             &self.pod_cache,
             &self.store,
@@ -1124,10 +931,16 @@ impl Reconciler {
                 k8s: self.io_timeouts.k8s(),
                 postgres: self.io_timeouts.postgres(),
             },
-        )
-        .await;
-        pplx_space_metrics::cluster_reconciler::loop_latency(
-            pplx_space_metrics::cluster_reconciler::Loop::WarmPoolOrphanGc,
+        );
+        let report = tokio::select! {
+            biased;
+            () = self.shutdown_token.cancelled() => {
+                return Err(WarmPoolError::Shutdown);
+            }
+            report = sweep_fut => report,
+        };
+        crate::metrics::cluster_reconciler::loop_latency(
+            crate::metrics::cluster_reconciler::Loop::WarmPoolOrphanGc,
             started,
         );
         tracing::info!(
@@ -1143,11 +956,13 @@ impl Reconciler {
             dry_run = self.orphan_sweep.dry_run,
             "warm pool: orphan sweep stage complete"
         );
+        Ok(())
     }
 
     /// Run one per-config stage, timing it into the stage metric and the
     /// pass summary. Its start and end are logged at DEBUG, and a failure at
-    /// WARN with the config and the error.
+    /// WARN with the config and the error. Shutdown cancellation propagates
+    /// immediately without recording a stage failure.
     async fn reconcile_config_stage<T, F>(
         &self,
         config: &PoolConfig,
@@ -1157,6 +972,9 @@ impl Reconciler {
     where
         F: Future<Output = Result<T, WarmPoolError>>,
     {
+        if self.shutdown_token.is_cancelled() {
+            return Err(WarmPoolError::Shutdown);
+        }
         let content_hash = config.content_hash.to_string();
         let template = config.template_name.as_str();
         let stage_name = stage.as_str();
@@ -1172,9 +990,12 @@ impl Reconciler {
 
         let started_at = Instant::now();
         let result = future.await;
+        if matches!(&result, Err(err) if err.is_shutdown()) {
+            return result;
+        }
         let elapsed = started_at.elapsed();
         let duration_ms = elapsed.as_millis();
-        pplx_space_metrics::warm_pool::reconcile_stage_duration(
+        crate::metrics::warm_pool::reconcile_stage_duration(
             stage_name,
             &content_hash,
             template,
@@ -1215,12 +1036,15 @@ impl Reconciler {
         }
     }
 
-    async fn reconcile_config(
+    pub(super) async fn reconcile_config_deferred(
         &self,
         config: &PoolConfig,
-        cordoned: &HashSet<String>,
-    ) -> Result<ReconcileSummary, WarmPoolError> {
-        let pods: Api<Pod> = Api::namespaced(self.kube.clone(), &self.namespace);
+        node_health: &NodeHealthSnapshot,
+        override_now: Option<Instant>,
+    ) -> Result<(ReconcileSummary, Option<DeferredConfigRefill>), WarmPoolError> {
+        if self.shutdown_token.is_cancelled() {
+            return Err(WarmPoolError::Shutdown);
+        }
         // Resolved ahead of every stage that *adds* capacity, because the
         // candidate set gates this config's growth and not merely its refill.
         //
@@ -1237,7 +1061,7 @@ impl Reconciler {
         // deliberately does not abort the tick: those stages are each
         // error-isolated (`reconcile_config_stage_or_continue`) because a
         // config that cannot grow still has to be able to shrink. Propagating
-        // here would take out `evict_slots_on_cordoned_nodes` — which node
+        // here would take out `evict_slots_on_unhealthy_nodes` — which node
         // drain waits on — and `delete_excess_open_slots`, which is how an
         // operator drains a config to zero by disabling it. A template row that
         // is absent or org-specific is a standing condition, so that would be a
@@ -1273,9 +1097,10 @@ impl Reconciler {
         // would mean downcasting past the wrapper itself. The two are otherwise
         // the same — `timed_postgres` is `timed_io` plus that conversion, and
         // neither emits a metric, so nothing observable changes by switching.
-        let placement = timed_io(
+        let placement = timed_io_cancellable(
             "resolve-node-group-placement",
             self.io_timeouts.postgres(),
+            &self.shutdown_token,
             self.node_group_placement.resolve(
                 NodeGroupResolvePath::WarmPool,
                 PlacementSubject::WarmPool,
@@ -1284,12 +1109,32 @@ impl Reconciler {
         )
         .await;
         let mut summary = ReconcileSummary::default();
+        // With the gate on, the pods' environment decides which build nodes
+        // are asked for, so it's read here too. The create stage reads it
+        // again: a release without a binding takes its build's holders', and
+        // a holder can report one while this tick's I/O runs.
+        //
+        // Whether that first read failed, and so already warned: a failing
+        // read keeps failing, and one warn per config per tick says it.
+        let mut environment_read_warned = false;
         let node_group_placement = match placement {
             Ok(resolved) => {
-                summary += template_write_annotation_result(
-                    config,
-                    self.ensure_template_write_annotations(config).await,
-                );
+                let read = if self.substrate.environment_placement().refuses() {
+                    Some(self.pool_environment(config).await?)
+                } else {
+                    None
+                };
+                environment_read_warned = matches!(read, Some(Err(_)));
+                let required = read
+                    .as_ref()
+                    .and_then(|read| required_pool_environment(config, read));
+                let annotation_result = self
+                    .ensure_template_write_annotations(config, required)
+                    .await;
+                if matches!(&annotation_result, Err(err) if err.is_shutdown()) {
+                    return Err(WarmPoolError::Shutdown);
+                }
+                summary += template_write_annotation_result(config, annotation_result);
                 Some(resolved)
             }
             Err(error) => {
@@ -1347,6 +1192,7 @@ impl Reconciler {
                              teardown stages still run"
                         );
                     }
+                    TimedIoError::Shutdown => return Err(WarmPoolError::Shutdown),
                 }
                 summary.failed_required_operations += 1;
                 None
@@ -1358,39 +1204,83 @@ impl Reconciler {
                 ConfigStage::DeleteMismatchedOpenSlots,
                 self.delete_mismatched_open_slots(config),
             )
-            .await;
+            .await?;
+        let placement_ref = node_group_placement
+            .as_ref()
+            .and_then(ResolvedPlacement::placement);
+        // Re-read the build's environment after annotations for NotReady eviction;
+        // refill reads again immediately before creating pods so bindings reported
+        // during observation/count I/O are never missed.
+        let eviction_environment = if node_group_placement.is_some()
+            && self.substrate.environment_placement().refuses()
+            && node_health.has_not_ready_eviction_candidates(&self.pod_config)
+        {
+            let read = self.pool_environment(config).await?;
+            if let Err(error) = &read
+                && !environment_read_warned
+            {
+                environment_read_warned = true;
+                tracing::warn!(
+                    pool_config_id = %config.id,
+                    template_release_id = %config.template_release_id,
+                    %error,
+                    "warm pool: the template build's environment could not be read; \
+                     skipping NotReady slot eviction for this config this tick"
+                );
+            }
+            Some(read)
+        } else {
+            None
+        };
+        let allow_not_ready_eviction =
+            node_group_placement.is_some() && !matches!(eviction_environment, Some(Err(_)));
+        let eviction_required_env = eviction_environment
+            .as_ref()
+            .and_then(|read| read.as_ref().ok().copied().flatten())
+            .filter(|env| env.required)
+            .map(|env| env.reference);
+        let eviction_scope = NodeEvictionScope {
+            node_health,
+            allow_not_ready_eviction,
+            placement: placement_ref,
+            required_environment: eviction_required_env.as_ref(),
+        };
+        // Evict unclaimed slots on cordoned/unhealthy workers before probing or refill.
+        summary += self
+            .reconcile_config_stage_or_continue(
+                config,
+                ConfigStage::EvictSlotsOnCordonedNodes,
+                self.evict_slots_on_unhealthy_nodes(config, eviction_scope),
+            )
+            .await?;
         summary += self
             .reconcile_config_stage_or_continue(
                 config,
                 ConfigStage::ObserveReadySlots,
                 self.observe_ready_slots(config),
             )
-            .await;
-        summary += self
-            .reconcile_config_stage_or_continue(
-                config,
-                ConfigStage::ObserveWarmingSlots,
-                self.observe_warming_slots(config),
-            )
-            .await;
-        // Evict unclaimed slots whose pod is on a cordoned node before the
-        // refill math runs, so the freed deficit is rebuilt on a schedulable
-        // node within the same tick.
-        summary += self
-            .reconcile_config_stage_or_continue(
-                config,
-                ConfigStage::EvictSlotsOnCordonedNodes,
-                self.evict_slots_on_cordoned_nodes(config, cordoned),
-            )
-            .await;
+            .await?;
+        let mut obs = ObserveWarmingOutcome::default();
+        let obs_stage = self
+            .reconcile_config_stage_or_continue(config, ConfigStage::ObserveWarmingSlots, async {
+                self.observe_warming_slots_into(config, eviction_scope, &mut obs)
+                    .await?;
+                Ok(std::mem::take(&mut obs.summary))
+            })
+            .await?;
+        let obs_failed = obs_stage.failed_required_operations > 0;
+        summary += obs_stage;
+        summary += obs.summary;
+        let reap_now = override_now.unwrap_or_else(Instant::now);
+        let obs_complete = self.pod_cache.ready.is_ready() && !obs_failed;
+        self.record_unscheduled_reaps(config, &obs, obs_complete, reap_now);
         summary += self
             .reconcile_config_stage_or_continue(
                 config,
                 ConfigStage::DeleteExcessOpenSlots,
                 self.delete_excess_open_slots(config),
             )
-            .await;
-        // Refill stays fail-closed when its authoritative count is unavailable.
+            .await?;
         let counts = self
             .reconcile_config_stage(
                 config,
@@ -1398,43 +1288,34 @@ impl Reconciler {
                 self.timed_postgres("slot-counts", self.store.slot_counts(config.id)),
             )
             .await?;
-        // Zero when the candidate set could not be resolved: this config may
-        // shrink but not grow until an operator fixes the template row or the
-        // node groups.
-        let create_count = match node_group_placement.as_ref() {
-            Some(_) => {
-                usize::try_from(slots_to_create(config, counts.warming, counts.open())).unwrap_or(0)
-            }
-            None => 0,
-        };
-
-        // Fan the per-tick refill out concurrently instead of awaiting each
-        // create serially. `create_count` already bounds the work to the
-        // configured budget (the min of the open deficit, `refill_per_tick`,
-        // and the remaining `max_warming_slots`); the concurrency derived from
-        // this config's `refill_per_tick` only caps how many of those creates
-        // are in flight at once. A single slot failure is logged and skipped —
-        // it neither aborts the tick nor blocks the other creates, where the
-        // prior sequential loop returned on the first error and abandoned the
-        // rest of the refill.
-        let concurrency = warm_slot_create_concurrency(config);
-        let results = create_warming_slots(create_count, concurrency, || {
-            self.create_warming_slot(
-                config,
-                &pods,
-                node_group_placement
-                    .as_ref()
-                    .and_then(ResolvedPlacement::placement),
-            )
-        })
-        .await;
-        summary += create_warming_slot_result(config, results);
-
-        let counts = counts_after_create(counts, summary.created_slots);
-        emit_slot_gauges(config, counts);
         summary.reconciled_slot_counts = Some(counts);
-
-        Ok(summary)
+        self.maybe_clear_unscheduled_reap_backoff(config, &obs, obs_failed, counts);
+        let resolved_pl = node_group_placement.as_ref().map(|p| p.placement());
+        if !self
+            .record_surviving_unbound_warming_slots(config, counts, resolved_pl, node_health)
+            .await?
+        {
+            summary.failed_required_operations += 1;
+        }
+        // Zero when placement failed or the pod cache is cold; budgeted in rotated order later.
+        let wanted = (node_group_placement.is_some() && self.pod_cache.ready.is_ready())
+            .then(|| usize::try_from(slots_to_create(config, counts.warming, counts.open())).ok())
+            .flatten()
+            .unwrap_or(0);
+        if wanted == 0 || obs.reaped_unscheduled_slots > 0 {
+            emit_slot_gauges(config, counts);
+            return Ok((summary, None));
+        }
+        Ok((
+            summary,
+            Some(DeferredConfigRefill {
+                counts_before_create: counts,
+                desired_creates: wanted,
+                placement: placement_ref.cloned(),
+                environment_read_warned,
+                override_now,
+            }),
+        ))
     }
 
     async fn reconcile_config_stage_or_continue<F>(
@@ -1442,1013 +1323,60 @@ impl Reconciler {
         config: &PoolConfig,
         stage: ConfigStage,
         future: F,
-    ) -> ReconcileSummary
+    ) -> Result<ReconcileSummary, WarmPoolError>
     where
         F: Future<Output = Result<ReconcileSummary, WarmPoolError>>,
     {
         match self.reconcile_config_stage(config, stage, future).await {
-            Ok(summary) => summary,
-            Err(_) => ReconcileSummary {
+            Ok(summary) => Ok(summary),
+            Err(err) if err.is_shutdown() => Err(WarmPoolError::Shutdown),
+            Err(_) => Ok(ReconcileSummary {
                 failed_required_operations: 1,
                 ..Default::default()
-            },
+            }),
         }
     }
 
-    async fn delete_stale_claimed_slots(&self) -> Result<ReconcileSummary, WarmPoolError> {
-        let slots = self
-            .timed_postgres(
-                "stale-unbound-claimed-slots",
-                self.store.stale_unbound_claimed_slots(
-                    self.claimed_slot_timeout,
-                    STALE_CLAIMED_SLOT_SWEEP_LIMIT,
-                ),
-            )
-            .await?;
-
-        Ok(
-            Self::delete_stale_claimed_slot_batch(slots, |slot| async move {
-                self.delete_claimed_slot_pod(&slot).await
-            })
-            .await,
-        )
-    }
-
-    async fn delete_stale_claimed_slot_batch<F, Fut>(
-        slots: Vec<PoolSlot>,
-        mut delete_slot: F,
-    ) -> ReconcileSummary
-    where
-        F: FnMut(PoolSlot) -> Fut,
-        Fut: Future<Output = Result<bool, WarmPoolError>>,
-    {
-        let mut summary = ReconcileSummary::default();
-
-        for slot in slots {
-            match delete_slot(slot.clone()).await {
-                Ok(true) => summary.deleted_stale_claimed_slots += 1,
-                Ok(false) => {}
-                Err(err) => {
-                    tracing::warn!(
-                        pool_slot_id = %slot.id,
-                        sandbox_id = %slot.reserved_sandbox_id,
-                        pod_name = %slot.pod_name,
-                        pod_namespace = %slot.pod_namespace,
-                        error = %err,
-                        "warm pool: failed to delete stale claimed slot; continuing reconcile"
-                    );
-                }
-            }
-        }
-
-        summary
-    }
-
-    /// Run up to [`RECEIPT_BACKSTOP_WINDOWS_PER_RUN`] bounded windows of each
-    /// receipt backstop, at most once per [`RECEIPT_BACKSTOP_INTERVAL`].
-    /// Ticks inside the interval are no-ops. Each backstop commits its cursor
-    /// after every successful window and the two run independently, so a
-    /// failure in one neither rewinds its own completed windows nor the other
-    /// backstop's progress.
-    async fn sweep_receipt_backstops(&self) -> Result<ReconcileSummary, WarmPoolError> {
-        {
-            let mut state = self
-                .receipt_backstops
-                .lock()
-                .expect("receipt backstop state mutex poisoned");
-            if state
-                .last_run
-                .is_some_and(|at| at.elapsed() < RECEIPT_BACKSTOP_INTERVAL)
-            {
-                return Ok(ReconcileSummary::default());
-            }
-            state.last_run = Some(Instant::now());
-        }
-
-        let dead = self
-            .run_backstop_lap_windows(ReceiptBackstop::DeadClaimed)
-            .await;
-        let orphaned = self
-            .run_backstop_lap_windows(ReceiptBackstop::Orphaned)
-            .await;
-
-        let summary = ReconcileSummary {
-            deleted_dead_claimed_slots: usize::try_from(*dead.as_ref().unwrap_or(&0))
-                .expect("sweep bounded by scan window"),
-            deleted_orphaned_receipts: usize::try_from(*orphaned.as_ref().unwrap_or(&0))
-                .expect("sweep bounded by scan window"),
-            ..Default::default()
-        };
-        dead?;
-        orphaned?;
-        Ok(summary)
-    }
-
-    /// Run one gated batch of windows for a single backstop, starting a fresh
-    /// lap when none is in progress and committing the cursor to
-    /// [`Reconciler::receipt_backstops`] after every window. Stops early when
-    /// the lap completes; the next gated run starts the next lap.
-    async fn run_backstop_lap_windows(
-        &self,
-        backstop: ReceiptBackstop,
-    ) -> Result<u64, WarmPoolError> {
-        let mut deleted = 0;
-        for _ in 0..RECEIPT_BACKSTOP_WINDOWS_PER_RUN {
-            let lap = match self.backstop_lap(backstop) {
-                Some(lap) => lap,
-                None => {
-                    let Some(high_water) = self
-                        .timed_postgres("receipt-backstop-high-water", self.store.newest_slot_id())
-                        .await?
-                    else {
-                        return Ok(deleted);
-                    };
-                    let lap = BackstopLap {
-                        cursor: Uuid::nil(),
-                        high_water,
-                    };
-                    self.store_backstop_lap(backstop, Some(lap));
-                    lap
-                }
-            };
-
-            let outcome = match backstop {
-                ReceiptBackstop::DeadClaimed => {
-                    self.timed_postgres(
-                        "dead-claimed-slot-drain",
-                        self.store.sweep_dead_claimed_slots_window(
-                            self.claimed_slot_timeout,
-                            lap.cursor,
-                            lap.high_water,
-                            RECEIPT_BACKSTOP_SCAN_WINDOW,
-                        ),
-                    )
-                    .await?
-                }
-                ReceiptBackstop::Orphaned => {
-                    self.timed_postgres(
-                        "orphaned-receipt-drain",
-                        self.store.sweep_orphaned_bound_receipts_window(
-                            ORPHANED_RECEIPT_DRAIN_GRACE,
-                            lap.cursor,
-                            lap.high_water,
-                            RECEIPT_BACKSTOP_SCAN_WINDOW,
-                        ),
-                    )
-                    .await?
-                }
-            };
-            deleted += outcome.deleted;
-            match outcome.next_cursor {
-                Some(cursor) => self.store_backstop_lap(
-                    backstop,
-                    Some(BackstopLap {
-                        cursor,
-                        high_water: lap.high_water,
-                    }),
-                ),
-                None => {
-                    self.store_backstop_lap(backstop, None);
-                    return Ok(deleted);
-                }
-            }
-        }
-        Ok(deleted)
-    }
-
-    fn backstop_lap(&self, backstop: ReceiptBackstop) -> Option<BackstopLap> {
-        let state = self
-            .receipt_backstops
-            .lock()
-            .expect("receipt backstop state mutex poisoned");
-        match backstop {
-            ReceiptBackstop::DeadClaimed => state.dead_claimed_lap,
-            ReceiptBackstop::Orphaned => state.orphaned_lap,
-        }
-    }
-
-    fn store_backstop_lap(&self, backstop: ReceiptBackstop, lap: Option<BackstopLap>) {
-        let mut state = self
-            .receipt_backstops
-            .lock()
-            .expect("receipt backstop state mutex poisoned");
-        match backstop {
-            ReceiptBackstop::DeadClaimed => state.dead_claimed_lap = lap,
-            ReceiptBackstop::Orphaned => state.orphaned_lap = lap,
-        }
-    }
-
-    async fn delete_cleanup_pending_slots(&self) -> Result<ReconcileSummary, WarmPoolError> {
-        let slots = self
-            .timed_postgres(
-                "cleanup-pending-slots",
-                self.store
-                    .cleanup_pending_slots(CLEANUP_PENDING_SLOT_SWEEP_LIMIT),
-            )
-            .await?;
-
-        Ok(
-            Self::delete_cleanup_pending_slot_batch(slots, |slot| async move {
-                self.delete_cleanup_pending_slot(&slot).await
-            })
-            .await,
-        )
-    }
-
-    async fn delete_cleanup_pending_slot_batch<F, Fut>(
-        slots: Vec<PoolSlot>,
-        mut delete_slot: F,
-    ) -> ReconcileSummary
-    where
-        F: FnMut(PoolSlot) -> Fut,
-        Fut: Future<Output = Result<bool, WarmPoolError>>,
-    {
-        let mut summary = ReconcileSummary::default();
-
-        for slot in slots {
-            let result = delete_slot(slot.clone()).await;
-            Self::record_cleanup_pending_slot_delete_result(&mut summary, &slot, result);
-        }
-
-        summary
-    }
-
-    fn record_cleanup_pending_slot_delete_result(
-        summary: &mut ReconcileSummary,
-        slot: &PoolSlot,
-        result: Result<bool, WarmPoolError>,
-    ) {
-        match result {
-            Ok(true) => {
-                summary.deleted_cleanup_pending_slots += 1;
-            }
-            Ok(false) => {}
-            Err(err) => {
-                tracing::warn!(
-                    pool_slot_id = %slot.id,
-                    sandbox_id = %slot.reserved_sandbox_id,
-                    pod_name = %slot.pod_name,
-                    pod_namespace = %slot.pod_namespace,
-                    error = %err,
-                    "warm pool: failed to delete cleanup-pending slot; continuing reconcile"
-                );
-            }
-        }
-    }
-
-    /// Names of all Nodes currently cordoned (`spec.unschedulable == true`).
-    /// The SPACE node-drain path cordons a node as the first step of draining
-    /// it, so this set is exactly "nodes we should pull unclaimed warm
-    /// capacity off of."
-    fn cordoned_node_names(&self) -> HashSet<String> {
-        cached_cordoned_node_names(&self.node_store)
-    }
-
-    /// Evict this config's unclaimed (`warming`/`ready`) slots whose pod is
-    /// known to be on a cordoned node, deleting the pod and freeing the
-    /// slot. The slot's `k8s_node_name` is recorded when the slot is marked
-    /// ready, so this catches every `ready` slot — the unclaimed warm
-    /// capacity that matters. A `warming` slot has no recorded node yet;
-    /// since a cordoned node still runs its already-scheduled pods, the
-    /// warming pod can still go ready, and is then evicted on the following
-    /// tick. `delete_slot_pod` takes the open-slot delete lock, so a slot
-    /// that is claimed concurrently (between this listing and the lock) is
-    /// left untouched — we never evict a slot a caller just took.
-    async fn evict_slots_on_cordoned_nodes(
+    /// The environment the config's pods run under
+    /// ([`pool_pod_environment`]): the template build's binding, while the
+    /// environment placement gate evaluates. Bounded by the Postgres I/O
+    /// timeout like the placement read: with the gate on it runs before the
+    /// teardown stages, which a stalled query must not hold up, and a timeout
+    /// is a failed read. In shadow a timeout reads as unbound, as the
+    /// resolver's own read failures do there, so shadow places as off would.
+    pub(super) async fn pool_environment(
         &self,
         config: &PoolConfig,
-        cordoned: &HashSet<String>,
-    ) -> Result<ReconcileSummary, WarmPoolError> {
-        let mut summary = ReconcileSummary::default();
-        if cordoned.is_empty() {
-            return Ok(summary);
-        }
-
-        for slot in self
-            .timed_postgres("cordoned-open-slots", self.store.open_slots(config.id))
-            .await?
-        {
-            let Some(node) = slot.k8s_node_name.as_deref() else {
-                continue;
-            };
-            if !cordoned.contains(node) {
-                continue;
-            }
-            if self.delete_slot_pod(&slot).await? {
-                summary.deleted_cordoned_slots += 1;
-                tracing::info!(
-                    slot_id = %slot.id,
-                    pod = %slot.pod_name,
-                    node = %node,
-                    reason = "warm_pool_evict_cordoned",
-                    "warm pool: evicted unclaimed slot from cordoned node"
-                );
-            }
-        }
-
-        Ok(summary)
-    }
-
-    async fn delete_mismatched_open_slots(
-        &self,
-        config: &PoolConfig,
-    ) -> Result<ReconcileSummary, WarmPoolError> {
-        let mut summary = ReconcileSummary::default();
-
-        for slot in self
-            .timed_postgres("mismatched-open-slots", self.store.open_slots(config.id))
-            .await?
-        {
-            if slot_matches_config(&slot, config, &self.namespace) {
-                continue;
-            }
-
-            if self.delete_slot_pod(&slot).await? {
-                summary.deleted_mismatched_slots += 1;
-            }
-        }
-
-        Ok(summary)
-    }
-
-    async fn delete_excess_open_slots(
-        &self,
-        config: &PoolConfig,
-    ) -> Result<ReconcileSummary, WarmPoolError> {
-        let target = target_open_slots(config);
-        let open_slots = self
-            .timed_postgres("excess-open-slots", self.store.open_slots(config.id))
-            .await?;
-        let delete_count = open_slots
-            .len()
-            .saturating_sub(usize::try_from(target).unwrap_or(0));
-        let mut summary = ReconcileSummary::default();
-
-        for slot in open_slots.into_iter().rev().take(delete_count) {
-            if self.delete_slot_pod(&slot).await? {
-                summary.deleted_excess_slots += 1;
-            }
-        }
-
-        Ok(summary)
-    }
-
-    async fn observe_warming_slots(
-        &self,
-        config: &PoolConfig,
-    ) -> Result<ReconcileSummary, WarmPoolError> {
-        let mut summary = ReconcileSummary::default();
-        let content_hash = config.content_hash.to_string();
-
-        if !self.pod_cache.ready.is_ready() {
-            tracing::debug!(
-                config_id = %config.id,
-                "warm pool: skipping warming slot observation until pod reflector cache is ready"
-            );
-            return Ok(summary);
-        }
-
-        let warming_slots = self
-            .timed_postgres("warming-slots", self.store.warming_slots(config.id))
-            .await?;
-        if warming_slots.is_empty() {
-            return Ok(summary);
-        }
-        let warm_pods_by_name = cached_warm_pods_by_name(&self.pod_cache.store, config);
-
-        for slot in warming_slots {
-            let Some(pod) = warm_pods_by_name.get(&slot.pod_name) else {
-                if warming_slot_timed_out(slot.created_at, self.warming_slot_timeout)
-                    && self.delete_slot_pod(&slot).await?
-                {
-                    summary.deleted_missing_pods += 1;
-                }
-                continue;
-            };
-            let pod = pod.as_ref();
-
-            match claimable_slot_metadata(&slot, pod, &self.ready_probe, &content_hash).await {
-                ClaimableSlotMetadata::Ready(metadata) => {
-                    self.timed_postgres(
-                        "mark-slot-ready",
-                        self.store.mark_slot_ready(
-                            slot.id,
-                            &metadata.uid,
-                            &metadata.pod_ip,
-                            &metadata.node_name,
-                        ),
-                    )
-                    .await?;
-                    emit_promote_attempt(&content_hash, PromoteOutcome::Promoted);
-                    tracing::info!(
-                        config_id = %config.id,
-                        content_hash = %content_hash,
-                        slot = %slot.id,
-                        pod = %slot.pod_name,
-                        pod_ip = %metadata.pod_ip,
-                        "warm pool: slot promoted"
-                    );
-                    summary.marked_ready_slots += 1;
-                    continue;
-                }
-                ClaimableSlotMetadata::PodNotReady => {
-                    emit_promote_attempt(&content_hash, PromoteOutcome::PodNotReady);
-                    tracing::info!(
-                        config_id = %config.id,
-                        content_hash = %content_hash,
-                        slot = %slot.id,
-                        pod = %slot.pod_name,
-                        pod_ip = %pod_ip_for_log(pod),
-                        "warm pool: slot promotion skipped because pod is not ready"
-                    );
-                }
-                ClaimableSlotMetadata::ProbeFailed(metadata) => {
-                    emit_promote_attempt(&content_hash, PromoteOutcome::ProbeFailed);
-                    tracing::info!(
-                        config_id = %config.id,
-                        content_hash = %content_hash,
-                        slot = %slot.id,
-                        pod = %slot.pod_name,
-                        pod_ip = %metadata.pod_ip,
-                        "warm pool: slot promotion skipped because readiness probe failed"
-                    );
-                }
-            }
-
-            if should_delete_unready_warming_pod(pod, &slot, self.warming_slot_timeout)
-                && self.delete_slot_pod(&slot).await?
-            {
-                summary.deleted_unready_pods += 1;
-            }
-        }
-
-        Ok(summary)
-    }
-
-    async fn observe_ready_slots(
-        &self,
-        config: &PoolConfig,
-    ) -> Result<ReconcileSummary, WarmPoolError> {
-        let mut summary = ReconcileSummary::default();
-        if !self.pod_cache.ready.is_ready() {
-            tracing::debug!(
-                config_id = %config.id,
-                "warm pool: skipping ready slot validation until pod reflector cache is ready"
-            );
-            return Ok(summary);
-        }
-
-        let ready_slots: Vec<_> = self
-            .timed_postgres("ready-open-slots", self.store.open_slots(config.id))
-            .await?
-            .into_iter()
-            .filter(|slot| slot.state == PoolSlotState::Ready)
-            .collect();
-        if ready_slots.is_empty() {
-            return Ok(summary);
-        }
-        let warm_pods_by_name = cached_warm_pods_by_name(&self.pod_cache.store, config);
-
-        for slot in ready_slots {
-            let Some(pod) = warm_pods_by_name.get(&slot.pod_name) else {
-                if self.delete_slot_pod(&slot).await? {
-                    summary.deleted_missing_pods += 1;
-                }
-                continue;
-            };
-
-            if ready_slot_matches_pod(&slot, pod) {
-                continue;
-            }
-
-            if self.delete_slot_pod(&slot).await? {
-                summary.deleted_unready_pods += 1;
-            }
-        }
-
-        Ok(summary)
-    }
-
-    async fn delete_slot_pod(&self, slot: &PoolSlot) -> Result<bool, WarmPoolError> {
-        let mut tx = self
-            .timed_postgres("delete-slot-txn-begin", self.store.pool().begin())
-            .await?;
-        if !self
-            .timed_postgres(
-                "delete-slot-lock-open-slot",
-                WarmPoolStore::lock_open_slot_for_delete(&mut tx, slot.id),
-            )
-            .await?
-        {
-            return Ok(false);
-        }
-
-        let pods: Api<Pod> = Api::namespaced(self.kube.clone(), &slot.pod_namespace);
-        if let Err(err) = self
-            .timed_k8s(
-                "delete-slot-pod",
-                pods.delete(&slot.pod_name, &DeleteParams::default()),
-            )
-            .await
-            && !is_not_found_error(&err)
-        {
-            return Err(err.into());
-        }
-        self.timed_postgres(
-            "delete-slot-row",
-            WarmPoolStore::delete_locked_open_slot(&mut tx, slot.id),
-        )
-        .await?;
-        self.timed_postgres("delete-slot-txn-commit", tx.commit())
-            .await?;
-        Ok(true)
-    }
-
-    /// Reap one stale unbound claimed slot: recheck the reap predicate,
-    /// delete the backing Kubernetes pod, then remove the slot row — in that
-    /// order, with the pod delete outside any Postgres transaction. A slow
-    /// Kubernetes API call must not pin a row lock and a pooled connection.
-    ///
-    /// Crash-safety comes from retry plus idempotence rather than atomicity:
-    /// if anything fails after the pod delete, the slot row survives, the
-    /// next sweep re-finds it, and the repeated pod delete lands on NotFound
-    /// (tolerated). The row is only removed after the locked re-verification
-    /// inside `finalize_slot_delete` confirms the slot is still stale and
-    /// unbound. A bind that is still uncommitted during the lock-free recheck
-    /// can commit after this function deletes the pod; repair loops own that
-    /// residual failure mode.
-    async fn reap_stale_claimed_slot<RFut, PFut, FFut>(
-        recheck_stale_unbound: impl FnOnce() -> RFut,
-        delete_pod: impl FnOnce() -> PFut,
-        finalize_slot_delete: impl FnOnce() -> FFut,
-    ) -> Result<bool, WarmPoolError>
-    where
-        RFut: Future<Output = Result<bool, WarmPoolError>>,
-        PFut: Future<Output = Result<(), WarmPoolError>>,
-        FFut: Future<Output = Result<bool, WarmPoolError>>,
-    {
-        // The batch scan that produced this candidate may be many seconds
-        // stale by the time the slot is processed; re-verify right before the
-        // irreversible pod delete.
-        if !recheck_stale_unbound().await? {
-            return Ok(false);
-        }
-        delete_pod().await?;
-        finalize_slot_delete().await
-    }
-
-    async fn delete_claimed_slot_pod(&self, slot: &PoolSlot) -> Result<bool, WarmPoolError> {
-        Self::reap_stale_claimed_slot(
-            || async {
-                self.timed_postgres(
-                    "delete-claimed-slot-recheck",
-                    self.store
-                        .stale_unbound_claimed_slot_exists(slot.id, self.claimed_slot_timeout),
-                )
-                .await
-            },
-            || async {
-                let pods: Api<Pod> = Api::namespaced(self.kube.clone(), &slot.pod_namespace);
-                match self
-                    .timed_k8s(
-                        "delete-claimed-slot-pod",
-                        pods.delete(&slot.pod_name, &DeleteParams::default()),
-                    )
-                    .await
-                {
-                    Ok(_) => Ok(()),
-                    Err(err) if is_not_found_error(&err) => Ok(()),
-                    Err(err) => Err(err.into()),
-                }
-            },
-            || async {
-                let mut tx = self
-                    .timed_postgres("delete-claimed-slot-txn-begin", self.store.pool().begin())
-                    .await?;
-                if !self
-                    .timed_postgres(
-                        "delete-claimed-slot-lock",
-                        WarmPoolStore::lock_stale_unbound_claimed_slot_for_delete(
-                            &mut tx,
-                            slot.id,
-                            self.claimed_slot_timeout,
-                        ),
-                    )
-                    .await?
-                {
-                    return Ok(false);
-                }
-                self.timed_postgres(
-                    "delete-claimed-slot-row",
-                    WarmPoolStore::delete_locked_claimed_slot(&mut tx, slot.id),
-                )
-                .await?;
-                self.timed_postgres("delete-claimed-slot-txn-commit", tx.commit())
-                    .await?;
-                Ok(true)
-            },
-        )
-        .await
-    }
-
-    async fn delete_cleanup_pending_slot(&self, slot: &PoolSlot) -> Result<bool, WarmPoolError> {
-        let sandbox_id = slot.reserved_sandbox_id;
-        self.timed_grpc_substrate(
-            "cleanup-pending-delete-execution",
-            self.substrate.delete_execution(sandbox_id),
-        )
-        .await?;
-
-        let mut tx = self
-            .timed_postgres("cleanup-pending-txn-begin", self.store.pool().begin())
-            .await?;
-        if !self
-            .timed_postgres(
-                "cleanup-pending-lock-slot",
-                WarmPoolStore::lock_cleanup_pending_slot_for_delete(&mut tx, slot.id),
-            )
-            .await?
-        {
-            return Ok(false);
-        }
-        self.timed_postgres(
-            "cleanup-pending-finalize-sandbox-delete",
-            delete_with_dependents(&mut tx, slot.reserved_sandbox_id),
-        )
-        .await?;
-        self.timed_postgres(
-            "cleanup-pending-delete-slot-row",
-            WarmPoolStore::delete_locked_cleanup_pending_slot(&mut tx, slot.id),
-        )
-        .await?;
-        self.timed_postgres("cleanup-pending-txn-commit", tx.commit())
-            .await?;
-
-        tracing::info!(
-            sandbox_id = %sandbox_id,
-            pool_slot_id = %slot.id,
-            pod_name = %slot.pod_name,
-            pod_namespace = %slot.pod_namespace,
-            "warm pool: deleted cleanup-pending claimed slot"
-        );
-
-        Ok(true)
-    }
-
-    async fn create_warming_slot(
-        &self,
-        config: &PoolConfig,
-        pods: &Api<Pod>,
-        node_group_placement: Option<&NodeGroupPlacement>,
-    ) -> Result<PoolSlot, WarmPoolError> {
-        with_create_permit(&self.create_permits, async {
-            let reserved_sandbox_id = SandboxId::new();
-            let pod_name = pool_pod_name(reserved_sandbox_id);
-            let slot = self
-                .timed_postgres(
-                    "insert-warming-slot",
-                    self.store.insert_warming_slot(NewPoolSlot {
-                        config_id: config.id,
-                        template_release_id: config.template_release_id,
-                        reserved_sandbox_id,
-                        template_name: &config.template_name,
-                        content_hash: config.content_hash,
-                        vcpu: config.vcpu,
-                        memory: config.memory,
-                        pod_name: &pod_name,
-                        pod_namespace: &self.namespace,
-                    }),
-                )
-                .await?;
-
-            let pod = build_pool_pod(&self.pod_config, &slot, node_group_placement);
-            if let Err(err) = self
-                .timed_k8s(
-                    "create-warming-slot-pod",
-                    pods.create(&PostParams::default(), &pod),
-                )
-                .await
-            {
-                if should_cleanup_warming_slot_after_create_error(&err) {
-                    self.timed_postgres(
-                        "create-warming-slot-cleanup-row",
-                        self.store.delete_open_slot(slot.id),
-                    )
-                    .await?;
-                }
-                return Err(err.into());
-            }
-
-            Ok(slot)
-        })
-        .await
-    }
-
-    async fn ensure_template_write_annotations(
-        &self,
-        config: &PoolConfig,
-    ) -> Result<TemplateWriteAnnotationSummary, WarmPoolError> {
-        let nodes: Api<Node> = Api::all(self.kube.clone());
-        let list_params = template_write_node_list_params(&self.pod_config);
-        let node_list = nodes.list(&list_params);
-        let node_list = self
-            .timed_k8s("template-write-node-list", node_list)
-            .await?;
-        let request = template_write_request(config);
-        let annotation_key = template_write_annotation_key_for(&request);
-        let annotation_value = request.to_string();
-        let presence_label = template_build_presence_label_key(
-            config.template_name.as_str(),
-            &config.content_hash.to_string(),
-        );
-        let mut patched = 0;
-        let mut failed = 0;
-
-        for node in node_list {
-            let Some(node_name) = node.metadata.name.as_deref() else {
-                continue;
-            };
-            if !needs_template_write_annotation(
-                &node,
-                &self.pod_config,
-                &presence_label,
-                &annotation_key,
-                &annotation_value,
-            ) {
-                continue;
-            }
-
-            match self
-                .timed_k8s(
-                    "template-write-node-patch",
-                    nodes.patch(
-                        node_name,
-                        &template_write_annotation_patch_params(),
-                        &Patch::Merge(template_write_annotation_patch(
-                            &annotation_key,
-                            &annotation_value,
-                        )),
-                    ),
-                )
-                .await
-            {
-                Ok(_) => patched += 1,
-                Err(err) => {
-                    failed += 1;
-                    tracing::warn!(
-                        node = %node_name,
-                        annotation = %annotation_key,
-                        template = %config.template_name,
-                        template_release_id = %config.template_release_id,
-                        error = %err,
-                        "template write annotation patch failed"
-                    );
-                }
-            }
-        }
-
-        Ok(TemplateWriteAnnotationSummary { patched, failed })
-    }
-}
-
-#[derive(Debug, Clone, Copy, Default)]
-struct TemplateWriteAnnotationSummary {
-    patched: usize,
-    failed: usize,
-}
-
-fn template_write_annotation_result(
-    config: &PoolConfig,
-    result: Result<TemplateWriteAnnotationSummary, WarmPoolError>,
-) -> ReconcileSummary {
-    match result {
-        Ok(annotation_summary) => ReconcileSummary {
-            template_write_annotations: annotation_summary.patched,
-            failed_required_operations: annotation_summary.failed,
-            ..Default::default()
-        },
-        Err(err) => {
-            tracing::warn!(
-                config_id = %config.id,
-                template_release_id = %config.template_release_id,
-                template = %config.template_name,
-                error = %err,
-                "failed to ensure warm pool template write annotations"
-            );
-            ReconcileSummary {
-                failed_required_operations: 1,
-                ..Default::default()
-            }
-        }
-    }
-}
-
-fn create_warming_slot_result<T>(
-    config: &PoolConfig,
-    results: Vec<Result<T, WarmPoolError>>,
-) -> ReconcileSummary {
-    let mut summary = ReconcileSummary::default();
-    for result in results {
-        match result {
-            Ok(_) => summary.created_slots += 1,
-            Err(err) => {
-                summary.failed_required_operations += 1;
-                tracing::warn!(
-                    config_id = %config.id,
-                    template_release_id = %config.template_release_id,
-                    template = %config.template_name,
-                    error = %err,
-                    "warm pool: failed to create warming slot; continuing with remaining slots"
-                );
-            }
-        }
-    }
-    summary
-}
-
-impl ReconcileSummary {
-    fn completed_required_operations(&self) -> bool {
-        self.failed_required_operations == 0
-    }
-
-    /// Single source of truth mapping delete-counter fields to their
-    /// [`SlotDeleteReason`]: both the `deleted_slots` log field and the
-    /// per-reason metric emission consume this. The exhaustive destructure
-    /// forces a decision here when a `ReconcileSummary` field is added, and
-    /// the fixed array length forces the new delete reason into every
-    /// consumer at once.
-    fn delete_counts(&self) -> [(SlotDeleteReason, usize); 9] {
-        let Self {
-            enabled_pool_configs: _,
-            template_write_annotations: _,
-            created_slots: _,
-            marked_ready_slots: _,
-            deleted_missing_pods,
-            deleted_unready_pods,
-            deleted_excess_slots,
-            deleted_mismatched_slots,
-            deleted_stale_claimed_slots,
-            deleted_dead_claimed_slots,
-            deleted_orphaned_receipts,
-            deleted_cleanup_pending_slots,
-            deleted_cordoned_slots,
-            reconciled_slot_counts: _,
-            failed_required_operations: _,
-        } = *self;
-        [
-            (SlotDeleteReason::MissingPod, deleted_missing_pods),
-            (SlotDeleteReason::UnreadyPod, deleted_unready_pods),
-            (SlotDeleteReason::Excess, deleted_excess_slots),
-            (SlotDeleteReason::Mismatched, deleted_mismatched_slots),
-            (SlotDeleteReason::StaleClaimed, deleted_stale_claimed_slots),
-            (SlotDeleteReason::DeadClaimed, deleted_dead_claimed_slots),
-            (SlotDeleteReason::OrphanedReceipt, deleted_orphaned_receipts),
-            (
-                SlotDeleteReason::CleanupPending,
-                deleted_cleanup_pending_slots,
+    ) -> Result<PoolEnvironmentRead, WarmPoolError> {
+        let gate = self.substrate.environment_placement();
+        let read = timed_io_cancellable(
+            "read-pool-environment",
+            self.io_timeouts.postgres(),
+            &self.shutdown_token,
+            pool_pod_environment(
+                gate,
+                &self.pool,
+                config.template_release_id,
+                config.template_name.as_str(),
+                &config.content_hash.to_string(),
             ),
-            (SlotDeleteReason::Cordoned, deleted_cordoned_slots),
-        ]
-    }
-
-    fn deleted_slots(&self) -> usize {
-        self.delete_counts().iter().map(|(_, count)| count).sum()
-    }
-
-    fn emit_metrics(&self) {
-        pplx_space_metrics::warm_pool::reconcile_summary(
-            self.created_slots,
-            self.marked_ready_slots,
-        );
-        for (reason, count) in self.delete_counts() {
-            pplx_space_metrics::warm_pool::slots_deleted(reason, count);
+        )
+        .await;
+        match read {
+            Err(TimedIoError::Shutdown) => Err(WarmPoolError::Shutdown),
+            Err(TimedIoError::Timeout(timeout)) if !gate.refuses() => {
+                tracing::warn!(
+                    pool_config_id = %config.id,
+                    template_release_id = %config.template_release_id,
+                    error = %timeout,
+                    "warm pool: the template build's environment read timed out; \
+                     shadow places as off"
+                );
+                Ok(Ok(None))
+            }
+            read => Ok(read),
         }
-        pplx_space_metrics::warm_pool::slots_evicted_cordoned(self.deleted_cordoned_slots);
-        pplx_space_metrics::warm_pool::dead_claimed_slots_drained(self.deleted_dead_claimed_slots);
     }
-}
-
-impl std::ops::AddAssign for ReconcileSummary {
-    fn add_assign(&mut self, rhs: Self) {
-        self.enabled_pool_configs += rhs.enabled_pool_configs;
-        self.template_write_annotations += rhs.template_write_annotations;
-        self.created_slots += rhs.created_slots;
-        self.marked_ready_slots += rhs.marked_ready_slots;
-        self.deleted_missing_pods += rhs.deleted_missing_pods;
-        self.deleted_unready_pods += rhs.deleted_unready_pods;
-        self.deleted_excess_slots += rhs.deleted_excess_slots;
-        self.deleted_mismatched_slots += rhs.deleted_mismatched_slots;
-        self.deleted_stale_claimed_slots += rhs.deleted_stale_claimed_slots;
-        self.deleted_dead_claimed_slots += rhs.deleted_dead_claimed_slots;
-        self.deleted_orphaned_receipts += rhs.deleted_orphaned_receipts;
-        self.deleted_cleanup_pending_slots += rhs.deleted_cleanup_pending_slots;
-        self.deleted_cordoned_slots += rhs.deleted_cordoned_slots;
-        self.reconciled_slot_counts = rhs.reconciled_slot_counts.or(self.reconciled_slot_counts);
-        self.failed_required_operations += rhs.failed_required_operations;
-    }
-}
-
-fn template_write_request(config: &PoolConfig) -> TemplateReference {
-    TemplateReference::with_artifact_digest(
-        config.template_name.clone(),
-        TemplateArtifactDigest::from(config.content_hash),
-    )
-}
-
-fn template_write_node_list_params(config: &SandboxPodConfigValues) -> ListParams {
-    ListParams::default().labels(&format!(
-        "{}={}",
-        config.sandbox_node_selector_key, config.sandbox_node_selector_value
-    ))
-}
-
-fn cached_warm_pods_by_name(
-    pod_store: &Store<SandboxPodView>,
-    config: &PoolConfig,
-) -> HashMap<String, Arc<SandboxPodView>> {
-    let config_id = config.id.to_string();
-    pod_store
-        .state()
-        .into_iter()
-        .filter(|pod| warm_pool_pod_matches_config(pod, &config_id))
-        .filter(|pod| !pod.name().is_empty())
-        .map(|pod| (pod.name().to_string(), pod))
-        .collect()
-}
-
-fn warm_pool_pod_matches_config(pod: &SandboxPodView, config_id: &str) -> bool {
-    pod.label(SandboxPodKey::PoolRole) == Some(SANDBOX_POOL_ROLE_WARM)
-        && pod.label(SandboxPodKey::PoolConfigId) == Some(config_id)
-}
-
-fn needs_template_write_annotation(
-    node: &Node,
-    config: &SandboxPodConfigValues,
-    presence_label: &str,
-    annotation_key: &str,
-    annotation_value: &str,
-) -> bool {
-    let labels = node.metadata.labels.as_ref();
-    if labels
-        .and_then(|labels| labels.get(&config.sandbox_node_selector_key))
-        .map(String::as_str)
-        != Some(config.sandbox_node_selector_value.as_str())
-    {
-        return false;
-    }
-    if labels
-        .and_then(|labels| labels.get(presence_label))
-        .map(String::as_str)
-        == Some(TEMPLATE_PRESENT_LABEL_VALUE)
-    {
-        return false;
-    }
-
-    node.metadata
-        .annotations
-        .as_ref()
-        .and_then(|annotations| annotations.get(annotation_key))
-        .map(String::as_str)
-        != Some(annotation_value)
-}
-
-fn template_write_annotation_patch(
-    annotation_key: &str,
-    annotation_value: &str,
-) -> serde_json::Value {
-    let annotations = std::collections::BTreeMap::from([(
-        annotation_key.to_string(),
-        annotation_value.to_string(),
-    )]);
-    serde_json::json!({
-        "metadata": {
-            "annotations": annotations,
-        },
-    })
-}
-
-fn template_write_annotation_patch_params() -> PatchParams {
-    PatchParams::default()
-}
-
-/// Run up to `create_count` warm-slot creations produced by `make`, keeping
-/// at most `concurrency` in flight at a time, and return every result in
-/// completion order. Errors are returned rather than short-circuited so the
-/// caller can count successes and log failures without aborting the tick.
-async fn create_warming_slots<F, Fut, T>(
-    create_count: usize,
-    concurrency: usize,
-    make: F,
-) -> Vec<Result<T, WarmPoolError>>
-where
-    F: Fn() -> Fut,
-    Fut: Future<Output = Result<T, WarmPoolError>>,
-{
-    stream::iter(0..create_count)
-        .map(|_| make())
-        .buffer_unordered(concurrency.max(1))
-        .collect()
-        .await
 }
 
 async fn reconcile_configs<F, Fut>(
@@ -2458,98 +1386,32 @@ async fn reconcile_configs<F, Fut>(
 ) -> Vec<ConfigReconcileResult>
 where
     F: Fn(PoolConfig) -> Fut,
-    Fut: Future<Output = Result<ReconcileSummary, WarmPoolError>>,
+    Fut: Future<Output = Result<(ReconcileSummary, Option<DeferredConfigRefill>), WarmPoolError>>,
 {
-    stream::iter(configs)
-        .map(|config| {
+    stream::iter(configs.into_iter().enumerate())
+        .map(|(rotated_order, config)| {
             let result_config = config.clone();
             let future = reconcile_config(config);
             async move {
-                let result = match AssertUnwindSafe(future).catch_unwind().await {
-                    Ok(result) => result,
-                    Err(panic) => Err(WarmPoolError::WorkerPanicked(panic_payload_message(&panic))),
+                let (result, deferred) = match AssertUnwindSafe(future).catch_unwind().await {
+                    Ok(Ok((summary, deferred))) => (Ok(summary), deferred),
+                    Ok(Err(err)) => (Err(err), None),
+                    Err(p) => (
+                        Err(WarmPoolError::WorkerPanicked(panic_payload_message(&p))),
+                        None,
+                    ),
                 };
-
                 ConfigReconcileResult {
+                    rotated_order,
                     config: result_config,
                     result,
+                    deferred,
                 }
             }
         })
         .buffer_unordered(reconcile_config_concurrency(concurrency))
         .collect()
         .await
-}
-
-struct ConfigReconcileResult {
-    config: PoolConfig,
-    result: Result<ReconcileSummary, WarmPoolError>,
-}
-
-impl ConfigReconcileResult {
-    fn succeeded(&self) -> bool {
-        self.result
-            .as_ref()
-            .is_ok_and(ReconcileSummary::completed_required_operations)
-    }
-
-    fn slot_counts(&self) -> Option<PoolSlotCounts> {
-        self.result
-            .as_ref()
-            .ok()
-            .and_then(|summary| summary.reconciled_slot_counts)
-    }
-
-    fn into_parts(self) -> (PoolConfig, Result<ReconcileSummary, WarmPoolError>) {
-        (self.config, self.result)
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ConfigInventoryState {
-    template_release_id: Uuid,
-    template_name: String,
-    content_hash: String,
-    vcpu: u32,
-    memory_mib: u64,
-    target_ready_slots: i32,
-    refill_per_tick: i32,
-    max_warming_slots: i32,
-    namespace: String,
-    enabled: bool,
-    managed_by: pplx_space_cluster_pool::PoolConfigOwner,
-}
-
-impl ConfigInventoryState {
-    fn from_config(config: &PoolConfig) -> Self {
-        Self {
-            template_release_id: config.template_release_id,
-            template_name: config.template_name.to_string(),
-            content_hash: config.content_hash.to_string(),
-            vcpu: config.vcpu.get().get(),
-            memory_mib: config.memory.as_mib_floor(),
-            target_ready_slots: config.target_ready_slots,
-            refill_per_tick: config.refill_per_tick,
-            max_warming_slots: config.max_warming_slots,
-            namespace: config.namespace.clone(),
-            enabled: config.enabled,
-            managed_by: config.managed_by,
-        }
-    }
-}
-
-struct ConfigInventoryPublication {
-    config: ConfigInventoryState,
-    succeeded: bool,
-    emitted_at: Instant,
-}
-
-fn panic_payload_message(payload: &(dyn Any + Send)) -> String {
-    payload
-        .downcast_ref::<&str>()
-        .map(|message| (*message).to_string())
-        .or_else(|| payload.downcast_ref::<String>().cloned())
-        .unwrap_or_else(|| "unknown panic payload".to_string())
 }
 
 fn slots_to_create(config: &PoolConfig, warming_slots: i64, open_slots: i64) -> i64 {
@@ -2575,109 +1437,6 @@ fn slot_matches_config(slot: &PoolSlot, config: &PoolConfig, namespace: &str) ->
         && slot.pod_namespace == namespace
 }
 
-#[derive(Debug, PartialEq, Eq)]
-enum ClaimableSlotMetadata {
-    Ready(crate::pod::ReadyPodMetadata),
-    PodNotReady,
-    ProbeFailed(crate::pod::ReadyPodMetadata),
-}
-
-async fn claimable_slot_metadata<P>(
-    slot: &PoolSlot,
-    pod: &SandboxPodView,
-    ready_probe: &P,
-    content_hash: &str,
-) -> ClaimableSlotMetadata
-where
-    P: WarmSlotReadyProbe + Sync,
-{
-    let Some(metadata) = ready_pod_metadata(pod) else {
-        return ClaimableSlotMetadata::PodNotReady;
-    };
-    if ready_probe
-        .slot_started(slot, &metadata, content_hash)
-        .await
-    {
-        return ClaimableSlotMetadata::Ready(metadata);
-    }
-    ClaimableSlotMetadata::ProbeFailed(metadata)
-}
-
-fn emit_promote_probe(content_hash: &str, outcome: ProbeOutcome, started_at: Instant) {
-    pplx_space_metrics::warm_pool::promote_probe_duration(content_hash, outcome, started_at);
-    pplx_space_metrics::warm_pool::promote_probe(content_hash, outcome);
-}
-
-fn emit_promote_probe_step(
-    content_hash: &str,
-    step: ProbeStep,
-    outcome: ProbeStepOutcome,
-    started_at: Instant,
-) {
-    pplx_space_metrics::warm_pool::promote_probe_step_duration(
-        content_hash,
-        step,
-        outcome,
-        started_at,
-    );
-    pplx_space_metrics::warm_pool::promote_probe_step(content_hash, step, outcome);
-}
-
-fn emit_promote_attempt(content_hash: &str, outcome: PromoteOutcome) {
-    pplx_space_metrics::warm_pool::promote_attempt(content_hash, outcome);
-}
-
-fn pod_ip_for_log(pod: &SandboxPodView) -> &str {
-    pod.pod_ip().unwrap_or("<none>")
-}
-
-#[derive(Debug, thiserror::Error)]
-enum WarmSlotRuntimeEndpointError {
-    #[error("invalid warm slot pod IP {pod_ip}: {source}")]
-    InvalidIp {
-        pod_ip: String,
-        #[source]
-        source: std::net::AddrParseError,
-    },
-    #[error("invalid warm slot runtime endpoint: {0}")]
-    InvalidEndpoint(#[source] tonic::transport::Error),
-}
-
-fn warm_slot_runtime_endpoint(
-    pod_ip: &str,
-    port: u16,
-    connect_timeout: Duration,
-) -> Result<Endpoint, WarmSlotRuntimeEndpointError> {
-    let ip =
-        pod_ip
-            .parse::<IpAddr>()
-            .map_err(|source| WarmSlotRuntimeEndpointError::InvalidIp {
-                pod_ip: pod_ip.to_owned(),
-                source,
-            })?;
-    let addr = SocketAddr::new(ip, port);
-    Endpoint::from_shared(
-        pplx_space_common_grpc::internal_transport::qualify_endpoint(&addr.to_string()),
-    )
-    .map(|endpoint| {
-        endpoint
-            .tcp_nodelay(true)
-            .connect_timeout(connect_timeout)
-            .timeout(WARM_SLOT_STARTED_PROBE_TIMEOUT)
-            .http2_keep_alive_interval(Duration::from_secs(10))
-            .keep_alive_timeout(Duration::from_secs(60))
-    })
-    .map_err(WarmSlotRuntimeEndpointError::InvalidEndpoint)
-}
-
-fn ready_slot_matches_pod(slot: &PoolSlot, pod: &SandboxPodView) -> bool {
-    ready_pod_metadata(pod).is_some_and(|metadata| {
-        slot.pod_uid.as_deref() == Some(metadata.uid.as_str())
-            && slot.pod_ip.as_deref() == Some(metadata.pod_ip.as_str())
-            && slot.k8s_node_name.as_deref() == Some(metadata.node_name.as_str())
-    })
-}
-
 fn target_open_slots(config: &PoolConfig) -> i64 {
     // An encryptable pool must stay memberless until provisioning carries the
     // encryptable member shape: filling it would strand plaintext members that
@@ -2699,205 +1458,22 @@ fn counts_after_create(counts: PoolSlotCounts, created_slots: usize) -> PoolSlot
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct ReconcileConfigState {
-    active: bool,
-    succeeded: bool,
-}
-
-fn reconcile_config_state(config: &PoolConfig, succeeded: bool) -> ReconcileConfigState {
-    ReconcileConfigState {
-        active: config.enabled,
-        succeeded: config.enabled && succeeded,
-    }
-}
-
-fn emit_reconcile_config_states(config: &PoolConfig, succeeded: bool) {
-    let template = config.template_name.as_str();
-    let content_hash = config.content_hash.to_string();
-    let vcpu = config.vcpu.get().get();
-    let memory_mib = config.memory.as_mib_floor();
-    let state = reconcile_config_state(config, succeeded);
-
-    pplx_space_metrics::warm_pool::reconcile_config_state(
-        template,
-        &content_hash,
-        vcpu,
-        memory_mib,
-        config.managed_by.as_str(),
-        "active",
-        state.active,
-    );
-    pplx_space_metrics::warm_pool::reconcile_config_state(
-        template,
-        &content_hash,
-        vcpu,
-        memory_mib,
-        config.managed_by.as_str(),
-        "succeeded",
-        state.succeeded,
-    );
-}
-
-/// Log each row and candidate the autoscale step skipped, and classify the
-/// step for the pass report.
-fn report_autoscale_run(run: &AutoscaleRun) -> AutoscaleOutcome {
-    for row in &run.invalid_rows {
-        tracing::error!(
-            read = %row.read,
-            template_release_id = %row.template_release_id,
-            error = %row.error,
-            "warm pool: autoscale row is not valid; skipping it"
-        );
-    }
-    for candidate in &run.failed_candidates {
-        tracing::warn!(
-            template_release_id = %candidate.template_release_id,
-            vcpu = candidate.vcpu.get().get(),
-            memory_mib = candidate.memory.as_mib_floor(),
-            error = %candidate.error,
-            "warm pool: could not write an autoscale config; leaving its stored config as it is"
-        );
-    }
-    let held = run.held_release_ids();
-    if !held.is_empty() {
-        tracing::warn!(
-            held_releases = held.len(),
-            "warm pool: autoscale skipped rows or candidates, so stale configs of their releases stay enabled"
-        );
-    }
-    if run.invalid_rows.is_empty() && run.failed_candidates.is_empty() {
-        AutoscaleOutcome::Ok
-    } else {
-        AutoscaleOutcome::Partial
-    }
-}
-
-/// Log and count each invalid config row that a read did not return as a config.
-fn report_invalid_config_rows(read: &'static str, rows: &[InvalidPoolConfigRow]) {
-    for row in rows {
-        tracing::error!(
-            read,
-            config_id = %row.id,
-            template_release_id = %row.template_release_id,
-            template = %row.template_name,
-            content_hash = %row.content_hash,
-            error = %row.error,
-            "warm pool: config row is not valid; skipping it and continuing with remaining configs"
-        );
-        pplx_space_metrics::warm_pool::config_decode_failed(read, &row.template_name);
-    }
-}
-
-fn retired_configs_to_emit(
-    deleted_configs: Vec<PoolConfig>,
-    recently_disabled_configs: Vec<PoolConfig>,
-    reconcilable_config_ids: &HashSet<Uuid>,
-) -> Vec<PoolConfig> {
-    deleted_configs
-        .into_iter()
-        .chain(
-            recently_disabled_configs
-                .into_iter()
-                .filter(|config| !reconcilable_config_ids.contains(&config.id)),
-        )
-        .collect()
-}
-
-fn emit_slot_gauges(config: &PoolConfig, counts: PoolSlotCounts) {
-    let template = config.template_name.as_str();
-    let content_hash = config.content_hash.to_string();
-    let vcpu = config.vcpu.get().get();
-    let memory_mib = config.memory.as_mib_floor();
-
-    pplx_space_metrics::warm_pool::slots(
-        template,
-        &content_hash,
-        vcpu,
-        memory_mib,
-        config.managed_by.as_str(),
-        "ready",
-        counts.ready,
-    );
-    pplx_space_metrics::warm_pool::slots(
-        template,
-        &content_hash,
-        vcpu,
-        memory_mib,
-        config.managed_by.as_str(),
-        "warming",
-        counts.warming,
-    );
-    pplx_space_metrics::warm_pool::slots(
-        template,
-        &content_hash,
-        vcpu,
-        memory_mib,
-        config.managed_by.as_str(),
-        "desired",
-        // Reuse the reconciler's effective target so a config it refuses to
-        // fill (disabled, encryptable) also reports zero desired capacity.
-        target_open_slots(config),
-    );
-}
-
-fn emit_config_inventory(config: &PoolConfig, counts: Option<PoolSlotCounts>, succeeded: bool) {
-    let (warming_slots, ready_slots) = counts
-        .map(|counts| (Some(counts.warming), Some(counts.ready)))
-        .unwrap_or((None, None));
-
-    tracing::info!(
-        config_id = %config.id,
-        template_release_id = %config.template_release_id,
-        template = %config.template_name,
-        content_hash = %config.content_hash,
-        pool_vcpu = config.vcpu.get().get(),
-        pool_memory_mib = config.memory.as_mib_floor(),
-        target_ready_slots = config.target_ready_slots,
-        desired_ready_slots = target_open_slots(config),
-        refill_per_tick = config.refill_per_tick,
-        max_warming_slots = config.max_warming_slots,
-        namespace = %config.namespace,
-        enabled = config.enabled,
-        managed_by = %config.managed_by,
-        warming_slots,
-        ready_slots,
-        config_created_at = ?config.created_at,
-        config_updated_at = ?config.updated_at,
-        reconcile_succeeded = succeeded,
-        "warm pool: config inventory"
-    );
-}
-
 fn is_not_found(err: &KubeError) -> bool {
-    matches!(err, KubeError::Api(response) if response.code == 404)
+    matches!(
+        err,
+        KubeError::Api(response) if response.code == 404 && response.reason == "NotFound"
+    )
 }
 
 fn is_not_found_error(err: &TimedIoError<KubeError>) -> bool {
     matches!(err, TimedIoError::Operation(error) if is_not_found(error))
 }
 
-fn should_cleanup_warming_slot_after_create_error(err: &TimedIoError<KubeError>) -> bool {
-    !matches!(err, TimedIoError::Timeout(_))
-}
-
-fn cached_cordoned_node_names(node_store: &Store<Node>) -> HashSet<String> {
-    node_store
-        .state()
-        .into_iter()
-        .filter(|node| node_is_cordoned(node.as_ref()))
-        .filter_map(|node| node.metadata.name.clone())
-        .collect()
-}
-
-/// A Node counts as cordoned when `spec.unschedulable` is explicitly `true`.
-/// A missing `spec` or absent/`false` `unschedulable` field means
-/// schedulable — never evict warm capacity off it.
-fn node_is_cordoned(node: &Node) -> bool {
-    node.spec
-        .as_ref()
-        .and_then(|spec| spec.unschedulable)
-        .unwrap_or(false)
+fn is_conflict_error(err: &TimedIoError<KubeError>) -> bool {
+    matches!(
+        err,
+        TimedIoError::Operation(KubeError::Api(response)) if response.code == 409
+    )
 }
 
 fn should_delete_unready_warming_pod(
@@ -2920,7 +1496,9 @@ fn warming_slot_timed_out(created_at: OffsetDateTime, timeout: Duration) -> bool
     created_at + timeout <= OffsetDateTime::now_utc()
 }
 
-mod pass;
-
+#[cfg(test)]
+mod readiness_tests;
+#[cfg(test)]
+mod shutdown_tests;
 #[cfg(test)]
 mod tests;

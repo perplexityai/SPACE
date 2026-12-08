@@ -80,7 +80,7 @@ async fn interception_wiring_preserves_admission_and_never_falls_back_to_relay(
         stats: Arc::new(ProxyStats::new()),
         network_state,
         tls_interception,
-        reserved_dns: crate::reserved_dns::test_support::test_core(),
+        reserved_dns: crate::reserved_dns::test_support::test_core(crate::egress::allows_dns_query),
         known_egress_state: KnownEgressState::default(),
         debug_state: GatewayDebugState::default(),
         shutdown_token: CancellationToken::new(),
@@ -366,7 +366,9 @@ async fn interception_exemptions_relay_original_tls_only_after_admission() {
                 recorded.fetch_add(1, Ordering::Relaxed);
                 Box::pin(async { Err(tonic::Status::unavailable("synthetic signer")) })
             })),
-            reserved_dns: crate::reserved_dns::test_support::test_core(),
+            reserved_dns: crate::reserved_dns::test_support::test_core(
+                crate::egress::allows_dns_query,
+            ),
             known_egress_state: KnownEgressState::default(),
             debug_state: GatewayDebugState::default(),
             shutdown_token: CancellationToken::new(),

@@ -4,11 +4,14 @@
 //! column is a named specialized writer in `src/db`.
 //!
 //! `SandboxState::can_transition_to` is the RPC-admission machine. `EDGES`
-//! is a separate inventory of the transitions the database writers implement:
-//! one entry per writer purpose, naming the writer functions and their
-//! callers. Constructors are private, and `update_state_from` takes a
-//! `&'static Edge`, so its call sites cannot invent one. Nothing checks the
-//! table against the specialized writers.
+//! is a separate inventory of the lifecycle transitions the database writers
+//! implement: one entry per writer purpose, naming the writer functions and
+//! their callers. A cleanup is not a lifecycle state: `CLEANUP_EDGES` lists
+//! the writers that hand a row to cleanup or record its failure, and a
+//! lifecycle edge from `OWNED` rows is a cleanup's completion. Constructors
+//! are private, and `update_state_from` takes a `&'static Edge`, so its call
+//! sites cannot invent one. Nothing checks the table against the specialized
+//! writers.
 //!
 //! The table follows these conventions:
 //! - A specialized compare-and-set writer's from-set is its SQL predicate,
@@ -29,7 +32,7 @@ pub struct StateSet(u32);
 
 impl StateSet {
     pub(super) const EMPTY: Self = Self(0);
-    pub(super) const ALL: Self = Self((1 << 18) - 1);
+    pub(super) const ALL: Self = Self((1 << 16) - 1);
 
     pub const fn of(states: &[SandboxState]) -> Self {
         let mut set = Self::EMPTY;
@@ -91,10 +94,8 @@ const fn bit(state: SandboxState) -> u32 {
         SandboxState::Suspending => 11,
         SandboxState::Suspended => 12,
         SandboxState::Restoring => 13,
-        SandboxState::CleanupRequired => 14,
-        SandboxState::CleanupFailed => 15,
-        SandboxState::Quarantined => 16,
-        SandboxState::Failed => 17,
+        SandboxState::Quarantined => 14,
+        SandboxState::Failed => 15,
     }
 }
 
@@ -112,22 +113,163 @@ pub enum EdgeKind {
     Recovery,
 }
 
-/// One family of persisted transitions: every state in `from` to `to`.
+/// The rows an edge writes over: rows in a lifecycle state no cleanup owns,
+/// and rows a listed cleanup owns, whatever teardown transition the cleanup
+/// is over.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub struct EdgeSources {
+    lifecycle: StateSet,
+    required: bool,
+    failed: bool,
+}
+
+impl EdgeSources {
+    pub(super) const EMPTY: Self = Self {
+        lifecycle: StateSet::EMPTY,
+        required: false,
+        failed: false,
+    };
+
+    /// Every row: each lifecycle state, and rows any cleanup owns.
+    pub(super) const ALL: Self = Self {
+        lifecycle: StateSet::ALL,
+        required: true,
+        failed: true,
+    };
+
+    /// These sources without rows in `lifecycle` that no cleanup owns.
+    pub(super) const fn without(self, lifecycle: SandboxState) -> Self {
+        Self {
+            lifecycle: self.lifecycle.without(lifecycle),
+            ..self
+        }
+    }
+
+    /// Rows in the lifecycle `states` that no cleanup owns.
+    pub(super) const fn of(states: &[SandboxState]) -> Self {
+        Self {
+            lifecycle: StateSet::of(states),
+            ..Self::EMPTY
+        }
+    }
+
+    /// These sources without the rows `cleanup` owns.
+    #[cfg(test)]
+    pub(super) const fn without_owned_by(self, cleanup: CleanupState) -> Self {
+        match cleanup {
+            CleanupState::Required => Self {
+                required: false,
+                ..self
+            },
+            CleanupState::Failed => Self {
+                failed: false,
+                ..self
+            },
+        }
+    }
+
+    /// Exactly the rows with `status`: its lifecycle when no cleanup owns the
+    /// row, otherwise rows its cleanup owns over any lifecycle.
+    #[cfg(any(test, feature = "test-support"))]
+    pub const fn of_status(status: SandboxStatus) -> Self {
+        match status.cleanup() {
+            None => Self {
+                lifecycle: StateSet::EMPTY.with(status.lifecycle()),
+                ..Self::EMPTY
+            },
+            Some(cleanup) => Self::EMPTY.or_owned_by(cleanup),
+        }
+    }
+
+    /// These sources and the rows `cleanup` owns.
+    pub(super) const fn or_owned_by(self, cleanup: CleanupState) -> Self {
+        match cleanup {
+            CleanupState::Required => Self {
+                required: true,
+                ..self
+            },
+            CleanupState::Failed => Self {
+                failed: true,
+                ..self
+            },
+        }
+    }
+
+    /// Whether a row with `status` is a source.
+    pub const fn contains(self, status: SandboxStatus) -> bool {
+        match status.cleanup() {
+            None => self.lifecycle.contains(status.lifecycle()),
+            Some(CleanupState::Required) => self.required,
+            Some(CleanupState::Failed) => self.failed,
+        }
+    }
+
+    /// Empty for an insert.
+    pub(super) const fn is_empty(self) -> bool {
+        self.lifecycle.is_empty() && !self.required && !self.failed
+    }
+
+    /// The cleanups whose rows are sources, as `sandboxes.cleanup_state`
+    /// labels.
+    fn cleanup_labels(self) -> Vec<&'static str> {
+        [
+            (self.required, CleanupState::Required),
+            (self.failed, CleanupState::Failed),
+        ]
+        .into_iter()
+        .filter_map(|(listed, cleanup)| listed.then_some(cleanup.as_str()))
+        .collect()
+    }
+}
+
+/// Lifecycle sources no cleanup owns.
+impl From<StateSet> for EdgeSources {
+    fn from(lifecycle: StateSet) -> Self {
+        Self {
+            lifecycle,
+            ..Self::EMPTY
+        }
+    }
+}
+
+impl fmt::Debug for EdgeSources {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_set()
+            .entries(self.lifecycle.iter().map(|state| state.as_str().to_owned()))
+            .entries(
+                self.cleanup_labels()
+                    .into_iter()
+                    .map(|cleanup| format!("cleanup {cleanup}")),
+            )
+            .finish()
+    }
+}
+
+/// One family of persisted lifecycle transitions: every source to `to`, a
+/// lifecycle state. Writing one ends any cleanup that owned the row.
 #[derive(Debug)]
 pub struct Edge {
     name: &'static str,
-    from: StateSet,
+    from: EdgeSources,
     to: SandboxState,
     kind: EdgeKind,
 }
 
 impl Edge {
+    const fn new(name: &'static str, from: EdgeSources, to: SandboxState, kind: EdgeKind) -> Self {
+        Self {
+            name,
+            from,
+            to,
+            kind,
+        }
+    }
+
     pub(super) const fn name(&self) -> &'static str {
         self.name
     }
 
-    /// Empty for an insert.
-    pub const fn from(&self) -> StateSet {
+    pub const fn from(&self) -> EdgeSources {
         self.from
     }
 
@@ -140,53 +282,100 @@ impl Edge {
     }
 }
 
+/// One family of persisted cleanup transitions: a cleanup takes ownership of
+/// each source row, or records that it failed. The row's lifecycle becomes the
+/// teardown transition its intent names, as the cleanup writers store it.
+#[derive(Debug)]
+pub struct CleanupEdge {
+    name: &'static str,
+    from: EdgeSources,
+    to: CleanupState,
+    kind: EdgeKind,
+}
+
+impl CleanupEdge {
+    pub const fn name(&self) -> &'static str {
+        self.name
+    }
+
+    pub const fn from(&self) -> EdgeSources {
+        self.from
+    }
+
+    pub const fn to(&self) -> CleanupState {
+        self.to
+    }
+
+    pub const fn kind(&self) -> EdgeKind {
+        self.kind
+    }
+}
+
 macro_rules! edge_table {
-    ($($(#[doc = $doc:literal])+ $name:ident: $kind:ident, $from:expr => $to:ident;)+) => {
+    (
+        $($(#[doc = $doc:literal])+ $name:ident: $kind:ident, $from:expr => $to:ident;)+
+        cleanup:
+        $($(#[doc = $cdoc:literal])+ $cname:ident: $ckind:ident, $cfrom:expr => $cto:ident;)+
+    ) => {
         /// The persisted-edge constants. Each names its writer functions.
         pub mod edges {
-            use super::{Edge, EdgeKind, StateSet};
+            use super::{CleanupEdge, Edge, EdgeKind, EdgeSources};
+            use crate::state::CleanupState;
             use crate::state::SandboxState::*;
 
-            const fn of(states: &[crate::state::SandboxState]) -> StateSet {
-                StateSet::of(states)
+            const fn of(states: &[crate::state::SandboxState]) -> EdgeSources {
+                EdgeSources::of(states)
             }
 
-            const INSERT: StateSet = StateSet::EMPTY;
+            const INSERT: EdgeSources = EdgeSources::EMPTY;
+
+            const ALL: EdgeSources = EdgeSources::ALL;
+
+            /// Rows any cleanup owns.
+            const OWNED: EdgeSources = EdgeSources::EMPTY
+                .or_owned_by(CleanupState::Required)
+                .or_owned_by(CleanupState::Failed);
 
             $(
                 $(#[doc = $doc])+
-                pub const $name: Edge = Edge {
-                    name: stringify!($name),
-                    from: $from,
-                    to: $to,
-                    kind: EdgeKind::$kind,
+                pub const $name: Edge =
+                    Edge::new(stringify!($name), $from, $to, EdgeKind::$kind);
+            )+
+
+            $(
+                $(#[doc = $cdoc])+
+                pub const $cname: CleanupEdge = CleanupEdge {
+                    name: stringify!($cname),
+                    from: $cfrom,
+                    to: CleanupState::$cto,
+                    kind: EdgeKind::$ckind,
                 };
             )+
 
-            /// Every persisted edge, in declaration order.
+            /// Every persisted lifecycle edge, in declaration order.
             #[cfg(test)]
             pub const EDGES: &[Edge] = &[$($name),+];
+
+            /// Every persisted cleanup edge, in declaration order.
+            #[cfg(test)]
+            pub const CLEANUP_EDGES: &[CleanupEdge] = &[$($cname),+];
         }
     };
 }
 
 edge_table! {
-    // Create, pool clone and import.
+    // Create and pool clone.
 
     /// `insert_sandbox_with_cleanup_episode_and_route_evidence` (create,
-    /// pool clone) and `transfer::reserve_import` insert a `creating` row with
-    /// an armed cleanup episode.
+    /// pool clone) inserts a `creating` row with an armed cleanup episode.
     CREATE_INSERT: Request, INSERT => Creating;
     /// `create_with_id` through `write_create_completed`.
     CREATE_COMPLETE: Completion, of(&[Creating]) => Created;
     /// `create_with_id` in base-snapshot mode, through
     /// `write_base_snapshot_create_completed` after its own `created` write.
     CREATE_BASE_SNAPSHOT_COMPLETE: Completion, of(&[Created]) => Suspended;
-    /// `complete_pool_clone` and `complete_import`, under their armed
-    /// episodes.
-    CLONE_OR_IMPORT_COMPLETE_SUSPENDED: Completion, of(&[Creating]) => Suspended;
-    /// `complete_import` of a stopped export.
-    IMPORT_COMPLETE_STOPPED: Completion, of(&[Creating]) => Stopped;
+    /// `complete_pool_clone`, under its armed episode.
+    CLONE_COMPLETE_SUSPENDED: Completion, of(&[Creating]) => Suspended;
 
     // Cold start and restore activation.
 
@@ -277,7 +466,8 @@ edge_table! {
     /// `complete_row_intent_cleanup_for_job(MarkSuspended)` with a published
     /// suspend artifact.
     SUSPEND_COMPLETE: Completion, of(&[Suspending]) => Suspended;
-    /// `rollback_suspending_to_paused` from the suspend snapshot path.
+    /// `rollback_suspending_to_paused` and `rollback_published_suspend_to_paused`
+    /// from the suspend snapshot path.
     SUSPEND_ROLLBACK: Compensation, of(&[Suspending]) => Paused;
     /// `restage_rolled_back_full_snapshot`: the full process-snapshot rollback
     /// restages its stopped row, so `start_from_checkpoint` can restore the
@@ -296,7 +486,7 @@ edge_table! {
     /// row has none. Kill admits only `started` and `paused` through the same
     /// writer, and the generic guards refuse `deleting` and `quarantined`.
     STOP_ADMISSION: Request,
-        StateSet::ALL
+        ALL
             .without(Creating)
             .without(Stopping)
             .without(Deleting)
@@ -312,9 +502,11 @@ edge_table! {
     /// `update_state_superseding_activation_in_transaction(Deleting)` and
     /// `write_cleanup_admission_state`, from the Delete RPC and auto-lifecycle
     /// Delete.
-    DELETE_ADMISSION: Request, StateSet::ALL.without(Deleting) => Deleting;
+    DELETE_ADMISSION: Request, ALL.without(Deleting) => Deleting;
     /// The eviction claims: `claim_stopped_sandbox_for_eviction`,
     /// `claim_suspended_sandbox_for_eviction`,
+    /// `claim_deleted_suspended_sandbox_for_eviction`,
+    /// `claim_stale_upgrade_copy_for_eviction`,
     /// `claim_failed_restoring_sandbox_for_eviction`,
     /// `claim_teardown_suspend_failed_sandbox_for_eviction`,
     /// `claim_retired_teardown_execution_for_release` and
@@ -322,45 +514,24 @@ edge_table! {
     EVICTION_CLAIM: Request,
         of(&[Stopped, Suspended, Restoring, Suspending, Quarantined]) => Deleting;
 
-    // Cleanup hand-off and completion.
+    // Cleanup completion: the cleanup that owned the row ends, and the row
+    // settles its intent's target.
 
-    /// `request_cleanup_episode`: the activation cleanup guard
-    /// (`schedule_activation_cleanup`), startup recovery and cleanup recovery
-    /// hand an armed episode to cleanup. Create's guard can fire after its own
-    /// `created` write, or after the base-snapshot `suspended` write when
-    /// `complete_create` fails.
-    ACTIVATION_CLEANUP_REQUEST: Recovery,
-        of(&[Creating, Created, Starting, Suspended, Restoring]) => CleanupRequired;
-    /// `mark_cleanup_required` from startup recovery (interrupted
-    /// `starting`, `stopping`, `deleting`, `suspending` and `restoring` rows),
-    /// cleanup recovery, and a restore that finds a pending `mark_suspended`
-    /// intent; `mark_cleanup_required_if_no_intent` for an ambiguous restore
-    /// retry; `mark_cleanup_required_if_no_intent_in_state` from cleanup
-    /// recovery.
-    CLEANUP_HANDOFF: Recovery,
-        of(&[Starting, Stopping, Deleting, Suspending, Restoring, CleanupFailed])
-            => CleanupRequired;
-    /// `pin_suspended_artifact_for_cleanup`: startup suspend recovery pins a
-    /// staged artifact and hands the row to cleanup.
-    SUSPEND_ARTIFACT_CLEANUP: Recovery, of(&[Suspending]) => CleanupRequired;
-    /// `mark_cleanup_failed` (from `mark_async_cleanup_failed`, for rows whose
-    /// intent the completion owns) and `record_cleanup_episode_failure`.
-    CLEANUP_FAILURE: Recovery,
-        of(&[Stopping, Suspending, Deleting, CleanupRequired]) => CleanupFailed;
     /// `complete_cleanup_episode_for_job` and
     /// `complete_row_intent_cleanup_for_job` through `apply_cleanup_state`
     /// for a `mark_created` completion.
-    CLEANUP_COMPLETE_CREATED: Recovery, of(&[CleanupRequired, CleanupFailed]) => Created;
+    CLEANUP_COMPLETE_CREATED: Recovery, OWNED => Created;
     /// As above for `mark_stopped`, which drops the row's artifact pin, and
     /// `publish_stopped_artifact` for a cleanup row with a `mark_stopped`
     /// intent.
-    CLEANUP_COMPLETE_STOPPED: Recovery, of(&[CleanupRequired, CleanupFailed]) => Stopped;
+    CLEANUP_COMPLETE_STOPPED: Recovery, OWNED => Stopped;
     /// As above for `mark_suspended`.
-    CLEANUP_COMPLETE_SUSPENDED: Recovery, of(&[CleanupRequired, CleanupFailed]) => Suspended;
-    /// `quarantine_cleanup_episode_for_job`, and `apply_cleanup_state` for a
+    CLEANUP_COMPLETE_SUSPENDED: Recovery, OWNED => Suspended;
+    /// `quarantine_cleanup_episode_for_job`, `quarantine_refused_suspend_backup`,
+    /// and `apply_cleanup_state` for a
     /// `quarantine` completion or a `mark_suspended` completion without a
     /// suspend artifact.
-    CLEANUP_QUARANTINE: Recovery, of(&[CleanupRequired, CleanupFailed]) => Quarantined;
+    CLEANUP_QUARANTINE: Recovery, OWNED => Quarantined;
 
     // Quarantine entry and exit.
 
@@ -386,12 +557,6 @@ edge_table! {
     PAUSE_FAILED_QUARANTINE_RECOVERY_STARTED: Recovery, of(&[Quarantined]) => Started;
     /// `recover_pause_failed_quarantine` with a paused VM.
     PAUSE_FAILED_QUARANTINE_RECOVERY_PAUSED: Recovery, of(&[Quarantined]) => Paused;
-    /// `adopt_quarantine_cleanup_episode`: quarantine recovery hands a pinned
-    /// suspend artifact to cleanup.
-    QUARANTINE_CLEANUP_ADOPTION: Recovery, of(&[Quarantined]) => CleanupRequired;
-    /// `rearm_prepared_clone_disposal`: Delete of a quarantined pool clone
-    /// re-requests its disposal episode instead of writing `deleting`.
-    POOL_CLONE_DISPOSAL_REARM: Request, of(&[Quarantined]) => CleanupRequired;
     /// `restore_adopt_orphan_or_insert_sandbox_in_transaction`'s conflict
     /// branch: orphan materialization or a cross-node restore insert adopts
     /// the synthetic orphan row an earlier pass quarantined.
@@ -421,19 +586,51 @@ edge_table! {
     /// `recover_interrupted_startup_states`, and
     /// `publish_orphan_quarantine_recovered_artifact`.
     INTERRUPTED_RESTORE_RECOVERY: Recovery, of(&[Restoring]) => Suspended;
-    /// Orphan materialization: `insert_sandbox` of a `cleanup_required` row,
-    /// which `mark_cleanup_required` then gives its intent.
-    ORPHAN_CLEANUP_INSERT: Recovery, INSERT => CleanupRequired;
     /// `insert_recovered_suspended_sandbox_in_transaction` from orphan
     /// materialization.
     ORPHAN_SUSPENDED_INSERT: Recovery, INSERT => Suspended;
     /// `restore_adopt_orphan_or_insert_sandbox_in_transaction`'s insert
     /// branch from orphan materialization of an interrupted restore.
     ORPHAN_RESTORE_INSERT: Recovery, INSERT => Restoring;
+
+    cleanup:
+
+    /// `request_cleanup_episode`: the activation cleanup guard
+    /// (`schedule_activation_cleanup`), startup recovery and cleanup recovery
+    /// hand an armed episode to cleanup. Create's guard can fire after its own
+    /// `created` write, or after the base-snapshot `suspended` write when
+    /// `complete_create` fails.
+    ACTIVATION_CLEANUP_REQUEST: Recovery,
+        of(&[Creating, Created, Starting, Suspended, Restoring]) => Required;
+    /// `mark_cleanup_required` from startup recovery (interrupted
+    /// `starting`, `stopping`, `deleting`, `suspending` and `restoring` rows),
+    /// cleanup recovery, and a restore that finds a pending `mark_suspended`
+    /// intent; `mark_cleanup_required_if_no_intent` for an ambiguous restore
+    /// retry; `mark_cleanup_required_if_no_intent_in_state` from cleanup
+    /// recovery. Re-requesting a failed cleanup retries it.
+    CLEANUP_HANDOFF: Recovery,
+        of(&[Starting, Stopping, Deleting, Suspending, Restoring])
+            .or_owned_by(CleanupState::Failed) => Required;
+    /// `pin_suspended_artifact_for_cleanup`: startup suspend recovery pins a
+    /// staged artifact and hands the row to cleanup.
+    SUSPEND_ARTIFACT_CLEANUP: Recovery, of(&[Suspending]) => Required;
+    /// `mark_cleanup_failed` (from `mark_async_cleanup_failed`, for rows whose
+    /// intent the completion owns) and `record_cleanup_episode_failure`.
+    CLEANUP_FAILURE: Recovery,
+        of(&[Stopping, Suspending, Deleting]).or_owned_by(CleanupState::Required) => Failed;
+    /// `adopt_quarantine_cleanup_episode`: quarantine recovery hands a pinned
+    /// suspend artifact to cleanup.
+    QUARANTINE_CLEANUP_ADOPTION: Recovery, of(&[Quarantined]) => Required;
+    /// `rearm_prepared_clone_disposal`: Delete of a quarantined pool clone
+    /// re-requests its disposal episode instead of writing `deleting`.
+    POOL_CLONE_DISPOSAL_REARM: Request, of(&[Quarantined]) => Required;
+    /// Orphan materialization: `insert_sandbox` of a cleanup-owned row, which
+    /// `mark_cleanup_required` then gives its intent.
+    ORPHAN_CLEANUP_INSERT: Recovery, INSERT => Required;
 }
 
 #[cfg(test)]
-pub use edges::EDGES;
+pub use edges::{CLEANUP_EDGES, EDGES};
 
 /// A generic guard that refused a write.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -478,7 +675,7 @@ fn guard_label(guard: &StateWriteGuard) -> &'static str {
 pub(super) fn generic_state_write_refusal(
     conn: &Connection,
     id: &str,
-    previous: Option<SandboxState>,
+    previous: Option<SandboxStatus>,
     target: SandboxState,
 ) -> Result<Option<StateWriteGuard>> {
     if generic_writer_transition_blocked(previous, target) {
@@ -486,23 +683,13 @@ pub(super) fn generic_state_write_refusal(
     }
     let cleanup_owned = cleanup_episode(conn, id)?
         .is_some_and(|episode| !episode.completion.deletes_row() || episode.requested_at.is_some())
-        || (matches!(
-            previous,
-            Some(
-                SandboxState::Deleting
-                    | SandboxState::CleanupRequired
-                    | SandboxState::CleanupFailed
-            )
-        ) && target != SandboxState::Deleting
+        || (previous.is_some_and(|previous| {
+            previous.is_unowned(SandboxState::Deleting) || previous.is_cleanup_owned()
+        }) && target != SandboxState::Deleting
             && cleanup_intent_current(conn, id, CleanupCompletion::DeleteRow)?)
-        || (matches!(
-            previous,
-            Some(
-                SandboxState::Stopping
-                    | SandboxState::CleanupRequired
-                    | SandboxState::CleanupFailed
-            )
-        ) && matches!(
+        || (previous.is_some_and(|previous| {
+            previous.is_unowned(SandboxState::Stopping) || previous.is_cleanup_owned()
+        }) && matches!(
             target,
             SandboxState::Started
                 | SandboxState::Paused
@@ -517,10 +704,10 @@ pub(super) fn generic_state_write_refusal(
 #[must_use = "callers must distinguish an applied state write from a refused one"]
 pub enum StateWriteOutcome {
     Applied {
-        from: SandboxState,
+        from: SandboxStatus,
     },
     Refused {
-        found: SandboxState,
+        found: SandboxStatus,
         refusal: StateWriteRefusal,
     },
     Missing,
@@ -559,10 +746,10 @@ pub fn update_state_from(
 pub fn update_state_from_states(
     conn: &Connection,
     id: &str,
-    from: StateSet,
+    from: impl Into<EdgeSources>,
     to: SandboxState,
 ) -> Result<StateWriteOutcome> {
-    write_state_from(conn, id, from, to)
+    write_state_from(conn, id, from.into(), to)
 }
 
 /// Stop and Delete admission's write, for
@@ -581,7 +768,7 @@ pub(super) fn write_cleanup_admission_state(
     if !matches!(target, SandboxState::Stopping | SandboxState::Deleting) {
         return Err(Error::invalid_query());
     }
-    match write_state_from(conn, id, StateSet::ALL, target)? {
+    match write_state_from(conn, id, EdgeSources::ALL, target)? {
         StateWriteOutcome::Applied { .. } => Ok(Ok(())),
         StateWriteOutcome::Refused {
             refusal: StateWriteRefusal::Guard(guard),
@@ -614,7 +801,7 @@ pub(super) fn write_cleanup_admission_state(
 fn write_state_from(
     conn: &Connection,
     id: &str,
-    from: StateSet,
+    from: EdgeSources,
     to: SandboxState,
 ) -> Result<StateWriteOutcome> {
     if matches!(to, SandboxState::Quarantined | SandboxState::Failed) {
@@ -632,28 +819,37 @@ fn write_state_from(
 fn write_state_from_in_transaction(
     conn: &Connection,
     id: &str,
-    from: StateSet,
+    from: EdgeSources,
     to: SandboxState,
 ) -> Result<StateWriteOutcome> {
-    let Some(found) = current_state_label(conn, id)? else {
+    let Some(found) = current_status(conn, id)? else {
         return Ok(StateWriteOutcome::Missing);
     };
-    let found = found.parse::<SandboxState>().map_err(|error| {
-        rusqlite::Error::FromSqlConversionFailure(0, Type::Text, Box::new(error))
-    })?;
     if let Some(guard) = generic_state_write_refusal(conn, id, Some(found), to)? {
         return Ok(StateWriteOutcome::Refused {
             found,
             refusal: StateWriteRefusal::Guard(guard),
         });
     }
-    let from_labels =
-        serde_json::to_string(&from.iter().map(|state| state.as_str()).collect::<Vec<_>>())
-            .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+    // The source set names lifecycles a row holds without a cleanup, and
+    // cleanups whatever lifecycle they are over.
+    let json_labels = |labels: Vec<&str>| {
+        serde_json::to_string(&labels)
+            .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
+    };
+    let from_lifecycles = json_labels(from.lifecycle.iter().map(|state| state.as_str()).collect())?;
+    let from_cleanups = json_labels(from.cleanup_labels())?;
+    // The generic writer only writes lifecycle states, so it also clears a
+    // cleanup state the row held; leaving a cleanup changes the status even
+    // when the lifecycle under it is the target.
     let changed = conn.execute(
         "UPDATE sandboxes
          SET state = ?1,
-             state_changed_at = CASE WHEN state IS NOT ?1 THEN ?2 ELSE state_changed_at END,
+             cleanup_state = NULL,
+             state_changed_at = CASE
+                 WHEN unowned_state IS NOT ?1 THEN ?2
+                 ELSE state_changed_at
+             END,
              failure_reason = NULL,
              restore_origin = CASE WHEN ?1 = 'restoring' THEN restore_origin ELSE NULL END,
              restore_phase = CASE WHEN ?1 = 'restoring' THEN restore_phase ELSE NULL END,
@@ -684,8 +880,11 @@ fn write_state_from_in_transaction(
              END,
              updated_at = ?2
          WHERE id = ?3
-           AND state IN (SELECT value FROM json_each(?4))",
-        params![to.as_str(), now()?, id, from_labels],
+           AND (
+               unowned_state IN (SELECT value FROM json_each(?4))
+               OR cleanup_state IN (SELECT value FROM json_each(?5))
+           )",
+        params![to.as_str(), now()?, id, from_lifecycles, from_cleanups],
     )?;
     if changed == 0 {
         // The row was read as `found` in this transaction, so only a source

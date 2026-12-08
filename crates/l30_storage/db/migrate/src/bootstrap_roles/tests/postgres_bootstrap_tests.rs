@@ -49,6 +49,17 @@ async fn role_has_table_privilege(
     )
 }
 
+/// Unlike `has_table_privilege`, this also sees column-scoped grants.
+async fn ro_reads_any_column(fixture: &PostgresFixture, table: &str) -> TestResult<bool> {
+    Ok(sqlx::query_scalar(sql!(
+        "SELECT has_any_column_privilege($1, $2::regclass, 'SELECT')"
+    ))
+    .bind(RO_ROLE)
+    .bind(table)
+    .fetch_one(&fixture.pool)
+    .await?)
+}
+
 async fn role_settings(fixture: &PostgresFixture, role: &str) -> TestResult<Vec<String>> {
     Ok(sqlx::query_scalar(sql!(
         r"
@@ -63,7 +74,7 @@ async fn role_settings(fixture: &PostgresFixture, role: &str) -> TestResult<Vec<
     .await?)
 }
 
-async fn run_bootstrap(fixture: &PostgresFixture) -> TestResult {
+pub(super) async fn run_bootstrap(fixture: &PostgresFixture) -> TestResult {
     let mut conn = fixture.connect_as("postgres").await?;
     bootstrap(&mut conn, &test_passwords(), &TEST_TIMEOUTS).await?;
     Ok(())
@@ -265,7 +276,7 @@ async fn fresh_database_bootstraps_migrates_as_migrator_and_fences() -> TestResu
         .fetch_one(&mut user)
         .await?;
     assert!(role_has_table_privilege(&fixture, USER_ROLE, "sandboxes", "INSERT").await?);
-    let fence_error = sqlx::query(sql!("SELECT COUNT(*) FROM user_credentials"))
+    let fence_error = sqlx::query(sql!("SELECT COUNT(*) FROM org_master_keys"))
         .fetch_one(&mut user)
         .await
         .expect_err("space_user must not read credential tables");
@@ -311,7 +322,7 @@ async fn fresh_database_bootstraps_migrates_as_migrator_and_fences() -> TestResu
         .fetch_one(&mut ro)
         .await?;
     assert!(!role_has_table_privilege(&fixture, RO_ROLE, "sandboxes", "INSERT").await?);
-    let ro_fence_error = sqlx::query(sql!("SELECT COUNT(*) FROM user_credentials"))
+    let ro_fence_error = sqlx::query(sql!("SELECT COUNT(*) FROM org_master_keys"))
         .fetch_one(&mut ro)
         .await
         .expect_err("space_ro must not read credential tables");
@@ -320,10 +331,10 @@ async fn fresh_database_bootstraps_migrates_as_migrator_and_fences() -> TestResu
     // space_creds reads and writes everything, credential tables
     // included.
     let mut creds = fixture.connect_as(CREDS_ROLE).await?;
-    sqlx::query(sql!("SELECT COUNT(*) FROM user_credentials"))
+    sqlx::query(sql!("SELECT COUNT(*) FROM org_master_keys"))
         .fetch_one(&mut creds)
         .await?;
-    assert!(role_has_table_privilege(&fixture, CREDS_ROLE, "user_credentials", "INSERT").await?);
+    assert!(role_has_table_privilege(&fixture, CREDS_ROLE, "org_master_keys", "INSERT").await?);
     assert!(role_has_table_privilege(&fixture, CREDS_ROLE, "sandboxes", "UPDATE").await?);
 
     // space_migrator can run DDL on pre-existing and new tables, and
@@ -455,6 +466,12 @@ async fn first_bootstrap_adopts_admin_owned_tables_routines_and_types() -> TestR
     sqlx::query(sql!("ALTER TYPE legacy_pair ADD ATTRIBUTE z integer"))
         .execute(&mut migrator)
         .await?;
+
+    // The grant-exclusion checks need only a bootstrapped server, so they
+    // reuse this one: a container of their own would cost each more than the
+    // per-test time budget. Each leaves the server bootstrapped.
+    grant_exclusion_keeps_revoked_view_privileges_revoked(&fixture).await?;
+    grant_exclusion_still_fences_denylisted_columns_from_ro(&fixture).await?;
     Ok(())
 }
 
@@ -895,7 +912,7 @@ async fn assuming_the_migrator_role_installs_its_role_level_timeouts() -> TestRe
 
 #[tokio::test]
 async fn credential_references_enforce_triggers_and_grants() -> TestResult {
-    use pplx_space_common_svc::core::types::CredentialReferenceId;
+    use pplx_space_accounts::CredentialReferenceId;
     use pplx_space_db_test_fixtures::SEED_ORG_ID;
     let Some(fixture) = postgres_fixture().await? else {
         return Ok(());
@@ -1046,5 +1063,173 @@ async fn ro_reads_tenant_publication_grant_metadata_without_authorization_id() -
             "space_ro SELECT on tenant publication grant {column}"
         );
     }
+    Ok(())
+}
+
+/// A browned-out view: its application-role privileges were revoked ahead of
+/// its drop, and excluding it keeps them revoked while the grant loop still
+/// converges everything else. Without the exclusion, bootstrap restores them;
+/// that regrant is what the exclusion exists to stop. Runs on a bootstrapped
+/// server.
+async fn grant_exclusion_keeps_revoked_view_privileges_revoked(
+    fixture: &PostgresFixture,
+) -> TestResult {
+    let mut conn = fixture.connect_as("postgres").await?;
+    assume_migrator_role(&mut conn).await?;
+    for statement in [
+        "CREATE TABLE renamed_fixture (id INT)",
+        "CREATE VIEW legacy_fixture AS SELECT id FROM renamed_fixture",
+        "REVOKE ALL ON legacy_fixture FROM space_user, space_ro, space_creds",
+        "REVOKE ALL ON renamed_fixture FROM space_user, space_ro, space_creds",
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(sql!(statement)))
+            .execute(&mut conn)
+            .await?;
+    }
+    drop(conn);
+
+    let mut admin = fixture.connect_as("postgres").await?;
+    let skipped =
+        converge_grants(&mut admin, &["legacy_fixture"], RETIRED_CREDENTIAL_TABLES).await?;
+    assert_eq!(skipped, 0);
+    for role in [USER_ROLE, RO_ROLE, CREDS_ROLE] {
+        assert!(
+            !role_has_table_privilege(fixture, role, "legacy_fixture", "SELECT").await?,
+            "{role} must stay revoked on the excluded view"
+        );
+        assert!(
+            role_has_table_privilege(fixture, role, "renamed_fixture", "SELECT").await?,
+            "{role} must be granted the table behind the view"
+        );
+    }
+
+    run_bootstrap(fixture).await?;
+    for role in [USER_ROLE, RO_ROLE, CREDS_ROLE] {
+        assert!(
+            role_has_table_privilege(fixture, role, "legacy_fixture", "SELECT").await?,
+            "{role} must be regranted a view that is not excluded"
+        );
+    }
+    Ok(())
+}
+
+/// A listed relation in `RO_COLUMN_DENYLIST` still gets the column fence's
+/// `space_ro` revoke, without the column-scoped re-grant. A browned-out view
+/// recreated by `space_migrator` picks up table-level `space_ro` SELECT from
+/// its default privileges; without the revoke, `space_ro` could read the hash
+/// column through a view without `security_invoker` while it stays listed.
+/// Runs on a bootstrapped server.
+async fn grant_exclusion_still_fences_denylisted_columns_from_ro(
+    fixture: &PostgresFixture,
+) -> TestResult {
+    let mut conn = fixture.connect_as("postgres").await?;
+    assume_migrator_role(&mut conn).await?;
+    for statement in [
+        "CREATE TABLE renamed_sessions (id INT, token_hash TEXT)",
+        "CREATE VIEW sessions AS SELECT id, token_hash FROM renamed_sessions",
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(sql!(statement)))
+            .execute(&mut conn)
+            .await?;
+    }
+    drop(conn);
+
+    assert!(
+        ro_reads_any_column(fixture, "sessions").await?,
+        "space_ro must start with SELECT on the view from default privileges"
+    );
+
+    let mut admin = fixture.connect_as("postgres").await?;
+    let skipped = converge_grants(&mut admin, &["sessions"], RETIRED_CREDENTIAL_TABLES).await?;
+    assert_eq!(skipped, 0);
+    assert!(
+        !ro_reads_any_column(fixture, "sessions").await?,
+        "space_ro must lose every column of an excluded denylisted view"
+    );
+    assert!(
+        role_has_table_privilege(fixture, USER_ROLE, "sessions", "SELECT").await?,
+        "space_user must keep the grants an excluded view already had"
+    );
+
+    run_bootstrap(fixture).await?;
+    for (column, expected) in [("id", true), ("token_hash", false)] {
+        let has: bool = sqlx::query_scalar(sql!(
+            "SELECT has_column_privilege($1, 'public.sessions'::regclass, $2, 'SELECT')"
+        ))
+        .bind(RO_ROLE)
+        .bind(column)
+        .fetch_one(&fixture.pool)
+        .await?;
+        assert_eq!(
+            has, expected,
+            "space_ro SELECT on sessions {column} once the view is not excluded"
+        );
+    }
+    Ok(())
+}
+
+/// A retired credential table stays fenced whenever it exists. Each table is
+/// created here as `space_migrator`, as a rollback's down migration re-creates
+/// one, so default privileges first grant it to `space_user` and `space_ro`.
+/// The grant pass must then revoke those grants on a retired table and keep
+/// them on an ordinary table created the same way.
+///
+/// The probe is in neither list, so the first pass tells the retired fence
+/// apart from [`CREDENTIAL_TABLES`]. The bootstrap pass checks that a full
+/// bootstrap fences the retired tables. Once a drop has removed them from
+/// [`CREDENTIAL_TABLES`], only [`RETIRED_CREDENTIAL_TABLES`] can, so from then
+/// on it also checks that bootstrap hands that list to the grant pass.
+#[tokio::test]
+async fn retired_credential_tables_stay_fenced_while_present() -> TestResult {
+    const PROBE: &str = "retired_fence_probe";
+    const CONTROL: &str = "retired_fence_control";
+    let Some(fixture) = postgres_fixture().await? else {
+        return Ok(());
+    };
+    run_bootstrap(&fixture).await?;
+    let mut migrator = fixture.connect_as(MIGRATOR_ROLE).await?;
+    for table in RETIRED_CREDENTIAL_TABLES.iter().chain(&[PROBE, CONTROL]) {
+        let create = format!("CREATE TABLE {} (id INT)", quote_ident(table));
+        sqlx::query(sqlx::AssertSqlSafe(sql!(create.as_str())))
+            .execute(&mut migrator)
+            .await?;
+        assert!(
+            role_has_table_privilege(&fixture, USER_ROLE, table, "SELECT").await?,
+            "{table}: default privileges grant a new migrator table to {USER_ROLE}"
+        );
+    }
+    assert!(!CREDENTIAL_TABLES.contains(&PROBE) && !RETIRED_CREDENTIAL_TABLES.contains(&PROBE));
+
+    let mut admin = fixture.connect_as("postgres").await?;
+    converge_grants(&mut admin, &[], &[PROBE]).await?;
+    assert_fenced_as_credential_table(&fixture, PROBE).await?;
+    assert!(role_has_table_privilege(&fixture, USER_ROLE, CONTROL, "SELECT").await?);
+    assert!(ro_reads_any_column(&fixture, CONTROL).await?);
+
+    run_bootstrap(&fixture).await?;
+    for table in RETIRED_CREDENTIAL_TABLES {
+        assert_fenced_as_credential_table(&fixture, table).await?;
+    }
+    assert!(role_has_table_privilege(&fixture, USER_ROLE, CONTROL, "SELECT").await?);
+    assert!(ro_reads_any_column(&fixture, CONTROL).await?);
+    Ok(())
+}
+
+/// `table` is fenced like a credential table: only `space_creds` may use it.
+async fn assert_fenced_as_credential_table(fixture: &PostgresFixture, table: &str) -> TestResult {
+    for privilege in ["SELECT", "INSERT", "UPDATE", "DELETE"] {
+        assert!(
+            !role_has_table_privilege(fixture, USER_ROLE, table, privilege).await?,
+            "{USER_ROLE} keeps {privilege} on fenced table {table}"
+        );
+        assert!(
+            role_has_table_privilege(fixture, CREDS_ROLE, table, privilege).await?,
+            "{CREDS_ROLE} lacks {privilege} on fenced table {table}"
+        );
+    }
+    assert!(
+        !ro_reads_any_column(fixture, table).await?,
+        "{RO_ROLE} keeps read access to fenced table {table}"
+    );
     Ok(())
 }

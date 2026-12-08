@@ -1,9 +1,9 @@
 //! # Test matrix
 //!
 //! ## C — `ReconcilerConfig` + env parsing
-//! The name grammar is `NodeGroupName`'s (in `common-core`, with its own
-//! tests); `store/tests.rs` additionally pins that it still agrees with the
-//! `node_groups.name` CHECK. `write_concurrency` isn't read from the
+//! The name grammar is `NodeGroupName`'s (in `pplx-space-node-model`, with
+//! its own tests); `store/tests.rs` additionally pins that it still agrees
+//! with the `node_groups.name` CHECK. `write_concurrency` isn't read from the
 //! environment; its clamp is pinned where it bites: `t53` measures the patch
 //! fan-out's clamp through a real tick — the ceiling that actually bounds
 //! concurrent apiserver writes — and `t52` the clamp function's boundaries.
@@ -83,10 +83,11 @@
 //!   tick)
 //! - `t53_write_concurrency_ceiling_bounds_the_patch_fan_out`
 
-use pplx_space_common_core::types::NodeGroupId;
+use pplx_space_node_model::NodeGroupId;
 use std::sync::Mutex;
 
-use pplx_space_common_core::types::{NodeGroupName, PositiveDuration};
+use pplx_space_durations::PositiveDuration;
+use pplx_space_node_model::NodeGroupName;
 use pplx_space_observability::test_capture::{CapturedEventsLayer, field_value};
 use tracing_subscriber::layer::SubscriberExt;
 
@@ -146,7 +147,9 @@ impl FakeSink {
     /// shape.
     fn failing(_message: &str) -> Self {
         Self {
-            group: Mutex::new(Err(EnsureDefaultGroupError::Db(sqlx::Error::PoolClosed))),
+            group: Mutex::new(Err(EnsureDefaultGroupError::Db(DbError::from(
+                sqlx::Error::PoolClosed,
+            )))),
             ..Self::blank()
         }
     }
@@ -196,7 +199,9 @@ impl FakeSink {
 
     fn blank() -> Self {
         Self {
-            group: Mutex::new(Err(EnsureDefaultGroupError::Db(sqlx::Error::PoolClosed))),
+            group: Mutex::new(Err(EnsureDefaultGroupError::Db(DbError::from(
+                sqlx::Error::PoolClosed,
+            )))),
             census: Mutex::new(vec![Some(0)]),
             census_reads: std::sync::atomic::AtomicUsize::new(0),
         }
@@ -255,11 +260,13 @@ impl NodeGroupSink for std::sync::Arc<FakeSink> {
                     other_groups: *other_groups,
                 })
             }
-            Err(_) => Err(EnsureDefaultGroupError::Db(sqlx::Error::PoolClosed)),
+            Err(_) => Err(EnsureDefaultGroupError::Db(DbError::from(
+                sqlx::Error::PoolClosed,
+            ))),
         }
     }
 
-    async fn non_default_group_count(&self) -> Result<i64, sqlx::Error> {
+    async fn non_default_group_count(&self) -> Result<i64, DbError> {
         self.census_reads
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut census = self.census.lock().unwrap();
@@ -269,7 +276,7 @@ impl NodeGroupSink for std::sync::Arc<FakeSink> {
         } else {
             census.first().copied().unwrap_or(Some(0))
         };
-        outcome.ok_or(sqlx::Error::PoolClosed)
+        outcome.ok_or_else(|| DbError::from(sqlx::Error::PoolClosed))
     }
 }
 
@@ -2394,7 +2401,8 @@ async fn t51_mislabeled_dedicated_nodes_are_published_as_a_gauge() {
         report.completed,
         "the gauges are only published on a measured tick"
     );
-    let emitted = pplx_space_metrics::test_capture::capture_values(|| publish_metrics(&report));
+    let emitted =
+        pplx_space_metrics_emit::test_capture::capture_values(|| publish_metrics(&report));
     let value = |name: &str| {
         emitted
             .iter()

@@ -1,5 +1,5 @@
 //! The characterization cases whose path differs by substrate, run against a
-//! `KubernetesSubstrate` built with the `kubernetes::tests` fixtures. Each
+//! `KubernetesSubstrate` built with the `kubernetes::test_fixtures` fixtures. Each
 //! test is the twin of the direct test of the same name in the parent module
 //! and keeps its setup and assertions. Where Kubernetes' outcome differs, the
 //! test pins Kubernetes' outcome and its doc says why. Three twins are
@@ -17,14 +17,16 @@ use k8s_openapi::api::core::v1::Pod;
 
 use super::*;
 use crate::controllers::substrate::kubernetes::KubernetesSubstrate;
-use crate::controllers::substrate::kubernetes::scripted_test_doubles::KubeLog;
-use crate::controllers::substrate::kubernetes::tests::{
+use crate::controllers::substrate::kubernetes::test_fixtures::KubeLog;
+use crate::controllers::substrate::kubernetes::test_fixtures::{
     substrate_with_store, substrate_with_store_and_client,
 };
 use crate::test_support::kubernetes::{
     LiveExecution, RouteIdentity, insert_kubernetes_resident, insert_live_execution, kubernetes,
     pod_creates, start_kubernetes_sim_worker, substrate_over_pods, unavailable_apiserver,
 };
+
+mod lost_lock_race_tests;
 
 /// Bounds every action a test drives, so a regression that waits fails
 /// instead of hanging the test.
@@ -109,15 +111,19 @@ async fn install_lifecycle_write_on_route_publication(pool: &PgPool) -> TestResu
     ))
     .execute(pool)
     .await?;
-    sqlx::query(sql!(
+    // A row trigger needs the table, which a schema variant may have renamed
+    // out from under a compatibility view.
+    let create_trigger = format!(
         "CREATE TRIGGER test_lifecycle_on_route_publication
-         AFTER UPDATE OF route_activation_id ON sandbox_k8s_executions
+         AFTER UPDATE OF route_activation_id ON {}
          FOR EACH ROW
          WHEN (OLD.route_activation_id IS NULL AND NEW.route_activation_id IS NOT NULL)
-         EXECUTE FUNCTION test_lifecycle_on_route_publication()"
-    ))
-    .execute(pool)
-    .await?;
+         EXECUTE FUNCTION test_lifecycle_on_route_publication()",
+        pplx_space_db_test_fixtures::physical_table("sandbox_k8s_executions")?
+    );
+    sqlx::query(sqlx::AssertSqlSafe(sql!(create_trigger.as_str())))
+        .execute(pool)
+        .await?;
     Ok(())
 }
 
@@ -270,8 +276,7 @@ async fn wake_refuses_teardown_and_terminal_lifecycles_before_admission(
                 | SandboxLifecycle::Quarantined
                 | SandboxLifecycle::Failed,
             )
-            | StoredSandboxLifecycle::Deleted
-            | StoredSandboxLifecycle::CleanupRequired => WakeRefusal::EntryGuard,
+            | StoredSandboxLifecycle::Deleted => WakeRefusal::EntryGuard,
             StoredSandboxLifecycle::Live(
                 SandboxLifecycle::Created
                 | SandboxLifecycle::Restoring
@@ -295,7 +300,7 @@ async fn wake_refuses_teardown_and_terminal_lifecycles_before_admission(
     for (lifecycle, refusal) in stored {
         let case = format!("{action:?} on {lifecycle}");
         let sandbox_id = SandboxId::new();
-        insert_sandbox(pool, sandbox_id, lifecycle, "k8s").await?;
+        seed_sandbox(pool, sandbox_id, "k8s", lifecycle, Placed::Nowhere).await?;
         let sandbox = tracked(pool, sandbox_id).await?;
 
         let error = bounded(
@@ -428,7 +433,7 @@ async fn unreachable_runtime_fails_actions_without_writing_lifecycle() -> TestRe
         ),
     ] {
         let sandbox_id = SandboxId::new();
-        insert_sandbox(pool, sandbox_id, lifecycle, "k8s").await?;
+        seed_sandbox(pool, sandbox_id, "k8s", lifecycle, Placed::Nowhere).await?;
         let sandbox = tracked(pool, sandbox_id).await?;
         let creates_before = pod_creates(&log);
 
@@ -492,8 +497,7 @@ async fn wake_completion_outcome_maps_to_the_wake_response(
         Some("failed"),
     ] {
         let sandbox_id = SandboxId::new();
-        insert_sandbox(pool, sandbox_id, "paused", "k8s").await?;
-        place_on_node(pool, sandbox_id, node_id).await?;
+        seed_sandbox(pool, sandbox_id, "k8s", "paused", Placed::OnNode(node_id)).await?;
         let LiveExecution {
             pod,
             route_activation_id,
@@ -506,7 +510,7 @@ async fn wake_completion_outcome_maps_to_the_wake_response(
             if after_node_wake {
                 write_lifecycle_on_route_publication(pool, sandbox_id, lifecycle).await?;
             } else {
-                set_lifecycle(pool, sandbox_id, lifecycle).await?;
+                land_lifecycle(pool, sandbox_id, node_id, lifecycle).await?;
             }
         }
 
@@ -604,7 +608,7 @@ async fn wake_completion_outcome_maps_to_the_wake_response(
 }
 
 /// Where `completed_actions_keep_a_terminal_lifecycle_that_landed_mid_flight`
-/// lands the terminal lifecycle.
+/// lands the lifecycle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Landing {
     /// Before the action runs, as in the direct test.
@@ -636,7 +640,19 @@ enum Landing {
 /// claim and its finalization, the substrate's own writes accept only a
 /// `suspending` row; this test does not land a lifecycle there.
 ///
-/// The row keeps the terminal lifecycle in every case. Its placement is kept
+/// Start's post-Wake landing also lands a delete, stop or suspend's lifecycle
+/// (`deleting`, `stopping`, `suspending`, `suspended`), the race the stamp's
+/// guard closes on this substrate: the start reports success and its stamp
+/// keeps each one. A Kubernetes start claims `restoring` before it restores a
+/// `suspended` row, so unlike on direct its stamp keeps a landed `suspended`.
+/// Resume and pause also land a completed stop's `stopped` before they run:
+/// their runtime client reads the row and still dials the live pod, the
+/// action reports success, and its stamp keeps `stopped`, as on direct.
+/// Pause also lands a `restoring` before it runs: its non-recovering runtime
+/// client refuses a `restoring` row without dialing or joining the restore,
+/// so the pause fails with a 503 and the row stays the restore owner's.
+///
+/// The row keeps the landed lifecycle in every case. Its placement is kept
 /// too, except after start's Wake: the substrate itself records the pod's
 /// node placement (`persist_pod_node_placement`), so that row ends `on_node`.
 #[rstest::rstest]
@@ -723,18 +739,34 @@ async fn completed_actions_keep_a_terminal_lifecycle_that_landed_mid_flight(
     } else {
         RouteIdentity::Published
     };
-    // The same exclusion as the direct test: only the lifecycles both
-    // guard families treat as terminal.
-    let terminal = ["failed", "quarantined"]
+    // Every case lands the lifecycles both guard families treat as
+    // terminal. The `BeforeAction` cases of start, stop, kill and suspend
+    // land nothing else: there the action's own checks run against what
+    // landed, and the direct tests cover the stamp's guard over the
+    // cross-intent lifecycles a Direct row can hold; `suspending`, which no
+    // Direct writer leaves, lands below only after start's Wake ack, and the
+    // sandbox store's `each_stamp_writes_its_own_states_and_refuses_another_intents`
+    // covers every stamp's refusal of it. Resume and pause also land `stopped`, which
+    // their runtime client re-reads on this substrate before the node call
+    // and their stamp keeps. The `AfterWakeAck` case, whose write lands
+    // after the node acknowledged the start's Wake and before its stamp,
+    // also lands a delete, stop or suspend's lifecycle, which the stamp
+    // keeps on this substrate too.
+    let cross_intent: &[&'static str] = match (landing, action) {
+        (Landing::AfterWakeAck, _) => &["deleting", "stopping", "suspending", "suspended"],
+        (Landing::BeforeAction, SandboxAction::Resume) => &["stopped"],
+        (Landing::BeforeAction, SandboxAction::Pause) => &["stopped", "restoring"],
+        _ => &[],
+    };
+    let landings = ["failed", "quarantined"]
         .into_iter()
         .chain(StoredSandboxLifecycle::tombstones_as_str())
+        .chain(cross_intent.iter().copied())
         .map(Some);
-    for landed in [None].into_iter().chain(terminal) {
+    for landed in [None].into_iter().chain(landings) {
         let case = format!("{action:?} with {landed:?} landed {landing:?}");
         let sandbox_id = SandboxId::new();
-        insert_sandbox(pool, sandbox_id, prior, "k8s").await?;
-        place_on_node(pool, sandbox_id, node_id).await?;
-        set_placement(pool, sandbox_id, "unplaced").await?;
+        seed_sandbox(pool, sandbox_id, "k8s", prior, Placed::Recorded(node_id)).await?;
         let LiveExecution {
             pod,
             route_activation_id,
@@ -745,7 +777,9 @@ async fn completed_actions_keep_a_terminal_lifecycle_that_landed_mid_flight(
         let sandbox = tracked(pool, sandbox_id).await?;
         if let Some(lifecycle) = landed {
             match landing {
-                Landing::BeforeAction => set_lifecycle(pool, sandbox_id, lifecycle).await?,
+                Landing::BeforeAction => {
+                    land_lifecycle(pool, sandbox_id, node_id, lifecycle).await?
+                }
                 Landing::AfterWakeAck => {
                     write_lifecycle_on_route_publication(pool, sandbox_id, lifecycle).await?;
                 }
@@ -790,6 +824,14 @@ async fn completed_actions_keep_a_terminal_lifecycle_that_landed_mid_flight(
                     format!("sandbox cannot be started while lifecycle is {lifecycle}"),
                 );
             }
+            (Some("restoring"), SandboxAction::Pause, Landing::BeforeAction) => {
+                let error = result.expect_err("pause never dials a restoring pod");
+                assert_eq!(error.status(), StatusCode::SERVICE_UNAVAILABLE, "{case}");
+                assert_eq!(
+                    error.to_string(),
+                    "sandbox runtime is not currently reachable"
+                );
+            }
             (Some(_), SandboxAction::Suspend, Landing::BeforeAction) => {
                 let error = result.expect_err("suspend cannot claim a terminal lifecycle");
                 assert_eq!(error.status(), StatusCode::SERVICE_UNAVAILABLE, "{case}");
@@ -815,9 +857,9 @@ async fn completed_actions_keep_a_terminal_lifecycle_that_landed_mid_flight(
 /// route-receipt trigger: the native start operation writes `started` over
 /// it and succeeds without a retry. A Kubernetes start of a `created` row
 /// publishes the route once the node acknowledged its Wake, then the shared
-/// `maybe_mark_started_after_start` runs unguarded, so
-/// the activation-receipt path the direct test's doc mentions is not what
-/// writes `started` here.
+/// `maybe_mark_started_after_start` runs with only its in-flight guard,
+/// which admits `stopped`, so the activation-receipt path the direct test's
+/// doc mentions is not what writes `started` here.
 #[tokio::test(flavor = "current_thread")]
 async fn native_start_overwrites_a_stopped_written_mid_flight_without_a_retry() -> TestResult {
     use crate::public_operations::{ApiProduct, ClaimedPublicOperation};
@@ -836,9 +878,14 @@ async fn native_start_overwrites_a_stopped_written_mid_flight_without_a_retry() 
     let pool = &db.pool;
     let (worker, node_id) = start_kubernetes_sim_worker(pool).await?;
     let sandbox_id = SandboxId::new();
-    insert_sandbox(pool, sandbox_id, "created", "k8s").await?;
-    place_on_node(pool, sandbox_id, node_id).await?;
-    set_placement(pool, sandbox_id, "unplaced").await?;
+    seed_sandbox(
+        pool,
+        sandbox_id,
+        "k8s",
+        "created",
+        Placed::Recorded(node_id),
+    )
+    .await?;
     let LiveExecution {
         pod,
         route_activation_id,
@@ -861,6 +908,7 @@ async fn native_start_overwrites_a_stopped_written_mid_flight_without_a_retry() 
             action: SandboxLifecycleAction::Start,
             rollback: None,
             wake_activity: None,
+            delete_if_idle: None,
         }
         .into_json(),
         attempts: 1,
@@ -907,29 +955,37 @@ enum SandboxPod {
 /// Twin of `completed_actions_do_not_wait_for_a_key_share_lock`, renamed
 /// because its claim does not hold here. With the pod cached, resume, pause,
 /// stop and kill finish while a transaction holds `FOR KEY SHARE` on the
-/// sandbox row, as on direct. Start and wake block on it in `SELECT lifecycle
-/// FROM sandboxes WHERE id = $1 FOR UPDATE`, the statement
-/// `lock_sandbox_execution_lifecycle_in` runs, whose row lock conflicts with
-/// `FOR KEY SHARE`. The `sql!` locator names where that function is defined,
-/// not which caller ran it: it has three (`persist_materialized_pod_metadata`,
-/// `claim_started_recovery` and `lock_sandbox_for_execution_lifecycle_in`,
-/// which the execution claim and `claim_active_execution_pod_materialization`
-/// both call). That the first wait is the execution claim `ensure_pod_exists`
-/// takes before it materializes the pod is an inference from the code.
+/// sandbox row, as on direct. Start and wake block on it in `SELECT
+/// s.lifecycle, n.drain_engine, … FROM sandboxes s LEFT JOIN nodes n … FOR
+/// UPDATE OF s`, sandbox-store's
+/// `row_locks::lock_lifecycle_with_active_node_drain`, whose row lock
+/// conflicts with `FOR KEY SHARE`. The `sql!` locator names where that verb
+/// is defined, `pplx_space_sandbox_store::row_locks`, not which caller ran
+/// it. In the api, `lock_sandbox_for_claim_in` calls it; that function has
+/// two callers (the execution claim `ensure_pod_exists` takes, and
+/// `claim_started_recovery`). That the first wait is the execution claim,
+/// taken before it materializes the pod, is an inference from the code.
 ///
 /// Stop and kill of a sandbox whose pod is gone block too, before any pod is
-/// recreated, on `SELECT id FROM sandboxes WHERE id = $1 FOR UPDATE`
-/// (`lock_sandbox_for_execution_mutation_in`, also in
-/// `store::execution_rows`). That statement has many callers; reading the
-/// code, the one waiting is the pod-tracking cleanup that resolving the
-/// missing pod runs (`resolve_pod_instance` → `forget_pod_tracking_if_generation`).
-/// Only after it does their recovering runtime client recreate the pod.
+/// recreated, on the same `row_locks::lock_lifecycle_with_active_node_drain`
+/// statement, which `lock_sandbox_for_pod_teardown_in` also calls. Reading
+/// the code, the one waiting is the pod-tracking cleanup that resolving the
+/// missing pod runs (`resolve_pod_instance` →
+/// `forget_absent_pod_tracking_if_generation`), which reads the lifecycle and
+/// the node's drain under its lock. The test tells that wait from a claim's
+/// by the cleanup's own effect: the claim runs only after the cleanup has
+/// retired generation 1, so while the action waits generation 1 is still
+/// active, and once the lock ends it is retired as `forgotten`. Only then
+/// does their recovering runtime client recreate the pod.
 ///
-/// Suspend blocks too, on the `SELECT id ... FOR UPDATE` that persists its
-/// commit (`persist_or_accept_suspend_commit`, the only statement of that
-/// shape in `store::suspend`), the counterpart of direct suspend's artifact
-/// lock. Kubernetes suspend then ends `unplaced`, where direct suspend leaves
-/// the row `on_node`.
+/// Suspend blocks too, on `SELECT id FROM sandboxes WHERE id = $1 FOR
+/// UPDATE` (`row_locks::lock_id`, which
+/// `lock_sandbox_for_execution_mutation_in` calls), which
+/// `persist_or_accept_suspend_commit` takes to persist its commit: the
+/// counterpart of direct suspend's artifact lock. That statement has many
+/// callers, and its locator does not tell the suspend commit apart from
+/// them; that the commit is the one waiting is an inference from the code. Kubernetes suspend then ends `unplaced`, where
+/// direct suspend leaves the row `on_node`.
 ///
 /// In this interleaving the blocking transaction ends promptly, and each
 /// waiter then completes. A longer blocker is not waited out indefinitely.
@@ -951,7 +1007,8 @@ enum SandboxPod {
 ///   outlives its request.
 ///
 /// Each wait is tied to the holder's backend pid through `pg_blocking_pids`
-/// and to the waiting statement's `sql!` locator, and every wait is bounded.
+/// and to the waiting statement's text and `sql!` locator, which names the
+/// store verb, not its caller, and every wait is bounded.
 #[tokio::test(flavor = "current_thread")]
 async fn activations_and_suspend_wait_for_a_key_share_lock() -> TestResult {
     if !crate::test_support::enter_sim_worker_process_with_owned_token_files() {
@@ -962,9 +1019,8 @@ async fn activations_and_suspend_wait_for_a_key_share_lock() -> TestResult {
     let db = pg_test_db_with_max_connections(5).await?;
     let pool = &db.pool;
     let (worker, node_id) = start_kubernetes_sim_worker(pool).await?;
-    let materialization_lock = r"^/\*pplx_space_api::controllers::substrate::kubernetes::store::execution_rows:[0-9]+\*/ SELECT lifecycle FROM sandboxes WHERE id = \$1 FOR UPDATE$";
-    let pod_tracking_lock = r"^/\*pplx_space_api::controllers::substrate::kubernetes::store::execution_rows:[0-9]+\*/ SELECT id FROM sandboxes WHERE id = \$1 FOR UPDATE$";
-    let suspend_commit_lock = r"^/\*pplx_space_api::controllers::substrate::kubernetes::store::suspend:[0-9]+\*/ SELECT id\s+FROM sandboxes\s+WHERE id = \$1\s+FOR UPDATE$";
+    let materialization_lock = r"^/\*pplx_space_sandbox_store::row_locks:[0-9]+\*/ SELECT s\.lifecycle, n\.drain_engine, n\.drain_phase, n\.drain_mode, n\.id\s+FROM sandboxes s\s+LEFT JOIN nodes n ON n\.id = s\.active_node_id\s+WHERE s\.id = \$1\s+FOR UPDATE OF s$";
+    let id_lock = r"^/\*pplx_space_sandbox_store::row_locks:[0-9]+\*/ SELECT id FROM sandboxes WHERE id = \$1 FOR UPDATE$";
 
     for (action, prior, resident, completed, pod_seed, waits_on) in [
         (
@@ -1021,7 +1077,7 @@ async fn activations_and_suspend_wait_for_a_key_share_lock() -> TestResult {
             "running",
             "stopped",
             SandboxPod::Missing,
-            Some(pod_tracking_lock),
+            Some(materialization_lock),
         ),
         (
             SandboxAction::Kill,
@@ -1029,7 +1085,7 @@ async fn activations_and_suspend_wait_for_a_key_share_lock() -> TestResult {
             "running",
             "stopped",
             SandboxPod::Missing,
-            Some(pod_tracking_lock),
+            Some(materialization_lock),
         ),
         (
             SandboxAction::Suspend,
@@ -1037,7 +1093,7 @@ async fn activations_and_suspend_wait_for_a_key_share_lock() -> TestResult {
             "running",
             "suspended",
             SandboxPod::Cached,
-            Some(suspend_commit_lock),
+            Some(id_lock),
         ),
     ] {
         let case = format!("{action:?} with the pod {pod_seed:?}");
@@ -1051,9 +1107,12 @@ async fn activations_and_suspend_wait_for_a_key_share_lock() -> TestResult {
             _ => ("on_node", "on_node"),
         };
         let sandbox_id = SandboxId::new();
-        insert_sandbox(pool, sandbox_id, prior, "k8s").await?;
-        place_on_node(pool, sandbox_id, node_id).await?;
-        set_placement(pool, sandbox_id, placement).await?;
+        let placed = if placement == "unplaced" {
+            Placed::Recorded(node_id)
+        } else {
+            Placed::OnNode(node_id)
+        };
+        seed_sandbox(pool, sandbox_id, "k8s", prior, placed).await?;
         let LiveExecution {
             pod,
             route_activation_id,
@@ -1131,6 +1190,15 @@ async fn activations_and_suspend_wait_for_a_key_share_lock() -> TestResult {
                 })
                 .await
                 .map_err(|_| format!("{case} never waited on {statement}"))??;
+                if pod_seed == SandboxPod::Missing {
+                    // The missing pod's cleanup waits, not a claim, which
+                    // would run only after it retired generation 1.
+                    assert_eq!(
+                        generation_one(pool, sandbox_id).await?,
+                        ("running".to_owned(), true),
+                        "{case}"
+                    );
+                }
                 child_insert.rollback().await?;
                 bounded(&case, run)
                     .await
@@ -1149,8 +1217,25 @@ async fn activations_and_suspend_wait_for_a_key_share_lock() -> TestResult {
             Some(Row::new(completed, completed_placement)),
             "{case}"
         );
+        if pod_seed == SandboxPod::Missing {
+            assert_eq!(
+                generation_one(pool, sandbox_id).await?,
+                ("forgotten".to_owned(), false),
+                "{case}: the cleanup retired the lost pod's execution"
+            );
+        }
     }
     Ok(())
+}
+
+/// `(state, active)` of the sandbox's generation-1 execution.
+async fn generation_one(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<(String, bool)> {
+    pplx_space_sandbox_store::debug_reads::executions(pool, sandbox_id)
+        .await?
+        .into_iter()
+        .find(|execution| execution.generation == 1)
+        .map(|execution| (execution.state, execution.active))
+        .ok_or_else(|| format!("sandbox {sandbox_id} has no generation-1 execution").into())
 }
 
 /// Same outcome as on direct: stop and kill are not drain-gated, and on a
@@ -1160,7 +1245,7 @@ async fn activations_and_suspend_wait_for_a_key_share_lock() -> TestResult {
 /// finds no runtime and the action is a 503, instead of recovering a pod onto
 /// the cordoned node. The lifecycle is kept, but resolving the pod the
 /// apiserver no longer has forgets its tracking
-/// (`forget_pod_tracking_if_generation`), which unplaces the row.
+/// (`forget_absent_pod_tracking_if_generation`), which unplaces the row.
 #[tokio::test(flavor = "current_thread")]
 async fn stop_and_kill_on_a_draining_node_still_reach_the_worker() -> TestResult {
     if !crate::test_support::enter_sim_worker_process() {
@@ -1173,8 +1258,7 @@ async fn stop_and_kill_on_a_draining_node_still_reach_the_worker() -> TestResult
 
     for action in [SandboxAction::Stop, SandboxAction::Kill] {
         let sandbox_id = SandboxId::new();
-        insert_sandbox(pool, sandbox_id, "started", "k8s").await?;
-        place_on_node(pool, sandbox_id, node_id).await?;
+        seed_sandbox(pool, sandbox_id, "k8s", "started", Placed::OnNode(node_id)).await?;
         let LiveExecution {
             pod,
             route_activation_id,
@@ -1202,8 +1286,7 @@ async fn stop_and_kill_on_a_draining_node_still_reach_the_worker() -> TestResult
         );
 
         let gone = SandboxId::new();
-        insert_sandbox(pool, gone, "started", "k8s").await?;
-        place_on_node(pool, gone, node_id).await?;
+        seed_sandbox(pool, gone, "k8s", "started", Placed::OnNode(node_id)).await?;
         let gone_execution = insert_live_execution(pool, gone, RouteIdentity::Published).await?;
         insert_kubernetes_resident(
             worker.state(),
@@ -1394,8 +1477,7 @@ async fn untracked_actions_report_status_and_leave_the_row_unless_suspend_claims
     ] {
         let case = format!("{action:?} on {prior}");
         let sandbox_id = SandboxId::new();
-        insert_sandbox(pool, sandbox_id, prior, "k8s").await?;
-        place_on_node(pool, sandbox_id, node_id).await?;
+        seed_sandbox(pool, sandbox_id, "k8s", prior, Placed::OnNode(node_id)).await?;
         let LiveExecution {
             pod,
             route_activation_id,
@@ -1474,7 +1556,11 @@ async fn observed_only_delete_removes_the_resident_on_the_observing_node() -> Te
     insert_kubernetes_resident(worker.state(), bystander, "running", None).await?;
     insert_observed_state(pool, sandbox_id, node_id).await?;
 
-    bounded("delete", controller.delete(pool, sandbox_id, None)).await??;
+    bounded(
+        "delete",
+        controller.delete(&Db::from(pool.clone()), sandbox_id, None),
+    )
+    .await??;
 
     assert!(
         worker.state().get(&sandbox_id.to_string()).await.is_err(),
@@ -1506,17 +1592,22 @@ async fn redrive_completes_only_a_restoring_row() -> TestResult {
     for lifecycle in StoredSandboxLifecycle::all_as_str() {
         for routable in [true, false] {
             let sandbox_id = SandboxId::new();
-            insert_sandbox(pool, sandbox_id, lifecycle, "k8s").await?;
-            insert_live_execution(pool, sandbox_id, RouteIdentity::Published).await?;
-            if !routable {
-                sqlx::query(sql!(
-                    "UPDATE sandbox_k8s_executions
-                        SET state = 'creating', pod_ip = NULL, pod_uid = ''
-                      WHERE sandbox_id = $1"
-                ))
-                .bind(sandbox_id)
-                .execute(pool)
-                .await?;
+            let delete_owned = matches!(lifecycle, "deleting" | "deleted");
+            let init = if delete_owned { "creating" } else { lifecycle };
+            seed_sandbox(pool, sandbox_id, "k8s", init, Placed::Nowhere).await?;
+            if routable {
+                insert_live_execution(pool, sandbox_id, RouteIdentity::Published).await?;
+            } else {
+                // A claim whose pod has no UID or IP yet.
+                let pod_name = format!("space-sbx-{sandbox_id}-g1");
+                pplx_space_sandbox_store::k8s_executions::claim::insert_creating_claim(
+                    pool, sandbox_id, 1, &pod_name, "space",
+                )
+                .await?
+                .ok_or("the sandbox takes its first execution claim")?;
+            }
+            if delete_owned {
+                land_lifecycle(pool, sandbox_id, NodeId::new(), lifecycle).await?;
             }
             let (client, _) = unavailable_apiserver();
             let substrate = kubernetes(substrate_with_store_and_client(pool.clone(), client));
@@ -1525,7 +1616,7 @@ async fn redrive_completes_only_a_restoring_row() -> TestResult {
             bounded(
                 lifecycle,
                 wake_completion_redrive(
-                    pool.clone(),
+                    Db::from(pool.clone()),
                     substrate,
                     sandbox_id,
                     WakeCompletionAction::Wake,

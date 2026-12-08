@@ -1,10 +1,11 @@
-use pplx_space_common_core::inventory::{InventoryBudget, MAX_ITEMS, MAX_RAW_BYTES};
-use pplx_space_common_core::types::{
-    ArtifactKind, AutoLifecycleDeleteReceiptId, AutoLifecyclePolicy, ExecutionGeneration,
-    LocalArtifactId, SandboxActivationAttemptId, SandboxCleanupEpisodeId, SandboxId,
-    SandboxQuarantineReasonCode, SnapshotName, TransferScopeId,
+use pplx_space_auto_lifecycle::AutoLifecyclePolicy;
+use pplx_space_auto_lifecycle_receipt::AutoLifecyclePolicyFingerprint;
+use pplx_space_rpc_contracts::inventory::{InventoryBudget, MAX_ITEMS, MAX_RAW_BYTES};
+use pplx_space_sandbox_model::{
+    AutoLifecycleDeleteReceiptId, ExecutionGeneration, SandboxActivationAttemptId,
+    SandboxCleanupEpisodeId, SandboxId, SandboxQuarantineReasonCode,
 };
-use pplx_space_common_svc::types::AutoLifecyclePolicyFingerprint;
+use pplx_space_snapshot_model::{ArtifactKind, LocalArtifactId, SnapshotName, TransferScopeId};
 use rusqlite::params;
 
 use super::*;
@@ -424,8 +425,7 @@ impl Seeded {
     }
 }
 
-type Labels<'a> =
-    crate::db::Result<Vec<(&'a String, crate::db::guest_health_scan::StateLabelRead)>>;
+type Labels<'a> = crate::db::Result<Vec<(&'a String, crate::db::guest_health_scan::StatusRead)>>;
 
 /// The old batch reader keyed one id; the view's answer for that id.
 fn first_label(result: Labels<'_>) -> Answer {
@@ -441,9 +441,9 @@ fn first_label(result: Labels<'_>) -> Answer {
 fn cases() -> Vec<Case> {
     vec![
         Case {
-            accessor: "current_state_label",
-            view: |s| opt(s.main().current_state_label()),
-            old: |s| opt(crate::db::current_state_label(&s.conn, s.main_text())),
+            accessor: "current_status",
+            view: |s| opt(s.main().current_status()),
+            old: |s| opt(crate::db::current_status_or_text(&s.conn, s.main_text())),
             expected: [S, S, N, S],
         },
         Case {
@@ -548,10 +548,10 @@ fn cases() -> Vec<Case> {
             expected: [T, T, F, T],
         },
         Case {
-            accessor: "state_labels",
-            view: |s| first_label(sandbox_views(&s.conn, &s.main_ids).state_labels()),
+            accessor: "statuses",
+            view: |s| first_label(sandbox_views(&s.conn, &s.main_ids).statuses()),
             old: |s| {
-                first_label(crate::db::guest_health_scan::state_labels_for_ids(
+                first_label(crate::db::guest_health_scan::statuses_for_ids(
                     &s.conn,
                     &s.main_ids,
                 ))
@@ -923,7 +923,7 @@ fn cases() -> Vec<Case> {
                 list(crate::db::other_local_artifacts_awaiting_backup(
                     &s.conn,
                     &s.suspended,
-                    s.pin,
+                    Some(s.pin),
                 ))
             },
             expected: [S, S, S, S],

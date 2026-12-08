@@ -1,10 +1,11 @@
-use pplx_space_common_core::types::{JobId, OrgId};
+use pplx_space_accounts::{JobId, OrgId};
 
 pub mod blob;
 mod blob_storage;
 mod egress;
 mod environment;
 mod execution_binding;
+pub mod metrics;
 pub mod object_store;
 pub mod oci;
 pub mod publish;
@@ -24,25 +25,26 @@ use std::process::{Command, Stdio};
 use std::str::FromStr;
 use std::time::{Duration, Instant};
 
-use pplx_space_common_core::{
-    host::linux::identities::group_names,
-    types::{
-        BUILDER_SANDBOX_OWNER, ContentHash, DEFAULT_GUEST_USER, DEFAULT_TEMPLATE_TAG,
-        PolicyAuthority, TemplateBuildId,
-    },
-};
-use pplx_space_common_svc::page_cache;
-pub use pplx_space_metrics::template::TemplateBuildErrorKind;
+pub use crate::metrics::TemplateBuildErrorKind;
+use pplx_space_accounts::BUILDER_SANDBOX_OWNER;
+use pplx_space_content_digest::ContentHash;
+use pplx_space_guest_process::DEFAULT_GUEST_USER;
+use pplx_space_host_layout::identities::group_names;
 pub use pplx_space_net_common::NetworkPolicyV1;
 use pplx_space_net_common::proto::NetworkPolicyV1 as NetworkPolicyV1Proto;
 use pplx_space_node_mgr_client::proto::{
     CompletePreparedRootfsRequest, PreparedRootfsDisposition, ReservePreparedRootfsRequest,
 };
+use pplx_space_page_cache as page_cache;
+use pplx_space_policy_authority::PolicyAuthority;
+pub(crate) use pplx_space_root_command::command_as_root;
 use pplx_space_sbx_mgr_client::SandboxManagerGrpcClient;
 use pplx_space_sbx_mgr_client::proto::{CreateRequest, DeleteRequest, StartRequest, StopRequest};
+use pplx_space_tar_extract as tar_extract;
 use pplx_space_template_mgr_client::proto::{
     DeleteTemplateBuildRequest, ListTemplatesRequest, RegisterTemplateRequest, TemplateRef,
 };
+use pplx_space_template_model::{DEFAULT_TEMPLATE_TAG, TemplateBuildId};
 use tempfile::TempDir;
 use tracing::Instrument as _;
 
@@ -51,7 +53,7 @@ use environment::StepEnvironment;
 pub use environment::{BuildEnvironmentError, PreparedRecipe};
 use execution_binding::BuildExecutionBinding;
 pub use execution_binding::BuildExecutionBindingError;
-pub use pplx_space_common_core::types::{SystemPublicationGrantId, TenantPublicationGrantId};
+pub use pplx_space_accounts::{SystemPublicationGrantId, TenantPublicationGrantId};
 pub use publish::{
     PublishError, TemplateOrg, TemplatePublication, publish_build, register_build_template,
 };
@@ -83,11 +85,11 @@ const BUNDLED_BUILD_SEED_SCRIPT: &str = include_str!("../scripts/build-seed.sh")
 const BUNDLED_ROOTFS_BUILDER_SCRIPT: &str =
     include_str!("../../../../../../templates/firecracker/seed/rootfs-builder.sh");
 
-use pplx_space_common_core::types::TemplateMetadata;
+use pplx_space_template_manifest::TemplateMetadata;
 
 pub struct TemplateBuilder {
     caller_org: Option<OrgId>,
-    environment: Option<pplx_space_common_core::types::EnvironmentReference>,
+    environment: Option<pplx_space_execution_spec::EnvironmentReference>,
     network_policy: NetworkPolicyV1,
 }
 
@@ -99,6 +101,25 @@ struct ScratchScriptBundle {
 
 pub struct BuildOutcome {
     pub content_hash: Option<String>,
+    /// Environment the registered build is bound to, which selects the
+    /// template-manager cache partition its artifacts live in.
+    pub environment: Option<pplx_space_execution_spec::EnvironmentReference>,
+}
+
+/// A build template-manager accepted.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct RegisteredBuild {
+    content_hash: String,
+    environment: Option<pplx_space_execution_spec::EnvironmentReference>,
+}
+
+impl From<RegisteredBuild> for BuildOutcome {
+    fn from(build: RegisteredBuild) -> Self {
+        Self {
+            content_hash: Some(build.content_hash),
+            environment: build.environment,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -176,7 +197,7 @@ pub enum BuildError {
     #[error(transparent)]
     ExecutionBinding(#[from] BuildExecutionBindingError),
     #[error("no guest exit strategy for build runtime {0}")]
-    UnsupportedGuestExit(pplx_space_common_core::types::RuntimeKind),
+    UnsupportedGuestExit(pplx_space_execution_spec::RuntimeKind),
     #[error("recipe builds require an ext4 image with a guest agent; import opaque disks instead")]
     UnsupportedGuestImage,
     #[error(transparent)]
@@ -196,7 +217,7 @@ pub enum BuildError {
         source: semver::Error,
     },
     #[error(transparent)]
-    InvalidSandboxId(#[from] pplx_space_common_core::ids::InvalidSandboxId),
+    InvalidSandboxId(#[from] pplx_space_sandbox_model::ids::InvalidSandboxId),
     #[error(transparent)]
     TemplateRef(#[from] pplx_space_template_mgr_client::TemplateRefFromReferenceError),
     #[error("{0}")]
@@ -286,10 +307,9 @@ where
             "build phase started"
         );
         let result = future.await;
-        let step_result =
-            pplx_space_metrics::template::TemplateBuildStepResult::from_ok(result.is_ok());
+        let step_result = crate::metrics::TemplateBuildStepResult::from_ok(result.is_ok());
         let result_tag = step_result.as_str();
-        pplx_space_metrics::template::build_step_completed(
+        crate::metrics::build_step_completed(
             template_id,
             phase.as_str(),
             step_result,
@@ -318,25 +338,6 @@ where
     }
     .instrument(span)
     .await
-}
-
-pub(crate) fn effective_uid() -> Option<u32> {
-    fs::read_to_string("/proc/self/status")
-        .ok()?
-        .lines()
-        .find(|line| line.starts_with("Uid:"))
-        .and_then(|line| line.split_whitespace().nth(2))
-        .and_then(|value| value.parse::<u32>().ok())
-}
-
-pub(crate) fn command_as_root(program: &str) -> Command {
-    if effective_uid() == Some(0) {
-        Command::new(program)
-    } else {
-        let mut cmd = Command::new("sudo");
-        cmd.arg(program);
-        cmd
-    }
 }
 
 /// Name of a build job's staging directory under the template's name dir.
@@ -449,6 +450,7 @@ async fn delete_sandbox_best_effort(
             sandbox_id: sandbox_id.to_string(),
             template_filter: None,
             blocking: true,
+            discard_retained_filesystem_reason: None,
         })
         .await
     {
@@ -510,7 +512,7 @@ fn build_vm_create_request(
     base_template_name: String,
     base_content_hash: String,
     rootfs_size_mb: Option<u32>,
-    environment: Option<pplx_space_common_core::types::EnvironmentReference>,
+    environment: Option<pplx_space_execution_spec::EnvironmentReference>,
     network_policy: &NetworkPolicyV1,
 ) -> CreateRequest {
     let mut request = CreateRequest {
@@ -544,6 +546,7 @@ fn build_vm_create_request(
         route_identity: None,
         disk_io_max_operations_per_sec: None,
         disk_io_max_bandwidth_mib_per_sec: None,
+        required_environment: None,
     };
     if let Some(reference) = environment {
         pplx_space_sbx_mgr_client::environment::bind(&mut request, reference);
@@ -602,7 +605,7 @@ impl TemplateBuilder {
 
     pub fn with_environment(
         mut self,
-        environment: Option<pplx_space_common_core::types::EnvironmentReference>,
+        environment: Option<pplx_space_execution_spec::EnvironmentReference>,
     ) -> Self {
         self.environment = environment;
         self
@@ -660,10 +663,8 @@ impl TemplateBuilder {
                 let seeds = oci::GuestSeeds::from_env()?;
                 let selected = if seeds.applies_to(base) {
                     let image = oci::mount(oci::OciMountRequest {
-                        cache_dir: Path::new(
-                            pplx_space_common_core::host::linux::paths::FIRECRACKER_CACHE_DIR,
-                        )
-                        .join("builds/oci"),
+                        cache_dir: Path::new(pplx_space_host_layout::paths::FIRECRACKER_CACHE_DIR)
+                            .join("builds/oci"),
                         reference: reference.clone(),
                     })
                     .await
@@ -710,9 +711,11 @@ impl TemplateBuilder {
             let resp = tmpl_client
                 .get_template(pplx_space_template_mgr_client::proto::GetTemplateRequest {
                     caller_org_id: self.caller_org.map(|org| org.to_string()),
+                    cached_only: false,
                     template: Some(TemplateRef::try_from(&base)?),
                     vcpu: None,
                     memory_mib: None,
+                    environment_required: false,
                 })
                 .await
                 .map_err(|e| {
@@ -738,7 +741,7 @@ impl TemplateBuilder {
                     "GetTemplate for base '{base_raw}' returned no template"
                 ))
             })?;
-            let base_name = pplx_space_common_core::types::TemplateName::parse(
+            let base_name = pplx_space_template_model::TemplateName::parse(
                 resolved_template.name,
             )
             .map_err(|error| {
@@ -859,8 +862,7 @@ impl TemplateBuilder {
         let oci_guest_runtime = if let Some((reference, guest_runtime, guest_bin_dir)) = oci_inputs
         {
             let cache_dir =
-                Path::new(pplx_space_common_core::host::linux::paths::FIRECRACKER_CACHE_DIR)
-                    .join("builds/oci");
+                Path::new(pplx_space_host_layout::paths::FIRECRACKER_CACHE_DIR).join("builds/oci");
             let seed_rootfs = resolved_base.rootfs_path.clone();
             let bundle_version = guest_runtime.spaced_version.clone();
             let result = build_phase(template_id, BuildPhase::PrepareOciRootfs, async {
@@ -954,7 +956,7 @@ impl TemplateBuilder {
         println!(
             "Booting build VM in namespace {} (sandbox {})...",
             start_resp.namespace,
-            pplx_space_common_core::ids::sandbox_label(&sandbox_id)?,
+            pplx_space_sandbox_model::ids::sandbox_label(&sandbox_id)?,
         );
 
         // Wait for SSH
@@ -1012,9 +1014,9 @@ impl TemplateBuilder {
                 })
             };
             let step_metric_result =
-                pplx_space_metrics::template::TemplateBuildStepResult::from_ok(step_result.is_ok());
+                crate::metrics::TemplateBuildStepResult::from_ok(step_result.is_ok());
             let result_tag = step_metric_result.as_str();
-            pplx_space_metrics::template::build_step_completed(
+            crate::metrics::build_step_completed(
                 template_id,
                 BuildPhase::RecipeStep.as_str(),
                 step_metric_result,
@@ -1110,8 +1112,7 @@ impl TemplateBuilder {
         // For runtime-bearing images, confirmed Stop proves the runtime cgroups
         // are gone; no container-local /proc check can strengthen that barrier.
         // Copy the modified rootfs out BEFORE delete removes it.
-        let cache_rootfs =
-            pplx_space_common_core::host::linux::paths::sandbox_rootfs_path(&sandbox_id);
+        let cache_rootfs = pplx_space_host_layout::paths::sandbox_rootfs_path(&sandbox_id);
         let final_rootfs = format!("{output_dir}/rootfs.ext4");
         if let Err(e) = build_phase(template_id, BuildPhase::CopyRootfs, async {
             std::fs::create_dir_all(&output_dir).map_err(|source| BuildError::Io {
@@ -1139,17 +1140,17 @@ impl TemplateBuilder {
         }
 
         let sandbox_metadata_path =
-            pplx_space_common_core::host::linux::paths::sandbox_metadata_path(&sandbox_id);
+            pplx_space_host_layout::paths::sandbox_metadata_path(&sandbox_id);
         let execution = match tokio::fs::read(&sandbox_metadata_path).await {
-            Ok(bytes) => serde_json::from_slice::<
-                pplx_space_common_core::types::SandboxArtifactMetadata,
-            >(&bytes)
-            .map_err(|error| {
-                BuildError::message(format!(
-                    "invalid sandbox runtime metadata {sandbox_metadata_path}: {error}"
-                ))
-            })
-            .map(|metadata| metadata.execution),
+            Ok(bytes) => {
+                serde_json::from_slice::<pplx_space_artifact_model::SandboxArtifactMetadata>(&bytes)
+                    .map_err(|error| {
+                        BuildError::message(format!(
+                            "invalid sandbox runtime metadata {sandbox_metadata_path}: {error}"
+                        ))
+                    })
+                    .map(|metadata| metadata.execution)
+            }
             Err(source) => Err(BuildError::Io {
                 operation: "read sandbox runtime metadata",
                 source,
@@ -1162,6 +1163,7 @@ impl TemplateBuilder {
                 sandbox_id: sandbox_id.clone(),
                 template_filter: None,
                 blocking: true,
+                discard_retained_filesystem_reason: None,
             })
             .await
             .map_err(|e| BuildError::message(format!("sandbox delete failed: {e}")))?;
@@ -1346,14 +1348,12 @@ impl TemplateBuilder {
         // layout and deliberately leaves the source intact so a retry after
         // a lost response converges on the published digest. The guard drops
         // (and reaps) when this function returns.
-        let content_hash = build_phase(template_id, BuildPhase::RegisterTemplate, async {
+        let registered = build_phase(template_id, BuildPhase::RegisterTemplate, async {
             register_built_template(template_id, &staging_dir_name, false).await
         })
         .await?;
         drop(staging_guard);
-        Ok(BuildOutcome {
-            content_hash: Some(content_hash),
-        })
+        Ok(registered.into())
     }
 
     async fn build_from_scratch(
@@ -1383,7 +1383,7 @@ impl TemplateBuilder {
         let workspace_cargo_toml = scratch_workspace_cargo_toml();
         let cache_dir = format!(
             "{}/builds/seed-cache",
-            pplx_space_common_core::host::linux::paths::FIRECRACKER_CACHE_DIR
+            pplx_space_host_layout::paths::FIRECRACKER_CACHE_DIR
         );
 
         println!("=== Building template '{template_id}' from recipe '{recipe_label}' ===");
@@ -1496,14 +1496,12 @@ impl TemplateBuilder {
         }
 
         println!("Scratch build output: {final_output_dir}");
-        let content_hash = build_phase(template_id, BuildPhase::RegisterTemplate, async {
+        let registered = build_phase(template_id, BuildPhase::RegisterTemplate, async {
             register_built_template(template_id, &staging_dir_name, true).await
         })
         .await?;
 
-        Ok(BuildOutcome {
-            content_hash: Some(content_hash),
-        })
+        Ok(registered.into())
     }
 }
 
@@ -1527,14 +1525,17 @@ async fn register_built_template(
     template_id: &str,
     staging_dir_name: &str,
     scratch: bool,
-) -> Result<String, BuildError> {
+) -> Result<RegisteredBuild, BuildError> {
     const ATTEMPTS: u32 = 30;
     const RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(10);
     let mut last_error = None;
     for attempt in 1..=ATTEMPTS {
         match register_built_template_once(template_id, staging_dir_name, scratch).await {
-            Ok(content_hash) => return Ok(content_hash),
-            Err(error) => {
+            Ok(registered) => return Ok(registered),
+            // Template-manager registered the build, and answering again
+            // can't change how it describes it.
+            Err(RegistrationFailure::Final(error)) => return Err(error),
+            Err(RegistrationFailure::Retryable(error)) => {
                 tracing::warn!(
                     template_id,
                     attempt,
@@ -1551,20 +1552,60 @@ async fn register_built_template(
     Err(last_error.expect("at least one registration attempt"))
 }
 
+/// One registration attempt's failure, and whether another attempt can help.
+enum RegistrationFailure {
+    Retryable(BuildError),
+    Final(BuildError),
+}
+
+/// The build a `RegisterTemplate` response describes. A response with no
+/// content hash is retried, as before environments existed. An environment
+/// that doesn't parse is final: template-manager has registered the build,
+/// and its cache partition, which selects the directory the build is
+/// published from, can't be known. Template-managers that predate cache
+/// partitions never echo an environment; they keep every build in the legacy
+/// layout.
+fn registered_build(
+    template_id: &str,
+    response: &pplx_space_template_mgr_client::proto::RegisterTemplateResponse,
+) -> Result<RegisteredBuild, RegistrationFailure> {
+    let template = response.template.as_ref();
+    let content_hash = template
+        .and_then(|template| template.content_hash.clone())
+        .ok_or_else(|| {
+            RegistrationFailure::Retryable(BuildError::message(format!(
+                "template-manager registration for '{template_id}' returned no content hash"
+            )))
+        })?;
+    let environment = template
+        .and_then(|template| template.environment.as_deref())
+        .map(str::parse)
+        .transpose()
+        .map_err(|error| {
+            RegistrationFailure::Final(BuildError::message(format!(
+                "template-manager registration for '{template_id}' returned an invalid environment: {error}"
+            )))
+        })?;
+    Ok(RegisteredBuild {
+        content_hash,
+        environment,
+    })
+}
+
 async fn register_built_template_once(
     template_id: &str,
     staging_dir_name: &str,
     scratch: bool,
-) -> Result<String, BuildError> {
+) -> Result<RegisteredBuild, RegistrationFailure> {
     let Ok(mut tmpl_client) = pplx_space_template_mgr_client::connect().await else {
         if scratch {
             eprintln!("  WARNING: could not connect to template-manager to register scratch build");
         } else {
             eprintln!("  WARNING: could not connect to template-manager to register build");
         }
-        return Err(BuildError::message(
+        return Err(RegistrationFailure::Retryable(BuildError::message(
             "could not connect to template-manager to register build",
-        ));
+        )));
     };
 
     match tmpl_client
@@ -1573,6 +1614,7 @@ async fn register_built_template_once(
                 name: template_id.to_string(),
                 content_hash: None,
                 tag: Some(DEFAULT_TEMPLATE_TAG.to_string()),
+                environment: None,
             }),
             network_policy: None,
             staging_dir: Some(staging_dir_name.to_string()),
@@ -1581,28 +1623,23 @@ async fn register_built_template_once(
     {
         Ok(resp) => {
             let inner = resp.into_inner();
-            let registered_hash = inner
-                .template
-                .as_ref()
-                .and_then(|t| t.content_hash.as_deref())
-                .map(str::to_owned);
             if scratch {
                 println!("Registered '{template_id}'");
             }
             println!(
                 "  Content hash: {}",
-                registered_hash.as_deref().unwrap_or("<unknown>")
+                inner
+                    .template
+                    .as_ref()
+                    .and_then(|t| t.content_hash.as_deref())
+                    .unwrap_or("<unknown>")
             );
-            registered_hash.ok_or_else(|| {
-                BuildError::message(format!(
-                    "template-manager registration for '{template_id}' returned no content hash"
-                ))
-            })
+            registered_build(template_id, &inner)
         }
         Err(e) => {
             eprintln!("  WARNING: template-manager registration failed: {e}");
-            Err(BuildError::message(format!(
-                "template-manager registration failed: {e}"
+            Err(RegistrationFailure::Retryable(BuildError::message(
+                format!("template-manager registration failed: {e}"),
             )))
         }
     }
@@ -1629,7 +1666,8 @@ pub async fn prune_replaced_template_builds(template_id: &str, keep_hash: &str) 
         }
     };
 
-    let old_hashes: Vec<String> = response
+    // Each hash is deleted once, however many times the listing names it.
+    let old_hashes: std::collections::BTreeSet<String> = response
         .templates
         .into_iter()
         .filter(|template| template.name == template_id)
@@ -1649,6 +1687,7 @@ pub async fn prune_replaced_template_builds(template_id: &str, keep_hash: &str) 
                     name: template_id.to_string(),
                     content_hash: Some(hash.clone()),
                     tag: None,
+                    environment: None,
                 }),
             })
             .await;
@@ -1691,9 +1730,8 @@ fn validate_scratch_recipe(recipe: &Recipe) -> Result<(), BuildError> {
 }
 
 fn write_scratch_scripts() -> Result<ScratchScriptBundle, BuildError> {
-    let scratch_script_root =
-        Path::new(pplx_space_common_core::host::linux::paths::FIRECRACKER_CACHE_DIR)
-            .join(SCRATCH_SCRIPT_STAGE_SUBDIR);
+    let scratch_script_root = Path::new(pplx_space_host_layout::paths::FIRECRACKER_CACHE_DIR)
+        .join(SCRATCH_SCRIPT_STAGE_SUBDIR);
     fs::create_dir_all(&scratch_script_root).map_err(|source| BuildError::Io {
         operation: "create scratch script staging dir",
         source,
@@ -1833,7 +1871,7 @@ async fn current_guest_runtime_metadata(
 ) -> Result<GuestRuntimeMetadata, BuildError> {
     let spaced_version = guest_binary_version(binaries).await?;
     let spaced_compatibility_family =
-        pplx_space_spaced_common::spaced_compatibility_family_for_version(&spaced_version)
+        pplx_space_spaced_guest_protocol::spaced_compatibility_family_for_version(&spaced_version)
             .map_err(|source| BuildError::InvalidSpacedVersion {
                 version: spaced_version.clone(),
                 source,
@@ -2224,272 +2262,13 @@ fn extract_tar_payload(
     dst: &Path,
     source_path: Option<&str>,
 ) -> Result<PathBuf, SshError> {
-    match source_path {
-        Some(source_path) => extract_requested_tar_payload(archive, dst, source_path),
-        None => extract_single_top_level_tar_payload(archive, dst),
-    }
-}
-
-fn extract_single_top_level_tar_payload(archive: &Path, dst: &Path) -> Result<PathBuf, SshError> {
-    extract_matching_tar_entries(archive, dst, |path| Some(path.to_path_buf()))?;
-
-    let entries = fs::read_dir(dst)
-        .map_err(|err| SshError::CopyPayload(format!("read extracted payload dir: {err}")))?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|err| SshError::CopyPayload(format!("read extracted payload entry: {err}")))?;
-    match entries.as_slice() {
-        [entry] => Ok(entry.path()),
-        [] => Err(SshError::CopyPayload("tar payload is empty".into())),
-        _ => Err(SshError::CopyPayload(
-            "tar payload must contain exactly one top-level entry".into(),
-        )),
-    }
-}
-
-fn extract_requested_tar_payload(
-    archive: &Path,
-    dst: &Path,
-    source_path: &str,
-) -> Result<PathBuf, SshError> {
-    let source_path = Path::new(source_path.trim_end_matches('/'));
-    validate_tar_entry_path(source_path)?;
-    let staged_name = source_path
-        .file_name()
-        .ok_or_else(|| {
-            SshError::CopyPayload(format!(
-                "tar payload source path has no filename: {}",
-                source_path.display()
-            ))
-        })?
-        .to_owned();
-    let staged = PathBuf::from(staged_name);
-
-    let extracted_entries = extract_matching_tar_entries(archive, dst, |path| {
-        requested_tar_entry_target(path, source_path, &staged)
-    })?;
-
-    if extracted_entries > 0 {
-        Ok(dst.join(staged))
-    } else {
-        Err(SshError::CopyPayload(format!(
-            "tar payload source path not found: {}",
-            source_path.display()
-        )))
-    }
-}
-
-fn requested_tar_entry_target(path: &Path, source_path: &Path, staged: &Path) -> Option<PathBuf> {
-    path.strip_prefix(source_path).ok().map(|relative_path| {
-        if relative_path.as_os_str().is_empty() {
-            staged.to_path_buf()
-        } else {
-            staged.join(relative_path)
-        }
-    })
-}
-
-fn extract_matching_tar_entries(
-    archive_path: &Path,
-    dst: &Path,
-    mut target_for_path: impl FnMut(&Path) -> Option<PathBuf>,
-) -> Result<usize, SshError> {
-    let file = std::fs::File::open(archive_path)
-        .map_err(|err| SshError::CopyPayload(format!("open tar payload: {err}")))?;
-    let mut archive = tar::Archive::new(file);
-    archive.set_preserve_permissions(false);
-    archive.set_preserve_ownerships(false);
-    archive.set_overwrite(false);
-
-    let mut extracted_entries = 0;
-    for entry in archive
-        .entries()
-        .map_err(|err| SshError::CopyPayload(format!("read tar payload: {err}")))?
-    {
-        let mut entry =
-            entry.map_err(|err| SshError::CopyPayload(format!("read tar entry: {err}")))?;
-        let path = entry
-            .path()
-            .map_err(|err| SshError::CopyPayload(format!("read tar entry path: {err}")))?
-            .into_owned();
-        validate_tar_entry_path(&path)?;
-
-        let entry_type = entry.header().entry_type();
-        let target = target_for_path(&path);
-        validate_supported_tar_entry(target.as_deref().unwrap_or(&path), entry_type, &mut entry)?;
-
-        let Some(target) = target else {
-            continue;
-        };
-        validate_tar_entry_path(&target)?;
-        unpack_tar_entry_to_target(&path, entry_type, &mut entry, dst, &target)?;
-        extracted_entries += 1;
-    }
-
-    page_cache::advise_path_dontneed(archive_path, "extract build copy payload input");
-    Ok(extracted_entries)
-}
-
-fn unpack_tar_entry_to_target(
-    path: &Path,
-    entry_type: tar::EntryType,
-    entry: &mut tar::Entry<impl std::io::Read>,
-    dst: &Path,
-    target: &Path,
-) -> Result<(), SshError> {
-    if entry_type.is_dir() {
-        return create_staged_tar_dirs(dst, target);
-    }
-
-    if let Some(parent) = target.parent() {
-        create_staged_tar_dirs(dst, parent)?;
-    }
-    entry.unpack(dst.join(target)).map(|_| ()).map_err(|err| {
-        SshError::CopyPayload(format!("extract tar entry {}: {err}", path.display()))
-    })
-}
-
-fn create_staged_tar_dirs(dst: &Path, relative: &Path) -> Result<(), SshError> {
-    // Staging is a private TempDir with one writer. Inspect each component before
-    // descending so earlier archive entries cannot redirect subsequent writes.
-    let mut directory = dst.to_path_buf();
-    for component in relative.components() {
-        directory.push(component);
-        match fs::symlink_metadata(&directory) {
-            Ok(metadata) if metadata.is_dir() => {}
-            Ok(_) => {
-                return Err(SshError::CopyPayload(format!(
-                    "tar payload parent is not a real directory: {}",
-                    directory.display()
-                )));
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                fs::create_dir(&directory).map_err(|err| {
-                    SshError::CopyPayload(format!(
-                        "create staged directory {}: {err}",
-                        directory.display()
-                    ))
-                })?;
-            }
-            Err(err) => {
-                return Err(SshError::CopyPayload(format!(
-                    "inspect staged directory {}: {err}",
-                    directory.display()
-                )));
-            }
-        }
-    }
-    Ok(())
-}
-
-fn validate_supported_tar_entry(
-    path: &Path,
-    entry_type: tar::EntryType,
-    entry: &mut tar::Entry<impl std::io::Read>,
-) -> Result<(), SshError> {
-    if entry_type.is_hard_link() {
-        return Err(SshError::CopyPayload(format!(
-            "tar payload contains unsupported hard-link entry: {}",
-            path.display()
-        )));
-    }
-    if entry_type.is_symlink() {
-        let target = entry
-            .link_name()
-            .map_err(|err| SshError::CopyPayload(format!("read tar symlink target: {err}")))?
-            .ok_or_else(|| {
-                SshError::CopyPayload(format!(
-                    "tar payload symlink {} has empty target",
-                    path.display()
-                ))
-            })?;
-        validate_tar_symlink_target(path, &target)?;
-    } else if !entry_type.is_file() && !entry_type.is_dir() {
-        return Err(SshError::CopyPayload(format!(
-            "tar payload contains unsupported entry type {entry_type:?}: {}",
-            path.display()
-        )));
-    }
-    Ok(())
-}
-
-fn validate_tar_entry_path(path: &Path) -> Result<(), SshError> {
-    if path.as_os_str().is_empty() {
-        return Err(SshError::CopyPayload(
-            "tar payload contains empty entry path".into(),
-        ));
-    }
-    for component in path.components() {
-        match component {
-            std::path::Component::Normal(_) | std::path::Component::CurDir => {}
-            std::path::Component::ParentDir
-            | std::path::Component::RootDir
-            | std::path::Component::Prefix(_) => {
-                return Err(SshError::CopyPayload(format!(
-                    "tar payload contains unsafe entry path: {}",
-                    path.display()
-                )));
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Reject symlink targets that lexically escape staging after path mapping.
-/// Writes must also reject symlink ancestors, since links can change resolution.
-///
-/// The link's effective target is `link_path.parent()/target`. We walk that
-/// joined path component-by-component, popping on `..` and rejecting if the
-/// virtual cursor would step above the staging root. Absolute targets and
-/// any `RootDir` / `Prefix` components are rejected outright.
-fn validate_tar_symlink_target(link_path: &Path, target: &Path) -> Result<(), SshError> {
-    if target.as_os_str().is_empty() {
-        return Err(SshError::CopyPayload(format!(
-            "tar payload symlink {} has empty target",
-            link_path.display()
-        )));
-    }
-    if target.is_absolute() {
-        return Err(SshError::CopyPayload(format!(
-            "tar payload symlink target is absolute: {} -> {}",
-            link_path.display(),
-            target.display()
-        )));
-    }
-    let mut depth: usize = link_path
-        .parent()
-        .map(|p| {
-            p.components()
-                .filter(|component| matches!(component, std::path::Component::Normal(_)))
-                .count()
-        })
-        .unwrap_or(0);
-    for component in target.components() {
-        match component {
-            std::path::Component::Normal(_) | std::path::Component::CurDir => {
-                if matches!(component, std::path::Component::Normal(_)) {
-                    depth += 1;
-                }
-            }
-            std::path::Component::ParentDir => {
-                if depth == 0 {
-                    return Err(SshError::CopyPayload(format!(
-                        "tar payload symlink target escapes staging root: {} -> {}",
-                        link_path.display(),
-                        target.display()
-                    )));
-                }
-                depth -= 1;
-            }
-            std::path::Component::RootDir | std::path::Component::Prefix(_) => {
-                return Err(SshError::CopyPayload(format!(
-                    "tar payload symlink target has unsafe component: {} -> {}",
-                    link_path.display(),
-                    target.display()
-                )));
-            }
-        }
-    }
-    Ok(())
+    tar_extract::extract_tar_payload(
+        archive,
+        dst,
+        source_path,
+        "extract build copy payload input",
+    )
+    .map_err(|err| SshError::CopyPayload(err.to_string()))
 }
 
 /// Resolve `$VAR` references using a provided env map.
@@ -2555,6 +2334,9 @@ mod tar_symlink_tests;
 
 #[cfg(test)]
 mod env_expansion_tests;
+
+#[cfg(test)]
+mod registration_tests;
 
 #[cfg(all(test, target_os = "linux"))]
 mod apt_mirror_tests;

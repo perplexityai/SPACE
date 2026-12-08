@@ -11,7 +11,7 @@ publish.workspace = true
 workspace = true
 
 [features]
-test-hooks = ["pplx-space-common-svc/test-hooks"]
+test-hooks = ["pplx-space-rpc-auth/test-hooks"]
 default = []
 otel = ["pplx-space-template-mgr-client/otel"]
 datadog = ["otel", "pplx-space-template-mgr-client/datadog"]
@@ -20,9 +20,9 @@ datadog-otel = ["otel", "datadog"]
 # Opt-in Kubernetes projected-token (TokenReview) auth, which pulls in the kube
 # stack. Off by default so the workspace builds without kube for non-k8s
 # deployments (dev box, UTM, self-deploy); prod image builds enable it. Forwards
-# to `common-svc`'s `k8s` feature, which is where the node-api auth layer this
+# to `rpc-auth`'s `k8s` feature, which is where the node-api auth layer this
 # crate installs reads its TokenReview configuration.
-k8s = ["pplx-space-common-svc/k8s", "dep:kube"]
+k8s = ["pplx-space-rpc-auth/k8s", "dep:kube"]
 
 [dependencies]
 bytes = { workspace = true }
@@ -32,11 +32,12 @@ http = { workspace = true }
 http-body = { workspace = true }
 hyper-util = { workspace = true }
 kube = { workspace = true, default-features = false, features = ["client", "config", "rustls-tls"], optional = true }
+pplx-space-node-model = { workspace = true }
+pplx-space-template-model = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 socket2 = { workspace = true }
 thiserror = { workspace = true }
-time = { workspace = true, features = ["formatting"] }
 tokio = { workspace = true, features = ["macros", "net", "sync", "rt", "time"] }
 tokio-stream = { workspace = true, features = ["net"] }
 tokio-util = { workspace = true }
@@ -45,27 +46,44 @@ tonic-health = { workspace = true }
 tonic-reflection = { workspace = true }
 tower = { workspace = true }
 tracing = { workspace = true }
-uuid = { workspace = true, features = ["v7"] }
 
 # internal
+pplx-space-accounts = { workspace = true, features = ["serde"] }
+pplx-space-api-route = { workspace = true }
+pplx-space-bearer-token = { workspace = true }
 pplx-space-build-mgr-client = { workspace = true }
-pplx-space-common-core = { workspace = true, features = ["serde"] }
+pplx-space-sandbox-model = { workspace = true }
+pplx-space-host-layout = { workspace = true }
 pplx-space-common-grpc = { workspace = true, features = ["internal-tls"] }
-pplx-space-common-svc = { workspace = true }
-pplx-space-metrics = { workspace = true }
+pplx-space-grpc-metrics = { workspace = true }
+pplx-space-grpc-server = { workspace = true }
+pplx-space-k8s-ids = { workspace = true, features = ["serde"] }
+pplx-space-k8s-node-id = { workspace = true }
+pplx-space-metrics-emit = { workspace = true }
+pplx-space-network-roles = { workspace = true, features = ["serde"] }
+pplx-space-sandbox-grpc = { workspace = true }
 pplx-space-net-common = { workspace = true, features = ["serde"] }
 pplx-space-net-gateway-client = { workspace = true }
 pplx-space-node-api-client = { workspace = true }
+pplx-space-node-id-file = { workspace = true }
 pplx-space-node-mgr-client = { workspace = true }
+pplx-space-rpc-auth = { workspace = true }
+pplx-space-rpc-contracts = { workspace = true }
 pplx-space-sbx-mgr-client = { workspace = true }
+pplx-space-service-lifecycle = { workspace = true }
 pplx-space-template-mgr-client = { workspace = true }
+pplx-space-unix-socket-bind = { workspace = true }
 
 [dev-dependencies]
 prost = { workspace = true }
 rstest = { workspace = true }
 axum = { workspace = true }
+http-body-util = { workspace = true }
+pplx-space-env-vars = { workspace = true }
+pplx-space-rpc-auth = { workspace = true, features = ["test-hooks", "test-support"] }
+pplx-space-sbx-mgr-client = { workspace = true, features = ["test-support"] }
 pplx-space-test-env = { workspace = true }
-pplx-space-common-svc = { workspace = true, features = ["test-support", "test-hooks"] }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt", "time", "test-util"] }
 tonic = { workspace = true }
+uuid = { workspace = true, features = ["v7"] }

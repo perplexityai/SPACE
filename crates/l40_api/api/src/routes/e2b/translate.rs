@@ -1,20 +1,22 @@
 use super::*;
-use pplx_space_common_core::types::{SandboxId, TemplateReference, TemplateSelector};
-use pplx_space_metrics::response::{ResponseKind, ResponseOrigin};
-use pplx_space_metrics::sandbox::api::{
+use crate::metrics::sandbox::api::{
     SandboxApiMetricIdentity, TemplateSelectorKind, TemplateSelectorRequest, TemplateTagShape,
 };
 use pplx_space_net_common::{
     DomainName, EgressDefaultAction, EgressDestinationV1, EgressPolicyV1, IpCidr, NetworkPolicyV1,
     NetworkPolicyVersion, TlsInterception, WildcardDomainName,
 };
+use pplx_space_public_api_http::metrics::{ResponseKind, ResponseOrigin};
+use pplx_space_sandbox_model::SandboxId;
+use pplx_space_template_model::{TemplateReference, TemplateSelector};
 use std::net::IpAddr;
 
 use crate::controllers::ControllerError;
 use crate::controllers::sandbox::list_page::ListPage;
 
+#[cfg(test)]
+pub(super) use crate::e2b::auto_lifecycle_policy as e2b_auto_lifecycle_policy;
 pub(super) use crate::e2b::{
-    auto_lifecycle_policy as e2b_auto_lifecycle_policy,
     lifecycle_config_from_policy as e2b_lifecycle_config_from_policy, with_ecw_dns_resolver_allows,
 };
 
@@ -27,6 +29,7 @@ pub(super) struct CreateSandboxTranslation {
 const NETWORK_POLICY_METADATA_KEY: &str = "network.policy";
 const TLS_INTERCEPTION_METADATA_KEY: &str = "network.tls_interception";
 const RESOURCES_METADATA_KEY: &str = "space.resources";
+const DELETE_AFTER_METADATA_KEY: &str = "space.delete_after";
 
 #[derive(Debug, Default, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -34,6 +37,35 @@ struct CreateResources {
     vcpu: Option<u32>,
     memory_mib: Option<u32>,
     disk_mib: Option<u32>,
+}
+
+/// Parses a `space.delete_after` duration, as create and fork accept it.
+pub(super) fn parse_delete_after(raw: Option<String>) -> Result<Option<u64>, E2bApiError> {
+    raw.map(|raw| pplx_space_durations::parse_simple_duration_secs(&raw))
+        .transpose()
+        .map_err(|error| E2bApiError::bad_request(format!("invalid space.delete_after: {error}")))
+}
+
+/// A delete window trails the suspend on timeout as a later access-idle stage.
+pub(super) fn validate_delete_after(
+    delete_after_secs: Option<u64>,
+    timeout_secs: u32,
+    auto_pause: bool,
+) -> Result<(), E2bApiError> {
+    let Some(delete_after_secs) = delete_after_secs else {
+        return Ok(());
+    };
+    if !auto_pause {
+        return Err(E2bApiError::bad_request(
+            "space.delete_after requires autoPause",
+        ));
+    }
+    if delete_after_secs <= u64::from(timeout_secs.max(1)) {
+        return Err(E2bApiError::bad_request(
+            "space.delete_after must be longer than timeout",
+        ));
+    }
+    Ok(())
 }
 
 pub(super) fn translate_create_request(
@@ -47,21 +79,18 @@ pub(super) fn translate_create_request(
         .transpose()
         .map_err(|error| E2bApiError::bad_request(format!("invalid space.resources: {error}")))?
         .unwrap_or_default();
-    for (field, value) in [
-        ("vcpu", resources.vcpu),
-        ("memory_mib", resources.memory_mib),
-        ("disk_mib", resources.disk_mib),
-    ] {
-        // Resource columns are signed 32-bit integers; reject before admission.
-        if let Some(value) = value
-            && (value == 0 || value > i32::MAX as u32)
-        {
-            return Err(E2bApiError::bad_request(format!(
-                "space.resources.{field} must be between 1 and {}",
-                i32::MAX
-            )));
-        }
-    }
+    // The native API's bounds, checked before admission. Past them a node
+    // boots no VM (too many vCPUs, so the create waits out its readiness
+    // budget) or clamps the guest memory it was asked for.
+    pplx_space_public_api::limits::validate_resources(&pplx_space_public_api::SandboxResources {
+        vcpu: resources.vcpu,
+        memory_mib: resources.memory_mib,
+        disk_mib: resources.disk_mib,
+    })
+    // The native field is `resources.<name>`; ECW's is the reserved
+    // `space.resources` metadata key.
+    .map_err(|error| E2bApiError::bad_request(format!("space.{error}")))?;
+    let delete_after_secs = parse_delete_after(req.metadata.remove(DELETE_AFTER_METADATA_KEY))?;
     let mut unsupported = Vec::new();
     let network_policy = if let Some(raw) = req.metadata.remove(NETWORK_POLICY_METADATA_KEY) {
         if req.network.is_some()
@@ -139,7 +168,14 @@ pub(super) fn translate_create_request(
     let timeout_secs = req.timeout.unwrap_or(ECW_DEFAULT_CREATE_TIMEOUT_SECS);
     let auto_pause = req.auto_pause.unwrap_or(false);
     let auto_resume = parse_e2b_auto_resume(req.auto_resume.as_ref())?;
-    let auto_lifecycle = e2b_auto_lifecycle_policy(timeout_secs, auto_pause, auto_resume);
+    validate_delete_after(delete_after_secs, timeout_secs, auto_pause)?;
+    let auto_lifecycle = crate::e2b::E2bLifecycleConfig {
+        timeout_secs,
+        auto_pause,
+        auto_resume,
+        delete_after_secs,
+    }
+    .policy();
 
     Ok(CreateSandboxTranslation {
         native: CreateSandboxRequest {
@@ -160,6 +196,7 @@ pub(super) fn translate_create_request(
             // sandbox is command-ready so those follow-ups don't race the
             // sbx-mgr `Starting → Started` transition.
             wait_until_ready: true,
+            command_ready_wait: None,
             network_policy,
             // Placement is an internal/operator-only knob; ECW/E2B never pins.
             node_pool: None,
@@ -224,7 +261,7 @@ pub(super) fn ecw_template_selector_metric_labels(
 
 fn record_ecw_template_selector_request(template: &TemplateReference) {
     let (selector_kind, tag_shape, requested_tag) = ecw_template_selector_metric_labels(template);
-    pplx_space_metrics::sandbox::api::template_selector_requested(TemplateSelectorRequest {
+    crate::metrics::sandbox::api::template_selector_requested(TemplateSelectorRequest {
         identity: SandboxApiMetricIdentity::ecw("create"),
         template: template.name().as_str(),
         selector_kind,
@@ -769,7 +806,7 @@ pub(super) async fn build_listed_sandbox(
 }
 
 pub(super) fn build_detail_sandbox(
-    keyring: &pplx_space_common_svc::ecw_credential::EcwCredentialKeyring,
+    keyring: &pplx_space_ecw_credential::EcwCredentialKeyring,
     sandbox: &Sandbox,
     native: &SandboxResponse,
     domain: Option<String>,
@@ -782,10 +819,10 @@ pub(super) fn build_detail_sandbox(
 
     Ok(SandboxDetailE2b {
         ownership: match sandbox.owner_source {
-            pplx_space_common_core::types::SandboxOwnerSource::Local => {
+            pplx_space_accounts::SandboxOwnerSource::Local => {
                 crate::e2b::schema::SandboxOwnershipE2b::Local
             }
-            pplx_space_common_core::types::SandboxOwnerSource::FederatedIdentity => {
+            pplx_space_accounts::SandboxOwnerSource::FederatedIdentity => {
                 let invalid = || E2bApiError::internal("Invalid sandbox ownership");
                 crate::e2b::schema::SandboxOwnershipE2b::FederatedIdentity {
                     issuer: sandbox
@@ -889,7 +926,7 @@ pub(super) fn sandbox_end_at(sandbox: &Sandbox, native: &SandboxResponse) -> Off
         .auto_lifecycle
         .as_ref()
         .and_then(e2b_lifecycle_config_from_policy)
-        .or_else(|| e2b_lifecycle_config_from_policy(&sandbox.auto_lifecycle.0))
+        .or_else(|| e2b_lifecycle_config_from_policy(&sandbox.auto_lifecycle))
         .map(|config| config.timeout_secs)
         .unwrap_or(ECW_RESPONSE_DEFAULT_TIMEOUT_SECS);
 
@@ -898,7 +935,7 @@ pub(super) fn sandbox_end_at(sandbox: &Sandbox, native: &SandboxResponse) -> Off
 
 pub(super) fn sandbox_metadata(sandbox: &Sandbox, native: &SandboxResponse) -> StringMap {
     let source = if native.metadata.is_empty() {
-        &sandbox.metadata.0
+        &sandbox.metadata
     } else {
         &native.metadata
     };
@@ -917,7 +954,7 @@ pub(super) fn e2b_metadata_value(value: &SandboxMetadataValue) -> String {
     }
 }
 
-pub(crate) fn translate_sandbox_state(native: &SandboxResponse) -> Option<SandboxStateE2b> {
+pub(super) fn translate_sandbox_state(native: &SandboxResponse) -> Option<SandboxStateE2b> {
     ecw_sandbox_state(&native.state_input)
 }
 
@@ -936,26 +973,8 @@ pub(super) fn terminal_sandbox_error(native: &SandboxResponse) -> E2bApiError {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TerminalSandboxState {
-    Failed,
-    Stopped,
-}
-
 fn terminal_sandbox_state(native: &SandboxResponse) -> Option<TerminalSandboxState> {
-    ecw_terminal_state(&native.state_input)
-}
-
-/// The lifecycle both ECW renders read.
-fn ecw_lifecycle(state: &SandboxStateInput) -> String {
-    // The node's observed status wins over the stored lifecycle; a sandbox
-    // with neither reads as started.
-    state
-        .observed_status()
-        .or(state.stored_lifecycle())
-        .unwrap_or("started")
-        .trim()
-        .to_ascii_lowercase()
+    native.state_input.terminal_state()
 }
 
 /// The ECW state of a stored lifecycle read without its node's observation.
@@ -963,23 +982,15 @@ pub(super) fn translate_lifecycle_state(lifecycle: &str) -> Option<SandboxStateE
     ecw_sandbox_state(&SandboxStateInput::stored(lifecycle))
 }
 
-/// The ECW state: `None` hides a stopped or failed sandbox, and every
-/// lifecycle ECW does not name reads as running.
+/// The ECW state: `None` hides a stopped, failed or deleted sandbox, and
+/// every other lifecycle ECW does not name reads as running.
 fn ecw_sandbox_state(state: &SandboxStateInput) -> Option<SandboxStateE2b> {
-    match ecw_lifecycle(state).as_str() {
-        "paused" | "suspended" => Some(SandboxStateE2b::Paused),
-        "stopped" | "failed" | "quarantined" => None,
-        _ => Some(SandboxStateE2b::Running),
+    if state.terminal_state().is_some() {
+        return None;
     }
-}
-
-/// Whether ECW reports a terminal sandbox as failed, or as stopped and so
-/// not found.
-fn ecw_terminal_state(state: &SandboxStateInput) -> Option<TerminalSandboxState> {
-    match ecw_lifecycle(state).as_str() {
-        "failed" | "quarantined" => Some(TerminalSandboxState::Failed),
-        "stopped" => Some(TerminalSandboxState::Stopped),
-        _ => None,
+    match state.normalized_lifecycle().as_str() {
+        "paused" | "suspended" => Some(SandboxStateE2b::Paused),
+        _ => Some(SandboxStateE2b::Running),
     }
 }
 

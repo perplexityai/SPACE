@@ -1,6 +1,6 @@
 //! Startup and periodic repair of interrupted lifecycle operations.
 
-use pplx_space_common_core::types::LocalArtifactId;
+use pplx_space_snapshot_model::LocalArtifactId;
 
 use super::cache_cleanup::{ReconcileSource, cleanup_orphaned_dirs, ensure_sandbox_cache_root_in};
 use super::cleanup_support::{CleanupCompletion, CleanupLockTryResult, CleanupRecoveryTarget};
@@ -10,19 +10,20 @@ use super::suspend_snapshot_publication::recovered_sandbox_row_fields;
 use super::suspend_snapshot_publication::{
     self, SuspendSnapshotPublicationDecision, canonical_suspend_snapshot_dir,
 };
+use super::write_gate::DrainCompatible;
 use super::*;
 use crate::db::{edges, require_startup_state_write};
+use crate::metrics::sandbox::worker::{
+    QuarantineRecoveryAttemptOutcome, QuarantineRecoveryOutcome,
+};
 use futures_util::{StreamExt, stream};
 use orphan_dispatch::AdmittedRecoveryKind;
-use pplx_space_common_core::types::{
-    SandboxId, SandboxIdParseError, SandboxQuarantineNextAction, SandboxQuarantineSource,
-};
 use pplx_space_events::{
     SandboxEventDetails, SandboxEventSource, SandboxEventTrigger, SandboxEventType,
     emit_sandbox_event,
 };
-use pplx_space_metrics::sandbox::worker::{
-    QuarantineRecoveryAttemptOutcome, QuarantineRecoveryOutcome,
+use pplx_space_sandbox_model::{
+    SandboxId, SandboxIdParseError, SandboxQuarantineNextAction, SandboxQuarantineSource,
 };
 
 const SUSPEND_RECOVERY_KIND: &str = "suspend";
@@ -63,16 +64,14 @@ pub(super) const QUARANTINE_RECOVERY_ORPHAN_RESTORE_PERMITS: usize = 1;
 /// read from an incomplete scan is what lets a stalled node look healthy.
 fn publish_quarantine_recovery_backlog(scan: Option<&crate::db::QuarantineRecoveryScan>) {
     let Some(scan) = scan else {
-        pplx_space_metrics::sandbox::worker::quarantine_recovery_backlog_sample_valid(false);
+        crate::metrics::sandbox::worker::quarantine_recovery_backlog_sample_valid(false);
         return;
     };
-    pplx_space_metrics::sandbox::worker::quarantine_recovery_backlog(
+    crate::metrics::sandbox::worker::quarantine_recovery_backlog(
         scan.pending_count,
         scan.pending_oldest_age,
     );
-    pplx_space_metrics::sandbox::worker::quarantine_recovery_candidates_malformed(
-        scan.malformed_count,
-    );
+    crate::metrics::sandbox::worker::quarantine_recovery_candidates_malformed(scan.malformed_count);
 }
 
 /// A pass that never acquired the claim has no episode row to charge, so the
@@ -80,7 +79,7 @@ fn publish_quarantine_recovery_backlog(scan: Option<&crate::db::QuarantineRecove
 fn emit_quarantine_recovery_claim_not_acquired(
     reason: crate::db::QuarantineRecoveryNoProgressReason,
 ) {
-    pplx_space_metrics::sandbox::worker::quarantine_recovery_no_progress(
+    crate::metrics::sandbox::worker::quarantine_recovery_no_progress(
         reason,
         QuarantineRecoveryAttemptOutcome::ClaimNotAcquired,
     );
@@ -347,7 +346,7 @@ impl SandboxManagerService {
         };
         for row in started
             .into_iter()
-            .filter(|row| row.state == SandboxState::Started)
+            .filter(|row| row.state.is_unowned(SandboxState::Started))
         {
             if row.pool_template.is_some() && row.snapshots_enabled {
                 tracing::warn!(
@@ -415,7 +414,7 @@ impl SandboxManagerService {
         let failed = AtomicBool::new(false);
         stream::iter(
             rows.into_iter()
-                .filter(|row| row.state == SandboxState::Pausing),
+                .filter(|row| row.state.is_unowned(SandboxState::Pausing)),
         )
         .take_while(|_| std::future::ready(!failed.load(Ordering::Relaxed)))
         .map(|row| {
@@ -503,8 +502,8 @@ impl SandboxManagerService {
                     .reason("startup_recovery_runtime_state_observed")
                     .operation("recover_interrupted_pause_state")
                     .trigger(SandboxEventTrigger::System)
-                    .with_from_state(SandboxState::Pausing.as_str())
-                    .with_to_state(target.sandbox_state().as_str()),
+                    .with_from_status(SandboxState::Pausing)
+                    .with_to_status(target.sandbox_state()),
             );
         }
         Ok(crate::db::StartupRecoveryRecord {
@@ -603,7 +602,7 @@ impl SandboxManagerService {
     ) -> crate::retained_source::RetainedSourceVerdicts {
         let sandbox_dirs: Vec<_> = rows
             .iter()
-            .filter(|row| row.state == SandboxState::Suspending)
+            .filter(|row| row.state.is_unowned(SandboxState::Suspending))
             .map(|row| cache_dir.join(&row.id))
             .collect();
         if sandbox_dirs.is_empty() {
@@ -680,14 +679,14 @@ impl SandboxManagerService {
     ) -> Result<Vec<crate::db::StartupRecoveryRecord>, StartupRecoveryError> {
         let mut records = Vec::new();
         for row in rows {
-            match row.state {
-                SandboxState::Creating => {
+            match row.state.unowned() {
+                Some(SandboxState::Creating) => {
                     records.push(self.recover_interrupted_create(cache_dir, row)?);
                 }
-                SandboxState::Starting if !row.has_runtime_fields() => {
+                Some(SandboxState::Starting) if !row.has_runtime_fields() => {
                     records.push(self.recover_unlaunched_start(cache_dir, row)?);
                 }
-                SandboxState::Suspending => {
+                Some(SandboxState::Suspending) => {
                     let id = row.id.clone();
                     let previous_state = row.state;
                     match self.recover_interrupted_suspend_snapshot_publication(
@@ -703,7 +702,7 @@ impl SandboxManagerService {
                                 %error,
                                 "deferred interrupted suspend publication recovery"
                             );
-                            pplx_space_metrics::snapshot::create_recovery(
+                            crate::metrics::snapshot::create_recovery(
                                 SUSPEND_RECOVERY_KIND,
                                 SUSPEND_RECOVERY_DEFERRED,
                             );
@@ -733,12 +732,6 @@ impl SandboxManagerService {
         schedule: &mut crate::retained_source::InspectionSchedule,
         hold: impl Send + 'static,
     ) -> crate::retained_source::RetainedSourceVerdicts {
-        for row in rows.iter().filter(|row| unowned_publication(row)) {
-            if shutdown.is_cancelled() {
-                break;
-            }
-            self.spawn_encrypted_capture_seal(cache_dir, row);
-        }
         let verdicts = self
             .inspect_retained_sources_in(
                 rows.iter()
@@ -748,22 +741,41 @@ impl SandboxManagerService {
                 schedule,
             )
             .await;
-        let (service, cache_dir, shutdown) =
+        let (service, recovery_cache_dir, recovery_shutdown) =
             (self.clone(), cache_dir.to_path_buf(), shutdown.clone());
+        let recovery_rows = rows.clone();
         let recovered = tokio::task::spawn_blocking(move || {
             let _hold = hold;
-            if let Err(error) = service
-                .recover_deferred_suspend_publications_in(&cache_dir, rows, &shutdown, &verdicts)
-            {
+            if let Err(error) = service.recover_deferred_suspend_publications_in(
+                &recovery_cache_dir,
+                recovery_rows,
+                &recovery_shutdown,
+                &verdicts,
+            ) {
                 tracing::warn!(%error, "periodic suspend publication recovery failed; will retry");
             }
             verdicts
         })
         .await;
-        recovered.unwrap_or_else(|error| {
-            tracing::warn!(%error, "periodic suspend publication recovery task failed");
-            Default::default()
-        })
+        let verdicts = match recovered {
+            Ok(verdicts) => verdicts,
+            Err(error) => {
+                // Seal retries do not depend on classification, so a failed
+                // classification task still dispatches them.
+                tracing::warn!(%error, "periodic suspend publication recovery task failed");
+                Default::default()
+            }
+        };
+        // Classify completed captures before seal retries take their fences.
+        // Otherwise a no-op seal can exclude publication on every pass, even
+        // after the previous pass sealed the capture successfully.
+        for row in rows.iter().filter(|row| unowned_publication(row)) {
+            if shutdown.is_cancelled() {
+                break;
+            }
+            self.spawn_encrypted_capture_seal(cache_dir, row);
+        }
+        verdicts
     }
 
     /// Retry, in its own task, the seal of an encrypted capture that a suspend
@@ -780,19 +792,10 @@ impl SandboxManagerService {
         if !row.volume_encryption {
             return;
         }
-        match suspend_snapshot_publication::recorded_encrypted_capture_to_seal(
-            &cache_dir.join(&row.id),
-        ) {
-            Ok(Some(_)) => {}
-            Ok(None) => return,
-            Err(error) => {
-                tracing::warn!(sandbox_id = %row.id, %error, "cannot select an unsealed encrypted capture; will retry");
-                return;
-            }
-        }
-        let (Ok(wake), Ok(artifact)) = (
+        let (Ok(wake), Some(artifact)) = (
             self.auto_lifecycle.wake_lock(&row.id).try_lock_owned(),
-            self.auto_lifecycle.artifact_lock(&row.id).try_lock_owned(),
+            self.write_gate
+                .try_lock(&row.id, DrainCompatible::SuspendRecovery),
         ) else {
             return;
         };
@@ -856,8 +859,10 @@ impl SandboxManagerService {
             }
             let wake = self.auto_lifecycle.wake_lock(&row.id);
             let Ok(_wake) = wake.try_lock() else { continue };
-            let artifact = self.auto_lifecycle.artifact_lock(&row.id);
-            let Ok(_artifact) = artifact.try_lock() else {
+            let Some(_artifact) = self
+                .write_gate
+                .try_lock(&row.id, DrainCompatible::SuspendRecovery)
+            else {
                 continue;
             };
             let CleanupLockTryResult::Acquired(_cleanup) = self.try_cleanup_fence(&row.id) else {
@@ -917,7 +922,7 @@ impl SandboxManagerService {
             && teardown_generation.is_some()
             && status.artifact.is_some()
         {
-            pplx_space_metrics::snapshot::create_recovery(
+            crate::metrics::snapshot::create_recovery(
                 SUSPEND_RECOVERY_KIND,
                 SUSPEND_RECOVERY_DEFERRED,
             );
@@ -928,11 +933,21 @@ impl SandboxManagerService {
             });
         }
         let sandbox_dir = cache_dir.join(&row.id);
-        let runtime_live = (self.sandbox_runtime_live)(&row.id);
-        let decision = suspend_snapshot_publication::classify_suspend_snapshot_publication(
+        let runtime = if row.volume_encryption {
+            self.capture_runtime_observation(&row.id)
+        } else {
+            (self.sandbox_runtime_live)(&row.id).into()
+        };
+        let attempt = {
+            let db = self.startup_recovery_db()?;
+            crate::db::read::suspend_attempt(&db, &row.id)?
+        };
+        let decision = suspend_snapshot_publication::classify_suspend_attempt(
             &sandbox_dir,
             row.current_local_artifact_id,
-            runtime_live,
+            attempt,
+            row.volume_encryption,
+            runtime,
             verdicts,
         )?;
         self.apply_suspend_snapshot_publication_recovery_decision(
@@ -951,20 +966,32 @@ impl SandboxManagerService {
         sandbox_dir: std::path::PathBuf,
         decision: SuspendSnapshotPublicationDecision,
         origin: SuspendSnapshotPublicationRecoveryOrigin,
-        teardown_generation: Option<pplx_space_common_core::types::ExecutionGeneration>,
+        teardown_generation: Option<pplx_space_sandbox_model::ExecutionGeneration>,
         verdicts: &crate::retained_source::RetainedSourceVerdicts,
     ) -> Result<crate::db::StartupRecoveryRecord, StartupRecoveryError> {
+        let refused = matches!(decision, SuspendSnapshotPublicationDecision::CaptureRefused);
+        let blocked_reason = match &decision {
+            SuspendSnapshotPublicationDecision::BlockedAttempt(reason) => {
+                tracing::warn!(sandbox_id = %row.id, reason, "retaining unresolved encrypted capture");
+                crate::db::SUSPEND_CAPTURE_UNRESOLVED
+            }
+            _ => crate::db::SUSPEND_PUBLISH_FAILED_NO_ARTIFACT_RUNTIME_GONE,
+        };
         match decision {
             SuspendSnapshotPublicationDecision::CanonicalReady(artifact) => {
                 if let Some(execution_generation) = teardown_generation {
                     // A capture published before its record was written gets
                     // one now. Best effort: the capture is already published,
                     // and without the record a re-request falls back to the
-                    // upload job's and the running teardown's generation.
+                    // upload job's and the running teardown's generation. The
+                    // canonical capture can be an earlier execution's, left
+                    // there by a teardown that crashed before publishing its
+                    // own, so the record fences but orders nothing.
                     if let Err(error) = crate::capture_record::write(
                         &artifact.path,
                         artifact.local_artifact_id,
                         execution_generation,
+                        crate::capture_record::RecordWriter::Recovery,
                     ) {
                         tracing::warn!(
                             sandbox_id = %row.id,
@@ -995,7 +1022,7 @@ impl SandboxManagerService {
                 // live path does; a record that can't be written defers the
                 // publication like a failed publish.
                 let published =
-                    suspend_snapshot_publication::publish_recorded_suspend_snapshot_dir(
+                    suspend_snapshot_publication::publish_recovered_suspend_snapshot_dir(
                         &staged.staging_dir,
                         &snapshot_dir,
                         staged.local_artifact_id,
@@ -1025,7 +1052,7 @@ impl SandboxManagerService {
                         %error,
                         "deferred interrupted suspend publication recovery after publish retry failed"
                     );
-                    pplx_space_metrics::snapshot::create_recovery(
+                    crate::metrics::snapshot::create_recovery(
                         SUSPEND_RECOVERY_KIND,
                         SUSPEND_RECOVERY_PUBLISH_RETRY_FAILED,
                     );
@@ -1038,13 +1065,13 @@ impl SandboxManagerService {
                             .reason(origin.event_reason())
                             .error(error.to_string())
                             .logged_by_caller()
-                            .with_from_state(row.state.to_string())
+                            .with_from_status(row.state)
                             .local_artifact_id(staged.local_artifact_id.to_string())
                             .artifact_kind("full")
                             .artifact_origin("suspend")
                             .local_path(snapshot_dir.to_string_lossy()),
                     );
-                    pplx_space_metrics::snapshot::create_recovery(
+                    crate::metrics::snapshot::create_recovery(
                         SUSPEND_RECOVERY_KIND,
                         SUSPEND_RECOVERY_DEFERRED,
                     );
@@ -1071,14 +1098,35 @@ impl SandboxManagerService {
                     )
                 }
             }
-            SuspendSnapshotPublicationDecision::RuntimeLiveWithoutUsableArtifact => {
+            SuspendSnapshotPublicationDecision::RuntimeLiveWithoutUsableArtifact
+            | SuspendSnapshotPublicationDecision::CaptureRefused => {
                 let db = self.startup_recovery_db()?;
                 if crate::db::rollback_suspending_to_paused(&db, &row.id)? {
                     drop(db);
+                    if refused {
+                        let service = self.clone();
+                        let id = row.id.clone();
+                        self.task_tracker.spawn(async move {
+                            // Serialize with a new suspend: a delayed re-arm
+                            // must not follow its monitoring unsubscribe.
+                            let _wake = tokio::select! {
+                                biased;
+                                _ = service.shutdown_token.cancelled() => return,
+                                guard = service.auto_lifecycle.wake_lock(&id).lock_owned() => guard,
+                            };
+                            if service
+                                .lookup_sandbox(&id)
+                                .is_ok_and(|row| row.state.is_unowned(SandboxState::Paused))
+                                && (service.sandbox_runtime_live)(&id)
+                            {
+                                service.watchdog.rearm_sandbox_from_db(&id).await;
+                            }
+                        });
+                    }
                     // Staging is rediscovered independently of this transition
                     // by the inventory loop, including after restart or a failed
                     // deletion. A rollback is not evidence that a writer exited.
-                    pplx_space_metrics::snapshot::create_recovery(
+                    crate::metrics::snapshot::create_recovery(
                         SUSPEND_RECOVERY_KIND,
                         SUSPEND_RECOVERY_ROLLED_BACK_TO_PAUSED,
                     );
@@ -1089,8 +1137,8 @@ impl SandboxManagerService {
                         SandboxEventDetails::default()
                             .trigger(SandboxEventTrigger::System)
                             .reason(origin.runtime_live_event_reason())
-                            .with_from_state(row.state.to_string())
-                            .with_to_state(SandboxState::Paused.to_string()),
+                            .with_from_status(row.state)
+                            .with_to_status(SandboxState::Paused),
                     );
                     return Ok(crate::db::StartupRecoveryRecord {
                         id: row.id,
@@ -1098,7 +1146,7 @@ impl SandboxManagerService {
                         outcome: crate::db::StartupRecoveryOutcome::State(SandboxState::Paused),
                     });
                 }
-                pplx_space_metrics::snapshot::create_recovery(
+                crate::metrics::snapshot::create_recovery(
                     SUSPEND_RECOVERY_KIND,
                     SUSPEND_RECOVERY_DEFERRED,
                 );
@@ -1108,16 +1156,14 @@ impl SandboxManagerService {
                     outcome: crate::db::StartupRecoveryOutcome::Deferred,
                 })
             }
-            SuspendSnapshotPublicationDecision::RuntimeGoneWithoutUsableArtifact => {
+            SuspendSnapshotPublicationDecision::RuntimeGoneWithoutUsableArtifact
+            | SuspendSnapshotPublicationDecision::BlockedAttempt(_) => {
                 let db = self.startup_recovery_db()?;
-                let quarantined = crate::db::mark_suspending_quarantined(
-                    &db,
-                    &row.id,
-                    crate::db::SUSPEND_PUBLISH_FAILED_NO_ARTIFACT_RUNTIME_GONE,
-                )?;
+                let quarantined =
+                    crate::db::mark_suspending_quarantined(&db, &row.id, blocked_reason)?;
                 drop(db);
                 if !quarantined {
-                    pplx_space_metrics::snapshot::create_recovery(
+                    crate::metrics::snapshot::create_recovery(
                         SUSPEND_RECOVERY_KIND,
                         SUSPEND_RECOVERY_DEFERRED,
                     );
@@ -1127,7 +1173,7 @@ impl SandboxManagerService {
                         outcome: crate::db::StartupRecoveryOutcome::Deferred,
                     });
                 }
-                pplx_space_metrics::snapshot::create_recovery(
+                crate::metrics::snapshot::create_recovery(
                     SUSPEND_RECOVERY_KIND,
                     SUSPEND_RECOVERY_QUARANTINED_NO_ARTIFACT_RUNTIME_GONE,
                 );
@@ -1137,9 +1183,9 @@ impl SandboxManagerService {
                     SandboxEventSource::SbxManager,
                     SandboxEventDetails::default()
                         .trigger(SandboxEventTrigger::System)
-                        .reason(crate::db::SUSPEND_PUBLISH_FAILED_NO_ARTIFACT_RUNTIME_GONE)
-                        .with_from_state(row.state.to_string())
-                        .with_to_state(SandboxState::Quarantined.to_string()),
+                        .reason(blocked_reason)
+                        .with_from_status(row.state)
+                        .with_to_status(SandboxState::Quarantined),
                 );
                 Ok(crate::db::StartupRecoveryRecord {
                     id: row.id,
@@ -1153,7 +1199,7 @@ impl SandboxManagerService {
     fn stage_recovered_teardown_artifact(
         &self,
         row: crate::db::SandboxRow,
-        execution_generation: pplx_space_common_core::types::ExecutionGeneration,
+        execution_generation: pplx_space_sandbox_model::ExecutionGeneration,
         local_artifact_id: LocalArtifactId,
         snapshot_dir: std::path::PathBuf,
     ) -> Result<crate::db::StartupRecoveryRecord, StartupRecoveryError> {
@@ -1165,10 +1211,7 @@ impl SandboxManagerService {
             local_artifact_id,
             &snapshot_dir.to_string_lossy(),
         )?;
-        pplx_space_metrics::snapshot::create_recovery(
-            SUSPEND_RECOVERY_KIND,
-            SUSPEND_RECOVERY_DEFERRED,
-        );
+        crate::metrics::snapshot::create_recovery(SUSPEND_RECOVERY_KIND, SUSPEND_RECOVERY_DEFERRED);
         Ok(crate::db::StartupRecoveryRecord {
             id: row.id,
             previous_state: row.state,
@@ -1192,7 +1235,7 @@ impl SandboxManagerService {
             local_artifact_id,
             &local_path,
         )?;
-        pplx_space_metrics::snapshot::create_recovery(SUSPEND_RECOVERY_KIND, recovery_outcome);
+        crate::metrics::snapshot::create_recovery(SUSPEND_RECOVERY_KIND, recovery_outcome);
         emit_sandbox_event(
             &row.id,
             SandboxEventType::LocalArtifactPublished,
@@ -1200,8 +1243,12 @@ impl SandboxManagerService {
             SandboxEventDetails::default()
                 .trigger(SandboxEventTrigger::System)
                 .reason(origin.event_reason())
-                .with_from_state(row.state.to_string())
-                .with_to_state(SandboxState::CleanupRequired.to_string())
+                .with_from_status(row.state)
+                // The hand-off keeps the row `suspending`, owned by the cleanup.
+                .with_to_status(SandboxStatus::owned(
+                    crate::state::Teardown::Suspending,
+                    CleanupState::Required,
+                ))
                 .local_artifact_id(local_artifact_id.to_string())
                 .artifact_kind("full")
                 .artifact_origin("suspend")
@@ -1483,7 +1530,7 @@ impl SandboxManagerService {
         if let Some(summary) = scan.completed_sweep.as_ref() {
             publish_quarantine_recovery_backlog(Some(summary));
         }
-        pplx_space_metrics::sandbox::worker::quarantine_recovery_backlog_sample_valid(
+        crate::metrics::sandbox::worker::quarantine_recovery_backlog_sample_valid(
             scan_cursor.has_recent_completed_sweep(),
         );
 
@@ -1875,7 +1922,7 @@ impl SandboxManagerService {
                         reason_code = %claimed.candidate.reason_code,
                         "adopted quarantine into durable cleanup"
                     );
-                    pplx_space_metrics::sandbox::worker::quarantine_recovery_succeeded(
+                    crate::metrics::sandbox::worker::quarantine_recovery_succeeded(
                         QuarantineRecoveryOutcome::CleanupAdopted,
                     );
                     mark_sandbox_dirty(&self.db, &sandbox_id.to_string());
@@ -1928,7 +1975,7 @@ impl SandboxManagerService {
         // prior per-pass ceiling of the admission cap, and distort every rate built
         // on it. A gauge reports the depth without accumulating.
         let capacity_closed_now = self.quarantine_recovery_restore_sem.is_closed();
-        pplx_space_metrics::sandbox::worker::quarantine_recovery_orphan_capacity(
+        crate::metrics::sandbox::worker::quarantine_recovery_orphan_capacity(
             capacity_deferred,
             capacity_closed_now,
         );
@@ -2006,7 +2053,7 @@ impl SandboxManagerService {
                             .rows_affected("0"),
                     );
                 }
-                pplx_space_metrics::sandbox::worker::quarantine_recovery_no_progress(
+                crate::metrics::sandbox::worker::quarantine_recovery_no_progress(
                     reason,
                     match outcome {
                         crate::db::QuarantineRecoveryNoProgressOutcome::StaleClaim => {
@@ -2056,7 +2103,7 @@ impl SandboxManagerService {
                 // outage behind an absence — the pass looks idle rather than
                 // broken. The claim was held, so `claim_not_acquired` would say the
                 // opposite of what happened; the write is what failed.
-                pplx_space_metrics::sandbox::worker::quarantine_recovery_no_progress(
+                crate::metrics::sandbox::worker::quarantine_recovery_no_progress(
                     reason,
                     QuarantineRecoveryAttemptOutcome::RetryWriteFailed,
                 );
@@ -2215,7 +2262,7 @@ impl SandboxManagerService {
     ) -> Result<Vec<CleanupRecoveryTarget>, StartupRecoveryError> {
         let mut targets = Vec::new();
         for row in rows {
-            if row.state == SandboxState::Failed {
+            if row.state.is_unowned(SandboxState::Failed) {
                 continue;
             }
             let cleanup_episode = {
@@ -2239,7 +2286,7 @@ impl SandboxManagerService {
             };
             if let Some(episode) = cleanup_episode {
                 if episode.completion == CleanupCompletion::DeletePoolClone
-                    && row.state == SandboxState::Quarantined
+                    && row.state.is_unowned(SandboxState::Quarantined)
                 {
                     continue; // The operator hold retains disposal authority across restart.
                 }
@@ -2252,7 +2299,7 @@ impl SandboxManagerService {
                         );
                         continue;
                     }
-                    if row.state != episode.activation_state {
+                    if !row.state.is_unowned(episode.activation_state) {
                         let retired = {
                             let db = db
                                 .lock()
@@ -2295,8 +2342,8 @@ impl SandboxManagerService {
                     };
                     match requested {
                         Ok(crate::db::CleanupEpisodeRequestOutcome::Requested) => {
-                            pplx_space_metrics::sandbox::worker::activation_cleanup(
-                                pplx_space_metrics::sandbox::worker::ActivationCleanupOutcome::Requested,
+                            crate::metrics::sandbox::worker::activation_cleanup(
+                                crate::metrics::sandbox::worker::ActivationCleanupOutcome::Requested,
                             );
                         }
                         Ok(crate::db::CleanupEpisodeRequestOutcome::AlreadyRequested) => {}
@@ -2334,7 +2381,8 @@ impl SandboxManagerService {
                     // is taken. It's taken for every `suspending` row, since
                     // ownership is only known under the lock, and read only
                     // for one an active teardown owns.
-                    let live = row.state == SandboxState::Suspending && runtime_live(&row.id);
+                    let live =
+                        row.state.is_unowned(SandboxState::Suspending) && runtime_live(&row.id);
                     let intent = {
                         let db = db
                             .lock()
@@ -2362,17 +2410,17 @@ impl SandboxManagerService {
                         {
                             Some((keep_filesystem, completion))
                         }
-                        (None, None) if row.state == SandboxState::Stopping => {
+                        (None, None) if row.state.is_unowned(SandboxState::Stopping) => {
                             Some((true, CleanupCompletion::MarkStopped))
                         }
-                        (None, None) if row.state == SandboxState::Deleting => {
+                        (None, None) if row.state.is_unowned(SandboxState::Deleting) => {
                             Some((false, CleanupCompletion::DeleteRow))
                         }
-                        (None, None) if row.state == SandboxState::CleanupRequired => {
+                        (None, None) if row.state.cleanup() == Some(CleanupState::Required) => {
                             Some((true, CleanupCompletion::Quarantine))
                         }
                         (None, None)
-                            if matches!(row.state, SandboxState::CleanupFailed)
+                            if row.state.cleanup() == Some(CleanupState::Failed)
                                 && row.has_runtime_fields() =>
                         {
                             Some((true, CleanupCompletion::Quarantine))
@@ -2391,7 +2439,7 @@ impl SandboxManagerService {
             // the periodic reconciler, not only by the next startup.
             let must_persist_intent = !completion.owns_row_intent(&row)
                 || (authority == CleanupRecoveryAuthority::Startup
-                    && row.state == SandboxState::Suspending);
+                    && row.state.is_unowned(SandboxState::Suspending));
             if must_persist_intent {
                 let db = db
                     .lock()
@@ -2401,7 +2449,7 @@ impl SandboxManagerService {
                 // teardown backup's marker, which isn't why.
                 let startup_reason;
                 let reason = if authority == CleanupRecoveryAuthority::Startup
-                    && row.state == SandboxState::Suspending
+                    && row.state.is_unowned(SandboxState::Suspending)
                 {
                     startup_reason = crate::db::startup_transient_cleanup_reason(row.state);
                     startup_reason.as_str()
@@ -2547,7 +2595,7 @@ impl SandboxManagerService {
                 }
             }
             let (publications, residents) = candidates.into_iter()
-                .partition(|row| row.state == SandboxState::Suspending);
+                .partition(|row| row.state.is_unowned(SandboxState::Suspending));
             service.recover_periodic_resident_operations(residents, &shutdown_token).await;
             // Each batch is inspected and then validated as one unit, so
             // synchronous validation never waits on node-manager and every
@@ -2642,7 +2690,7 @@ impl SandboxManagerService {
 }
 
 fn unowned_publication(row: &crate::db::SandboxRow) -> bool {
-    row.state == SandboxState::Suspending && row.current_local_artifact_id.is_none()
+    row.state.is_unowned(SandboxState::Suspending) && row.current_local_artifact_id.is_none()
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

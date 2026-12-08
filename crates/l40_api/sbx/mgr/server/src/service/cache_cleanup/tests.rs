@@ -1,4 +1,4 @@
-use pplx_space_common_core::types::LocalArtifactId;
+use pplx_space_snapshot_model::LocalArtifactId;
 
 use super::*;
 
@@ -81,7 +81,10 @@ fn orphan_materialization_requires_observed_authority_without_overwriting_a_new_
         let row = crate::db::get_sandbox(&conn, &id.to_string()).unwrap();
         if row_appears {
             assert!(report.changed_ids().is_empty());
-            assert_eq!(row.unwrap().state, SandboxState::Created);
+            assert_eq!(
+                row.unwrap().state,
+                SandboxStatus::from(SandboxState::Created)
+            );
             assert_eq!(
                 crate::db::node_execution_fence(&conn, &id.to_string()).unwrap(),
                 appeared.get()
@@ -94,20 +97,17 @@ fn orphan_materialization_requires_observed_authority_without_overwriting_a_new_
             assert!(report.changed_ids().is_empty());
         } else {
             assert_eq!(report.changed_ids(), vec![id]);
-            assert_eq!(row.unwrap().state, SandboxState::Quarantined);
+            assert_eq!(
+                row.unwrap().state,
+                SandboxStatus::from(SandboxState::Quarantined)
+            );
             let fence = crate::db::node_execution_fence(&conn, &id.to_string())
                 .unwrap()
                 .unwrap();
             if let Some(observed) = observed {
                 assert_eq!(fence, observed);
             }
-            let retired: bool = conn
-                .query_row(
-                    "SELECT node_execution_retired FROM sandboxes WHERE id = ?1",
-                    [id.to_string()],
-                    |row| row.get(0),
-                )
-                .unwrap();
+            let retired = crate::db::test_fixtures::node_execution_retired(&conn, id).unwrap();
             assert_eq!(retired, observed.is_none());
         }
     }
@@ -115,10 +115,10 @@ fn orphan_materialization_requires_observed_authority_without_overwriting_a_new_
 
 #[tokio::test]
 async fn orphan_authority_reaches_cleanup_and_is_never_refreshed_on_rejection() {
-    use pplx_space_common_core::types::SandboxActivationAttemptId;
     use pplx_space_node_mgr_client::proto::{
         CleanupSandboxResponse, InspectSandboxRequest, InspectSandboxResponse,
     };
+    use pplx_space_sandbox_model::SandboxActivationAttemptId;
 
     let root = tempfile::tempdir().unwrap();
     let socket = root.path().join("node.sock");
@@ -195,9 +195,8 @@ async fn orphan_authority_reaches_cleanup_and_is_never_refreshed_on_rejection() 
     let channel = pplx_space_common_grpc::connect_uds_channel("orphan-authority", &socket)
         .await
         .unwrap();
-    let mut client = NodeManagerGrpcClient::new(
-        pplx_space_common_svc::bootstrap::wrap_grpc_client_channel(channel),
-    );
+    let mut client =
+        NodeManagerGrpcClient::new(pplx_space_common_grpc::trace_grpc_client_transport(channel));
     let reconcile = || {
         let (db, client, cache, run) = (db.clone(), client.clone(), cache.clone(), run.clone());
         tokio::task::spawn_blocking(move || {
@@ -284,11 +283,7 @@ fn inventory_preserves_malformed_rows_without_blocking_healthy_progress() {
     for id in [malformed, stale] {
         insert_test_sandbox(&conn, &id.to_string(), SandboxState::Stopped);
     }
-    conn.execute(
-        "UPDATE sandboxes SET process_env_json = 'invalid' WHERE id = ?1",
-        [malformed.to_string()],
-    )
-    .unwrap();
+    crate::db::test_fixtures::corrupt::process_env_not_json(&conn, &malformed.to_string());
     let report =
         reconcile_sandbox_inventory_in(&conn, cache.path(), run.path(), ReconcileSource::Test)
             .unwrap();
@@ -361,43 +356,15 @@ fn acquired_cleanup_guard(locks: &CleanupLockMap, sandbox_id: &str) -> OwnedClea
 async fn row_cleanup_retires_policy_only_after_identity_is_deleted() {
     use crate::service::cleanup::SynchronousCleanupRequest;
 
-    for (completion, replacement, activation_episode) in [
-        (CleanupCompletion::DeleteRow, false, false),
-        (CleanupCompletion::MarkStopped, false, false),
-        (CleanupCompletion::DeleteRow, true, false),
-        (CleanupCompletion::MarkStopped, true, true),
-    ] {
+    for completion in [CleanupCompletion::DeleteRow, CleanupCompletion::MarkStopped] {
         let conn = crate::db::test_conn();
         let id = SandboxId::new().to_string();
-        let state = if activation_episode {
-            SandboxState::Stopped
-        } else if completion.deletes_row() {
+        let state = if completion.deletes_row() {
             SandboxState::Deleting
         } else {
             SandboxState::Stopping
         };
         insert_test_sandbox(&conn, &id, state);
-        let cleanup_id = activation_episode.then(|| {
-            let episode = crate::db::begin_activation(
-                &conn,
-                &id,
-                state,
-                crate::db::ActivationKind::ColdStart,
-                None,
-                None,
-            )
-            .unwrap()
-            .unwrap();
-            crate::db::request_cleanup_episode(
-                &conn,
-                &id,
-                episode.id,
-                SandboxQuarantineReasonCode::ColdActivationInterrupted,
-                "activation interrupted",
-            )
-            .unwrap();
-            episode.id
-        });
         let service = SandboxManagerService::for_test(conn);
         let queue = &service.network_policy_reconcile_queue;
         queue.enqueue(id.clone());
@@ -417,25 +384,13 @@ async fn row_cleanup_retires_policy_only_after_identity_is_deleted() {
                     guest_flush: crate::db::cleanup_jobs::GuestFlush::Unrequested,
                 },
                 None,
-                cleanup_id,
+                None,
                 || async { Ok(()) },
-                |()| async {
-                    if replacement {
-                        // Model a newer identity visible when the old remote
-                        // cleanup returns; its maps and obligation must survive.
-                        service.db.lock().unwrap().execute(
-                            "UPDATE sandboxes SET state = 'started', space_api_route_execution_generation = 2 WHERE id = ?1",
-                            [&id],
-                        ).unwrap();
-                        service.watchdog.rearm_sandbox_from_db(&id).await;
-                        service.snapshot_scheduler.add_sandbox(id.clone(), "seed".into()).await;
-                    }
-                    Ok(())
-                },
+                |()| async { Ok(()) },
             )
             .await
             .unwrap();
-        let deleted = completion.deletes_row() && !replacement;
+        let deleted = completion.deletes_row();
         assert_eq!(queue.drain_pending().contains(&id), !deleted);
         queue.finish_attempt(old_attempt, Some("late failure"), Duration::ZERO);
         assert_eq!(
@@ -443,10 +398,6 @@ async fn row_cleanup_retires_policy_only_after_identity_is_deleted() {
             usize::from(!deleted)
         );
         assert_eq!(service.lookup_sandbox(&id).is_ok(), !deleted);
-        if replacement {
-            assert!(service.watchdog.get_health(&id).await.is_some());
-            assert!(service.snapshot_scheduler.is_active(&id).await);
-        }
     }
 }
 
@@ -575,7 +526,7 @@ fn inventory_does_not_delete_starting_activation_episode_before_runtime_appears(
     let row = crate::db::get_sandbox(&conn, &sandbox_id_string)
         .expect("read sandbox")
         .expect("inventory must preserve the activation-owned row");
-    assert_eq!(row.state, SandboxState::Starting);
+    assert_eq!(row.state, SandboxStatus::from(SandboxState::Starting));
     let current_episode = crate::db::cleanup_episode(&conn, &sandbox_id_string)
         .expect("read cleanup episode")
         .expect("inventory must preserve the activation episode");
@@ -691,7 +642,7 @@ fn nested_materialization_database_failure_is_classified_as_database_error() {
                 .expect("break nested artifact registration");
         },
     };
-    let capture = pplx_space_metrics::test_capture::capture_counters_guard();
+    let capture = pplx_space_metrics_emit::test_capture::capture_counters_guard();
 
     reconcile_sandbox_inventory_ids(
         &db,
@@ -766,47 +717,6 @@ fn inventory_live_cleanup_lock_defers_one_sandbox_without_blocking_another() {
 }
 
 #[test]
-fn inventory_preserves_a_row_with_malformed_cleanup_intent() {
-    let conn = crate::db::test_conn();
-    let cache_dir = tempfile::tempdir().expect("create cache directory");
-    let run_dir = tempfile::tempdir().expect("create run directory");
-    let sandbox_id = SandboxId::new();
-    let sandbox_id_string = sandbox_id.to_string();
-    insert_test_sandbox(&conn, &sandbox_id_string, SandboxState::Stopped);
-    conn.execute(
-        "UPDATE sandboxes SET cleanup_completion = 'mark_stopped' WHERE id = ?1",
-        [&sandbox_id_string],
-    )
-    .expect("write partial cleanup intent");
-    let capture = pplx_space_metrics::test_capture::capture_counters_guard();
-
-    let report = reconcile_sandbox_inventory_in(
-        &conn,
-        cache_dir.path(),
-        run_dir.path(),
-        ReconcileSource::Test,
-    )
-    .expect("inventory reconcile");
-    let counters = capture.finish();
-
-    assert!(report.changed_ids().is_empty());
-    assert!(
-        crate::db::get_sandbox(&conn, &sandbox_id_string)
-            .expect("read sandbox")
-            .is_some(),
-        "inventory must not guess the missing half of cleanup intent"
-    );
-    assert!(counters.iter().any(|counter| {
-        counter.name == "sandbox.worker.inventory_reconcile"
-            && counter.tags.iter().any(|tag| tag == "outcome:deferred")
-            && counter
-                .tags
-                .iter()
-                .any(|tag| tag == "reason:malformed_cleanup_intent")
-    }));
-}
-
-#[test]
 fn inventory_preserves_unfinished_teardown_without_a_live_lock() {
     let conn = crate::db::test_conn();
     let cache_dir = tempfile::tempdir().expect("create cache directory");
@@ -842,14 +752,14 @@ fn inventory_preserves_unfinished_teardown_without_a_live_lock() {
             .expect("read sandbox")
             .expect("deleting row is durable lifecycle ownership")
             .state,
-        SandboxState::Deleting
+        SandboxStatus::from(SandboxState::Deleting)
     );
     assert_eq!(
         crate::db::get_sandbox(&conn, &stopping_id_string)
             .expect("read sandbox")
             .expect("stopping row is durable lifecycle ownership")
             .state,
-        SandboxState::Stopping
+        SandboxStatus::from(SandboxState::Stopping)
     );
     assert!(
         crate::db::get_sandbox(&conn, &persisted_intent_id_string)
@@ -890,7 +800,7 @@ fn rowless_restore_scope_defers_materialization_until_retired() {
     let run_dir = tempfile::tempdir().expect("create run directory");
     let sandbox_id = SandboxId::new();
     let sandbox_id_string = sandbox_id.to_string();
-    let transfer_scope_id = pplx_space_common_core::types::TransferScopeId::new();
+    let transfer_scope_id = pplx_space_snapshot_model::TransferScopeId::new();
     let sandbox_root = cache_dir.path().join(&sandbox_id_string);
     std::fs::create_dir_all(sandbox_root.join("instance")).expect("create sandbox cache");
     std::fs::write(sandbox_root.join("instance/rootfs.ext4"), b"rootfs")
@@ -942,7 +852,7 @@ fn rowless_restore_scope_defers_materialization_until_retired() {
             .expect("read materialized sandbox")
             .expect("orphan must be classified after ownership retires")
             .state,
-        SandboxState::Quarantined
+        SandboxStatus::from(SandboxState::Quarantined)
     );
 }
 
@@ -959,7 +869,7 @@ fn inventory_keeps_a_quarantined_row_without_local_evidence() {
     let row = crate::db::get_sandbox(&conn, &sandbox_id_string)
         .expect("read sandbox")
         .expect("quarantined row");
-    assert_eq!(row.state, SandboxState::Quarantined);
+    assert_eq!(row.state, SandboxStatus::from(SandboxState::Quarantined));
     assert!(row.current_local_artifact_id.is_some());
     assert_eq!(
         crate::db::current_quarantine_reason_wire_value(&conn, &sandbox_id_string)
@@ -1026,4 +936,101 @@ fn inventory_keeps_a_quarantined_row_without_local_evidence() {
     );
     assert_eq!(reconcile(&conn).changed_ids(), vec![stale]);
     assert_eq!(*fenced.lock().unwrap(), vec![stale.to_string()]);
+}
+
+/// A runtime that has exited but isn't reaped yet still has its `/proc/{pid}`
+/// entry, so its `fc.pid` link still resolves. It must read as exited: a
+/// failed capture asks exactly then, and a live verdict rolls an only copy back
+/// to an erasable `paused`.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_exited_unreaped_runtime_reads_as_gone() {
+    let run_dir = tempfile::tempdir().unwrap();
+    let sandbox_id = "01a0b0c9-b8a3-7473-9c12-3821a701bc28";
+    std::fs::create_dir_all(run_dir.path().join(sandbox_id)).unwrap();
+    assert!(
+        !runtime_alive_in(run_dir.path(), sandbox_id).unwrap(),
+        "no link"
+    );
+
+    let mut child = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    std::os::unix::fs::symlink(
+        format!("/proc/{}", child.id()),
+        run_dir.path().join(sandbox_id).join("fc.pid"),
+    )
+    .unwrap();
+    assert!(
+        runtime_alive_in(run_dir.path(), sandbox_id).unwrap(),
+        "running"
+    );
+    assert!(is_sandbox_running_in(run_dir.path(), sandbox_id));
+
+    child.kill().unwrap();
+    // Not waited on: the child stays a zombie, its /proc entry still there.
+    let stat = format!("/proc/{}/stat", child.id());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !std::fs::read_to_string(&stat).unwrap().contains(") Z ") {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the child never became a zombie"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(
+        std::path::Path::new(&stat).exists(),
+        "the zombie keeps its /proc entry"
+    );
+    assert!(
+        !runtime_alive_in(run_dir.path(), sandbox_id).unwrap(),
+        "zombie"
+    );
+    assert!(!is_sandbox_running_in(run_dir.path(), sandbox_id));
+
+    child.wait().unwrap();
+    assert!(
+        !runtime_alive_in(run_dir.path(), sandbox_id).unwrap(),
+        "reaped"
+    );
+}
+
+#[tokio::test]
+async fn an_older_releases_snapshot_import_staging_is_reaped_unless_locked_or_unrelated() {
+    use crate::service::tests::service_tests::service_for_teardown_test;
+    let service = service_for_teardown_test(crate::db::test_conn());
+    let temp = tempfile::tempdir().unwrap();
+    let sandbox = uuid::Uuid::now_v7().to_string();
+    let path = temp.path().join(format!(
+        ".snapshot-import-{sandbox}_{}",
+        uuid::Uuid::now_v7()
+    ));
+    std::fs::create_dir(&path).unwrap();
+    std::fs::write(path.join("partial"), b"not published").unwrap();
+    let guard = service
+        .write_gate
+        .lock_for_read(&sandbox, crate::service::write_gate::Reader::Test)
+        .await;
+    assert!(
+        !service
+            .reclaim_abandoned_transfer_staging_entry(&path)
+            .unwrap()
+    );
+    assert!(path.join("partial").exists());
+    drop(guard);
+    assert!(
+        service
+            .reclaim_abandoned_transfer_staging_entry(&path)
+            .unwrap()
+    );
+    assert!(!path.exists());
+    let unrelated = temp.path().join(".snapshot-import-not-owned");
+    std::fs::create_dir(&unrelated).unwrap();
+    assert!(
+        !service
+            .reclaim_abandoned_transfer_staging_entry(&unrelated)
+            .unwrap()
+    );
+    assert!(unrelated.exists());
 }

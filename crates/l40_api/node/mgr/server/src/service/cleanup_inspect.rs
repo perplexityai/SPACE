@@ -2,11 +2,14 @@ use super::cleanup_helpers::*;
 use super::disk::*;
 use super::validation::*;
 use super::*;
-use pplx_space_common_core::host::linux::paths;
-use pplx_space_common_core::types::SandboxId;
 use pplx_space_events::{
     SandboxEvent, SandboxEventBoolField, SandboxEventDetails, SandboxEventSource, SandboxEventType,
 };
+use pplx_space_host_layout::paths;
+use pplx_space_node_runtime_core::cgroup_paths::{
+    CGROUP_BASE as SANDBOX_CGROUP_ROOT, jailer_cgroup_path_in,
+};
+use pplx_space_sandbox_model::SandboxId;
 use tracing::Instrument as _;
 
 type CleanupOperationResult = Result<CleanupSandboxResponse, Status>;
@@ -86,8 +89,8 @@ fn record_cleanup_registry_snapshot(
                 .as_secs_f64()
         })
         .fold(0.0, f64::max);
-    pplx_space_metrics::node_manager::cleanup_operation_in_flight(operations.len());
-    pplx_space_metrics::node_manager::cleanup_operation_oldest_claim_age_seconds(oldest_age);
+    crate::metrics::node_manager::cleanup_operation_in_flight(operations.len());
+    crate::metrics::node_manager::cleanup_operation_oldest_claim_age_seconds(oldest_age);
 }
 
 impl Drop for CleanupOperationClaim {
@@ -151,37 +154,38 @@ impl CleanupOperationRegistry {
                 if !*admission_open {
                     return Err(Status::unavailable("node manager is shutting down"));
                 }
-                (result, same_request, operation_owner) = match self.operations.entry(sandbox_id) {
-                    dashmap::mapref::entry::Entry::Occupied(entry) => {
-                        let in_flight = entry.get();
-                        (
-                            in_flight.result.clone(),
-                            in_flight.request == request,
-                            false,
-                        )
-                    }
-                    dashmap::mapref::entry::Entry::Vacant(entry) => {
-                        let (result_tx, result_rx) = tokio::sync::watch::channel(None);
-                        let started_at = Instant::now();
-                        entry.insert(InFlightCleanupOperation {
-                            request: request.clone(),
-                            result: result_rx.clone(),
-                            started_at,
-                        });
-                        record_cleanup_registry_snapshot(&self.operations);
-                        let claim = CleanupOperationClaim {
-                            operations: std::sync::Arc::clone(&self.operations),
-                            sandbox_id,
-                            armed: true,
-                        };
-                        let operation = operation
-                            .take()
-                            .expect("cleanup operation closure is consumed only by its own claim");
-                        let operations = std::sync::Arc::clone(&self.operations);
-                        // The owner's request span follows the operation, so
-                        // its cleanup events and calls stay in that request's
-                        // trace, as `run_owned_operation`'s work does.
-                        self.task_tracker.spawn(async move {
+                (result, same_request, operation_owner) =
+                    match self.operations.entry(sandbox_id) {
+                        dashmap::mapref::entry::Entry::Occupied(entry) => {
+                            let in_flight = entry.get();
+                            (
+                                in_flight.result.clone(),
+                                in_flight.request == request,
+                                false,
+                            )
+                        }
+                        dashmap::mapref::entry::Entry::Vacant(entry) => {
+                            let (result_tx, result_rx) = tokio::sync::watch::channel(None);
+                            let started_at = Instant::now();
+                            entry.insert(InFlightCleanupOperation {
+                                request: request.clone(),
+                                result: result_rx.clone(),
+                                started_at,
+                            });
+                            record_cleanup_registry_snapshot(&self.operations);
+                            let claim = CleanupOperationClaim {
+                                operations: std::sync::Arc::clone(&self.operations),
+                                sandbox_id,
+                                armed: true,
+                            };
+                            let operation = operation.take().expect(
+                                "cleanup operation closure is consumed only by its own claim",
+                            );
+                            let operations = std::sync::Arc::clone(&self.operations);
+                            // The owner's request span follows the operation, so
+                            // its cleanup events and calls stay in that request's
+                            // trace, as `run_owned_operation`'s work does.
+                            self.task_tracker.spawn(async move {
                             let operation = operation();
                             tokio::pin!(operation);
                             let mut warning = tokio::time::interval_at(
@@ -203,20 +207,20 @@ impl CleanupOperationRegistry {
                                 }
                             };
                             let outcome = if result.is_ok() {
-                                pplx_space_metrics::node_manager::CleanupOperationOutcome::Succeeded
+                                crate::metrics::node_manager::CleanupOperationOutcome::Succeeded
                             } else {
-                                pplx_space_metrics::node_manager::CleanupOperationOutcome::Failed
+                                crate::metrics::node_manager::CleanupOperationOutcome::Failed
                             };
-                            pplx_space_metrics::node_manager::cleanup_operation_finished(
+                            crate::metrics::node_manager::cleanup_operation_finished(
                                 outcome, started_at,
                             );
                             claim.complete(|| {
                                 result_tx.send_replace(Some(result));
                             });
                         }.in_current_span());
-                        (result_rx, true, true)
-                    }
-                };
+                            (result_rx, true, true)
+                        }
+                    };
             }
 
             let wait_started = Instant::now();
@@ -241,7 +245,7 @@ impl CleanupOperationRegistry {
                         tokio::time::timeout(self.waiter_timeout, wait_for_result)
                             .await
                             .map_err(|_| {
-                                pplx_space_metrics::node_manager::cleanup_operation_waiter_timed_out(wait_started);
+                                crate::metrics::node_manager::cleanup_operation_waiter_timed_out(wait_started);
                                 record_cleanup_registry_snapshot(&self.operations);
                                 Status::resource_exhausted(
                                     "sandbox cleanup is still in progress; retry later",
@@ -268,6 +272,13 @@ impl NodeManagerService {
         self.pool.shutdown_token.cancel();
         self.lifecycle_limiter.close();
         self.cleanup_operations.stop_admitting();
+    }
+
+    /// Ask admitted artifact mutations to stop before their next phase. The
+    /// drain calls this once its budget runs out, so the process still exits
+    /// within its grace period.
+    pub fn cancel_admitted_artifact_work(&self) {
+        self.artifact_work_cancel.cancel();
     }
 
     pub(super) async fn cleanup_sandbox(
@@ -448,7 +459,7 @@ impl NodeManagerService {
                 .await
                 .inspect_err(|error| {
                     tracing::warn!(sandbox_id, %error, "runtime stop unconfirmed; preserving cleanup ownership and artifacts");
-                    pplx_space_metrics::sandbox::worker::runtime_stop_failed();
+                    crate::metrics::sandbox_worker::runtime_stop_failed();
                 })?,
         );
         tracing::debug!(
@@ -733,9 +744,20 @@ impl NodeManagerService {
                 })
                 .await;
         }
+        if request.get_ref().cgroup_only {
+            let sandbox_id = request.into_inner().sandbox_id;
+            return self
+                .off_runtime("inspect sandbox cgroup", move || {
+                    Ok(Response::new(inspect_sandbox_cgroup(
+                        std::path::Path::new(SANDBOX_CGROUP_ROOT),
+                        sandbox_id,
+                    )))
+                })
+                .await;
+        }
         let service = self.clone();
-        // Sandbox-manager's Stats RPC depends on this inspection for cgroup
-        // counters. Optional inventory work must not exhaust its admission.
+        // A sandbox-manager without `cgroup_only` still sends Stats here, so
+        // this path takes no diagnostic admission.
         self.off_runtime("inspect sandbox", move || {
             service.inspect_sandbox_blocking(request)
         })
@@ -787,30 +809,22 @@ impl NodeManagerService {
         let vpeer = format!("vpeer-{uuid8}");
         let ns_up = net::ns_exists(&ns);
 
-        // Cgroup (check both sbx- prefix and direct jailer name)
-        let cgroup_path = format!("/sys/fs/cgroup/space/sbx-{sandbox_id}");
-        let jailer_cgroup = format!("/sys/fs/cgroup/space/{sandbox_id}");
-        let cgroup_exists = std::path::Path::new(&cgroup_path).exists()
-            || std::path::Path::new(&jailer_cgroup).exists();
-        let cg_base = if std::path::Path::new(&cgroup_path).exists() {
-            &cgroup_path
-        } else {
-            &jailer_cgroup
-        };
-
-        let read_cgroup = |file: &str| -> String {
-            std::fs::read_to_string(format!("{cg_base}/{file}"))
-                .unwrap_or_default()
-                .trim()
-                .to_string()
-        };
+        let SandboxCgroup {
+            exists: cgroup_exists,
+            cpu_max: cgroup_cpu_max,
+            memory_max: cgroup_memory_max,
+            memory_current: cgroup_memory_current,
+            pids_max: cgroup_pids_max,
+            pids_current: cgroup_pids_current,
+            cpu_stat: cgroup_cpu_stat,
+        } = SandboxCgroup::read(std::path::Path::new(SANDBOX_CGROUP_ROOT), sandbox_id);
 
         let run_dir = format!("{RUN_DIR}/{sandbox_id}");
         // Inspection reports filesystem presence, not execution authority.
         // Probe both owned adapter roots even when metadata is damaged.
         let jail_roots = [
-            pplx_space_common_core::types::RuntimeKind::Firecracker,
-            pplx_space_common_core::types::RuntimeKind::CloudHypervisor,
+            pplx_space_execution_spec::RuntimeKind::Firecracker,
+            pplx_space_execution_spec::RuntimeKind::CloudHypervisor,
         ]
         .into_iter()
         .map(|runtime| pplx_space_node_runtime_core::control::isolation_root(runtime, sandbox_id))
@@ -862,37 +876,6 @@ impl NodeManagerService {
             ns_rp_filter_off: ns_up
                 && net::ns_sysctl_check(&ns, "net.ipv4.conf.tap0.rp_filter", "0")
                 && net::ns_sysctl_check(&ns, "net.ipv4.conf.all.rp_filter", "0"),
-            cgroup_exists,
-            cgroup_cpu_max: if cgroup_exists {
-                read_cgroup("cpu.max")
-            } else {
-                String::new()
-            },
-            cgroup_memory_max: if cgroup_exists {
-                read_cgroup("memory.max")
-            } else {
-                String::new()
-            },
-            cgroup_memory_current: if cgroup_exists {
-                read_cgroup("memory.current")
-            } else {
-                String::new()
-            },
-            cgroup_pids_max: if cgroup_exists {
-                read_cgroup("pids.max")
-            } else {
-                String::new()
-            },
-            cgroup_pids_current: if cgroup_exists {
-                read_cgroup("pids.current")
-            } else {
-                String::new()
-            },
-            cgroup_cpu_stat: if cgroup_exists {
-                read_cgroup("cpu.stat")
-            } else {
-                String::new()
-            },
             cache_dir_exists: std::path::Path::new(&format!("{CACHE_DIR}/{sandbox_id}")).exists(),
             run_dir_exists: std::path::Path::new(&run_dir).exists(),
             isolation_root_exists: jail_roots.iter().any(|root| root.exists()),
@@ -928,6 +911,13 @@ impl NodeManagerService {
             nft_ns_forward_drop_exists: ns_up && crate::firewall::ns_has_forward_drop(&ns),
             slot_allocated,
             template,
+            cgroup_exists,
+            cgroup_cpu_max,
+            cgroup_memory_max,
+            cgroup_memory_current,
+            cgroup_pids_max,
+            cgroup_pids_current,
+            cgroup_cpu_stat,
         }))
     }
 
@@ -956,6 +946,26 @@ impl NodeManagerService {
     }
 }
 
+/// The cgroup under `parent` whose figures `InspectSandbox` reports: the
+/// jailer cgroup `{id}`, which holds the VM and carries its limits and usage,
+/// or the sidecar cgroup `sbx-{id}` when the jailer cgroup is absent.
+fn sandbox_cgroup_dir(parent: &std::path::Path, sandbox_id: &str) -> Option<std::path::PathBuf> {
+    [
+        jailer_cgroup_path_in(parent, sandbox_id),
+        parent.join(format!("sbx-{sandbox_id}")),
+    ]
+    .into_iter()
+    .find(|dir| dir.exists())
+}
+
+/// One cgroup interface file, trimmed; an absent file reads as empty.
+fn read_cgroup_file(dir: &std::path::Path, file: &str) -> String {
+    std::fs::read_to_string(dir.join(file))
+        .unwrap_or_default()
+        .trim()
+        .to_string()
+}
+
 fn parse_cleanup_request(
     mut request: CleanupSandboxRequest,
 ) -> Result<(SandboxId, CleanupSandboxRequest), Status> {
@@ -965,6 +975,54 @@ fn parse_cleanup_request(
     })?;
     request.sandbox_id = sandbox_id.to_string();
     Ok((sandbox_id, request))
+}
+
+/// The sandbox cgroup files Stats reports. Reads the jailer (VM) cgroup
+/// `{id}` when it exists, else the sidecar cgroup `sbx-{id}`. Absent files
+/// read as empty.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct SandboxCgroup {
+    exists: bool,
+    cpu_max: String,
+    memory_max: String,
+    memory_current: String,
+    pids_max: String,
+    pids_current: String,
+    cpu_stat: String,
+}
+
+impl SandboxCgroup {
+    fn read(root: &std::path::Path, sandbox_id: &str) -> Self {
+        let Some(base) = sandbox_cgroup_dir(root, sandbox_id) else {
+            return Self::default();
+        };
+        let read = |file: &str| read_cgroup_file(&base, file);
+        Self {
+            exists: true,
+            cpu_max: read("cpu.max"),
+            memory_max: read("memory.max"),
+            memory_current: read("memory.current"),
+            pids_max: read("pids.max"),
+            pids_current: read("pids.current"),
+            cpu_stat: read("cpu.stat"),
+        }
+    }
+}
+
+/// Answers a `cgroup_only` inspect from the sandbox cgroup under `root`.
+fn inspect_sandbox_cgroup(root: &std::path::Path, sandbox_id: String) -> InspectSandboxResponse {
+    let cgroup = SandboxCgroup::read(root, &sandbox_id);
+    InspectSandboxResponse {
+        sandbox_id,
+        cgroup_exists: cgroup.exists,
+        cgroup_cpu_max: cgroup.cpu_max,
+        cgroup_memory_max: cgroup.memory_max,
+        cgroup_memory_current: cgroup.memory_current,
+        cgroup_pids_max: cgroup.pids_max,
+        cgroup_pids_current: cgroup.pids_current,
+        cgroup_cpu_stat: cgroup.cpu_stat,
+        ..Default::default()
+    }
 }
 
 #[cfg(test)]

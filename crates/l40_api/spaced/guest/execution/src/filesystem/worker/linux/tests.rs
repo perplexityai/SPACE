@@ -524,6 +524,7 @@ async fn cancelled_worker_supervisor_reaps_its_child() {
         .expect("child process");
     let pid = Pid::from_raw(child.id().expect("child pid") as i32);
     let stop_token = CancellationToken::new();
+    let exited = CancellationToken::new();
     let supervisor = supervise_worker(
         child,
         stop_token.clone(),
@@ -531,6 +532,7 @@ async fn cancelled_worker_supervisor_reaps_its_child() {
         Arc::new(tokio::sync::Semaphore::new(1))
             .try_acquire_owned()
             .expect("process slot"),
+        exited.clone(),
     );
 
     stop_token.cancel();
@@ -543,6 +545,7 @@ async fn cancelled_worker_supervisor_reaps_its_child() {
         Err(Errno::ECHILD),
         "child is reaped after worker cancellation"
     );
+    assert!(exited.is_cancelled(), "reaping signals the exit");
 }
 
 // An idle worker past its TTL is stopped by the reaper even if no further

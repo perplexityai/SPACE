@@ -1,51 +1,7 @@
 use super::*;
-use pplx_space_common_core::types::{PodUid, SandboxActivationAttemptId, TemplateId};
-
-mod activation_timeout_tests {
-    use super::*;
-    use crate::models::SandboxActivationRequest;
-
-    #[test]
-    fn caller_ready_timeout_is_clamped_to_alb_budget() {
-        // A caller-supplied wait above the budget must be capped, or the
-        // restore/wake/start handler could run past the gateway ceiling.
-        let request = SandboxActivationRequest {
-            blocking: Some(true),
-            ready_timeout_secs: Some(600),
-        };
-        let options = resolve_activation_options(Some(&request), true).unwrap();
-        assert_eq!(options.ready_timeout, DEFAULT_BLOCKING_WAIT_TIMEOUT);
-    }
-
-    #[test]
-    fn caller_ready_timeout_below_budget_is_preserved() {
-        let request = SandboxActivationRequest {
-            blocking: Some(true),
-            ready_timeout_secs: Some(30),
-        };
-        let options = resolve_activation_options(Some(&request), true).unwrap();
-        assert_eq!(options.ready_timeout, Duration::from_secs(30));
-    }
-
-    #[test]
-    fn missing_ready_timeout_defaults_to_alb_budget() {
-        let options = resolve_activation_options(None, true).unwrap();
-        assert_eq!(
-            DEFAULT_BLOCKING_WAIT_TIMEOUT,
-            crate::controllers::substrate::NODE_RPC_BLOCKING_BUDGET
-        );
-        assert_eq!(options.ready_timeout, DEFAULT_BLOCKING_WAIT_TIMEOUT);
-    }
-
-    #[test]
-    fn zero_ready_timeout_is_rejected() {
-        let request = SandboxActivationRequest {
-            blocking: Some(true),
-            ready_timeout_secs: Some(0),
-        };
-        resolve_activation_options(Some(&request), true).unwrap_err();
-    }
-}
+use pplx_space_k8s_ids::PodUid;
+use pplx_space_sandbox_model::SandboxActivationAttemptId;
+use pplx_space_template_model::TemplateId;
 
 mod touch_auto_lifecycle_tests {
     use super::*;
@@ -200,15 +156,18 @@ mod touch_auto_lifecycle_tests {
 
 mod policy_tests {
 
-    use pplx_space_common_core::types::SandboxId;
+    use pplx_space_sandbox_model::SandboxId;
     use std::collections::BTreeMap;
 
-    use pplx_space_common_core::types::{
+    use pplx_space_auto_lifecycle::{
         AutoLifecycleConditionKind, AutoLifecycleConditionSet, AutoLifecycleConditionSetId,
         AutoLifecycleWakePolicy, AutoLifecycleWakeSource,
     };
 
     use super::*;
+    use crate::controllers::sandbox::ports::{
+        SANDBOX_PORT_APPLY_APPLIED, SANDBOX_PORT_DESIRED_OPEN, sandbox_port_exposure_ready_on_node,
+    };
 
     #[test]
     fn create_auto_lifecycle_policy_rejects_invalid_policy() {
@@ -347,56 +306,33 @@ mod policy_tests {
     #[test]
     fn sandbox_port_exposure_admission_enforces_guest_listener_budget() {
         super::ports::enforce_sandbox_port_exposure_capacity(
-            pplx_space_common_core::types::MAX_SANDBOX_PORT_EXPOSURES as i64 - 1,
+            pplx_space_sandbox_model::MAX_SANDBOX_PORT_EXPOSURES as i64 - 1,
             false,
         )
         .unwrap();
         let error = super::ports::enforce_sandbox_port_exposure_capacity(
-            pplx_space_common_core::types::MAX_SANDBOX_PORT_EXPOSURES as i64,
+            pplx_space_sandbox_model::MAX_SANDBOX_PORT_EXPOSURES as i64,
             false,
         )
         .unwrap_err();
         assert_eq!(error.status(), axum::http::StatusCode::CONFLICT);
         super::ports::enforce_sandbox_port_exposure_capacity(
-            pplx_space_common_core::types::MAX_SANDBOX_PORT_EXPOSURES as i64,
+            pplx_space_sandbox_model::MAX_SANDBOX_PORT_EXPOSURES as i64,
             true,
         )
         .expect("existing desired-open exposure remains idempotent above the new admission limit");
-    }
-
-    #[test]
-    fn validate_create_template_reference_accepts_tags_and_full_digest() {
-        let template = TemplateReference::latest(TemplateName::parse("seed").unwrap());
-        validate_create_template_reference(&template).unwrap();
-        assert!(template.uses_default_selector());
-        assert_eq!(template.artifact_digest(), None);
-
-        let template = "seed:prod".parse::<TemplateReference>().unwrap();
-        validate_create_template_reference(&template).unwrap();
-        assert!(!template.uses_default_selector());
-
-        let hash = "sha256:1111111111111111111111111111111111111111111111111111111111111111";
-        let template = format!("seed@{hash}").parse::<TemplateReference>().unwrap();
-        validate_create_template_reference(&template).unwrap();
-        assert_eq!(
-            template.artifact_digest().map(|digest| digest.to_string()),
-            Some(hash.to_string())
-        );
-    }
-
-    #[test]
-    fn validate_create_template_reference_rejects_digest_prefixes() {
-        let template = "seed@sha256:111111111111"
-            .parse::<TemplateReference>()
-            .unwrap();
-
-        let error = validate_create_template_reference(&template).unwrap_err();
-        assert!(error.to_string().contains("digest prefixes"));
     }
 }
 
 mod template_release_resolution_postgres_tests {
     use pplx_space_db_test_fixtures::pg_test_db;
+    use pplx_space_net_common::NetworkPolicyV1;
+    use pplx_space_node_model::{NodeRole, SubstrateKind};
+    use pplx_space_node_registration_store::direct::registry::{self, RegistryNodeWrite};
+    use pplx_space_template_model::{TemplateDesiredState, TemplateTag, TemplateVisibility};
+    use pplx_space_template_release_store::registration;
+    use pplx_space_template_store::release_tags;
+    use pplx_space_template_store::templates::{self, NewTemplate};
     use sqlx::PgPool;
 
     use super::*;
@@ -416,38 +352,29 @@ mod template_release_resolution_postgres_tests {
     #[tokio::test(flavor = "current_thread")]
     async fn resolves_custom_template_commit_sha_tag_to_distinct_content_hash() -> TestResult {
         let db = pg_test_db().await?;
-        let release_id = Uuid::now_v7();
         let content_hash =
             "sha256:1111111111111111111111111111111111111111111111111111111111111111";
 
-        sqlx::query(
-            "INSERT INTO templates (id, name, description, org_id, network_policy_generation)
-             VALUES ($1, 'custom-template', NULL, NULL, 1)",
+        insert_template(
+            &db.pool,
+            "custom-template",
+            None,
+            TemplateVisibility::Generic,
         )
-        .bind(TemplateId::new().as_uuid())
-        .execute(&db.pool)
         .await?;
-        sqlx::query(
-            "INSERT INTO template_releases (id, template_name, type, hash, org_id)
-             VALUES ($1, 'custom-template', 'fc', $2, NULL)",
+        let release_id =
+            insert_release(&db.pool, "custom-template", content_hash, None, None).await?;
+        insert_tag(
+            &db.pool,
+            release_id,
+            "custom-template",
+            TEMPLATE_COMMIT_SHA_TAG,
         )
-        .bind(release_id)
-        .bind(content_hash)
-        .execute(&db.pool)
-        .await?;
-        sqlx::query(
-            "INSERT INTO template_release_tags (template_release_id, template_name, tag)
-             VALUES ($1, 'custom-template', $2)",
-        )
-        .bind(release_id)
-        .bind(TEMPLATE_COMMIT_SHA_TAG)
-        .execute(&db.pool)
         .await?;
 
         insert_release_with_latest_tag(
             &db.pool,
             "custom-template",
-            Uuid::now_v7(),
             "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             None,
         )
@@ -463,7 +390,7 @@ mod template_release_resolution_postgres_tests {
         assert_eq!(template.artifact_digest(), None);
 
         let resolved = resolve_template_release(
-            &db.pool,
+            &Db::from(db.pool.clone()),
             &template,
             RuntimeKind::Firecracker,
             OrgId::new(),
@@ -476,22 +403,21 @@ mod template_release_resolution_postgres_tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn missing_explicit_tag_falls_back_to_latest() -> TestResult {
+    async fn missing_explicit_tag_does_not_resolve_latest() -> TestResult {
         let db = pg_test_db().await?;
-        let release_id = Uuid::now_v7();
         let content_hash =
             "sha256:2222222222222222222222222222222222222222222222222222222222222222";
-        sqlx::query(sql!(
-            "INSERT INTO templates (id, name, description, org_id, network_policy_generation)
-             VALUES ($1, 'custom-template', NULL, NULL, 1)"
-        ))
-        .bind(TemplateId::new().as_uuid())
-        .execute(&db.pool)
+        insert_template(
+            &db.pool,
+            "custom-template",
+            None,
+            TemplateVisibility::Generic,
+        )
         .await?;
         let caller_org = OrgId::new();
         let missing = "custom-template:v123".parse::<TemplateReference>()?;
         let error = resolve_template_release(
-            &db.pool,
+            &Db::from(db.pool.clone()),
             &missing,
             RuntimeKind::Firecracker,
             caller_org,
@@ -501,17 +427,29 @@ mod template_release_resolution_postgres_tests {
         .unwrap_err();
         assert_eq!(error.status(), axum::http::StatusCode::NOT_FOUND);
 
-        insert_release_with_latest_tag(&db.pool, "custom-template", release_id, content_hash, None)
-            .await?;
-        for reference in [
-            "custom-template:v123",
-            "custom-template:latest",
-            "custom-template",
-        ] {
+        let release_id =
+            insert_release_with_latest_tag(&db.pool, "custom-template", content_hash, None).await?;
+        let error = resolve_template_release(
+            &Db::from(db.pool.clone()),
+            &missing,
+            RuntimeKind::Firecracker,
+            caller_org,
+            ReleaseMissReport::Classified,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.status(), axum::http::StatusCode::NOT_FOUND);
+        assert_eq!(
+            error.template_release_miss(),
+            Some(TemplateReleaseMiss::NoMatchingRelease),
+            "{error}"
+        );
+        assert!(error.to_string().contains("tag 'v123'"), "{error}");
+        for reference in ["custom-template:latest", "custom-template"] {
             let template = reference.parse::<TemplateReference>()?;
 
             let resolved = resolve_template_release(
-                &db.pool,
+                &Db::from(db.pool.clone()),
                 &template,
                 RuntimeKind::Firecracker,
                 caller_org,
@@ -524,7 +462,7 @@ mod template_release_resolution_postgres_tests {
         let missing_digest = "custom-template@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
             .parse::<TemplateReference>()?;
         let error = resolve_template_release(
-            &db.pool,
+            &Db::from(db.pool.clone()),
             &missing_digest,
             RuntimeKind::Firecracker,
             caller_org,
@@ -544,22 +482,19 @@ mod template_release_resolution_postgres_tests {
         let db = pg_test_db().await?;
         let tenant_org_id = Uuid::parse_str(TENANT_ORG)?;
         let cross_org_caller = org(OTHER_ORG);
-        let release_id = Uuid::now_v7();
         let content_hash =
             "sha256:3333333333333333333333333333333333333333333333333333333333333333";
 
-        sqlx::query(
-            "INSERT INTO templates (id, name, description, org_id, network_policy_generation)
-             VALUES ($1, 'tenant-private', NULL, $2, 1)",
-        )
-        .bind(TemplateId::new().as_uuid())
-        .bind(tenant_org_id)
-        .execute(&db.pool)
-        .await?;
-        insert_release_with_latest_tag(
+        insert_template(
             &db.pool,
             "tenant-private",
-            release_id,
+            Some(tenant_org_id),
+            TemplateVisibility::Generic,
+        )
+        .await?;
+        let release_id = insert_release_with_latest_tag(
+            &db.pool,
+            "tenant-private",
             content_hash,
             Some(tenant_org_id),
         )
@@ -569,7 +504,7 @@ mod template_release_resolution_postgres_tests {
             .parse::<TemplateReference>()
             .unwrap();
         let resolved_tag = resolve_template_release(
-            &db.pool,
+            &Db::from(db.pool.clone()),
             &tagged_template,
             RuntimeKind::Firecracker,
             cross_org_caller,
@@ -582,7 +517,7 @@ mod template_release_resolution_postgres_tests {
             .parse::<TemplateReference>()
             .unwrap();
         let resolved_digest = resolve_template_release(
-            &db.pool,
+            &Db::from(db.pool.clone()),
             &digest_template,
             RuntimeKind::Firecracker,
             cross_org_caller,
@@ -592,7 +527,7 @@ mod template_release_resolution_postgres_tests {
         assert_eq!(resolved_digest, (release_id, content_hash.to_string()));
 
         let wrong_runtime = resolve_template_release(
-            &db.pool,
+            &Db::from(db.pool.clone()),
             &digest_template,
             RuntimeKind::CloudHypervisor,
             cross_org_caller,
@@ -607,32 +542,71 @@ mod template_release_resolution_postgres_tests {
 
     use crate::controllers::test_fixtures::insert_org_specific_template;
 
+    /// A present template with the default network policy.
+    async fn insert_template(
+        pool: &PgPool,
+        name: &str,
+        owner_org: Option<Uuid>,
+        visibility: TemplateVisibility,
+    ) -> TestResult {
+        templates::insert_if_absent(
+            pool,
+            NewTemplate {
+                id: TemplateId::new(),
+                name,
+                description: None,
+                org_id: owner_org.map(OrgId::from_uuid),
+                visibility,
+                network_policy: &NetworkPolicyV1::default(),
+                desired_state: TemplateDesiredState::Present,
+            },
+        )
+        .await?
+        .ok_or("the template name is free")?;
+        Ok(())
+    }
+
+    /// A Firecracker release of `name`'s template, owned by `owner_org` or,
+    /// without one, by the template's owner.
+    async fn insert_release(
+        pool: &PgPool,
+        name: &str,
+        content_hash: &str,
+        owner_org: Option<Uuid>,
+        execution_metadata: Option<&serde_json::Value>,
+    ) -> TestResult<Uuid> {
+        let mut conn = pool.acquire().await?;
+        let release = registration::insert_release(
+            &mut *conn,
+            name,
+            "fc",
+            content_hash,
+            owner_org.map(OrgId::from_uuid),
+            execution_metadata,
+        )
+        .await?
+        .ok_or("the template exists and the release is new")?;
+        Ok(release.id)
+    }
+
+    async fn insert_tag(pool: &PgPool, release_id: Uuid, name: &str, tag: &str) -> TestResult {
+        if release_tags::insert_if_absent(pool, release_id, name, &TemplateTag::parse(tag)?).await?
+        {
+            Ok(())
+        } else {
+            Err(format!("{name} already has tag {tag}").into())
+        }
+    }
+
     async fn insert_release_with_latest_tag(
         pool: &PgPool,
         name: &str,
-        release_id: Uuid,
         content_hash: &str,
         owner_org: Option<Uuid>,
-    ) -> TestResult {
-        sqlx::query(
-            "INSERT INTO template_releases (id, template_name, type, hash, org_id)
-             VALUES ($1, $2, 'fc', $3, $4)",
-        )
-        .bind(release_id)
-        .bind(name)
-        .bind(content_hash)
-        .bind(owner_org)
-        .execute(pool)
-        .await?;
-        sqlx::query(
-            "INSERT INTO template_release_tags (template_release_id, template_name, tag)
-             VALUES ($1, $2, 'latest')",
-        )
-        .bind(release_id)
-        .bind(name)
-        .execute(pool)
-        .await?;
-        Ok(())
+    ) -> TestResult<Uuid> {
+        let release_id = insert_release(pool, name, content_hash, owner_org, None).await?;
+        insert_tag(pool, release_id, name, "latest").await?;
+        Ok(release_id)
     }
 
     async fn insert_builder_observed_template(
@@ -640,39 +614,47 @@ mod template_release_resolution_postgres_tests {
         name: &str,
         content_hash: &str,
     ) -> TestResult {
-        let builder_id = Uuid::now_v7();
-        sqlx::query(
-            "INSERT INTO nodes (id, address, role, managed_by, state)
-             VALUES ($1, '10.0.0.10'::INET, 'builder', 'space', 'ready')",
+        let builder_id = NodeId::new();
+        registry::register_node(
+            pool,
+            builder_id,
+            &RegistryNodeWrite {
+                address: Some("10.0.0.10"),
+                role: NodeRole::Builder,
+                managed_by: SubstrateKind::Space,
+                state: Some("ready"),
+                stamp_heartbeat: false,
+            },
         )
-        .bind(builder_id)
-        .execute(pool)
         .await?;
-        sqlx::query(
-            "INSERT INTO node_template_inventory (node_id, template_name, content_hash, runtime)
-             VALUES ($1, $2, $3, 'fc')",
+        let published = pplx_space_node_template_inventory_store::upsert_published_templates(
+            pool,
+            builder_id,
+            &serde_json::json!([{
+                "template_name": name,
+                "content_hash": content_hash,
+                "runtime": "fc",
+            }]),
         )
-        .bind(builder_id)
-        .bind(name)
-        .bind(content_hash)
-        .execute(pool)
         .await?;
-        Ok(())
+        if published.len() == 1 {
+            Ok(())
+        } else {
+            Err(format!("the inventory takes {name}'s build").into())
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]
     async fn same_org_caller_resolves_org_specific_template() -> TestResult {
         let db = pg_test_db().await?;
-        let release_id = Uuid::now_v7();
         let content_hash =
             "sha256:4444444444444444444444444444444444444444444444444444444444444444";
 
         insert_org_specific_template(&db.pool, "tenant-secret", Uuid::parse_str(TENANT_ORG)?)
             .await?;
-        insert_release_with_latest_tag(
+        let release_id = insert_release_with_latest_tag(
             &db.pool,
             "tenant-secret",
-            release_id,
             content_hash,
             Some(Uuid::parse_str(TENANT_ORG)?),
         )
@@ -680,7 +662,7 @@ mod template_release_resolution_postgres_tests {
 
         let template = "tenant-secret:latest".parse::<TemplateReference>().unwrap();
         let resolved = resolve_template_release(
-            &db.pool,
+            &Db::from(db.pool.clone()),
             &template,
             RuntimeKind::Firecracker,
             org(TENANT_ORG),
@@ -695,7 +677,6 @@ mod template_release_resolution_postgres_tests {
     #[tokio::test(flavor = "current_thread")]
     async fn cross_org_caller_gets_not_found_indistinguishable_from_absent() -> TestResult {
         let db = pg_test_db().await?;
-        let release_id = Uuid::now_v7();
         let content_hash =
             "sha256:5555555555555555555555555555555555555555555555555555555555555555";
 
@@ -704,7 +685,6 @@ mod template_release_resolution_postgres_tests {
         insert_release_with_latest_tag(
             &db.pool,
             "tenant-secret",
-            release_id,
             content_hash,
             Some(Uuid::parse_str(TENANT_ORG)?),
         )
@@ -712,7 +692,7 @@ mod template_release_resolution_postgres_tests {
 
         let denied_template = "tenant-secret:latest".parse::<TemplateReference>().unwrap();
         let denied = resolve_template_release(
-            &db.pool,
+            &Db::from(db.pool.clone()),
             &denied_template,
             RuntimeKind::Firecracker,
             org(OTHER_ORG),
@@ -727,7 +707,7 @@ mod template_release_resolution_postgres_tests {
         // exist in other orgs.
         let absent_template = "tenant-absent:latest".parse::<TemplateReference>().unwrap();
         let absent = resolve_template_release(
-            &db.pool,
+            &Db::from(db.pool.clone()),
             &absent_template,
             RuntimeKind::Firecracker,
             org(OTHER_ORG),
@@ -749,7 +729,7 @@ mod template_release_resolution_postgres_tests {
             .parse::<TemplateReference>()
             .unwrap();
         let denied_digest = resolve_template_release(
-            &db.pool,
+            &Db::from(db.pool.clone()),
             &denied_digest_template,
             RuntimeKind::Firecracker,
             org(OTHER_ORG),
@@ -784,33 +764,13 @@ mod template_release_resolution_postgres_tests {
         let caller = Uuid::parse_str(OTHER_ORG)?;
         insert_org_specific_template(&db.pool, "own-unreleased", caller).await?;
         insert_org_specific_template(&db.pool, "own-released", caller).await?;
-        insert_release_with_latest_tag(
-            &db.pool,
-            "own-released",
-            Uuid::now_v7(),
-            released_hash,
-            Some(caller),
-        )
-        .await?;
+        insert_release_with_latest_tag(&db.pool, "own-released", released_hash, Some(caller))
+            .await?;
         // Released, but `latest` points nowhere: only a `v1` tag exists.
         insert_org_specific_template(&db.pool, "own-untagged", caller).await?;
-        let untagged_release = Uuid::now_v7();
-        sqlx::query(
-            "INSERT INTO template_releases (id, template_name, type, hash, org_id)
-             VALUES ($1, 'own-untagged', 'fc', $2, $3)",
-        )
-        .bind(untagged_release)
-        .bind(other_hash)
-        .bind(caller)
-        .execute(&db.pool)
-        .await?;
-        sqlx::query(
-            "INSERT INTO template_release_tags (template_release_id, template_name, tag)
-             VALUES ($1, 'own-untagged', 'v1')",
-        )
-        .bind(untagged_release)
-        .execute(&db.pool)
-        .await?;
+        let untagged_release =
+            insert_release(&db.pool, "own-untagged", other_hash, Some(caller), None).await?;
+        insert_tag(&db.pool, untagged_release, "own-untagged", "v1").await?;
         insert_org_specific_template(&db.pool, "foreign", Uuid::parse_str(TENANT_ORG)?).await?;
 
         for (reference, runtime, expected) in [
@@ -860,7 +820,7 @@ mod template_release_resolution_postgres_tests {
         ] {
             let template = reference.parse::<TemplateReference>().unwrap();
             let error = resolve_template_release(
-                &db.pool,
+                &Db::from(db.pool.clone()),
                 &template,
                 runtime,
                 org(OTHER_ORG),
@@ -882,7 +842,7 @@ mod template_release_resolution_postgres_tests {
             // The auto-lifecycle update resolves with a runtime that may not
             // be the sandbox's, so it keeps the plain not-found.
             let unclassified = resolve_template_release(
-                &db.pool,
+                &Db::from(db.pool.clone()),
                 &template,
                 runtime,
                 org(OTHER_ORG),
@@ -922,14 +882,12 @@ mod template_release_resolution_postgres_tests {
         let db = pg_test_db().await?;
         let name = "observed-tpl";
         let hash = "sha256:6666666666666666666666666666666666666666666666666666666666666666";
-        sqlx::query(sql!(
-            "INSERT INTO templates (id, name, org_id, visibility) VALUES ($1, $2, $3, $4)"
-        ))
-        .bind(TemplateId::new().as_uuid())
-        .bind(name)
-        .bind(owner.map(Uuid::parse_str).transpose()?)
-        .bind(visibility)
-        .execute(&db.pool)
+        insert_template(
+            &db.pool,
+            name,
+            owner.map(Uuid::parse_str).transpose()?,
+            TemplateVisibility::parse(visibility)?,
+        )
         .await?;
         insert_builder_observed_template(&db.pool, name, hash).await?;
 
@@ -939,7 +897,7 @@ mod template_release_resolution_postgres_tests {
             format!("{name}@{hash}"),
         ] {
             let error = resolve_template_release(
-                &db.pool,
+                &Db::from(db.pool.clone()),
                 &reference.parse()?,
                 RuntimeKind::Firecracker,
                 org(caller),
@@ -950,13 +908,26 @@ mod template_release_resolution_postgres_tests {
             assert_eq!(error.status(), axum::http::StatusCode::NOT_FOUND);
         }
 
-        let counts: (i64, i64) = sqlx::query_as(sql!(
-            "SELECT (SELECT COUNT(*) FROM template_releases WHERE template_name = $1),
-                    (SELECT COUNT(*) FROM template_release_tags WHERE template_name = $1)"
-        ))
-        .bind(name)
-        .fetch_one(&db.pool)
-        .await?;
+        // Every release of the template (it is present, and unowned or owned
+        // by `owner`), and their tags: a tag names its template's release
+        // (the tags' foreign key is on the release id and template name), so
+        // these are all of the template's tags.
+        let owner_orgs = owner
+            .map(|owner| Uuid::parse_str(owner).map(OrgId::from_uuid))
+            .transpose()?
+            .into_iter()
+            .collect::<Vec<_>>();
+        let releases = pplx_space_template_release_store::lookup::releases_unowned_or_owned_by(
+            &db.pool,
+            &owner_orgs,
+        )
+        .await?
+        .into_iter()
+        .filter(|release| release.template_name == name)
+        .map(|release| release.id)
+        .collect::<Vec<_>>();
+        let tags = release_tags::list_for_releases(&db.pool, &releases).await?;
+        let counts = (releases.len(), tags.len());
         assert_eq!(counts, (0, 0));
         Ok(())
     }
@@ -965,82 +936,76 @@ mod template_release_resolution_postgres_tests {
     async fn published_latest_wins_over_observed_inventory() -> TestResult {
         let db = pg_test_db().await?;
         let template_name = "observed-retag";
-        let republished_release_id = Uuid::now_v7();
-        let newer_release_id = Uuid::now_v7();
         let republished_hash =
             "sha256:1212121212121212121212121212121212121212121212121212121212121212";
         let newer_hash = "sha256:1313131313131313131313131313131313131313131313131313131313131313";
 
-        sqlx::query(
-            "INSERT INTO templates (id, name, description, org_id, network_policy_generation)
-             VALUES ($1, $2, NULL, NULL, 1)",
+        insert_template(&db.pool, template_name, None, TemplateVisibility::Generic).await?;
+        // Registered in this order, so the republished build is the older.
+        insert_release(&db.pool, template_name, republished_hash, None, None).await?;
+        let newer_release_id =
+            insert_release_with_latest_tag(&db.pool, template_name, newer_hash, None).await?;
+        pplx_space_cluster_pool::upsert_fc_warm_pool_policy(
+            &db.pool,
+            &pplx_space_cluster_pool::WarmPoolPolicyUpsert {
+                template_name,
+                vcpu: 2,
+                memory_mib: 1024,
+                disk_mib: None,
+                min_ready_slots: 1,
+                max_ready_slots: 10,
+                refill_per_tick: 5,
+                max_warming_slots: 10,
+                retain_releases: 1,
+                disk_io_max_operations_per_sec: None,
+                disk_io_max_bandwidth_mib_per_sec: None,
+                enabled: true,
+                reset_disk_to_template_default: false,
+                reset_disk_io_to_default: false,
+            },
         )
-        .bind(TemplateId::new().as_uuid())
-        .bind(template_name)
-        .execute(&db.pool)
-        .await?;
-        sqlx::query(
-            "INSERT INTO template_releases (id, template_name, type, hash, created_at)
-             VALUES
-                 ($1, $3, 'fc', $4, NOW() - INTERVAL '2 days'),
-                 ($2, $3, 'fc', $5, NOW() - INTERVAL '1 day')",
-        )
-        .bind(republished_release_id)
-        .bind(newer_release_id)
-        .bind(template_name)
-        .bind(republished_hash)
-        .bind(newer_hash)
-        .execute(&db.pool)
-        .await?;
-        sqlx::query(
-            "INSERT INTO template_release_tags (
-                 template_release_id, template_name, tag, created_at, modified_at
-             ) VALUES ($1, $2, 'latest', NOW() - INTERVAL '1 day', NOW() - INTERVAL '1 day')",
-        )
-        .bind(newer_release_id)
-        .bind(template_name)
-        .execute(&db.pool)
-        .await?;
-        sqlx::query(
-            "INSERT INTO warm_pool_policies (
-                 template_name, runtime, vcpu, memory_mib, min_ready_slots,
-                 max_ready_slots, retain_releases
-             ) VALUES ($1, 'fc', 2, 1024, 1, 10, 1)",
-        )
-        .bind(template_name)
-        .execute(&db.pool)
         .await?;
         insert_builder_observed_template(&db.pool, template_name, republished_hash).await?;
 
-        let before_modified_at = sqlx::query_scalar::<_, time::OffsetDateTime>(
-            "SELECT modified_at
-             FROM template_release_tags
-             WHERE template_name = $1
-               AND tag = 'latest'",
-        )
-        .bind(template_name)
-        .fetch_one(&db.pool)
-        .await?;
-        let resolved = resolve_template_release(
+        let before_modified_at = pplx_space_template_store::test_support::tag_modified_at(
             &db.pool,
+            template_name,
+            "latest",
+        )
+        .await?
+        .ok_or("no latest tag")?;
+        let resolved = resolve_template_release(
+            &Db::from(db.pool.clone()),
             &format!("{template_name}:latest").parse()?,
             RuntimeKind::Firecracker,
             org(OTHER_ORG),
             ReleaseMissReport::Classified,
         )
         .await?;
-        let latest = sqlx::query_as::<_, (Uuid, time::OffsetDateTime)>(
-            "SELECT template_release_id, modified_at
-             FROM template_release_tags
-             WHERE template_name = $1
-               AND tag = 'latest'",
+        let mut tx = db.pool.begin().await?;
+        let latest_release = pplx_space_template_store::release_tags::current_release_locked(
+            &mut *tx,
+            template_name,
+            "latest",
         )
-        .bind(template_name)
-        .fetch_one(&db.pool)
+        .await?
+        .ok_or("no latest tag")?;
+        tx.commit().await?;
+        let latest = (
+            latest_release,
+            pplx_space_template_store::test_support::tag_modified_at(
+                &db.pool,
+                template_name,
+                "latest",
+            )
+            .await?
+            .ok_or("no latest tag")?,
+        );
+        let protected = pplx_space_cluster_pool::WarmPoolStore::new(
+            pplx_space_postgres_pool::Db::from(db.pool.clone()),
+        )
+        .protected_template_releases()
         .await?;
-        let protected = pplx_space_cluster_pool::WarmPoolStore::new(db.pool.clone())
-            .protected_template_releases()
-            .await?;
 
         assert_eq!(resolved, (newer_release_id, newer_hash.to_string()));
         assert_eq!(latest.0, newer_release_id);
@@ -1063,23 +1028,21 @@ mod template_release_resolution_postgres_tests {
     #[tokio::test(flavor = "current_thread")]
     async fn release_lookup_rechecks_visibility_in_sql() -> TestResult {
         let db = pg_test_db().await?;
-        let release_id = Uuid::now_v7();
         let content_hash =
             "sha256:8888888888888888888888888888888888888888888888888888888888888888";
 
         insert_org_specific_template(&db.pool, "tenant-secret", Uuid::parse_str(TENANT_ORG)?)
             .await?;
-        insert_release_with_latest_tag(
+        let release_id = insert_release_with_latest_tag(
             &db.pool,
             "tenant-secret",
-            release_id,
             content_hash,
             Some(Uuid::parse_str(TENANT_ORG)?),
         )
         .await?;
 
         let cross_org = resolve_template_release_by_tag(
-            &db.pool,
+            &Db::from(db.pool.clone()),
             &TemplateName::parse("tenant-secret")?,
             &TemplateTag::latest(),
             RuntimeKind::Firecracker,
@@ -1089,7 +1052,7 @@ mod template_release_resolution_postgres_tests {
         assert_eq!(cross_org, None, "cross-org caller must not see the release");
 
         let same_org = resolve_template_release_by_tag(
-            &db.pool,
+            &Db::from(db.pool.clone()),
             &TemplateName::parse("tenant-secret")?,
             &TemplateTag::latest(),
             RuntimeKind::Firecracker,
@@ -1105,7 +1068,7 @@ mod template_release_resolution_postgres_tests {
                 Some((release_id, content_hash.to_string())),
             ),
         ] {
-            let resolved = crate::template_releases_store::resolve_template_release_by_digest(
+            let resolved = pplx_space_template_release_store::lookup::resolve_by_digest(
                 &db.pool,
                 &TemplateName::parse("tenant-secret")?,
                 content_hash.parse()?,
@@ -1116,6 +1079,182 @@ mod template_release_resolution_postgres_tests {
             assert_eq!(resolved, expected);
         }
 
+        Ok(())
+    }
+
+    /// A digest resolves to its original release (the first registered),
+    /// never a twin bound to another environment that was registered after
+    /// it. Twins exist only once the `(template_name, hash)` unique index is
+    /// dropped, which the test does to stand in for the contract migration.
+    #[tokio::test(flavor = "current_thread")]
+    async fn digest_lookup_resolves_the_original_not_a_twin() -> TestResult {
+        let db = pg_test_db().await?;
+        let content_hash =
+            "sha256:7777777777777777777777777777777777777777777777777777777777777777";
+        insert_org_specific_template(&db.pool, "tenant-twin", Uuid::parse_str(TENANT_ORG)?).await?;
+        sqlx::query("DROP INDEX IF EXISTS idx_template_releases_template_name_hash_unique")
+            .execute(&db.pool)
+            .await?;
+        // The twins go into the heap first, so a lookup with no age order
+        // would scan one of them first.
+        for seed in ["a", "b", "c"] {
+            insert_release(
+                &db.pool,
+                "tenant-twin",
+                content_hash,
+                Some(Uuid::parse_str(TENANT_ORG)?),
+                Some(&serde_json::json!({ "environment": format!("sha256:{}", seed.repeat(64)) })),
+            )
+            .await?;
+        }
+        let release_id = insert_release_with_latest_tag(
+            &db.pool,
+            "tenant-twin",
+            content_hash,
+            Some(Uuid::parse_str(TENANT_ORG)?),
+        )
+        .await?;
+        pplx_space_template_test_fixtures::aged::release_registered_an_hour_ago(
+            &db.pool, release_id,
+        )
+        .await?;
+
+        let resolved = pplx_space_template_release_store::lookup::resolve_by_digest(
+            &db.pool,
+            &TemplateName::parse("tenant-twin")?,
+            content_hash.parse()?,
+            RuntimeKind::Firecracker,
+            org(TENANT_ORG),
+        )
+        .await?;
+        assert_eq!(resolved, Some((release_id, content_hash.to_string())));
+        Ok(())
+    }
+
+    /// A create finds the build its tag or digest names, then runs the
+    /// release `resolved_release_sql` picks. With no default the twin's
+    /// environment has no policy state, and with E0 the default the original
+    /// is default-bound, so both stay on the original; with E1 the default
+    /// it's the twin.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_create_resolves_the_twin_bound_to_the_default() -> TestResult {
+        use pplx_space_runtime_environment_policy_store::{
+            PolicyChange, PolicyChangeReason, set_default,
+        };
+
+        let db = pg_test_db().await?;
+        let content_hash =
+            "sha256:7171717171717171717171717171717171717171717171717171717171717171";
+        let e0 = "sha256:".to_owned() + &"0".repeat(64);
+        let e1 = "sha256:".to_owned() + &"1".repeat(64);
+        insert_org_specific_template(&db.pool, "tenant-twin", Uuid::parse_str(TENANT_ORG)?).await?;
+        let original = insert_release_with_latest_tag(
+            &db.pool,
+            "tenant-twin",
+            content_hash,
+            Some(Uuid::parse_str(TENANT_ORG)?),
+        )
+        .await?;
+        let mut conn = db.pool.acquire().await?;
+        if !registration::fill_execution_metadata(
+            &mut *conn,
+            original,
+            &serde_json::json!({ "environment": e0 }),
+        )
+        .await?
+        {
+            return Err("the original has no execution metadata yet".into());
+        }
+        drop(conn);
+        // Twins exist only once the `(template_name, hash)` unique index is
+        // dropped; the test drops it to stand in for the contract migration.
+        sqlx::query("DROP INDEX IF EXISTS idx_template_releases_template_name_hash_unique")
+            .execute(&db.pool)
+            .await?;
+        let twin = insert_release(
+            &db.pool,
+            "tenant-twin",
+            content_hash,
+            Some(Uuid::parse_str(TENANT_ORG)?),
+            Some(&serde_json::json!({ "environment": e1 })),
+        )
+        .await?;
+        let by_tag = "tenant-twin:latest".parse::<TemplateReference>()?;
+        let by_digest = format!("tenant-twin@{content_hash}").parse::<TemplateReference>()?;
+        let resolve = |template: TemplateReference| {
+            let pool = db.pool.clone();
+            async move {
+                resolve_template_release(
+                    &Db::from(pool.clone()),
+                    &template,
+                    RuntimeKind::Firecracker,
+                    org(TENANT_ORG),
+                    ReleaseMissReport::Classified,
+                )
+                .await
+            }
+        };
+        let set = |environment: &str| {
+            let pool = db.pool.clone();
+            let environment = environment.parse().expect("environment reference");
+            async move {
+                let mut tx = pool.begin().await?;
+                set_default(
+                    &mut *tx,
+                    environment,
+                    &PolicyChange {
+                        actor: None,
+                        reason: PolicyChangeReason::new("test").expect("reason"),
+                    },
+                )
+                .await?;
+                tx.commit().await?;
+                TestResult::Ok(())
+            }
+        };
+
+        for template in [by_tag.clone(), by_digest.clone()] {
+            assert_eq!(
+                resolve(template).await?,
+                (original, content_hash.to_string())
+            );
+        }
+        set(&e0).await?;
+        for template in [by_tag.clone(), by_digest.clone()] {
+            assert_eq!(
+                resolve(template).await?,
+                (original, content_hash.to_string())
+            );
+        }
+        set(&e1).await?;
+        for template in [by_tag.clone(), by_digest.clone()] {
+            assert_eq!(
+                resolve(template).await?,
+                (twin, content_hash.to_string()),
+                "the twin bound to the default answers, with its original's hash"
+            );
+        }
+        // Where creates don't boot the twin they resolve to, they run the
+        // named release, whose build the worker boots.
+        for (template, boots, expected) in [
+            (by_tag.clone(), true, twin),
+            (by_digest.clone(), true, twin),
+            (by_tag, false, original),
+            (by_digest, false, original),
+        ] {
+            assert_eq!(
+                resolve_create_release(
+                    &Db::from(db.pool.clone()),
+                    &template,
+                    RuntimeKind::Firecracker,
+                    org(TENANT_ORG),
+                    ReleaseMissReport::Classified,
+                    boots,
+                )
+                .await?,
+                (expected, content_hash.to_string())
+            );
+        }
         Ok(())
     }
 
@@ -1139,8 +1278,60 @@ mod template_release_resolution_postgres_tests {
         Ok(())
     }
 
-    /// Characterization of sandbox-create release resolution (tag with
-    /// `latest` fallback, digest stored as given or with `sha256:` stripped)
+    #[tokio::test(flavor = "current_thread")]
+    async fn digest_prefix_shared_by_two_releases_is_rejected() -> TestResult {
+        let db = pg_test_db().await?;
+        insert_template(
+            &db.pool,
+            "custom-template",
+            None,
+            TemplateVisibility::Generic,
+        )
+        .await?;
+        let shared = "0123456789ab";
+        let first = format!("sha256:{shared}{}", "1".repeat(52));
+        let first_id = insert_release(&db.pool, "custom-template", &first, None, None).await?;
+        insert_release(
+            &db.pool,
+            "custom-template",
+            &format!("sha256:{shared}{}", "2".repeat(52)),
+            None,
+            None,
+        )
+        .await?;
+        let caller_org = OrgId::new();
+        let ambiguous = format!("custom-template@sha256:{shared}").parse()?;
+        let error = resolve_template_release(
+            &Db::from(db.pool.clone()),
+            &ambiguous,
+            RuntimeKind::Firecracker,
+            caller_org,
+            ReleaseMissReport::Classified,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.status(), axum::http::StatusCode::BAD_REQUEST);
+        assert!(
+            error.to_string().contains("more than one release"),
+            "{error}"
+        );
+
+        let longer = format!("custom-template@sha256:{shared}1").parse()?;
+        let resolved = resolve_template_release(
+            &Db::from(db.pool.clone()),
+            &longer,
+            RuntimeKind::Firecracker,
+            caller_org,
+            ReleaseMissReport::Classified,
+        )
+        .await?;
+        assert_eq!(resolved, (first_id, first));
+        Ok(())
+    }
+
+    /// Characterization of sandbox-create release resolution (exact tag, full
+    /// digest or unique digest prefix, stored as given or with `sha256:`
+    /// stripped)
     /// over the shared resolver world. A bare-hex request cannot reach this
     /// resolver: `TemplateReference` rejects `name@<hex>` without an algorithm.
     #[tokio::test(flavor = "current_thread")]
@@ -1153,6 +1344,8 @@ mod template_release_resolution_postgres_tests {
         let (fc, ch) = (RuntimeKind::Firecracker, RuntimeKind::CloudHypervisor);
         let sha = |c| format!("sha256:{}", hex(c));
         let blake = |c| format!("blake3:{}", hex(c));
+        let sha_prefix = |c: char| format!("sha256:{}", c.to_string().repeat(12));
+        let blake_prefix = |c: char| format!("blake3:{}", c.to_string().repeat(12));
         let hit = |id, hash: String| Some((id, hash));
 
         let cases = [
@@ -1177,9 +1370,54 @@ mod template_release_resolution_postgres_tests {
             ),
             (format!("resolver-fixture@{}", blake('a')), fc, OTHER, None),
             (format!("resolver-fixture@{}", sha('c')), fc, OTHER, None),
-            // Both forms stored: the row stored in the requested form wins over
-            // the newer bare row with the larger id, and over the older bare
-            // row with the smaller id.
+            // A digest prefix resolves to the one release it starts, answered
+            // in canonical form like a full digest. A legacy bare row is a
+            // SHA-256 digest, and one stored in both forms is one release.
+            (
+                format!("resolver-fixture@{}", sha_prefix('a')),
+                fc,
+                OTHER,
+                hit(w.bare, sha('a')),
+            ),
+            (
+                format!("resolver-fixture@{}", sha_prefix('b')),
+                fc,
+                OTHER,
+                hit(w.prefixed, sha('b')),
+            ),
+            (
+                format!("resolver-fixture@{}", blake_prefix('c')),
+                fc,
+                OTHER,
+                hit(w.blake3, blake('c')),
+            ),
+            (
+                format!("resolver-fixture@{}", sha_prefix('9')),
+                fc,
+                OTHER,
+                hit(w.dual_prefixed, sha('9')),
+            ),
+            (
+                format!("resolver-fixture@{}", blake_prefix('a')),
+                fc,
+                OTHER,
+                None,
+            ),
+            (
+                format!("resolver-fixture@{}", sha_prefix('c')),
+                fc,
+                OTHER,
+                None,
+            ),
+            (
+                format!("resolver-fixture@{}", sha_prefix('b')),
+                ch,
+                OTHER,
+                None,
+            ),
+            // Both forms stored, neither with a storage location: the digest's
+            // original is the older row whichever form the request names,
+            // answered in the requested canonical form.
             (
                 format!("resolver-fixture@{}", sha('9')),
                 fc,
@@ -1190,7 +1428,7 @@ mod template_release_resolution_postgres_tests {
                 format!("resolver-fixture@{}", sha('8')),
                 fc,
                 OTHER,
-                hit(w.late_prefixed, sha('8')),
+                hit(w.early_bare, sha('8')),
             ),
             // `latest` moved from `newest_created` to `latest_holder`.
             (
@@ -1212,15 +1450,8 @@ mod template_release_resolution_postgres_tests {
                 OTHER,
                 hit(w.bare, hex('a')),
             ),
-            // Unknown tag falls back to `latest`; build base does not. Pinned as
-            // today's behaviour, not a contract: consolidating the resolvers is
-            // expected to answer not found instead of falling back silently.
-            (
-                "resolver-fixture:missing".into(),
-                fc,
-                OTHER,
-                hit(w.latest_holder, sha('d')),
-            ),
+            // An unknown tag is not found, as it is for a build base.
+            ("resolver-fixture:missing".into(), fc, OTHER, None),
             ("resolver-fixture:latest".into(), ch, OTHER, None),
             ("resolver-fixture:missing".into(), ch, OTHER, None),
             (format!("resolver-fixture@{}", sha('b')), ch, OTHER, None),
@@ -1250,10 +1481,28 @@ mod template_release_resolution_postgres_tests {
                 OTHER,
                 None,
             ),
+            (
+                format!("resolver-fixture-private@{}", sha_prefix('f')),
+                fc,
+                OWNER,
+                hit(w.private, sha('f')),
+            ),
+            (
+                format!("resolver-fixture-private@{}", sha_prefix('f')),
+                fc,
+                OTHER,
+                None,
+            ),
+            (
+                format!("resolver-fixture-deleting@{}", sha_prefix('7')),
+                fc,
+                OTHER,
+                None,
+            ),
         ];
         for (reference, runtime, caller, expected) in cases {
             let resolved = resolve_template_release(
-                &db.pool,
+                &Db::from(db.pool.clone()),
                 &reference.parse()?,
                 runtime,
                 OrgId::from_uuid(caller),
@@ -1362,15 +1611,17 @@ mod template_release_resolution_postgres_tests {
 mod response_tests {
 
     use super::*;
-    use pplx_space_common_core::types::{NodeId, NodeManagedBy, SandboxId, SandboxOwnerSource};
-    use pplx_space_common_core::types::{OrgId, UserId};
-    use pplx_space_common_svc::space_api_route_ed25519::{
-        SPACE_API_ROUTE_ED25519_ISSUER_ENV, SPACE_API_ROUTE_ED25519_SIGNING_KEY_ID_ENV,
-        SPACE_API_ROUTE_ED25519_SIGNING_KEY_PATH_ENV, SpaceApiRouteEd25519Authority,
-        decode_unverified_space_api_route_ed25519_claims,
+    use pplx_space_accounts::{NodeId, SandboxOwnerSource};
+    use pplx_space_accounts::{OrgId, UserId};
+    use pplx_space_api_route::{
+        ed25519::SPACE_API_ROUTE_ED25519_ISSUER_ENV,
+        ed25519::SPACE_API_ROUTE_ED25519_SIGNING_KEY_ID_ENV,
+        ed25519::SPACE_API_ROUTE_ED25519_SIGNING_KEY_PATH_ENV,
+        ed25519::SpaceApiRouteEd25519Authority,
+        ed25519::decode_unverified_space_api_route_ed25519_claims,
     };
-
-    use sqlx::types::Json;
+    use pplx_space_node_model::NodeManagedBy;
+    use pplx_space_sandbox_model::SandboxId;
 
     fn sandbox_with_network_policy(
         override_policy: Option<NetworkPolicyV1>,
@@ -1382,6 +1633,7 @@ mod response_tests {
             id: SandboxId::from_uuid(Uuid::nil()),
             name: None,
             user_id: UserId::from_uuid(Uuid::nil()),
+            user_email: None,
             org_id: OrgId::from_uuid(Uuid::nil()),
             owner_source: SandboxOwnerSource::Local,
             upstream_issuer: None,
@@ -1398,7 +1650,7 @@ mod response_tests {
             active_execution_generation: None,
             active_pod_uid: None,
             active_activation_attempt_id: None,
-            ecw_credential_epoch: pplx_space_common_core::types::EcwCredentialEpoch::new(1)
+            ecw_credential_epoch: pplx_space_sandbox_model::EcwCredentialEpoch::new(1)
                 .expect("credential epoch is valid"),
             target_node_id: None,
             placement_changed_at: None,
@@ -1410,13 +1662,13 @@ mod response_tests {
             disk_mib: None,
             disk_io_max_operations_per_sec: 1_000,
             disk_io_max_bandwidth_mib_per_sec: 100,
-            env: Json(Default::default()),
-            metadata: Json(Default::default()),
-            auto_lifecycle: Json(AutoLifecyclePolicy::disabled()),
-            auto_lifecycle_state: Json(AutoLifecycleRuntimeState::default()),
-            network_policy: override_policy.map(Json),
+            env: Default::default(),
+            metadata: Default::default(),
+            auto_lifecycle: AutoLifecyclePolicy::disabled(),
+            auto_lifecycle_state: AutoLifecycleRuntimeState::default(),
+            network_policy: override_policy,
             network_policy_generation: override_generation,
-            template_network_policy: template_policy.map(Json),
+            template_network_policy: template_policy,
             template_network_policy_generation: template_generation,
             next_auto_event_at: None,
             snapshots_enabled_desired: false,
@@ -1427,6 +1679,7 @@ mod response_tests {
             last_command_at: None,
             created_at: time::OffsetDateTime::UNIX_EPOCH,
             updated_at: time::OffsetDateTime::UNIX_EPOCH,
+            activating_client_id: None,
         }
     }
 
@@ -1450,14 +1703,11 @@ mod response_tests {
         SandboxObservedState {
             sandbox_id: SandboxId::from_uuid(Uuid::nil()),
             node_id: Some(NodeId::from_uuid(Uuid::nil())),
-            node_name: None,
-            node_role: None,
-            node_managed_by: None,
-            node_api_endpoint: None,
-            substrate_node_id: None,
             template: None,
             status: None,
-            spaced_version: None,
+            version: ObservedSpacedVersion {
+                spaced_version: None,
+            },
             pid: None,
             namespace: None,
             uptime: None,
@@ -1475,7 +1725,7 @@ mod response_tests {
             observed_network_policy_source: Some(source.to_string()),
             observed_network_policy_authority: Some("cluster".to_string()),
             observed_network_policy_at: None,
-            network_policy_conditions: Json(Vec::new()),
+            network_policy_conditions: Vec::new(),
         }
     }
 
@@ -1537,7 +1787,7 @@ mod response_tests {
         let mut observed = observed_network_policy("template", 1);
         observed.pool_template = Some("seed".to_string());
 
-        let response = observed_only_sandbox_response(&observed);
+        let response = observed_only_sandbox_response(&observed, None);
 
         assert_eq!(response.resource_type, SandboxResourceType::PoolSlot);
     }
@@ -1547,7 +1797,7 @@ mod response_tests {
         let mut observed = observed_network_policy("template", 1);
         observed.image_hash = Some("sha256:observed".to_string());
 
-        let response = observed_only_sandbox_response(&observed);
+        let response = observed_only_sandbox_response(&observed, None);
 
         assert_eq!(response.content_hash.as_deref(), Some("sha256:observed"));
     }
@@ -1557,7 +1807,7 @@ mod response_tests {
         let mut observed = observed_network_policy("template", 1);
         observed.release_tags = vec!["latest".to_string(), "stable".to_string()];
 
-        let response = observed_only_sandbox_response(&observed);
+        let response = observed_only_sandbox_response(&observed, None);
 
         assert_eq!(response.release_tags, observed.release_tags);
     }
@@ -1567,7 +1817,7 @@ mod response_tests {
         let mut observed = observed_network_policy("template", 1);
         observed.observed_created_at = Some("60".to_string());
 
-        let response = observed_only_sandbox_response(&observed);
+        let response = observed_only_sandbox_response(&observed, None);
 
         assert_eq!(response.resource_type, SandboxResourceType::ObservedLocal);
         assert_eq!(
@@ -1583,7 +1833,7 @@ mod response_tests {
             env.set("SPACE_CLUSTER_ID", "unit-test");
             env.set(
                 SPACE_API_ROUTE_ED25519_SIGNING_KEY_PATH_ENV,
-                pplx_space_common_svc::space_api_route_ed25519::test_signing_key_path()
+                pplx_space_api_route::ed25519::test_signing_key_path()
                     .to_str()
                     .unwrap(),
             );
@@ -1625,4 +1875,122 @@ mod response_tests {
             );
         };
     }
+}
+
+/// Opening a port that is not yet applied on a suspended sandbox's node
+/// admits the access wake that reaching its runtime implies, once. Without a
+/// node there is no runtime to reach, and nothing is admitted.
+#[tokio::test(flavor = "current_thread")]
+async fn opening_a_port_on_a_suspended_sandbox_admits_its_access_wake()
+-> pplx_space_test_env::TestResult {
+    use super::lifecycle::user_admission::{UserLifecycleRequest, recorded::admitted};
+    let db = pplx_space_db_test_fixtures::pg_test_db().await?;
+    let controller = SandboxController::new(crate::controllers::substrate::Substrate::from_direct(
+        crate::controllers::substrate::direct::DirectSubstrate::new(db.pool.clone()),
+    ));
+    let node = NodeId::new();
+    pplx_space_node_registration_store::direct::registry::register_node(
+        &db.pool,
+        node,
+        &pplx_space_node_registration_store::direct::registry::RegistryNodeWrite {
+            address: Some("127.0.0.1"),
+            role: pplx_space_node_model::NodeRole::Worker,
+            managed_by: pplx_space_node_model::SubstrateKind::Space,
+            state: Some("ready"),
+            stamp_heartbeat: false,
+        },
+    )
+    .await?;
+    for (active_node, expected) in [
+        (
+            Some(node),
+            vec![UserLifecycleRequest::Action(
+                super::lifecycle::SandboxAction::ImplicitWake(ExecutionActivityKind::Access),
+            )],
+        ),
+        (None, vec![]),
+    ] {
+        let id = SandboxId::new();
+        let create = pplx_space_sandbox_store::SandboxCreate {
+            id,
+            name: None,
+            user_id: pplx_space_accounts::UserId::from_uuid(
+                pplx_space_db_test_fixtures::SEED_USER_ID,
+            ),
+            org_id: OrgId::from_uuid(pplx_space_db_test_fixtures::SEED_ORG_ID),
+            managed_by: "space",
+            template: "seed",
+            content_hash: "hash-seed",
+            vcpu: None,
+            memory_mib: None,
+            disk_mib: None,
+            disk_io_limits: pplx_space_execution_spec::DiskIoLimits::default(),
+            env: &std::collections::BTreeMap::new(),
+            metadata: &pplx_space_sandbox_store::SandboxMetadata::new(),
+            auto_lifecycle: &pplx_space_auto_lifecycle::AutoLifecyclePolicy::disabled(),
+            network_policy_override_json: None,
+            egress_profiles: &[],
+            activating_client_id: None,
+        };
+        if let Some(node) = active_node {
+            // A cold create placed on the node, which records only the active
+            // node (`target_node_id` stays unset), then a Direct suspend's
+            // stamp. The port open must read the active node: a check of the
+            // target node would find none and refuse before admission.
+            pplx_space_sandbox_store::insert_unplaced(&db.pool, &create, false, None, 0).await?;
+            pplx_space_sandbox_store::create::record_created_placement(&db.pool, id, node).await?;
+            if !pplx_space_sandbox_store::create::finalize_created(
+                &db.pool,
+                id,
+                "started",
+                "on_node",
+                Some(node),
+                true,
+                None,
+            )
+            .await?
+            {
+                return Err("the placed create finalizes started".into());
+            }
+            if !pplx_space_sandbox_store::action_stamp::stamp_action_lifecycle(
+                &db.pool,
+                id,
+                pplx_space_sandbox_store::action_stamp::ActionStamp::Suspend,
+            )
+            .await?
+            {
+                return Err("the started row takes the suspend stamp".into());
+            }
+        } else {
+            // Inserted `creating` and unplaced, as a create does, then
+            // suspended by a Direct suspend's stamp.
+            pplx_space_sandbox_store::insert_unplaced(&db.pool, &create, false, None, 0).await?;
+            if !pplx_space_sandbox_store::action_stamp::stamp_action_lifecycle(
+                &db.pool,
+                id,
+                pplx_space_sandbox_store::action_stamp::ActionStamp::Suspend,
+            )
+            .await?
+            {
+                return Err("the creating row takes the suspend stamp".into());
+            }
+        }
+        let sandbox = fetch_sandbox(&db.pool, id).await?.ok_or("seeded sandbox")?;
+
+        let opened = controller
+            .ensure_sandbox_port_exposure_applied(
+                &Db::from(db.pool.clone()),
+                &sandbox,
+                3000,
+                "native",
+            )
+            .await;
+
+        assert!(
+            opened.is_err(),
+            "{active_node:?}: no runtime can be reached"
+        );
+        assert_eq!(admitted(id), expected, "{active_node:?}");
+    }
+    Ok(())
 }

@@ -1,4 +1,6 @@
-use pplx_space_common_core::types::{JobId, LinuxPid, LocalArtifactId};
+use pplx_space_accounts::JobId;
+use pplx_space_linux_ids::LinuxPid;
+use pplx_space_snapshot_model::LocalArtifactId;
 
 use super::cleanup_executor::CleanupWait;
 use super::cleanup_support::{
@@ -9,6 +11,7 @@ use super::cleanup_support::{
 };
 use super::start_support::{ActivationAdmissionPermit, ActivationCleanupGuard};
 use super::tail_support::*;
+use super::write_gate::DrainCompatible;
 use super::*;
 use crate::db::cleanup_jobs::CleanupOutcome;
 use pplx_space_events::{
@@ -70,7 +73,7 @@ pub(super) struct SynchronousCleanupRequest<'a> {
 pub(super) enum CleanupAdmission {
     Persisted {
         sandbox_id: SandboxId,
-        expected_execution_generation: Option<pplx_space_common_core::types::ExecutionGeneration>,
+        expected_execution_generation: Option<pplx_space_sandbox_model::ExecutionGeneration>,
         dispatch_job_id: Option<JobId>,
         auto_lifecycle_delete_receipt:
             Option<crate::auto_lifecycle_delete_receipts::AutoLifecycleDeleteReceipt>,
@@ -78,7 +81,7 @@ pub(super) enum CleanupAdmission {
     },
     Unpersisted {
         sandbox_id: SandboxId,
-        expected_execution_generation: Option<pplx_space_common_core::types::ExecutionGeneration>,
+        expected_execution_generation: Option<pplx_space_sandbox_model::ExecutionGeneration>,
         persistence_error: Option<String>,
         // A known image exclusion survives a later loss of database access.
         guest_flush_forbidden: bool,
@@ -93,7 +96,7 @@ pub(super) enum CleanupAdmissionError {
     },
     SuspendPublicationPending {
         sandbox_id: SandboxId,
-        state: SandboxState,
+        state: SandboxStatus,
     },
     AutoLifecycleDeleteBlocked {
         sandbox_id: SandboxId,
@@ -108,6 +111,15 @@ pub(super) enum CleanupAdmissionError {
     },
     RetainedFilesystemOnlyCopy {
         sandbox_id: SandboxId,
+    },
+    DiscardNotApplicable {
+        sandbox_id: SandboxId,
+    },
+    /// A capture of this sandbox may still be finishing, so a discard could
+    /// race it: `reason` says which evidence is still open.
+    DiscardCaptureUnfinished {
+        sandbox_id: SandboxId,
+        reason: &'static str,
     },
     Status(Status),
 }
@@ -158,6 +170,18 @@ impl CleanupAdmissionError {
                     "sandbox {sandbox_id} has no published suspend artifact; its retained filesystem may be the only copy; recover it before retrying the delete"
                 ))
             }
+            Self::DiscardNotApplicable { sandbox_id } => Status::failed_precondition(format!(
+                "sandbox {sandbox_id}'s retained filesystem isn't held as its only copy; a discard \
+                 delete applies only to a row quarantined or failed with {} or {}",
+                crate::db::SUSPEND_PUBLISH_FAILED_NO_ARTIFACT_RUNTIME_GONE,
+                crate::db::SUSPEND_CAPTURE_UNRESOLVED
+            )),
+            Self::DiscardCaptureUnfinished { sandbox_id, reason } => {
+                Status::failed_precondition(format!(
+                    "sandbox {sandbox_id}'s capture may still be finishing ({reason}); a discard \
+                     delete waits until it can't race it"
+                ))
+            }
             Self::Status(status) => status,
         }
     }
@@ -172,7 +196,7 @@ impl From<Status> for CleanupAdmissionError {
 impl CleanupAdmission {
     pub(super) fn persisted(
         sandbox_id: SandboxId,
-        expected_execution_generation: Option<pplx_space_common_core::types::ExecutionGeneration>,
+        expected_execution_generation: Option<pplx_space_sandbox_model::ExecutionGeneration>,
         auto_lifecycle_delete_receipt: Option<
             crate::auto_lifecycle_delete_receipts::AutoLifecycleDeleteReceipt,
         >,
@@ -189,7 +213,7 @@ impl CleanupAdmission {
 
     fn unpersisted(
         sandbox_id: SandboxId,
-        expected_execution_generation: Option<pplx_space_common_core::types::ExecutionGeneration>,
+        expected_execution_generation: Option<pplx_space_sandbox_model::ExecutionGeneration>,
         persistence_error: Option<String>,
         guest_flush_forbidden: bool,
         fence: OwnedCleanupFenceGuard,
@@ -276,7 +300,7 @@ impl CleanupAdmission {
     pub(super) fn expected_execution_generation(
         &self,
         sandbox_id: SandboxId,
-    ) -> Result<Option<pplx_space_common_core::types::ExecutionGeneration>, Status> {
+    ) -> Result<Option<pplx_space_sandbox_model::ExecutionGeneration>, Status> {
         match self {
             Self::Persisted {
                 sandbox_id: admitted_sandbox_id,
@@ -352,7 +376,7 @@ enum QuarantineRecoveryArtifactError {
     #[error("quarantine recovery episode is missing its artifact/generation fence")]
     MissingRecoveryFence,
     #[error(transparent)]
-    InvalidSandboxId(#[from] pplx_space_common_core::types::SandboxIdParseError),
+    InvalidSandboxId(#[from] pplx_space_sandbox_model::SandboxIdParseError),
     #[error(transparent)]
     Inspection(#[from] super::suspend_snapshot_publication::CanonicalSuspendSnapshotRecoveryError),
     #[error("quarantine recovery artifact changed from {expected} to {observed}")]
@@ -422,18 +446,18 @@ pub(super) enum CleanupDispatchDisposition {
 }
 
 pub(super) struct ObservedCleanupClaim {
-    pub(super) observed_state: SandboxState,
+    pub(super) observed_state: SandboxStatus,
     pub(super) target_state: SandboxState,
     pub(super) keep_filesystem: bool,
     pub(super) completion: CleanupCompletion,
     pub(super) persist_intent: bool,
     pub(super) observed_execution_generation:
-        Option<Option<pplx_space_common_core::types::ExecutionGeneration>>,
+        Option<Option<pplx_space_sandbox_model::ExecutionGeneration>>,
 }
 
 struct CleanupAdmissionSpec {
     mode: CleanupAdmissionMode,
-    template_filter: Option<pplx_space_common_core::types::TemplateName>,
+    template_filter: Option<pplx_space_template_model::TemplateName>,
     require_template_owner: bool,
     target_state: SandboxState,
     keep_filesystem: bool,
@@ -441,23 +465,27 @@ struct CleanupAdmissionSpec {
     persist_intent: bool,
     immediate_kill: bool,
     guest_flush: crate::db::cleanup_jobs::GuestFlush,
+    /// An operator's discard delete: admitted only for a row whose retained
+    /// filesystem may be its only copy, which every other delete refuses,
+    /// and refused for every other row.
+    discard_retained_filesystem: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
 enum CleanupAdmissionMode {
     Unfenced,
     ObservedState {
-        state: SandboxState,
-        execution_generation: Option<Option<pplx_space_common_core::types::ExecutionGeneration>>,
+        state: SandboxStatus,
+        execution_generation: Option<Option<pplx_space_sandbox_model::ExecutionGeneration>>,
     },
     ObservedExecution {
-        execution_generation: Option<pplx_space_common_core::types::ExecutionGeneration>,
+        execution_generation: Option<pplx_space_sandbox_model::ExecutionGeneration>,
     },
     /// Only while the sandbox is in `state` and still running the node
     /// execution `execution` began: a later activation is someone else's.
     ObservedActivation {
         state: SandboxState,
-        execution: pplx_space_common_core::types::SandboxActivationAttemptId,
+        execution: pplx_space_sandbox_model::SandboxActivationAttemptId,
     },
     AutoLifecycleDelete {
         expectation: crate::auto_lifecycle_delete_receipts::AutoLifecycleDeleteExpectation,
@@ -465,11 +493,10 @@ enum CleanupAdmissionMode {
 }
 
 impl CleanupAdmissionMode {
-    const fn observed_state(self) -> Option<SandboxState> {
+    const fn observed_state(self) -> Option<SandboxStatus> {
         match self {
-            Self::ObservedState { state, .. } | Self::ObservedActivation { state, .. } => {
-                Some(state)
-            }
+            Self::ObservedState { state, .. } => Some(state),
+            Self::ObservedActivation { state, .. } => Some(SandboxStatus::Unowned(state)),
             Self::Unfenced | Self::ObservedExecution { .. } | Self::AutoLifecycleDelete { .. } => {
                 None
             }
@@ -478,7 +505,7 @@ impl CleanupAdmissionMode {
 
     const fn observed_activation(
         self,
-    ) -> Option<pplx_space_common_core::types::SandboxActivationAttemptId> {
+    ) -> Option<pplx_space_sandbox_model::SandboxActivationAttemptId> {
         match self {
             Self::ObservedActivation { execution, .. } => Some(execution),
             Self::Unfenced
@@ -490,7 +517,7 @@ impl CleanupAdmissionMode {
 
     const fn observed_execution_generation(
         self,
-    ) -> Option<Option<pplx_space_common_core::types::ExecutionGeneration>> {
+    ) -> Option<Option<pplx_space_sandbox_model::ExecutionGeneration>> {
         match self {
             Self::ObservedState {
                 execution_generation,
@@ -592,9 +619,9 @@ impl SandboxManagerService {
             ));
         }
 
-        let client = pplx_space_volmgr_client::connect(pplx_space_volmgr_client::VOLMGR_SOCKET)
-            .await
-            .map_err(|error| Status::unavailable(format!("connect volume-manager: {error}")))?;
+        let client = pplx_space_volmgr_client::lazy(std::path::Path::new(
+            pplx_space_volmgr_client::VOLMGR_SOCKET,
+        ));
         pplx_space_volmgr_client::cancel_transfer_scope(client, transfer_scope_id)
             .await
             .map_err(|error| {
@@ -838,7 +865,7 @@ impl SandboxManagerService {
             };
             let _writer = service.state_writer_lease("RuntimeExitRecovery")?;
             let current = service.lookup_sandbox(&observed.id)?;
-            if current.state != SandboxState::Started || current.node_execution_id.is_none()
+            if !current.state.is_unowned(SandboxState::Started) || current.node_execution_id.is_none()
                 || current.node_execution_id != observed.node_execution_id
                 || current.pid != observed.pid {
                 return Ok(None);
@@ -846,7 +873,7 @@ impl SandboxManagerService {
             if !exited()? { return Ok(None); }
             let admission = service.admit_lifecycle_cleanup_fenced(sandbox_id, CleanupAdmissionSpec {
                 mode: CleanupAdmissionMode::ObservedState {
-                    state: SandboxState::Started,
+                    state: SandboxState::Started.into(),
                     execution_generation: Some(current.space_api_route_identity.execution_generation),
                 },
                 template_filter: None,
@@ -856,6 +883,7 @@ impl SandboxManagerService {
                 completion: CleanupCompletion::MarkStopped,
                 immediate_kill: true,
                 guest_flush: crate::db::cleanup_jobs::GuestFlush::Unrequested,
+                discard_retained_filesystem: false,
                 persist_intent: true,
             }, fence)?;
             service.ensure_cleanup_executor();
@@ -883,6 +911,7 @@ impl SandboxManagerService {
                 completion: claim.completion,
                 immediate_kill: Self::cleanup_immediate_kill(claim.completion),
                 guest_flush: crate::db::cleanup_jobs::GuestFlush::Unrequested,
+                discard_retained_filesystem: false,
                 persist_intent: claim.persist_intent,
             },
         )
@@ -895,17 +924,20 @@ impl SandboxManagerService {
     pub(super) async fn admit_stop_for_activation(
         &self,
         sandbox_id: SandboxId,
-        state: SandboxState,
-        execution: pplx_space_common_core::types::SandboxActivationAttemptId,
+        state: impl Into<SandboxStatus>,
+        execution: pplx_space_sandbox_model::SandboxActivationAttemptId,
     ) -> Result<CleanupAdmission, CleanupAdmissionError> {
         // The claim checks that the sandbox is still in `state`, so admitting
         // only a running state leaves an execution already at rest, such as
         // one the user suspended, alone.
-        if !matches!(state, SandboxState::Started | SandboxState::Paused) {
+        let observed = state.into();
+        let Some(state @ (SandboxState::Started | SandboxState::Paused)) = observed.unowned()
+        else {
+            let state = observed;
             return Err(
                 Status::aborted(format!("the execution to stop is {state}, not running")).into(),
             );
-        }
+        };
         self.admit_lifecycle_cleanup_inner(
             sandbox_id,
             CleanupAdmissionSpec {
@@ -917,6 +949,7 @@ impl SandboxManagerService {
                 completion: CleanupCompletion::MarkStopped,
                 immediate_kill: false,
                 guest_flush: crate::db::cleanup_jobs::GuestFlush::BeforeTermination,
+                discard_retained_filesystem: false,
                 persist_intent: false,
             },
         )
@@ -931,7 +964,7 @@ impl SandboxManagerService {
         completion: CleanupCompletion,
         persist_intent: bool,
         observed_execution_generation: Option<
-            Option<pplx_space_common_core::types::ExecutionGeneration>,
+            Option<pplx_space_sandbox_model::ExecutionGeneration>,
         >,
     ) -> Result<CleanupAdmission, CleanupAdmissionError> {
         let mode = observed_execution_generation.map_or(
@@ -951,6 +984,7 @@ impl SandboxManagerService {
                 completion,
                 immediate_kill: Self::cleanup_immediate_kill(completion),
                 guest_flush: crate::db::cleanup_jobs::GuestFlush::Unrequested,
+                discard_retained_filesystem: false,
                 persist_intent,
             },
         )
@@ -973,6 +1007,7 @@ impl SandboxManagerService {
                 completion: CleanupCompletion::DeleteRow,
                 immediate_kill: false,
                 guest_flush: crate::db::cleanup_jobs::GuestFlush::Unrequested,
+                discard_retained_filesystem: false,
                 persist_intent: true,
             },
         )
@@ -1019,7 +1054,7 @@ impl SandboxManagerService {
         require_template_owner: bool,
     ) -> Result<CleanupAdmission, CleanupAdmissionError> {
         let template_filter = template_filter
-            .map(pplx_space_common_core::types::TemplateName::parse)
+            .map(pplx_space_template_model::TemplateName::parse)
             .transpose()
             .map_err(|error| {
                 Status::invalid_argument(format!("invalid template filter: {error}"))
@@ -1052,6 +1087,77 @@ impl SandboxManagerService {
                 persist_intent,
                 immediate_kill,
                 guest_flush,
+                discard_retained_filesystem: false,
+            },
+        )
+        .await
+    }
+
+    /// Why a capture of this retained sandbox may still be finishing, if it
+    /// may: its suspend attempt is inside the recovery window in which a
+    /// capture can still converge, a backup upload of its artifacts is
+    /// pending, running or cancelling, or its runtime is live or can't be read
+    /// to be gone. Past the window an unresolved receipt doesn't block: that
+    /// is the evidence the retention policy keeps for this operator recovery.
+    fn discard_capture_unfinished(
+        &self,
+        conn: &crate::db::Connection,
+        sandbox_id: &str,
+    ) -> Result<Option<&'static str>, Status> {
+        let read_error = |error: crate::db::Error| {
+            Status::internal(format!(
+                "inspect capture evidence during discard admission failed: {error}"
+            ))
+        };
+        if crate::db::read::suspend_attempt(conn, sandbox_id)
+            .map_err(read_error)?
+            .is_some_and(|attempt| {
+                crate::service::retained_filesystem_discard::attempt_inside_window(
+                    attempt.started_at,
+                    jiff::Timestamp::now().as_second(),
+                    crate::service::retained_filesystem_discard::discard_attempt_window(),
+                )
+            })
+        {
+            return Ok(Some("its suspend attempt is inside its recovery window"));
+        }
+        if crate::db::read::snapshot_upload_in_flight(conn, sandbox_id).map_err(read_error)? {
+            return Ok(Some("a backup upload of its artifacts is in flight"));
+        }
+        // The fallible probe: an unreadable runtime path isn't a confirmed exit.
+        Ok(match self.capture_runtime_observation(sandbox_id) {
+            crate::service::suspend_snapshot_publication::RuntimeObservation::Gone => None,
+            crate::service::suspend_snapshot_publication::RuntimeObservation::Live => {
+                Some("its runtime is live")
+            }
+            crate::service::suspend_snapshot_publication::RuntimeObservation::Unknown => {
+                Some("its runtime's liveness can't be read")
+            }
+        })
+    }
+
+    /// Admit an operator's discard delete of `sandbox_id`: the delete
+    /// [`Self::admit_selected_cleanup`] admits, except that it proceeds only
+    /// for a row whose retained filesystem may be its only copy and refuses
+    /// every other row with [`CleanupAdmissionError::DiscardNotApplicable`].
+    pub(super) async fn admit_retained_filesystem_discard(
+        &self,
+        sandbox_id: SandboxId,
+        persist_intent: bool,
+    ) -> Result<CleanupAdmission, CleanupAdmissionError> {
+        self.admit_lifecycle_cleanup_inner(
+            sandbox_id,
+            CleanupAdmissionSpec {
+                mode: CleanupAdmissionMode::Unfenced,
+                template_filter: None,
+                require_template_owner: false,
+                target_state: SandboxState::Deleting,
+                keep_filesystem: false,
+                completion: CleanupCompletion::DeleteRow,
+                persist_intent,
+                immediate_kill: false,
+                guest_flush: crate::db::cleanup_jobs::GuestFlush::Unrequested,
+                discard_retained_filesystem: true,
             },
         )
         .await
@@ -1070,6 +1176,28 @@ impl SandboxManagerService {
         )
         .lock_owned()
         .await;
+        // A backup being admitted (`enqueue_artifact_backup`) holds the
+        // artifact lock from reading the row until its upload job is
+        // persisted, and the discard's upload check sees only a persisted job.
+        // So a discard is admitted under that lock too, taken after the fence
+        // and without waiting, as eviction takes it: a backup holding it
+        // refuses the discard, and one that waits for it finds the row
+        // `deleting` and refuses itself. Never waiting keeps the order free of
+        // cycles with a cleanup's finalization, which holds the fence and
+        // waits for this lock. The guard moves into the admission task with
+        // the fence, so a cancelled caller can't release it before the claim
+        // commits, and it's dropped before the cleanup runs.
+        let artifact_guard = if spec.discard_retained_filesystem {
+            let Some(guard) = self.write_gate.try_lock(&id, DrainCompatible::Cleanup) else {
+                return Err(CleanupAdmissionError::DiscardCaptureUnfinished {
+                    sandbox_id,
+                    reason: "its artifacts are locked, as by a backup being admitted",
+                });
+            };
+            Some(guard)
+        } else {
+            None
+        };
         let permit = Arc::clone(&self.cleanup_io)
             .acquire_owned()
             .await
@@ -1081,6 +1209,7 @@ impl SandboxManagerService {
         let result = tokio::task::spawn_blocking(move || {
             let _entered = span.enter();
             let _permit = permit;
+            let _artifact = artifact_guard;
             let _writer = service.state_writer_lease("CleanupAdmission")?;
             // Ownership travels with the transaction if its caller disappears.
             let result = service.admit_lifecycle_cleanup_fenced(sandbox_id, spec, fence);
@@ -1121,15 +1250,22 @@ impl SandboxManagerService {
             persist_intent,
             immediate_kill,
             guest_flush,
+            discard_retained_filesystem,
         } = spec;
         // Fenced callers depend on readable generation lineage. Auto-lifecycle
         // deletion requires the lifecycle claim and intent write to be atomic;
         // observed-generation cleanup retains its best-effort local cleanup
         // fallback when those writes fail.
         let require_selection_check = template_filter.is_some() || require_template_owner;
-        let require_generation_inspection =
-            mode.requires_generation_inspection() || require_selection_check;
-        let require_atomic_admission = mode.requires_atomic_admission() || require_selection_check;
+        // A discard must reach the erase-safety check below or do nothing, so
+        // a persistence failure refuses it instead of admitting best-effort
+        // cleanup.
+        let require_generation_inspection = mode.requires_generation_inspection()
+            || require_selection_check
+            || discard_retained_filesystem;
+        let require_atomic_admission = mode.requires_atomic_admission()
+            || require_selection_check
+            || discard_retained_filesystem;
         let sandbox_id_string = sandbox_id.to_string();
         let db = self
             .db
@@ -1236,26 +1372,53 @@ impl SandboxManagerService {
                     ))
                 })?
                 .map(|row| (row.state, row.erase_safety()));
-            match erase_safety {
-                Some((state, crate::db::SandboxEraseSafety::SuspendPublicationPending)) => {
-                    tracing::info!(
-                        sandbox_id = %sandbox_id,
-                        state = %state,
-                        "deferring delete: suspend state awaits publication to the cluster"
-                    );
-                    return Err(CleanupAdmissionError::SuspendPublicationPending {
+            if discard_retained_filesystem {
+                // A discard is the one delete that may erase a retained only
+                // copy, and it erases nothing else.
+                if !matches!(
+                    erase_safety,
+                    Some((_, crate::db::SandboxEraseSafety::RetainedFilesystemOnlyCopy))
+                ) {
+                    return Err(CleanupAdmissionError::DiscardNotApplicable { sandbox_id });
+                }
+                // Nor may it race a capture that can still finish. The window
+                // and upload reads run in the admission transaction under the
+                // cleanup lock, and a retained row can't begin a new suspend or
+                // upload, so neither reopens once closed. The runtime probe
+                // reads the host, not the database; it refuses unless the
+                // runtime is confirmed gone.
+                if let Some(reason) =
+                    self.discard_capture_unfinished(&transaction, &sandbox_id_string)?
+                {
+                    return Err(CleanupAdmissionError::DiscardCaptureUnfinished {
                         sandbox_id,
-                        state,
+                        reason,
                     });
                 }
-                Some((_, crate::db::SandboxEraseSafety::RetainedFilesystemOnlyCopy)) => {
-                    tracing::warn!(
-                        sandbox_id = %sandbox_id,
-                        "deferring delete: failed suspend filesystem may be the only copy"
-                    );
-                    return Err(CleanupAdmissionError::RetainedFilesystemOnlyCopy { sandbox_id });
+            } else {
+                match erase_safety {
+                    Some((state, crate::db::SandboxEraseSafety::SuspendPublicationPending)) => {
+                        tracing::info!(
+                            sandbox_id = %sandbox_id,
+                            state = %state,
+                            "deferring delete: suspend state awaits publication to the cluster"
+                        );
+                        return Err(CleanupAdmissionError::SuspendPublicationPending {
+                            sandbox_id,
+                            state,
+                        });
+                    }
+                    Some((_, crate::db::SandboxEraseSafety::RetainedFilesystemOnlyCopy)) => {
+                        tracing::warn!(
+                            sandbox_id = %sandbox_id,
+                            "deferring delete: failed suspend filesystem may be the only copy"
+                        );
+                        return Err(CleanupAdmissionError::RetainedFilesystemOnlyCopy {
+                            sandbox_id,
+                        });
+                    }
+                    Some((_, crate::db::SandboxEraseSafety::Safe)) | None => {}
                 }
-                Some((_, crate::db::SandboxEraseSafety::Safe)) | None => {}
             }
         }
         let current_execution_generation =
@@ -1320,9 +1483,9 @@ impl SandboxManagerService {
             {
                 Ok(admission) => admission,
                 Err(error @ crate::db::auto_lifecycle_delete_receipts::AutoLifecycleDeleteEvidenceError::PolicyChanged) => {
-                    pplx_space_metrics::sandbox::worker::auto_lifecycle_delete_admission(
-                        pplx_space_metrics::sandbox::worker::AutoLifecycleDeleteAdmissionDisposition::Failed,
-                        pplx_space_metrics::sandbox::worker::AutoLifecycleDeleteAdmissionReason::PolicyChanged,
+                    crate::metrics::sandbox::worker::auto_lifecycle_delete_admission(
+                        crate::metrics::sandbox::worker::AutoLifecycleDeleteAdmissionDisposition::Failed,
+                        pplx_space_sbx_mgr_store::metrics::AutoLifecycleDeleteAdmissionReason::PolicyChanged,
                     );
                     emit_sandbox_event(
                         &sandbox_id_string,
@@ -1340,9 +1503,9 @@ impl SandboxManagerService {
                     });
                 }
                 Err(error @ crate::db::auto_lifecycle_delete_receipts::AutoLifecycleDeleteEvidenceError::AuthorityChanged { .. }) => {
-                    pplx_space_metrics::sandbox::worker::auto_lifecycle_delete_admission(
-                        pplx_space_metrics::sandbox::worker::AutoLifecycleDeleteAdmissionDisposition::Failed,
-                        pplx_space_metrics::sandbox::worker::AutoLifecycleDeleteAdmissionReason::AuthorityChanged,
+                    crate::metrics::sandbox::worker::auto_lifecycle_delete_admission(
+                        crate::metrics::sandbox::worker::AutoLifecycleDeleteAdmissionDisposition::Failed,
+                        pplx_space_sbx_mgr_store::metrics::AutoLifecycleDeleteAdmissionReason::AuthorityChanged,
                     );
                     emit_sandbox_event(
                         &sandbox_id_string,
@@ -1386,8 +1549,8 @@ impl SandboxManagerService {
                             .error("auto-lifecycle delete lacks durable publication authority"),
                     );
                 }
-                pplx_space_metrics::sandbox::worker::auto_lifecycle_delete_admission(
-                    pplx_space_metrics::sandbox::worker::AutoLifecycleDeleteAdmissionDisposition::Blocked,
+                crate::metrics::sandbox::worker::auto_lifecycle_delete_admission(
+                    crate::metrics::sandbox::worker::AutoLifecycleDeleteAdmissionDisposition::Blocked,
                     reason.metric_reason(),
                 );
                 return Err(CleanupAdmissionError::AutoLifecycleDeleteBlocked {
@@ -1401,10 +1564,10 @@ impl SandboxManagerService {
         };
         let guest_flush = guest_flush.for_superseded_state(
             crate::db::read::sandbox_view(&transaction, &sandbox_id_string)
-                .current_state_label()
+                .current_status()
                 .ok()
                 .flatten()
-                .and_then(|state| state.parse().ok()),
+                .and_then(Result::ok),
         );
         match crate::db::update_state_superseding_activation_in_transaction(
             &transaction,
@@ -1507,7 +1670,7 @@ impl SandboxManagerService {
                     let receipt = match crate::db::auto_lifecycle_delete_receipts::insert_pending_receipt(
                             &transaction,
                             crate::auto_lifecycle_delete_receipts::AutoLifecycleDeleteReceipt {
-                            receipt_id: pplx_space_common_core::types::AutoLifecycleDeleteReceiptId::generate(),
+                            receipt_id: pplx_space_sandbox_model::AutoLifecycleDeleteReceiptId::generate(),
                             sandbox_id,
                             execution_generation: evidence.execution_generation,
                         route_activation_id: evidence.activation_attempt_id,
@@ -1516,9 +1679,9 @@ impl SandboxManagerService {
                         ) {
                             Ok(receipt) => receipt,
                             Err(crate::db::auto_lifecycle_delete_receipts::InsertPendingReceiptError::Conflict(error)) => {
-                                pplx_space_metrics::sandbox::worker::auto_lifecycle_delete_admission(
-                                    pplx_space_metrics::sandbox::worker::AutoLifecycleDeleteAdmissionDisposition::Failed,
-                                    pplx_space_metrics::sandbox::worker::AutoLifecycleDeleteAdmissionReason::ReceiptConflict,
+                                crate::metrics::sandbox::worker::auto_lifecycle_delete_admission(
+                                    crate::metrics::sandbox::worker::AutoLifecycleDeleteAdmissionDisposition::Failed,
+                                    pplx_space_sbx_mgr_store::metrics::AutoLifecycleDeleteAdmissionReason::ReceiptConflict,
                                 );
                                 tracing::debug!(sandbox_id = %sandbox_id, %error, "auto-lifecycle delete receipt evidence conflicts with the current claim");
                                 return Err(CleanupAdmissionError::AutoLifecycleDeleteReceiptConflict {
@@ -1535,8 +1698,8 @@ impl SandboxManagerService {
                     (
                     Some(receipt),
                     Some((
-                        pplx_space_metrics::sandbox::worker::AutoLifecycleDeleteAdmissionDisposition::ReceiptClaimed,
-                        pplx_space_metrics::sandbox::worker::AutoLifecycleDeleteAdmissionReason::ClusterFenced,
+                        crate::metrics::sandbox::worker::AutoLifecycleDeleteAdmissionDisposition::ReceiptClaimed,
+                        pplx_space_sbx_mgr_store::metrics::AutoLifecycleDeleteAdmissionReason::ClusterFenced,
                     )),
                 )
                 }
@@ -1553,7 +1716,7 @@ impl SandboxManagerService {
                     (
                     None,
                     Some((
-                        pplx_space_metrics::sandbox::worker::AutoLifecycleDeleteAdmissionDisposition::Receiptless,
+                        crate::metrics::sandbox::worker::AutoLifecycleDeleteAdmissionDisposition::Receiptless,
                         reason.metric_reason(),
                     )),
                 )
@@ -1620,10 +1783,7 @@ impl SandboxManagerService {
             ));
         }
         if let Some((disposition, reason)) = admission_metric {
-            pplx_space_metrics::sandbox::worker::auto_lifecycle_delete_admission(
-                disposition,
-                reason,
-            );
+            crate::metrics::sandbox::worker::auto_lifecycle_delete_admission(disposition, reason);
         }
         Ok(CleanupAdmission::persisted(
             sandbox_id,
@@ -1636,7 +1796,7 @@ impl SandboxManagerService {
     pub(super) async fn dispatch_cleanup_if_generation_current<F, Fut>(
         db: &crate::db::SharedConnection,
         sandbox_id: &str,
-        expected_execution_generation: Option<pplx_space_common_core::types::ExecutionGeneration>,
+        expected_execution_generation: Option<pplx_space_sandbox_model::ExecutionGeneration>,
         cleanup_fence: &(impl CleanupFenceAuthorization + ?Sized),
         dispatch: F,
     ) -> Result<CleanupDispatchDisposition, Status>
@@ -1832,22 +1992,22 @@ impl SandboxManagerService {
             .update_network_counters(sandbox_id, network_tx_bytes, network_rx_bytes)
             .await;
 
-        {
-            let Ok(db) = self.db_conn() else {
-                return fallback;
-            };
-            if let Err(error) = crate::db::update_network_counters(
+        // Persisting the counters is best effort: they only rise, so a write
+        // skipped while the database is busy is made by a later poll. A
+        // stats poll never waits for the database lock here.
+        if let Ok(db) = self.db.try_lock()
+            && let Err(error) = crate::db::update_network_counters(
                 &db,
                 sandbox_id,
                 network_tx_bytes,
                 network_rx_bytes,
-            ) {
-                tracing::warn!(
-                    sandbox_id = %sandbox_id,
-                    %error,
-                    "failed to persist live net-gateway counters"
-                );
-            }
+            )
+        {
+            tracing::warn!(
+                sandbox_id = %sandbox_id,
+                %error,
+                "failed to persist live net-gateway counters"
+            );
         }
 
         NetGatewayStatsSnapshot {
@@ -1964,9 +2124,8 @@ impl SandboxManagerService {
         job_id: Option<&JobId>,
     ) -> CleanupFinalizationOutcome {
         let artifact_guard = self
-            .auto_lifecycle
-            .artifact_lock(sandbox_id)
-            .lock_owned()
+            .write_gate
+            .lock(sandbox_id, DrainCompatible::Cleanup)
             .await;
         let owned_sandbox_id = sandbox_id.to_owned();
         // Inspected under the artifact lock, which the completion below keeps.
@@ -2088,7 +2247,7 @@ impl SandboxManagerService {
         db: &crate::db::SharedConnection,
         sandbox_id: &str,
         completion: CleanupCompletion,
-        expected_execution_generation: Option<pplx_space_common_core::types::ExecutionGeneration>,
+        expected_execution_generation: Option<pplx_space_sandbox_model::ExecutionGeneration>,
         auto_lifecycle_delete_receipt: Option<
             crate::auto_lifecycle_delete_receipts::AutoLifecycleDeleteReceipt,
         >,
@@ -2109,7 +2268,7 @@ impl SandboxManagerService {
         db: &crate::db::SharedConnection,
         sandbox_id: &str,
         completion: CleanupCompletion,
-        expected_execution_generation: Option<pplx_space_common_core::types::ExecutionGeneration>,
+        expected_execution_generation: Option<pplx_space_sandbox_model::ExecutionGeneration>,
         auto_lifecycle_delete_receipt: Option<
             crate::auto_lifecycle_delete_receipts::AutoLifecycleDeleteReceipt,
         >,
@@ -2613,6 +2772,15 @@ impl SandboxManagerService {
             if completion == CleanupCompletion::DeletePoolClone {
                 admit_prepared_clone_disposal_attempt(&self.db, sandbox_id, job_id)?;
             }
+            // Restore compensation retains its entry artifact; it must not
+            // submit that older capture under the interrupted execution.
+            if completion == CleanupCompletion::MarkSuspended && cleanup_id.is_none()
+                && let Some(outcome) = self.ensure_suspend_backup_before_cleanup(
+                    sandbox_id, published_artifact.as_ref(), job_id, jiff::Timestamp::now,
+                ).await?
+            {
+                return Ok(outcome);
+            }
             let dispatch_target = prepare_dispatch().await?;
 
             let dispatch = Self::dispatch_cleanup_if_generation_current(
@@ -2841,7 +3009,7 @@ impl SandboxManagerService {
                 })?;
             request.completion == CleanupCompletion::DeleteRow
                 && crate::db::read::sandbox_view(&db, sandbox_id)
-                    .current_state_label()
+                    .current_status()
                     .map_err(|error| {
                         Status::unavailable(format!(
                             "inspect sandbox after unpersisted delete: {error}"
@@ -2855,26 +3023,64 @@ impl SandboxManagerService {
         )?;
         if row_missing {
             // A late legacy Delete can arrive after durable deletion removed
-            // the row. Durable DeleteRow completes only after node-manager
-            // verified the canonical cache directory absent, so a missing row
-            // with no cache directory is completed deletion: not authority to
-            // send an unfenced node cleanup or acknowledge it. A rowless
-            // sandbox whose cache directory remains was selected from disk and
-            // is not deleted; keep it retryable rather than reporting success.
-            let cache_dir = self.sandbox_cache_root().join(sandbox_id);
-            return match std::fs::symlink_metadata(&cache_dir) {
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                Ok(_) => Err(Status::unavailable(format!(
-                    "sandbox {sandbox_id} has no row but {} remains; retain resources",
-                    cache_dir.display()
-                ))),
-                Err(error) => Err(Status::unavailable(format!(
-                    "inspect rowless sandbox cache {}: {error}; retain resources",
-                    cache_dir.display()
-                ))),
-            };
+            // the row: not authority to send an unfenced node cleanup or
+            // acknowledge it.
+            return self.rowless_cleanup_outcome(sandbox_id, Ok(()));
         }
-        node_dispatch().await
+        let dispatched = node_dispatch().await;
+        // Durable deletion can remove the row while this cleanup runs, most
+        // often while a Stop's guest flush waits on a guest that is already
+        // gone. The dispatch then fails reading the row's execution fence, and
+        // the sandbox no longer exists.
+        match dispatched {
+            Err(error) if self.sandbox_row_is_absent(sandbox_id) => {
+                let completed = if request.completion == CleanupCompletion::DeleteRow {
+                    Ok(())
+                } else {
+                    Err(Status::not_found(format!(
+                        "sandbox {sandbox_id} was deleted"
+                    )))
+                };
+                tracing::debug!(%error, sandbox_id, "sandbox row removed during unpersisted cleanup");
+                self.rowless_cleanup_outcome(sandbox_id, completed)
+            }
+            dispatched => dispatched,
+        }
+    }
+
+    /// Whether the row is definitely gone. A failed read is not absence.
+    fn sandbox_row_is_absent(&self, sandbox_id: &str) -> bool {
+        let Ok(db) = self.db.lock() else {
+            return false;
+        };
+        matches!(
+            crate::db::read::sandbox_view(&db, sandbox_id).current_status(),
+            Ok(None)
+        )
+    }
+
+    /// Durable DeleteRow completes only after node-manager verified the
+    /// canonical cache directory absent, so a missing row with no cache
+    /// directory is completed deletion and yields `completed`. A rowless
+    /// sandbox whose cache directory remains was selected from disk and is
+    /// not deleted; keep it retryable rather than reporting either outcome.
+    fn rowless_cleanup_outcome(
+        &self,
+        sandbox_id: &str,
+        completed: Result<(), Status>,
+    ) -> Result<(), Status> {
+        let cache_dir = self.sandbox_cache_root().join(sandbox_id);
+        match std::fs::symlink_metadata(&cache_dir) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => completed,
+            Ok(_) => Err(Status::unavailable(format!(
+                "sandbox {sandbox_id} has no row but {} remains; retain resources",
+                cache_dir.display()
+            ))),
+            Err(error) => Err(Status::unavailable(format!(
+                "inspect rowless sandbox cache {}: {error}; retain resources",
+                cache_dir.display()
+            ))),
+        }
     }
 
     pub(super) fn schedule_async_cleanup(&self, request: AsyncCleanupRequest) {
@@ -2940,8 +3146,8 @@ impl SandboxManagerService {
 
         match persist() {
             Ok(crate::db::CleanupEpisodeRequestOutcome::Requested) => {
-                pplx_space_metrics::sandbox::worker::activation_cleanup(
-                    pplx_space_metrics::sandbox::worker::ActivationCleanupOutcome::Requested,
+                crate::metrics::sandbox::worker::activation_cleanup(
+                    crate::metrics::sandbox::worker::ActivationCleanupOutcome::Requested,
                 );
                 self.schedule_async_cleanup(request);
             }
@@ -2953,8 +3159,8 @@ impl SandboxManagerService {
                 );
             }
             Ok(crate::db::CleanupEpisodeRequestOutcome::Superseded) => {
-                pplx_space_metrics::sandbox::worker::activation_cleanup(
-                    pplx_space_metrics::sandbox::worker::ActivationCleanupOutcome::Superseded,
+                crate::metrics::sandbox::worker::activation_cleanup(
+                    crate::metrics::sandbox::worker::ActivationCleanupOutcome::Superseded,
                 );
                 tracing::warn!(
                     sandbox_id = %request.sandbox_id,
@@ -2988,8 +3194,8 @@ impl SandboxManagerService {
                             });
                         match persisted {
                             Ok(crate::db::CleanupEpisodeRequestOutcome::Requested) => {
-                                pplx_space_metrics::sandbox::worker::activation_cleanup(
-                                    pplx_space_metrics::sandbox::worker::ActivationCleanupOutcome::Requested,
+                                crate::metrics::sandbox::worker::activation_cleanup(
+                                    crate::metrics::sandbox::worker::ActivationCleanupOutcome::Requested,
                                 );
                                 service.schedule_async_cleanup(request);
                                 return;
@@ -3014,8 +3220,8 @@ impl SandboxManagerService {
 }
 
 fn guest_flush_is_qualified(
-    image: pplx_space_common_core::types::guest_image::GuestImageContract,
-    execution: Option<&pplx_space_common_core::types::ExecutionMetadata>,
+    image: pplx_space_execution_spec::guest_image::GuestImageContract,
+    execution: Option<&pplx_space_execution_spec::ExecutionMetadata>,
 ) -> bool {
     image.expects_agent()
         && pplx_space_execution_catalog::guest::GuestProfile::for_existing(execution, image)
@@ -3045,9 +3251,9 @@ impl SandboxManagerService {
         )
         .await;
         match flushed {
-            Ok(()) => pplx_space_metrics::sandbox::worker::stop_guest_flush("flushed"),
+            Ok(()) => crate::metrics::sandbox::worker::stop_guest_flush("flushed"),
             Err(error) => {
-                pplx_space_metrics::sandbox::worker::stop_guest_flush("failed");
+                crate::metrics::sandbox::worker::stop_guest_flush("failed");
                 tracing::warn!(
                     %sandbox_id,
                     %error,
@@ -3104,7 +3310,7 @@ impl SandboxManagerService {
 #[derive(Debug, thiserror::Error)]
 pub(super) enum StopFlushError {
     #[error("invalid sandbox id: {0}")]
-    SandboxId(#[source] pplx_space_common_core::types::SandboxIdParseError),
+    SandboxId(#[source] pplx_space_sandbox_model::SandboxIdParseError),
     #[error("the VM is not running")]
     VmNotRunning,
     #[error("cannot read the execution fence: {0}")]

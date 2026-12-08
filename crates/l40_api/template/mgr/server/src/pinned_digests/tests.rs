@@ -1,8 +1,10 @@
+use rusqlite::params;
+
 use super::*;
 
 fn store_with_in_memory_db() -> PinnedDigestsStore {
     let conn = crate::db::test_conn();
-    PinnedDigestsStore::new(Arc::new(Mutex::new(conn)))
+    PinnedDigestsStore::new(crate::db::SharedConnection::new(conn))
 }
 
 #[test]
@@ -18,13 +20,14 @@ fn upsert_release_replaces_metadata_on_conflict() {
 
     let (release_id, release_created_at): (String, String) = {
         let conn = store.conn.lock().unwrap();
-        conn.query_row(
-            "SELECT release_id, release_created_at FROM template_pinned_releases
+        conn.raw()
+            .query_row(
+                "SELECT release_id, release_created_at FROM template_pinned_releases
              WHERE name = ?1 AND content_hash = ?2",
-            params!["seed", "sha256:aa"],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .unwrap()
+                params!["seed", "sha256:aa"],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
     };
     assert_eq!(release_id, "rel-2");
     assert_eq!(release_created_at, "2026-02-01T00:00:00Z");
@@ -34,7 +37,14 @@ fn upsert_release_replaces_metadata_on_conflict() {
 fn list_pinned_hashes_unions_tag_and_release_pins() {
     let store = store_with_in_memory_db();
 
-    store.upsert_tag("seed", "latest", "sha256:aa").unwrap();
+    store
+        .upsert_tag(
+            "seed",
+            "latest",
+            crate::db::TemplateCachePartition::Legacy,
+            "sha256:aa",
+        )
+        .unwrap();
     store
         .upsert_release("seed", "sha256:aa", "rel-1", "2026-01-01T00:00:00Z")
         .unwrap();
@@ -60,6 +70,7 @@ fn prune_without_local_builds_drops_phantom_pins_only() {
             &crate::db::BuildUpsert {
                 name: "seed",
                 content_hash: "sha256:aa",
+                cache_partition: crate::db::TemplateCachePartition::Legacy,
                 build_date: "2026-01-01T00:00:00Z",
                 manifest_json: "{}",
                 runtime: "fc",
@@ -70,12 +81,24 @@ fn prune_without_local_builds_drops_phantom_pins_only() {
         )
         .unwrap();
     }
-    store.upsert_tag("seed", "latest", "sha256:aa").unwrap();
+    store
+        .upsert_tag(
+            "seed",
+            "latest",
+            crate::db::TemplateCachePartition::Legacy,
+            "sha256:aa",
+        )
+        .unwrap();
     store
         .upsert_release("seed", "sha256:aa", "rel-1", "2026-01-01T00:00:00Z")
         .unwrap();
     store
-        .upsert_tag("app-runtime", "latest", "sha256:missing")
+        .upsert_tag(
+            "app-runtime",
+            "latest",
+            crate::db::TemplateCachePartition::Legacy,
+            "sha256:missing",
+        )
         .unwrap();
     store
         .upsert_release(
@@ -245,11 +268,30 @@ fn prune_releases_outside_preserves_prior_pin_when_keep_set_includes_it() {
 fn prune_tags_outside_drops_only_removed_tuples() {
     let store = store_with_in_memory_db();
 
-    store.upsert_tag("seed", "latest", "sha256:aa").unwrap();
     store
-        .upsert_tag("code-runtime", "latest", "sha256:bb")
+        .upsert_tag(
+            "seed",
+            "latest",
+            crate::db::TemplateCachePartition::Legacy,
+            "sha256:aa",
+        )
         .unwrap();
-    store.upsert_tag("seed", "stable", "sha256:cc").unwrap();
+    store
+        .upsert_tag(
+            "code-runtime",
+            "latest",
+            crate::db::TemplateCachePartition::Legacy,
+            "sha256:bb",
+        )
+        .unwrap();
+    store
+        .upsert_tag(
+            "seed",
+            "stable",
+            crate::db::TemplateCachePartition::Legacy,
+            "sha256:cc",
+        )
+        .unwrap();
 
     store
         .prune_tags_outside(&[
@@ -261,4 +303,61 @@ fn prune_tags_outside_drops_only_removed_tuples() {
     let mut hashes = store.list_pinned_hashes_for_template("seed").unwrap();
     hashes.sort();
     assert_eq!(hashes, vec!["sha256:aa".to_string()]);
+}
+
+#[test]
+fn tag_pins_of_partitions_the_node_no_longer_runs_are_pruned() {
+    use crate::db::TemplateCachePartition;
+    let store = store_with_in_memory_db();
+    let runnable = TemplateCachePartition::from_key(&format!("sha256:{}", "1".repeat(64))).unwrap();
+    let retired = TemplateCachePartition::from_key(&format!("sha256:{}", "2".repeat(64))).unwrap();
+    for partition in [TemplateCachePartition::Legacy, runnable, retired] {
+        store
+            .upsert_tag("seed", "latest", partition, "sha256:aa")
+            .unwrap();
+    }
+
+    // The legacy partition is kept even when the list omits it.
+    assert_eq!(store.prune_tag_partitions_outside(&[runnable]).unwrap(), 1);
+
+    let conn = store.conn.lock().unwrap();
+    let left: Vec<String> = crate::db::tag_pins_for_test(
+        &conn,
+        &[
+            ("seed", "latest", TemplateCachePartition::Legacy),
+            ("seed", "latest", runnable),
+            ("seed", "latest", retired),
+        ],
+    )
+    .into_iter()
+    .map(|(_, _, partition)| partition.key())
+    .collect();
+    assert_eq!(left, vec![String::new(), runnable.key()]);
+}
+
+#[test]
+fn deleting_a_tag_pin_drops_only_that_partition_s() {
+    use crate::db::TemplateCachePartition;
+    let store = store_with_in_memory_db();
+    let twin = TemplateCachePartition::from_key(&format!("sha256:{}", "1".repeat(64))).unwrap();
+    // Each partition's pin holds its own digest, so the pinned digests left
+    // name the partitions whose pins are left, read without deleting.
+    store
+        .upsert_tag(
+            "seed",
+            "latest",
+            TemplateCachePartition::Legacy,
+            "sha256:aa",
+        )
+        .unwrap();
+    store
+        .upsert_tag("seed", "latest", twin, "sha256:bb")
+        .unwrap();
+    store.delete_tag("seed", "latest", twin).unwrap();
+
+    let conn = store.conn.lock().unwrap();
+    assert_eq!(
+        crate::db::list_pinned_build_keys(&conn).unwrap(),
+        vec![("seed".to_string(), "sha256:aa".to_string())]
+    );
 }

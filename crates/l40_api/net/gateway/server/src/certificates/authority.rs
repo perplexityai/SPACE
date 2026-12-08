@@ -10,11 +10,11 @@ use arc_swap::ArcSwapOption;
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use jiff::Timestamp;
 use pplx_space_net_common::DomainName;
-use pplx_space_spaced_common::proto::host_control::{
+use pplx_space_spaced_client::{LazyClient, connect_uds_channel};
+use pplx_space_spaced_protocol::proto::host_control::{
     IssueGatewayIntermediateCertificateRequest, IssueGatewayIntermediateCertificateResponse,
     host_control_client::HostControlClient,
 };
-use pplx_space_spaced_common::{LazyClient, connect_uds_channel};
 use rcgen::{
     CertificateParams, DnType, ExtendedKeyUsagePurpose, KeyPair, KeyUsagePurpose, PublicKeyData,
 };
@@ -25,7 +25,7 @@ use x509_parser::prelude::{FromDer, X509Certificate};
 
 use crate::ingress::ServicePortIngressState;
 use crate::state::{GatewayNetworkState, ReadinessObserver};
-use pplx_space_metrics::gateway::readiness::{self as metrics, Outcome};
+use pplx_space_sandbox_metrics::gateway_readiness::{self as metrics, Outcome};
 
 const MAX_CERTIFICATE_BYTES: usize = 16 * 1024;
 const LEAF_LIFETIME_SECS: i64 = 86_400;
@@ -35,11 +35,9 @@ const LEAF_COMMON_NAME: &str = "SPACE Gateway";
 // or idempotency contract applies to a certificate signed locally by that node.
 
 fn launch_capability(
-    env: &dyn pplx_space_common_core::env::Environment,
+    env: &dyn pplx_space_env_vars::Environment,
 ) -> Result<zeroize::Zeroizing<Vec<u8>>, Status> {
-    parse_launch_capability(
-        env.var(pplx_space_common_core::host::linux::gateway::LAUNCH_CAPABILITY_ENV),
-    )
+    parse_launch_capability(env.var(pplx_space_host_layout::gateway::LAUNCH_CAPABILITY_ENV))
 }
 
 fn parse_launch_capability(
@@ -357,7 +355,7 @@ impl GatewayAuthority {
         shutdown: CancellationToken,
     ) -> Self {
         Self::from_environment_impl(
-            &pplx_space_common_core::env::ProcessEnvironment,
+            &pplx_space_env_vars::ProcessEnvironment,
             socket,
             identity,
             shutdown,
@@ -365,7 +363,7 @@ impl GatewayAuthority {
     }
     #[cfg(any(test, feature = "test-support"))]
     pub fn from_environment(
-        env: &dyn pplx_space_common_core::env::Environment,
+        env: &dyn pplx_space_env_vars::Environment,
         socket: PathBuf,
         identity: ServicePortIngressState,
         shutdown: CancellationToken,
@@ -374,7 +372,7 @@ impl GatewayAuthority {
     }
 
     fn from_environment_impl(
-        env: &dyn pplx_space_common_core::env::Environment,
+        env: &dyn pplx_space_env_vars::Environment,
         socket: PathBuf,
         identity: ServicePortIngressState,
         shutdown: CancellationToken,
@@ -472,7 +470,7 @@ impl GatewayAuthority {
                 })
                 .await?;
             let mut client = HostControlClient::new(
-                pplx_space_common_svc::bootstrap::wrap_grpc_client_channel(channel),
+                pplx_space_common_grpc::trace_grpc_client_transport(channel),
             )
             .max_decoding_message_size(2 * MAX_CERTIFICATE_BYTES + 1024);
             let mut request = tonic::Request::new(IssueGatewayIntermediateCertificateRequest {

@@ -146,7 +146,7 @@ impl TryFrom<&str> for LoopDeviceTarget {
 /// itself, so the startup pass and the live slot-increase pass cannot end up
 /// disagreeing about what the node was configured for.
 pub fn override_from_env() -> Option<String> {
-    pplx_space_common_core::env::test_hook_var(LOOP_DEVICE_TARGET_ENV)
+    pplx_space_test_hooks::test_hook_var(LOOP_DEVICE_TARGET_ENV)
 }
 
 /// Target to satisfy before a live slot-budget increase becomes visible, or
@@ -508,20 +508,20 @@ fn emit_capacity_telemetry(
 ) {
     match outcome {
         Ok(report) => {
-            pplx_space_metrics::node_manager::loop_device_capacity(report.present(), report.target);
-            pplx_space_metrics::node_manager::loop_devices_created(
+            crate::metrics::node_manager::loop_device_capacity(report.present(), report.target);
+            crate::metrics::node_manager::loop_devices_created(
                 report.kernel_devices_added,
                 report.device_nodes_created,
             );
         }
         Err(error) => {
-            pplx_space_metrics::node_manager::loop_device_capacity_failed(error.phase().as_str());
+            crate::metrics::node_manager::loop_device_capacity_failed(error.phase().as_str());
             let present = match error {
                 LoopCapacityError::CapacityNotReached { present, .. } => Some(*present),
                 _ => present_fallback(),
             };
             if let Some(present) = present {
-                pplx_space_metrics::node_manager::loop_device_capacity(present, target.get());
+                crate::metrics::node_manager::loop_device_capacity(present, target.get());
             }
         }
     }

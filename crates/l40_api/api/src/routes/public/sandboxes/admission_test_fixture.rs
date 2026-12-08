@@ -2,15 +2,28 @@
 //! one template release, one enabled default-shape pool config, and a number
 //! of ready slots, driven through the real Kubernetes substrate's pool store.
 
-use pplx_space_cluster_pool::{NewPoolSlot, WarmPoolStore};
-use pplx_space_common_core::sql;
-use pplx_space_common_core::types::{
-    ContentHash, Digest, IdempotencyKey, MemorySize, OrgId, SandboxId, TemplateName, UserId,
-    VcpuCount,
+use pplx_space_accounts::{OrgId, UserId};
+use pplx_space_accounts_store::{
+    NewOrganization, NewUser, OrganizationPatch, UserRole, organizations, users,
 };
+use pplx_space_byte_size::MemorySize;
+use pplx_space_cluster_pool::{ManualPoolConfigSpec, NewPoolSlot, WarmPoolStore};
+use pplx_space_content_digest::{ContentHash, Digest};
 use pplx_space_db_test_fixtures::{TestDb, TestDbResult, pg_test_db_with_max_connections};
+use pplx_space_execution_spec::VcpuCount;
+use pplx_space_guest_process::IdempotencyKey;
+use pplx_space_net_common::NetworkPolicyV1;
 use pplx_space_public_api::{CreateSandboxRequest, OperationId, SandboxOperationResponse};
-use sqlx::types::Json as SqlJson;
+use pplx_space_public_operation_store::operations;
+use pplx_space_sandbox_model::SandboxId;
+use pplx_space_template_model::{
+    TemplateDesiredState, TemplateId, TemplateName, TemplateTag, TemplateVisibility,
+};
+use pplx_space_template_release_store::registration;
+use pplx_space_template_store::{
+    release_tags,
+    templates::{self, NewTemplate},
+};
 use uuid::Uuid;
 
 use crate::controllers::{
@@ -59,65 +72,85 @@ impl AdmissionPoolFixture {
         let db = pg_test_db_with_max_connections(max_connections).await?;
         let org_id = OrgId::new();
         let user_id = UserId::new();
-        sqlx::query(sql!(
-            "INSERT INTO organizations (id, name, slug) VALUES ($1, 'Admission Pool Test', $2)"
-        ))
-        .bind(org_id)
-        .bind(format!("admission-pool-{org_id}"))
-        .execute(&db.pool)
+        organizations::create_organization(
+            &db.pool,
+            NewOrganization {
+                id: org_id,
+                name: "Admission Pool Test".to_string(),
+                slug: format!("admission-pool-{org_id}"),
+                parent_id: None,
+                theme_primary: None,
+                theme_secondary: None,
+                logo_url: None,
+            },
+        )
         .await?;
-        sqlx::query(sql!(
-            "INSERT INTO users (id, email, password_hash, display_name, org_id, role)
-             VALUES ($1, $2, 'x', 'Admission Pool', $3, 'member')"
-        ))
-        .bind(user_id)
-        .bind(format!("admission-pool-{user_id}@example.com"))
-        .bind(org_id)
-        .execute(&db.pool)
+        users::create_user(
+            &db.pool,
+            NewUser {
+                id: user_id,
+                email: format!("admission-pool-{user_id}@example.com"),
+                password_hash: "x".to_string(),
+                display_name: "Admission Pool".to_string(),
+                org_id,
+                role: UserRole::Member,
+            },
+        )
         .await?;
-        sqlx::query(sql!(
-            "INSERT INTO templates (id, name, org_id, visibility)
-             VALUES ($1, $2, NULL, 'generic')"
-        ))
-        .bind(Uuid::now_v7())
-        .bind(TEMPLATE)
-        .execute(&db.pool)
-        .await?;
-        let release_id = Uuid::now_v7();
+        templates::insert_if_absent(
+            &db.pool,
+            NewTemplate {
+                id: TemplateId::new(),
+                name: TEMPLATE,
+                description: None,
+                org_id: None,
+                visibility: TemplateVisibility::Generic,
+                network_policy: &NetworkPolicyV1::deny_all(),
+                desired_state: TemplateDesiredState::Present,
+            },
+        )
+        .await?
+        .ok_or("the fixture template is new")?;
         let content_hash = ContentHash::new(Digest::sha256([0x5a; 32]));
-        sqlx::query(sql!(
-            "INSERT INTO template_releases (id, template_name, type, hash)
-             VALUES ($1, $2, 'fc', $3)"
-        ))
-        .bind(release_id)
-        .bind(TEMPLATE)
-        .bind(content_hash.to_string())
-        .execute(&db.pool)
-        .await?;
-        sqlx::query(sql!(
-            "INSERT INTO template_release_tags (template_release_id, template_name, tag)
-             VALUES ($1, $2, 'latest')"
-        ))
-        .bind(release_id)
-        .bind(TEMPLATE)
-        .execute(&db.pool)
-        .await?;
-        let config_id = Uuid::now_v7();
-        sqlx::query(sql!(
-            "INSERT INTO kubernetes_pool_configs (
-                 id, template_release_id, vcpu, memory_mib, target_ready_slots,
-                 refill_per_tick, max_warming_slots, namespace, enabled
-             ) VALUES ($1, $2, $3, $4, 4, 1, 1, $5, TRUE)"
-        ))
-        .bind(config_id)
-        .bind(release_id)
-        .bind(VCPU as i32)
-        .bind(MEMORY_MIB as i32)
-        .bind(NAMESPACE)
-        .execute(&db.pool)
+        let release_id = registration::insert_release(
+            &mut *db.pool.acquire().await?,
+            TEMPLATE,
+            "fc",
+            &content_hash.to_string(),
+            None,
+            None,
+        )
+        .await?
+        .ok_or("the fixture release is new")?
+        .id;
+        release_tags::insert_if_absent(
+            &db.pool,
+            release_id,
+            TEMPLATE,
+            &TemplateTag::parse("latest")?,
+        )
+        .await?
+        .then_some(())
+        .ok_or("the fixture tag is new")?;
+        let config_id = WarmPoolStore::upsert_manual_config(
+            &mut *db.pool.acquire().await?,
+            release_id,
+            &ManualPoolConfigSpec {
+                vcpu: VCPU as i32,
+                memory_mib: MEMORY_MIB as i32,
+                disk_mib: None,
+                reset_disk_to_template_default: false,
+                target_ready_slots: 4,
+                refill_per_tick: 1,
+                max_warming_slots: 1,
+                namespace: NAMESPACE,
+                enabled: true,
+                encryptable: false,
+            },
+        )
         .await?;
 
-        let store = WarmPoolStore::new(db.pool.clone());
+        let store = WarmPoolStore::new(pplx_space_postgres_pool::Db::from(db.pool.clone()));
         let template_name = TemplateName::parse(TEMPLATE)?;
         let mut slots = Vec::with_capacity(ready_slots);
         for index in 0..ready_slots {
@@ -165,7 +198,7 @@ impl AdmissionPoolFixture {
     /// A controller over the real Kubernetes substrate and this database.
     pub(crate) fn controller(&self) -> SandboxController {
         Self::controller_with(
-            crate::controllers::substrate::kubernetes::tests::substrate_with_store(
+            crate::controllers::substrate::kubernetes::test_fixtures::substrate_with_store(
                 self.db.pool.clone(),
             ),
         )
@@ -220,7 +253,7 @@ impl AdmissionPoolFixture {
         request: CreateSandboxRequest,
     ) -> Result<SandboxOperationResponse, PublicApiError> {
         super::create_native_sandbox_operation(
-            &self.db.pool,
+            &pplx_space_postgres_pool::Db::from(self.db.pool.clone()),
             self.org_id,
             self.user_id,
             &IdempotencyKey::parse(idempotency_key).expect("fixture idempotency key parses"),
@@ -235,63 +268,100 @@ impl AdmissionPoolFixture {
 
     /// `(state, claim_id)` of a fixture slot.
     pub(crate) async fn slot_state(&self, slot_id: Uuid) -> TestDbResult<(String, Option<Uuid>)> {
-        Ok(sqlx::query_as(sql!(
-            "SELECT state, claim_id FROM kubernetes_pool_slots WHERE id = $1"
-        ))
-        .bind(slot_id)
-        .fetch_one(&self.db.pool)
-        .await?)
+        let slot = self
+            .slots
+            .iter()
+            .find(|slot| slot.id == slot_id)
+            .ok_or("the slot is the fixture's")?;
+        self.reserved_slot_state(slot.reserved_sandbox_id)
+            .await?
+            .ok_or_else(|| "the fixture slot exists".into())
     }
 
+    /// The `(state, claim_id)` of the slot reserving `reserved_sandbox_id`.
+    async fn reserved_slot_state(
+        &self,
+        reserved_sandbox_id: SandboxId,
+    ) -> TestDbResult<Option<(String, Option<Uuid>)>> {
+        let mut tx = self.db.pool.begin().await?;
+        let slot = WarmPoolStore::lock_reserved_slot(&mut *tx, reserved_sandbox_id)
+            .await?
+            .map(|slot| (slot.state.as_str().to_string(), slot.claim_id));
+        tx.commit().await?;
+        Ok(slot)
+    }
+
+    /// How many of the release's slots are in `state`. The fixture inserted
+    /// every slot of its release, which is its own, so these are all of them.
     pub(crate) async fn slot_count(&self, state: &str) -> TestDbResult<i64> {
-        Ok(sqlx::query_scalar(sql!(
-            "SELECT COUNT(*) FROM kubernetes_pool_slots
-             WHERE template_release_id = $1 AND state = $2"
-        ))
-        .bind(self.release_id)
-        .bind(state)
-        .fetch_one(&self.db.pool)
-        .await?)
+        let mut count = 0;
+        for slot in &self.slots {
+            if let Some((slot_state, _)) =
+                self.reserved_slot_state(slot.reserved_sandbox_id).await?
+            {
+                count += i64::from(slot_state == state);
+            }
+        }
+        Ok(count)
     }
 
+    /// The create's stored payload, read without claiming it: no read verb
+    /// returns a create's payload, and production reads it only through the
+    /// executors' claims.
     pub(crate) async fn payload(
         &self,
         operation_id: OperationId,
     ) -> TestDbResult<CreateSandboxOperationPayload> {
-        let SqlJson(payload): SqlJson<serde_json::Value> = sqlx::query_scalar(sql!(
-            "SELECT payload_json FROM public_operations WHERE operation_id = $1"
-        ))
-        .bind(operation_id.as_uuid())
-        .fetch_one(&self.db.pool)
-        .await?;
+        let payload = pplx_space_public_operation_store::test_support::stored_payload(
+            &self.db.pool,
+            operation_id,
+        )
+        .await?
+        .ok_or("the operation is recorded")?;
         Ok(serde_json::from_value(payload)?)
     }
 
     pub(crate) async fn target_id(&self, operation_id: OperationId) -> TestDbResult<String> {
-        Ok(sqlx::query_scalar(sql!(
-            "SELECT target_id FROM public_operations WHERE operation_id = $1"
-        ))
-        .bind(operation_id.as_uuid())
-        .fetch_one(&self.db.pool)
-        .await?)
+        Ok(operations::fetch_admin(&self.db.pool, operation_id)
+            .await?
+            .ok_or("the operation is recorded")?
+            .operation
+            .target_id
+            .ok_or("the operation has a target")?)
     }
 
     pub(crate) async fn create_operations(&self) -> TestDbResult<i64> {
-        Ok(sqlx::query_scalar(sql!(
-            "SELECT COUNT(*) FROM public_operations WHERE org_id = $1"
-        ))
-        .bind(self.org_id)
-        .fetch_one(&self.db.pool)
-        .await?)
+        let recorded = operations::list_admin(
+            &self.db.pool,
+            operations::AdminOperationFilter {
+                org_id: Some(self.org_id),
+                state: None,
+                kind: None,
+                target_type: None,
+                target_ids: None,
+                limit: i64::MAX,
+            },
+        )
+        .await?;
+        Ok(i64::try_from(recorded.len())?)
     }
 
     pub(crate) async fn enable_org_encryption(&self) -> TestDbResult<()> {
-        sqlx::query(sql!(
-            "UPDATE organizations SET byok_enabled = TRUE WHERE id = $1"
-        ))
-        .bind(self.org_id)
-        .execute(&self.db.pool)
-        .await?;
+        organizations::update_organization(
+            &self.db.pool,
+            self.org_id,
+            OrganizationPatch {
+                name: None,
+                slug: None,
+                theme_primary: None,
+                theme_secondary: None,
+                logo_url: None,
+                snapshot_base_object_storage_uri: None,
+                byok_enabled: Some(true),
+            },
+        )
+        .await?
+        .ok_or("the fixture org exists")?;
         Ok(())
     }
 }

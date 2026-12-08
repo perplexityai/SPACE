@@ -4,12 +4,12 @@
 use crate::auto_lifecycle_delete_receipts::{
     AutoLifecycleDeleteBlockedStats, AutoLifecycleDeleteOutboxStats,
 };
-use crate::db::{Connection, Result, SandboxLifecycleCount};
+use crate::db::{Connection, Result, SandboxStatusCount};
 
 /// Only the store defines these; callers pick one, they do not add their own.
 mod sealed {
     pub trait Sealed {}
-    impl Sealed for super::ByLifecycle {}
+    impl Sealed for super::ByStatus {}
     impl Sealed for super::Resident {}
     impl Sealed for super::MalformedSuspendedUpdatedAt {}
     impl Sealed for super::DeleteOutbox {}
@@ -28,16 +28,17 @@ pub fn counts<C: Count>(conn: &Connection, count: C) -> Result<C::Output> {
     count.count(conn)
 }
 
-/// Rows per lifecycle state. A state label this binary does not know fails
-/// the count rather than being dropped from it.
+/// Rows per stored lifecycle, cleanup state and runtime, each lifecycle and
+/// cleanup pair counted apart. A label this binary does not know fails the
+/// count rather than being dropped from it.
 #[derive(Clone, Copy, Debug)]
-pub struct ByLifecycle;
+pub struct ByStatus;
 
-impl Count for ByLifecycle {
-    type Output = Vec<SandboxLifecycleCount>;
+impl Count for ByStatus {
+    type Output = Vec<SandboxStatusCount>;
 
     fn count(self, conn: &Connection) -> Result<Self::Output> {
-        crate::db::sandbox_lifecycle_counts(conn)
+        crate::db::sandbox_status_counts(conn)
     }
 }
 

@@ -4,22 +4,22 @@ use super::tail_support::connect_node;
 use super::template_snapshot_support::compute_partial_sha256;
 use super::validation::{
     TemplateRuntimeDefaults, reject_incompatible_template_arch,
-    reject_incompatible_template_spaced_compatibility, template_execution_metadata,
-    template_metadata_arch, template_metadata_spaced_compatibility, template_runtime_defaults,
+    reject_incompatible_template_spaced_compatibility, template_lookup_metadata,
+    template_runtime_defaults,
 };
 use super::*;
-use pplx_space_common_core::types::{EnvMap, EnvSanitizationIssue};
-use pplx_space_common_svc::template_lookup::TemplateLookupScope;
 use pplx_space_events::{
     SandboxEventDetails, SandboxEventSource, SandboxEventType, SandboxRestoreProvenance,
     emit_sandbox_event,
 };
+use pplx_space_guest_process::{EnvMap, EnvSanitizationIssue};
+use pplx_space_template_mgr_client::lookup_scope::TemplateLookupScope;
 
 pub(super) struct ResolvedTemplatePaths {
-    pub(super) guest_image: pplx_space_common_core::types::guest_image::GuestImageContract,
+    pub(super) guest_image: pplx_space_execution_spec::guest_image::GuestImageContract,
     pub(super) template_dir: String,
     pub(super) snapshot_dir: Option<String>,
-    pub(super) snapshot_vcpu: Option<pplx_space_common_core::types::VcpuCount>,
+    pub(super) snapshot_vcpu: Option<pplx_space_execution_spec::VcpuCount>,
     pub(super) content_hash: Option<String>,
     pub(super) default_auto_lifecycle: AutoLifecyclePolicy,
     pub(super) default_network_policy_authority: crate::db::PolicyAuthority,
@@ -28,14 +28,14 @@ pub(super) struct ResolvedTemplatePaths {
     pub(super) spaced_version: Option<String>,
     pub(super) spaced_compatibility_family: Option<String>,
     pub(super) runtime_defaults: TemplateRuntimeDefaults,
-    pub(super) execution: pplx_space_common_core::types::ExecutionMetadata,
+    pub(super) execution: pplx_space_execution_spec::ExecutionMetadata,
 }
 
 #[derive(Debug)]
 pub(super) struct SandboxPrepareSource {
     pub(super) template: Option<String>,
     pub(super) template_dir: Option<String>,
-    pub(super) execution: pplx_space_common_core::types::ExecutionMetadata,
+    pub(super) execution: pplx_space_execution_spec::ExecutionMetadata,
     pub(super) existing_artifact: bool,
 }
 
@@ -50,19 +50,22 @@ pub(super) struct RequestedSandboxCreateSpec<'a> {
     pub(super) auto_lifecycle: &'a AutoLifecyclePolicy,
     /// An explicit selection must match the row's saved binding. An
     /// unselected retry keeps the row's own binding.
-    pub(super) environment: Option<pplx_space_common_core::types::EnvironmentReference>,
+    pub(super) environment: Option<pplx_space_execution_spec::EnvironmentReference>,
+    /// A required environment must name the partition of the row's saved
+    /// binding, which the build the row was created from is cached in.
+    pub(super) required_environment: Option<pplx_space_execution_spec::EnvironmentReference>,
 }
 
 pub(super) struct CreateWithIdArgs<'a> {
-    pub(super) guest_image: pplx_space_common_core::types::guest_image::GuestImageContract,
+    pub(super) guest_image: pplx_space_execution_spec::guest_image::GuestImageContract,
     pub(super) req: &'a CreateRequest,
     pub(super) sandbox_owner: &'a SandboxOwner,
     pub(super) effective_mode: BootMode,
     pub(super) id: String,
     pub(super) template_dir: &'a str,
-    pub(super) execution: Option<&'a pplx_space_common_core::types::ExecutionMetadata>,
+    pub(super) execution: Option<&'a pplx_space_execution_spec::ExecutionMetadata>,
     pub(super) snapshot_dir_resolved: Option<&'a str>,
-    pub(super) snapshot_vcpu: Option<pplx_space_common_core::types::VcpuCount>,
+    pub(super) snapshot_vcpu: Option<pplx_space_execution_spec::VcpuCount>,
     pub(super) content_hash_resolved: Option<&'a str>,
     pub(super) auto_lifecycle: &'a AutoLifecyclePolicy,
     pub(super) auto_lifecycle_authority: crate::db::PolicyAuthority,
@@ -81,20 +84,28 @@ pub(super) fn validate_create_request(
     if req.runtime.is_empty() {
         return Err(Status::invalid_argument("runtime is required"));
     }
-    let runtime: pplx_space_common_core::types::RuntimeKind = req
+    let runtime: pplx_space_execution_spec::RuntimeKind = req
         .runtime
         .parse()
         .map_err(|e| Status::invalid_argument(format!("runtime: {e}")))?;
+    require_lifecycle_adapter(runtime)?;
+    validate_create_request_fields(req)
+}
+
+/// Refuse a runtime sandbox-manager has no lifecycle adapter for.
+pub(super) fn require_lifecycle_adapter(
+    runtime: pplx_space_execution_spec::RuntimeKind,
+) -> Result<(), Status> {
     if !matches!(
         runtime,
-        pplx_space_common_core::types::RuntimeKind::Firecracker
-            | pplx_space_common_core::types::RuntimeKind::CloudHypervisor
+        pplx_space_execution_spec::RuntimeKind::Firecracker
+            | pplx_space_execution_spec::RuntimeKind::CloudHypervisor
     ) {
         return Err(Status::unimplemented(
             "runtime has no sandbox lifecycle adapter",
         ));
     }
-    validate_create_request_fields(req)
+    Ok(())
 }
 
 /// Validate inputs independent of the runtime resolved from an environment.
@@ -105,7 +116,7 @@ pub(super) fn validate_create_request_fields(
         Status::invalid_argument(format!("unknown boot_mode value {}", req.boot_mode))
     })?;
     if let Some(size_mib) = req.rootfs_size_mb {
-        pplx_space_common_core::sandbox_storage::validate_rootfs_mib(size_mib)
+        pplx_space_sandbox_model::sandbox_storage::validate_rootfs_mib(size_mib)
             .map_err(|error| Status::invalid_argument(format!("rootfs_size_mb: {error}")))?;
     }
     let requested_id = req
@@ -116,7 +127,7 @@ pub(super) fn validate_create_request_fields(
             Uuid::parse_str(id).map_err(|_| Status::invalid_argument("sandbox_id must be a UUID"))
         })
         .transpose()?;
-    pplx_space_common_core::types::DiskIoLimits::try_from_optional(
+    pplx_space_execution_spec::DiskIoLimits::try_from_optional(
         req.disk_io_max_operations_per_sec,
         req.disk_io_max_bandwidth_mib_per_sec,
     )
@@ -151,8 +162,12 @@ impl SandboxManagerService {
         // explicit environment selection never falls back, while a warm start
         // restores through whichever loader the node selects for the snapshot,
         // and donors are matched by build rather than binding; so a selected
-        // create always boots cold.
-        let eligible_mode = if req.rootfs_size_mb.is_some() || target.selected {
+        // create always boots cold. So does a create that requires an
+        // environment: a base snapshot or a donor could load under another.
+        let eligible_mode = if req.rootfs_size_mb.is_some()
+            || target.selected
+            || req.required_environment.is_some()
+        {
             BootMode::Cold
         } else if requested_mode == BootMode::Pool
             && (requested_id.is_some()
@@ -188,7 +203,7 @@ impl SandboxManagerService {
 #[derive(Clone, Copy)]
 pub(super) struct CreateTarget<'a> {
     pub(super) snapshot_dir: Option<&'a str>,
-    pub(super) execution: &'a pplx_space_common_core::types::ExecutionMetadata,
+    pub(super) execution: &'a pplx_space_execution_spec::ExecutionMetadata,
     /// The request selected its environment explicitly.
     pub(super) selected: bool,
 }
@@ -208,7 +223,7 @@ pub(super) struct RuntimeActivatedEvent<'a> {
     pub(super) vcpu: Option<u32>,
     pub(super) memory_mib: u32,
     pub(super) has_netns_path: bool,
-    pub(super) execution: &'a pplx_space_common_core::types::ExecutionMetadata,
+    pub(super) execution: &'a pplx_space_execution_spec::ExecutionMetadata,
     pub(super) execution_generation: Option<i64>,
     pub(super) restored_snapshot_storage_uri: Option<String>,
     pub(super) restored_snapshot_local_artifact_id: Option<String>,
@@ -354,7 +369,8 @@ pub(super) fn write_base_snapshot_create_completed(
     )
 }
 
-fn warm_start_refused(id: &str, found: SandboxState) -> Status {
+fn warm_start_refused(id: &str, found: impl Into<SandboxStatus>) -> Status {
+    let found = found.into();
     Status::failed_precondition(format!(
         "cannot start sandbox {id} from a warm snapshot while local state is {found}; \
          expected suspended, created or stopped"
@@ -367,7 +383,7 @@ fn warm_start_refused(id: &str, found: SandboxState) -> Status {
 /// which restore treats as local suspend evidence. The restage write checks
 /// again: a row can move while the snapshot is staged.
 pub(super) fn admit_warm_start(sandbox: &crate::db::SandboxRow) -> Result<(), Status> {
-    if sandbox.state == SandboxState::Suspended
+    if sandbox.state.is_unowned(SandboxState::Suspended)
         || crate::db::edges::WARM_START_RESTAGE
             .from()
             .contains(sandbox.state)
@@ -398,10 +414,12 @@ pub(super) fn write_warm_start_restaged(
     let outcome = crate::db::restage_for_warm_start(db, id)
         .map_err(|error| Status::internal(format!("{CONTEXT}: {error}")))?;
     match state_write_result(outcome) {
-        Ok(_)
-        | Err(StateWriteRejected::FromState {
-            found: SandboxState::Suspended,
-        }) => Ok(()),
+        Ok(_) => Ok(()),
+        Err(StateWriteRejected::FromState { found })
+            if found.is_unowned(SandboxState::Suspended) =>
+        {
+            Ok(())
+        }
         Err(StateWriteRejected::FromState { found }) => Err(warm_start_refused(id, found)),
         Err(rejected) => Err(rejected.into_status(CONTEXT)),
     }
@@ -459,14 +477,16 @@ pub(super) fn validate_pool_member_create_options(
     Ok(())
 }
 
-pub(super) fn requested_create_reuse_state(state: SandboxState) -> bool {
+pub(super) fn requested_create_reuse_state(state: impl Into<SandboxStatus>) -> bool {
     matches!(
-        state,
-        SandboxState::Created
-            | SandboxState::Started
-            | SandboxState::Paused
-            | SandboxState::Suspended
-            | SandboxState::Stopped
+        state.into().unowned(),
+        Some(
+            SandboxState::Created
+                | SandboxState::Started
+                | SandboxState::Paused
+                | SandboxState::Suspended
+                | SandboxState::Stopped
+        )
     )
 }
 
@@ -529,6 +549,14 @@ pub(super) fn requested_sandbox_create_mismatches(
     {
         mismatches.push("environment");
     }
+    if let Some(required) = requested.required_environment
+        && !super::validation::is_in_environment_partition(
+            required,
+            existing.execution_metadata.as_ref(),
+        )
+    {
+        mismatches.push("required_environment");
+    }
     mismatches
 }
 
@@ -542,10 +570,11 @@ pub(super) fn requested_sandbox_create_auto_lifecycle_changed(
 pub(super) fn update_existing_sandbox_create_auto_lifecycle(
     conn: &crate::db::Connection,
     sandbox_id: &str,
-    state: SandboxState,
+    state: impl Into<SandboxStatus>,
     policy: &AutoLifecyclePolicy,
 ) -> Result<(), Status> {
-    let mut runtime_state = if state == SandboxState::Started {
+    let state = state.into();
+    let mut runtime_state = if state.is_unowned(SandboxState::Started) {
         initial_runtime_state(policy, now_secs())
     } else {
         AutoLifecycleRuntimeState::default()
@@ -572,9 +601,8 @@ pub(super) fn update_existing_sandbox_create_auto_lifecycle(
 /// kernel cmdline (`ip=169.254.0.21::169.254.0.22:...` in `recovery.rs`). The
 /// guest always sees these, so response builders that describe an existing
 /// runtime reuse them rather than re-deriving per sandbox.
-pub(super) const GUEST_IP: &str = pplx_space_common_core::guest::linux::network::IPV4_ADDR;
-pub(super) const GUEST_GATEWAY: &str =
-    pplx_space_common_core::guest::linux::network::GATEWAY_IPV4_ADDR;
+pub(super) const GUEST_IP: &str = pplx_space_net_common::guest_link::IPV4_ADDR;
+pub(super) const GUEST_GATEWAY: &str = pplx_space_net_common::guest_link::GATEWAY_IPV4_ADDR;
 
 pub(super) fn create_response_for_existing_sandbox(
     existing: &crate::db::SandboxRow,
@@ -612,7 +640,7 @@ pub(super) enum CheckpointRestoreRetryAction {
     Reject,
 }
 
-fn checkpoint_start_response_for_live_runtime(
+pub(super) fn checkpoint_start_response_for_live_runtime(
     existing: &crate::db::SandboxRow,
     runtime_live: bool,
 ) -> Option<StartResponse> {
@@ -650,8 +678,8 @@ pub(super) fn checkpoint_restore_retry_action(
     target_state: SandboxState,
     runtime_live: bool,
 ) -> CheckpointRestoreRetryAction {
-    match existing.state {
-        SandboxState::Started if target_state == SandboxState::Started => {
+    match existing.state.unowned() {
+        Some(SandboxState::Started) if target_state == SandboxState::Started => {
             checkpoint_start_response_for_live_runtime(existing, runtime_live)
                 .map(Box::new)
                 .map(CheckpointRestoreRetryAction::Reattach)
@@ -662,10 +690,12 @@ pub(super) fn checkpoint_restore_retry_action(
         // can safely reattach while no runtime, artifact pin, or cleanup intent
         // was committed. The current request supplies the desired target state
         // after staging returns the row to Suspended.
-        SandboxState::Restoring if !runtime_live && existing.is_retryable_interrupted_restore() => {
+        Some(SandboxState::Restoring)
+            if !runtime_live && existing.is_retryable_interrupted_restore() =>
+        {
             CheckpointRestoreRetryAction::ResumeRestoring
         }
-        SandboxState::Restoring => CheckpointRestoreRetryAction::CleanupRestoring,
+        Some(SandboxState::Restoring) => CheckpointRestoreRetryAction::CleanupRestoring,
         _ => CheckpointRestoreRetryAction::Reject,
     }
 }
@@ -722,13 +752,31 @@ pub(super) async fn resolve_template_paths(
     template_ref: pplx_space_template_mgr_client::proto::TemplateRef,
     scope: TemplateLookupScope,
 ) -> Result<ResolvedTemplatePaths, tonic::Status> {
+    resolve_template_paths_requiring(templates, template_ref, scope, false).await
+}
+
+/// [`resolve_template_paths`], asking template-manager to answer only with a
+/// build bound to `template_ref.environment` when `environment_required`
+/// (`GetTemplateRequest.environment_required`), and to pull that build when
+/// the node holds the digest only under another environment. A
+/// template-manager that predates the field answers with its preferred build,
+/// which the create's own partition check refuses.
+pub(super) async fn resolve_template_paths_requiring(
+    templates: &dyn crate::template_resolver::TemplateResolver,
+    template_ref: pplx_space_template_mgr_client::proto::TemplateRef,
+    scope: TemplateLookupScope,
+    environment_required: bool,
+) -> Result<ResolvedTemplatePaths, tonic::Status> {
     use crate::template_resolver::TemplateLookupError;
+    let template = template_ref.name.clone();
     let mut request =
         tonic::Request::new(pplx_space_template_mgr_client::proto::GetTemplateRequest {
             caller_org_id: None,
+            cached_only: false,
             template: Some(template_ref),
             vcpu: None,
             memory_mib: None,
+            environment_required,
         });
     scope.attach(&mut request);
     let response = templates
@@ -745,14 +793,20 @@ pub(super) async fn resolve_template_paths(
     scope.observe_response(&response)?;
     let inner = response.into_inner();
     let tmpl = inner.template.unwrap_or_default();
-    let arch = template_metadata_arch(&inner.template_dir).unwrap_or(inner.arch);
-    let spaced_compatibility = template_metadata_spaced_compatibility(&inner.template_dir);
-    let runtime_defaults = template_runtime_defaults(&inner.template_dir);
-    let execution = template_execution_metadata(&inner.template_dir, &arch)?;
+    let metadata =
+        template_lookup_metadata(&inner.template_dir, &inner.arch).inspect_err(|error| {
+            tracing::error!(
+                template = %template,
+                content_hash = %tmpl.content_hash.as_deref().unwrap_or("<unhashed>"),
+                code = ?error.code(),
+                grpc_message = %error.message(),
+                "rejecting template whose metadata.json the lookup refuses"
+            );
+        })?;
     let guest_image = if inner.manifest_json.is_empty() {
         Default::default()
     } else {
-        let manifest: pplx_space_common_core::types::TemplateManifest =
+        let manifest: pplx_space_template_manifest::TemplateManifest =
             serde_json::from_str(&inner.manifest_json).map_err(|error| {
                 Status::failed_precondition(format!("invalid template manifest: {error}"))
             })?;
@@ -767,7 +821,7 @@ pub(super) async fn resolve_template_paths(
         snapshot_dir: inner.snapshot_dir,
         snapshot_vcpu: inner
             .snapshot_vcpu
-            .map(pplx_space_common_core::types::VcpuCount::try_from_u32)
+            .map(pplx_space_execution_spec::VcpuCount::try_from_u32)
             .transpose()
             .map_err(|error| {
                 Status::failed_precondition(format!(
@@ -789,11 +843,11 @@ pub(super) async fn resolve_template_paths(
             inner.auto_lifecycle_authority,
         )
         .map_err(|error| Status::invalid_argument(error.to_string()))?,
-        arch,
-        spaced_version: spaced_compatibility.version,
-        spaced_compatibility_family: spaced_compatibility.compatibility_family,
-        runtime_defaults,
-        execution,
+        arch: metadata.arch,
+        spaced_version: metadata.spaced.version,
+        spaced_compatibility_family: metadata.spaced.compatibility_family,
+        runtime_defaults: metadata.runtime_defaults,
+        execution: metadata.execution,
     })
 }
 
@@ -801,8 +855,8 @@ pub(super) async fn resolve_template_paths(
 /// record were captured under the initial environment.
 pub(super) fn read_base_snapshot_execution_metadata(
     source_dir: &std::path::Path,
-) -> Result<pplx_space_common_core::types::SnapshotExecutionMetadata, Status> {
-    use pplx_space_common_core::types::{ExecutionMetadata, SnapshotExecutionMetadata};
+) -> Result<pplx_space_execution_spec::SnapshotExecutionMetadata, Status> {
+    use pplx_space_execution_spec::{ExecutionMetadata, SnapshotExecutionMetadata};
 
     let metadata = match std::fs::read(source_dir.join("metadata.json")) {
         Ok(bytes) => {
@@ -814,7 +868,7 @@ pub(super) fn read_base_snapshot_execution_metadata(
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             let architecture = std::env::consts::ARCH.parse().map_err(
-                |error: pplx_space_common_core::types::ArchParseError| {
+                |error: pplx_space_cpu_arch::ArchParseError| {
                     Status::failed_precondition(error.to_string())
                 },
             )?;
@@ -839,7 +893,7 @@ pub(super) fn read_base_snapshot_execution_metadata(
 pub(super) fn stage_base_snapshot_runtime_metadata(
     source_dir: &std::path::Path,
     destination_dir: &std::path::Path,
-    snapshot_vcpu: Option<pplx_space_common_core::types::VcpuCount>,
+    snapshot_vcpu: Option<pplx_space_execution_spec::VcpuCount>,
 ) -> Result<(), Status> {
     let metadata = read_base_snapshot_execution_metadata(source_dir)?;
     // Captured allocation wins; selected dimensions fill only legacy absence.
@@ -893,6 +947,19 @@ fn start_template_resolution_failed_status(error: Status) -> Status {
     Status::new(code, error.message().to_string())
 }
 
+/// The template lookup preference for starting `sandbox`: the environment its
+/// saved execution is bound to. It's a preference, not a filter: a lookup
+/// returns that environment's build when one is cached, else the legacy
+/// build, else any other build of the digest, so a sandbox whose binding was
+/// upgraded still finds a disk.
+pub(super) fn sandbox_template_preference(sandbox: &crate::db::SandboxRow) -> Option<String> {
+    sandbox
+        .execution_metadata
+        .as_ref()
+        .and_then(|execution| execution.environment())
+        .map(|environment| environment.to_string())
+}
+
 pub(super) async fn template_runtime_defaults_for_sandbox_start(
     templates: &dyn crate::template_resolver::TemplateResolver,
     sandbox: &crate::db::SandboxRow,
@@ -902,12 +969,14 @@ pub(super) async fn template_runtime_defaults_for_sandbox_start(
         return template_runtime_defaults(template_dir);
     }
 
+    // The lookup states the sandbox's own environment as a preference.
     match resolve_template_paths(
         templates,
         pplx_space_template_mgr_client::proto::TemplateRef {
             name: sandbox.template.clone(),
             content_hash: sandbox.template_hash.clone(),
             tag: None,
+            environment: sandbox_template_preference(sandbox),
         },
         match template_lookup_scope(&sandbox.user, Some(&sandbox.id)) {
             Ok(scope) => scope,
@@ -1014,12 +1083,16 @@ pub(super) async fn template_source_for_sandbox_prepare_in(
         )));
     }
 
+    // The saved binding selects execution (`bind_disk_execution`), so the
+    // lookup prefers the build of that environment, whose boot inputs match
+    // it; every cached build of one digest has the same rootfs bytes.
     let resolved_template = resolve_template_paths_for_start(
         templates,
         pplx_space_template_mgr_client::proto::TemplateRef {
             name: sandbox.template.clone(),
             content_hash: sandbox.template_hash.clone(),
             tag: None,
+            environment: sandbox_template_preference(sandbox),
         },
         sandbox,
     )
@@ -1067,21 +1140,21 @@ pub(super) async fn template_source_for_sandbox_prepare_in(
 /// remain fixed. Snapshot producer evidence is read separately from its manifest.
 fn bind_saved_execution(
     sandbox: &crate::db::SandboxRow,
-    observed: pplx_space_common_core::types::ExecutionMetadata,
-) -> Result<pplx_space_common_core::types::ExecutionMetadata, Status> {
+    observed: pplx_space_execution_spec::ExecutionMetadata,
+) -> Result<pplx_space_execution_spec::ExecutionMetadata, Status> {
     bind_disk_execution(sandbox.execution_metadata.as_ref(), observed)
 }
 
 pub(super) fn bind_disk_execution(
-    saved: Option<&pplx_space_common_core::types::ExecutionMetadata>,
-    observed: pplx_space_common_core::types::ExecutionMetadata,
-) -> Result<pplx_space_common_core::types::ExecutionMetadata, Status> {
+    saved: Option<&pplx_space_execution_spec::ExecutionMetadata>,
+    observed: pplx_space_execution_spec::ExecutionMetadata,
+) -> Result<pplx_space_execution_spec::ExecutionMetadata, Status> {
     let Some(saved) = saved.filter(|saved| saved.environment().is_some()) else {
         return Ok(observed);
     };
     // Only the Firecracker adapter currently declares cross-consumer raw-disk
     // compatibility. Other adapters must supply their own disk contract.
-    if saved.runtime().kind != pplx_space_common_core::types::RuntimeKind::Firecracker
+    if saved.runtime().kind != pplx_space_execution_spec::RuntimeKind::Firecracker
         && saved != &observed
     {
         return Err(Status::failed_precondition(
@@ -1100,8 +1173,8 @@ pub(super) fn bind_disk_execution(
 }
 
 fn matching_execution_components(
-    saved: &pplx_space_common_core::types::ExecutionMetadata,
-    observed: &pplx_space_common_core::types::ExecutionMetadata,
+    saved: &pplx_space_execution_spec::ExecutionMetadata,
+    observed: &pplx_space_execution_spec::ExecutionMetadata,
 ) -> bool {
     observed.components().len() == saved.components().len()
         && saved.components().iter().all(|expected| {

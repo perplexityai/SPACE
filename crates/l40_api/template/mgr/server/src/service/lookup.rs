@@ -1,7 +1,47 @@
-use pplx_space_common_core::types::OrgId;
-use pplx_space_common_svc::template_lookup::TemplateLookupScope;
+use pplx_space_accounts::OrgId;
+use pplx_space_template_mgr_client::lookup_scope::TemplateLookupScope;
 
+use super::support::PartitionChoice;
 use super::*;
+
+/// The environment a request's `TemplateRef.environment` names; `None` when
+/// it names none.
+pub(super) fn requested_environment(
+    environment: Option<&str>,
+) -> Result<Option<pplx_space_execution_spec::EnvironmentReference>, Status> {
+    environment
+        .map(|environment| {
+            environment.parse().map_err(|error| {
+                Status::invalid_argument(format!("invalid template environment: {error}"))
+            })
+        })
+        .transpose()
+}
+
+/// Cache partition a request's `TemplateRef.environment` selects; `None`
+/// when the request names no environment.
+pub(super) fn requested_cache_partition(
+    environment: Option<&str>,
+) -> Result<Option<crate::db::TemplateCachePartition>, Status> {
+    Ok(requested_environment(environment)?.map(|environment| {
+        pplx_space_execution_catalog::catalog::template_cache_partition(Some(environment))
+    }))
+}
+
+/// The environment a lookup that requires its environment's build names. Its
+/// authorized resolution names it too, so it resolves the release bound to
+/// it. One that doesn't parse, or a combination `environment_required`
+/// refuses, fails in `get_template_resolving` before anything resolves.
+pub(super) fn required_lookup_environment(
+    request: &crate::proto::GetTemplateRequest,
+) -> Option<pplx_space_execution_spec::EnvironmentReference> {
+    request
+        .environment_required
+        .then_some(request.template.as_ref())
+        .flatten()
+        .and_then(|template| template.environment.as_deref())
+        .and_then(|environment| environment.parse().ok())
+}
 
 pub(super) const fn pull_failure_code(failure: crate::volume::PullFailure) -> tonic::Code {
     match failure.class() {
@@ -20,17 +60,28 @@ impl TemplateManagerService {
     ) -> Result<Response<crate::proto::GetTemplateResponse>, Status> {
         let scope = TemplateLookupScope::from_request(&request)?;
         if scope.is_none() {
-            pplx_space_metrics::auth::template_lookup_compatibility("missing_scope");
+            pplx_space_template_mgr_client::lookup_scope::metrics::template_lookup_compatibility(
+                "missing_scope",
+            );
         }
+        let required_environment = required_lookup_environment(request.get_ref());
         let mut response = self
             .get_template_resolving(
                 request,
                 async |name, hash, tag, org| {
-                    crate::volume::find_release_in_scope(name, hash, tag, org, scope).await
+                    crate::volume::find_release_in_environment(
+                        name,
+                        hash,
+                        tag,
+                        org,
+                        scope,
+                        required_environment,
+                    )
+                    .await
                 },
                 async |spec, resolve_elapsed, release| {
                     self.volume_puller
-                        .materialize_release(Arc::clone(&self.db), spec, resolve_elapsed, release)
+                        .materialize_release(self.db.clone(), spec, resolve_elapsed, release)
                         .await
                 },
             )
@@ -59,6 +110,39 @@ impl TemplateManagerService {
             crate::volume::ResolvedRelease,
         ) -> crate::volume::PullOutcome,
     ) -> Result<Response<crate::proto::GetTemplateResponse>, Status> {
+        self.get_template_with(request, resolve, materialize, async |spec, scope| {
+            self.volume_puller
+                .pull_in_scope(self.db.clone(), spec, scope)
+                .await
+        })
+        .await
+    }
+
+    /// [`Self::get_template_resolving`], with the pull of a lookup that
+    /// resolves its release inside the puller (an untagged lookup with no
+    /// caller org) supplied too.
+    pub(super) async fn get_template_with(
+        &self,
+        request: Request<crate::proto::GetTemplateRequest>,
+        resolve: impl AsyncFnOnce(
+            &str,
+            &str,
+            &str,
+            Option<OrgId>,
+        ) -> Result<
+            crate::volume::ResolvedRelease,
+            crate::volume::FindReleaseError,
+        >,
+        materialize: impl AsyncFnOnce(
+            crate::volume::PullSpec<'_>,
+            std::time::Duration,
+            crate::volume::ResolvedRelease,
+        ) -> crate::volume::PullOutcome,
+        pull: impl AsyncFnOnce(
+            crate::volume::PullSpec<'_>,
+            Option<TemplateLookupScope>,
+        ) -> crate::volume::PullOutcome,
+    ) -> Result<Response<crate::proto::GetTemplateResponse>, Status> {
         self.authorize_peer(&request, "GetTemplate", ALLOW_TEMPLATE_OBSERVER)?;
         let scope = TemplateLookupScope::from_request(&request)?;
         let req = request.get_ref();
@@ -76,12 +160,103 @@ impl TemplateManagerService {
             validate_content_hash(&req_hash)?;
         }
         let req_tag = tmpl_ref.tag.clone().unwrap_or_default();
+        let requested = requested_environment(tmpl_ref.environment.as_deref())?;
+        let requested_partition = requested.map(|environment| {
+            pplx_space_execution_catalog::catalog::template_cache_partition(Some(environment))
+        });
+        // Which partition the lookup answers from, and a required one pulls
+        // for.
+        let choice = match (requested_partition, req.environment_required) {
+            (None, false) => PartitionChoice::Any,
+            (Some(partition), false) => PartitionChoice::Prefer(partition),
+            (Some(partition), true) if !req_hash.is_empty() && !req.cached_only => {
+                PartitionChoice::Require(partition)
+            }
+            (_, true) => {
+                return Err(Status::invalid_argument(
+                    "environment_required takes an environment and an exact content_hash, \
+                     and excludes cached_only",
+                ));
+            }
+        };
+        // A lookup that requires its environment's build pulls, on a miss, the
+        // release bound to that environment: a twin of the digest, or the
+        // release itself. One that only prefers it pulls the release a lookup
+        // without an environment resolves, as before twins; prefetch warms
+        // the twins.
+        let required_environment = match choice {
+            PartitionChoice::Require(_) => requested,
+            PartitionChoice::Any | PartitionChoice::Prefer(_) => None,
+        };
         let caller_org = req
             .caller_org_id
             .as_deref()
             .map(str::parse::<OrgId>)
             .transpose()
             .map_err(|error| Status::invalid_argument(error.to_string()))?;
+        if req.cached_only {
+            // A ready catalog row, or nothing: no release resolution, memory
+            // policy lookup, pull or snapshot reconcile. A build dir without
+            // a row, such as one a transient recovery failure left, is
+            // NOT_FOUND. This is the one authority on whether a build can be
+            // read in place, so a ready row is still FAILED_PRECONDITION when
+            // its build records no rootfs size or its `rootfs.ext4` isn't a
+            // regular file. Its caller is the template-manager CLI's
+            // `get --manifest`.
+            //
+            // The LRU touch `resolve_template` makes on a hit isn't
+            // incidental: eviction plans made within the grace period after
+            // it skip the build, so a caller can read the build it just
+            // looked up. Keep it. It's best effort: a GC tick that planned the
+            // build's eviction before the touch can still remove it, and a
+            // reader that then opens the missing file fails rather than
+            // reading other bytes.
+            if req_hash.is_empty() || caller_org.is_some() {
+                return Err(Status::invalid_argument(
+                    "cached_only takes an exact content_hash and no caller_org_id",
+                ));
+            }
+            let mut response = build_get_template_response(
+                self.artifact_store.root.clone(),
+                self.db.clone(),
+                TemplateSelection {
+                    name: template_id.clone(),
+                    content_hash: req_hash,
+                    partition: requested_partition
+                        .map_or(PartitionChoice::Any, PartitionChoice::Prefer),
+                },
+                None,
+                None,
+            )
+            .await?;
+            let build_dir = PathBuf::from(&response.template_dir);
+            tokio::task::spawn_blocking(move || {
+                let recorded = crate::rootfs_cache::recorded_rootfs_bytes(&build_dir)
+                    .map_err(|error| Status::failed_precondition(error.to_string()))?;
+                if recorded.is_none() {
+                    return Err(Status::failed_precondition(format!(
+                        "{} records no rootfs size to check it against",
+                        build_dir.display()
+                    )));
+                }
+                let rootfs = build_dir.join(pplx_space_artifact_model::TEMPLATE_ROOTFS_FILE);
+                match std::fs::symlink_metadata(&rootfs) {
+                    Ok(metadata) if metadata.is_file() => Ok(()),
+                    Ok(_) => Err(Status::failed_precondition(format!(
+                        "{} is not a regular file",
+                        rootfs.display()
+                    ))),
+                    Err(error) => Err(Status::failed_precondition(format!(
+                        "inspect {}: {error}",
+                        rootfs.display()
+                    ))),
+                }
+            })
+            .await
+            .map_err(|e| Status::internal(format!("spawn_blocking: {e}")))??;
+            response.cached_only = true;
+            return Ok(Response::new(response));
+        }
         // Request metrics (cache, fetch-error, and pull) are tagged with the
         // caller's selector, not the resolved hash that replaces `req_hash`
         // below.
@@ -97,10 +272,12 @@ impl TemplateManagerService {
                         crate::volume::FindReleaseError::NotFound => {
                             Status::not_found("template release not found")
                         }
-                        crate::volume::FindReleaseError::Unavailable => {
+                        crate::volume::FindReleaseError::Unavailable
+                        | crate::volume::FindReleaseError::SelectorIgnored { .. } => {
                             Status::unavailable("cluster metadata unavailable")
                         }
-                        crate::volume::FindReleaseError::InvalidResponse => {
+                        crate::volume::FindReleaseError::InvalidResponse
+                        | crate::volume::FindReleaseError::InvalidBinding { .. } => {
                             Status::failed_precondition(
                                 "cluster did not return an authorized exact release",
                             )
@@ -119,20 +296,31 @@ impl TemplateManagerService {
         let snapshot_selector = optional_snapshot_dimensions(req.vcpu, req.memory_mib)?;
         let policy_snapshot_memory_mib = if snapshot_selector.is_none() {
             let desired_memory_mib = {
-                let db = Arc::clone(&self.db);
+                let db = self.db.clone();
                 let template_id = template_id.clone();
                 let req_hash = req_hash.clone();
-                let req_tag = req_tag.clone();
                 tokio::task::spawn_blocking(move || {
                     let conn = db
                         .lock()
                         .map_err(|_| Status::internal("template DB mutex poisoned"))?;
-                    let (name, _) = TemplateManagerService::resolve_template(
-                        &conn,
-                        &template_id,
-                        &req_hash,
-                        &req_tag,
-                    )?;
+                    // Settings are the template's, whichever build serves
+                    // it. Resolve with the request's preference, so the build
+                    // whose LRU this touches is the one the request serves. A
+                    // required lookup reads them by name and touches nothing:
+                    // the node may hold the digest only under another
+                    // environment, whose build it won't serve.
+                    let name = match choice {
+                        PartitionChoice::Require(_) => template_id,
+                        PartitionChoice::Any | PartitionChoice::Prefer(_) => {
+                            TemplateManagerService::resolve_selected_build(
+                                &conn,
+                                &template_id,
+                                &req_hash,
+                                choice,
+                            )?
+                            .name
+                        }
+                    };
                     let settings = crate::db::get_template_settings(&conn, &name)
                         .map_err(|e| Status::internal(format!("db get_template_settings: {e}")))?;
                     Ok::<_, Status>(
@@ -187,13 +375,17 @@ impl TemplateManagerService {
         };
         let cache_tags = get_template_metric_tags(template_id, &requested_hash, &req_tag);
 
+        let selection = |content_hash: String| TemplateSelection {
+            name: template_id.clone(),
+            content_hash,
+            partition: choice,
+        };
+
         // First attempt: local-only lookup.
         match build_get_template_response(
             self.artifact_store.root.clone(),
-            Arc::clone(&self.db),
-            template_id.clone(),
-            req_hash.clone(),
-            req_tag.clone(),
+            self.db.clone(),
+            selection(req_hash.clone()),
             snapshot_selector,
             policy_snapshot_memory_mib,
         )
@@ -201,7 +393,7 @@ impl TemplateManagerService {
         {
             Ok(mut resp) => {
                 resp.authorized_org_id = caller_org.map(|org| org.to_string());
-                pplx_space_metrics::template::get_cache_hit(&cache_tags);
+                crate::metrics::get_cache_hit(&cache_tags);
                 if snapshot_selector.is_none() && resp.snapshot_dir.is_none() {
                     self.spawn_desired_base_snapshot_reconcile(
                         template_id.clone(),
@@ -220,7 +412,7 @@ impl TemplateManagerService {
                 return Err(status);
             }
             Err(_) => {
-                pplx_space_metrics::template::get_cache_miss(&cache_tags);
+                crate::metrics::get_cache_miss(&cache_tags);
             }
         }
 
@@ -231,20 +423,24 @@ impl TemplateManagerService {
                     req_hash: &requested_hash,
                     req_tag: &req_tag,
                     trigger: crate::volume::PullTrigger::OnDemand,
+                    required: choice.required(),
+                    environment: required_environment,
                 };
                 materialize(spec, resolve_elapsed, release).await
             }
             None => {
-                self.volume_puller
-                    .pull_in_scope(
-                        Arc::clone(&self.db),
-                        template_id,
-                        &req_hash,
-                        &req_tag,
-                        crate::volume::PullTrigger::OnDemand,
-                        scope,
-                    )
-                    .await
+                pull(
+                    crate::volume::PullSpec {
+                        name: template_id,
+                        req_hash: &req_hash,
+                        req_tag: &req_tag,
+                        trigger: crate::volume::PullTrigger::OnDemand,
+                        required: choice.required(),
+                        environment: required_environment,
+                    },
+                    scope,
+                )
+                .await
             }
         };
         match outcome {
@@ -254,10 +450,8 @@ impl TemplateManagerService {
                 let req_tag_for_err = req_tag.clone();
                 build_get_template_response(
                     self.artifact_store.root.clone(),
-                    Arc::clone(&self.db),
-                    template_id.clone(),
-                    req_hash,
-                    req_tag,
+                    self.db.clone(),
+                    selection(req_hash),
                     snapshot_selector,
                     policy_snapshot_memory_mib,
                 )
@@ -368,19 +562,19 @@ impl TemplateManagerService {
             crate::db::PolicyAuthority::try_from(req.network_policy_authority)
                 .map_err(|error| Status::invalid_argument(error.to_string()))?;
         if network_policy.is_some() {
-            pplx_space_common_svc::require_local_authority_peer(
+            pplx_space_uds_peer_auth::require_local_authority_peer(
                 peer.principal(),
                 network_policy_authority == crate::db::PolicyAuthority::Local,
             )?;
         }
         if auto_lifecycle_requested {
-            pplx_space_common_svc::require_local_authority_peer(
+            pplx_space_uds_peer_auth::require_local_authority_peer(
                 peer.principal(),
                 auto_lifecycle_authority == crate::db::PolicyAuthority::Local,
             )?;
         }
 
-        let db = Arc::clone(&self.db);
+        let db = self.db.clone();
         let template = req.template.clone();
         let network_policy_generation = req.network_policy_generation;
         let update_outcome = tokio::task::spawn_blocking(move || {
@@ -466,7 +660,7 @@ impl TemplateManagerService {
             optional_positive_or_default("snapshot_memory_mib", req.snapshot_memory_mib, 1024)?;
 
         {
-            let db = Arc::clone(&self.db);
+            let db = self.db.clone();
             let template = template.clone();
             tokio::task::spawn_blocking(move || {
                 let conn = db
@@ -517,23 +711,29 @@ impl TemplateManagerService {
                 "name and content_hash are required",
             ));
         }
+        if tmpl_ref.environment.is_some() {
+            return Err(Status::invalid_argument(
+                "DeleteTemplateBuild removes every cached build of the hash; environment is not accepted",
+            ));
+        }
         validate_template_name(&name)?;
         validate_content_hash(&content_hash)?;
+        // Held until the delete returns: no pull, import, registration or
+        // startup recovery's per-dir check or the GC tick's rowless check of
+        // the digest runs alongside it.
+        let _claim = self.claim_digest_for_delete(&name, &content_hash)?;
 
         // Check that no pools or local sandboxes reference this build before
         // deleting its master rootfs.
-        let db = Arc::clone(&self.db);
+        let db = self.db.clone();
+        let root = self.artifact_store.root.clone();
         let n = name.clone();
         let h = content_hash.clone();
-        let build = tokio::task::spawn_blocking(move || {
+        let builds = tokio::task::spawn_blocking(move || {
+            let builds = cached_builds_to_delete(&db, &root, &n, &h)?;
             let conn = db
                 .lock()
                 .map_err(|_| Status::internal("template DB mutex poisoned"))?;
-
-            // Verify build exists
-            let build = crate::db::get_build(&conn, &n, &h)
-                .map_err(|e| Status::internal(format!("db: {e}")))?
-                .ok_or_else(|| Status::not_found(format!("build not found: {n}@{h}")))?;
 
             // Check pools by template name
             let pools = crate::db::get_all_pools(&conn)
@@ -545,16 +745,28 @@ impl TemplateManagerService {
                 )));
             }
 
-            Ok::<_, Status>(build)
+            Ok::<_, Status>(builds)
         })
         .await
         .map_err(|e| Status::internal(format!("spawn_blocking: {e}")))?
         .map_err(|e: Status| e)?;
 
+        // A digest whose only trace is a dir has no row to match sandboxes
+        // against; they're matched by the digest instead. Sandboxes report
+        // the digest they were created from, not its partition, so one
+        // dependent sandbox blocks the whole digest.
+        let target = if builds.is_empty() {
+            TemplateBuildDeleteTarget::Digest {
+                name: &name,
+                content_hash: &content_hash,
+            }
+        } else {
+            TemplateBuildDeleteTarget::Builds(builds.get(..1).unwrap_or_default())
+        };
         ensure_no_dependent_sandboxes_for_template_builds(
             TemplateBuildDeleteOperation::Build,
             DependentSandboxScope::All,
-            TemplateBuildDeleteTarget::Builds(std::slice::from_ref(&build)),
+            target,
         )
         .await?;
 
@@ -566,34 +778,89 @@ impl TemplateManagerService {
         Ok(Response::new(crate::proto::DeleteTemplateBuildResponse {}))
     }
 
+    /// Claim a digest for `DeleteTemplateBuild`, so no pull, import,
+    /// registration, compression, other delete, startup recovery's per-dir
+    /// check or the GC tick's rowless check is writing a dir or row the delete
+    /// removes. Refuses retryably while one holds it; the claim goes
+    /// when dropped.
+    pub(super) fn claim_digest_for_delete(
+        &self,
+        name: &str,
+        content_hash: &str,
+    ) -> Result<crate::volume::DigestClaim, Status> {
+        self.volume_puller
+            .try_claim_digest(name, content_hash)
+            .ok_or_else(|| {
+                Status::aborted(format!(
+                    "{name}@{content_hash} is busy (a pull, import, registration, compression, \
+                     delete or recovery check holds it); retry the delete"
+                ))
+            })
+    }
+
+    /// Delete every cached partition of a digest: artifacts first, then rows.
+    /// A partition counts when it has a row, a build dir or a base-snapshot
+    /// dir, so neither a complete dir whose row an interrupted pull never
+    /// wrote nor a leftover snapshot dir outlives the delete.
     pub(super) async fn delete_template_build_after_dependency_checks(
         &self,
         name: &str,
         content_hash: &str,
     ) -> Result<(), Status> {
-        self.remove_build_artifacts_subvolume_aware(
-            name,
-            content_hash,
-            tokio::time::Instant::now() + NODEMGR_SUBVOLUME_DELETE_TIMEOUT,
-        )
-        .await?;
-
-        let db = Arc::clone(&self.db);
+        let db = self.db.clone();
+        let root = self.artifact_store.root.clone();
         let n = name.to_string();
         let h = content_hash.to_string();
-        tokio::task::spawn_blocking(move || {
-            let conn = db
-                .lock()
-                .map_err(|_| Status::internal("template DB mutex poisoned"))?;
-            // Delete build and its snapshot rows from DB.
-            crate::db::delete_build(&conn, &n, &h)
-                .map_err(|e| Status::internal(format!("db delete_build: {e}")))?;
-
-            Ok::<_, Status>(())
+        let partitions = tokio::task::spawn_blocking(move || {
+            let builds = {
+                let conn = db
+                    .lock()
+                    .map_err(|_| Status::internal("template DB mutex poisoned"))?;
+                crate::db::list_builds_for_hash(&conn, &n, &h)
+                    .map_err(|e| Status::internal(format!("db list_builds_for_hash: {e}")))?
+            };
+            let mut partitions: std::collections::BTreeSet<_> = builds
+                .into_iter()
+                .map(|build| build.cache_partition)
+                .collect();
+            // The dirs are read without the DB lock, as in
+            // `cached_builds_to_delete`.
+            partitions.extend(cached_partition_dirs(&root, &n, &h)?);
+            // A digest with neither still has its legacy dir cleaned, as before.
+            if partitions.is_empty() {
+                partitions.insert(crate::db::TemplateCachePartition::Legacy);
+            }
+            Ok::<_, Status>(partitions)
         })
         .await
-        .map_err(|e| Status::internal(format!("spawn_blocking: {e}")))?
-        .map_err(|e: Status| e)?;
+        .map_err(|e| Status::internal(format!("spawn_blocking: {e}")))??;
+
+        let nodemgr_deadline = tokio::time::Instant::now() + NODEMGR_SUBVOLUME_DELETE_TIMEOUT;
+        for partition in partitions {
+            self.remove_build_artifacts_subvolume_aware(
+                name,
+                &partition.build_dir_name(content_hash),
+                nodemgr_deadline,
+            )
+            .await?;
+
+            let db = self.db.clone();
+            let n = name.to_string();
+            let h = content_hash.to_string();
+            tokio::task::spawn_blocking(move || {
+                let conn = db
+                    .lock()
+                    .map_err(|_| Status::internal("template DB mutex poisoned"))?;
+                // Delete build and its snapshot rows from DB.
+                crate::db::delete_build(&conn, &n, &h, partition)
+                    .map_err(|e| Status::internal(format!("db delete_build: {e}")))?;
+
+                Ok::<_, Status>(())
+            })
+            .await
+            .map_err(|e| Status::internal(format!("spawn_blocking: {e}")))?
+            .map_err(|e: Status| e)?;
+        }
 
         Ok(())
     }
@@ -644,44 +911,58 @@ impl TemplateManagerService {
     /// Abandoning the RPC at the deadline is safe: the delete is
     /// idempotent, so a server-side completion racing the local
     /// fallback is benign.
+    ///
+    /// `build_dir_name` is a directory under the template: a build dir
+    /// (`{content_hash}` or `{content_hash}@{environment}`) or a transient
+    /// sibling, whose name is used verbatim and which skips the RPC leg.
     pub(super) async fn remove_build_artifacts_subvolume_aware(
         &self,
         name: &str,
-        content_hash: &str,
+        build_dir_name: &str,
         nodemgr_deadline: tokio::time::Instant,
     ) -> Result<(), Status> {
-        let build_dir = build_artifacts_dir(&self.artifact_store.root, name, content_hash);
+        let parsed_build = TemplateCachePartition::parse_build_dir_name(build_dir_name);
+        let (content_hash, partition) = parsed_build.unwrap_or((
+            build_dir_name,
+            // Legacy dir names are the bare name, so a transient sibling's
+            // paths compose unchanged.
+            TemplateCachePartition::Legacy,
+        ));
+        let build_dir =
+            build_artifacts_dir(&self.artifact_store.root, name, content_hash, partition);
         let is_subvol = tokio::task::spawn_blocking({
             let build_dir = build_dir.clone();
-            move || pplx_space_common_core::host::btrfs::is_subvolume(&build_dir)
+            move || pplx_space_btrfs::is_subvolume(&build_dir)
         })
         .await
         .map_err(|e| {
-            blocking_join_status("probe digest dir", &format!("{name}@{content_hash}"), e)
+            blocking_join_status("probe digest dir", &format!("{name}@{build_dir_name}"), e)
         })?;
 
         if !is_subvol {
             let store = self.artifact_store.clone();
             let n = name.to_string();
             let h = content_hash.to_string();
-            return tokio::task::spawn_blocking(move || store.remove_build_artifacts(&n, &h))
-                .await
-                .map_err(|e| {
-                    blocking_join_status(
-                        "remove build artifacts",
-                        &format!("{name}@{content_hash}"),
-                        e,
-                    )
-                })?
-                .map_err(|error| {
-                    tracing::error!(
-                        template = name,
-                        content_hash,
-                        %error,
-                        "failed to remove template build artifacts before DB cleanup"
-                    );
-                    Status::internal(error.to_string())
-                });
+            return tokio::task::spawn_blocking(move || {
+                store.remove_build_artifacts(&n, &h, partition)
+            })
+            .await
+            .map_err(|e| {
+                blocking_join_status(
+                    "remove build artifacts",
+                    &format!("{name}@{build_dir_name}"),
+                    e,
+                )
+            })?
+            .map_err(|error| {
+                tracing::error!(
+                    template = name,
+                    content_hash,
+                    %error,
+                    "failed to remove template build artifacts before DB cleanup"
+                );
+                Status::internal(error.to_string())
+            });
         }
 
         // Snapshot dirs are plain dirs under
@@ -691,13 +972,13 @@ impl TemplateManagerService {
             let store = self.artifact_store.clone();
             let n = name.to_string();
             let h = content_hash.to_string();
-            move || store.remove_snapshot_artifacts(&n, &h)
+            move || store.remove_snapshot_artifacts(&n, &h, partition)
         })
         .await
         .map_err(|e| {
             blocking_join_status(
                 "remove snapshot artifacts",
-                &format!("{name}@{content_hash}"),
+                &format!("{name}@{build_dir_name}"),
                 e,
             )
         })?;
@@ -719,8 +1000,8 @@ impl TemplateManagerService {
         // straight to the local cleanup, which operates on the real
         // `build_dir`.
         //
-        // The RPC leg is also skipped when `content_hash` is not a
-        // valid content hash: the template-level delete routes
+        // The RPC leg is also skipped when the dir is not a build dir:
+        // the template-level delete routes
         // transient digest-sibling subvolumes (`….importing`,
         // `….replaced.<uuid>`, `build.importing.<job>`) through here,
         // and node-mgr rejects those names at its validation boundary,
@@ -728,11 +1009,12 @@ impl TemplateManagerService {
         // transient dir to the gRPC error stream this path exists to
         // quiet. The local cleanup deletes them fine.
         let take_rpc_leg = self.artifact_store.root == Path::new(TEMPLATE_DIR)
+            && parsed_build.is_some()
             && validate_content_hash(content_hash).is_ok();
         if take_rpc_leg && nodemgr_deadline > tokio::time::Instant::now() {
             match tokio::time::timeout_at(
                 nodemgr_deadline,
-                crate::btrfs_via_nodemgr::delete_template_subvolume(name, content_hash),
+                crate::btrfs_via_nodemgr::delete_template_subvolume(name, content_hash, partition),
             )
             .await
             {
@@ -773,7 +1055,7 @@ impl TemplateManagerService {
         })
         .await
         .map_err(|e| {
-            blocking_join_status("clean digest dir", &format!("{name}@{content_hash}"), e)
+            blocking_join_status("clean digest dir", &format!("{name}@{build_dir_name}"), e)
         })?;
         if let Err(error) = cleanup_result {
             tracing::error!(
@@ -801,3 +1083,97 @@ impl TemplateManagerService {
 /// node-manager is down or mid-rollout.
 pub(super) const NODEMGR_SUBVOLUME_DELETE_TIMEOUT: std::time::Duration =
     std::time::Duration::from_secs(2);
+
+/// Partitions of a digest with a build dir or a base-snapshot dir. A dir that
+/// can't be listed fails retryably, rather than reading as no dirs and letting
+/// a delete report success over a partition it never saw.
+pub(super) fn cached_partition_dirs(
+    root: &Path,
+    name: &str,
+    content_hash: &str,
+) -> Result<Vec<crate::db::TemplateCachePartition>, Status> {
+    let list = |dir: &Path, template: &str| {
+        cached_template_partitions_in(dir, template, content_hash).map_err(|error| {
+            Status::unavailable(format!(
+                "list cached builds of {name}@{content_hash} under {}: {error}",
+                dir.join(template).display()
+            ))
+        })
+    };
+    let mut partitions = list(root, name)?;
+    // Base-snapshot dirs under `{name}/snapshots/` carry the same build dir
+    // names.
+    partitions.extend(list(&template_artifacts_dir(root, name), "snapshots")?);
+    Ok(partitions)
+}
+
+/// Cache partitions holding a build dir for a template digest under
+/// `template_root`, legacy first; none when the template dir doesn't
+/// exist. A dir's presence says nothing about whether its build is
+/// verified; only template-manager's catalog does. Any other read error
+/// is returned rather than read as no dirs, since callers act on a
+/// partition's absence: a delete would report success over it.
+fn cached_template_partitions_in(
+    template_root: &std::path::Path,
+    template: &str,
+    content_hash: &str,
+) -> std::io::Result<Vec<pplx_space_template_model::TemplateCachePartition>> {
+    let entries = match std::fs::read_dir(template_root.join(template)) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    let mut partitions = Vec::new();
+    for entry in entries {
+        let name = entry?.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if let Some((hash, partition)) =
+            pplx_space_template_model::TemplateCachePartition::parse_build_dir_name(name)
+            && hash == content_hash
+        {
+            partitions.push(partition);
+        }
+    }
+    partitions.sort();
+    Ok(partitions)
+}
+
+/// The rows of a digest `DeleteTemplateBuild` removes, failing `NOT_FOUND`
+/// when no partition has a row, a build dir or a base-snapshot dir. A build
+/// dir without a row counts, with no rows to return: pulls refuse such a dir until the GC
+/// tick verifies it, and this delete is the operator's way to clear it. So
+/// does a base-snapshot dir a removed build left behind. A dir whose
+/// presence can't be read fails retryably, rather than reading as absent
+/// and reporting a cached digest as not found.
+///
+/// The DB lock is held only for the row read: the dirs are read without it,
+/// so a stalled disk holds up this delete and not every DB user. The
+/// caller's digest claim keeps a row from appearing in between.
+pub(super) fn cached_builds_to_delete(
+    db: &crate::db::SharedConnection,
+    root: &Path,
+    name: &str,
+    content_hash: &str,
+) -> Result<Vec<crate::db::BuildRow>, Status> {
+    let builds: Vec<_> = {
+        let conn = db
+            .lock()
+            .map_err(|_| Status::internal("template DB mutex poisoned"))?;
+        crate::db::list_builds_for_hash(&conn, name, content_hash)
+            .map_err(|e| Status::internal(format!("db: {e}")))?
+    };
+    if !builds.is_empty() {
+        return Ok(builds);
+    }
+    if cached_partition_dirs(root, name, content_hash)?.is_empty() {
+        return Err(Status::not_found(format!(
+            "build not found: {name}@{content_hash}"
+        )));
+    }
+    Ok(builds)
+}
+
+#[cfg(test)]
+mod tests;

@@ -3,20 +3,6 @@
 
 use super::*;
 
-pub(super) struct DestinationPullGuard {
-    pub(super) locks: DestinationPullLocks,
-    pub(super) path: PathBuf,
-    pub(super) guard: Option<tokio::sync::OwnedMutexGuard<()>>,
-}
-
-impl Drop for DestinationPullGuard {
-    fn drop(&mut self) {
-        self.guard.take();
-        self.locks
-            .remove_if(&self.path, |_path, lock| Arc::strong_count(lock) == 1);
-    }
-}
-
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PullExistingPolicy {
@@ -75,26 +61,13 @@ pub(super) async fn cleanup_cancelled_pull_temp_paths(local_path: &Path) -> Resu
 }
 
 impl TransferExecutor {
-    pub(super) async fn lock_pull_destination(&self, local_path: &Path) -> DestinationPullGuard {
-        let path = local_path.to_path_buf();
-        let lock = self
-            .destination_pull_locks
-            .entry(path.clone())
-            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-            .clone();
-        let guard = lock.lock_owned().await;
-        DestinationPullGuard {
-            locks: Arc::clone(&self.destination_pull_locks),
-            path,
-            guard: Some(guard),
-        }
-    }
-
     pub(super) async fn cleanup_cancelled_pull_path(
         &self,
         local_path: &Path,
     ) -> Result<(), JobError> {
-        let _destination_guard = self.lock_pull_destination(local_path).await;
+        let destination = local_path.to_path_buf();
+        let gate = self.destination_pull_locks.gate(&destination);
+        let _destination_guard = gate.lock().await;
         cleanup_cancelled_pull_temp_paths(local_path).await
     }
 
@@ -107,7 +80,9 @@ impl TransferExecutor {
         options: PullExecutionOptions<'_>,
     ) -> Result<i64, JobError> {
         let local_path = Path::new(&p.local_path);
-        let _destination_guard = self.lock_pull_destination(local_path).await;
+        let destination = local_path.to_path_buf();
+        let gate = self.destination_pull_locks.gate(&destination);
+        let _destination_guard = gate.lock().await;
         self.execute_pull_locked(job, p, creds, target, options)
             .await
     }
@@ -335,12 +310,7 @@ impl TransferExecutor {
             execution_materialization_mode,
             download_started_at,
         );
-        pplx_space_metrics::volume_manager::transfer_bytes(
-            &job.kind,
-            artifact,
-            "downloaded",
-            bytes,
-        );
+        crate::metrics::transfer_bytes(&job.kind, artifact, "downloaded", bytes);
         emit_transfer_throughput_mib_s(
             &job.kind,
             artifact,
@@ -429,7 +399,7 @@ impl TransferExecutor {
                         .await
                         .map(|m| m.len())
                         .unwrap_or(bytes);
-                    pplx_space_metrics::volume_manager::transfer_bytes(
+                    crate::metrics::transfer_bytes(
                         &job.kind,
                         artifact,
                         if was_decompressed {
@@ -448,7 +418,7 @@ impl TransferExecutor {
                         decrypt_started_at,
                     );
                     if was_decompressed && bytes > 0 {
-                        pplx_space_metrics::volume_manager::transfer_inflation_ratio(
+                        crate::metrics::transfer_inflation_ratio(
                             &job.kind,
                             artifact,
                             plaintext_size as f64 / bytes as f64,
@@ -529,12 +499,7 @@ impl TransferExecutor {
         // decoded a second time.
         let file_is_zstd = !chained_decompressed && !streamed && is_zstd(local_path).await;
         if p.should_transparent_decompress(file_is_zstd) {
-            pplx_space_metrics::volume_manager::transfer_bytes(
-                &job.kind,
-                artifact,
-                "compressed",
-                bytes,
-            );
+            crate::metrics::transfer_bytes(&job.kind, artifact, "compressed", bytes);
             tracing::debug!(
                 job_id = %job.job_id,
                 subject_id = %p.subject_id,
@@ -572,12 +537,7 @@ impl TransferExecutor {
                 execution_materialization_mode,
                 decompress_started_at,
             );
-            pplx_space_metrics::volume_manager::transfer_bytes(
-                &job.kind,
-                artifact,
-                "decompressed",
-                decompressed,
-            );
+            crate::metrics::transfer_bytes(&job.kind, artifact, "decompressed", decompressed);
             emit_transfer_throughput_mib_s(
                 &job.kind,
                 artifact,
@@ -587,7 +547,7 @@ impl TransferExecutor {
                 decompress_started_at,
             );
             if bytes > 0 {
-                pplx_space_metrics::volume_manager::transfer_inflation_ratio(
+                crate::metrics::transfer_inflation_ratio(
                     &job.kind,
                     artifact,
                     decompressed as f64 / bytes as f64,
@@ -650,24 +610,14 @@ impl TransferExecutor {
         if streamed_decoded {
             // The ranged download decoded inline; account the compressed and
             // decoded sizes the way the legacy decompress pass would have.
-            pplx_space_metrics::volume_manager::transfer_bytes(
-                &job.kind,
-                artifact,
-                "compressed",
-                bytes,
-            );
+            crate::metrics::transfer_bytes(&job.kind, artifact, "compressed", bytes);
             let decompressed = tokio::fs::metadata(local_path)
                 .await
                 .map(|m| m.len())
                 .unwrap_or(bytes);
-            pplx_space_metrics::volume_manager::transfer_bytes(
-                &job.kind,
-                artifact,
-                "decompressed",
-                decompressed,
-            );
+            crate::metrics::transfer_bytes(&job.kind, artifact, "decompressed", decompressed);
             if bytes > 0 {
-                pplx_space_metrics::volume_manager::transfer_inflation_ratio(
+                crate::metrics::transfer_inflation_ratio(
                     &job.kind,
                     artifact,
                     decompressed as f64 / bytes as f64,
@@ -695,12 +645,7 @@ impl TransferExecutor {
         } else {
             bytes
         };
-        pplx_space_metrics::volume_manager::transfer_bytes(
-            &job.kind,
-            artifact,
-            "output",
-            output_size,
-        );
+        crate::metrics::transfer_bytes(&job.kind, artifact, "output", output_size);
         let materialization_mode = decompression_report.mode;
         let materialization = if chained_decompressed || streamed_decoded {
             #[cfg(unix)]

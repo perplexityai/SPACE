@@ -25,19 +25,21 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, put},
 };
+use tracing::Instrument as _;
 
 use super::{AppState, authz, debug};
 use crate::{
-    auth,
     external_console::ExternalConsoleAuth,
     middleware::auth::{AuthOrg, AuthUser, bearer_token},
     routes::public::error::PublicApiError,
 };
+pub use runtime_environments::DISK_PINNED_RESTORE_SUPPORTED;
+pub use runtime_upgrade_campaigns::RUNTIME_UPGRADE_DRIVEN_KINDS;
 
-mod api_key_store;
 mod api_keys;
 pub mod audit;
 mod docs;
+mod firewall_rules;
 mod identity;
 mod node_group_store;
 pub mod node_groups;
@@ -47,6 +49,7 @@ pub mod nodes;
 mod operations;
 mod runtime_environment_store;
 mod runtime_environments;
+mod runtime_upgrade_campaigns;
 // `pub(in crate::routes)`: the debug route takes the same sandbox ID forms.
 pub(in crate::routes) mod sandbox_id;
 mod sandbox_list;
@@ -139,9 +142,14 @@ pub fn v1_router(state: AppState) -> Router<AppState> {
             "/nodes/{node_id}/sandboxes",
             get(nodes::list_node_sandboxes),
         )
+        .route("/nodes/{node_id}/holds", get(nodes::list_node_holds))
         .route(
             "/nodes/{node_id}/health",
             get(node_maintenance::node_health),
+        )
+        .route(
+            "/nodes/{node_id}/drain-v2-preview",
+            get(nodes::preview_node_drain),
         )
         .route(
             "/nodes/{node_id}/network-policy:reconcile",
@@ -161,6 +169,27 @@ pub fn v1_router(state: AppState) -> Router<AppState> {
             get(operations::get_admin_operation),
         )
         .route("/audit-events", get(audit::list_audit_events))
+        .route("/firewall-rules", get(firewall_rules::get_adopted))
+        .route(
+            "/firewall-rules/revisions/{revision_id}",
+            get(firewall_rules::get_revision),
+        )
+        .route(
+            "/firewall-rollouts/{spec}",
+            get(firewall_rules::get_rollout).post(firewall_rules::dispatch_rollout_action),
+        )
+        .route(
+            "/firewall-rollouts/{spec}/items",
+            get(firewall_rules::list_items),
+        )
+        .route(
+            "/firewall-rollouts",
+            get(firewall_rules::list_rollouts).post(firewall_rules::start_rollout),
+        )
+        .route(
+            "/firewall-rollouts:rollback",
+            axum::routing::post(firewall_rules::start_rollback),
+        )
         .route(
             "/runtime-environments",
             get(runtime_environments::get_runtime_environments),
@@ -182,12 +211,27 @@ pub fn v1_router(state: AppState) -> Router<AppState> {
             put(runtime_environments::set_runtime_environment_state),
         )
         .route(
+            "/runtime-environments/{environment_ref}/memory",
+            put(runtime_environments::set_runtime_environment_memory),
+        )
+        .route(
+            "/runtime-upgrade-campaigns",
+            get(runtime_upgrade_campaigns::list_campaigns)
+                .post(runtime_upgrade_campaigns::start_campaign),
+        )
+        .route(
+            "/runtime-upgrade-campaigns/{spec}",
+            get(runtime_upgrade_campaigns::get_campaign)
+                .post(runtime_upgrade_campaigns::dispatch_campaign_action),
+        )
+        .route(
             "/warm-pools",
             get(warm_pools::list_warm_pools).put(warm_pools::upsert_warm_pool),
         )
         .route(
-            "/warm-pools/{pool_id}",
-            axum::routing::delete(warm_pools::disable_warm_pool),
+            "/warm-pools/{spec}",
+            axum::routing::delete(warm_pools::disable_warm_pool)
+                .post(warm_pools::dispatch_warm_pool_action),
         )
         .route(
             "/warm-pool-policies",
@@ -211,6 +255,10 @@ pub fn v1_router(state: AppState) -> Router<AppState> {
         .route(
             "/system-templates/{template}/builds",
             axum::routing::post(templates::start_system_template_build),
+        )
+        .route(
+            "/system-template-environments",
+            get(templates::list_system_template_environments),
         )
         .route(
             "/templates/{template_name}/builds",
@@ -338,7 +386,7 @@ pub fn v1_router(state: AppState) -> Router<AppState> {
 /// handlers about what counts as contention; the *response* is
 /// `PublicApiError` because that is what the rest of this middleware speaks,
 /// and it carries the `Retry-After` the admin envelope has no field for.
-fn read_contention_response(error: &sqlx::Error) -> Option<Response> {
+fn read_contention_response(error: &impl crate::controllers::DbErrorLike) -> Option<Response> {
     // Every status the disposition can return is answered as the retryable
     // 503, which is the only one `ReadOnly` produces today — an invariant
     // asserted in `tests::a_read_only_statement_is_never_blamed_for_a_write_interleave`
@@ -357,33 +405,42 @@ fn read_contention_response(error: &sqlx::Error) -> Option<Response> {
         .map(|_| PublicApiError::lock_contention().into_response())
 }
 
-async fn require_admin_auth(
+pub(super) async fn require_admin_auth(
     State(state): State<AppState>,
     mut request: Request,
     next: Next,
 ) -> Response {
     // With an external console authenticator installed, a console request
-    // with an admitted assertion is the only admin credential; bearer sessions
-    // are ignored. Admin authorization below is unchanged either way.
-    let (user, org) = if let Some(external_console) = &state.external_console {
+    // with an admitted assertion is the only admin credential and bearer
+    // sessions are ignored, unless some account is listed for password
+    // sessions: then a request without the console header authenticates with
+    // a session of a listed account as in password mode. Admin authorization
+    // below is unchanged either way.
+    let console_principal = if let Some(external_console) = &state.external_console {
         let method = request.method().clone();
         match external_console
             .resolve(&state.pool, &method, request.headers())
             .await
         {
-            ExternalConsoleAuth::Principal(principal) => *principal,
+            ExternalConsoleAuth::Principal(principal) => Some(*principal),
+            ExternalConsoleAuth::NotConsole if state.password_sessions_possible() => None,
             ExternalConsoleAuth::NotConsole => {
                 return PublicApiError::unauthorized("Console sign-in is required").into_response();
             }
             ExternalConsoleAuth::Denied(error) => return error.into_response(),
         }
     } else {
+        None
+    };
+    let (user, org) = if let Some(principal) = console_principal {
+        principal
+    } else {
         let Some(token) = bearer_token(request.headers()) else {
             return PublicApiError::unauthorized("Missing or invalid Authorization header")
                 .into_response();
         };
 
-        match auth::get_session_user(&state.pool, token).await {
+        match state.session_user(token).await {
             Ok(Some(context)) => context,
             Ok(None) => {
                 return PublicApiError::unauthorized("Invalid or expired session").into_response();
@@ -414,40 +471,107 @@ async fn require_admin_auth(
     }
 
     let method = request.method().clone();
-    let method_label = method.as_str().to_owned();
-    let path = request.uri().path().to_owned();
-    let started_at = Instant::now();
-    let audit_actor = user.clone();
-
-    request.extensions_mut().insert(AuthUser(user));
+    let ctx = AdminRequestAuditContext {
+        event_id: uuid::Uuid::now_v7(),
+        method: method.as_str().to_owned(),
+        path: request.uri().path().to_owned(),
+        started_at: Instant::now(),
+    };
+    request.extensions_mut().insert(AuthUser(user.clone()));
     request.extensions_mut().insert(AuthOrg(org));
-
-    let response = next.run(request).await;
-    let status_code = response.status().as_u16();
-    let duration_ms = i64::try_from(started_at.elapsed().as_millis()).unwrap_or(i64::MAX);
-    let audit_target = response.extensions().get::<audit::AdminAuditTarget>();
-
-    if (admin_request_should_persist_audit_event(&method) || audit_target.is_some())
-        && let Err(error) = audit::record_request(
-            &state.pool,
-            audit::AdminAuditRequestEntry {
-                actor: &audit_actor,
-                method: &method_label,
-                path: &path,
-                status_code,
-                duration_ms,
-                target: audit_target,
-            },
-        )
-        .await
-    {
-        let mode = "fail_closed";
-        pplx_space_metrics::admin::audit_persist_failed(method.as_str(), mode);
-        tracing::warn!(%error, method = method.as_str(), path, status_code, mode, "failed to persist admin audit event");
-        return audit_failure_response(response.status());
+    if !admin_request_should_persist_audit_event(&method) {
+        let resp = next.run(request).await;
+        return finalize_audit(&state.pool, &ctx, &user, resp, false).await;
     }
+    // Run mutating handlers and their fallback audit write inside a tracked task
+    // so a client disconnect can't cancel a committed mutation before its audit write.
+    let (tracker, pool) = (state.task_tracker.clone(), state.pool.clone());
+    request.extensions_mut().insert(ctx.clone());
 
-    response
+    let supervised = state.task_tracker.spawn(
+        async move {
+            match tracker.spawn(next.run(request).in_current_span()).await {
+                Ok(resp) => finalize_audit(&pool, &ctx, &user, resp, true).await,
+                Err(join_error) => {
+                    tracing::error!(%join_error, method = ctx.method, path = ctx.path, "admin request task aborted");
+                    let code = StatusCode::INTERNAL_SERVER_ERROR.as_u16();
+                    persist_audit(&pool, &ctx, &user, code, None, "handler_panic").await;
+                    PublicApiError::internal().not_retryable().into_response()
+                }
+            }
+        }
+        .in_current_span(),
+    );
+
+    supervised
+        .await
+        .unwrap_or_else(|_| PublicApiError::internal().not_retryable().into_response())
+}
+
+async fn finalize_audit(
+    pool: &pplx_space_postgres_pool::Db,
+    ctx: &AdminRequestAuditContext,
+    actor: &crate::models::User,
+    resp: Response,
+    by_method: bool,
+) -> Response {
+    let tgt = resp.extensions().get::<audit::AdminAuditTarget>();
+    if resp.extensions().get::<AdminAuditPersisted>().is_none()
+        && (by_method || tgt.is_some())
+        && !persist_audit(pool, ctx, actor, resp.status().as_u16(), tgt, "fail_closed").await
+    {
+        return audit_failure_response(&resp);
+    }
+    resp
+}
+
+/// Request metadata injected by [`require_admin_auth`] for atomic in-transaction audit writes.
+#[derive(Clone, Debug)]
+pub(super) struct AdminRequestAuditContext {
+    pub event_id: uuid::Uuid,
+    pub method: String,
+    pub path: String,
+    pub started_at: Instant,
+}
+
+/// Response extension attached once a handler has persisted `admin_audit_events`.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct AdminAuditPersisted;
+
+async fn persist_audit(
+    pool: &pplx_space_postgres_pool::Db,
+    ctx: &AdminRequestAuditContext,
+    actor: &crate::models::User,
+    status_code: u16,
+    target: Option<&audit::AdminAuditTarget>,
+    mode: &'static str,
+) -> bool {
+    let duration_ms = i64::try_from(ctx.started_at.elapsed().as_millis()).unwrap_or(i64::MAX);
+    let entry = audit::AdminAuditRequestEntry {
+        id: Some(ctx.event_id),
+        actor,
+        method: &ctx.method,
+        path: &ctx.path,
+        status_code,
+        duration_ms,
+        target,
+    };
+    let Err(err) = audit::record_request(pool, entry).await else {
+        return true;
+    };
+    log_audit_persist_failure(&err, &ctx.method, &ctx.path, status_code, mode);
+    false
+}
+
+pub(super) fn log_audit_persist_failure(
+    err: &impl std::fmt::Display,
+    method: &str,
+    path: &str,
+    code: u16,
+    mode: &'static str,
+) {
+    crate::metrics::admin::audit_persist_failed(method, mode);
+    tracing::warn!(error = %err, method, path, status_code = code, mode, "failed to persist admin audit event");
 }
 
 /// The response for a failed admin audit-event write.
@@ -456,20 +580,34 @@ async fn require_admin_auth(
 /// `next.run`, and the audit guarantee is what keeps it fail-closed at a 500
 /// whichever SQLSTATE the insert died on.
 ///
-/// The *retry advice* comes from the handler's status alone, because that is
-/// the only sound evidence this layer has:
+/// The *retry advice* comes from the handler's response: its status, unless
+/// the handler said its write committed. That is the only sound evidence this
+/// layer has:
 ///
-/// - **Any 4xx, or a 503 — keep the retry.** A 503 from this surface is itself
-///   the retryable answer this disposition produces, so withholding it there
-///   would take a contended request that wrote nothing and report a permanent
-///   internal failure — the exact defect this change removes, reintroduced one
-///   layer up. The 4xx band is the coarser half of the same rule: it covers a
-///   refusal that wrote nothing, but it also covers *permanent* refusals — a
-///   400 for a malformed `Idempotency-Key`, a 409 for a reused one — where
-///   what is actually retryable is the audit write, not the operation, and the
-///   caller cannot tell the difference. Both directions cost something here
-///   and the status cannot separate them; this is the side that does not turn
-///   a transient refusal into a permanent-looking failure.
+/// - **The handler committed — withhold it, whatever the status.** A handler
+///   that answers after its write committed says so with
+///   [`audit::HandlerCommitted`]. `nodes.rs` `apply_drain_action` does, on
+///   every answer after its transaction commits: among them the 503 for a
+///   substrate cordon or uncordon that failed after the database transition,
+///   and the 503 for a lock timeout (`55P03`) on the re-read after the commit,
+///   which `:terminate` reaches too. A repeat of a committed node action isn't
+///   always safe, because it acts on the node as it is then, which another
+///   operator may have changed since: a v1 `:undrain` whose uncordon failed,
+///   repeated after a new `:drain` started, accepts the draining node, clears
+///   its phase and cancels that drain. So these withhold the retry, as the
+///   cordon failure's 502 did before it became a 503.
+/// - **Otherwise, any 4xx or a 503 — keep the retry.** A 503 from this
+///   surface is itself the retryable answer this disposition produces, so
+///   withholding it there would take a contended request that wrote nothing
+///   and report a permanent internal failure — the exact defect this change
+///   removes, reintroduced one layer up. The 4xx band is the coarser half of
+///   the same rule: it covers a refusal that wrote nothing, but it also covers
+///   *permanent* refusals — a 400 for a malformed `Idempotency-Key`, a 409 for
+///   a reused one — where what is actually retryable is the audit write, not
+///   the operation, and the caller cannot tell the difference. Both directions
+///   cost something here and the status cannot separate them; this is the
+///   side that does not turn a transient refusal into a permanent-looking
+///   failure.
 /// - **Anything else — withhold it.** In practice a 2xx or a 500/502/504; the
 ///   rule is "not a 4xx and not a 503", so a 3xx or an unusual 5xx lands here
 ///   too, which is the conservative side. A 2xx committed, and a replay
@@ -477,7 +615,11 @@ async fn require_admin_auth(
 ///   id the caller never learns, which `internal()`'s unconditional
 ///   `retryable: true` used to invite. On the rest, whether the handler
 ///   committed is not knowable: `templates::update_template` answers 500 from
-///   its reload arm *after* `tx.commit()` returned.
+///   its reload arm *after* `tx.commit()` returned. Likewise a node RPC whose
+///   outcome is unknown answers 500 so no retry is advertised:
+///   `node_maintenance` `node_rpc_error` maps a template pull or delete that
+///   timed out, was cancelled, lost the node mid-call or was reset by an
+///   HTTP/2 `ENHANCE_YOUR_CALM` to 500, because the node may have applied it.
 ///
 /// **The cost, stated because it is real, and it is a regression from before
 /// this change:** on the surfaces that require a caller-supplied
@@ -498,10 +640,16 @@ async fn require_admin_auth(
 /// Narrowing it correctly needs the *handler* to say its write was keyed — a
 /// response extension it inserts and this layer reads. A header on the request
 /// is not that signal, and nothing here guesses at one.
-fn audit_failure_response(handler_status: StatusCode) -> Response {
+/// [`audit::HandlerCommitted`] is that kind of signal, pointing the other way.
+fn audit_failure_response(handler: &Response) -> Response {
+    let handler_status = handler.status();
+    let handler_committed = handler
+        .extensions()
+        .get::<audit::HandlerCommitted>()
+        .is_some();
     // 429 is not listed: it is a 4xx, so `is_client_error` already covers it.
-    let handler_already_said_come_back =
-        handler_status.is_client_error() || handler_status == StatusCode::SERVICE_UNAVAILABLE;
+    let handler_already_said_come_back = !handler_committed
+        && (handler_status.is_client_error() || handler_status == StatusCode::SERVICE_UNAVAILABLE);
     let error = PublicApiError::internal();
     if handler_already_said_come_back {
         return error.into_response();

@@ -37,9 +37,9 @@ fn recovery_scope_discovery_retains_bad_evidence_and_retires_valid_siblings() {
     let conn = test_conn();
     let bad = SandboxId::new().to_string();
     let good = SandboxId::new().to_string();
-    let good_scope = pplx_space_common_core::types::TransferScopeId::new();
+    let good_scope = pplx_space_snapshot_model::TransferScopeId::new();
     for (id, scope) in [
-        (&bad, pplx_space_common_core::types::TransferScopeId::new()),
+        (&bad, pplx_space_snapshot_model::TransferScopeId::new()),
         (&good, good_scope),
     ] {
         insert_restore_transfer_scope(&conn, id, scope, None, None, "/retained/staging").unwrap();
@@ -64,10 +64,9 @@ fn recovery_scope_discovery_retains_bad_evidence_and_retires_valid_siblings() {
     rowless_restore_transfer_scopes(&conn).expect_err("schema failure must propagate");
 }
 
-/// One due row per `SandboxState`, all with a due deadline; returns
-/// `(state, id)` pairs (`SandboxState` is not `Ord`, so no map).
-fn one_due_row_per_state(conn: &Connection) -> Vec<(SandboxState, SandboxId)> {
-    let rows = SandboxState::all()
+/// One due row per lifecycle or cleanup owner, all with a due deadline.
+fn one_due_row_per_state(conn: &Connection) -> Vec<(SandboxStatus, SandboxId)> {
+    let rows = SandboxStatus::sweep()
         .into_iter()
         .map(|state| {
             let id = SandboxId::new();
@@ -107,7 +106,7 @@ fn rowid_lane_skips_only_deleting_rows_and_still_advances_past_them() {
         }
     }
     for (state, id) in &rows {
-        if *state == SandboxState::Deleting {
+        if state.is_unowned(SandboxState::Deleting) {
             assert!(!seen.contains(id), "deleting must never be due");
         } else {
             assert!(seen.contains(id), "{state} must stay selectable");
@@ -129,7 +128,7 @@ fn deadline_lane_alone_skips_deleting_rows() {
     let selected = due_auto_lifecycle_batch(&conn, 100, &[], 2 * rows.len(), &mut cursor).unwrap();
     let ids: std::collections::BTreeSet<_> = selected.iter().map(|d| d.sandbox_id).collect();
     for (state, id) in &rows {
-        if *state == SandboxState::Deleting {
+        if state.is_unowned(SandboxState::Deleting) {
             assert!(
                 !ids.contains(id),
                 "deleting must never be due via the deadline lane"
@@ -145,7 +144,7 @@ fn deadline_lane_alone_skips_deleting_rows() {
 
 #[test]
 fn auto_lifecycle_action_gate_is_exhaustive_over_states() {
-    use pplx_space_common_core::types::AutoLifecycleIdleAction as Action;
+    use pplx_space_auto_lifecycle::AutoLifecycleIdleAction as Action;
     let transient = [
         SandboxState::Creating,
         SandboxState::Starting,
@@ -157,8 +156,10 @@ fn auto_lifecycle_action_gate_is_exhaustive_over_states() {
         SandboxState::Suspending,
         SandboxState::Restoring,
     ];
-    for state in SandboxState::all() {
-        let settled = !transient.contains(&state);
+    for state in SandboxStatus::sweep() {
+        let settled = !state
+            .unowned()
+            .is_some_and(|lifecycle| transient.contains(&lifecycle));
         for action in [Action::Pause, Action::Suspend, Action::Stop] {
             assert_eq!(
                 auto_lifecycle_action_can_act(action, state),
@@ -296,7 +297,7 @@ fn discovery_progresses_past_blocked_work_and_idle_pages_and_prioritizes_fresh_w
 
 #[test]
 fn discovery_bounds_raw_sql_work_and_does_no_work_without_capacity() {
-    let conn = test_conn();
+    let mut conn = test_conn();
     // A large due inventory must not be counted or scanned in full for one batch.
     conn.execute_batch("WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<10000) INSERT INTO sandboxes(id, uuid8, state, template, user, created_at, updated_at, next_auto_event_at) SELECT printf('019d84bd-280d-7331-99c6-%012x', x), 'test', 'started', 'test', 'test', '0', '0', 1 FROM n").unwrap();
     use rusqlite::trace::{TraceEvent, TraceEventCodes};
@@ -309,7 +310,8 @@ fn discovery_bounds_raw_sql_work_and_does_no_work_without_capacity() {
             );
         }
     }
-    conn.trace_v2(TraceEventCodes::SQLITE_TRACE_PROFILE, Some(trace));
+    conn.trace_v2(TraceEventCodes::SQLITE_TRACE_PROFILE, Some(trace))
+        .unwrap();
     let mut cursor = AutoLifecycleScan::default();
     for _ in 0..5 {
         STEPS.store(0, std::sync::atomic::Ordering::Relaxed);
@@ -324,7 +326,7 @@ fn discovery_bounds_raw_sql_work_and_does_no_work_without_capacity() {
             "raw discovery exceeded its SQL work budget"
         );
     }
-    conn.trace_v2(TraceEventCodes::empty(), None);
+    conn.trace_v2(TraceEventCodes::empty(), None).unwrap();
     conn.execute_batch("DROP TABLE sandboxes").unwrap();
     assert!(
         due_auto_lifecycle_batch(&conn, 10, &[], 0, &mut cursor)

@@ -1,9 +1,13 @@
-use std::sync::{Arc, Barrier};
+use std::sync::{Arc, Barrier, mpsc};
+use std::time::Duration;
 
+use pplx_space_sql_locator::sql;
 use pplx_space_test_env::TestEnv;
+use sqlx::{Connection, PgConnection, PgPool};
 
 use super::{
-    TestDepsPolicy, append_skip_record, report_dependency_skip_to, unavailable_dependency_outcome,
+    SchemaVariant, TestDbResult, TestDepsPolicy, append_skip_record, end_connections, pg_test_db,
+    quote_ident, report_dependency_skip_to, unavailable_dependency_outcome,
 };
 
 #[test]
@@ -222,4 +226,167 @@ fn report_dependency_skip_rejects_relative_log_paths() {
     );
 
     assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
+}
+
+#[test]
+fn schema_variant_names_round_trip_and_unknown_names_fail() {
+    assert_eq!(SchemaVariant::parse(None).unwrap(), None);
+    assert_eq!(SchemaVariant::parse(Some("")).unwrap(), None);
+    for &variant in SchemaVariant::ALL {
+        assert_eq!(
+            SchemaVariant::parse(Some(variant.as_str())).unwrap(),
+            Some(variant)
+        );
+    }
+    // A misspelled variant must not run the suites against the default schema
+    // and report them as passing against the variant.
+    let error = SchemaVariant::parse(Some("execution-records-views")).unwrap_err();
+    assert!(
+        error.to_string().contains("execution-record-views"),
+        "the error lists the known variants: {error}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn schema_variant_values_that_are_not_utf8_fail() {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let mut env = TestEnv::default();
+    env.set(
+        super::SCHEMA_VARIANT_ENV,
+        std::ffi::OsStr::from_bytes(b"execution-record-views\xff"),
+    );
+    // Read as unset, this would run the suites against the default schema.
+    let error = SchemaVariant::from_environment(&env).unwrap_err();
+    assert!(
+        error.to_string().contains(super::SCHEMA_VARIANT_ENV),
+        "the error names the variable: {error}"
+    );
+}
+
+/// `end_connections` ends a test database's connections, including ones the
+/// test still has checked out, and refuses new ones; the cleanup then drops
+/// the database while the test still holds them.
+#[tokio::test]
+async fn cleanup_ends_held_connections_refuses_new_ones_and_drops_the_database() -> TestDbResult<()>
+{
+    let db = pg_test_db().await?;
+    // Keeps the server up after `drop(db)`: without a shared server the
+    // fixture runs its own container, and `db` holds the last reference to it.
+    let server = Arc::clone(&db._shared_postgres);
+    let name = db._cleanup.database_name.clone();
+    let admin = PgPool::connect(&db._cleanup.admin_database_url).await?;
+    let mut held = db.pool.acquire().await?;
+    let _also_held = db.pool.acquire().await?;
+
+    // A generous timeout: this checks what the cleanup waits for, not how
+    // long it takes.
+    assert!(end_connections(&admin, &name, Duration::from_secs(30)).await?);
+    let remaining: i64 = sqlx::query_scalar(sql!(
+        "SELECT count(*) FROM pg_stat_get_activity(NULL)
+         WHERE datid = (SELECT oid FROM pg_database WHERE datname = $1)"
+    ))
+    .bind(&name)
+    .fetch_one(&admin)
+    .await?;
+    assert_eq!(remaining, 0);
+    let refused = PgConnection::connect(&db.database_url)
+        .await
+        .expect_err("the database must refuse new connections");
+    // object_not_in_prerequisite_state: "not currently accepting connections".
+    assert_eq!(
+        refused
+            .as_database_error()
+            .and_then(|error| error.code())
+            .as_deref(),
+        Some("55000"),
+        "{refused}"
+    );
+    sqlx::query(sql!("SELECT 1"))
+        .execute(&mut *held)
+        .await
+        .expect_err("an ended connection must not answer");
+
+    // Dropped while the test still holds both connections.
+    drop(db);
+    let exists: bool = sqlx::query_scalar(sql!(
+        "SELECT EXISTS (SELECT 1 FROM pg_database WHERE datname = $1)"
+    ))
+    .bind(&name)
+    .fetch_one(&admin)
+    .await?;
+    assert!(!exists, "{name} survived its TestDb");
+    // A database that is already gone has nothing to end.
+    assert!(end_connections(&admin, &name, Duration::from_secs(30)).await?);
+    admin.close().await;
+    drop(server);
+    Ok(())
+}
+
+/// A session still in a transaction that changed the database's
+/// `pg_database` row blocks the cleanup's `ALTER DATABASE` until it ends. The
+/// cleanup stops waiting for it, and the drop ends that session, as it did
+/// before the cleanup ended connections itself.
+#[tokio::test]
+async fn cleanup_drops_a_database_whose_row_a_session_has_locked() -> TestDbResult<()> {
+    let db = pg_test_db().await?;
+    // As in the test above. The thread below has no runtime to stop a
+    // container from.
+    let server = Arc::clone(&db._shared_postgres);
+    let name = db._cleanup.database_name.clone();
+    let admin = PgPool::connect(&db._cleanup.admin_database_url).await?;
+    let mut locking = db.pool.acquire().await?;
+    sqlx::query(sql!("BEGIN")).execute(&mut *locking).await?;
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "GRANT CONNECT ON DATABASE {} TO PUBLIC",
+        quote_ident(&name)
+    )))
+    .execute(&mut *locking)
+    .await?;
+    // Without the row lock the cleanup's ALTER would not wait, and this test
+    // would pass without reaching its lock timeout.
+    let locked: bool = sqlx::query_scalar(sql!(
+        "SELECT xmax::text <> '0' FROM pg_database WHERE datname = $1"
+    ))
+    .bind(&name)
+    .fetch_one(&admin)
+    .await?;
+    assert!(
+        locked,
+        "the session must hold {name}'s pg_database row lock"
+    );
+
+    // On its own thread, so a cleanup that waits for the lock fails this test
+    // instead of hanging it.
+    let (dropped, wait) = mpsc::channel();
+    std::thread::spawn(move || {
+        drop(db);
+        // Fails only if the test has stopped waiting.
+        let _ = dropped.send(());
+    });
+    match wait.recv_timeout(Duration::from_secs(30)) {
+        Ok(()) => {}
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            return Err(format!("dropping {name} waited 30 s for a session's lock").into());
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            return Err(format!("the thread dropping {name} panicked").into());
+        }
+    }
+
+    let exists: bool = sqlx::query_scalar(sql!(
+        "SELECT EXISTS (SELECT 1 FROM pg_database WHERE datname = $1)"
+    ))
+    .bind(&name)
+    .fetch_one(&admin)
+    .await?;
+    assert!(!exists, "{name} survived its TestDb");
+    sqlx::query(sql!("SELECT 1"))
+        .execute(&mut *locking)
+        .await
+        .expect_err("the drop must end the session holding the lock");
+    admin.close().await;
+    drop(server);
+    Ok(())
 }

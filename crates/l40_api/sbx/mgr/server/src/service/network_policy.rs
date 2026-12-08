@@ -136,15 +136,18 @@ pub(crate) async fn fetch_template_default_network_policy(
     let mut request =
         tonic::Request::new(pplx_space_template_mgr_client::proto::GetTemplateRequest {
             caller_org_id: None,
+            cached_only: false,
             template: Some(pplx_space_template_mgr_client::proto::TemplateRef {
                 name: template.to_string(),
                 content_hash: None,
                 tag: None,
+                environment: None,
             }),
             vcpu: None,
             memory_mib: None,
+            environment_required: false,
         });
-    let scope = pplx_space_common_svc::template_lookup::TemplateLookupScope::LocalExecution;
+    let scope = pplx_space_template_mgr_client::lookup_scope::TemplateLookupScope::LocalExecution;
     scope.attach(&mut request);
     let response = match templates.get_template_on_shared_channel(request).await {
         Ok(response) => {
@@ -267,8 +270,8 @@ impl TemplateNetworkPolicyCache {
         F: FnOnce(String) -> Fut + Send + 'static,
         Fut: std::future::Future<Output = Result<EffectiveNetworkPolicy, Status>> + Send,
     {
-        use pplx_space_metrics::reconcile::NetworkPolicyWaitOutcome;
-        let mut observation = pplx_space_metrics::reconcile::network_policy_wait();
+        use crate::metrics::reconcile::NetworkPolicyWaitOutcome;
+        let mut observation = crate::metrics::reconcile::network_policy_wait();
         let result = tokio::time::timeout(
             TEMPLATE_NETWORK_POLICY_WAIT_TIMEOUT,
             self.resolve_with(template, fetch, &mut observation),
@@ -299,13 +302,13 @@ impl TemplateNetworkPolicyCache {
         &self,
         template: &str,
         fetch: F,
-        observation: &mut pplx_space_metrics::reconcile::NetworkPolicyWait,
+        observation: &mut crate::metrics::reconcile::NetworkPolicyWait,
     ) -> Result<EffectiveNetworkPolicy, Status>
     where
         F: FnOnce(String) -> Fut + Send + 'static,
         Fut: std::future::Future<Output = Result<EffectiveNetworkPolicy, Status>> + Send,
     {
-        use pplx_space_metrics::reconcile::NetworkPolicyWaitPath;
+        use crate::metrics::reconcile::NetworkPolicyWaitPath;
         let mut permit = None;
         loop {
             let mut state = self.inner.lock().await;
@@ -350,7 +353,7 @@ impl TemplateNetworkPolicyCache {
             let shutdown = self.shutdown_token.clone();
             let fetch_template = template.to_string();
             let pending = async move {
-                use pplx_space_metrics::reconcile::NetworkPolicyFetchOutcome;
+                use crate::metrics::reconcile::NetworkPolicyFetchOutcome;
                 let started = std::time::Instant::now();
                 let (result, outcome) = tokio::select! {
                     biased;
@@ -379,7 +382,7 @@ impl TemplateNetworkPolicyCache {
                         }
                     }
                 };
-                pplx_space_metrics::reconcile::network_policy_fetch(outcome, started);
+                crate::metrics::reconcile::network_policy_fetch(outcome, started);
                 cache.complete_fetch(fetch_template, &owner_claim, result).await
             }.boxed().shared();
             let Some(weak) = pending.downgrade() else {
@@ -491,7 +494,7 @@ struct NetworkPolicyReconcileQueueState {
     pending: VecDeque<String>,
     retry_after: BTreeMap<String, NetworkPolicyRetryEntry>,
     attempts: BTreeMap<String, u32>,
-    dead: BTreeMap<String, String>,
+    dead: std::collections::BTreeSet<String>,
     active: BTreeMap<String, uuid::Uuid>,
     /// The latest traced enqueuer's `traceparent` per sandbox, which the next
     /// attempt links to.
@@ -574,10 +577,10 @@ impl NetworkPolicyReconcileQueue {
     }
 
     #[cfg(test)]
-    fn enqueue_retry(&self, sandbox_id: String, base_delay: Duration, error: &str) {
+    fn enqueue_retry(&self, sandbox_id: String, base_delay: Duration) {
         let should_notify = {
             let mut state = self.state();
-            Self::enqueue_retry_locked(&mut state, sandbox_id, base_delay, error)
+            Self::enqueue_retry_locked(&mut state, sandbox_id, base_delay)
         };
         self.emit_metrics();
         if should_notify {
@@ -589,7 +592,6 @@ impl NetworkPolicyReconcileQueue {
         state: &mut NetworkPolicyReconcileQueueState,
         sandbox_id: String,
         base_delay: Duration,
-        error: &str,
     ) -> bool {
         state.pending.retain(|pending| pending != &sandbox_id);
         let attempts = state
@@ -601,8 +603,8 @@ impl NetworkPolicyReconcileQueue {
         if attempts >= NETWORK_POLICY_RECONCILE_MAX_ATTEMPTS {
             state.retry_after.remove(&sandbox_id);
             state.attempts.remove(&sandbox_id);
-            state.dead.insert(sandbox_id, error.to_string());
-            pplx_space_metrics::reconcile::queue_dead_letter(NETWORK_POLICY_RECONCILE_FACET);
+            state.dead.insert(sandbox_id);
+            pplx_space_reconcile_metrics::queue_dead_letter(NETWORK_POLICY_RECONCILE_FACET);
             false
         } else {
             state.attempts.insert(sandbox_id.clone(), attempts);
@@ -708,8 +710,8 @@ impl NetworkPolicyReconcileQueue {
             return;
         }
         state.active.remove(&attempt.sandbox_id);
-        let notify = if let Some(error) = failure {
-            Self::enqueue_retry_locked(&mut state, attempt.sandbox_id, base_delay, error)
+        let notify = if failure.is_some() {
+            Self::enqueue_retry_locked(&mut state, attempt.sandbox_id, base_delay)
         } else {
             state.retry_after.remove(&attempt.sandbox_id);
             state.attempts.remove(&attempt.sandbox_id);
@@ -754,17 +756,17 @@ impl NetworkPolicyReconcileQueue {
 
     fn emit_metrics(&self) {
         let state = self.state();
-        pplx_space_metrics::reconcile::queue_depth(
+        pplx_space_reconcile_metrics::queue_depth(
             NETWORK_POLICY_RECONCILE_FACET,
             "ready",
             state.pending.len() as u64,
         );
-        pplx_space_metrics::reconcile::queue_depth(
+        pplx_space_reconcile_metrics::queue_depth(
             NETWORK_POLICY_RECONCILE_FACET,
             "retry",
             state.retry_after.len() as u64,
         );
-        pplx_space_metrics::reconcile::queue_depth(
+        pplx_space_reconcile_metrics::queue_depth(
             NETWORK_POLICY_RECONCILE_FACET,
             "dead",
             state.dead.len() as u64,

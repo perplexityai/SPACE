@@ -2,10 +2,18 @@ use super::*;
 use crate::ClusterApiService;
 use crate::proto::cluster_api_server::ClusterApi;
 use crate::sandbox_quarantine_store;
-use pplx_space_common_core::sql;
-use pplx_space_common_core::types::{LocalArtifactId, NodeId, SandboxId};
-use pplx_space_db_test_fixtures::{insert_ready_worker_node, pg_test_db, try_pg_test_db};
-use pplx_space_placement::StoredSandboxLifecycle;
+use pplx_space_accounts::{NodeId, OrgId};
+use pplx_space_db_test_fixtures::{pg_test_db, try_pg_test_db};
+use pplx_space_node_test_fixtures::insert_ready_worker_node;
+use pplx_space_postgres_pool::Db;
+use pplx_space_sandbox_model::SandboxId;
+use pplx_space_sandbox_store::StoredSandboxLifecycle;
+use pplx_space_snapshot_model::LocalArtifactId;
+use pplx_space_sql_locator::sql;
+use pplx_space_template_model::{
+    TemplateDesiredState, TemplateId, TemplateName, TemplateVisibility,
+};
+use pplx_space_template_store::templates::{self, NewTemplate};
 use pplx_space_test_env::TestResult;
 use sqlx::PgPool;
 
@@ -34,6 +42,186 @@ async fn register_inventory_template(pool: &PgPool) -> TestResult {
             },
         ))
         .await?;
+    Ok(())
+}
+
+/// The organization the database fixture seeds.
+fn seed_org() -> OrgId {
+    OrgId::from_uuid(Uuid::from_u128(1))
+}
+
+fn code_runtime() -> TestResult<TemplateName> {
+    Ok(TemplateName::parse("code-runtime")?)
+}
+
+/// Insert the `code-runtime` template row owned by `org_id`, in
+/// `desired_state`, as release registration inserts one, with the
+/// column's default `generic` visibility.
+async fn insert_code_runtime_template(
+    pool: &PgPool,
+    org_id: Option<OrgId>,
+    desired_state: TemplateDesiredState,
+) -> TestResult {
+    templates::insert_if_absent(
+        pool,
+        NewTemplate {
+            id: TemplateId::new(),
+            name: "code-runtime",
+            description: None,
+            org_id,
+            visibility: TemplateVisibility::Generic,
+            network_policy: &pplx_space_net_common::NetworkPolicyV1::deny_all(),
+            desired_state,
+        },
+    )
+    .await?
+    .ok_or("a code-runtime template row already exists")?;
+    Ok(())
+}
+
+/// The sandbox row's stored lifecycle, unparsed.
+async fn stored_lifecycle(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<String> {
+    Ok(
+        pplx_space_sandbox_store::debug_reads::record(pool, sandbox_id)
+            .await?
+            .ok_or("no sandbox row")?
+            .lifecycle,
+    )
+}
+
+/// Open an sbx-manager `pause_failed` quarantine episode for the row, entered
+/// from `started` and last observed on `node_id`, as the published-quarantine
+/// writer records one.
+async fn insert_pause_failed_quarantine(
+    pool: &PgPool,
+    sandbox_id: SandboxId,
+    node_id: NodeId,
+) -> TestResult {
+    pplx_space_sandbox_quarantine_store::published_quarantine::upsert_states(
+        pool,
+        node_id,
+        SandboxQuarantineNextAction::RequiresOperatorAttention,
+        serde_json::json!([{
+            "sandbox_id": sandbox_id,
+            "from_lifecycle": "started",
+            "failure_reason": null,
+            "source": SandboxQuarantineSource::SbxManager.as_str(),
+            "reason_code": SandboxQuarantineReasonCode::PauseFailed.as_str(),
+            "quarantine_id": Uuid::now_v7(),
+        }]),
+    )
+    .await?;
+    Ok(())
+}
+
+/// Insert a cold create's `k8s` row for `sandbox_id` and record the node its
+/// substrate placed it on, as a create does before it finalizes: `creating`,
+/// unplaced, active on `node_id` and with no target node.
+async fn insert_cold_create_placed(
+    pool: &PgPool,
+    sandbox_id: SandboxId,
+    node_id: NodeId,
+) -> TestResult {
+    let network_policy = serde_json::to_value(pplx_space_net_common::NetworkPolicyV1::default())?;
+    pplx_space_sandbox_store::insert_unplaced(
+        pool,
+        &pplx_space_sandbox_store::SandboxCreate {
+            id: sandbox_id,
+            name: None,
+            user_id: pplx_space_accounts::UserId::from_uuid(
+                pplx_space_db_test_fixtures::SEED_USER_ID,
+            ),
+            org_id: OrgId::from_uuid(support::TEST_ORG_ID),
+            managed_by: "k8s",
+            template: "base",
+            content_hash: "sha256:base",
+            vcpu: None,
+            memory_mib: None,
+            disk_mib: None,
+            disk_io_limits: pplx_space_execution_spec::DiskIoLimits::default(),
+            env: &BTreeMap::new(),
+            metadata: &BTreeMap::new(),
+            auto_lifecycle: &AutoLifecyclePolicy::default(),
+            network_policy_override_json: Some(&network_policy),
+            egress_profiles: &[],
+            activating_client_id: None,
+        },
+        false,
+        None,
+        0,
+    )
+    .await?;
+    pplx_space_sandbox_store::create::record_created_placement(pool, sandbox_id, node_id).await?;
+    Ok(())
+}
+
+/// Finish [`insert_cold_create_placed`]'s create as `started` on `node_id`,
+/// with `command_ready` saying whether the guest's command API answered
+/// before the create stopped waiting. The row keeps no target node: only
+/// the substrate's placement wrote one, and a cold create records none.
+async fn finalize_cold_create_started(
+    pool: &PgPool,
+    sandbox_id: SandboxId,
+    node_id: NodeId,
+    command_ready: bool,
+) -> TestResult {
+    if !pplx_space_sandbox_store::create::finalize_created(
+        pool,
+        sandbox_id,
+        "started",
+        "on_node",
+        Some(node_id),
+        command_ready,
+        None,
+    )
+    .await?
+    {
+        return Err(format!("sandbox {sandbox_id}: the create's finalize was refused").into());
+    }
+    Ok(())
+}
+
+/// Claim the fence of the sandbox's active generation-7 execution, which
+/// tracks pod `pod-uid-7` and has no route, for `attempt` toward
+/// `target_state`, as a legacy resident's Wake claims it: the attempt holds
+/// the fence for five minutes and no route is published yet.
+async fn claim_activation_attempt(
+    pool: &PgPool,
+    sandbox_id: SandboxId,
+    attempt: Uuid,
+    target_state: &str,
+) -> TestResult {
+    pplx_space_sandbox_store::k8s_executions::activation_fence::claim_attempt_adopting_legacy_route(
+        &mut *pool.acquire().await?,
+        sandbox_id,
+        7,
+        SandboxActivationAttemptId::from_uuid(attempt),
+        target_state,
+        300,
+    )
+    .await?
+    .ok_or_else(|| format!("sandbox {sandbox_id}: no routeless active execution to claim"))?;
+    Ok(())
+}
+
+/// [`claim_activation_attempt`], then publish the attempt as the execution's
+/// route, as the Wake does once the node acknowledged it.
+async fn set_activation_attempt(
+    pool: &PgPool,
+    sandbox_id: SandboxId,
+    attempt: Uuid,
+    target_state: &str,
+) -> TestResult {
+    claim_activation_attempt(pool, sandbox_id, attempt, target_state).await?;
+    pplx_space_sandbox_store::k8s_executions::activation_fence::publish_acknowledged_legacy_route(
+        pool,
+        sandbox_id,
+        7,
+        SandboxActivationAttemptId::from_uuid(attempt),
+        "pod-uid-7",
+    )
+    .await?
+    .ok_or_else(|| format!("sandbox {sandbox_id}: the attempt's route was not published"))?;
     Ok(())
 }
 
@@ -145,22 +333,27 @@ async fn execution_metadata_and_node_capabilities_are_queryable() -> TestResult 
     let mut sandbox = published_sandbox_state(sandbox_id, "started");
     sandbox.execution = Some((&execution).into());
 
-    let mut tx = db.pool.begin().await?;
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
     let observation =
         crate::execution_observation::prepare(&mut tx, node_id, None, Some(&inventory)).await?;
     crate::execution_observation::publish(&mut tx, observation).await?;
     tx.commit().await?;
-    let mut conn = db.pool.acquire().await?;
-    publish_template_states(&mut conn, node_id, NodeRole::Builder, &[template]).await?;
-    publish_sandbox_states(&mut conn, node_id, &[sandbox]).await?;
-    drop(conn);
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
+    publish_template_states(&mut tx, node_id, NodeRole::Builder, &[template]).await?;
+    tx.commit().await?;
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
+    publish_sandbox_states(&mut tx, node_id, &[sandbox]).await?;
+    tx.commit().await?;
 
-    let runtime_version: String = sqlx::query_scalar(
-        "SELECT runtime_version FROM node_runtime_installations WHERE node_id = $1",
+    let installations = pplx_space_node_execution_inventory_store::list_installations_with_guests(
+        &db.pool,
+        &[node_id],
     )
-    .bind(node_id)
-    .fetch_one(&db.pool)
     .await?;
+    let runtime_version = &installations
+        .first()
+        .ok_or("the node reports no runtime installation")?
+        .runtime_version;
     assert_eq!(runtime_version, "1.15.1");
     let template_component_role: String =
         sqlx::query_scalar("SELECT role_key FROM node_template_components WHERE node_id = $1")
@@ -168,13 +361,14 @@ async fn execution_metadata_and_node_capabilities_are_queryable() -> TestResult 
             .fetch_one(&db.pool)
             .await?;
     assert_eq!(template_component_role, "");
-    let sandbox_state_format: String = sqlx::query_scalar(
-        "SELECT state_format_version FROM sandbox_observed_states WHERE sandbox_id = $1",
-    )
-    .bind(sandbox_id)
-    .fetch_one(&db.pool)
-    .await?;
-    assert_eq!(sandbox_state_format, "9.0.0");
+    let sandbox_state_format =
+        pplx_space_sandbox_teardown::observed_states::last_published_execution(
+            &db.pool, sandbox_id,
+        )
+        .await?
+        .ok_or("the sandbox's node published no execution")?
+        .state_format_version;
+    assert_eq!(sandbox_state_format.as_deref(), Some("9.0.0"));
     let restore_candidates: i64 = sqlx::query_scalar(
         "SELECT COUNT(DISTINCT runtime.node_id)
          FROM node_runtime_installations runtime
@@ -192,6 +386,36 @@ async fn execution_metadata_and_node_capabilities_are_queryable() -> TestResult 
     Ok(())
 }
 
+/// The physical row version (`ctid`) of the `code-runtime` `sha256:abc`
+/// component row `node_id` publishes. Any write of the row, even one that
+/// leaves its values as they were, gives it a new version.
+async fn component_row_version(pool: &PgPool, node_id: NodeId) -> TestResult<String> {
+    Ok(sqlx::query_scalar(sql!(
+        "SELECT ctid::TEXT
+         FROM node_template_components
+         WHERE node_id = $1
+           AND template_name = 'code-runtime'
+           AND content_hash = 'sha256:abc'
+         ORDER BY kind, role_key"
+    ))
+    .bind(node_id)
+    .fetch_one(pool)
+    .await?)
+}
+
+/// The physical row version (`ctid`) of `node_id`'s `code-runtime`
+/// inventory row, as [`component_row_version`] reads a component's.
+async fn inventory_row_version(pool: &PgPool, node_id: NodeId) -> TestResult<String> {
+    Ok(sqlx::query_scalar(sql!(
+        "SELECT ctid::TEXT
+         FROM node_template_inventory
+         WHERE node_id = $1 AND template_name = 'code-runtime'"
+    ))
+    .bind(node_id)
+    .fetch_one(pool)
+    .await?)
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn repeated_template_publish_does_not_rewrite_node_template_inventory() -> TestResult {
     let Some(db) = try_pg_test_db().await? else {
@@ -203,62 +427,27 @@ async fn repeated_template_publish_does_not_rewrite_node_template_inventory() ->
 
     let mut state = template_state();
     state.execution = Some((&test_execution()).into());
-    let mut conn = db.pool.acquire().await?;
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
     let accepted =
-        publish_template_states(&mut conn, node_id, NodeRole::Builder, &[state.clone()]).await?;
+        publish_template_states(&mut tx, node_id, NodeRole::Builder, &[state.clone()]).await?;
+    tx.commit().await?;
     assert_eq!(accepted, 1);
-    drop(conn);
 
-    let component_ctid: String = sqlx::query_scalar(
-        "SELECT ctid::TEXT
-         FROM node_template_components
-         WHERE node_id = $1
-           AND template_name = 'code-runtime'
-           AND content_hash = 'sha256:abc'
-         ORDER BY kind, role_key",
-    )
-    .bind(node_id)
-    .fetch_one(&db.pool)
-    .await?;
+    let component_ctid = component_row_version(&db.pool, node_id).await?;
+    let inventory_ctid = inventory_row_version(&db.pool, node_id).await?;
 
-    sqlx::query(
-        "UPDATE node_template_inventory
-         SET updated_at = '2026-01-01 00:00:00+00'::timestamptz
-         WHERE node_id = $1 AND template_name = 'code-runtime'",
-    )
-    .bind(node_id)
-    .execute(&db.pool)
-    .await?;
-
-    let mut conn = db.pool.acquire().await?;
-    let accepted = publish_template_states(&mut conn, node_id, NodeRole::Builder, &[state]).await?;
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
+    let accepted = publish_template_states(&mut tx, node_id, NodeRole::Builder, &[state]).await?;
+    tx.commit().await?;
     assert_eq!(accepted, 1);
-    drop(conn);
 
-    let updated_at: String = sqlx::query_scalar(
-        "SELECT updated_at::TEXT
-         FROM node_template_inventory
-         WHERE node_id = $1 AND template_name = 'code-runtime'",
-    )
-    .bind(node_id)
-    .fetch_one(&db.pool)
-    .await?;
-    assert!(
-        updated_at.starts_with("2026-01-01 00:00:00"),
-        "unchanged publish should not touch updated_at, got {updated_at}"
+    assert_eq!(
+        inventory_row_version(&db.pool, node_id).await?,
+        inventory_ctid,
+        "unchanged publish should not rewrite the inventory row"
     );
 
-    let current_component_ctid: String = sqlx::query_scalar(
-        "SELECT ctid::TEXT
-         FROM node_template_components
-         WHERE node_id = $1
-           AND template_name = 'code-runtime'
-           AND content_hash = 'sha256:abc'
-         ORDER BY kind, role_key",
-    )
-    .bind(node_id)
-    .fetch_one(&db.pool)
-    .await?;
+    let current_component_ctid = component_row_version(&db.pool, node_id).await?;
     assert_eq!(
         current_component_ctid, component_ctid,
         "unchanged publish should not rewrite component rows"
@@ -274,33 +463,24 @@ async fn template_publish_does_not_reactivate_deleted_template() -> TestResult {
     let node_id = NodeId::new();
     insert_ready_worker_node(&db.pool, node_id).await?;
 
-    sqlx::query(
-        "INSERT INTO templates (id, name, org_id, desired_state)
-         VALUES ($1, 'code-runtime', '00000000-0000-0000-0000-000000000001', 'deleted')",
-    )
-    .bind(Uuid::now_v7())
-    .execute(&db.pool)
-    .await?;
+    insert_code_runtime_template(&db.pool, Some(seed_org()), TemplateDesiredState::Deleted).await?;
 
-    let mut conn = db.pool.acquire().await?;
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
     let accepted =
-        publish_template_states(&mut conn, node_id, NodeRole::Builder, &[template_state()]).await?;
+        publish_template_states(&mut tx, node_id, NodeRole::Builder, &[template_state()]).await?;
+    tx.commit().await?;
     assert_eq!(accepted, 1);
-    drop(conn);
 
-    let desired_state: String =
-        sqlx::query_scalar("SELECT desired_state FROM templates WHERE name = 'code-runtime'")
-            .fetch_one(&db.pool)
-            .await?;
+    let desired_state = templates::desired_state(&db.pool, &code_runtime()?)
+        .await?
+        .ok_or("no code-runtime template row")?;
     assert_eq!(desired_state, "deleted");
 
-    let inventory_count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*)::BIGINT
-         FROM node_template_inventory
-         WHERE node_id = $1 AND template_name = 'code-runtime'",
+    let inventory_count = pplx_space_node_template_inventory_store::node_template_build_count(
+        &db.pool,
+        node_id,
+        "code-runtime",
     )
-    .bind(node_id)
-    .fetch_one(&db.pool)
     .await?;
     assert_eq!(inventory_count, 1);
 
@@ -322,34 +502,46 @@ async fn template_publish_never_writes_template_releases() -> TestResult {
     };
     let node_id = NodeId::new();
     insert_ready_worker_node(&db.pool, node_id).await?;
-    sqlx::query(
-        "INSERT INTO templates (id, name, org_id)
-         VALUES ($1, 'code-runtime', '00000000-0000-0000-0000-000000000001')",
-    )
-    .bind(Uuid::now_v7())
-    .execute(&db.pool)
-    .await?;
+    insert_code_runtime_template(&db.pool, None, TemplateDesiredState::Present).await?;
     // One release with no metadata, one whose sentinel metadata disagrees
     // with what the node publishes.
-    sqlx::query(
-        "INSERT INTO template_releases (id, template_name, type, hash)
-         VALUES ($1, 'code-runtime', 'fc', 'sha256:abc')",
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
+    for (hash, execution_metadata) in [
+        ("sha256:abc", None),
+        (
+            "sha256:def",
+            Some(serde_json::json!({"guest": {"architecture": "aarch64"}, "sentinel": true})),
+        ),
+    ] {
+        pplx_space_template_release_store::registration::insert_release(
+            &mut tx,
+            "code-runtime",
+            "fc",
+            hash,
+            None,
+            execution_metadata.as_ref(),
+        )
+        .await?
+        .ok_or("the code-runtime release conflicts with one already registered")?;
+    }
+    tx.commit().await?;
+    // The template gets its owner after its releases were registered, so
+    // both stay owner-less, as releases registered before a template was
+    // assigned to an organization do.
+    templates::update_visibility(
+        &db.pool,
+        "code-runtime",
+        TemplateVisibility::Generic,
+        Some(seed_org()),
     )
-    .bind(Uuid::now_v7())
-    .execute(&db.pool)
     .await?;
-    sqlx::query(
-        "INSERT INTO template_releases (id, template_name, type, hash, execution_metadata)
-         VALUES ($1, 'code-runtime', 'fc', 'sha256:def',
-                 '{\"guest\": {\"architecture\": \"aarch64\"}, \"sentinel\": true}'::jsonb)",
-    )
-    .bind(Uuid::now_v7())
-    .execute(&db.pool)
-    .await?;
-    let before: Vec<(String, Option<serde_json::Value>, String)> = sqlx::query_as(
+    if templates::owner(&db.pool, &code_runtime()?).await? != Some(Some(seed_org())) {
+        return Err("the code-runtime template did not take its owner".into());
+    }
+    let before: Vec<(String, Option<serde_json::Value>, String)> = sqlx::query_as(sql!(
         "SELECT hash, execution_metadata, ctid::TEXT FROM template_releases
-         WHERE template_name = 'code-runtime' ORDER BY hash",
-    )
+         WHERE template_name = 'code-runtime' ORDER BY hash"
+    ))
     .fetch_all(&db.pool)
     .await?;
 
@@ -358,14 +550,14 @@ async fn template_publish_never_writes_template_releases() -> TestResult {
     let mut second = template_state();
     second.content_hash = Some("sha256:def".to_string());
     second.execution = Some((&test_execution()).into());
-    let mut conn = db.pool.acquire().await?;
-    publish_template_states(&mut conn, node_id, NodeRole::Builder, &[state, second]).await?;
-    drop(conn);
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
+    publish_template_states(&mut tx, node_id, NodeRole::Builder, &[state, second]).await?;
+    tx.commit().await?;
 
-    let after: Vec<(String, Option<serde_json::Value>, String)> = sqlx::query_as(
+    let after: Vec<(String, Option<serde_json::Value>, String)> = sqlx::query_as(sql!(
         "SELECT hash, execution_metadata, ctid::TEXT FROM template_releases
-         WHERE template_name = 'code-runtime' ORDER BY hash",
-    )
+         WHERE template_name = 'code-runtime' ORDER BY hash"
+    ))
     .fetch_all(&db.pool)
     .await?;
     assert_eq!(
@@ -466,6 +658,43 @@ fn sandbox_first_seen_refs_cover_sandbox_policy_facets() {
     );
 }
 
+/// How many `code-runtime` component rows `node_id` has, and how many
+/// observed-status rows it has for element `template:code-runtime`, under
+/// any facet.
+async fn template_component_and_facet_rows(
+    pool: &PgPool,
+    node_id: NodeId,
+) -> TestResult<(i64, i64)> {
+    use pplx_space_sandbox_teardown::observed_status::{
+        ObservedStatusKey, greatest_key, keys_in_window,
+    };
+
+    let components = sqlx::query_scalar::<_, i64>(sql!(
+        "SELECT COUNT(*) FROM node_template_components
+         WHERE node_id = $1 AND template_name = 'code-runtime'"
+    ))
+    .bind(node_id)
+    .fetch_one(pool)
+    .await?;
+    // Every key of `node_id` with a non-empty element sorts after
+    // `(node_id, "", "")`, so the window from there through the table's
+    // greatest key holds each of the node's rows, whatever its facet.
+    let after = ObservedStatusKey {
+        node_id,
+        facet: String::new(),
+        element: String::new(),
+    };
+    let facet_rows = match greatest_key(pool).await? {
+        Some(through) => keys_in_window(pool, &after, &through, i64::MAX)
+            .await?
+            .iter()
+            .filter(|key| key.node_id == node_id && key.element == "template:code-runtime")
+            .count(),
+        None => 0,
+    };
+    Ok((components, i64::try_from(facet_rows)?))
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn inventory_cannot_register_unknown_template() -> TestResult {
     let db = pg_test_db().await?;
@@ -480,52 +709,61 @@ async fn inventory_cannot_register_unknown_template() -> TestResult {
         ..pplx_space_net_common::proto::NetworkPolicyV1::default()
     });
 
-    let mut conn = db.pool.acquire().await?;
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
     let accepted = publish_template_states(
-        &mut conn,
+        &mut tx,
         node_id,
         NodeRole::Builder,
         std::slice::from_ref(&state),
     )
     .await?;
-    drop(conn);
+    tx.commit().await?;
 
     assert_eq!(accepted, 0);
-    let before = sqlx::query_as::<_, (i64, i64, i64, i64)>(sql!(
-        "SELECT
-             (SELECT COUNT(*) FROM templates WHERE name = 'code-runtime'),
-             (SELECT COUNT(*) FROM node_template_inventory
-              WHERE node_id = $1 AND template_name = 'code-runtime'),
-             (SELECT COUNT(*) FROM node_template_components
-              WHERE node_id = $1 AND template_name = 'code-runtime'),
-             (SELECT COUNT(*) FROM node_facet_observed_status
-              WHERE node_id = $1 AND element = 'template:code-runtime')"
-    ))
-    .bind(node_id)
-    .fetch_one(&db.pool)
-    .await?;
+    let template_rows = i64::from(
+        templates::owner(&db.pool, &code_runtime()?)
+            .await?
+            .is_some(),
+    );
+    let (components, facet_observations) =
+        template_component_and_facet_rows(&db.pool, node_id).await?;
+    let before = (
+        template_rows,
+        pplx_space_node_template_inventory_store::node_template_build_count(
+            &db.pool,
+            node_id,
+            "code-runtime",
+        )
+        .await?,
+        components,
+        facet_observations,
+    );
     assert_eq!(before, (0, 0, 0, 0));
 
     register_inventory_template(&db.pool).await?;
 
-    let mut conn = db.pool.acquire().await?;
-    let accepted = publish_template_states(&mut conn, node_id, NodeRole::Builder, &[state]).await?;
-    drop(conn);
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
+    let accepted = publish_template_states(&mut tx, node_id, NodeRole::Builder, &[state]).await?;
+    tx.commit().await?;
 
     assert_eq!(accepted, 1);
-    let after = sqlx::query_as::<_, (Option<Uuid>, i64, i64, i64)>(sql!(
-        "SELECT org_id,
-             (SELECT COUNT(*) FROM node_template_inventory
-              WHERE node_id = $1 AND template_name = 'code-runtime'),
-             (SELECT COUNT(*) FROM node_template_components
-              WHERE node_id = $1 AND template_name = 'code-runtime'),
-             (SELECT COUNT(*) FROM node_facet_observed_status
-              WHERE node_id = $1 AND element = 'template:code-runtime')
-         FROM templates WHERE name = 'code-runtime'"
-    ))
-    .bind(node_id)
-    .fetch_one(&db.pool)
-    .await?;
+    let org_id = templates::owner(&db.pool, &code_runtime()?)
+        .await?
+        .ok_or("no code-runtime template row")?
+        .map(OrgId::as_uuid);
+    let (components, facet_observations) =
+        template_component_and_facet_rows(&db.pool, node_id).await?;
+    let after = (
+        org_id,
+        pplx_space_node_template_inventory_store::node_template_build_count(
+            &db.pool,
+            node_id,
+            "code-runtime",
+        )
+        .await?,
+        components,
+        facet_observations,
+    );
     assert_eq!(after, (None, 1, 1, 1));
     Ok(())
 }
@@ -537,41 +775,18 @@ async fn template_publish_does_not_adopt_unowned_template() -> TestResult {
     };
     let node_id = NodeId::new();
     insert_ready_worker_node(&db.pool, node_id).await?;
-    sqlx::query("INSERT INTO templates (id, name) VALUES ($1, 'code-runtime')")
-        .bind(Uuid::now_v7())
-        .execute(&db.pool)
-        .await?;
+    insert_code_runtime_template(&db.pool, None, TemplateDesiredState::Present).await?;
 
-    let mut conn = db.pool.acquire().await?;
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
     let accepted =
-        publish_template_states(&mut conn, node_id, NodeRole::Builder, &[template_state()]).await?;
-    drop(conn);
+        publish_template_states(&mut tx, node_id, NodeRole::Builder, &[template_state()]).await?;
+    tx.commit().await?;
 
     assert_eq!(accepted, 1);
-    let org_id = sqlx::query_scalar::<_, Option<Uuid>>(
-        "SELECT org_id FROM templates WHERE name = 'code-runtime'",
-    )
-    .fetch_one(&db.pool)
-    .await?;
+    let org_id = templates::owner(&db.pool, &code_runtime()?)
+        .await?
+        .ok_or("no code-runtime template row")?;
     assert_eq!(org_id, None);
-    Ok(())
-}
-
-#[tokio::test]
-async fn registered_inventory_does_not_require_cluster_singleton() -> TestResult {
-    let db = pg_test_db().await?;
-    register_inventory_template(&db.pool).await?;
-    let node_id = NodeId::new();
-    insert_ready_worker_node(&db.pool, node_id).await?;
-    sqlx::query(sql!("DELETE FROM clusters WHERE singleton"))
-        .execute(&db.pool)
-        .await?;
-    let mut conn = db.pool.acquire().await?;
-
-    let accepted =
-        publish_template_states(&mut conn, node_id, NodeRole::Builder, &[template_state()]).await?;
-
-    assert_eq!(accepted, 1);
     Ok(())
 }
 
@@ -592,7 +807,7 @@ async fn node_publication_converges_only_from_its_source_lifecycles(
     #[values("space", "k8s")] managed_by: &str,
     #[values("started", "stopped")] published: &str,
 ) -> TestResult {
-    use pplx_space_common_core::types::SandboxLifecycle as L;
+    use pplx_space_sandbox_model::SandboxLifecycle as L;
 
     /// What a `started` and a `stopped` report leave in a row stored as `stored`.
     fn after_reports(stored: L) -> (L, L) {
@@ -627,10 +842,8 @@ async fn node_publication_converges_only_from_its_source_lifecycles(
                     after_stopped.as_str(),
                 )
             }
-            // The stored tombstones; no report moves them.
-            StoredSandboxLifecycle::Deleted | StoredSandboxLifecycle::CleanupRequired => {
-                (stored.as_str(), stored.as_str(), stored.as_str())
-            }
+            // The stored tombstone; no report moves it.
+            StoredSandboxLifecycle::Deleted => (stored.as_str(), stored.as_str(), stored.as_str()),
         })
         // Values outside the vocabulary. Both convergences compare
         // `LOWER(TRIM(lifecycle))`, so a padded member of their source sets
@@ -654,7 +867,7 @@ async fn node_publication_converges_only_from_its_source_lifecycles(
             insert_k8s_execution(&db.pool, sandbox_id, 1, "running", Some("100.64.0.1")).await?;
         }
 
-        let mut tx = db.pool.begin().await?;
+        let mut tx = Db::from(db.pool.clone()).begin().await?;
         let outcome = publish_sandbox_states(
             &mut tx,
             node_id,
@@ -663,11 +876,7 @@ async fn node_publication_converges_only_from_its_source_lifecycles(
         .await?;
         tx.commit().await?;
 
-        let lifecycle: String =
-            sqlx::query_scalar(sql!("SELECT lifecycle FROM sandboxes WHERE id = $1"))
-                .bind(sandbox_id)
-                .fetch_one(&db.pool)
-                .await?;
+        let lifecycle = stored_lifecycle(&db.pool, sandbox_id).await?;
         if (outcome.accepted, lifecycle.as_str()) != (1, expected) {
             mismatches.push(format!(
                 "{managed_by} {stored} published as {published}: expected {expected}, \
@@ -702,9 +911,9 @@ async fn publishing_suspended_node_state_finalizes_driver_crashed_suspend() -> T
         Some(pplx_space_sbx_mgr_client::proto::ArtifactOrigin::Suspend as i32);
     published.state_changed_at = Some(timestamp(1_234_567));
 
-    let mut conn = db.pool.acquire().await?;
-    let outcome = publish_sandbox_states(&mut conn, node_id, &[published]).await?;
-    drop(conn);
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
+    let outcome = publish_sandbox_states(&mut tx, node_id, &[published]).await?;
+    tx.commit().await?;
 
     // The driver-crashed suspend must finalize: `suspended`/inactive
     // execution, with the current local artifact pinned to exactly the
@@ -743,19 +952,24 @@ async fn post_selection_execution_identity_change_blocks_exact_finalization() ->
     insert_active_sandbox(&db.pool, sandbox_id, node_id, "suspending").await?;
     insert_k8s_execution(&db.pool, sandbox_id, 1, "running", Some("100.64.0.32")).await?;
 
-    let mut tx = db.pool.begin().await?;
-    sqlx::query(sql!("SELECT id FROM sandboxes WHERE id = $1 FOR UPDATE"))
-        .bind(sandbox_id)
-        .fetch_one(&mut *tx)
-        .await?;
-    sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions
-            SET pod_uid = NULL
-          WHERE sandbox_id = $1 AND generation = 1 AND active"
-    ))
-    .bind(sandbox_id)
-    .execute(&db.pool)
-    .await?;
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
+    pplx_space_sandbox_store::row_locks::lock_id(&mut tx, sandbox_id)
+        .await?
+        .ok_or("no sandbox row to lock")?;
+    // The Kubernetes pod tracker records the pod without its UID, under the
+    // execution's row lock alone, not the sandbox row lock the finalization
+    // holds.
+    if !pplx_space_sandbox_store::k8s_executions::materialize::record_pod_metadata(
+        &db.pool,
+        sandbox_id,
+        1,
+        None,
+        Some("100.64.0.32"),
+    )
+    .await?
+    {
+        return Err("no active execution at generation 1 to record a pod on".into());
+    }
     let projected = apply_suspended_k8s_finalization(
         &mut tx,
         &[SuspendedFinalizationCandidate {
@@ -792,3 +1006,5 @@ async fn post_selection_execution_identity_change_blocks_exact_finalization() ->
 mod first_seen_enqueue;
 #[path = "published_state_tests/lifecycle_writers.rs"]
 mod lifecycle_writers;
+#[path = "published_state_tests/published_status.rs"]
+mod published_status;

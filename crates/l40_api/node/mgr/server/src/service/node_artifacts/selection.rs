@@ -1,5 +1,5 @@
 //! Read-only compatible selection; launches continue to admit exact identities.
-use pplx_space_common_core::types::ExecutionMetadata;
+use pplx_space_execution_spec::ExecutionMetadata;
 use pplx_space_node_runtime_core::selection::{self, CompatibleSelection};
 use tonic::Status;
 
@@ -39,7 +39,7 @@ impl NodeManagerService {
             .await?;
         let source = intent.source();
         if source.environment() != Some(definition.reference()) {
-            pplx_space_metrics::node_manager::execution_consumer_fallback();
+            crate::metrics::node_manager::execution_consumer_fallback();
             tracing::warn!(
                 source_environment = ?source.environment(),
                 consumer_environment = %definition.reference(),

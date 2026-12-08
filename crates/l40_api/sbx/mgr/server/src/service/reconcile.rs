@@ -2,12 +2,13 @@ use super::activation_support::auto_lifecycle_request;
 use super::cleanup_support::{StateWriteRejected, state_write_result};
 use super::grpc_lifecycle::SuspendRequestContext;
 use super::network_runtime::*;
+use super::write_gate::{DrainCompatible, UnlockedWriter};
 use super::*;
-use pplx_space_common_core::types::SandboxRouteIdentityInvariantError;
 use pplx_space_events::{
     SandboxEventDetails, SandboxEventSource, SandboxEventTrigger, SandboxEventType,
     emit_sandbox_event,
 };
+use pplx_space_sandbox_model::SandboxRouteIdentityInvariantError;
 
 const ROUTE_VERIFICATION_BUNDLE_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 const AUTO_LIFECYCLE_RECONCILE_INTERVAL: Duration = Duration::from_secs(5);
@@ -33,6 +34,11 @@ enum NetworkPolicyReconcileError {
     Operation(#[from] Status),
     #[error("network policy reconcile task failed: {0}")]
     Task(#[from] tokio::task::JoinError),
+    /// The gateway was launched before a route-security RPC this build pushes,
+    /// and answers it UNIMPLEMENTED until it is cycled. The policy was still
+    /// reconciled.
+    #[error(transparent)]
+    UnsupportedGateway(Status),
 }
 
 impl NetworkPolicyReconcileError {
@@ -42,10 +48,53 @@ impl NetworkPolicyReconcileError {
     fn is_terminal(&self) -> bool {
         matches!(self, Self::Refresh(error) if error.is_abandoned())
     }
+
+    /// A route-security push's error. Its UNIMPLEMENTED is only ever an older
+    /// gateway's answer (`route_identity_push_status`,
+    /// `route_verification_key_push_status`).
+    fn route_security(status: Status) -> Self {
+        if status.code() == tonic::Code::Unimplemented {
+            Self::UnsupportedGateway(status)
+        } else {
+            Self::Operation(status)
+        }
+    }
+}
+
+/// How one queued reconcile ends: `Ok` completes its queue row, an error
+/// retries it. An abandoned refresh and a gateway too old for route security
+/// complete it, since retrying the same gateway cannot change either; the
+/// periodic sweep, and cycling the gateway, queue the sandbox again.
+fn queued_network_policy_result(
+    sandbox_id: &str,
+    result: Result<ApplyDecisionKind, NetworkPolicyReconcileError>,
+) -> Result<(), NetworkPolicyReconcileError> {
+    match result {
+        Ok(ApplyDecisionKind::Conflict) => {
+            Err(Status::aborted("network policy reconcile returned conflict").into())
+        }
+        Ok(decision) => {
+            tracing::debug!(sandbox_id, ?decision, "network policy reconciled");
+            Ok(())
+        }
+        Err(error) if error.is_terminal() => {
+            tracing::info!(sandbox_id, %error, "network policy reconcile abandoned");
+            Ok(())
+        }
+        Err(NetworkPolicyReconcileError::UnsupportedGateway(status)) => {
+            tracing::info!(
+                sandbox_id,
+                error = %status.message(),
+                "network policy reconciled; the net-gateway predates route security"
+            );
+            Ok(())
+        }
+        Err(error) => Err(error),
+    }
 }
 
 async fn reconcile_policy_and_route_security<I, P, R, F>(
-    state: SandboxState,
+    state: impl Into<SandboxStatus>,
     identity: &SpaceApiRouteIdentity,
     route_identity_push: I,
     policy_reconcile: P,
@@ -57,7 +106,11 @@ where
     R: FnOnce(Option<u32>) -> F,
     F: std::future::Future<Output = Result<(), Status>>,
 {
-    if matches!(state, SandboxState::Starting | SandboxState::Restoring) {
+    let state = state.into();
+    if matches!(
+        state.unowned(),
+        Some(SandboxState::Starting | SandboxState::Restoring)
+    ) {
         use IncompleteSandboxRouteIdentityError::*;
         use SandboxRouteIdentityInvariantError::*;
 
@@ -95,8 +148,12 @@ where
     // would leave the gateway on a stale policy until the retry.
     let identity_result = route_identity_push.await;
     let decision = policy_reconcile.await?;
-    let identity_profile_version = identity_result?.identity_profile_version();
-    route_security_push(identity_profile_version).await?;
+    let identity_profile_version = identity_result
+        .map_err(NetworkPolicyReconcileError::route_security)?
+        .identity_profile_version();
+    route_security_push(identity_profile_version)
+        .await
+        .map_err(NetworkPolicyReconcileError::route_security)?;
     Ok(decision)
 }
 
@@ -313,7 +370,7 @@ impl SandboxManagerService {
                         "auto-suspend retry budget exhausted; slow-retrying ~every 6h \
                          (sandbox left running, self-heals when the cause clears)"
                     );
-                    pplx_space_metrics::sandbox::worker::auto_lifecycle_retries_exhausted(
+                    crate::metrics::sandbox::worker::auto_lifecycle_retries_exhausted(
                         AutoLifecycleIdleAction::Suspend,
                     );
                 }
@@ -378,7 +435,7 @@ impl SandboxManagerService {
         if let Some(protection) = self.ingress_protection(&sandbox)? {
             let (count, released, _) = protection.observation();
             if count > 0 {
-                pplx_space_metrics::sandbox::worker::ingress_lifecycle_deferred();
+                crate::metrics::sandbox::worker::ingress_lifecycle_deferred();
                 self.defer_gated_auto_lifecycle_row(&sandbox.id, now)?;
                 return Ok(());
             }
@@ -418,6 +475,29 @@ impl SandboxManagerService {
             )?;
             return Ok(());
         };
+        // A runtime upgrade that must leave the sandbox stopped fences it, then
+        // runs it on its boot's execution until it stops it; a suspend there
+        // would leave it suspended. Held like the non-actionable stage below,
+        // so the suspend is reconsidered once the fence lifts and that
+        // execution is gone. The suspend itself checks again under its locks.
+        // Bound first, so the connection's guard is dropped before the body
+        // takes the connection again.
+        let stay_stopped_upgrade = if action == AutoLifecycleIdleAction::Suspend {
+            let db = self.db_conn()?;
+            super::runtime_upgrade::stay_stopped_upgrade_awaiting_its_stop(&db, &sandbox.id)?
+        } else {
+            None
+        };
+        if let Some(operation_id) = stay_stopped_upgrade {
+            tracing::debug!(
+                sandbox_id = %sandbox.id,
+                %operation_id,
+                "holding a due auto-suspend while a runtime upgrade that ends stopped \
+                 hasn't stopped its boot; nothing recorded"
+            );
+            self.defer_gated_auto_lifecycle_row(&sandbox.id, now)?;
+            return Ok(());
+        }
         // A stage whose action can neither act on this state nor count it
         // as satisfied — a Suspend due on a mid-transition row, or on a
         // failed cross-node restore's retained `restoring` row — is left
@@ -440,10 +520,44 @@ impl SandboxManagerService {
             self.defer_gated_auto_lifecycle_row(&sandbox.id, now)?;
             return Ok(());
         }
+        // A v2 drain doesn't move a stopped sandbox, so a node known sealed
+        // doesn't stop a sandbox on its idle policy, whether suspended,
+        // started or paused: held like the stages above, the row keeps its
+        // state, and the first pass after the node is unsealed stops it. An
+        // admitted stop holds a producer token until its state write commits:
+        // it takes only the wake lock, which a drain's artifact-lock confirm
+        // doesn't exclude, so a drain that seals the node meanwhile reports
+        // the sandbox pending instead of finding it where it was. The stop
+        // leaves the sandbox without a VM, so the gate refuses it on a node
+        // known sealed whatever its lifecycle ([`NodeWriter::IdleStop`]). An
+        // idle suspend isn't held, since the drain wants it. The node's Stop
+        // RPC isn't refused: the Kubernetes teardown calls it first in every
+        // delete.
+        let idle_stop = if action == AutoLifecycleIdleAction::Stop
+            && matches!(
+                sandbox.state.unowned(),
+                Some(SandboxState::Suspended | SandboxState::Started | SandboxState::Paused)
+            ) {
+            match self.write_gate.admit(&sandbox.id, UnlockedWriter::IdleStop) {
+                Ok(admission) => Some(admission),
+                Err(sealed) => {
+                    tracing::debug!(
+                        sandbox_id = %sandbox.id,
+                        state = %sandbox.state,
+                        reason = %sealed,
+                        "holding a due auto-stop while the node is sealed; nothing recorded"
+                    );
+                    self.defer_gated_auto_lifecycle_row(&sandbox.id, now)?;
+                    return Ok(());
+                }
+            }
+        } else {
+            None
+        };
         // Join the writer set only after wake arbitration and due-policy
         // revalidation; keep the supervisor pinned through the transition.
         let _state_writer = self.state_writer_lease("AutoLifecycle")?;
-        pplx_space_metrics::sandbox::worker::auto_lifecycle_transition_lateness(
+        crate::metrics::sandbox::worker::auto_lifecycle_transition_lateness(
             now.saturating_sub(due_at),
             action,
         );
@@ -459,7 +573,7 @@ impl SandboxManagerService {
         let transition = match action {
             AutoLifecycleIdleAction::None => AutoLifecycleTransition::Noop,
             AutoLifecycleIdleAction::Pause => {
-                if sandbox.state == SandboxState::Started {
+                if sandbox.state.is_unowned(SandboxState::Started) {
                     self.pause(auto_lifecycle_request(PauseRequest {
                         sandbox_id: sandbox.id.clone(),
                     }))
@@ -468,9 +582,14 @@ impl SandboxManagerService {
                 AutoLifecycleTransition::Pause
             }
             AutoLifecycleIdleAction::Suspend => {
-                if matches!(sandbox.state, SandboxState::Started | SandboxState::Paused) {
-                    let artifact_lock = self.auto_lifecycle.artifact_lock(&sandbox.id);
-                    let artifact_guard = artifact_lock.lock_owned().await;
+                if matches!(
+                    sandbox.state.unowned(),
+                    Some(SandboxState::Started | SandboxState::Paused)
+                ) {
+                    let artifact_guard = self
+                        .write_gate
+                        .lock(&sandbox.id, DrainCompatible::IdleSuspend)
+                        .await;
                     let context = SuspendRequestContext::new(
                         sandbox.id.clone(),
                         true,
@@ -492,8 +611,8 @@ impl SandboxManagerService {
                 AutoLifecycleTransition::Suspend
             }
             AutoLifecycleIdleAction::Stop => {
-                match sandbox.state {
-                    SandboxState::Started | SandboxState::Paused => {
+                match sandbox.state.unowned() {
+                    Some(SandboxState::Started | SandboxState::Paused) => {
                         self.stop(auto_lifecycle_request(StopRequest {
                             sandbox_id: sandbox.id.clone(),
                             template_filter: None,
@@ -502,7 +621,7 @@ impl SandboxManagerService {
                         }))
                         .await?;
                     }
-                    SandboxState::Suspended => {
+                    Some(SandboxState::Suspended) => {
                         let stopped = self.stop_suspended_for_auto_lifecycle(&sandbox.id).await?;
                         if !stopped {
                             return Ok(());
@@ -510,6 +629,9 @@ impl SandboxManagerService {
                     }
                     _ => {}
                 }
+                // The stop's state write has committed: a drain's next read
+                // finds the row where the stop left it.
+                drop(idle_stop);
                 AutoLifecycleTransition::Stop
             }
             AutoLifecycleIdleAction::Delete => {
@@ -518,10 +640,11 @@ impl SandboxManagerService {
                         sandbox_id: sandbox.id.clone(),
                         template_filter: None,
                         blocking: true,
+                        discard_retained_filesystem_reason: None,
                     }),
                     Some(
                         crate::auto_lifecycle_delete_receipts::AutoLifecycleDeleteExpectation {
-                            policy_fingerprint: pplx_space_common_svc::types::AutoLifecyclePolicyFingerprint::for_policy(
+                            policy_fingerprint: pplx_space_auto_lifecycle_receipt::AutoLifecyclePolicyFingerprint::for_policy(
                                 &sandbox.auto_lifecycle,
                             ),
                             authority: sandbox.auto_lifecycle_authority,
@@ -644,10 +767,10 @@ impl SandboxManagerService {
                     count += active;
                     oldest = oldest.max(age.map_or(0.0, |age| age.as_secs_f64()));
                 }
-                pplx_space_metrics::sandbox::worker::ingress_protection(count, oldest);
+                crate::metrics::sandbox::worker::ingress_protection(count, oldest);
             }
             let available = AUTO_LIFECYCLE_RECONCILE_CONCURRENCY.saturating_sub(tasks.len());
-            pplx_space_metrics::sandbox::worker::auto_lifecycle_scheduler_saturated(available == 0);
+            crate::metrics::sandbox::worker::auto_lifecycle_scheduler_saturated(available == 0);
             if available == 0 {
                 continue;
             }
@@ -910,33 +1033,23 @@ impl SandboxManagerService {
         sandbox_id: &str,
     ) -> Result<(), NetworkPolicyReconcileError> {
         let started_at = Instant::now();
-        let result = match self.reconcile_network_policy_for_sandbox(sandbox_id).await {
-            Ok(ApplyDecisionKind::Conflict) => {
-                Err(Status::aborted("network policy reconcile returned conflict").into())
-            }
-            Ok(decision) => {
-                tracing::debug!(sandbox_id, ?decision, "network policy reconciled");
-                Ok(())
-            }
-            Err(error) if error.is_terminal() => {
-                tracing::info!(sandbox_id, %error, "network policy reconcile abandoned");
-                Ok(())
-            }
-            Err(error) => Err(error),
-        };
+        let result = queued_network_policy_result(
+            sandbox_id,
+            self.reconcile_network_policy_for_sandbox(sandbox_id).await,
+        );
         if let Err(error) = &result {
             tracing::warn!(sandbox_id, %error, "network policy reconcile failed");
         }
 
         let outcome = if result.is_ok() { "ok" } else { "error" };
-        pplx_space_metrics::reconcile::run_duration(
+        pplx_space_reconcile_metrics::run_duration(
             "network-policy",
             "local",
             outcome,
             "queue",
             started_at,
         );
-        pplx_space_metrics::reconcile::run_items("network-policy", "local", outcome, 1);
+        pplx_space_reconcile_metrics::run_items("network-policy", "local", outcome, 1);
         result
     }
 
@@ -961,9 +1074,9 @@ impl SandboxManagerService {
             set_network_no_identity(&sandbox.id, "reconcile")
                 .await
                 .inspect_err(|_| {
-                    pplx_space_metrics::reconcile::apply_failed(FACET_NETWORK_POLICY, "gateway");
+                    crate::metrics::reconcile::apply_failed(FACET_NETWORK_POLICY, "gateway");
                 })?;
-            pplx_space_metrics::reconcile::apply_applied(FACET_NETWORK_POLICY, "pool");
+            crate::metrics::reconcile::apply_applied(FACET_NETWORK_POLICY, "pool");
             return Ok(ApplyDecisionKind::Apply);
         }
         let route_verification_bundle = self.route_ed25519_verification_bundle.load_full();
@@ -1008,10 +1121,7 @@ impl SandboxManagerService {
                             &effective_policy_ref.to_string(),
                         ) =>
                 {
-                    pplx_space_metrics::reconcile::apply_skipped(
-                        FACET_NETWORK_POLICY,
-                        "idempotent",
-                    );
+                    crate::metrics::reconcile::apply_skipped(FACET_NETWORK_POLICY, "idempotent");
                     return Ok(ApplyDecisionKind::Skip);
                 }
                 Ok(_) => ApplyDecisionKind::Repair,
@@ -1035,14 +1145,14 @@ impl SandboxManagerService {
         )
         .await
         .inspect_err(|_| {
-            pplx_space_metrics::reconcile::apply_failed(FACET_NETWORK_POLICY, "gateway");
+            crate::metrics::reconcile::apply_failed(FACET_NETWORK_POLICY, "gateway");
         })?;
         self.mark_network_policy_applied(
             &sandbox.id,
             effective_policy.inherited,
             effective_policy.generation,
         )?;
-        pplx_space_metrics::reconcile::apply_applied(FACET_NETWORK_POLICY, decision.as_str());
+        crate::metrics::reconcile::apply_applied(FACET_NETWORK_POLICY, decision.as_str());
         Ok(decision)
     }
 
@@ -1055,7 +1165,7 @@ impl SandboxManagerService {
         requested: BootMode,
         template: &str,
         snapshot_dir: Option<&str>,
-        execution: &pplx_space_common_core::types::ExecutionMetadata,
+        execution: &pplx_space_execution_spec::ExecutionMetadata,
     ) -> Result<BootMode, Status> {
         if requested == BootMode::Pool {
             let has_pool = {
@@ -1096,9 +1206,11 @@ impl SandboxManagerService {
 /// control RPC: pushes at such gateways can never converge (the policy
 /// refresh abandons for the same states), and each sweep otherwise emits
 /// warn logs and error client spans against them forever.
-fn network_policy_reconcile_entry_decision(state: SandboxState) -> Option<ApplyDecisionKind> {
-    (!state.can_authorize_net_gateway()).then_some(ApplyDecisionKind::Skip)
+fn network_policy_reconcile_entry_decision(
+    state: impl Into<SandboxStatus>,
+) -> Option<ApplyDecisionKind> {
+    (!state.into().can_authorize_net_gateway()).then_some(ApplyDecisionKind::Skip)
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

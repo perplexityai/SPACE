@@ -11,13 +11,18 @@ fn export_fixture() -> (tempfile::TempDir, TemplateManagerService, String) {
     let conn = crate::db::test_conn();
     let digest = format!("sha256:{}", "a".repeat(64));
     insert_ready_build(&conn, TEMPLATE, &digest);
-    insert_ready_build(&conn, TEMPLATE, &format!("sha256:{}", "b".repeat(64)));
-    conn.execute(
-        "UPDATE template_builds SET build_date = '2026-05-14T00:00:00Z' WHERE content_hash != ?1",
-        [&digest],
-    )
-    .unwrap();
-    let dir = build_artifacts_dir(root.path(), TEMPLATE, &digest);
+    insert_ready_build_dated(
+        &conn,
+        TEMPLATE,
+        &format!("sha256:{}", "b".repeat(64)),
+        "2026-05-14T00:00:00Z",
+    );
+    let dir = build_artifacts_dir(
+        root.path(),
+        TEMPLATE,
+        &digest,
+        crate::db::TemplateCachePartition::Legacy,
+    );
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
         dir.join(TEMPLATE_ROOTFS_ZSTD_FILE),
@@ -47,7 +52,7 @@ async fn export_enforces_forwarded_authority(
     service.peer_authorizer = UdsPeerAuthorizer::new(
         "template-export-test",
         [
-            UdsPeerAccount::with_linux_user(users::SPACE_NODEAPI),
+            UdsPeerAccount::with_fallback_uid(users::SPACE_NODEAPI.name, users::SPACE_NODEAPI.uid),
             UdsPeerAccount::role_with_fallback_uid(
                 "template-export-operator",
                 LocalRole::Operator,
@@ -60,6 +65,7 @@ async fn export_enforces_forwarded_authority(
             name: TEMPLATE.into(),
             content_hash: Some(digest.clone()),
             tag: None,
+            environment: None,
         }),
         ..Default::default()
     });
@@ -116,9 +122,11 @@ async fn export_resolves_catalog_tag(
     assert!(enter_test_process(&[]));
     let (_root, service, digest) = export_fixture();
     if !cached {
-        service.db.lock().unwrap().execute(
-            "DELETE FROM template_builds WHERE content_hash = ?1",
-            [&digest],
+        crate::db::delete_build(
+            &service.db.lock().unwrap(),
+            TEMPLATE,
+            &digest,
+            crate::db::TemplateCachePartition::Legacy,
         )?;
     }
 
@@ -128,6 +136,7 @@ async fn export_resolves_catalog_tag(
                 name: TEMPLATE.into(),
                 content_hash: None,
                 tag: Some(tag.into()),
+                environment: None,
             }),
             ..Default::default()
         }))
@@ -175,7 +184,12 @@ async fn export_refuses_unsupported_or_corrupt_documents_before_streaming() {
         ),
     ] {
         let (root, service, digest) = export_fixture();
-        let dir = build_artifacts_dir(root.path(), TEMPLATE, &digest);
+        let dir = build_artifacts_dir(
+            root.path(),
+            TEMPLATE,
+            &digest,
+            crate::db::TemplateCachePartition::Legacy,
+        );
         std::fs::write(dir.join(file), bytes).unwrap();
         let result = service
             .export_template(internal_request(ExportTemplateRequest {
@@ -183,6 +197,7 @@ async fn export_refuses_unsupported_or_corrupt_documents_before_streaming() {
                     name: TEMPLATE.into(),
                     content_hash: Some(digest),
                     tag: None,
+                    environment: None,
                 }),
                 ..Default::default()
             }))

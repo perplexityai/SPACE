@@ -15,20 +15,22 @@ use axum::{
     http::{StatusCode, header},
     response::IntoResponse,
 };
-use pplx_space_common_core::types::{
-    AutoLifecycleActivitySource, AutoLifecycleConditionKind, AutoLifecycleConditionSet,
-    AutoLifecycleConditionSetId, AutoLifecycleIdleAction, AutoLifecyclePolicy, AutoLifecycleStage,
-    AutoLifecycleWakePolicy, AutoLifecycleWakeSource, EcwCredentialEpoch, SandboxId,
-};
-use pplx_space_common_svc::ecw_credential::{EcwCredentialKeyring, EcwCredentialKind};
-use pplx_space_metrics::response::{ResponseKind, ResponseOrigin};
+use pplx_space_ecw_credential::{EcwCredentialKeyring, EcwCredentialKind};
 use pplx_space_net_common::{EgressDestinationV1, IpCidr};
+use pplx_space_public_api_http::metrics::{ResponseKind, ResponseOrigin};
+use pplx_space_sandbox_model::{EcwCredentialEpoch, SandboxId};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use time::OffsetDateTime;
 
-use crate::controllers::auto_lifecycle::ACCESS_IDLE_CONDITION_SET;
 use crate::models::SandboxResponse;
+pub(crate) use pplx_space_sandbox_lifecycle::timeout_policy::{
+    E2bLifecycleConfig, access_idle_policy, lifecycle_config_from_policy, policy_for_timeout_update,
+};
+#[cfg(test)]
+pub(crate) use pplx_space_sandbox_lifecycle::timeout_policy::{
+    access_idle_policy_with_delete, auto_lifecycle_policy,
+};
 
 pub(crate) const ECW_RESPONSE_DEFAULT_ENVD_VERSION: &str = "0.5.7";
 const ECW_STATIC_RESOLVER_ALLOW_IPS: &[&str] = &["8.8.8.8", "1.1.1.1"];
@@ -58,96 +60,6 @@ pub(crate) fn with_ecw_dns_resolver_allows(
         .into_iter()
         .chain(missing_resolvers)
         .collect()
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct E2bLifecycleConfig {
-    pub(crate) timeout_secs: u32,
-    pub(crate) auto_pause: bool,
-    pub(crate) auto_resume: bool,
-}
-
-pub(crate) fn auto_lifecycle_policy(
-    timeout_secs: u32,
-    auto_pause: bool,
-    auto_resume: bool,
-) -> AutoLifecyclePolicy {
-    access_idle_policy(u64::from(timeout_secs.max(1)), auto_pause, auto_resume)
-}
-
-pub(crate) fn access_idle_policy(
-    timeout_secs: u64,
-    auto_pause: bool,
-    auto_resume: bool,
-) -> AutoLifecyclePolicy {
-    let action = if auto_pause {
-        AutoLifecycleIdleAction::Suspend
-    } else {
-        AutoLifecycleIdleAction::Delete
-    };
-    AutoLifecyclePolicy {
-        wake: AutoLifecycleWakePolicy {
-            on: if auto_pause && auto_resume {
-                vec![AutoLifecycleWakeSource::Access]
-            } else {
-                Vec::new()
-            },
-        },
-        condition_sets: BTreeMap::from([(
-            AutoLifecycleConditionSetId::AccessIdle,
-            AutoLifecycleConditionSet::access_idle(),
-        )]),
-        stages: vec![AutoLifecycleStage {
-            condition_set: AutoLifecycleConditionSetId::AccessIdle,
-            at: timeout_secs,
-            action,
-        }],
-    }
-}
-
-pub(crate) fn lifecycle_config_from_policy(
-    policy: &AutoLifecyclePolicy,
-) -> Option<E2bLifecycleConfig> {
-    let condition = policy.condition_sets.get(&ACCESS_IDLE_CONDITION_SET)?;
-    if condition.kind != AutoLifecycleConditionKind::Inactivity
-        || condition.activity_source != Some(AutoLifecycleActivitySource::Access)
-    {
-        return None;
-    }
-    let mut access_stages = policy
-        .stages
-        .iter()
-        .filter(|stage| stage.condition_set == ACCESS_IDLE_CONDITION_SET);
-    let stage = access_stages.next()?;
-    if access_stages.next().is_some() {
-        return None;
-    }
-    let auto_pause = match stage.action {
-        AutoLifecycleIdleAction::Suspend => true,
-        AutoLifecycleIdleAction::Delete => false,
-        _ => return None,
-    };
-    Some(E2bLifecycleConfig {
-        timeout_secs: stage.at.min(u64::from(u32::MAX)) as u32,
-        auto_pause,
-        auto_resume: auto_pause && policy.wake_on_access(),
-    })
-}
-
-pub(crate) fn policy_for_timeout_update(
-    current_policy: &AutoLifecyclePolicy,
-    timeout_secs: u32,
-) -> AutoLifecyclePolicy {
-    let current_config = lifecycle_config_from_policy(current_policy);
-    auto_lifecycle_policy(
-        timeout_secs,
-        current_config
-            .map(|config| config.auto_pause)
-            .unwrap_or(false),
-        current_config
-            .map(|config| config.auto_resume)
-            .unwrap_or(false),
-    )
 }
 
 pub(crate) fn build_sandbox_response(
@@ -291,12 +203,16 @@ pub mod schema {
         pub domain: Option<String>,
     }
 
-    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+    #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
     pub struct SandboxForkRequestE2b {
         #[serde(default)]
         pub timeout: Option<u32>,
         #[serde(default)]
         pub count: Option<u32>,
+        /// Idle delete window of the target, in create's `space.delete_after`
+        /// form; absent, the target keeps the source's.
+        #[serde(default, rename = "space.delete_after")]
+        pub delete_after: Option<String>,
     }
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -318,9 +234,9 @@ pub mod schema {
     pub enum SandboxOwnershipE2b {
         Local,
         FederatedIdentity {
-            issuer: pplx_space_common_core::types::UpstreamIssuer,
+            issuer: pplx_space_accounts::UpstreamIssuer,
             #[serde(rename = "orgID")]
-            org_id: pplx_space_common_core::types::UpstreamOrgId,
+            org_id: pplx_space_accounts::UpstreamOrgId,
         },
     }
 
@@ -780,6 +696,17 @@ pub mod errors {
             .with_retry_after(crate::controllers::substrate::LOCK_CONTENTION_RETRY_AFTER)
         }
 
+        /// A memory drop holds the sandbox sealed. Retryable: the drop
+        /// commits or its seal lapses within a minute of the drop dying.
+        pub fn memory_drop_in_progress() -> Self {
+            Self::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "A memory drop of the sandbox is in progress; retry the request",
+            )
+            .with_classification(ResponseOrigin::Api, ResponseKind::RouteNotReady)
+            .with_retry_after(crate::controllers::substrate::GATEWAY_RETRY_AFTER)
+        }
+
         /// Status and response classification, for tests that assert how a
         /// translator attributes an error. Fields stay private.
         #[cfg(test)]
@@ -828,7 +755,7 @@ pub mod errors {
         fn into_response(self) -> axum::response::Response {
             let origin = self.origin;
             let kind = self.kind;
-            pplx_space_metrics::response::ecw_api(origin, kind, self.status.as_u16());
+            pplx_space_public_api_http::metrics::ecw_api(origin, kind, self.status.as_u16());
             tracing::Span::current().record("space.response_origin", origin.as_str());
             tracing::Span::current().record("space.response_kind", kind.as_str());
             // Client-error bodies may legitimately identify a rejected field,

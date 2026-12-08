@@ -20,9 +20,9 @@
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 
-use pplx_space_common_core::types::{
-    Arch, ArtifactVersion, Digest, DigestPrefix, RuntimeIdentity, RuntimeKind, RuntimeVersion,
-};
+use pplx_space_content_digest::{Digest, DigestPrefix};
+use pplx_space_cpu_arch::Arch;
+use pplx_space_execution_spec::{ArtifactVersion, RuntimeIdentity, RuntimeKind, RuntimeVersion};
 use sha2::{Digest as _, Sha256};
 
 use crate::layout::ReleaseLayout;
@@ -34,8 +34,21 @@ mod uefi;
 mod verity;
 pub use environment::{
     CompiledEnvironment, CompiledEnvironmentDefinitionError, ResolveEnvironmentError,
+    initial_environment_reference, template_cache_partition,
 };
 pub use verity::compiled_verity_digest;
+
+pub fn compiled_kernel_pins() -> Result<&'static [PinnedKernel], &'static CatalogError> {
+    static PINS: std::sync::OnceLock<Result<Vec<PinnedKernel>, CatalogError>> =
+        std::sync::OnceLock::new();
+    PINS.get_or_init(|| Ok(RuntimeCatalog::compiled()?.kernels))
+        .as_ref()
+        .map(Vec::as_slice)
+}
+
+pub fn is_compiled_kernel_digest(content: Digest) -> Result<bool, &'static CatalogError> {
+    Ok(compiled_kernel_pins()?.iter().any(|k| k.sha256 == content))
+}
 
 /// The catalog file version this build reads.
 pub const CATALOG_SCHEMA: u32 = 1;
@@ -517,7 +530,7 @@ impl InitialEnvironment {
     }
 
     pub fn for_architecture(architecture: Arch) -> Result<Self, CatalogError> {
-        use pplx_space_common_core::types::{
+        use pplx_space_execution_spec::{
             INITIAL_FIRECRACKER_KERNEL_VERSION, INITIAL_FIRECRACKER_RUNTIME_VERSION,
         };
         let catalog = RuntimeCatalog::compiled()?;
@@ -889,7 +902,7 @@ impl RuntimeCatalog {
 
     pub fn boot_artifact(
         &self,
-        identity: &pplx_space_common_core::types::ComponentIdentity,
+        identity: &pplx_space_execution_spec::ComponentIdentity,
         architecture: Arch,
     ) -> Option<&PinnedBootArtifact> {
         self.boot_artifacts

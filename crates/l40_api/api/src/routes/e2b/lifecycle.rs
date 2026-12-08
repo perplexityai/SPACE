@@ -1,13 +1,20 @@
-use pplx_space_common_core::types::OrgId;
+use crate::controllers::substrate::ActivationClient;
+use pplx_space_accounts::ClientId;
+use pplx_space_accounts::OrgId;
 
 use super::*;
-use pplx_space_common_core::types::{AutoLifecyclePolicy, SandboxLifecycle};
-use pplx_space_metrics::response::{ResponseKind, ResponseOrigin};
+use pplx_space_auto_lifecycle::AutoLifecyclePolicy;
 use pplx_space_public_api::{
     OperationState, PublicErrorCode, PublicSandboxId,
     SandboxLifecycleAction as PublicSandboxLifecycleAction,
 };
+use pplx_space_public_api_http::metrics::{ResponseKind, ResponseOrigin};
+use pplx_space_sandbox_model::SandboxLifecycle;
+use tracing::Instrument as _;
 
+use crate::controllers::sandbox::lifecycle::user_admission::{
+    UserLifecycleRequest, admit_user_lifecycle,
+};
 use crate::public_operations::{
     CreatePublicOperationResult, PublicOperationStore, PublicOperationStoreError,
 };
@@ -39,6 +46,13 @@ pub(super) fn request_client_id(headers: &HeaderMap) -> Option<String> {
     (!value.is_empty()).then(|| value.to_string())
 }
 
+/// The ECW activation client for a request: its `X-Client-ID`, read into a
+/// [`ClientId`] once, at the request boundary (`unknown` when it's missing,
+/// invalid or reserved).
+pub(super) fn request_activation_client(client_id: Option<&str>) -> ActivationClient {
+    ActivationClient::Client(ClientId::from_header(client_id))
+}
+
 /// Reserve a per-client concurrency slot for a control-plane-touching
 /// operation, mapping an enforced rejection to the ECW 429. The returned guard
 /// is the *outer* gate: hold it for the whole handler so a rejection here never
@@ -47,7 +61,7 @@ pub(super) fn request_client_id(headers: &HeaderMap) -> Option<String> {
 /// `crate::client_concurrency`).
 pub(super) async fn acquire_client_slot(
     state: &AppState,
-    operation: pplx_space_metrics::sandbox::api::client_limit::Operation,
+    operation: crate::metrics::sandbox::api::client_limit::Operation,
     client_id: Option<&str>,
     minimum_hold: Option<std::time::Duration>,
 ) -> Result<crate::client_concurrency::ClientConcurrencyGuard, E2bApiError> {
@@ -100,29 +114,26 @@ pub(super) fn e2b_policy_for_resume_update(
         return None;
     }
     let current_config = e2b_lifecycle_config_from_policy(current_policy);
-    let updated_policy = e2b_auto_lifecycle_policy(
-        timeout_secs
+    let updated_policy = crate::e2b::E2bLifecycleConfig {
+        timeout_secs: timeout_secs
             .or(current_config.map(|config| config.timeout_secs))
             .unwrap_or(ECW_RESPONSE_DEFAULT_TIMEOUT_SECS),
-        auto_pause
+        auto_pause: auto_pause
             .or(current_config.map(|config| config.auto_pause))
             .unwrap_or(false),
-        current_config
+        auto_resume: current_config
             .map(|config| config.auto_resume)
             .unwrap_or(false),
-    );
+        delete_after_secs: current_config.and_then(|config| config.delete_after_secs),
+    }
+    .policy();
     (updated_policy != *current_policy).then_some(updated_policy)
 }
 
 pub(super) fn e2b_policy_for_refresh(
     current_policy: &AutoLifecyclePolicy,
 ) -> Option<AutoLifecyclePolicy> {
-    let config = e2b_lifecycle_config_from_policy(current_policy)?;
-    Some(e2b_auto_lifecycle_policy(
-        config.timeout_secs,
-        config.auto_pause,
-        config.auto_resume,
-    ))
+    e2b_lifecycle_config_from_policy(current_policy).map(|config| config.policy())
 }
 
 fn touch_observed_at_now() -> Result<prost_types::Timestamp, E2bApiError> {
@@ -165,7 +176,7 @@ pub(super) fn federated_owner_ref(
 /// Grants bind to a federated owner row; a legacy local sandbox reached through
 /// the bridge has none, so nothing is persisted for it.
 pub(super) fn grant_to_persist<'a>(
-    sandbox_owner_source: pplx_space_common_core::types::SandboxOwnerSource,
+    sandbox_owner_source: pplx_space_accounts::SandboxOwnerSource,
     federated_owner: Option<&'a crate::federated_identity::FederatedOwner>,
     grant: Option<&'a crate::federated_identity::FederatedServiceGrant>,
 ) -> Option<(
@@ -173,10 +184,8 @@ pub(super) fn grant_to_persist<'a>(
     &'a crate::federated_identity::FederatedServiceGrant,
 )> {
     match sandbox_owner_source {
-        pplx_space_common_core::types::SandboxOwnerSource::FederatedIdentity => {
-            federated_owner.zip(grant)
-        }
-        pplx_space_common_core::types::SandboxOwnerSource::Local => None,
+        pplx_space_accounts::SandboxOwnerSource::FederatedIdentity => federated_owner.zip(grant),
+        pplx_space_accounts::SandboxOwnerSource::Local => None,
     }
 }
 
@@ -235,7 +244,8 @@ pub(super) fn federated_grant_required() -> bool {
 /// two paths cannot drift. Error policy stays at the call sites: refresh
 /// propagates (it is the enforced renewal path), connect warns and continues
 /// (its renewal is opportunistic). A stale renewal is skipped inside the
-/// store and reported as success to both.
+/// store and reported as success to both. Both call it only after their
+/// terminal check passes.
 pub(super) async fn persist_request_grant(
     state: &AppState,
     sandbox: &crate::models::Sandbox,
@@ -337,12 +347,12 @@ pub(super) async fn create_sandbox(
     crate::e2b::E2bJson(req): crate::e2b::E2bJson<CreateSandboxRequestE2b>,
 ) -> Result<impl IntoResponse, E2bApiError> {
     let actor = actor.ok_or_else(E2bApiError::unauthorized)?;
-    // Reserve a per-client concurrency slot before doing any control-plane work.
-    // Held for the whole handler; released on return.
+    // Reserve a per-client concurrency slot before doing any control-plane
+    // work. The create task holds it until the create ends.
     let client_id = request_client_id(&headers);
-    let _client_slot = acquire_client_slot(
+    let client_slot = acquire_client_slot(
         &state,
-        pplx_space_metrics::sandbox::api::client_limit::Operation::Create,
+        crate::metrics::sandbox::api::client_limit::Operation::Create,
         client_id.as_deref(),
         None,
     )
@@ -353,32 +363,60 @@ pub(super) async fn create_sandbox(
         .select_egress_profiles(&headers, federated_owner.is_some())
         .map_err(|error| E2bApiError::bad_request(error.to_string()))?;
     let federated_service_grant = request_federated_service_grant(&headers, federated_owner)?;
-    let translated = translate_create_request(req)?;
-    let federated_create =
-        FederatedSandboxCreateContext::new(federated_owner, federated_service_grant.as_ref())
-            .with_egress_profiles(Some(&egress_profiles));
-    let native = match state
-        .sandbox_controller
-        .create(
-            &state.pool,
-            &actor,
-            &translated.native,
-            SandboxApiMetricIdentity::ecw("create"),
-            federated_create,
-        )
-        .await
-    {
-        Ok(native) => native,
-        Err(err) => return Err(controller_error(err)),
-    };
-    record_ecw_sandbox_span_tag(native.id);
-
-    let template_name = translated
-        .native
+    let CreateSandboxTranslation {
+        native: request,
+        template_id,
+    } = translate_create_request(req)?;
+    let template_name = request
         .template
         .as_ref()
         .map(|template| template.name().as_str().to_owned())
-        .unwrap_or_else(|| translated.template_id.clone());
+        .unwrap_or_else(|| template_id.clone());
+    let activating_client = request_activation_client(client_id.as_deref());
+
+    // The create runs in its own task, so a client that disconnects drops
+    // only the wait for it. Run in the request future, a disconnect would
+    // cancel the create mid-flight and skip its failure arm, leaving the
+    // sandbox row behind for the sweepers. A connected client still gets
+    // exactly the create's answer.
+    let create = {
+        let state = state.clone();
+        async move {
+            let _client_slot = client_slot;
+            let federated_create = FederatedSandboxCreateContext::new(
+                federated_owner_ref(&federated),
+                federated_service_grant.as_ref(),
+            )
+            .with_egress_profiles(Some(&egress_profiles));
+            state
+                .sandbox_controller
+                .create(
+                    &state.pool,
+                    &actor,
+                    &request,
+                    SandboxApiMetricIdentity::ecw("create"),
+                    federated_create,
+                    activating_client,
+                )
+                .await
+        }
+    };
+    let native = state
+        .task_tracker
+        .spawn(
+            crate::metrics::sandbox::api::scope_request_client_id(
+                crate::metrics::sandbox::api::request_client_id(),
+                create,
+            )
+            .in_current_span(),
+        )
+        .await
+        .map_err(|error| {
+            tracing::error!(%error, "ECW create task stopped before it answered");
+            E2bApiError::internal("Internal server error")
+        })?
+        .map_err(controller_error)?;
+    record_ecw_sandbox_span_tag(native.id);
 
     Ok((
         StatusCode::CREATED,
@@ -387,9 +425,9 @@ pub(super) async fn create_sandbox(
         Json(build_sandbox_response(
             &state.ecw_credential_keyring,
             &native,
-            translated.template_id,
+            template_id,
             Some(ecw_host_pair.host),
-            pplx_space_common_core::types::EcwCredentialEpoch::new(1)
+            pplx_space_sandbox_model::EcwCredentialEpoch::new(1)
                 .expect("initial ECW credential epoch is valid"),
         )),
     ))
@@ -527,9 +565,11 @@ pub(super) async fn delete_sandbox(
         action: PublicSandboxLifecycleAction::Delete,
         rollback: None,
         wake_activity: None,
+        delete_if_idle: None,
     }
     .into_json();
     let target_id = public_sandbox_id.to_string();
+    admit_user_lifecycle(sandbox.id, UserLifecycleRequest::Delete);
     let store = PublicOperationStore::new(state.pool.clone());
     let created = store
         // The scope check above authorizes the caller; the store anchors and
@@ -582,7 +622,7 @@ pub(super) async fn delete_sandbox(
 fn delete_admission_error(error: &PublicOperationStoreError) -> E2bApiError {
     match error {
         PublicOperationStoreError::Sql(error)
-            if pplx_space_common_svc::sql::contention::is_lock_contention(error) =>
+            if crate::controllers::DbErrorLike::is_lock_contention(error) =>
         {
             E2bApiError::lock_contention()
         }
@@ -822,7 +862,7 @@ pub(super) async fn connect_sandbox_inner(
     let client_slot = state
         .client_concurrency
         .try_acquire(
-            pplx_space_metrics::sandbox::api::client_limit::Operation::Reconnect,
+            crate::metrics::sandbox::api::client_limit::Operation::Reconnect,
             client_id.as_deref(),
         )
         .await;
@@ -846,9 +886,9 @@ pub(super) async fn connect_sandbox_inner(
             crate::controllers::sandbox::record_reconnect_attempt(
                 reconnect_identity,
                 "",
-                pplx_space_metrics::sandbox::api::ReconnectOutcome::Rejected,
-                pplx_space_metrics::sandbox::api::ReconnectTerminalPhase::Api,
-                pplx_space_metrics::sandbox::api::ReconnectReason::RateLimited,
+                crate::metrics::sandbox::api::ReconnectOutcome::Rejected,
+                crate::metrics::sandbox::api::ReconnectTerminalPhase::Api,
+                crate::metrics::sandbox::api::ReconnectReason::RateLimited,
                 reconnect_started_at,
             );
             return Err(err);
@@ -866,25 +906,6 @@ pub(super) async fn connect_sandbox_inner(
     )?;
     let scope = ecw_access_scope(&org, &federated);
     let sandbox = fetch_scoped_sandbox(&state, &scope, &sandbox_id).await?;
-    // Warn-and-continue, unlike refresh: renewal on connect is opportunistic
-    // (the headers are optional here during the ramp) and a transient store
-    // failure must not kill a reconnect that would otherwise succeed. Refresh
-    // remains the enforced renewal path and still propagates.
-    if let Err(error) = persist_request_grant(
-        &state,
-        &sandbox,
-        federated_owner,
-        federated_service_grant.as_ref(),
-    )
-    .await
-    {
-        tracing::warn!(
-            sandbox_id = %sandbox.id,
-            %error,
-            "failed to renew the federated service grant on connect; refresh remains the enforced path"
-        );
-    }
-
     // Informational only: log the connecting client so it shows in Datadog.
     // Never gates control-plane behavior. Metadata persistence is intentionally
     // deferred for now.
@@ -907,15 +928,35 @@ pub(super) async fn connect_sandbox_inner(
         crate::controllers::sandbox::record_reconnect_attempt(
             reconnect_identity,
             &sandbox.lifecycle,
-            pplx_space_metrics::sandbox::api::ReconnectOutcome::Rejected,
-            pplx_space_metrics::sandbox::api::ReconnectTerminalPhase::Api,
-            pplx_space_metrics::sandbox::api::ReconnectReason::TerminalLifecycle,
+            crate::metrics::sandbox::api::ReconnectOutcome::Rejected,
+            crate::metrics::sandbox::api::ReconnectTerminalPhase::Api,
+            crate::metrics::sandbox::api::ReconnectReason::TerminalLifecycle,
             reconnect_started_at,
         );
         return Err(terminal_sandbox_error(&native));
     }
     if let Some(err) = teardown_lifecycle_connect_error(&sandbox) {
         return Err(err);
+    }
+    // Renewed only once the lifecycle checks pass, so a renewal error cannot
+    // preempt their answer and a refused sandbox gets no newer grant.
+    // Warn-and-continue, unlike refresh: renewal on connect is opportunistic
+    // (the headers are optional here during the ramp) and a transient store
+    // failure must not kill a reconnect that would otherwise succeed. Refresh
+    // remains the enforced renewal path and still propagates.
+    if let Err(error) = persist_request_grant(
+        &state,
+        &sandbox,
+        federated_owner,
+        federated_service_grant.as_ref(),
+    )
+    .await
+    {
+        tracing::warn!(
+            sandbox_id = %sandbox.id,
+            %error,
+            "failed to renew the federated service grant on connect; refresh remains the enforced path"
+        );
     }
 
     let mut touched_by_wake = false;
@@ -932,6 +973,7 @@ pub(super) async fn connect_sandbox_inner(
                 reconnect_identity,
                 SandboxAction::Wake,
                 connect_activation_request(),
+                request_activation_client(client_id.as_deref()),
             )
             .await
         {
@@ -949,7 +991,7 @@ pub(super) async fn connect_sandbox_inner(
     let current_policy = native
         .auto_lifecycle
         .as_ref()
-        .unwrap_or(&sandbox.auto_lifecycle.0);
+        .unwrap_or(&sandbox.auto_lifecycle);
     let requested_timeout_secs = body.and_then(|crate::e2b::E2bJson(request)| request.timeout);
     let connect_should_touch =
         should_touch_on_connect(current_policy, requested_timeout_secs, &native);
@@ -999,6 +1041,7 @@ pub(super) async fn connect_sandbox_inner(
                             reconnect_identity,
                             SandboxAction::Wake,
                             None,
+                            request_activation_client(client_id.as_deref()),
                         )
                         .await
                         .map_err(|err| {
@@ -1012,9 +1055,9 @@ pub(super) async fn connect_sandbox_inner(
                     crate::controllers::sandbox::record_reconnect_attempt(
                         reconnect_identity,
                         &sandbox.lifecycle,
-                        pplx_space_metrics::sandbox::api::ReconnectOutcome::Rejected,
-                        pplx_space_metrics::sandbox::api::ReconnectTerminalPhase::Api,
-                        pplx_space_metrics::sandbox::api::ReconnectReason::Unavailable,
+                        crate::metrics::sandbox::api::ReconnectOutcome::Rejected,
+                        crate::metrics::sandbox::api::ReconnectTerminalPhase::Api,
+                        crate::metrics::sandbox::api::ReconnectReason::Unavailable,
                         reconnect_started_at,
                     );
                     return Err(E2bApiError::sandbox_timeout().with_classification(
@@ -1081,9 +1124,9 @@ pub(super) async fn connect_sandbox_inner(
         crate::controllers::sandbox::record_reconnect_attempt(
             reconnect_identity,
             &sandbox.lifecycle,
-            pplx_space_metrics::sandbox::api::ReconnectOutcome::Connected,
-            pplx_space_metrics::sandbox::api::ReconnectTerminalPhase::NoWake,
-            pplx_space_metrics::sandbox::api::ReconnectReason::NoWakeNeeded,
+            crate::metrics::sandbox::api::ReconnectOutcome::Connected,
+            crate::metrics::sandbox::api::ReconnectTerminalPhase::NoWake,
+            crate::metrics::sandbox::api::ReconnectReason::NoWakeNeeded,
             reconnect_started_at,
         );
     }
@@ -1134,13 +1177,9 @@ fn legacy_connect_should_touch(
     requested_timeout_secs.is_some() || e2b_policy_for_refresh(current_policy).is_some()
 }
 
-fn teardown_lifecycle_connect_error(sandbox: &Sandbox) -> Option<E2bApiError> {
-    match sandbox
-        .lifecycle
-        .trim()
-        .to_ascii_lowercase()
-        .parse::<SandboxLifecycle>()
-    {
+pub(super) fn teardown_lifecycle_connect_error(sandbox: &Sandbox) -> Option<E2bApiError> {
+    let lifecycle = sandbox.lifecycle.trim().to_ascii_lowercase();
+    match lifecycle.parse::<SandboxLifecycle>() {
         Ok(SandboxLifecycle::Failed | SandboxLifecycle::Quarantined) => {
             Some(E2bApiError::failed_to_place_sandbox())
         }
@@ -1149,11 +1188,10 @@ fn teardown_lifecycle_connect_error(sandbox: &Sandbox) -> Option<E2bApiError> {
             Some(E2bApiError::sandbox_not_ready())
         }
         Ok(_) => None,
-        Err(_) => match sandbox.lifecycle.trim().to_ascii_lowercase().as_str() {
-            "deleted" => Some(E2bApiError::not_found("Sandbox")),
-            "cleanup_required" => Some(E2bApiError::sandbox_not_ready()),
-            _ => None,
-        },
+        Err(_) if pplx_space_sandbox_model::is_tombstone(&lifecycle) => {
+            Some(E2bApiError::not_found("Sandbox"))
+        }
+        Err(_) => None,
     }
 }
 
@@ -1208,6 +1246,7 @@ pub(super) async fn pause_sandbox_e2b(
     Extension(AuthOrg(org)): Extension<AuthOrg>,
     federated: Option<Extension<crate::middleware::auth::AuthFederatedOwner>>,
     Path(sandbox_id): Path<String>,
+    headers: HeaderMap,
     body: Option<crate::e2b::E2bJson<SandboxPauseRequestE2b>>,
 ) -> Result<Json<SandboxResponseE2b>, E2bApiError> {
     validate_pause_request(body.map(|crate::e2b::E2bJson(request)| request))?;
@@ -1218,6 +1257,7 @@ pub(super) async fn pause_sandbox_e2b(
         e2b_native_pause_action(),
         SandboxApiMetricIdentity::ecw("pause"),
         Some(ecw_host_pair.host),
+        request_activation_client(request_client_id(&headers).as_deref()),
     )
     .await
 }
@@ -1239,10 +1279,33 @@ pub(super) async fn resume_sandbox_e2b(
     Extension(AuthOrg(org)): Extension<AuthOrg>,
     federated: Option<Extension<crate::middleware::auth::AuthFederatedOwner>>,
     Path(sandbox_id): Path<String>,
+    headers: HeaderMap,
     body: Option<crate::e2b::E2bJson<SandboxResumeRequestE2b>>,
 ) -> Result<Json<SandboxResponseE2b>, E2bApiError> {
     let request = body.map(|crate::e2b::E2bJson(request)| request);
     validate_resume_request(request)?;
+    // A resume restores the sandbox, so it takes a per-client concurrency
+    // slot like create and connect do, held for the whole handler. It ships
+    // behind the attribution switch, so a deployment that already enforces
+    // the limiter sees no new resume 429s until it turns attribution on.
+    let client_id = request_client_id(&headers);
+    let _client_slot = if state
+        .sandbox_controller
+        .activation_client_attribution()
+        .is_enabled()
+    {
+        Some(
+            acquire_client_slot(
+                &state,
+                crate::metrics::sandbox::api::client_limit::Operation::Resume,
+                client_id.as_deref(),
+                None,
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
     let scope = ecw_access_scope(&org, &federated);
     if let Some(request) = request
         && (request.timeout.is_some() || request.auto_pause.is_some())
@@ -1257,6 +1320,7 @@ pub(super) async fn resume_sandbox_e2b(
         e2b_native_resume_action(),
         SandboxApiMetricIdentity::ecw("resume"),
         Some(ecw_host_pair.host),
+        request_activation_client(client_id.as_deref()),
     )
     .await
 }
@@ -1271,11 +1335,9 @@ async fn update_resuming_sandbox_policy(
     if sandbox.lifecycle.eq_ignore_ascii_case("failed") {
         return Err(E2bApiError::failed_to_place_sandbox());
     }
-    if let Some(policy) = e2b_policy_for_resume_update(
-        &sandbox.auto_lifecycle.0,
-        request.timeout,
-        request.auto_pause,
-    ) {
+    if let Some(policy) =
+        e2b_policy_for_resume_update(&sandbox.auto_lifecycle, request.timeout, request.auto_pause)
+    {
         state
             .sandbox_controller
             .set_auto_lifecycle_policy(&state.pool, &sandbox, policy)
@@ -1303,6 +1365,7 @@ pub(super) async fn action_sandbox_e2b(
     action: SandboxAction,
     metric_identity: SandboxApiMetricIdentity,
     domain: Option<String>,
+    activating_client: ActivationClient,
 ) -> Result<Json<SandboxResponseE2b>, E2bApiError> {
     let sandbox = fetch_scoped_sandbox(&state, &scope, &sandbox_id).await?;
 
@@ -1319,6 +1382,7 @@ pub(super) async fn action_sandbox_e2b(
             metric_identity,
             action,
             None,
+            activating_client,
         )
         .await
     {
@@ -1398,14 +1462,6 @@ pub(super) async fn refresh_sandbox(
     let federated_service_grant = request_federated_service_grant(&headers, federated_owner)?;
     let scope = ecw_access_scope(&org, &federated);
     let sandbox = fetch_scoped_sandbox(&state, &scope, &sandbox_id).await?;
-    persist_request_grant(
-        &state,
-        &sandbox,
-        federated_owner,
-        federated_service_grant.as_ref(),
-    )
-    .await
-    .map_err(controller_error)?;
     let native = state
         .sandbox_controller
         .tracked_response(&state.pool, sandbox.clone())
@@ -1414,10 +1470,19 @@ pub(super) async fn refresh_sandbox(
     if translate_sandbox_state(&native).is_none() {
         return Err(terminal_sandbox_error(&native));
     }
+    // After the terminal check, so a renewal error cannot preempt its answer.
+    persist_request_grant(
+        &state,
+        &sandbox,
+        federated_owner,
+        federated_service_grant.as_ref(),
+    )
+    .await
+    .map_err(controller_error)?;
     let current_policy = native
         .auto_lifecycle
         .as_ref()
-        .unwrap_or(&sandbox.auto_lifecycle.0);
+        .unwrap_or(&sandbox.auto_lifecycle);
     if e2b_policy_for_refresh(current_policy).is_none() {
         tracing::debug!(
             sandbox_id = %sandbox.id,

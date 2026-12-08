@@ -7,10 +7,11 @@
 package v1
 
 import (
-	v12 "github.com/perplexityai/SPACE/shim/proto/execution/v1"
-	v11 "github.com/perplexityai/SPACE/shim/proto/net/gateway/v1"
-	v1 "github.com/perplexityai/SPACE/shim/proto/net/policy/v1"
-	v13 "github.com/perplexityai/SPACE/shim/proto/spaced/operations/v1"
+	v13 "github.com/perplexityai/SPACE/shim/proto/execution/v1"
+	v12 "github.com/perplexityai/SPACE/shim/proto/net/gateway/v1"
+	v11 "github.com/perplexityai/SPACE/shim/proto/net/policy/v1"
+	v14 "github.com/perplexityai/SPACE/shim/proto/spaced/operations/v1"
+	v1 "github.com/perplexityai/SPACE/shim/proto/spaced/update/v1"
 	protoreflect "google.golang.org/protobuf/reflect/protoreflect"
 	protoimpl "google.golang.org/protobuf/runtime/protoimpl"
 	durationpb "google.golang.org/protobuf/types/known/durationpb"
@@ -26,6 +27,64 @@ const (
 	// Verify that runtime/protoimpl is sufficiently up-to-date.
 	_ = protoimpl.EnforceVersion(protoimpl.MaxVersion - 20)
 )
+
+type GuestUpdateOperationPhase int32
+
+const (
+	GuestUpdateOperationPhase_GUEST_UPDATE_OPERATION_PHASE_UNSPECIFIED GuestUpdateOperationPhase = 0
+	GuestUpdateOperationPhase_GUEST_UPDATE_OPERATION_PHASE_PENDING     GuestUpdateOperationPhase = 1
+	GuestUpdateOperationPhase_GUEST_UPDATE_OPERATION_PHASE_STAGED      GuestUpdateOperationPhase = 2
+	GuestUpdateOperationPhase_GUEST_UPDATE_OPERATION_PHASE_ACTIVATING  GuestUpdateOperationPhase = 3
+	GuestUpdateOperationPhase_GUEST_UPDATE_OPERATION_PHASE_SETTLING    GuestUpdateOperationPhase = 4
+	GuestUpdateOperationPhase_GUEST_UPDATE_OPERATION_PHASE_COMPLETE    GuestUpdateOperationPhase = 5
+)
+
+// Enum value maps for GuestUpdateOperationPhase.
+var (
+	GuestUpdateOperationPhase_name = map[int32]string{
+		0: "GUEST_UPDATE_OPERATION_PHASE_UNSPECIFIED",
+		1: "GUEST_UPDATE_OPERATION_PHASE_PENDING",
+		2: "GUEST_UPDATE_OPERATION_PHASE_STAGED",
+		3: "GUEST_UPDATE_OPERATION_PHASE_ACTIVATING",
+		4: "GUEST_UPDATE_OPERATION_PHASE_SETTLING",
+		5: "GUEST_UPDATE_OPERATION_PHASE_COMPLETE",
+	}
+	GuestUpdateOperationPhase_value = map[string]int32{
+		"GUEST_UPDATE_OPERATION_PHASE_UNSPECIFIED": 0,
+		"GUEST_UPDATE_OPERATION_PHASE_PENDING":     1,
+		"GUEST_UPDATE_OPERATION_PHASE_STAGED":      2,
+		"GUEST_UPDATE_OPERATION_PHASE_ACTIVATING":  3,
+		"GUEST_UPDATE_OPERATION_PHASE_SETTLING":    4,
+		"GUEST_UPDATE_OPERATION_PHASE_COMPLETE":    5,
+	}
+)
+
+func (x GuestUpdateOperationPhase) Enum() *GuestUpdateOperationPhase {
+	p := new(GuestUpdateOperationPhase)
+	*p = x
+	return p
+}
+
+func (x GuestUpdateOperationPhase) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (GuestUpdateOperationPhase) Descriptor() protoreflect.EnumDescriptor {
+	return file_sandbox_manager_v1_manager_proto_enumTypes[0].Descriptor()
+}
+
+func (GuestUpdateOperationPhase) Type() protoreflect.EnumType {
+	return &file_sandbox_manager_v1_manager_proto_enumTypes[0]
+}
+
+func (x GuestUpdateOperationPhase) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use GuestUpdateOperationPhase.Descriptor instead.
+func (GuestUpdateOperationPhase) EnumDescriptor() ([]byte, []int) {
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{0}
+}
 
 type BootMode int32
 
@@ -63,11 +122,11 @@ func (x BootMode) String() string {
 }
 
 func (BootMode) Descriptor() protoreflect.EnumDescriptor {
-	return file_sandbox_manager_v1_manager_proto_enumTypes[0].Descriptor()
+	return file_sandbox_manager_v1_manager_proto_enumTypes[1].Descriptor()
 }
 
 func (BootMode) Type() protoreflect.EnumType {
-	return &file_sandbox_manager_v1_manager_proto_enumTypes[0]
+	return &file_sandbox_manager_v1_manager_proto_enumTypes[1]
 }
 
 func (x BootMode) Number() protoreflect.EnumNumber {
@@ -76,7 +135,7 @@ func (x BootMode) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use BootMode.Descriptor instead.
 func (BootMode) EnumDescriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{0}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{1}
 }
 
 type AutoLifecycleIdleAction int32
@@ -121,11 +180,11 @@ func (x AutoLifecycleIdleAction) String() string {
 }
 
 func (AutoLifecycleIdleAction) Descriptor() protoreflect.EnumDescriptor {
-	return file_sandbox_manager_v1_manager_proto_enumTypes[1].Descriptor()
+	return file_sandbox_manager_v1_manager_proto_enumTypes[2].Descriptor()
 }
 
 func (AutoLifecycleIdleAction) Type() protoreflect.EnumType {
-	return &file_sandbox_manager_v1_manager_proto_enumTypes[1]
+	return &file_sandbox_manager_v1_manager_proto_enumTypes[2]
 }
 
 func (x AutoLifecycleIdleAction) Number() protoreflect.EnumNumber {
@@ -134,7 +193,7 @@ func (x AutoLifecycleIdleAction) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use AutoLifecycleIdleAction.Descriptor instead.
 func (AutoLifecycleIdleAction) EnumDescriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{1}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{2}
 }
 
 type AutoLifecycleWakeSource int32
@@ -170,11 +229,11 @@ func (x AutoLifecycleWakeSource) String() string {
 }
 
 func (AutoLifecycleWakeSource) Descriptor() protoreflect.EnumDescriptor {
-	return file_sandbox_manager_v1_manager_proto_enumTypes[2].Descriptor()
+	return file_sandbox_manager_v1_manager_proto_enumTypes[3].Descriptor()
 }
 
 func (AutoLifecycleWakeSource) Type() protoreflect.EnumType {
-	return &file_sandbox_manager_v1_manager_proto_enumTypes[2]
+	return &file_sandbox_manager_v1_manager_proto_enumTypes[3]
 }
 
 func (x AutoLifecycleWakeSource) Number() protoreflect.EnumNumber {
@@ -183,7 +242,7 @@ func (x AutoLifecycleWakeSource) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use AutoLifecycleWakeSource.Descriptor instead.
 func (AutoLifecycleWakeSource) EnumDescriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{2}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{3}
 }
 
 type AutoLifecycleConditionKind int32
@@ -219,11 +278,11 @@ func (x AutoLifecycleConditionKind) String() string {
 }
 
 func (AutoLifecycleConditionKind) Descriptor() protoreflect.EnumDescriptor {
-	return file_sandbox_manager_v1_manager_proto_enumTypes[3].Descriptor()
+	return file_sandbox_manager_v1_manager_proto_enumTypes[4].Descriptor()
 }
 
 func (AutoLifecycleConditionKind) Type() protoreflect.EnumType {
-	return &file_sandbox_manager_v1_manager_proto_enumTypes[3]
+	return &file_sandbox_manager_v1_manager_proto_enumTypes[4]
 }
 
 func (x AutoLifecycleConditionKind) Number() protoreflect.EnumNumber {
@@ -232,7 +291,7 @@ func (x AutoLifecycleConditionKind) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use AutoLifecycleConditionKind.Descriptor instead.
 func (AutoLifecycleConditionKind) EnumDescriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{3}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{4}
 }
 
 type AutoLifecycleActivitySource int32
@@ -268,11 +327,11 @@ func (x AutoLifecycleActivitySource) String() string {
 }
 
 func (AutoLifecycleActivitySource) Descriptor() protoreflect.EnumDescriptor {
-	return file_sandbox_manager_v1_manager_proto_enumTypes[4].Descriptor()
+	return file_sandbox_manager_v1_manager_proto_enumTypes[5].Descriptor()
 }
 
 func (AutoLifecycleActivitySource) Type() protoreflect.EnumType {
-	return &file_sandbox_manager_v1_manager_proto_enumTypes[4]
+	return &file_sandbox_manager_v1_manager_proto_enumTypes[5]
 }
 
 func (x AutoLifecycleActivitySource) Number() protoreflect.EnumNumber {
@@ -281,7 +340,7 @@ func (x AutoLifecycleActivitySource) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use AutoLifecycleActivitySource.Descriptor instead.
 func (AutoLifecycleActivitySource) EnumDescriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{4}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{5}
 }
 
 type AutoLifecycleTouchResult int32
@@ -323,11 +382,11 @@ func (x AutoLifecycleTouchResult) String() string {
 }
 
 func (AutoLifecycleTouchResult) Descriptor() protoreflect.EnumDescriptor {
-	return file_sandbox_manager_v1_manager_proto_enumTypes[5].Descriptor()
+	return file_sandbox_manager_v1_manager_proto_enumTypes[6].Descriptor()
 }
 
 func (AutoLifecycleTouchResult) Type() protoreflect.EnumType {
-	return &file_sandbox_manager_v1_manager_proto_enumTypes[5]
+	return &file_sandbox_manager_v1_manager_proto_enumTypes[6]
 }
 
 func (x AutoLifecycleTouchResult) Number() protoreflect.EnumNumber {
@@ -336,7 +395,7 @@ func (x AutoLifecycleTouchResult) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use AutoLifecycleTouchResult.Descriptor instead.
 func (AutoLifecycleTouchResult) EnumDescriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{5}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{6}
 }
 
 type AutoLifecycleConditionSetId int32
@@ -375,11 +434,11 @@ func (x AutoLifecycleConditionSetId) String() string {
 }
 
 func (AutoLifecycleConditionSetId) Descriptor() protoreflect.EnumDescriptor {
-	return file_sandbox_manager_v1_manager_proto_enumTypes[6].Descriptor()
+	return file_sandbox_manager_v1_manager_proto_enumTypes[7].Descriptor()
 }
 
 func (AutoLifecycleConditionSetId) Type() protoreflect.EnumType {
-	return &file_sandbox_manager_v1_manager_proto_enumTypes[6]
+	return &file_sandbox_manager_v1_manager_proto_enumTypes[7]
 }
 
 func (x AutoLifecycleConditionSetId) Number() protoreflect.EnumNumber {
@@ -388,7 +447,7 @@ func (x AutoLifecycleConditionSetId) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use AutoLifecycleConditionSetId.Descriptor instead.
 func (AutoLifecycleConditionSetId) EnumDescriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{6}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{7}
 }
 
 type AutoLifecycleTransition int32
@@ -433,11 +492,11 @@ func (x AutoLifecycleTransition) String() string {
 }
 
 func (AutoLifecycleTransition) Descriptor() protoreflect.EnumDescriptor {
-	return file_sandbox_manager_v1_manager_proto_enumTypes[7].Descriptor()
+	return file_sandbox_manager_v1_manager_proto_enumTypes[8].Descriptor()
 }
 
 func (AutoLifecycleTransition) Type() protoreflect.EnumType {
-	return &file_sandbox_manager_v1_manager_proto_enumTypes[7]
+	return &file_sandbox_manager_v1_manager_proto_enumTypes[8]
 }
 
 func (x AutoLifecycleTransition) Number() protoreflect.EnumNumber {
@@ -446,7 +505,7 @@ func (x AutoLifecycleTransition) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use AutoLifecycleTransition.Descriptor instead.
 func (AutoLifecycleTransition) EnumDescriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{7}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{8}
 }
 
 type WakeTransition int32
@@ -493,11 +552,11 @@ func (x WakeTransition) String() string {
 }
 
 func (WakeTransition) Descriptor() protoreflect.EnumDescriptor {
-	return file_sandbox_manager_v1_manager_proto_enumTypes[8].Descriptor()
+	return file_sandbox_manager_v1_manager_proto_enumTypes[9].Descriptor()
 }
 
 func (WakeTransition) Type() protoreflect.EnumType {
-	return &file_sandbox_manager_v1_manager_proto_enumTypes[8]
+	return &file_sandbox_manager_v1_manager_proto_enumTypes[9]
 }
 
 func (x WakeTransition) Number() protoreflect.EnumNumber {
@@ -506,33 +565,31 @@ func (x WakeTransition) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use WakeTransition.Descriptor instead.
 func (WakeTransition) EnumDescriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{8}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{9}
 }
 
-// Node-local lifecycle, including cleanup states that are not control-plane
-// desired lifecycles. Unknown observations are never evidence of a safe state.
+// Node-local lifecycle. Unknown observations are never evidence of a safe
+// state.
 type SandboxLifecycleState int32
 
 const (
-	SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_UNSPECIFIED      SandboxLifecycleState = 0
-	SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_CREATING         SandboxLifecycleState = 1
-	SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_CREATED          SandboxLifecycleState = 2
-	SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_STARTING         SandboxLifecycleState = 3
-	SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_STARTED          SandboxLifecycleState = 4
-	SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_STOPPING         SandboxLifecycleState = 5
-	SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_STOPPED          SandboxLifecycleState = 6
-	SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_DELETING         SandboxLifecycleState = 7
-	SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_PAUSING          SandboxLifecycleState = 8
-	SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_PAUSED           SandboxLifecycleState = 9
-	SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_RESUMING         SandboxLifecycleState = 10
-	SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_CHECKPOINTING    SandboxLifecycleState = 11
-	SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_SUSPENDING       SandboxLifecycleState = 12
-	SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_SUSPENDED        SandboxLifecycleState = 13
-	SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_RESTORING        SandboxLifecycleState = 14
-	SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_CLEANUP_REQUIRED SandboxLifecycleState = 15
-	SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_CLEANUP_FAILED   SandboxLifecycleState = 16
-	SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_QUARANTINED      SandboxLifecycleState = 17
-	SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_FAILED           SandboxLifecycleState = 18
+	SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_UNSPECIFIED   SandboxLifecycleState = 0
+	SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_CREATING      SandboxLifecycleState = 1
+	SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_CREATED       SandboxLifecycleState = 2
+	SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_STARTING      SandboxLifecycleState = 3
+	SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_STARTED       SandboxLifecycleState = 4
+	SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_STOPPING      SandboxLifecycleState = 5
+	SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_STOPPED       SandboxLifecycleState = 6
+	SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_DELETING      SandboxLifecycleState = 7
+	SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_PAUSING       SandboxLifecycleState = 8
+	SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_PAUSED        SandboxLifecycleState = 9
+	SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_RESUMING      SandboxLifecycleState = 10
+	SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_CHECKPOINTING SandboxLifecycleState = 11
+	SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_SUSPENDING    SandboxLifecycleState = 12
+	SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_SUSPENDED     SandboxLifecycleState = 13
+	SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_RESTORING     SandboxLifecycleState = 14
+	SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_QUARANTINED   SandboxLifecycleState = 17
+	SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_FAILED        SandboxLifecycleState = 18
 )
 
 // Enum value maps for SandboxLifecycleState.
@@ -553,31 +610,27 @@ var (
 		12: "SANDBOX_LIFECYCLE_STATE_SUSPENDING",
 		13: "SANDBOX_LIFECYCLE_STATE_SUSPENDED",
 		14: "SANDBOX_LIFECYCLE_STATE_RESTORING",
-		15: "SANDBOX_LIFECYCLE_STATE_CLEANUP_REQUIRED",
-		16: "SANDBOX_LIFECYCLE_STATE_CLEANUP_FAILED",
 		17: "SANDBOX_LIFECYCLE_STATE_QUARANTINED",
 		18: "SANDBOX_LIFECYCLE_STATE_FAILED",
 	}
 	SandboxLifecycleState_value = map[string]int32{
-		"SANDBOX_LIFECYCLE_STATE_UNSPECIFIED":      0,
-		"SANDBOX_LIFECYCLE_STATE_CREATING":         1,
-		"SANDBOX_LIFECYCLE_STATE_CREATED":          2,
-		"SANDBOX_LIFECYCLE_STATE_STARTING":         3,
-		"SANDBOX_LIFECYCLE_STATE_STARTED":          4,
-		"SANDBOX_LIFECYCLE_STATE_STOPPING":         5,
-		"SANDBOX_LIFECYCLE_STATE_STOPPED":          6,
-		"SANDBOX_LIFECYCLE_STATE_DELETING":         7,
-		"SANDBOX_LIFECYCLE_STATE_PAUSING":          8,
-		"SANDBOX_LIFECYCLE_STATE_PAUSED":           9,
-		"SANDBOX_LIFECYCLE_STATE_RESUMING":         10,
-		"SANDBOX_LIFECYCLE_STATE_CHECKPOINTING":    11,
-		"SANDBOX_LIFECYCLE_STATE_SUSPENDING":       12,
-		"SANDBOX_LIFECYCLE_STATE_SUSPENDED":        13,
-		"SANDBOX_LIFECYCLE_STATE_RESTORING":        14,
-		"SANDBOX_LIFECYCLE_STATE_CLEANUP_REQUIRED": 15,
-		"SANDBOX_LIFECYCLE_STATE_CLEANUP_FAILED":   16,
-		"SANDBOX_LIFECYCLE_STATE_QUARANTINED":      17,
-		"SANDBOX_LIFECYCLE_STATE_FAILED":           18,
+		"SANDBOX_LIFECYCLE_STATE_UNSPECIFIED":   0,
+		"SANDBOX_LIFECYCLE_STATE_CREATING":      1,
+		"SANDBOX_LIFECYCLE_STATE_CREATED":       2,
+		"SANDBOX_LIFECYCLE_STATE_STARTING":      3,
+		"SANDBOX_LIFECYCLE_STATE_STARTED":       4,
+		"SANDBOX_LIFECYCLE_STATE_STOPPING":      5,
+		"SANDBOX_LIFECYCLE_STATE_STOPPED":       6,
+		"SANDBOX_LIFECYCLE_STATE_DELETING":      7,
+		"SANDBOX_LIFECYCLE_STATE_PAUSING":       8,
+		"SANDBOX_LIFECYCLE_STATE_PAUSED":        9,
+		"SANDBOX_LIFECYCLE_STATE_RESUMING":      10,
+		"SANDBOX_LIFECYCLE_STATE_CHECKPOINTING": 11,
+		"SANDBOX_LIFECYCLE_STATE_SUSPENDING":    12,
+		"SANDBOX_LIFECYCLE_STATE_SUSPENDED":     13,
+		"SANDBOX_LIFECYCLE_STATE_RESTORING":     14,
+		"SANDBOX_LIFECYCLE_STATE_QUARANTINED":   17,
+		"SANDBOX_LIFECYCLE_STATE_FAILED":        18,
 	}
 )
 
@@ -592,11 +645,11 @@ func (x SandboxLifecycleState) String() string {
 }
 
 func (SandboxLifecycleState) Descriptor() protoreflect.EnumDescriptor {
-	return file_sandbox_manager_v1_manager_proto_enumTypes[9].Descriptor()
+	return file_sandbox_manager_v1_manager_proto_enumTypes[10].Descriptor()
 }
 
 func (SandboxLifecycleState) Type() protoreflect.EnumType {
-	return &file_sandbox_manager_v1_manager_proto_enumTypes[9]
+	return &file_sandbox_manager_v1_manager_proto_enumTypes[10]
 }
 
 func (x SandboxLifecycleState) Number() protoreflect.EnumNumber {
@@ -605,7 +658,132 @@ func (x SandboxLifecycleState) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use SandboxLifecycleState.Descriptor instead.
 func (SandboxLifecycleState) EnumDescriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{9}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{10}
+}
+
+// What an admitted node-local cleanup does to the row when it finishes. For a
+// row a cleanup owns, the shim's legacy pod teardown stops the sandbox on Kill
+// and deletes it on Delete for any value it doesn't recognize, so a new value
+// that keeps the rootfs needs a shim that releases it to deploy first.
+type SandboxCleanupCompletion int32
+
+const (
+	SandboxCleanupCompletion_SANDBOX_CLEANUP_COMPLETION_UNSPECIFIED SandboxCleanupCompletion = 0
+	// Marks the row CREATED.
+	SandboxCleanupCompletion_SANDBOX_CLEANUP_COMPLETION_MARK_CREATED SandboxCleanupCompletion = 1
+	// Marks the row STOPPED.
+	SandboxCleanupCompletion_SANDBOX_CLEANUP_COMPLETION_MARK_STOPPED SandboxCleanupCompletion = 2
+	// Marks the row SUSPENDED.
+	SandboxCleanupCompletion_SANDBOX_CLEANUP_COMPLETION_MARK_SUSPENDED SandboxCleanupCompletion = 3
+	// Marks the row QUARANTINED.
+	SandboxCleanupCompletion_SANDBOX_CLEANUP_COMPLETION_QUARANTINE SandboxCleanupCompletion = 4
+	// Deletes the row.
+	SandboxCleanupCompletion_SANDBOX_CLEANUP_COMPLETION_DELETE_ROW SandboxCleanupCompletion = 5
+	// Deletes a pool clone's row.
+	SandboxCleanupCompletion_SANDBOX_CLEANUP_COMPLETION_DELETE_POOL_CLONE SandboxCleanupCompletion = 6
+)
+
+// Enum value maps for SandboxCleanupCompletion.
+var (
+	SandboxCleanupCompletion_name = map[int32]string{
+		0: "SANDBOX_CLEANUP_COMPLETION_UNSPECIFIED",
+		1: "SANDBOX_CLEANUP_COMPLETION_MARK_CREATED",
+		2: "SANDBOX_CLEANUP_COMPLETION_MARK_STOPPED",
+		3: "SANDBOX_CLEANUP_COMPLETION_MARK_SUSPENDED",
+		4: "SANDBOX_CLEANUP_COMPLETION_QUARANTINE",
+		5: "SANDBOX_CLEANUP_COMPLETION_DELETE_ROW",
+		6: "SANDBOX_CLEANUP_COMPLETION_DELETE_POOL_CLONE",
+	}
+	SandboxCleanupCompletion_value = map[string]int32{
+		"SANDBOX_CLEANUP_COMPLETION_UNSPECIFIED":       0,
+		"SANDBOX_CLEANUP_COMPLETION_MARK_CREATED":      1,
+		"SANDBOX_CLEANUP_COMPLETION_MARK_STOPPED":      2,
+		"SANDBOX_CLEANUP_COMPLETION_MARK_SUSPENDED":    3,
+		"SANDBOX_CLEANUP_COMPLETION_QUARANTINE":        4,
+		"SANDBOX_CLEANUP_COMPLETION_DELETE_ROW":        5,
+		"SANDBOX_CLEANUP_COMPLETION_DELETE_POOL_CLONE": 6,
+	}
+)
+
+func (x SandboxCleanupCompletion) Enum() *SandboxCleanupCompletion {
+	p := new(SandboxCleanupCompletion)
+	*p = x
+	return p
+}
+
+func (x SandboxCleanupCompletion) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (SandboxCleanupCompletion) Descriptor() protoreflect.EnumDescriptor {
+	return file_sandbox_manager_v1_manager_proto_enumTypes[11].Descriptor()
+}
+
+func (SandboxCleanupCompletion) Type() protoreflect.EnumType {
+	return &file_sandbox_manager_v1_manager_proto_enumTypes[11]
+}
+
+func (x SandboxCleanupCompletion) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use SandboxCleanupCompletion.Descriptor instead.
+func (SandboxCleanupCompletion) EnumDescriptor() ([]byte, []int) {
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{11}
+}
+
+// Whether a node-local cleanup owns a sandbox row. This is the cleanup's own
+// state, kept apart from the sandbox lifecycle.
+type SandboxCleanupState int32
+
+const (
+	// No cleanup owns the row.
+	SandboxCleanupState_SANDBOX_CLEANUP_STATE_UNSPECIFIED SandboxCleanupState = 0
+	// A forced teardown owns the row and is owed.
+	SandboxCleanupState_SANDBOX_CLEANUP_STATE_REQUIRED SandboxCleanupState = 1
+	// A teardown owns the row and its last attempt failed; it is retried.
+	SandboxCleanupState_SANDBOX_CLEANUP_STATE_FAILED SandboxCleanupState = 2
+)
+
+// Enum value maps for SandboxCleanupState.
+var (
+	SandboxCleanupState_name = map[int32]string{
+		0: "SANDBOX_CLEANUP_STATE_UNSPECIFIED",
+		1: "SANDBOX_CLEANUP_STATE_REQUIRED",
+		2: "SANDBOX_CLEANUP_STATE_FAILED",
+	}
+	SandboxCleanupState_value = map[string]int32{
+		"SANDBOX_CLEANUP_STATE_UNSPECIFIED": 0,
+		"SANDBOX_CLEANUP_STATE_REQUIRED":    1,
+		"SANDBOX_CLEANUP_STATE_FAILED":      2,
+	}
+)
+
+func (x SandboxCleanupState) Enum() *SandboxCleanupState {
+	p := new(SandboxCleanupState)
+	*p = x
+	return p
+}
+
+func (x SandboxCleanupState) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (SandboxCleanupState) Descriptor() protoreflect.EnumDescriptor {
+	return file_sandbox_manager_v1_manager_proto_enumTypes[12].Descriptor()
+}
+
+func (SandboxCleanupState) Type() protoreflect.EnumType {
+	return &file_sandbox_manager_v1_manager_proto_enumTypes[12]
+}
+
+func (x SandboxCleanupState) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use SandboxCleanupState.Descriptor instead.
+func (SandboxCleanupState) EnumDescriptor() ([]byte, []int) {
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{12}
 }
 
 type SandboxHealthStatus int32
@@ -644,11 +822,11 @@ func (x SandboxHealthStatus) String() string {
 }
 
 func (SandboxHealthStatus) Descriptor() protoreflect.EnumDescriptor {
-	return file_sandbox_manager_v1_manager_proto_enumTypes[10].Descriptor()
+	return file_sandbox_manager_v1_manager_proto_enumTypes[13].Descriptor()
 }
 
 func (SandboxHealthStatus) Type() protoreflect.EnumType {
-	return &file_sandbox_manager_v1_manager_proto_enumTypes[10]
+	return &file_sandbox_manager_v1_manager_proto_enumTypes[13]
 }
 
 func (x SandboxHealthStatus) Number() protoreflect.EnumNumber {
@@ -657,7 +835,7 @@ func (x SandboxHealthStatus) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use SandboxHealthStatus.Descriptor instead.
 func (SandboxHealthStatus) EnumDescriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{10}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{13}
 }
 
 type SandboxHealthComponent int32
@@ -699,11 +877,11 @@ func (x SandboxHealthComponent) String() string {
 }
 
 func (SandboxHealthComponent) Descriptor() protoreflect.EnumDescriptor {
-	return file_sandbox_manager_v1_manager_proto_enumTypes[11].Descriptor()
+	return file_sandbox_manager_v1_manager_proto_enumTypes[14].Descriptor()
 }
 
 func (SandboxHealthComponent) Type() protoreflect.EnumType {
-	return &file_sandbox_manager_v1_manager_proto_enumTypes[11]
+	return &file_sandbox_manager_v1_manager_proto_enumTypes[14]
 }
 
 func (x SandboxHealthComponent) Number() protoreflect.EnumNumber {
@@ -712,7 +890,7 @@ func (x SandboxHealthComponent) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use SandboxHealthComponent.Descriptor instead.
 func (SandboxHealthComponent) EnumDescriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{11}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{14}
 }
 
 type SandboxHealthProbeOutcome int32
@@ -757,11 +935,11 @@ func (x SandboxHealthProbeOutcome) String() string {
 }
 
 func (SandboxHealthProbeOutcome) Descriptor() protoreflect.EnumDescriptor {
-	return file_sandbox_manager_v1_manager_proto_enumTypes[12].Descriptor()
+	return file_sandbox_manager_v1_manager_proto_enumTypes[15].Descriptor()
 }
 
 func (SandboxHealthProbeOutcome) Type() protoreflect.EnumType {
-	return &file_sandbox_manager_v1_manager_proto_enumTypes[12]
+	return &file_sandbox_manager_v1_manager_proto_enumTypes[15]
 }
 
 func (x SandboxHealthProbeOutcome) Number() protoreflect.EnumNumber {
@@ -770,7 +948,7 @@ func (x SandboxHealthProbeOutcome) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use SandboxHealthProbeOutcome.Descriptor instead.
 func (SandboxHealthProbeOutcome) EnumDescriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{12}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{15}
 }
 
 type MissingDiskUsageReason int32
@@ -806,11 +984,11 @@ func (x MissingDiskUsageReason) String() string {
 }
 
 func (MissingDiskUsageReason) Descriptor() protoreflect.EnumDescriptor {
-	return file_sandbox_manager_v1_manager_proto_enumTypes[13].Descriptor()
+	return file_sandbox_manager_v1_manager_proto_enumTypes[16].Descriptor()
 }
 
 func (MissingDiskUsageReason) Type() protoreflect.EnumType {
-	return &file_sandbox_manager_v1_manager_proto_enumTypes[13]
+	return &file_sandbox_manager_v1_manager_proto_enumTypes[16]
 }
 
 func (x MissingDiskUsageReason) Number() protoreflect.EnumNumber {
@@ -819,7 +997,7 @@ func (x MissingDiskUsageReason) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use MissingDiskUsageReason.Descriptor instead.
 func (MissingDiskUsageReason) EnumDescriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{13}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{16}
 }
 
 // Target lifecycle state for a Wake / WakeSandbox call. UNSPECIFIED is
@@ -871,11 +1049,11 @@ func (x WakeTargetState) String() string {
 }
 
 func (WakeTargetState) Descriptor() protoreflect.EnumDescriptor {
-	return file_sandbox_manager_v1_manager_proto_enumTypes[14].Descriptor()
+	return file_sandbox_manager_v1_manager_proto_enumTypes[17].Descriptor()
 }
 
 func (WakeTargetState) Type() protoreflect.EnumType {
-	return &file_sandbox_manager_v1_manager_proto_enumTypes[14]
+	return &file_sandbox_manager_v1_manager_proto_enumTypes[17]
 }
 
 func (x WakeTargetState) Number() protoreflect.EnumNumber {
@@ -884,7 +1062,7 @@ func (x WakeTargetState) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use WakeTargetState.Descriptor instead.
 func (WakeTargetState) EnumDescriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{14}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{17}
 }
 
 type SnapshotType int32
@@ -920,11 +1098,11 @@ func (x SnapshotType) String() string {
 }
 
 func (SnapshotType) Descriptor() protoreflect.EnumDescriptor {
-	return file_sandbox_manager_v1_manager_proto_enumTypes[15].Descriptor()
+	return file_sandbox_manager_v1_manager_proto_enumTypes[18].Descriptor()
 }
 
 func (SnapshotType) Type() protoreflect.EnumType {
-	return &file_sandbox_manager_v1_manager_proto_enumTypes[15]
+	return &file_sandbox_manager_v1_manager_proto_enumTypes[18]
 }
 
 func (x SnapshotType) Number() protoreflect.EnumNumber {
@@ -933,7 +1111,7 @@ func (x SnapshotType) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use SnapshotType.Descriptor instead.
 func (SnapshotType) EnumDescriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{15}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{18}
 }
 
 type SnapshotSourceLifecycle int32
@@ -969,11 +1147,11 @@ func (x SnapshotSourceLifecycle) String() string {
 }
 
 func (SnapshotSourceLifecycle) Descriptor() protoreflect.EnumDescriptor {
-	return file_sandbox_manager_v1_manager_proto_enumTypes[16].Descriptor()
+	return file_sandbox_manager_v1_manager_proto_enumTypes[19].Descriptor()
 }
 
 func (SnapshotSourceLifecycle) Type() protoreflect.EnumType {
-	return &file_sandbox_manager_v1_manager_proto_enumTypes[16]
+	return &file_sandbox_manager_v1_manager_proto_enumTypes[19]
 }
 
 func (x SnapshotSourceLifecycle) Number() protoreflect.EnumNumber {
@@ -982,7 +1160,7 @@ func (x SnapshotSourceLifecycle) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use SnapshotSourceLifecycle.Descriptor instead.
 func (SnapshotSourceLifecycle) EnumDescriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{16}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{19}
 }
 
 // Codec for the rootfs artifact a suspend snapshot writes to object
@@ -1035,11 +1213,11 @@ func (x SuspendSnapshotFormat) String() string {
 }
 
 func (SuspendSnapshotFormat) Descriptor() protoreflect.EnumDescriptor {
-	return file_sandbox_manager_v1_manager_proto_enumTypes[17].Descriptor()
+	return file_sandbox_manager_v1_manager_proto_enumTypes[20].Descriptor()
 }
 
 func (SuspendSnapshotFormat) Type() protoreflect.EnumType {
-	return &file_sandbox_manager_v1_manager_proto_enumTypes[17]
+	return &file_sandbox_manager_v1_manager_proto_enumTypes[20]
 }
 
 func (x SuspendSnapshotFormat) Number() protoreflect.EnumNumber {
@@ -1048,7 +1226,7 @@ func (x SuspendSnapshotFormat) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use SuspendSnapshotFormat.Descriptor instead.
 func (SuspendSnapshotFormat) EnumDescriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{17}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{20}
 }
 
 type ArtifactKind int32
@@ -1084,11 +1262,11 @@ func (x ArtifactKind) String() string {
 }
 
 func (ArtifactKind) Descriptor() protoreflect.EnumDescriptor {
-	return file_sandbox_manager_v1_manager_proto_enumTypes[18].Descriptor()
+	return file_sandbox_manager_v1_manager_proto_enumTypes[21].Descriptor()
 }
 
 func (ArtifactKind) Type() protoreflect.EnumType {
-	return &file_sandbox_manager_v1_manager_proto_enumTypes[18]
+	return &file_sandbox_manager_v1_manager_proto_enumTypes[21]
 }
 
 func (x ArtifactKind) Number() protoreflect.EnumNumber {
@@ -1097,7 +1275,7 @@ func (x ArtifactKind) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use ArtifactKind.Descriptor instead.
 func (ArtifactKind) EnumDescriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{18}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{21}
 }
 
 type ArtifactOrigin int32
@@ -1139,11 +1317,11 @@ func (x ArtifactOrigin) String() string {
 }
 
 func (ArtifactOrigin) Descriptor() protoreflect.EnumDescriptor {
-	return file_sandbox_manager_v1_manager_proto_enumTypes[19].Descriptor()
+	return file_sandbox_manager_v1_manager_proto_enumTypes[22].Descriptor()
 }
 
 func (ArtifactOrigin) Type() protoreflect.EnumType {
-	return &file_sandbox_manager_v1_manager_proto_enumTypes[19]
+	return &file_sandbox_manager_v1_manager_proto_enumTypes[22]
 }
 
 func (x ArtifactOrigin) Number() protoreflect.EnumNumber {
@@ -1152,7 +1330,7 @@ func (x ArtifactOrigin) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use ArtifactOrigin.Descriptor instead.
 func (ArtifactOrigin) EnumDescriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{19}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{22}
 }
 
 type RuntimeUpgradeOutcome int32
@@ -1194,11 +1372,11 @@ func (x RuntimeUpgradeOutcome) String() string {
 }
 
 func (RuntimeUpgradeOutcome) Descriptor() protoreflect.EnumDescriptor {
-	return file_sandbox_manager_v1_manager_proto_enumTypes[20].Descriptor()
+	return file_sandbox_manager_v1_manager_proto_enumTypes[23].Descriptor()
 }
 
 func (RuntimeUpgradeOutcome) Type() protoreflect.EnumType {
-	return &file_sandbox_manager_v1_manager_proto_enumTypes[20]
+	return &file_sandbox_manager_v1_manager_proto_enumTypes[23]
 }
 
 func (x RuntimeUpgradeOutcome) Number() protoreflect.EnumNumber {
@@ -1207,7 +1385,170 @@ func (x RuntimeUpgradeOutcome) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use RuntimeUpgradeOutcome.Descriptor instead.
 func (RuntimeUpgradeOutcome) EnumDescriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{20}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{23}
+}
+
+type RuntimeUpgradeStatus int32
+
+const (
+	RuntimeUpgradeStatus_RUNTIME_UPGRADE_STATUS_UNSPECIFIED RuntimeUpgradeStatus = 0
+	// The node holds no record of the operation: it never reached this node;
+	// every request for it was refused before fencing anything with nothing
+	// recorded (`RUNTIME_UPGRADE_STATUS_REFUSED` lists which refusals the node
+	// records); or its sandbox left this node and its records were pruned once
+	// idle past the node's retention window, until which the operation's outcome
+	// outlives the sandbox's row. An abandonment is kept apart from those records
+	// and may name an operation the node recorded nothing else for, so ABSENT may
+	// come with `abandoned` set. Finality holds across the sandbox row's deletion
+	// too: an attempt's final outcome has no foreign key
+	// and survives `delete_sandbox_child_rows`, so a `GetRuntimeUpgrade` naming this
+	// sandbox and that attempt gets it instead: a rollback or refusal as the status,
+	// whatever report stands since, and a refused activation with ABSENT, through
+	// `refused_attempt_id`, while no report stands or a later attempt's hasn't
+	// reached the target. A request naming another sandbox for that attempt is
+	// refused with INVALID_ARGUMENT. For a `GetRuntimeUpgrade` that names an
+	// attempt, ABSENT also stands in for another attempt's rollback or refusal: the
+	// named attempt has none recorded, but the operation may.
+	RuntimeUpgradeStatus_RUNTIME_UPGRADE_STATUS_ABSENT RuntimeUpgradeStatus = 1
+	// The upgrade fences the sandbox, or its verified boot hasn't retired the
+	// old checkpoint yet. `phase` says which.
+	RuntimeUpgradeStatus_RUNTIME_UPGRADE_STATUS_IN_PROGRESS RuntimeUpgradeStatus = 2
+	// The sandbox booted under the target and its old checkpoint is retired.
+	RuntimeUpgradeStatus_RUNTIME_UPGRADE_STATUS_UPGRADED RuntimeUpgradeStatus = 3
+	// The old disk/checkpoint pair is back; `failure` says why. Final for the
+	// attempt `attempt_id` names; see `UpgradeRuntime`.
+	RuntimeUpgradeStatus_RUNTIME_UPGRADE_STATUS_ROLLED_BACK RuntimeUpgradeStatus = 4
+	// The sandbox was already on the target; nothing was fenced or booted.
+	RuntimeUpgradeStatus_RUNTIME_UPGRADE_STATUS_ALREADY_ON_TARGET RuntimeUpgradeStatus = 5
+	// The request for the attempt `attempt_id` names was refused before it fenced
+	// anything for a reason no retry changes, answered with FAILED_PRECONDITION
+	// or INVALID_ARGUMENT; `failure` says why. This is the one list of which
+	// refusals are final. Recorded and final for the attempt: the edge isn't
+	// certified, the checkpoint isn't the decided one, consent is missing, the
+	// sandbox's local disk is missing or its runtime metadata doesn't parse. Left
+	// unrecorded, whatever the code, FAILED_PRECONDITION and INVALID_ARGUMENT
+	// included: a request refused before the node read it (malformed or
+	// unauthorized) or before it could take the sandbox's upgrade lock; one for a
+	// sandbox absent from the node, staging's included; one that names another
+	// sandbox, target or authorization than the operation's (INVALID_ARGUMENT),
+	// which isn't one of its attempts; a refusal from the stale-copy eviction or
+	// the staging that run before the upgrade, whatever it says; one for an
+	// operation the node recorded abandoned (see `AbandonRuntimeUpgrade`); one a
+	// retry may answer differently (the node busy or failing, the sandbox not yet
+	// at rest or changing under the request, a disk or catalog it can't read);
+	// and one whose refusal the node failed to write. Final for that attempt, as
+	// a rollback is. Recorded only with attempt finality on, and only on a node
+	// holding the sandbox; it replaces an earlier attempt's rollback or refusal
+	// as the reported outcome (each stays final for its own attempt), never an
+	// UPGRADED or ALREADY_ON_TARGET outcome. Once the operation reached either,
+	// an attempt's error is reported through `refused_attempt_id` instead, for a
+	// STARTED target, and not at all for a STOPPED one.
+	RuntimeUpgradeStatus_RUNTIME_UPGRADE_STATUS_REFUSED RuntimeUpgradeStatus = 6
+)
+
+// Enum value maps for RuntimeUpgradeStatus.
+var (
+	RuntimeUpgradeStatus_name = map[int32]string{
+		0: "RUNTIME_UPGRADE_STATUS_UNSPECIFIED",
+		1: "RUNTIME_UPGRADE_STATUS_ABSENT",
+		2: "RUNTIME_UPGRADE_STATUS_IN_PROGRESS",
+		3: "RUNTIME_UPGRADE_STATUS_UPGRADED",
+		4: "RUNTIME_UPGRADE_STATUS_ROLLED_BACK",
+		5: "RUNTIME_UPGRADE_STATUS_ALREADY_ON_TARGET",
+		6: "RUNTIME_UPGRADE_STATUS_REFUSED",
+	}
+	RuntimeUpgradeStatus_value = map[string]int32{
+		"RUNTIME_UPGRADE_STATUS_UNSPECIFIED":       0,
+		"RUNTIME_UPGRADE_STATUS_ABSENT":            1,
+		"RUNTIME_UPGRADE_STATUS_IN_PROGRESS":       2,
+		"RUNTIME_UPGRADE_STATUS_UPGRADED":          3,
+		"RUNTIME_UPGRADE_STATUS_ROLLED_BACK":       4,
+		"RUNTIME_UPGRADE_STATUS_ALREADY_ON_TARGET": 5,
+		"RUNTIME_UPGRADE_STATUS_REFUSED":           6,
+	}
+)
+
+func (x RuntimeUpgradeStatus) Enum() *RuntimeUpgradeStatus {
+	p := new(RuntimeUpgradeStatus)
+	*p = x
+	return p
+}
+
+func (x RuntimeUpgradeStatus) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (RuntimeUpgradeStatus) Descriptor() protoreflect.EnumDescriptor {
+	return file_sandbox_manager_v1_manager_proto_enumTypes[24].Descriptor()
+}
+
+func (RuntimeUpgradeStatus) Type() protoreflect.EnumType {
+	return &file_sandbox_manager_v1_manager_proto_enumTypes[24]
+}
+
+func (x RuntimeUpgradeStatus) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use RuntimeUpgradeStatus.Descriptor instead.
+func (RuntimeUpgradeStatus) EnumDescriptor() ([]byte, []int) {
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{24}
+}
+
+// The phase of an upgrade that's IN_PROGRESS.
+type RuntimeUpgradePhase int32
+
+const (
+	RuntimeUpgradePhase_RUNTIME_UPGRADE_PHASE_UNSPECIFIED RuntimeUpgradePhase = 0
+	RuntimeUpgradePhase_RUNTIME_UPGRADE_PHASE_FENCED      RuntimeUpgradePhase = 1
+	RuntimeUpgradePhase_RUNTIME_UPGRADE_PHASE_PRESERVED   RuntimeUpgradePhase = 2
+	RuntimeUpgradePhase_RUNTIME_UPGRADE_PHASE_BOOTING     RuntimeUpgradePhase = 3
+	RuntimeUpgradePhase_RUNTIME_UPGRADE_PHASE_VERIFIED    RuntimeUpgradePhase = 4
+)
+
+// Enum value maps for RuntimeUpgradePhase.
+var (
+	RuntimeUpgradePhase_name = map[int32]string{
+		0: "RUNTIME_UPGRADE_PHASE_UNSPECIFIED",
+		1: "RUNTIME_UPGRADE_PHASE_FENCED",
+		2: "RUNTIME_UPGRADE_PHASE_PRESERVED",
+		3: "RUNTIME_UPGRADE_PHASE_BOOTING",
+		4: "RUNTIME_UPGRADE_PHASE_VERIFIED",
+	}
+	RuntimeUpgradePhase_value = map[string]int32{
+		"RUNTIME_UPGRADE_PHASE_UNSPECIFIED": 0,
+		"RUNTIME_UPGRADE_PHASE_FENCED":      1,
+		"RUNTIME_UPGRADE_PHASE_PRESERVED":   2,
+		"RUNTIME_UPGRADE_PHASE_BOOTING":     3,
+		"RUNTIME_UPGRADE_PHASE_VERIFIED":    4,
+	}
+)
+
+func (x RuntimeUpgradePhase) Enum() *RuntimeUpgradePhase {
+	p := new(RuntimeUpgradePhase)
+	*p = x
+	return p
+}
+
+func (x RuntimeUpgradePhase) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (RuntimeUpgradePhase) Descriptor() protoreflect.EnumDescriptor {
+	return file_sandbox_manager_v1_manager_proto_enumTypes[25].Descriptor()
+}
+
+func (RuntimeUpgradePhase) Type() protoreflect.EnumType {
+	return &file_sandbox_manager_v1_manager_proto_enumTypes[25]
+}
+
+func (x RuntimeUpgradePhase) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use RuntimeUpgradePhase.Descriptor instead.
+func (RuntimeUpgradePhase) EnumDescriptor() ([]byte, []int) {
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{25}
 }
 
 type TeardownSuspendAction int32
@@ -1248,11 +1589,11 @@ func (x TeardownSuspendAction) String() string {
 }
 
 func (TeardownSuspendAction) Descriptor() protoreflect.EnumDescriptor {
-	return file_sandbox_manager_v1_manager_proto_enumTypes[21].Descriptor()
+	return file_sandbox_manager_v1_manager_proto_enumTypes[26].Descriptor()
 }
 
 func (TeardownSuspendAction) Type() protoreflect.EnumType {
-	return &file_sandbox_manager_v1_manager_proto_enumTypes[21]
+	return &file_sandbox_manager_v1_manager_proto_enumTypes[26]
 }
 
 func (x TeardownSuspendAction) Number() protoreflect.EnumNumber {
@@ -1261,7 +1602,7 @@ func (x TeardownSuspendAction) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use TeardownSuspendAction.Descriptor instead.
 func (TeardownSuspendAction) EnumDescriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{21}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{26}
 }
 
 type TeardownSuspendOutcome int32
@@ -1310,11 +1651,11 @@ func (x TeardownSuspendOutcome) String() string {
 }
 
 func (TeardownSuspendOutcome) Descriptor() protoreflect.EnumDescriptor {
-	return file_sandbox_manager_v1_manager_proto_enumTypes[22].Descriptor()
+	return file_sandbox_manager_v1_manager_proto_enumTypes[27].Descriptor()
 }
 
 func (TeardownSuspendOutcome) Type() protoreflect.EnumType {
-	return &file_sandbox_manager_v1_manager_proto_enumTypes[22]
+	return &file_sandbox_manager_v1_manager_proto_enumTypes[27]
 }
 
 func (x TeardownSuspendOutcome) Number() protoreflect.EnumNumber {
@@ -1323,7 +1664,251 @@ func (x TeardownSuspendOutcome) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use TeardownSuspendOutcome.Descriptor instead.
 func (TeardownSuspendOutcome) EnumDescriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{22}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{27}
+}
+
+type DrainWait int32
+
+const (
+	DrainWait_DRAIN_WAIT_UNSPECIFIED DrainWait = 0 // unknown to this build: still pending
+	DrainWait_DRAIN_WAIT_HOLD        DrainWait = 1 // kept running until the drain evacuates
+	DrainWait_DRAIN_WAIT_MOVING      DrainWait = 2 // the drain is making it durable (suspend, publication, upload,
+	// or waiting for a window slot or disk room for one)
+	DrainWait_DRAIN_WAIT_EXTERNAL DrainWait = 3 // waits on work the drain doesn't drive (an activation or a
+)
+
+// Enum value maps for DrainWait.
+var (
+	DrainWait_name = map[int32]string{
+		0: "DRAIN_WAIT_UNSPECIFIED",
+		1: "DRAIN_WAIT_HOLD",
+		2: "DRAIN_WAIT_MOVING",
+		3: "DRAIN_WAIT_EXTERNAL",
+	}
+	DrainWait_value = map[string]int32{
+		"DRAIN_WAIT_UNSPECIFIED": 0,
+		"DRAIN_WAIT_HOLD":        1,
+		"DRAIN_WAIT_MOVING":      2,
+		"DRAIN_WAIT_EXTERNAL":    3,
+	}
+)
+
+func (x DrainWait) Enum() *DrainWait {
+	p := new(DrainWait)
+	*p = x
+	return p
+}
+
+func (x DrainWait) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (DrainWait) Descriptor() protoreflect.EnumDescriptor {
+	return file_sandbox_manager_v1_manager_proto_enumTypes[28].Descriptor()
+}
+
+func (DrainWait) Type() protoreflect.EnumType {
+	return &file_sandbox_manager_v1_manager_proto_enumTypes[28]
+}
+
+func (x DrainWait) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use DrainWait.Descriptor instead.
+func (DrainWait) EnumDescriptor() ([]byte, []int) {
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{28}
+}
+
+type DrainOrphanResourceState int32
+
+const (
+	DrainOrphanResourceState_DRAIN_ORPHAN_RESOURCE_STATE_UNSPECIFIED DrainOrphanResourceState = 0 // not set: no coverage
+	// The container was walked; it may hold resources the receipt does not list.
+	DrainOrphanResourceState_DRAIN_ORPHAN_RESOURCE_STATE_ENUMERATED DrainOrphanResourceState = 1
+	// The container itself was proven absent, not inferred empty on an error.
+	DrainOrphanResourceState_DRAIN_ORPHAN_RESOURCE_STATE_ABSENT DrainOrphanResourceState = 2
+)
+
+// Enum value maps for DrainOrphanResourceState.
+var (
+	DrainOrphanResourceState_name = map[int32]string{
+		0: "DRAIN_ORPHAN_RESOURCE_STATE_UNSPECIFIED",
+		1: "DRAIN_ORPHAN_RESOURCE_STATE_ENUMERATED",
+		2: "DRAIN_ORPHAN_RESOURCE_STATE_ABSENT",
+	}
+	DrainOrphanResourceState_value = map[string]int32{
+		"DRAIN_ORPHAN_RESOURCE_STATE_UNSPECIFIED": 0,
+		"DRAIN_ORPHAN_RESOURCE_STATE_ENUMERATED":  1,
+		"DRAIN_ORPHAN_RESOURCE_STATE_ABSENT":      2,
+	}
+)
+
+func (x DrainOrphanResourceState) Enum() *DrainOrphanResourceState {
+	p := new(DrainOrphanResourceState)
+	*p = x
+	return p
+}
+
+func (x DrainOrphanResourceState) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (DrainOrphanResourceState) Descriptor() protoreflect.EnumDescriptor {
+	return file_sandbox_manager_v1_manager_proto_enumTypes[29].Descriptor()
+}
+
+func (DrainOrphanResourceState) Type() protoreflect.EnumType {
+	return &file_sandbox_manager_v1_manager_proto_enumTypes[29]
+}
+
+func (x DrainOrphanResourceState) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use DrainOrphanResourceState.Descriptor instead.
+func (DrainOrphanResourceState) EnumDescriptor() ([]byte, []int) {
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{29}
+}
+
+type DrainFindingCode int32
+
+const (
+	DrainFindingCode_DRAIN_FINDING_CODE_UNSPECIFIED      DrainFindingCode = 0
+	DrainFindingCode_DRAIN_FINDING_CODE_ROWLESS_ARTIFACT DrainFindingCode = 1
+	DrainFindingCode_DRAIN_FINDING_CODE_ORPHAN_PROCESS   DrainFindingCode = 2
+	DrainFindingCode_DRAIN_FINDING_CODE_ORPHAN_CACHE_DIR DrainFindingCode = 3
+	DrainFindingCode_DRAIN_FINDING_CODE_ORPHAN_RUN_DIR   DrainFindingCode = 4
+)
+
+// Enum value maps for DrainFindingCode.
+var (
+	DrainFindingCode_name = map[int32]string{
+		0: "DRAIN_FINDING_CODE_UNSPECIFIED",
+		1: "DRAIN_FINDING_CODE_ROWLESS_ARTIFACT",
+		2: "DRAIN_FINDING_CODE_ORPHAN_PROCESS",
+		3: "DRAIN_FINDING_CODE_ORPHAN_CACHE_DIR",
+		4: "DRAIN_FINDING_CODE_ORPHAN_RUN_DIR",
+	}
+	DrainFindingCode_value = map[string]int32{
+		"DRAIN_FINDING_CODE_UNSPECIFIED":      0,
+		"DRAIN_FINDING_CODE_ROWLESS_ARTIFACT": 1,
+		"DRAIN_FINDING_CODE_ORPHAN_PROCESS":   2,
+		"DRAIN_FINDING_CODE_ORPHAN_CACHE_DIR": 3,
+		"DRAIN_FINDING_CODE_ORPHAN_RUN_DIR":   4,
+	}
+)
+
+func (x DrainFindingCode) Enum() *DrainFindingCode {
+	p := new(DrainFindingCode)
+	*p = x
+	return p
+}
+
+func (x DrainFindingCode) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (DrainFindingCode) Descriptor() protoreflect.EnumDescriptor {
+	return file_sandbox_manager_v1_manager_proto_enumTypes[30].Descriptor()
+}
+
+func (DrainFindingCode) Type() protoreflect.EnumType {
+	return &file_sandbox_manager_v1_manager_proto_enumTypes[30]
+}
+
+func (x DrainFindingCode) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use DrainFindingCode.Descriptor instead.
+func (DrainFindingCode) EnumDescriptor() ([]byte, []int) {
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{30}
+}
+
+type DrainPendingReason int32
+
+const (
+	DrainPendingReason_DRAIN_PENDING_REASON_UNSPECIFIED           DrainPendingReason = 0
+	DrainPendingReason_DRAIN_PENDING_REASON_DRAIN_WORK            DrainPendingReason = 1
+	DrainPendingReason_DRAIN_PENDING_REASON_WINDOW_SLOT           DrainPendingReason = 2
+	DrainPendingReason_DRAIN_PENDING_REASON_DISK_SPACE            DrainPendingReason = 3
+	DrainPendingReason_DRAIN_PENDING_REASON_SUSPEND_REFUSED       DrainPendingReason = 4
+	DrainPendingReason_DRAIN_PENDING_REASON_ACTIVATION_IN_FLIGHT  DrainPendingReason = 5
+	DrainPendingReason_DRAIN_PENDING_REASON_RECHECK_REQUIRED      DrainPendingReason = 6
+	DrainPendingReason_DRAIN_PENDING_REASON_ARTIFACT_IN_FLIGHT    DrainPendingReason = 7
+	DrainPendingReason_DRAIN_PENDING_REASON_WARM_POOL_EVICTION    DrainPendingReason = 8
+	DrainPendingReason_DRAIN_PENDING_REASON_LIFECYCLE_SETTLING    DrainPendingReason = 9
+	DrainPendingReason_DRAIN_PENDING_REASON_STOPPED               DrainPendingReason = 10
+	DrainPendingReason_DRAIN_PENDING_REASON_HOLD                  DrainPendingReason = 11
+	DrainPendingReason_DRAIN_PENDING_REASON_QUARANTINED           DrainPendingReason = 12
+	DrainPendingReason_DRAIN_PENDING_REASON_CLEANUP_FAILED        DrainPendingReason = 13
+	DrainPendingReason_DRAIN_PENDING_REASON_INVALID_SUSPENDED_PIN DrainPendingReason = 14
+)
+
+// Enum value maps for DrainPendingReason.
+var (
+	DrainPendingReason_name = map[int32]string{
+		0:  "DRAIN_PENDING_REASON_UNSPECIFIED",
+		1:  "DRAIN_PENDING_REASON_DRAIN_WORK",
+		2:  "DRAIN_PENDING_REASON_WINDOW_SLOT",
+		3:  "DRAIN_PENDING_REASON_DISK_SPACE",
+		4:  "DRAIN_PENDING_REASON_SUSPEND_REFUSED",
+		5:  "DRAIN_PENDING_REASON_ACTIVATION_IN_FLIGHT",
+		6:  "DRAIN_PENDING_REASON_RECHECK_REQUIRED",
+		7:  "DRAIN_PENDING_REASON_ARTIFACT_IN_FLIGHT",
+		8:  "DRAIN_PENDING_REASON_WARM_POOL_EVICTION",
+		9:  "DRAIN_PENDING_REASON_LIFECYCLE_SETTLING",
+		10: "DRAIN_PENDING_REASON_STOPPED",
+		11: "DRAIN_PENDING_REASON_HOLD",
+		12: "DRAIN_PENDING_REASON_QUARANTINED",
+		13: "DRAIN_PENDING_REASON_CLEANUP_FAILED",
+		14: "DRAIN_PENDING_REASON_INVALID_SUSPENDED_PIN",
+	}
+	DrainPendingReason_value = map[string]int32{
+		"DRAIN_PENDING_REASON_UNSPECIFIED":           0,
+		"DRAIN_PENDING_REASON_DRAIN_WORK":            1,
+		"DRAIN_PENDING_REASON_WINDOW_SLOT":           2,
+		"DRAIN_PENDING_REASON_DISK_SPACE":            3,
+		"DRAIN_PENDING_REASON_SUSPEND_REFUSED":       4,
+		"DRAIN_PENDING_REASON_ACTIVATION_IN_FLIGHT":  5,
+		"DRAIN_PENDING_REASON_RECHECK_REQUIRED":      6,
+		"DRAIN_PENDING_REASON_ARTIFACT_IN_FLIGHT":    7,
+		"DRAIN_PENDING_REASON_WARM_POOL_EVICTION":    8,
+		"DRAIN_PENDING_REASON_LIFECYCLE_SETTLING":    9,
+		"DRAIN_PENDING_REASON_STOPPED":               10,
+		"DRAIN_PENDING_REASON_HOLD":                  11,
+		"DRAIN_PENDING_REASON_QUARANTINED":           12,
+		"DRAIN_PENDING_REASON_CLEANUP_FAILED":        13,
+		"DRAIN_PENDING_REASON_INVALID_SUSPENDED_PIN": 14,
+	}
+)
+
+func (x DrainPendingReason) Enum() *DrainPendingReason {
+	p := new(DrainPendingReason)
+	*p = x
+	return p
+}
+
+func (x DrainPendingReason) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (DrainPendingReason) Descriptor() protoreflect.EnumDescriptor {
+	return file_sandbox_manager_v1_manager_proto_enumTypes[31].Descriptor()
+}
+
+func (DrainPendingReason) Type() protoreflect.EnumType {
+	return &file_sandbox_manager_v1_manager_proto_enumTypes[31]
+}
+
+func (x DrainPendingReason) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use DrainPendingReason.Descriptor instead.
+func (DrainPendingReason) EnumDescriptor() ([]byte, []int) {
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{31}
 }
 
 // Node-local facts about the current legacy quarantine-recovery episode.
@@ -1358,11 +1943,11 @@ func (x QuarantineRecoveryObservedOwner) String() string {
 }
 
 func (QuarantineRecoveryObservedOwner) Descriptor() protoreflect.EnumDescriptor {
-	return file_sandbox_manager_v1_manager_proto_enumTypes[23].Descriptor()
+	return file_sandbox_manager_v1_manager_proto_enumTypes[32].Descriptor()
 }
 
 func (QuarantineRecoveryObservedOwner) Type() protoreflect.EnumType {
-	return &file_sandbox_manager_v1_manager_proto_enumTypes[23]
+	return &file_sandbox_manager_v1_manager_proto_enumTypes[32]
 }
 
 func (x QuarantineRecoveryObservedOwner) Number() protoreflect.EnumNumber {
@@ -1371,7 +1956,297 @@ func (x QuarantineRecoveryObservedOwner) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use QuarantineRecoveryObservedOwner.Descriptor instead.
 func (QuarantineRecoveryObservedOwner) EnumDescriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{23}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{32}
+}
+
+type GuestUpdateStatusRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	SandboxId     string                 `protobuf:"bytes,1,opt,name=sandbox_id,json=sandboxId,proto3" json:"sandbox_id,omitempty"`
+	OperationId   *string                `protobuf:"bytes,2,opt,name=operation_id,json=operationId,proto3,oneof" json:"operation_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *GuestUpdateStatusRequest) Reset() {
+	*x = GuestUpdateStatusRequest{}
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[0]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GuestUpdateStatusRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GuestUpdateStatusRequest) ProtoMessage() {}
+
+func (x *GuestUpdateStatusRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[0]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GuestUpdateStatusRequest.ProtoReflect.Descriptor instead.
+func (*GuestUpdateStatusRequest) Descriptor() ([]byte, []int) {
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{0}
+}
+
+func (x *GuestUpdateStatusRequest) GetSandboxId() string {
+	if x != nil {
+		return x.SandboxId
+	}
+	return ""
+}
+
+func (x *GuestUpdateStatusRequest) GetOperationId() string {
+	if x != nil && x.OperationId != nil {
+		return *x.OperationId
+	}
+	return ""
+}
+
+type ApplyGuestUpdateRequest struct {
+	state               protoimpl.MessageState `protogen:"open.v1"`
+	SandboxId           string                 `protobuf:"bytes,1,opt,name=sandbox_id,json=sandboxId,proto3" json:"sandbox_id,omitempty"`
+	OperationId         string                 `protobuf:"bytes,2,opt,name=operation_id,json=operationId,proto3" json:"operation_id,omitempty"`
+	ExpectedExecutionId string                 `protobuf:"bytes,3,opt,name=expected_execution_id,json=expectedExecutionId,proto3" json:"expected_execution_id,omitempty"`
+	Promotion           *v1.Promotion          `protobuf:"bytes,4,opt,name=promotion,proto3" json:"promotion,omitempty"`
+	Force               bool                   `protobuf:"varint,5,opt,name=force,proto3" json:"force,omitempty"`
+	unknownFields       protoimpl.UnknownFields
+	sizeCache           protoimpl.SizeCache
+}
+
+func (x *ApplyGuestUpdateRequest) Reset() {
+	*x = ApplyGuestUpdateRequest{}
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[1]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ApplyGuestUpdateRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ApplyGuestUpdateRequest) ProtoMessage() {}
+
+func (x *ApplyGuestUpdateRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[1]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ApplyGuestUpdateRequest.ProtoReflect.Descriptor instead.
+func (*ApplyGuestUpdateRequest) Descriptor() ([]byte, []int) {
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{1}
+}
+
+func (x *ApplyGuestUpdateRequest) GetSandboxId() string {
+	if x != nil {
+		return x.SandboxId
+	}
+	return ""
+}
+
+func (x *ApplyGuestUpdateRequest) GetOperationId() string {
+	if x != nil {
+		return x.OperationId
+	}
+	return ""
+}
+
+func (x *ApplyGuestUpdateRequest) GetExpectedExecutionId() string {
+	if x != nil {
+		return x.ExpectedExecutionId
+	}
+	return ""
+}
+
+func (x *ApplyGuestUpdateRequest) GetPromotion() *v1.Promotion {
+	if x != nil {
+		return x.Promotion
+	}
+	return nil
+}
+
+func (x *ApplyGuestUpdateRequest) GetForce() bool {
+	if x != nil {
+		return x.Force
+	}
+	return false
+}
+
+type RestartGuestRequest struct {
+	state               protoimpl.MessageState `protogen:"open.v1"`
+	SandboxId           string                 `protobuf:"bytes,1,opt,name=sandbox_id,json=sandboxId,proto3" json:"sandbox_id,omitempty"`
+	OperationId         string                 `protobuf:"bytes,2,opt,name=operation_id,json=operationId,proto3" json:"operation_id,omitempty"`
+	ExpectedExecutionId string                 `protobuf:"bytes,3,opt,name=expected_execution_id,json=expectedExecutionId,proto3" json:"expected_execution_id,omitempty"`
+	Force               bool                   `protobuf:"varint,4,opt,name=force,proto3" json:"force,omitempty"`
+	unknownFields       protoimpl.UnknownFields
+	sizeCache           protoimpl.SizeCache
+}
+
+func (x *RestartGuestRequest) Reset() {
+	*x = RestartGuestRequest{}
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[2]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RestartGuestRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RestartGuestRequest) ProtoMessage() {}
+
+func (x *RestartGuestRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[2]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RestartGuestRequest.ProtoReflect.Descriptor instead.
+func (*RestartGuestRequest) Descriptor() ([]byte, []int) {
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{2}
+}
+
+func (x *RestartGuestRequest) GetSandboxId() string {
+	if x != nil {
+		return x.SandboxId
+	}
+	return ""
+}
+
+func (x *RestartGuestRequest) GetOperationId() string {
+	if x != nil {
+		return x.OperationId
+	}
+	return ""
+}
+
+func (x *RestartGuestRequest) GetExpectedExecutionId() string {
+	if x != nil {
+		return x.ExpectedExecutionId
+	}
+	return ""
+}
+
+func (x *RestartGuestRequest) GetForce() bool {
+	if x != nil {
+		return x.Force
+	}
+	return false
+}
+
+type GuestUpdateOperation struct {
+	state       protoimpl.MessageState    `protogen:"open.v1"`
+	SandboxId   string                    `protobuf:"bytes,1,opt,name=sandbox_id,json=sandboxId,proto3" json:"sandbox_id,omitempty"`
+	ExecutionId string                    `protobuf:"bytes,2,opt,name=execution_id,json=executionId,proto3" json:"execution_id,omitempty"`
+	OperationId *string                   `protobuf:"bytes,3,opt,name=operation_id,json=operationId,proto3,oneof" json:"operation_id,omitempty"`
+	Phase       GuestUpdateOperationPhase `protobuf:"varint,4,opt,name=phase,proto3,enum=space.sandbox.manager.v1.GuestUpdateOperationPhase" json:"phase,omitempty"`
+	Outcome     *string                   `protobuf:"bytes,5,opt,name=outcome,proto3,oneof" json:"outcome,omitempty"`
+	Guest       *v1.Status                `protobuf:"bytes,6,opt,name=guest,proto3,oneof" json:"guest,omitempty"`
+	// Ephemeral bare scheduler reason when no operation is active; not a durable
+	// outcome. Reason vocabulary is documented in docs/spaced-upgrades.md.
+	AutomaticDeferral *string `protobuf:"bytes,7,opt,name=automatic_deferral,json=automaticDeferral,proto3,oneof" json:"automatic_deferral,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
+}
+
+func (x *GuestUpdateOperation) Reset() {
+	*x = GuestUpdateOperation{}
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[3]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GuestUpdateOperation) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GuestUpdateOperation) ProtoMessage() {}
+
+func (x *GuestUpdateOperation) ProtoReflect() protoreflect.Message {
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[3]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GuestUpdateOperation.ProtoReflect.Descriptor instead.
+func (*GuestUpdateOperation) Descriptor() ([]byte, []int) {
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{3}
+}
+
+func (x *GuestUpdateOperation) GetSandboxId() string {
+	if x != nil {
+		return x.SandboxId
+	}
+	return ""
+}
+
+func (x *GuestUpdateOperation) GetExecutionId() string {
+	if x != nil {
+		return x.ExecutionId
+	}
+	return ""
+}
+
+func (x *GuestUpdateOperation) GetOperationId() string {
+	if x != nil && x.OperationId != nil {
+		return *x.OperationId
+	}
+	return ""
+}
+
+func (x *GuestUpdateOperation) GetPhase() GuestUpdateOperationPhase {
+	if x != nil {
+		return x.Phase
+	}
+	return GuestUpdateOperationPhase_GUEST_UPDATE_OPERATION_PHASE_UNSPECIFIED
+}
+
+func (x *GuestUpdateOperation) GetOutcome() string {
+	if x != nil && x.Outcome != nil {
+		return *x.Outcome
+	}
+	return ""
+}
+
+func (x *GuestUpdateOperation) GetGuest() *v1.Status {
+	if x != nil {
+		return x.Guest
+	}
+	return nil
+}
+
+func (x *GuestUpdateOperation) GetAutomaticDeferral() string {
+	if x != nil && x.AutomaticDeferral != nil {
+		return *x.AutomaticDeferral
+	}
+	return ""
 }
 
 type AutoLifecycleWakePolicy struct {
@@ -1383,7 +2258,7 @@ type AutoLifecycleWakePolicy struct {
 
 func (x *AutoLifecycleWakePolicy) Reset() {
 	*x = AutoLifecycleWakePolicy{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[0]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[4]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1395,7 +2270,7 @@ func (x *AutoLifecycleWakePolicy) String() string {
 func (*AutoLifecycleWakePolicy) ProtoMessage() {}
 
 func (x *AutoLifecycleWakePolicy) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[0]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[4]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1408,7 +2283,7 @@ func (x *AutoLifecycleWakePolicy) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AutoLifecycleWakePolicy.ProtoReflect.Descriptor instead.
 func (*AutoLifecycleWakePolicy) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{0}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{4}
 }
 
 func (x *AutoLifecycleWakePolicy) GetOn() []AutoLifecycleWakeSource {
@@ -1430,7 +2305,7 @@ type AutoLifecycleConditionSet struct {
 
 func (x *AutoLifecycleConditionSet) Reset() {
 	*x = AutoLifecycleConditionSet{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[1]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[5]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1442,7 +2317,7 @@ func (x *AutoLifecycleConditionSet) String() string {
 func (*AutoLifecycleConditionSet) ProtoMessage() {}
 
 func (x *AutoLifecycleConditionSet) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[1]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[5]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1455,7 +2330,7 @@ func (x *AutoLifecycleConditionSet) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AutoLifecycleConditionSet.ProtoReflect.Descriptor instead.
 func (*AutoLifecycleConditionSet) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{1}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{5}
 }
 
 func (x *AutoLifecycleConditionSet) GetId() AutoLifecycleConditionSetId {
@@ -1497,7 +2372,7 @@ type AutoLifecycleStage struct {
 
 func (x *AutoLifecycleStage) Reset() {
 	*x = AutoLifecycleStage{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[2]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[6]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1509,7 +2384,7 @@ func (x *AutoLifecycleStage) String() string {
 func (*AutoLifecycleStage) ProtoMessage() {}
 
 func (x *AutoLifecycleStage) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[2]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[6]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1522,7 +2397,7 @@ func (x *AutoLifecycleStage) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AutoLifecycleStage.ProtoReflect.Descriptor instead.
 func (*AutoLifecycleStage) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{2}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{6}
 }
 
 func (x *AutoLifecycleStage) GetConditionSet() AutoLifecycleConditionSetId {
@@ -1557,7 +2432,7 @@ type AutoLifecyclePolicy struct {
 
 func (x *AutoLifecyclePolicy) Reset() {
 	*x = AutoLifecyclePolicy{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[3]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[7]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1569,7 +2444,7 @@ func (x *AutoLifecyclePolicy) String() string {
 func (*AutoLifecyclePolicy) ProtoMessage() {}
 
 func (x *AutoLifecyclePolicy) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[3]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[7]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1582,7 +2457,7 @@ func (x *AutoLifecyclePolicy) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AutoLifecyclePolicy.ProtoReflect.Descriptor instead.
 func (*AutoLifecyclePolicy) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{3}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{7}
 }
 
 func (x *AutoLifecyclePolicy) GetWake() *AutoLifecycleWakePolicy {
@@ -1618,7 +2493,7 @@ type AutoLifecycleConditionStatus struct {
 
 func (x *AutoLifecycleConditionStatus) Reset() {
 	*x = AutoLifecycleConditionStatus{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[4]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[8]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1630,7 +2505,7 @@ func (x *AutoLifecycleConditionStatus) String() string {
 func (*AutoLifecycleConditionStatus) ProtoMessage() {}
 
 func (x *AutoLifecycleConditionStatus) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[4]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[8]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1643,7 +2518,7 @@ func (x *AutoLifecycleConditionStatus) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AutoLifecycleConditionStatus.ProtoReflect.Descriptor instead.
 func (*AutoLifecycleConditionStatus) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{4}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{8}
 }
 
 func (x *AutoLifecycleConditionStatus) GetConditionSet() AutoLifecycleConditionSetId {
@@ -1690,7 +2565,7 @@ type AutoLifecycleStatus struct {
 
 func (x *AutoLifecycleStatus) Reset() {
 	*x = AutoLifecycleStatus{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[5]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[9]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1702,7 +2577,7 @@ func (x *AutoLifecycleStatus) String() string {
 func (*AutoLifecycleStatus) ProtoMessage() {}
 
 func (x *AutoLifecycleStatus) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[5]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[9]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1715,7 +2590,7 @@ func (x *AutoLifecycleStatus) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AutoLifecycleStatus.ProtoReflect.Descriptor instead.
 func (*AutoLifecycleStatus) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{5}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{9}
 }
 
 func (x *AutoLifecycleStatus) GetConditions() []*AutoLifecycleConditionStatus {
@@ -1781,7 +2656,7 @@ type CreateRequest struct {
 	Environment      *EnvironmentCreateInput `protobuf:"bytes,30,opt,name=environment,proto3" json:"environment,omitempty"`
 	Template         string                  `protobuf:"bytes,1,opt,name=template,proto3" json:"template,omitempty"`
 	Owner            string                  `protobuf:"bytes,2,opt,name=owner,proto3" json:"owner,omitempty"`
-	Runtime          string                  `protobuf:"bytes,3,opt,name=runtime,proto3" json:"runtime,omitempty"`                                                                    // Required for legacy input: "fc". Absent with environment.
+	Runtime          string                  `protobuf:"bytes,3,opt,name=runtime,proto3" json:"runtime,omitempty"`                                                                    // Required for legacy input: "fc". Absent with environment or required_environment.
 	SnapshotsEnabled bool                    `protobuf:"varint,4,opt,name=snapshots_enabled,json=snapshotsEnabled,proto3" json:"snapshots_enabled,omitempty"`                         // Enable rolling btrfs snapshots when started
 	Autostart        bool                    `protobuf:"varint,5,opt,name=autostart,proto3" json:"autostart,omitempty"`                                                               // If true, start the sandbox after creation
 	PoolTemplate     *string                 `protobuf:"bytes,6,opt,name=pool_template,json=poolTemplate,proto3,oneof" json:"pool_template,omitempty"`                                // Internal: mark this sandbox as a pool member for the given template
@@ -1793,14 +2668,14 @@ type CreateRequest struct {
 	AutoLifecycle    *AutoLifecyclePolicy    `protobuf:"bytes,12,opt,name=auto_lifecycle,json=autoLifecycle,proto3,oneof" json:"auto_lifecycle,omitempty"`
 	// Optional per-sandbox rootfs size override. If unset, sandbox-manager clones
 	// the template rootfs exactly as template-manager materialized it.
-	RootfsSizeMb                    *uint32             `protobuf:"varint,13,opt,name=rootfs_size_mb,json=rootfsSizeMb,proto3,oneof" json:"rootfs_size_mb,omitempty"`
-	NetworkPolicy                   *v1.NetworkPolicyV1 `protobuf:"bytes,14,opt,name=network_policy,json=networkPolicy,proto3,oneof" json:"network_policy,omitempty"`
-	NetworkPolicyGeneration         uint64              `protobuf:"varint,15,opt,name=network_policy_generation,json=networkPolicyGeneration,proto3" json:"network_policy_generation,omitempty"`
-	NetworkPolicyAuthority          v1.PolicyAuthority  `protobuf:"varint,16,opt,name=network_policy_authority,json=networkPolicyAuthority,proto3,enum=space.net.policy.v1.PolicyAuthority" json:"network_policy_authority,omitempty"`
-	AutoLifecycleAuthority          v1.PolicyAuthority  `protobuf:"varint,17,opt,name=auto_lifecycle_authority,json=autoLifecycleAuthority,proto3,enum=space.net.policy.v1.PolicyAuthority" json:"auto_lifecycle_authority,omitempty"`
-	TemplateNetworkPolicy           *v1.NetworkPolicyV1 `protobuf:"bytes,18,opt,name=template_network_policy,json=templateNetworkPolicy,proto3,oneof" json:"template_network_policy,omitempty"`
-	TemplateNetworkPolicyGeneration uint64              `protobuf:"varint,19,opt,name=template_network_policy_generation,json=templateNetworkPolicyGeneration,proto3" json:"template_network_policy_generation,omitempty"`
-	TemplateNetworkPolicyAuthority  v1.PolicyAuthority  `protobuf:"varint,20,opt,name=template_network_policy_authority,json=templateNetworkPolicyAuthority,proto3,enum=space.net.policy.v1.PolicyAuthority" json:"template_network_policy_authority,omitempty"`
+	RootfsSizeMb                    *uint32              `protobuf:"varint,13,opt,name=rootfs_size_mb,json=rootfsSizeMb,proto3,oneof" json:"rootfs_size_mb,omitempty"`
+	NetworkPolicy                   *v11.NetworkPolicyV1 `protobuf:"bytes,14,opt,name=network_policy,json=networkPolicy,proto3,oneof" json:"network_policy,omitempty"`
+	NetworkPolicyGeneration         uint64               `protobuf:"varint,15,opt,name=network_policy_generation,json=networkPolicyGeneration,proto3" json:"network_policy_generation,omitempty"`
+	NetworkPolicyAuthority          v11.PolicyAuthority  `protobuf:"varint,16,opt,name=network_policy_authority,json=networkPolicyAuthority,proto3,enum=space.net.policy.v1.PolicyAuthority" json:"network_policy_authority,omitempty"`
+	AutoLifecycleAuthority          v11.PolicyAuthority  `protobuf:"varint,17,opt,name=auto_lifecycle_authority,json=autoLifecycleAuthority,proto3,enum=space.net.policy.v1.PolicyAuthority" json:"auto_lifecycle_authority,omitempty"`
+	TemplateNetworkPolicy           *v11.NetworkPolicyV1 `protobuf:"bytes,18,opt,name=template_network_policy,json=templateNetworkPolicy,proto3,oneof" json:"template_network_policy,omitempty"`
+	TemplateNetworkPolicyGeneration uint64               `protobuf:"varint,19,opt,name=template_network_policy_generation,json=templateNetworkPolicyGeneration,proto3" json:"template_network_policy_generation,omitempty"`
+	TemplateNetworkPolicyAuthority  v11.PolicyAuthority  `protobuf:"varint,20,opt,name=template_network_policy_authority,json=templateNetworkPolicyAuthority,proto3,enum=space.net.policy.v1.PolicyAuthority" json:"template_network_policy_authority,omitempty"`
 	// BYOK: run this sandbox on dm-crypt encrypted volumes. Immutable for the
 	// sandbox's lifetime — stamped by the control plane at create from the
 	// owner org's enrollment, honored fail-closed by every subsequent
@@ -1808,18 +2683,37 @@ type CreateRequest struct {
 	// pool_template: pool members are always plaintext (encrypted sandboxes
 	// bypass warm pools at the API).
 	VolumeEncryption bool                       `protobuf:"varint,22,opt,name=volume_encryption,json=volumeEncryption,proto3" json:"volume_encryption,omitempty"`
-	RouteIdentity    *v11.SpaceApiRouteIdentity `protobuf:"bytes,26,opt,name=route_identity,json=routeIdentity,proto3,oneof" json:"route_identity,omitempty"`
+	RouteIdentity    *v12.SpaceApiRouteIdentity `protobuf:"bytes,26,opt,name=route_identity,json=routeIdentity,proto3,oneof" json:"route_identity,omitempty"`
 	// Effective immutable disk-I/O assignment resolved by the control plane.
 	// Older callers omit these and receive the platform defaults.
 	DiskIoMaxOperationsPerSec   *uint64 `protobuf:"varint,28,opt,name=disk_io_max_operations_per_sec,json=diskIoMaxOperationsPerSec,proto3,oneof" json:"disk_io_max_operations_per_sec,omitempty"`
 	DiskIoMaxBandwidthMibPerSec *uint64 `protobuf:"varint,29,opt,name=disk_io_max_bandwidth_mib_per_sec,json=diskIoMaxBandwidthMibPerSec,proto3,oneof" json:"disk_io_max_bandwidth_mib_per_sec,omitempty"`
-	unknownFields               protoimpl.UnknownFields
-	sizeCache                   protoimpl.SizeCache
+	// The environment a bound Kubernetes pod requires: its
+	// space.pplx.net/environment annotation, sent while the pod's
+	// space.pplx.net/environment-required annotation says the environment
+	// placement gate is on. Requires content_hash and no runtime: the create
+	// takes the runtime from the build's binding. Template lookup asks for
+	// that environment's build of the digest only
+	// (GetTemplateRequest.environment_required), pulling it when the node holds
+	// the digest only under another environment. The create fails, NOT_FOUND
+	// when template-manager has no build bound to that environment's cache
+	// partition and FAILED_PRECONDITION when the build it answers with isn't
+	// in it (an older template-manager answers with its preferred build), so
+	// another environment's build is never booted in its place. Unlike
+	// `environment`, it doesn't select a consumer: the sandbox runs the
+	// resolved build's own binding, which the node admits first unless it's
+	// E0's, and always boots cold. Older readers
+	// drop the field and then refuse the create for want of a runtime, so it
+	// never boots their preferred build. The shim also checks the
+	// create-required-environment capability first, for a clearer error.
+	RequiredEnvironment *string `protobuf:"bytes,31,opt,name=required_environment,json=requiredEnvironment,proto3,oneof" json:"required_environment,omitempty"`
+	unknownFields       protoimpl.UnknownFields
+	sizeCache           protoimpl.SizeCache
 }
 
 func (x *CreateRequest) Reset() {
 	*x = CreateRequest{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[6]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[10]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1831,7 +2725,7 @@ func (x *CreateRequest) String() string {
 func (*CreateRequest) ProtoMessage() {}
 
 func (x *CreateRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[6]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[10]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1844,7 +2738,7 @@ func (x *CreateRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CreateRequest.ProtoReflect.Descriptor instead.
 func (*CreateRequest) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{6}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{10}
 }
 
 func (x *CreateRequest) GetEnvironment() *EnvironmentCreateInput {
@@ -1945,7 +2839,7 @@ func (x *CreateRequest) GetRootfsSizeMb() uint32 {
 	return 0
 }
 
-func (x *CreateRequest) GetNetworkPolicy() *v1.NetworkPolicyV1 {
+func (x *CreateRequest) GetNetworkPolicy() *v11.NetworkPolicyV1 {
 	if x != nil {
 		return x.NetworkPolicy
 	}
@@ -1959,21 +2853,21 @@ func (x *CreateRequest) GetNetworkPolicyGeneration() uint64 {
 	return 0
 }
 
-func (x *CreateRequest) GetNetworkPolicyAuthority() v1.PolicyAuthority {
+func (x *CreateRequest) GetNetworkPolicyAuthority() v11.PolicyAuthority {
 	if x != nil {
 		return x.NetworkPolicyAuthority
 	}
-	return v1.PolicyAuthority(0)
+	return v11.PolicyAuthority(0)
 }
 
-func (x *CreateRequest) GetAutoLifecycleAuthority() v1.PolicyAuthority {
+func (x *CreateRequest) GetAutoLifecycleAuthority() v11.PolicyAuthority {
 	if x != nil {
 		return x.AutoLifecycleAuthority
 	}
-	return v1.PolicyAuthority(0)
+	return v11.PolicyAuthority(0)
 }
 
-func (x *CreateRequest) GetTemplateNetworkPolicy() *v1.NetworkPolicyV1 {
+func (x *CreateRequest) GetTemplateNetworkPolicy() *v11.NetworkPolicyV1 {
 	if x != nil {
 		return x.TemplateNetworkPolicy
 	}
@@ -1987,11 +2881,11 @@ func (x *CreateRequest) GetTemplateNetworkPolicyGeneration() uint64 {
 	return 0
 }
 
-func (x *CreateRequest) GetTemplateNetworkPolicyAuthority() v1.PolicyAuthority {
+func (x *CreateRequest) GetTemplateNetworkPolicyAuthority() v11.PolicyAuthority {
 	if x != nil {
 		return x.TemplateNetworkPolicyAuthority
 	}
-	return v1.PolicyAuthority(0)
+	return v11.PolicyAuthority(0)
 }
 
 func (x *CreateRequest) GetVolumeEncryption() bool {
@@ -2001,7 +2895,7 @@ func (x *CreateRequest) GetVolumeEncryption() bool {
 	return false
 }
 
-func (x *CreateRequest) GetRouteIdentity() *v11.SpaceApiRouteIdentity {
+func (x *CreateRequest) GetRouteIdentity() *v12.SpaceApiRouteIdentity {
 	if x != nil {
 		return x.RouteIdentity
 	}
@@ -2022,6 +2916,13 @@ func (x *CreateRequest) GetDiskIoMaxBandwidthMibPerSec() uint64 {
 	return 0
 }
 
+func (x *CreateRequest) GetRequiredEnvironment() string {
+	if x != nil && x.RequiredEnvironment != nil {
+		return *x.RequiredEnvironment
+	}
+	return ""
+}
+
 type CreateResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Exact template binding admitted and retained in the sandbox metadata.
@@ -2035,14 +2936,14 @@ type CreateResponse struct {
 	BootModeUsed   BootMode `protobuf:"varint,7,opt,name=boot_mode_used,json=bootModeUsed,proto3,enum=space.sandbox.manager.v1.BootMode" json:"boot_mode_used,omitempty"` // Actual mode after fallthrough
 	ReusedExisting bool     `protobuf:"varint,8,opt,name=reused_existing,json=reusedExisting,proto3" json:"reused_existing,omitempty"`
 	// Present when create also activated or returned an already-active runtime.
-	RouteIdentity *v11.SpaceApiRouteIdentity `protobuf:"bytes,9,opt,name=route_identity,json=routeIdentity,proto3,oneof" json:"route_identity,omitempty"`
+	RouteIdentity *v12.SpaceApiRouteIdentity `protobuf:"bytes,9,opt,name=route_identity,json=routeIdentity,proto3,oneof" json:"route_identity,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *CreateResponse) Reset() {
 	*x = CreateResponse{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[7]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[11]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2054,7 +2955,7 @@ func (x *CreateResponse) String() string {
 func (*CreateResponse) ProtoMessage() {}
 
 func (x *CreateResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[7]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[11]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2067,7 +2968,7 @@ func (x *CreateResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CreateResponse.ProtoReflect.Descriptor instead.
 func (*CreateResponse) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{7}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{11}
 }
 
 func (x *CreateResponse) GetEnvironment() string {
@@ -2133,7 +3034,7 @@ func (x *CreateResponse) GetReusedExisting() bool {
 	return false
 }
 
-func (x *CreateResponse) GetRouteIdentity() *v11.SpaceApiRouteIdentity {
+func (x *CreateResponse) GetRouteIdentity() *v12.SpaceApiRouteIdentity {
 	if x != nil {
 		return x.RouteIdentity
 	}
@@ -2170,7 +3071,7 @@ type StartRequest struct {
 	// Node holding trusted local suspend bytes. A different node must use the
 	// exact S3 fallback instead of any local residual state.
 	SuspendRestoreSourceNode *string                    `protobuf:"bytes,11,opt,name=suspend_restore_source_node,json=suspendRestoreSourceNode,proto3,oneof" json:"suspend_restore_source_node,omitempty"`
-	RouteIdentity            *v11.SpaceApiRouteIdentity `protobuf:"bytes,16,opt,name=route_identity,json=routeIdentity,proto3,oneof" json:"route_identity,omitempty"`
+	RouteIdentity            *v12.SpaceApiRouteIdentity `protobuf:"bytes,16,opt,name=route_identity,json=routeIdentity,proto3,oneof" json:"route_identity,omitempty"`
 	// Internal-only authority for restoring a verified typed artifact under a
 	// fresh sandbox identity. DISK cold-boots; FULL is reserved until rich
 	// runtime restore semantics are implemented. The source identity is checked
@@ -2206,7 +3107,7 @@ type StartRequest struct {
 
 func (x *StartRequest) Reset() {
 	*x = StartRequest{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[8]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[12]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2218,7 +3119,7 @@ func (x *StartRequest) String() string {
 func (*StartRequest) ProtoMessage() {}
 
 func (x *StartRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[8]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[12]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2231,7 +3132,7 @@ func (x *StartRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StartRequest.ProtoReflect.Descriptor instead.
 func (*StartRequest) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{8}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{12}
 }
 
 func (x *StartRequest) GetSandboxId() string {
@@ -2311,7 +3212,7 @@ func (x *StartRequest) GetSuspendRestoreSourceNode() string {
 	return ""
 }
 
-func (x *StartRequest) GetRouteIdentity() *v11.SpaceApiRouteIdentity {
+func (x *StartRequest) GetRouteIdentity() *v12.SpaceApiRouteIdentity {
 	if x != nil {
 		return x.RouteIdentity
 	}
@@ -2357,14 +3258,14 @@ type StartResponse struct {
 	VsockUdsPath string                 `protobuf:"bytes,7,opt,name=vsock_uds_path,json=vsockUdsPath,proto3" json:"vsock_uds_path,omitempty"`
 	// Authoritative normalized identity installed for this activation. Absent
 	// when the activation installed no route identity.
-	RouteIdentity *v11.SpaceApiRouteIdentity `protobuf:"bytes,8,opt,name=route_identity,json=routeIdentity,proto3,oneof" json:"route_identity,omitempty"`
+	RouteIdentity *v12.SpaceApiRouteIdentity `protobuf:"bytes,8,opt,name=route_identity,json=routeIdentity,proto3,oneof" json:"route_identity,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *StartResponse) Reset() {
 	*x = StartResponse{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[9]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[13]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2376,7 +3277,7 @@ func (x *StartResponse) String() string {
 func (*StartResponse) ProtoMessage() {}
 
 func (x *StartResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[9]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[13]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2389,7 +3290,7 @@ func (x *StartResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StartResponse.ProtoReflect.Descriptor instead.
 func (*StartResponse) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{9}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{13}
 }
 
 func (x *StartResponse) GetSandboxId() string {
@@ -2441,7 +3342,7 @@ func (x *StartResponse) GetVsockUdsPath() string {
 	return ""
 }
 
-func (x *StartResponse) GetRouteIdentity() *v11.SpaceApiRouteIdentity {
+func (x *StartResponse) GetRouteIdentity() *v12.SpaceApiRouteIdentity {
 	if x != nil {
 		return x.RouteIdentity
 	}
@@ -2462,7 +3363,7 @@ type StopRequest struct {
 
 func (x *StopRequest) Reset() {
 	*x = StopRequest{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[10]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[14]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2474,7 +3375,7 @@ func (x *StopRequest) String() string {
 func (*StopRequest) ProtoMessage() {}
 
 func (x *StopRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[10]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[14]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2487,7 +3388,7 @@ func (x *StopRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StopRequest.ProtoReflect.Descriptor instead.
 func (*StopRequest) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{10}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{14}
 }
 
 func (x *StopRequest) GetSandboxId() string {
@@ -2527,7 +3428,7 @@ type StopResponse struct {
 
 func (x *StopResponse) Reset() {
 	*x = StopResponse{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[11]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[15]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2539,7 +3440,7 @@ func (x *StopResponse) String() string {
 func (*StopResponse) ProtoMessage() {}
 
 func (x *StopResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[11]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[15]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2552,7 +3453,7 @@ func (x *StopResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StopResponse.ProtoReflect.Descriptor instead.
 func (*StopResponse) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{11}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{15}
 }
 
 func (x *StopResponse) GetStoppedIds() []string {
@@ -2573,7 +3474,7 @@ type KillRequest struct {
 
 func (x *KillRequest) Reset() {
 	*x = KillRequest{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[12]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[16]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2585,7 +3486,7 @@ func (x *KillRequest) String() string {
 func (*KillRequest) ProtoMessage() {}
 
 func (x *KillRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[12]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[16]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2598,7 +3499,7 @@ func (x *KillRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use KillRequest.ProtoReflect.Descriptor instead.
 func (*KillRequest) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{12}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{16}
 }
 
 func (x *KillRequest) GetSandboxId() string {
@@ -2630,7 +3531,7 @@ type KillResponse struct {
 
 func (x *KillResponse) Reset() {
 	*x = KillResponse{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[13]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[17]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2642,7 +3543,7 @@ func (x *KillResponse) String() string {
 func (*KillResponse) ProtoMessage() {}
 
 func (x *KillResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[13]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[17]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2655,7 +3556,7 @@ func (x *KillResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use KillResponse.ProtoReflect.Descriptor instead.
 func (*KillResponse) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{13}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{17}
 }
 
 type DeleteRequest struct {
@@ -2665,13 +3566,20 @@ type DeleteRequest struct {
 	// Require this template at cleanup admission; never expands the target set.
 	TemplateFilter *string `protobuf:"bytes,2,opt,name=template_filter,json=templateFilter,proto3,oneof" json:"template_filter,omitempty"`
 	Blocking       bool    `protobuf:"varint,3,opt,name=blocking,proto3" json:"blocking,omitempty"` // If true, wait until the sandbox row is deleted
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	// Present only for an operator's discard delete, carrying the operator's
+	// reason. It deletes a sandbox whose retained filesystem may be its only
+	// copy (a row an interrupted suspend quarantined with no usable capture),
+	// which an ordinary delete refuses, and it is refused for every other row.
+	// Only root or the local operator role may send it; it can't be combined
+	// with template_filter.
+	DiscardRetainedFilesystemReason *string `protobuf:"bytes,4,opt,name=discard_retained_filesystem_reason,json=discardRetainedFilesystemReason,proto3,oneof" json:"discard_retained_filesystem_reason,omitempty"`
+	unknownFields                   protoimpl.UnknownFields
+	sizeCache                       protoimpl.SizeCache
 }
 
 func (x *DeleteRequest) Reset() {
 	*x = DeleteRequest{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[14]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[18]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2683,7 +3591,7 @@ func (x *DeleteRequest) String() string {
 func (*DeleteRequest) ProtoMessage() {}
 
 func (x *DeleteRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[14]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[18]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2696,7 +3604,7 @@ func (x *DeleteRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteRequest.ProtoReflect.Descriptor instead.
 func (*DeleteRequest) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{14}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{18}
 }
 
 func (x *DeleteRequest) GetSandboxId() string {
@@ -2720,6 +3628,13 @@ func (x *DeleteRequest) GetBlocking() bool {
 	return false
 }
 
+func (x *DeleteRequest) GetDiscardRetainedFilesystemReason() string {
+	if x != nil && x.DiscardRetainedFilesystemReason != nil {
+		return *x.DiscardRetainedFilesystemReason
+	}
+	return ""
+}
+
 type DeleteResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	DeletedIds    []string               `protobuf:"bytes,1,rep,name=deleted_ids,json=deletedIds,proto3" json:"deleted_ids,omitempty"`
@@ -2729,7 +3644,7 @@ type DeleteResponse struct {
 
 func (x *DeleteResponse) Reset() {
 	*x = DeleteResponse{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[15]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[19]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2741,7 +3656,7 @@ func (x *DeleteResponse) String() string {
 func (*DeleteResponse) ProtoMessage() {}
 
 func (x *DeleteResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[15]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[19]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2754,7 +3669,7 @@ func (x *DeleteResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteResponse.ProtoReflect.Descriptor instead.
 func (*DeleteResponse) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{15}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{19}
 }
 
 func (x *DeleteResponse) GetDeletedIds() []string {
@@ -2773,7 +3688,7 @@ type StateRequest struct {
 
 func (x *StateRequest) Reset() {
 	*x = StateRequest{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[16]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[20]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2785,7 +3700,7 @@ func (x *StateRequest) String() string {
 func (*StateRequest) ProtoMessage() {}
 
 func (x *StateRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[16]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[20]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2798,7 +3713,7 @@ func (x *StateRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StateRequest.ProtoReflect.Descriptor instead.
 func (*StateRequest) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{16}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{20}
 }
 
 func (x *StateRequest) GetSandboxIds() []string {
@@ -2818,7 +3733,7 @@ type StateResponse struct {
 
 func (x *StateResponse) Reset() {
 	*x = StateResponse{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[17]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[21]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2830,7 +3745,7 @@ func (x *StateResponse) String() string {
 func (*StateResponse) ProtoMessage() {}
 
 func (x *StateResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[17]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[21]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2843,7 +3758,7 @@ func (x *StateResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StateResponse.ProtoReflect.Descriptor instead.
 func (*StateResponse) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{17}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{21}
 }
 
 func (x *StateResponse) GetSandboxes() []*SandboxInfo {
@@ -2869,7 +3784,7 @@ type GetEnvRequest struct {
 
 func (x *GetEnvRequest) Reset() {
 	*x = GetEnvRequest{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[18]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[22]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2881,7 +3796,7 @@ func (x *GetEnvRequest) String() string {
 func (*GetEnvRequest) ProtoMessage() {}
 
 func (x *GetEnvRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[18]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[22]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2894,7 +3809,7 @@ func (x *GetEnvRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetEnvRequest.ProtoReflect.Descriptor instead.
 func (*GetEnvRequest) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{18}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{22}
 }
 
 func (x *GetEnvRequest) GetSandboxId() string {
@@ -2913,7 +3828,7 @@ type GetEnvResponse struct {
 
 func (x *GetEnvResponse) Reset() {
 	*x = GetEnvResponse{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[19]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[23]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2925,7 +3840,7 @@ func (x *GetEnvResponse) String() string {
 func (*GetEnvResponse) ProtoMessage() {}
 
 func (x *GetEnvResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[19]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[23]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2938,7 +3853,7 @@ func (x *GetEnvResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetEnvResponse.ProtoReflect.Descriptor instead.
 func (*GetEnvResponse) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{19}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{23}
 }
 
 func (x *GetEnvResponse) GetEnv() map[string]string {
@@ -2970,7 +3885,7 @@ type ListRequest struct {
 
 func (x *ListRequest) Reset() {
 	*x = ListRequest{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[20]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[24]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2982,7 +3897,7 @@ func (x *ListRequest) String() string {
 func (*ListRequest) ProtoMessage() {}
 
 func (x *ListRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[20]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[24]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2995,7 +3910,7 @@ func (x *ListRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListRequest.ProtoReflect.Descriptor instead.
 func (*ListRequest) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{20}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{24}
 }
 
 func (x *ListRequest) GetPageSize() uint32 {
@@ -3027,7 +3942,7 @@ type ScanCleanupTargetsRequest struct {
 
 func (x *ScanCleanupTargetsRequest) Reset() {
 	*x = ScanCleanupTargetsRequest{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[21]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[25]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3039,7 +3954,7 @@ func (x *ScanCleanupTargetsRequest) String() string {
 func (*ScanCleanupTargetsRequest) ProtoMessage() {}
 
 func (x *ScanCleanupTargetsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[21]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[25]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3052,7 +3967,7 @@ func (x *ScanCleanupTargetsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ScanCleanupTargetsRequest.ProtoReflect.Descriptor instead.
 func (*ScanCleanupTargetsRequest) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{21}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{25}
 }
 
 type CleanupTargetObservation struct {
@@ -3068,7 +3983,7 @@ type CleanupTargetObservation struct {
 
 func (x *CleanupTargetObservation) Reset() {
 	*x = CleanupTargetObservation{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[22]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[26]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3080,7 +3995,7 @@ func (x *CleanupTargetObservation) String() string {
 func (*CleanupTargetObservation) ProtoMessage() {}
 
 func (x *CleanupTargetObservation) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[22]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[26]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3093,7 +4008,7 @@ func (x *CleanupTargetObservation) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CleanupTargetObservation.ProtoReflect.Descriptor instead.
 func (*CleanupTargetObservation) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{22}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{26}
 }
 
 func (x *CleanupTargetObservation) GetSandboxId() string {
@@ -3126,7 +4041,7 @@ type CleanupTargetBatch struct {
 
 func (x *CleanupTargetBatch) Reset() {
 	*x = CleanupTargetBatch{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[23]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[27]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3138,7 +4053,7 @@ func (x *CleanupTargetBatch) String() string {
 func (*CleanupTargetBatch) ProtoMessage() {}
 
 func (x *CleanupTargetBatch) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[23]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[27]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3151,7 +4066,7 @@ func (x *CleanupTargetBatch) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CleanupTargetBatch.ProtoReflect.Descriptor instead.
 func (*CleanupTargetBatch) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{23}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{27}
 }
 
 func (x *CleanupTargetBatch) GetTargets() []*CleanupTargetObservation {
@@ -3162,43 +4077,43 @@ func (x *CleanupTargetBatch) GetTargets() []*CleanupTargetObservation {
 }
 
 type SandboxInfo struct {
-	state                          protoimpl.MessageState `protogen:"open.v1"`
-	SandboxId                      string                 `protobuf:"bytes,1,opt,name=sandbox_id,json=sandboxId,proto3" json:"sandbox_id,omitempty"`
-	Template                       *string                `protobuf:"bytes,2,opt,name=template,proto3,oneof" json:"template,omitempty"`
-	Pid                            *uint32                `protobuf:"varint,4,opt,name=pid,proto3,oneof" json:"pid,omitempty"` // VM/sandbox PID when running
-	Namespace                      *string                `protobuf:"bytes,5,opt,name=namespace,proto3,oneof" json:"namespace,omitempty"`
-	Uptime                         *string                `protobuf:"bytes,7,opt,name=uptime,proto3,oneof" json:"uptime,omitempty"`
-	Owner                          *string                `protobuf:"bytes,8,opt,name=owner,proto3,oneof" json:"owner,omitempty"`
-	ImageHash                      *string                `protobuf:"bytes,9,opt,name=image_hash,json=imageHash,proto3,oneof" json:"image_hash,omitempty"`                  // template hash at creation time
-	SpacedHostAlive                bool                   `protobuf:"varint,10,opt,name=spaced_host_alive,json=spacedHostAlive,proto3" json:"spaced_host_alive,omitempty"`  // is spaced-host-svc process alive?
-	Uid                            *uint32                `protobuf:"varint,14,opt,name=uid,proto3,oneof" json:"uid,omitempty"`                                             // allocated sandbox UID when running
-	Slot                           *uint32                `protobuf:"varint,15,opt,name=slot,proto3,oneof" json:"slot,omitempty"`                                           // network slot when running
-	GuestCid                       *uint32                `protobuf:"varint,16,opt,name=guest_cid,json=guestCid,proto3,oneof" json:"guest_cid,omitempty"`                   // vsock CID when running
-	CreatedAt                      *string                `protobuf:"bytes,17,opt,name=created_at,json=createdAt,proto3,oneof" json:"created_at,omitempty"`                 // creation timestamp
-	Runtime                        *string                `protobuf:"bytes,18,opt,name=runtime,proto3,oneof" json:"runtime,omitempty"`                                      // Recorded runtime; Create supports only "fc", while imports may preserve other runtime kinds.
-	NetgtwAlive                    bool                   `protobuf:"varint,19,opt,name=netgtw_alive,json=netgtwAlive,proto3" json:"netgtw_alive,omitempty"`                // is net-gateway-svc process alive?
-	SnapshotsEnabled               bool                   `protobuf:"varint,20,opt,name=snapshots_enabled,json=snapshotsEnabled,proto3" json:"snapshots_enabled,omitempty"` // are rolling btrfs snapshots enabled?
-	PoolTemplate                   *string                `protobuf:"bytes,22,opt,name=pool_template,json=poolTemplate,proto3,oneof" json:"pool_template,omitempty"`        // set if this sandbox is a pool member
-	AutoLifecycle                  *AutoLifecyclePolicy   `protobuf:"bytes,23,opt,name=auto_lifecycle,json=autoLifecycle,proto3,oneof" json:"auto_lifecycle,omitempty"`
-	AutoLifecycleStatus            *AutoLifecycleStatus   `protobuf:"bytes,24,opt,name=auto_lifecycle_status,json=autoLifecycleStatus,proto3,oneof" json:"auto_lifecycle_status,omitempty"`
-	FailureReason                  *string                `protobuf:"bytes,25,opt,name=failure_reason,json=failureReason,proto3,oneof" json:"failure_reason,omitempty"`
-	RuntimeAlive                   bool                   `protobuf:"varint,26,opt,name=runtime_alive,json=runtimeAlive,proto3" json:"runtime_alive,omitempty"`                                                           // Is the sandbox runtime process alive?
-	VsockRawPingOk                 bool                   `protobuf:"varint,27,opt,name=vsock_raw_ping_ok,json=vsockRawPingOk,proto3" json:"vsock_raw_ping_ok,omitempty"`                                                 // can sbx-manager ping spaced-guest directly over v.sock?
-	LastGuestReadyAt               *timestamppb.Timestamp `protobuf:"bytes,28,opt,name=last_guest_ready_at,json=lastGuestReadyAt,proto3,oneof" json:"last_guest_ready_at,omitempty"`                                      // last time host observed guest ready
-	LastGuestHeartbeatAt           *timestamppb.Timestamp `protobuf:"bytes,29,opt,name=last_guest_heartbeat_at,json=lastGuestHeartbeatAt,proto3,oneof" json:"last_guest_heartbeat_at,omitempty"`                          // last guest-originated heartbeat
-	NetworkTxBytes                 *uint64                `protobuf:"varint,30,opt,name=network_tx_bytes,json=networkTxBytes,proto3,oneof" json:"network_tx_bytes,omitempty"`                                             // guest -> network, persisted lifetime counter
-	NetworkRxBytes                 *uint64                `protobuf:"varint,31,opt,name=network_rx_bytes,json=networkRxBytes,proto3,oneof" json:"network_rx_bytes,omitempty"`                                             // network -> guest, persisted lifetime counter
-	NetworkPolicyGeneration        uint64                 `protobuf:"varint,32,opt,name=network_policy_generation,json=networkPolicyGeneration,proto3" json:"network_policy_generation,omitempty"`                        // desired sandbox override/inheritance generation
-	AppliedNetworkPolicyGeneration uint64                 `protobuf:"varint,33,opt,name=applied_network_policy_generation,json=appliedNetworkPolicyGeneration,proto3" json:"applied_network_policy_generation,omitempty"` // effective generation last pushed to net-gateway
-	AppliedNetworkPolicySource     v1.NetworkPolicySource `protobuf:"varint,34,opt,name=applied_network_policy_source,json=appliedNetworkPolicySource,proto3,enum=space.net.policy.v1.NetworkPolicySource" json:"applied_network_policy_source,omitempty"`
-	NetworkPolicyAuthority         v1.PolicyAuthority     `protobuf:"varint,35,opt,name=network_policy_authority,json=networkPolicyAuthority,proto3,enum=space.net.policy.v1.PolicyAuthority" json:"network_policy_authority,omitempty"`
-	AutoLifecycleAuthority         v1.PolicyAuthority     `protobuf:"varint,36,opt,name=auto_lifecycle_authority,json=autoLifecycleAuthority,proto3,enum=space.net.policy.v1.PolicyAuthority" json:"auto_lifecycle_authority,omitempty"`
-	CurrentLocalArtifactId         *string                `protobuf:"bytes,37,opt,name=current_local_artifact_id,json=currentLocalArtifactId,proto3,oneof" json:"current_local_artifact_id,omitempty"`
-	CurrentLocalArtifactKind       *ArtifactKind          `protobuf:"varint,38,opt,name=current_local_artifact_kind,json=currentLocalArtifactKind,proto3,enum=space.sandbox.manager.v1.ArtifactKind,oneof" json:"current_local_artifact_kind,omitempty"`
+	state                          protoimpl.MessageState  `protogen:"open.v1"`
+	SandboxId                      string                  `protobuf:"bytes,1,opt,name=sandbox_id,json=sandboxId,proto3" json:"sandbox_id,omitempty"`
+	Template                       *string                 `protobuf:"bytes,2,opt,name=template,proto3,oneof" json:"template,omitempty"`
+	Pid                            *uint32                 `protobuf:"varint,4,opt,name=pid,proto3,oneof" json:"pid,omitempty"` // VM/sandbox PID when running
+	Namespace                      *string                 `protobuf:"bytes,5,opt,name=namespace,proto3,oneof" json:"namespace,omitempty"`
+	Uptime                         *string                 `protobuf:"bytes,7,opt,name=uptime,proto3,oneof" json:"uptime,omitempty"`
+	Owner                          *string                 `protobuf:"bytes,8,opt,name=owner,proto3,oneof" json:"owner,omitempty"`
+	ImageHash                      *string                 `protobuf:"bytes,9,opt,name=image_hash,json=imageHash,proto3,oneof" json:"image_hash,omitempty"`                  // template hash at creation time
+	SpacedHostAlive                bool                    `protobuf:"varint,10,opt,name=spaced_host_alive,json=spacedHostAlive,proto3" json:"spaced_host_alive,omitempty"`  // is spaced-host-svc process alive?
+	Uid                            *uint32                 `protobuf:"varint,14,opt,name=uid,proto3,oneof" json:"uid,omitempty"`                                             // allocated sandbox UID when running
+	Slot                           *uint32                 `protobuf:"varint,15,opt,name=slot,proto3,oneof" json:"slot,omitempty"`                                           // network slot when running
+	GuestCid                       *uint32                 `protobuf:"varint,16,opt,name=guest_cid,json=guestCid,proto3,oneof" json:"guest_cid,omitempty"`                   // vsock CID when running
+	CreatedAt                      *string                 `protobuf:"bytes,17,opt,name=created_at,json=createdAt,proto3,oneof" json:"created_at,omitempty"`                 // creation timestamp
+	Runtime                        *string                 `protobuf:"bytes,18,opt,name=runtime,proto3,oneof" json:"runtime,omitempty"`                                      // Recorded runtime; Create supports only "fc", while a sandbox imported by an earlier release may record another runtime kind.
+	NetgtwAlive                    bool                    `protobuf:"varint,19,opt,name=netgtw_alive,json=netgtwAlive,proto3" json:"netgtw_alive,omitempty"`                // is net-gateway-svc process alive?
+	SnapshotsEnabled               bool                    `protobuf:"varint,20,opt,name=snapshots_enabled,json=snapshotsEnabled,proto3" json:"snapshots_enabled,omitempty"` // are rolling btrfs snapshots enabled?
+	PoolTemplate                   *string                 `protobuf:"bytes,22,opt,name=pool_template,json=poolTemplate,proto3,oneof" json:"pool_template,omitempty"`        // set if this sandbox is a pool member
+	AutoLifecycle                  *AutoLifecyclePolicy    `protobuf:"bytes,23,opt,name=auto_lifecycle,json=autoLifecycle,proto3,oneof" json:"auto_lifecycle,omitempty"`
+	AutoLifecycleStatus            *AutoLifecycleStatus    `protobuf:"bytes,24,opt,name=auto_lifecycle_status,json=autoLifecycleStatus,proto3,oneof" json:"auto_lifecycle_status,omitempty"`
+	FailureReason                  *string                 `protobuf:"bytes,25,opt,name=failure_reason,json=failureReason,proto3,oneof" json:"failure_reason,omitempty"`
+	RuntimeAlive                   bool                    `protobuf:"varint,26,opt,name=runtime_alive,json=runtimeAlive,proto3" json:"runtime_alive,omitempty"`                                                           // Is the sandbox runtime process alive?
+	VsockRawPingOk                 bool                    `protobuf:"varint,27,opt,name=vsock_raw_ping_ok,json=vsockRawPingOk,proto3" json:"vsock_raw_ping_ok,omitempty"`                                                 // can sbx-manager ping spaced-guest directly over v.sock?
+	LastGuestReadyAt               *timestamppb.Timestamp  `protobuf:"bytes,28,opt,name=last_guest_ready_at,json=lastGuestReadyAt,proto3,oneof" json:"last_guest_ready_at,omitempty"`                                      // last time host observed guest ready
+	LastGuestHeartbeatAt           *timestamppb.Timestamp  `protobuf:"bytes,29,opt,name=last_guest_heartbeat_at,json=lastGuestHeartbeatAt,proto3,oneof" json:"last_guest_heartbeat_at,omitempty"`                          // last guest-originated heartbeat
+	NetworkTxBytes                 *uint64                 `protobuf:"varint,30,opt,name=network_tx_bytes,json=networkTxBytes,proto3,oneof" json:"network_tx_bytes,omitempty"`                                             // guest -> network, persisted lifetime counter
+	NetworkRxBytes                 *uint64                 `protobuf:"varint,31,opt,name=network_rx_bytes,json=networkRxBytes,proto3,oneof" json:"network_rx_bytes,omitempty"`                                             // network -> guest, persisted lifetime counter
+	NetworkPolicyGeneration        uint64                  `protobuf:"varint,32,opt,name=network_policy_generation,json=networkPolicyGeneration,proto3" json:"network_policy_generation,omitempty"`                        // desired sandbox override/inheritance generation
+	AppliedNetworkPolicyGeneration uint64                  `protobuf:"varint,33,opt,name=applied_network_policy_generation,json=appliedNetworkPolicyGeneration,proto3" json:"applied_network_policy_generation,omitempty"` // effective generation last pushed to net-gateway
+	AppliedNetworkPolicySource     v11.NetworkPolicySource `protobuf:"varint,34,opt,name=applied_network_policy_source,json=appliedNetworkPolicySource,proto3,enum=space.net.policy.v1.NetworkPolicySource" json:"applied_network_policy_source,omitempty"`
+	NetworkPolicyAuthority         v11.PolicyAuthority     `protobuf:"varint,35,opt,name=network_policy_authority,json=networkPolicyAuthority,proto3,enum=space.net.policy.v1.PolicyAuthority" json:"network_policy_authority,omitempty"`
+	AutoLifecycleAuthority         v11.PolicyAuthority     `protobuf:"varint,36,opt,name=auto_lifecycle_authority,json=autoLifecycleAuthority,proto3,enum=space.net.policy.v1.PolicyAuthority" json:"auto_lifecycle_authority,omitempty"`
+	CurrentLocalArtifactId         *string                 `protobuf:"bytes,37,opt,name=current_local_artifact_id,json=currentLocalArtifactId,proto3,oneof" json:"current_local_artifact_id,omitempty"`
+	CurrentLocalArtifactKind       *ArtifactKind           `protobuf:"varint,38,opt,name=current_local_artifact_kind,json=currentLocalArtifactKind,proto3,enum=space.sandbox.manager.v1.ArtifactKind,oneof" json:"current_local_artifact_kind,omitempty"`
 	// Current-instance artifact origin. Only STOP and SUSPEND are valid here;
 	// SNAPSHOT is used for named snapshots in PublishedArtifact/local artifact rows.
 	CurrentLocalArtifactOrigin *ArtifactOrigin        `protobuf:"varint,39,opt,name=current_local_artifact_origin,json=currentLocalArtifactOrigin,proto3,enum=space.sandbox.manager.v1.ArtifactOrigin,oneof" json:"current_local_artifact_origin,omitempty"`
-	Execution                  *v12.ExecutionMetadata `protobuf:"bytes,40,opt,name=execution,proto3,oneof" json:"execution,omitempty"`
+	Execution                  *v13.ExecutionMetadata `protobuf:"bytes,40,opt,name=execution,proto3,oneof" json:"execution,omitempty"`
 	SpacedVersion              *string                `protobuf:"bytes,41,opt,name=spaced_version,json=spacedVersion,proto3,oneof" json:"spaced_version,omitempty"`
 	// Build git sha reported by the running net-gateway sidecar. Absent when no
 	// stats probe has succeeded yet, or when the gateway answered without a sha
@@ -3225,13 +4140,19 @@ type SandboxInfo struct {
 	// Exact Kubernetes execution identity observed for this sandbox. These
 	// fields are carried with node state publication so the control plane can
 	// fence a terminal suspend projection to the pod that produced the bytes.
-	ExecutionGeneration *int64  `protobuf:"varint,49,opt,name=execution_generation,json=executionGeneration,proto3,oneof" json:"execution_generation,omitempty"`
-	PodUid              *string `protobuf:"bytes,50,opt,name=pod_uid,json=podUid,proto3,oneof" json:"pod_uid,omitempty"`
+	ExecutionGeneration *int64 `protobuf:"varint,49,opt,name=execution_generation,json=executionGeneration,proto3,oneof" json:"execution_generation,omitempty"`
+	// TODO: rename to an opaque `instance_id` that the sandbox manager compares
+	// and never interprets.
+	PodUid *string `protobuf:"bytes,50,opt,name=pod_uid,json=podUid,proto3,oneof" json:"pod_uid,omitempty"`
 	// Highest current or retained node-local route generations. These remain
 	// available after the active runtime identity is cleared.
-	RouteProvenanceGeneration          *uint64                  `protobuf:"varint,51,opt,name=route_provenance_generation,json=routeProvenanceGeneration,proto3,oneof" json:"route_provenance_generation,omitempty"`
-	RouteProvenanceExecutionGeneration *int64                   `protobuf:"varint,52,opt,name=route_provenance_execution_generation,json=routeProvenanceExecutionGeneration,proto3,oneof" json:"route_provenance_execution_generation,omitempty"`
-	RouteProvenanceSubstrateKind       v11.SandboxSubstrateKind `protobuf:"varint,53,opt,name=route_provenance_substrate_kind,json=routeProvenanceSubstrateKind,proto3,enum=space.net.gateway.v1.SandboxSubstrateKind" json:"route_provenance_substrate_kind,omitempty"`
+	RouteProvenanceGeneration          *uint64 `protobuf:"varint,51,opt,name=route_provenance_generation,json=routeProvenanceGeneration,proto3,oneof" json:"route_provenance_generation,omitempty"`
+	RouteProvenanceExecutionGeneration *int64  `protobuf:"varint,52,opt,name=route_provenance_execution_generation,json=routeProvenanceExecutionGeneration,proto3,oneof" json:"route_provenance_execution_generation,omitempty"`
+	// Substrate recorded for the sandbox's current or retained route, not how
+	// the sandbox is hosted: KUBERNETES if any of those records names
+	// Kubernetes, else DIRECT if any names Direct, else UNSPECIFIED (none
+	// recorded, or the node could not read them).
+	RouteProvenanceSubstrateKind v12.SandboxSubstrateKind `protobuf:"varint,53,opt,name=route_provenance_substrate_kind,json=routeProvenanceSubstrateKind,proto3,enum=space.net.gateway.v1.SandboxSubstrateKind" json:"route_provenance_substrate_kind,omitempty"`
 	// Time the node-local state last changed. Carried with the matching state so
 	// cluster publication can measure node-to-Postgres convergence.
 	StateChangedAt     *timestamppb.Timestamp         `protobuf:"bytes,54,opt,name=state_changed_at,json=stateChangedAt,proto3,oneof" json:"state_changed_at,omitempty"`
@@ -3256,13 +4177,21 @@ type SandboxInfo struct {
 	// artifact matches the disk. A time from any other machine isn't
 	// comparable. Absent means unknown, not old: older nodes never set it.
 	CurrentLocalArtifactCreatedAt *timestamppb.Timestamp `protobuf:"bytes,58,opt,name=current_local_artifact_created_at,json=currentLocalArtifactCreatedAt,proto3,oneof" json:"current_local_artifact_created_at,omitempty"`
-	unknownFields                 protoimpl.UnknownFields
-	sizeCache                     protoimpl.SizeCache
+	// The row's recorded node-local cleanup. Absent when none is recorded, or
+	// from an older node that never set it.
+	Cleanup *SandboxCleanup `protobuf:"bytes,59,opt,name=cleanup,proto3,oneof" json:"cleanup,omitempty"`
+	// The address the node manager read from the externally created network
+	// namespace of the execution this row's current `execution_generation` and
+	// `pod_uid` name. Absent without such a namespace, once the sandbox stops,
+	// and after a sandbox-manager restart; callers fall back to their own source.
+	ExternalAddress *string `protobuf:"bytes,60,opt,name=external_address,json=externalAddress,proto3,oneof" json:"external_address,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
 }
 
 func (x *SandboxInfo) Reset() {
 	*x = SandboxInfo{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[24]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[28]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3274,7 +4203,7 @@ func (x *SandboxInfo) String() string {
 func (*SandboxInfo) ProtoMessage() {}
 
 func (x *SandboxInfo) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[24]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[28]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3287,7 +4216,7 @@ func (x *SandboxInfo) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SandboxInfo.ProtoReflect.Descriptor instead.
 func (*SandboxInfo) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{24}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{28}
 }
 
 func (x *SandboxInfo) GetSandboxId() string {
@@ -3479,25 +4408,25 @@ func (x *SandboxInfo) GetAppliedNetworkPolicyGeneration() uint64 {
 	return 0
 }
 
-func (x *SandboxInfo) GetAppliedNetworkPolicySource() v1.NetworkPolicySource {
+func (x *SandboxInfo) GetAppliedNetworkPolicySource() v11.NetworkPolicySource {
 	if x != nil {
 		return x.AppliedNetworkPolicySource
 	}
-	return v1.NetworkPolicySource(0)
+	return v11.NetworkPolicySource(0)
 }
 
-func (x *SandboxInfo) GetNetworkPolicyAuthority() v1.PolicyAuthority {
+func (x *SandboxInfo) GetNetworkPolicyAuthority() v11.PolicyAuthority {
 	if x != nil {
 		return x.NetworkPolicyAuthority
 	}
-	return v1.PolicyAuthority(0)
+	return v11.PolicyAuthority(0)
 }
 
-func (x *SandboxInfo) GetAutoLifecycleAuthority() v1.PolicyAuthority {
+func (x *SandboxInfo) GetAutoLifecycleAuthority() v11.PolicyAuthority {
 	if x != nil {
 		return x.AutoLifecycleAuthority
 	}
-	return v1.PolicyAuthority(0)
+	return v11.PolicyAuthority(0)
 }
 
 func (x *SandboxInfo) GetCurrentLocalArtifactId() string {
@@ -3521,7 +4450,7 @@ func (x *SandboxInfo) GetCurrentLocalArtifactOrigin() ArtifactOrigin {
 	return ArtifactOrigin_ARTIFACT_ORIGIN_UNSPECIFIED
 }
 
-func (x *SandboxInfo) GetExecution() *v12.ExecutionMetadata {
+func (x *SandboxInfo) GetExecution() *v13.ExecutionMetadata {
 	if x != nil {
 		return x.Execution
 	}
@@ -3612,11 +4541,11 @@ func (x *SandboxInfo) GetRouteProvenanceExecutionGeneration() int64 {
 	return 0
 }
 
-func (x *SandboxInfo) GetRouteProvenanceSubstrateKind() v11.SandboxSubstrateKind {
+func (x *SandboxInfo) GetRouteProvenanceSubstrateKind() v12.SandboxSubstrateKind {
 	if x != nil {
 		return x.RouteProvenanceSubstrateKind
 	}
-	return v11.SandboxSubstrateKind(0)
+	return v12.SandboxSubstrateKind(0)
 }
 
 func (x *SandboxInfo) GetStateChangedAt() *timestamppb.Timestamp {
@@ -3654,6 +4583,91 @@ func (x *SandboxInfo) GetCurrentLocalArtifactCreatedAt() *timestamppb.Timestamp 
 	return nil
 }
 
+func (x *SandboxInfo) GetCleanup() *SandboxCleanup {
+	if x != nil {
+		return x.Cleanup
+	}
+	return nil
+}
+
+func (x *SandboxInfo) GetExternalAddress() string {
+	if x != nil && x.ExternalAddress != nil {
+		return *x.ExternalAddress
+	}
+	return ""
+}
+
+// A node-local cleanup recorded on a sandbox row. An activation records one,
+// as does a stop, suspend or delete admitted with a persisted intent. A row a
+// cleanup owns keeps the completion it was admitted with, but can also have
+// none, for example one that sbx-manager's cleanup recovery will quarantine.
+// Such a row is published with `state` set and `completion` UNSPECIFIED.
+type SandboxCleanup struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// What the cleanup does to the row when it finishes. Every writer of
+	// MARK_STOPPED keeps the rootfs: a stop, whether a user's or sbx-manager's
+	// own (runtime exit, runtime upgrade, snapshot restore); a failed start of a
+	// stopped sandbox; and sbx-manager's recovery of an interrupted stop or
+	// start, a first start included. This is what tells those rows from a
+	// failed delete.
+	Completion SandboxCleanupCompletion `protobuf:"varint,1,opt,name=completion,proto3,enum=space.sandbox.manager.v1.SandboxCleanupCompletion" json:"completion,omitempty"`
+	// Whether a cleanup owns the row: a forced teardown is required, or a
+	// teardown attempt failed and is retried. UNSPECIFIED means no cleanup owns
+	// it. An armed activation, whose rollback target is recorded in
+	// `completion` while the start still runs, is UNSPECIFIED, so read this
+	// field, not the presence of this message, to tell a cleanup-owned row. A
+	// row can be REQUIRED or FAILED with no completion recorded. A node publishes
+	// such a row with the teardown transition the cleanup is over (STOPPING,
+	// DELETING or SUSPENDING).
+	State         SandboxCleanupState `protobuf:"varint,2,opt,name=state,proto3,enum=space.sandbox.manager.v1.SandboxCleanupState" json:"state,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SandboxCleanup) Reset() {
+	*x = SandboxCleanup{}
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[29]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SandboxCleanup) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SandboxCleanup) ProtoMessage() {}
+
+func (x *SandboxCleanup) ProtoReflect() protoreflect.Message {
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[29]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SandboxCleanup.ProtoReflect.Descriptor instead.
+func (*SandboxCleanup) Descriptor() ([]byte, []int) {
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{29}
+}
+
+func (x *SandboxCleanup) GetCompletion() SandboxCleanupCompletion {
+	if x != nil {
+		return x.Completion
+	}
+	return SandboxCleanupCompletion_SANDBOX_CLEANUP_COMPLETION_UNSPECIFIED
+}
+
+func (x *SandboxCleanup) GetState() SandboxCleanupState {
+	if x != nil {
+		return x.State
+	}
+	return SandboxCleanupState_SANDBOX_CLEANUP_STATE_UNSPECIFIED
+}
+
 type SandboxHealthObservation struct {
 	state         protoimpl.MessageState    `protogen:"open.v1"`
 	ObservedAt    *timestamppb.Timestamp    `protobuf:"bytes,1,opt,name=observed_at,json=observedAt,proto3" json:"observed_at,omitempty"`
@@ -3666,7 +4680,7 @@ type SandboxHealthObservation struct {
 
 func (x *SandboxHealthObservation) Reset() {
 	*x = SandboxHealthObservation{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[25]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[30]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3678,7 +4692,7 @@ func (x *SandboxHealthObservation) String() string {
 func (*SandboxHealthObservation) ProtoMessage() {}
 
 func (x *SandboxHealthObservation) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[25]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[30]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3691,7 +4705,7 @@ func (x *SandboxHealthObservation) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SandboxHealthObservation.ProtoReflect.Descriptor instead.
 func (*SandboxHealthObservation) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{25}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{30}
 }
 
 func (x *SandboxHealthObservation) GetObservedAt() *timestamppb.Timestamp {
@@ -3732,7 +4746,7 @@ type SandboxComponentHealth struct {
 
 func (x *SandboxComponentHealth) Reset() {
 	*x = SandboxComponentHealth{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[26]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[31]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3744,7 +4758,7 @@ func (x *SandboxComponentHealth) String() string {
 func (*SandboxComponentHealth) ProtoMessage() {}
 
 func (x *SandboxComponentHealth) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[26]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[31]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3757,7 +4771,7 @@ func (x *SandboxComponentHealth) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SandboxComponentHealth.ProtoReflect.Descriptor instead.
 func (*SandboxComponentHealth) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{26}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{31}
 }
 
 func (x *SandboxComponentHealth) GetComponent() SandboxHealthComponent {
@@ -3783,7 +4797,7 @@ type GetSandboxHealthRequest struct {
 
 func (x *GetSandboxHealthRequest) Reset() {
 	*x = GetSandboxHealthRequest{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[27]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[32]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3795,7 +4809,7 @@ func (x *GetSandboxHealthRequest) String() string {
 func (*GetSandboxHealthRequest) ProtoMessage() {}
 
 func (x *GetSandboxHealthRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[27]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[32]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3808,7 +4822,7 @@ func (x *GetSandboxHealthRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetSandboxHealthRequest.ProtoReflect.Descriptor instead.
 func (*GetSandboxHealthRequest) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{27}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{32}
 }
 
 func (x *GetSandboxHealthRequest) GetSandboxId() string {
@@ -3831,7 +4845,7 @@ type GetSandboxHealthResponse struct {
 
 func (x *GetSandboxHealthResponse) Reset() {
 	*x = GetSandboxHealthResponse{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[28]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[33]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3843,7 +4857,7 @@ func (x *GetSandboxHealthResponse) String() string {
 func (*GetSandboxHealthResponse) ProtoMessage() {}
 
 func (x *GetSandboxHealthResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[28]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[33]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3856,7 +4870,7 @@ func (x *GetSandboxHealthResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetSandboxHealthResponse.ProtoReflect.Descriptor instead.
 func (*GetSandboxHealthResponse) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{28}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{33}
 }
 
 func (x *GetSandboxHealthResponse) GetSandboxId() string {
@@ -3913,7 +4927,7 @@ type TransitionReceipt struct {
 
 func (x *TransitionReceipt) Reset() {
 	*x = TransitionReceipt{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[29]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[34]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3925,7 +4939,7 @@ func (x *TransitionReceipt) String() string {
 func (*TransitionReceipt) ProtoMessage() {}
 
 func (x *TransitionReceipt) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[29]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[34]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3938,7 +4952,7 @@ func (x *TransitionReceipt) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TransitionReceipt.ProtoReflect.Descriptor instead.
 func (*TransitionReceipt) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{29}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{34}
 }
 
 func (x *TransitionReceipt) GetId() string {
@@ -3984,22 +4998,26 @@ func (x *TransitionReceipt) GetActivationAttemptId() string {
 }
 
 type SandboxListElement struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	SandboxId     string                 `protobuf:"bytes,1,opt,name=sandbox_id,json=sandboxId,proto3" json:"sandbox_id,omitempty"`
-	Template      *string                `protobuf:"bytes,2,opt,name=template,proto3,oneof" json:"template,omitempty"`
-	ImageHash     *string                `protobuf:"bytes,4,opt,name=image_hash,json=imageHash,proto3,oneof" json:"image_hash,omitempty"`
-	PoolTemplate  *string                `protobuf:"bytes,5,opt,name=pool_template,json=poolTemplate,proto3,oneof" json:"pool_template,omitempty"`
-	Runtime       *string                `protobuf:"bytes,6,opt,name=runtime,proto3,oneof" json:"runtime,omitempty"`
-	CreatedAt     *string                `protobuf:"bytes,7,opt,name=created_at,json=createdAt,proto3,oneof" json:"created_at,omitempty"`
-	Owner         *string                `protobuf:"bytes,8,opt,name=owner,proto3,oneof" json:"owner,omitempty"`
-	Lifecycle     *SandboxLifecycleState `protobuf:"varint,9,opt,name=lifecycle,proto3,enum=space.sandbox.manager.v1.SandboxLifecycleState,oneof" json:"lifecycle,omitempty"`
+	state        protoimpl.MessageState `protogen:"open.v1"`
+	SandboxId    string                 `protobuf:"bytes,1,opt,name=sandbox_id,json=sandboxId,proto3" json:"sandbox_id,omitempty"`
+	Template     *string                `protobuf:"bytes,2,opt,name=template,proto3,oneof" json:"template,omitempty"`
+	ImageHash    *string                `protobuf:"bytes,4,opt,name=image_hash,json=imageHash,proto3,oneof" json:"image_hash,omitempty"`
+	PoolTemplate *string                `protobuf:"bytes,5,opt,name=pool_template,json=poolTemplate,proto3,oneof" json:"pool_template,omitempty"`
+	Runtime      *string                `protobuf:"bytes,6,opt,name=runtime,proto3,oneof" json:"runtime,omitempty"`
+	CreatedAt    *string                `protobuf:"bytes,7,opt,name=created_at,json=createdAt,proto3,oneof" json:"created_at,omitempty"`
+	Owner        *string                `protobuf:"bytes,8,opt,name=owner,proto3,oneof" json:"owner,omitempty"`
+	Lifecycle    *SandboxLifecycleState `protobuf:"varint,9,opt,name=lifecycle,proto3,enum=space.sandbox.manager.v1.SandboxLifecycleState,oneof" json:"lifecycle,omitempty"`
+	// The row's recorded cleanup, from the same read as `lifecycle`, as on
+	// SandboxInfo. Absent when none is recorded, or from a node that doesn't
+	// publish it.
+	Cleanup       *SandboxCleanup `protobuf:"bytes,10,opt,name=cleanup,proto3,oneof" json:"cleanup,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *SandboxListElement) Reset() {
 	*x = SandboxListElement{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[30]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[35]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4011,7 +5029,7 @@ func (x *SandboxListElement) String() string {
 func (*SandboxListElement) ProtoMessage() {}
 
 func (x *SandboxListElement) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[30]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[35]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4024,7 +5042,7 @@ func (x *SandboxListElement) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SandboxListElement.ProtoReflect.Descriptor instead.
 func (*SandboxListElement) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{30}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{35}
 }
 
 func (x *SandboxListElement) GetSandboxId() string {
@@ -4083,6 +5101,13 @@ func (x *SandboxListElement) GetLifecycle() SandboxLifecycleState {
 	return SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_UNSPECIFIED
 }
 
+func (x *SandboxListElement) GetCleanup() *SandboxCleanup {
+	if x != nil {
+		return x.Cleanup
+	}
+	return nil
+}
+
 type ListResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// A page may be empty and still carry a `next_page_token`.
@@ -4095,7 +5120,7 @@ type ListResponse struct {
 
 func (x *ListResponse) Reset() {
 	*x = ListResponse{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[31]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[36]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4107,7 +5132,7 @@ func (x *ListResponse) String() string {
 func (*ListResponse) ProtoMessage() {}
 
 func (x *ListResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[31]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[36]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4120,7 +5145,7 @@ func (x *ListResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListResponse.ProtoReflect.Descriptor instead.
 func (*ListResponse) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{31}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{36}
 }
 
 func (x *ListResponse) GetSandboxes() []*SandboxListElement {
@@ -4145,7 +5170,7 @@ type ListBuildReferencingSandboxesRequest struct {
 
 func (x *ListBuildReferencingSandboxesRequest) Reset() {
 	*x = ListBuildReferencingSandboxesRequest{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[32]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[37]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4157,7 +5182,7 @@ func (x *ListBuildReferencingSandboxesRequest) String() string {
 func (*ListBuildReferencingSandboxesRequest) ProtoMessage() {}
 
 func (x *ListBuildReferencingSandboxesRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[32]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[37]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4170,7 +5195,7 @@ func (x *ListBuildReferencingSandboxesRequest) ProtoReflect() protoreflect.Messa
 
 // Deprecated: Use ListBuildReferencingSandboxesRequest.ProtoReflect.Descriptor instead.
 func (*ListBuildReferencingSandboxesRequest) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{32}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{37}
 }
 
 type ListBuildReferencingSandboxesResponse struct {
@@ -4185,7 +5210,7 @@ type ListBuildReferencingSandboxesResponse struct {
 
 func (x *ListBuildReferencingSandboxesResponse) Reset() {
 	*x = ListBuildReferencingSandboxesResponse{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[33]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[38]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4197,7 +5222,7 @@ func (x *ListBuildReferencingSandboxesResponse) String() string {
 func (*ListBuildReferencingSandboxesResponse) ProtoMessage() {}
 
 func (x *ListBuildReferencingSandboxesResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[33]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[38]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4210,7 +5235,7 @@ func (x *ListBuildReferencingSandboxesResponse) ProtoReflect() protoreflect.Mess
 
 // Deprecated: Use ListBuildReferencingSandboxesResponse.ProtoReflect.Descriptor instead.
 func (*ListBuildReferencingSandboxesResponse) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{33}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{38}
 }
 
 func (x *ListBuildReferencingSandboxesResponse) GetSandboxes() []*SandboxListElement {
@@ -4229,7 +5254,7 @@ type GetDiskUsageRequest struct {
 
 func (x *GetDiskUsageRequest) Reset() {
 	*x = GetDiskUsageRequest{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[34]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[39]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4241,7 +5266,7 @@ func (x *GetDiskUsageRequest) String() string {
 func (*GetDiskUsageRequest) ProtoMessage() {}
 
 func (x *GetDiskUsageRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[34]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[39]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4254,7 +5279,7 @@ func (x *GetDiskUsageRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetDiskUsageRequest.ProtoReflect.Descriptor instead.
 func (*GetDiskUsageRequest) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{34}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{39}
 }
 
 func (x *GetDiskUsageRequest) GetSandboxIds() []string {
@@ -4274,7 +5299,7 @@ type MissingDiskUsageId struct {
 
 func (x *MissingDiskUsageId) Reset() {
 	*x = MissingDiskUsageId{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[35]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[40]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4286,7 +5311,7 @@ func (x *MissingDiskUsageId) String() string {
 func (*MissingDiskUsageId) ProtoMessage() {}
 
 func (x *MissingDiskUsageId) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[35]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[40]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4299,7 +5324,7 @@ func (x *MissingDiskUsageId) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use MissingDiskUsageId.ProtoReflect.Descriptor instead.
 func (*MissingDiskUsageId) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{35}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{40}
 }
 
 func (x *MissingDiskUsageId) GetId() string {
@@ -4326,7 +5351,7 @@ type GetDiskUsageResponse struct {
 
 func (x *GetDiskUsageResponse) Reset() {
 	*x = GetDiskUsageResponse{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[36]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[41]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4338,7 +5363,7 @@ func (x *GetDiskUsageResponse) String() string {
 func (*GetDiskUsageResponse) ProtoMessage() {}
 
 func (x *GetDiskUsageResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[36]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[41]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4351,7 +5376,7 @@ func (x *GetDiskUsageResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetDiskUsageResponse.ProtoReflect.Descriptor instead.
 func (*GetDiskUsageResponse) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{36}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{41}
 }
 
 func (x *GetDiskUsageResponse) GetUsageBytes() map[string]uint64 {
@@ -4364,266 +5389,6 @@ func (x *GetDiskUsageResponse) GetUsageBytes() map[string]uint64 {
 func (x *GetDiskUsageResponse) GetMissingIds() []*MissingDiskUsageId {
 	if x != nil {
 		return x.MissingIds
-	}
-	return nil
-}
-
-type CleanupRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *CleanupRequest) Reset() {
-	*x = CleanupRequest{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[37]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *CleanupRequest) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*CleanupRequest) ProtoMessage() {}
-
-func (x *CleanupRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[37]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use CleanupRequest.ProtoReflect.Descriptor instead.
-func (*CleanupRequest) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{37}
-}
-
-type CleanupResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	CleanedIds    []string               `protobuf:"bytes,1,rep,name=cleaned_ids,json=cleanedIds,proto3" json:"cleaned_ids,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *CleanupResponse) Reset() {
-	*x = CleanupResponse{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[38]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *CleanupResponse) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*CleanupResponse) ProtoMessage() {}
-
-func (x *CleanupResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[38]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use CleanupResponse.ProtoReflect.Descriptor instead.
-func (*CleanupResponse) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{38}
-}
-
-func (x *CleanupResponse) GetCleanedIds() []string {
-	if x != nil {
-		return x.CleanedIds
-	}
-	return nil
-}
-
-type ListTemplatesRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *ListTemplatesRequest) Reset() {
-	*x = ListTemplatesRequest{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[39]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *ListTemplatesRequest) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*ListTemplatesRequest) ProtoMessage() {}
-
-func (x *ListTemplatesRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[39]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use ListTemplatesRequest.ProtoReflect.Descriptor instead.
-func (*ListTemplatesRequest) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{39}
-}
-
-type TemplateInfo struct {
-	state                     protoimpl.MessageState `protogen:"open.v1"`
-	Id                        string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
-	Description               string                 `protobuf:"bytes,2,opt,name=description,proto3" json:"description,omitempty"`
-	Base                      string                 `protobuf:"bytes,3,opt,name=base,proto3" json:"base,omitempty"`
-	BuiltAt                   string                 `protobuf:"bytes,4,opt,name=built_at,json=builtAt,proto3" json:"built_at,omitempty"`
-	SizeBytes                 uint64                 `protobuf:"varint,5,opt,name=size_bytes,json=sizeBytes,proto3" json:"size_bytes,omitempty"`
-	Sha256                    string                 `protobuf:"bytes,6,opt,name=sha256,proto3" json:"sha256,omitempty"`
-	SpacedVersion             string                 `protobuf:"bytes,7,opt,name=spaced_version,json=spacedVersion,proto3" json:"spaced_version,omitempty"`
-	SpacedCompatibilityFamily string                 `protobuf:"bytes,8,opt,name=spaced_compatibility_family,json=spacedCompatibilityFamily,proto3" json:"spaced_compatibility_family,omitempty"`
-	unknownFields             protoimpl.UnknownFields
-	sizeCache                 protoimpl.SizeCache
-}
-
-func (x *TemplateInfo) Reset() {
-	*x = TemplateInfo{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[40]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *TemplateInfo) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*TemplateInfo) ProtoMessage() {}
-
-func (x *TemplateInfo) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[40]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use TemplateInfo.ProtoReflect.Descriptor instead.
-func (*TemplateInfo) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{40}
-}
-
-func (x *TemplateInfo) GetId() string {
-	if x != nil {
-		return x.Id
-	}
-	return ""
-}
-
-func (x *TemplateInfo) GetDescription() string {
-	if x != nil {
-		return x.Description
-	}
-	return ""
-}
-
-func (x *TemplateInfo) GetBase() string {
-	if x != nil {
-		return x.Base
-	}
-	return ""
-}
-
-func (x *TemplateInfo) GetBuiltAt() string {
-	if x != nil {
-		return x.BuiltAt
-	}
-	return ""
-}
-
-func (x *TemplateInfo) GetSizeBytes() uint64 {
-	if x != nil {
-		return x.SizeBytes
-	}
-	return 0
-}
-
-func (x *TemplateInfo) GetSha256() string {
-	if x != nil {
-		return x.Sha256
-	}
-	return ""
-}
-
-func (x *TemplateInfo) GetSpacedVersion() string {
-	if x != nil {
-		return x.SpacedVersion
-	}
-	return ""
-}
-
-func (x *TemplateInfo) GetSpacedCompatibilityFamily() string {
-	if x != nil {
-		return x.SpacedCompatibilityFamily
-	}
-	return ""
-}
-
-type ListTemplatesResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Templates     []*TemplateInfo        `protobuf:"bytes,1,rep,name=templates,proto3" json:"templates,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *ListTemplatesResponse) Reset() {
-	*x = ListTemplatesResponse{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[41]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *ListTemplatesResponse) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*ListTemplatesResponse) ProtoMessage() {}
-
-func (x *ListTemplatesResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[41]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use ListTemplatesResponse.ProtoReflect.Descriptor instead.
-func (*ListTemplatesResponse) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{41}
-}
-
-func (x *ListTemplatesResponse) GetTemplates() []*TemplateInfo {
-	if x != nil {
-		return x.Templates
 	}
 	return nil
 }
@@ -4790,7 +5555,7 @@ func (x *ResumeRequest) GetReadyTimeoutSecs() uint32 {
 
 type ResumeResponse struct {
 	state         protoimpl.MessageState     `protogen:"open.v1"`
-	RouteIdentity *v11.SpaceApiRouteIdentity `protobuf:"bytes,1,opt,name=route_identity,json=routeIdentity,proto3,oneof" json:"route_identity,omitempty"`
+	RouteIdentity *v12.SpaceApiRouteIdentity `protobuf:"bytes,1,opt,name=route_identity,json=routeIdentity,proto3,oneof" json:"route_identity,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -4825,7 +5590,7 @@ func (*ResumeResponse) Descriptor() ([]byte, []int) {
 	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{45}
 }
 
-func (x *ResumeResponse) GetRouteIdentity() *v11.SpaceApiRouteIdentity {
+func (x *ResumeResponse) GetRouteIdentity() *v12.SpaceApiRouteIdentity {
 	if x != nil {
 		return x.RouteIdentity
 	}
@@ -5020,7 +5785,7 @@ type WakeStartContext struct {
 	NetnsPath                *string                    `protobuf:"bytes,3,opt,name=netns_path,json=netnsPath,proto3,oneof" json:"netns_path,omitempty"`
 	SuspendRestoreStorageUri *string                    `protobuf:"bytes,4,opt,name=suspend_restore_storage_uri,json=suspendRestoreStorageUri,proto3,oneof" json:"suspend_restore_storage_uri,omitempty"`
 	SuspendRestoreSourceNode *string                    `protobuf:"bytes,5,opt,name=suspend_restore_source_node,json=suspendRestoreSourceNode,proto3,oneof" json:"suspend_restore_source_node,omitempty"`
-	RouteIdentity            *v11.SpaceApiRouteIdentity `protobuf:"bytes,10,opt,name=route_identity,json=routeIdentity,proto3,oneof" json:"route_identity,omitempty"`
+	RouteIdentity            *v12.SpaceApiRouteIdentity `protobuf:"bytes,10,opt,name=route_identity,json=routeIdentity,proto3,oneof" json:"route_identity,omitempty"`
 	// Control-plane lifecycle lease, not a route authorization dimension.
 	// Omitted by legacy callers; receipts then retain their legacy route-ID owner.
 	OperationActivationAttemptId *string `protobuf:"bytes,11,opt,name=operation_activation_attempt_id,json=operationActivationAttemptId,proto3,oneof" json:"operation_activation_attempt_id,omitempty"`
@@ -5101,7 +5866,7 @@ func (x *WakeStartContext) GetSuspendRestoreSourceNode() string {
 	return ""
 }
 
-func (x *WakeStartContext) GetRouteIdentity() *v11.SpaceApiRouteIdentity {
+func (x *WakeStartContext) GetRouteIdentity() *v12.SpaceApiRouteIdentity {
 	if x != nil {
 		return x.RouteIdentity
 	}
@@ -5140,7 +5905,7 @@ type WakeResponse struct {
 	state         protoimpl.MessageState     `protogen:"open.v1"`
 	SandboxId     string                     `protobuf:"bytes,1,opt,name=sandbox_id,json=sandboxId,proto3" json:"sandbox_id,omitempty"`
 	Transition    WakeTransition             `protobuf:"varint,2,opt,name=transition,proto3,enum=space.sandbox.manager.v1.WakeTransition" json:"transition,omitempty"`
-	RouteIdentity *v11.SpaceApiRouteIdentity `protobuf:"bytes,3,opt,name=route_identity,json=routeIdentity,proto3,oneof" json:"route_identity,omitempty"`
+	RouteIdentity *v12.SpaceApiRouteIdentity `protobuf:"bytes,3,opt,name=route_identity,json=routeIdentity,proto3,oneof" json:"route_identity,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -5189,7 +5954,7 @@ func (x *WakeResponse) GetTransition() WakeTransition {
 	return WakeTransition_WAKE_TRANSITION_UNSPECIFIED
 }
 
-func (x *WakeResponse) GetRouteIdentity() *v11.SpaceApiRouteIdentity {
+func (x *WakeResponse) GetRouteIdentity() *v12.SpaceApiRouteIdentity {
 	if x != nil {
 		return x.RouteIdentity
 	}
@@ -5280,7 +6045,7 @@ func (x *CreateSnapshotRequest) GetSource() *CreateSnapshotSource {
 type CreateSnapshotResponse struct {
 	state             protoimpl.MessageState `protogen:"open.v1"`
 	SnapshotName      string                 `protobuf:"bytes,1,opt,name=snapshot_name,json=snapshotName,proto3" json:"snapshot_name,omitempty"`         // Name of the created snapshot (e.g. "f-manual-20260410T140000Z")
-	Type              SnapshotType           `protobuf:"varint,2,opt,name=type,proto3,enum=space.sandbox.manager.v1.SnapshotType" json:"type,omitempty"` // — use this name for rollback/delete/export
+	Type              SnapshotType           `protobuf:"varint,2,opt,name=type,proto3,enum=space.sandbox.manager.v1.SnapshotType" json:"type,omitempty"` // — use this name for rollback/delete
 	PublishedArtifact *PublishedArtifact     `protobuf:"bytes,3,opt,name=published_artifact,json=publishedArtifact,proto3,oneof" json:"published_artifact,omitempty"`
 	// Present when the requested source was already durable.
 	PublishedDurableArtifact *PublishedDurableArtifact `protobuf:"bytes,4,opt,name=published_durable_artifact,json=publishedDurableArtifact,proto3,oneof" json:"published_durable_artifact,omitempty"`
@@ -5645,12 +6410,20 @@ func (x *PublishedDurableArtifact) GetBytesPublished() uint64 {
 }
 
 type CreateTemplateBaseSnapshotRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	SandboxId     string                 `protobuf:"bytes,1,opt,name=sandbox_id,json=sandboxId,proto3" json:"sandbox_id,omitempty"`
-	Vcpu          uint32                 `protobuf:"varint,2,opt,name=vcpu,proto3" json:"vcpu,omitempty"`
-	MemoryMib     uint32                 `protobuf:"varint,3,opt,name=memory_mib,json=memoryMib,proto3" json:"memory_mib,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state     protoimpl.MessageState `protogen:"open.v1"`
+	SandboxId string                 `protobuf:"bytes,1,opt,name=sandbox_id,json=sandboxId,proto3" json:"sandbox_id,omitempty"`
+	Vcpu      uint32                 `protobuf:"varint,2,opt,name=vcpu,proto3" json:"vcpu,omitempty"`
+	MemoryMib uint32                 `protobuf:"varint,3,opt,name=memory_mib,json=memoryMib,proto3" json:"memory_mib,omitempty"`
+	// The template-manager cache partition the snapshot is published under:
+	// empty for the legacy partition, else an environment reference. It names
+	// the partition of the build row the capture booted, which can differ from
+	// the capture sandbox's binding: a legacy-layout build bound to another
+	// environment is adopted in the legacy partition. Sandbox-manager accepts
+	// the legacy partition or its binding's own, and refuses any other. Absent
+	// from a template-manager without partitions, which reads the legacy one.
+	CachePartition *string `protobuf:"bytes,4,opt,name=cache_partition,json=cachePartition,proto3,oneof" json:"cache_partition,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *CreateTemplateBaseSnapshotRequest) Reset() {
@@ -5702,6 +6475,13 @@ func (x *CreateTemplateBaseSnapshotRequest) GetMemoryMib() uint32 {
 		return x.MemoryMib
 	}
 	return 0
+}
+
+func (x *CreateTemplateBaseSnapshotRequest) GetCachePartition() string {
+	if x != nil && x.CachePartition != nil {
+		return *x.CachePartition
+	}
+	return ""
 }
 
 type CreateTemplateBaseSnapshotResponse struct {
@@ -6308,9 +7088,84 @@ type UpgradeRuntimeRequest struct {
 	Start *StartRequest `protobuf:"bytes,5,opt,name=start,proto3" json:"start,omitempty"`
 	// Lifecycle after a verified boot: STARTED (or unspecified) leaves the new
 	// execution running; STOPPED stops it again, unless the sandbox stopped,
-	// suspended or started another execution first, which the upgrade leaves
-	// as it is.
-	TargetState   WakeTargetState `protobuf:"varint,6,opt,name=target_state,json=targetState,proto3,enum=space.sandbox.manager.v1.WakeTargetState" json:"target_state,omitempty"`
+	// suspended or started another execution first, which the upgrade leaves as
+	// it is. A sandbox already on the target ends STOPPED only if it's stopped or
+	// suspended; one that runs is refused with FAILED_PRECONDITION.
+	//
+	// With STARTED the response always carries the running execution's `start`. A
+	// sandbox already on the target is activated in place: a stopped one is cold-
+	// started and a suspended one restored from its checkpoint, with this
+	// request's `start`. An operation starts the sandbox at most once while the
+	// node keeps its records: a start refused before its activation claimed the
+	// sandbox may be retried; once an activation has claimed it, this one or
+	// another, a retry is answered as below. The claim itself refuses a sandbox
+	// another activation moved off the execution the start was decided on. An
+	// operation answered with the execution already running is complete too: a
+	// retry after a later stop never starts it. A sandbox already started, a
+	// replay of an upgrade that already finished, and a retry of an activation
+	// answer with the live execution only when its route identity names the same
+	// pod (`pod_uid` and `execution_generation`), or to a caller whose `start`
+	// names no pod; anything else is refused with FAILED_PRECONDITION rather than
+	// moved, and the api's next decision for the sandbox names a new
+	// `operation_id` (see `UpgradeRuntimeRequest.attempt_id`).
+	TargetState WakeTargetState `protobuf:"varint,6,opt,name=target_state,json=targetState,proto3,enum=space.sandbox.manager.v1.WakeTargetState" json:"target_state,omitempty"`
+	// Requires `checkpoint_local_artifact_id`.
+	// Where to stage a suspended sandbox absent from this node from, before the
+	// upgrade inspects it, and where a stage interrupted after it adopted the
+	// row resumes from. Staging leaves the row suspended and never launches the
+	// checkpoint. Ignored when the node holds a row for the sandbox in any
+	// other state. Staging runs before the upgrade's own checks, so an upgrade
+	// refused afterwards (an uncertified edge, missing consent) leaves the
+	// staged sandbox suspended on this node.
+	StageFrom *RuntimeUpgradeStageFrom `protobuf:"bytes,7,opt,name=stage_from,json=stageFrom,proto3,oneof" json:"stage_from,omitempty"`
+	// For a suspended sandbox, the local artifact of the checkpoint the control
+	// plane decided the upgrade from, as `WakeRuntimeUpgrade` names it. Required
+	// for a suspended sandbox: the node upgrades only a row whose current local
+	// artifact is that checkpoint, and refuses a stale copy or an upgrade that
+	// names none.
+	CheckpointLocalArtifactId *string `protobuf:"bytes,8,opt,name=checkpoint_local_artifact_id,json=checkpointLocalArtifactId,proto3,oneof" json:"checkpoint_local_artifact_id,omitempty"`
+	// Names this attempt at the operation; `operation_id` names the logical
+	// upgrade. Opaque to the node, which records and reports outcomes per
+	// `(operation_id, attempt_id)` and knows nothing of what made the attempt.
+	// The caller keeps it stable across retries of one attempt, such as a
+	// transport retry after a lost response, and picks a new one for each attempt
+	// that replaces it: a Kubernetes substrate derives it from the pod UID, and a
+	// CLI or SDK generates one before sending and reuses it on retries. When set,
+	// it's non-empty, not only whitespace, and at most 256 bytes; anything else
+	// is refused with INVALID_ARGUMENT, by `GetRuntimeUpgrade` too. An empty id
+	// is never read as omitted.
+	//
+	//   - Omitted: a fresh attempt. The node generates its id, records it and
+	//     returns it in `UpgradeRuntimeResponse.attempt_id`. A refusal is an error
+	//     with no response, so it doesn't carry the generated id, and a retry that
+	//     omits the id again is another fresh attempt; a caller that may retry
+	//     supplies one.
+	//   - The same id: continues that attempt, or answers with its final outcome
+	//     without running it again. Reusing it with a different `sandbox_id`,
+	//     `target_environment`, `target_state` or authorization than the attempt's
+	//     first request is refused with INVALID_ARGUMENT; that check runs before
+	//     the attempt's recorded outcome is read, so such a request gets
+	//     INVALID_ARGUMENT even when the attempt's rollback or refusal is final;
+	//     `start`'s per-launch fields aren't compared.
+	//   - A new id: tries the operation again, subject to the usual lifecycle and
+	//     concurrency checks. That reaches a new boot or activation only while the
+	//     operation hasn't started the sandbox. Once its boot was verified
+	//     (UPGRADED) or an activation claimed the sandbox (see
+	//     `GetRuntimeUpgradeResponse.activation_claimed`; a boot that rolled back
+	//     doesn't count), any later call, under any attempt id or none, gets that
+	//     execution only as `target_state` describes (its `start`'s route identity
+	//     names the execution's, or names none), and is otherwise refused with
+	//     FAILED_PRECONDITION. The api derives operation ids from the sandbox,
+	//     the move and what it boots, so its next decision for a sandbox that
+	//     moved names a new `operation_id`.
+	//
+	// Abandonment stays scoped to the whole operation; see
+	// `AbandonRuntimeUpgrade`. A node that predates the field ignores it. A
+	// caller tells a node that honours the field by `attempt_id` coming back set
+	// in `UpgradeRuntimeResponse` or `GetRuntimeUpgradeResponse`; until then it
+	// treats every retry as re-running the attempt. Deploy sandbox-manager before
+	// a caller that relies on the field.
+	AttemptId     *string `protobuf:"bytes,9,opt,name=attempt_id,json=attemptId,proto3,oneof" json:"attempt_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -6387,18 +7242,99 @@ func (x *UpgradeRuntimeRequest) GetTargetState() WakeTargetState {
 	return WakeTargetState_WAKE_TARGET_STATE_UNSPECIFIED
 }
 
+func (x *UpgradeRuntimeRequest) GetStageFrom() *RuntimeUpgradeStageFrom {
+	if x != nil {
+		return x.StageFrom
+	}
+	return nil
+}
+
+func (x *UpgradeRuntimeRequest) GetCheckpointLocalArtifactId() string {
+	if x != nil && x.CheckpointLocalArtifactId != nil {
+		return *x.CheckpointLocalArtifactId
+	}
+	return ""
+}
+
+func (x *UpgradeRuntimeRequest) GetAttemptId() string {
+	if x != nil && x.AttemptId != nil {
+		return *x.AttemptId
+	}
+	return ""
+}
+
+// The suspend checkpoint an `UpgradeRuntime` stages a sandbox absent from
+// the node from: the same pair a restore `Start` carries.
+type RuntimeUpgradeStageFrom struct {
+	state                    protoimpl.MessageState `protogen:"open.v1"`
+	SuspendRestoreStorageUri string                 `protobuf:"bytes,1,opt,name=suspend_restore_storage_uri,json=suspendRestoreStorageUri,proto3" json:"suspend_restore_storage_uri,omitempty"`
+	SuspendRestoreSourceNode *string                `protobuf:"bytes,2,opt,name=suspend_restore_source_node,json=suspendRestoreSourceNode,proto3,oneof" json:"suspend_restore_source_node,omitempty"`
+	unknownFields            protoimpl.UnknownFields
+	sizeCache                protoimpl.SizeCache
+}
+
+func (x *RuntimeUpgradeStageFrom) Reset() {
+	*x = RuntimeUpgradeStageFrom{}
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[69]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RuntimeUpgradeStageFrom) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RuntimeUpgradeStageFrom) ProtoMessage() {}
+
+func (x *RuntimeUpgradeStageFrom) ProtoReflect() protoreflect.Message {
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[69]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RuntimeUpgradeStageFrom.ProtoReflect.Descriptor instead.
+func (*RuntimeUpgradeStageFrom) Descriptor() ([]byte, []int) {
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{69}
+}
+
+func (x *RuntimeUpgradeStageFrom) GetSuspendRestoreStorageUri() string {
+	if x != nil {
+		return x.SuspendRestoreStorageUri
+	}
+	return ""
+}
+
+func (x *RuntimeUpgradeStageFrom) GetSuspendRestoreSourceNode() string {
+	if x != nil && x.SuspendRestoreSourceNode != nil {
+		return *x.SuspendRestoreSourceNode
+	}
+	return ""
+}
+
 type UpgradeRuntimeResponse struct {
 	state   protoimpl.MessageState `protogen:"open.v1"`
 	Outcome RuntimeUpgradeOutcome  `protobuf:"varint,1,opt,name=outcome,proto3,enum=space.sandbox.manager.v1.RuntimeUpgradeOutcome" json:"outcome,omitempty"`
-	// Present when this call ran the cold boot.
-	Start         *StartResponse `protobuf:"bytes,2,opt,name=start,proto3,oneof" json:"start,omitempty"`
+	// Present when this call ran the cold boot, and for a STARTED target
+	// whenever the call succeeds: see `UpgradeRuntimeRequest.target_state`.
+	Start *StartResponse `protobuf:"bytes,2,opt,name=start,proto3,oneof" json:"start,omitempty"`
+	// The attempt this call ran as: the request's `attempt_id`, or the id the
+	// node generated for a request that named none. Unset from a node that
+	// predates the field, and from one with attempt finality off (see
+	// `UpgradeRuntime`), which makes no outcome final for an attempt.
+	AttemptId     *string `protobuf:"bytes,3,opt,name=attempt_id,json=attemptId,proto3,oneof" json:"attempt_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *UpgradeRuntimeResponse) Reset() {
 	*x = UpgradeRuntimeResponse{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[69]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[70]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6410,7 +7346,7 @@ func (x *UpgradeRuntimeResponse) String() string {
 func (*UpgradeRuntimeResponse) ProtoMessage() {}
 
 func (x *UpgradeRuntimeResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[69]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[70]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6423,7 +7359,7 @@ func (x *UpgradeRuntimeResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use UpgradeRuntimeResponse.ProtoReflect.Descriptor instead.
 func (*UpgradeRuntimeResponse) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{69}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{70}
 }
 
 func (x *UpgradeRuntimeResponse) GetOutcome() RuntimeUpgradeOutcome {
@@ -6440,6 +7376,345 @@ func (x *UpgradeRuntimeResponse) GetStart() *StartResponse {
 	return nil
 }
 
+func (x *UpgradeRuntimeResponse) GetAttemptId() string {
+	if x != nil && x.AttemptId != nil {
+		return *x.AttemptId
+	}
+	return ""
+}
+
+type GetRuntimeUpgradeRequest struct {
+	state       protoimpl.MessageState `protogen:"open.v1"`
+	SandboxId   string                 `protobuf:"bytes,1,opt,name=sandbox_id,json=sandboxId,proto3" json:"sandbox_id,omitempty"`
+	OperationId string                 `protobuf:"bytes,2,opt,name=operation_id,json=operationId,proto3" json:"operation_id,omitempty"`
+	// The attempt a caller waits on, valid as `UpgradeRuntimeRequest.attempt_id`
+	// describes: an empty, whitespace-only or longer id is refused with
+	// INVALID_ARGUMENT. When set, the node looks up that attempt's own record,
+	// not the latest one. The named attempt's own rollback or refusal, when
+	// recorded, is answered first, whatever the operation reached since;
+	// otherwise the answer is as follows: a ROLLED_BACK or REFUSED status only
+	// for that attempt's rollback or refusal (`attempt_id` in the response then
+	// names it), `refused_attempt_id` and `refused_attempt_failure` only for that
+	// attempt's refused activation, even after a later attempt was refused, and
+	// ABSENT in place of another attempt's rollback or refusal, so a later
+	// attempt never changes what this one is told. IN_PROGRESS, UPGRADED and
+	// ALREADY_ON_TARGET describe the operation whichever attempt began them, with
+	// `attempt_id` naming that attempt, even when a later attempt's call settled
+	// or finished it, and are answered as they are unfiltered, except that the
+	// named attempt's refused activation, kept from before the sandbox's row was
+	// deleted, is answered as ABSENT in place of IN_PROGRESS (see
+	// `RUNTIME_UPGRADE_STATUS_ABSENT`). They don't say the named attempt's sandbox
+	// runs: a caller settles that attempt on success only
+	// from its own answer (its `UpgradeRuntimeResponse`, or the sandbox running
+	// its execution), and on failure when `refused_attempt_id` names it. Unset,
+	// the answer is the operation's latest outcome. A node that predates the
+	// field ignores it and answers the latest, so a caller still checks the
+	// response's `attempt_id`; one that gets none back can't settle on a rollback
+	// or refusal and falls back to its own deadline.
+	AttemptId     *string `protobuf:"bytes,3,opt,name=attempt_id,json=attemptId,proto3,oneof" json:"attempt_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *GetRuntimeUpgradeRequest) Reset() {
+	*x = GetRuntimeUpgradeRequest{}
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[71]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GetRuntimeUpgradeRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GetRuntimeUpgradeRequest) ProtoMessage() {}
+
+func (x *GetRuntimeUpgradeRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[71]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GetRuntimeUpgradeRequest.ProtoReflect.Descriptor instead.
+func (*GetRuntimeUpgradeRequest) Descriptor() ([]byte, []int) {
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{71}
+}
+
+func (x *GetRuntimeUpgradeRequest) GetSandboxId() string {
+	if x != nil {
+		return x.SandboxId
+	}
+	return ""
+}
+
+func (x *GetRuntimeUpgradeRequest) GetOperationId() string {
+	if x != nil {
+		return x.OperationId
+	}
+	return ""
+}
+
+func (x *GetRuntimeUpgradeRequest) GetAttemptId() string {
+	if x != nil && x.AttemptId != nil {
+		return *x.AttemptId
+	}
+	return ""
+}
+
+type AbandonRuntimeUpgradeRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	SandboxId     string                 `protobuf:"bytes,1,opt,name=sandbox_id,json=sandboxId,proto3" json:"sandbox_id,omitempty"`
+	OperationId   string                 `protobuf:"bytes,2,opt,name=operation_id,json=operationId,proto3" json:"operation_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *AbandonRuntimeUpgradeRequest) Reset() {
+	*x = AbandonRuntimeUpgradeRequest{}
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[72]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *AbandonRuntimeUpgradeRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*AbandonRuntimeUpgradeRequest) ProtoMessage() {}
+
+func (x *AbandonRuntimeUpgradeRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[72]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use AbandonRuntimeUpgradeRequest.ProtoReflect.Descriptor instead.
+func (*AbandonRuntimeUpgradeRequest) Descriptor() ([]byte, []int) {
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{72}
+}
+
+func (x *AbandonRuntimeUpgradeRequest) GetSandboxId() string {
+	if x != nil {
+		return x.SandboxId
+	}
+	return ""
+}
+
+func (x *AbandonRuntimeUpgradeRequest) GetOperationId() string {
+	if x != nil {
+		return x.OperationId
+	}
+	return ""
+}
+
+type AbandonRuntimeUpgradeResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *AbandonRuntimeUpgradeResponse) Reset() {
+	*x = AbandonRuntimeUpgradeResponse{}
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[73]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *AbandonRuntimeUpgradeResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*AbandonRuntimeUpgradeResponse) ProtoMessage() {}
+
+func (x *AbandonRuntimeUpgradeResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[73]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use AbandonRuntimeUpgradeResponse.ProtoReflect.Descriptor instead.
+func (*AbandonRuntimeUpgradeResponse) Descriptor() ([]byte, []int) {
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{73}
+}
+
+// The upgrade's outcome on the node, not the outcome of the attempt that asked
+// for it: an upgrade can be recorded UPGRADED or ALREADY_ON_TARGET while an
+// attempt's activation was refused, because the sandbox ran another execution
+// or wasn't at rest for a STOPPED target. Read it together with
+// `refused_attempt_id` and the caller's own state. For a STOPPED target,
+// `refused_attempt_id` is never set: a request that finds the sandbox on the
+// target but not at rest is recorded as ALREADY_ON_TARGET and refused with
+// FAILED_PRECONDITION, so a caller waiting on it settles only from its own
+// answer or the sandbox's state. An operation the node recorded for another
+// sandbox than the request names is refused with INVALID_ARGUMENT.
+type GetRuntimeUpgradeResponse struct {
+	state  protoimpl.MessageState `protogen:"open.v1"`
+	Status RuntimeUpgradeStatus   `protobuf:"varint,1,opt,name=status,proto3,enum=space.sandbox.manager.v1.RuntimeUpgradeStatus" json:"status,omitempty"`
+	// Set with IN_PROGRESS.
+	Phase RuntimeUpgradePhase `protobuf:"varint,2,opt,name=phase,proto3,enum=space.sandbox.manager.v1.RuntimeUpgradePhase" json:"phase,omitempty"`
+	// Set with ROLLED_BACK or REFUSED when the node recorded a reason.
+	Failure *string `protobuf:"bytes,3,opt,name=failure,proto3,oneof" json:"failure,omitempty"`
+	// With ALREADY_ON_TARGET: the operation's `UpgradeRuntime` claimed its
+	// activation for a STARTED target, either by claiming the start of the
+	// sandbox, which is written before the start runs, so the start itself may
+	// have failed and the flag alone doesn't say the sandbox runs, or by
+	// answering with the execution already running. A Wake's upgrade that found
+	// its target starts the sandbox as a Wake does and claims nothing. Once
+	// anything has started the sandbox since, or the operation answered with a
+	// running execution, the operation never starts it again, and a sandbox that
+	// isn't running the caller's execution is refused under it. The api derives
+	// operation ids from the sandbox, the move and what it boots, so once the
+	// sandbox moves its next decision names a new one. A start refused before its
+	// activation claimed the sandbox may be retried under the same one.
+	ActivationClaimed bool `protobuf:"varint,4,opt,name=activation_claimed,json=activationClaimed,proto3" json:"activation_claimed,omitempty"`
+	// The attempt the reported outcome ran for: the `attempt_id` of the
+	// `UpgradeRuntime` request that began it, or that was refused or found the
+	// target, or the id the node generated for one that named none. Unset for
+	// anything recorded by a node that predates this field, and for an outcome
+	// decided with attempt finality off; either proves nothing about any
+	// attempt. A
+	// ROLLED_BACK or REFUSED report is final for the attempt it names only: a
+	// caller waiting on an attempt settles on one only when it names that
+	// attempt, since until a later attempt reaches the node, the report is an
+	// earlier one's.
+	AttemptId *string `protobuf:"bytes,5,opt,name=attempt_id,json=attemptId,proto3,oneof" json:"attempt_id,omitempty"`
+	// With UPGRADED or ALREADY_ON_TARGET: the latest attempt whose
+	// `UpgradeRuntime` for a STARTED target the node answered with a final
+	// refusal after the operation reached that status (with ABSENT, the named
+	// attempt's, kept from before the sandbox's row was deleted, when no report
+	// stands or a later attempt's hasn't reached either), so the sandbox doesn't
+	// run for that attempt (a Kubernetes pod's create fails, and the pod stays
+	// pending while kubelet retries it). Final for that attempt, as a rollback
+	// is: its retries get the recorded error back with FAILED_PRECONDITION,
+	// whatever code first answered it, and never activate the sandbox, while a
+	// new attempt tries again (and is refused the same way once the operation has
+	// started the sandbox for another attempt; see
+	// `UpgradeRuntimeRequest.attempt_id`). A caller waiting on an attempt settles
+	// on it only when it names that attempt. Unset when no attempt was refused
+	// that way, from a node that predates the field, and for a refusal decided
+	// with attempt finality off, which records none.
+	RefusedAttemptId *string `protobuf:"bytes,6,opt,name=refused_attempt_id,json=refusedAttemptId,proto3,oneof" json:"refused_attempt_id,omitempty"`
+	// With `refused_attempt_id`: the error that attempt got, when recorded.
+	RefusedAttemptFailure *string `protobuf:"bytes,7,opt,name=refused_attempt_failure,json=refusedAttemptFailure,proto3,oneof" json:"refused_attempt_failure,omitempty"`
+	// The control plane abandoned the operation on this node
+	// (`AbandonRuntimeUpgrade`): no `UpgradeRuntime` for it fences, boots or
+	// activates the sandbox in place from now on, and a Wake carrying it is
+	// refused before its upgrade; a Direct sandbox's Wake already past the
+	// upgrade may still start or restore the sandbox. With status ABSENT nothing
+	// of it runs here from now on: it never began here, or its records went with
+	// the sandbox's row and the abandonment stayed; or, for a request naming an
+	// attempt, it stands in for another attempt's rollback or refusal, or comes
+	// with that attempt's refused activation kept from before the sandbox's row
+	// was deleted. With any other status the outcome above stands.
+	Abandoned     bool `protobuf:"varint,8,opt,name=abandoned,proto3" json:"abandoned,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *GetRuntimeUpgradeResponse) Reset() {
+	*x = GetRuntimeUpgradeResponse{}
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[74]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GetRuntimeUpgradeResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GetRuntimeUpgradeResponse) ProtoMessage() {}
+
+func (x *GetRuntimeUpgradeResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[74]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GetRuntimeUpgradeResponse.ProtoReflect.Descriptor instead.
+func (*GetRuntimeUpgradeResponse) Descriptor() ([]byte, []int) {
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{74}
+}
+
+func (x *GetRuntimeUpgradeResponse) GetStatus() RuntimeUpgradeStatus {
+	if x != nil {
+		return x.Status
+	}
+	return RuntimeUpgradeStatus_RUNTIME_UPGRADE_STATUS_UNSPECIFIED
+}
+
+func (x *GetRuntimeUpgradeResponse) GetPhase() RuntimeUpgradePhase {
+	if x != nil {
+		return x.Phase
+	}
+	return RuntimeUpgradePhase_RUNTIME_UPGRADE_PHASE_UNSPECIFIED
+}
+
+func (x *GetRuntimeUpgradeResponse) GetFailure() string {
+	if x != nil && x.Failure != nil {
+		return *x.Failure
+	}
+	return ""
+}
+
+func (x *GetRuntimeUpgradeResponse) GetActivationClaimed() bool {
+	if x != nil {
+		return x.ActivationClaimed
+	}
+	return false
+}
+
+func (x *GetRuntimeUpgradeResponse) GetAttemptId() string {
+	if x != nil && x.AttemptId != nil {
+		return *x.AttemptId
+	}
+	return ""
+}
+
+func (x *GetRuntimeUpgradeResponse) GetRefusedAttemptId() string {
+	if x != nil && x.RefusedAttemptId != nil {
+		return *x.RefusedAttemptId
+	}
+	return ""
+}
+
+func (x *GetRuntimeUpgradeResponse) GetRefusedAttemptFailure() string {
+	if x != nil && x.RefusedAttemptFailure != nil {
+		return *x.RefusedAttemptFailure
+	}
+	return ""
+}
+
+func (x *GetRuntimeUpgradeResponse) GetAbandoned() bool {
+	if x != nil {
+		return x.Abandoned
+	}
+	return false
+}
+
 type EnableSnapshotsRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	SandboxId     string                 `protobuf:"bytes,1,opt,name=sandbox_id,json=sandboxId,proto3" json:"sandbox_id,omitempty"`
@@ -6449,7 +7724,7 @@ type EnableSnapshotsRequest struct {
 
 func (x *EnableSnapshotsRequest) Reset() {
 	*x = EnableSnapshotsRequest{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[70]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[75]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6461,7 +7736,7 @@ func (x *EnableSnapshotsRequest) String() string {
 func (*EnableSnapshotsRequest) ProtoMessage() {}
 
 func (x *EnableSnapshotsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[70]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[75]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6474,7 +7749,7 @@ func (x *EnableSnapshotsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EnableSnapshotsRequest.ProtoReflect.Descriptor instead.
 func (*EnableSnapshotsRequest) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{70}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{75}
 }
 
 func (x *EnableSnapshotsRequest) GetSandboxId() string {
@@ -6492,7 +7767,7 @@ type EnableSnapshotsResponse struct {
 
 func (x *EnableSnapshotsResponse) Reset() {
 	*x = EnableSnapshotsResponse{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[71]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[76]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6504,7 +7779,7 @@ func (x *EnableSnapshotsResponse) String() string {
 func (*EnableSnapshotsResponse) ProtoMessage() {}
 
 func (x *EnableSnapshotsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[71]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[76]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6517,7 +7792,7 @@ func (x *EnableSnapshotsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EnableSnapshotsResponse.ProtoReflect.Descriptor instead.
 func (*EnableSnapshotsResponse) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{71}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{76}
 }
 
 type DisableSnapshotsRequest struct {
@@ -6529,7 +7804,7 @@ type DisableSnapshotsRequest struct {
 
 func (x *DisableSnapshotsRequest) Reset() {
 	*x = DisableSnapshotsRequest{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[72]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[77]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6541,7 +7816,7 @@ func (x *DisableSnapshotsRequest) String() string {
 func (*DisableSnapshotsRequest) ProtoMessage() {}
 
 func (x *DisableSnapshotsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[72]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[77]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6554,7 +7829,7 @@ func (x *DisableSnapshotsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DisableSnapshotsRequest.ProtoReflect.Descriptor instead.
 func (*DisableSnapshotsRequest) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{72}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{77}
 }
 
 func (x *DisableSnapshotsRequest) GetSandboxId() string {
@@ -6572,7 +7847,7 @@ type DisableSnapshotsResponse struct {
 
 func (x *DisableSnapshotsResponse) Reset() {
 	*x = DisableSnapshotsResponse{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[73]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[78]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6584,7 +7859,7 @@ func (x *DisableSnapshotsResponse) String() string {
 func (*DisableSnapshotsResponse) ProtoMessage() {}
 
 func (x *DisableSnapshotsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[73]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[78]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6597,7 +7872,7 @@ func (x *DisableSnapshotsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DisableSnapshotsResponse.ProtoReflect.Descriptor instead.
 func (*DisableSnapshotsResponse) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{73}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{78}
 }
 
 type ListSnapshotsRequest struct {
@@ -6609,7 +7884,7 @@ type ListSnapshotsRequest struct {
 
 func (x *ListSnapshotsRequest) Reset() {
 	*x = ListSnapshotsRequest{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[74]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[79]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6621,7 +7896,7 @@ func (x *ListSnapshotsRequest) String() string {
 func (*ListSnapshotsRequest) ProtoMessage() {}
 
 func (x *ListSnapshotsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[74]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[79]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6634,7 +7909,7 @@ func (x *ListSnapshotsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListSnapshotsRequest.ProtoReflect.Descriptor instead.
 func (*ListSnapshotsRequest) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{74}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{79}
 }
 
 func (x *ListSnapshotsRequest) GetSandboxIds() []string {
@@ -6653,7 +7928,7 @@ type ListSnapshotsResponse struct {
 
 func (x *ListSnapshotsResponse) Reset() {
 	*x = ListSnapshotsResponse{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[75]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[80]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6665,7 +7940,7 @@ func (x *ListSnapshotsResponse) String() string {
 func (*ListSnapshotsResponse) ProtoMessage() {}
 
 func (x *ListSnapshotsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[75]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[80]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6678,7 +7953,7 @@ func (x *ListSnapshotsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListSnapshotsResponse.ProtoReflect.Descriptor instead.
 func (*ListSnapshotsResponse) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{75}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{80}
 }
 
 func (x *ListSnapshotsResponse) GetSnapshots() []*SnapshotDetail {
@@ -6690,7 +7965,7 @@ func (x *ListSnapshotsResponse) GetSnapshots() []*SnapshotDetail {
 
 type SnapshotDetail struct {
 	state     protoimpl.MessageState `protogen:"open.v1"`
-	Id        string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"` // Snapshot name (e.g. "f-manual-20260410T140000Z") — use for rollback/delete/export
+	Id        string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"` // Snapshot name (e.g. "f-manual-20260410T140000Z") — use for rollback/delete
 	SandboxId string                 `protobuf:"bytes,2,opt,name=sandbox_id,json=sandboxId,proto3" json:"sandbox_id,omitempty"`
 	Type      SnapshotType           `protobuf:"varint,3,opt,name=type,proto3,enum=space.sandbox.manager.v1.SnapshotType" json:"type,omitempty"`
 	// Point-in-time local evidence, not a restore lease. Full snapshots require
@@ -6714,7 +7989,7 @@ type SnapshotDetail struct {
 
 func (x *SnapshotDetail) Reset() {
 	*x = SnapshotDetail{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[76]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[81]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6726,7 +8001,7 @@ func (x *SnapshotDetail) String() string {
 func (*SnapshotDetail) ProtoMessage() {}
 
 func (x *SnapshotDetail) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[76]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[81]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6739,7 +8014,7 @@ func (x *SnapshotDetail) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SnapshotDetail.ProtoReflect.Descriptor instead.
 func (*SnapshotDetail) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{76}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{81}
 }
 
 func (x *SnapshotDetail) GetId() string {
@@ -6854,7 +8129,7 @@ type SnapshotLocation struct {
 
 func (x *SnapshotLocation) Reset() {
 	*x = SnapshotLocation{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[77]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[82]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6866,7 +8141,7 @@ func (x *SnapshotLocation) String() string {
 func (*SnapshotLocation) ProtoMessage() {}
 
 func (x *SnapshotLocation) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[77]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[82]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6879,7 +8154,7 @@ func (x *SnapshotLocation) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SnapshotLocation.ProtoReflect.Descriptor instead.
 func (*SnapshotLocation) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{77}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{82}
 }
 
 func (x *SnapshotLocation) GetLocationType() string {
@@ -6935,7 +8210,7 @@ type DeleteSnapshotsRequest struct {
 
 func (x *DeleteSnapshotsRequest) Reset() {
 	*x = DeleteSnapshotsRequest{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[78]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[83]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6947,7 +8222,7 @@ func (x *DeleteSnapshotsRequest) String() string {
 func (*DeleteSnapshotsRequest) ProtoMessage() {}
 
 func (x *DeleteSnapshotsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[78]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[83]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6960,7 +8235,7 @@ func (x *DeleteSnapshotsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteSnapshotsRequest.ProtoReflect.Descriptor instead.
 func (*DeleteSnapshotsRequest) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{78}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{83}
 }
 
 func (x *DeleteSnapshotsRequest) GetSandboxId() string {
@@ -6993,7 +8268,7 @@ type DeleteSnapshotsResponse struct {
 
 func (x *DeleteSnapshotsResponse) Reset() {
 	*x = DeleteSnapshotsResponse{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[79]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[84]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7005,7 +8280,7 @@ func (x *DeleteSnapshotsResponse) String() string {
 func (*DeleteSnapshotsResponse) ProtoMessage() {}
 
 func (x *DeleteSnapshotsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[79]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[84]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7018,7 +8293,7 @@ func (x *DeleteSnapshotsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteSnapshotsResponse.ProtoReflect.Descriptor instead.
 func (*DeleteSnapshotsResponse) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{79}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{84}
 }
 
 func (x *DeleteSnapshotsResponse) GetDeleted() []string {
@@ -7037,14 +8312,14 @@ type RollbackRequest struct {
 	// Public WorkerApi rejects this field.
 	NetnsPath *string `protobuf:"bytes,4,opt,name=netns_path,json=netnsPath,proto3,oneof" json:"netns_path,omitempty"`
 	// Control-plane-owned identity for the execution created by auto-restart.
-	RouteIdentity *v11.SpaceApiRouteIdentity `protobuf:"bytes,5,opt,name=route_identity,json=routeIdentity,proto3,oneof" json:"route_identity,omitempty"`
+	RouteIdentity *v12.SpaceApiRouteIdentity `protobuf:"bytes,5,opt,name=route_identity,json=routeIdentity,proto3,oneof" json:"route_identity,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *RollbackRequest) Reset() {
 	*x = RollbackRequest{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[80]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[85]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7056,7 +8331,7 @@ func (x *RollbackRequest) String() string {
 func (*RollbackRequest) ProtoMessage() {}
 
 func (x *RollbackRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[80]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[85]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7069,7 +8344,7 @@ func (x *RollbackRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RollbackRequest.ProtoReflect.Descriptor instead.
 func (*RollbackRequest) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{80}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{85}
 }
 
 func (x *RollbackRequest) GetSandboxId() string {
@@ -7100,7 +8375,7 @@ func (x *RollbackRequest) GetNetnsPath() string {
 	return ""
 }
 
-func (x *RollbackRequest) GetRouteIdentity() *v11.SpaceApiRouteIdentity {
+func (x *RollbackRequest) GetRouteIdentity() *v12.SpaceApiRouteIdentity {
 	if x != nil {
 		return x.RouteIdentity
 	}
@@ -7111,14 +8386,14 @@ type RollbackResponse struct {
 	state         protoimpl.MessageState     `protogen:"open.v1"`
 	SandboxId     string                     `protobuf:"bytes,1,opt,name=sandbox_id,json=sandboxId,proto3" json:"sandbox_id,omitempty"`
 	RolledBackTo  string                     `protobuf:"bytes,2,opt,name=rolled_back_to,json=rolledBackTo,proto3" json:"rolled_back_to,omitempty"`
-	RouteIdentity *v11.SpaceApiRouteIdentity `protobuf:"bytes,3,opt,name=route_identity,json=routeIdentity,proto3,oneof" json:"route_identity,omitempty"`
+	RouteIdentity *v12.SpaceApiRouteIdentity `protobuf:"bytes,3,opt,name=route_identity,json=routeIdentity,proto3,oneof" json:"route_identity,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *RollbackResponse) Reset() {
 	*x = RollbackResponse{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[81]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[86]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7130,7 +8405,7 @@ func (x *RollbackResponse) String() string {
 func (*RollbackResponse) ProtoMessage() {}
 
 func (x *RollbackResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[81]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[86]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7143,7 +8418,7 @@ func (x *RollbackResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RollbackResponse.ProtoReflect.Descriptor instead.
 func (*RollbackResponse) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{81}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{86}
 }
 
 func (x *RollbackResponse) GetSandboxId() string {
@@ -7160,7 +8435,7 @@ func (x *RollbackResponse) GetRolledBackTo() string {
 	return ""
 }
 
-func (x *RollbackResponse) GetRouteIdentity() *v11.SpaceApiRouteIdentity {
+func (x *RollbackResponse) GetRouteIdentity() *v12.SpaceApiRouteIdentity {
 	if x != nil {
 		return x.RouteIdentity
 	}
@@ -7176,7 +8451,7 @@ type StatsRequest struct {
 
 func (x *StatsRequest) Reset() {
 	*x = StatsRequest{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[82]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[87]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7188,7 +8463,7 @@ func (x *StatsRequest) String() string {
 func (*StatsRequest) ProtoMessage() {}
 
 func (x *StatsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[82]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[87]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7201,7 +8476,7 @@ func (x *StatsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StatsRequest.ProtoReflect.Descriptor instead.
 func (*StatsRequest) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{82}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{87}
 }
 
 func (x *StatsRequest) GetSandboxId() string {
@@ -7241,7 +8516,7 @@ type StatsResponse struct {
 
 func (x *StatsResponse) Reset() {
 	*x = StatsResponse{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[83]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[88]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7253,7 +8528,7 @@ func (x *StatsResponse) String() string {
 func (*StatsResponse) ProtoMessage() {}
 
 func (x *StatsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[83]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[88]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7266,7 +8541,7 @@ func (x *StatsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StatsResponse.ProtoReflect.Descriptor instead.
 func (*StatsResponse) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{83}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{88}
 }
 
 func (x *StatsResponse) GetSandboxId() string {
@@ -7391,7 +8666,7 @@ type UpdateRequest struct {
 
 func (x *UpdateRequest) Reset() {
 	*x = UpdateRequest{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[84]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[89]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7403,7 +8678,7 @@ func (x *UpdateRequest) String() string {
 func (*UpdateRequest) ProtoMessage() {}
 
 func (x *UpdateRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[84]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[89]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7416,7 +8691,7 @@ func (x *UpdateRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use UpdateRequest.ProtoReflect.Descriptor instead.
 func (*UpdateRequest) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{84}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{89}
 }
 
 func (x *UpdateRequest) GetSandboxId() string {
@@ -7483,7 +8758,7 @@ type UpdateResponse struct {
 
 func (x *UpdateResponse) Reset() {
 	*x = UpdateResponse{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[85]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[90]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7495,7 +8770,7 @@ func (x *UpdateResponse) String() string {
 func (*UpdateResponse) ProtoMessage() {}
 
 func (x *UpdateResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[85]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[90]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7508,7 +8783,7 @@ func (x *UpdateResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use UpdateResponse.ProtoReflect.Descriptor instead.
 func (*UpdateResponse) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{85}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{90}
 }
 
 type SpacedPingGuestRequest struct {
@@ -7520,7 +8795,7 @@ type SpacedPingGuestRequest struct {
 
 func (x *SpacedPingGuestRequest) Reset() {
 	*x = SpacedPingGuestRequest{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[86]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[91]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7532,7 +8807,7 @@ func (x *SpacedPingGuestRequest) String() string {
 func (*SpacedPingGuestRequest) ProtoMessage() {}
 
 func (x *SpacedPingGuestRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[86]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[91]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7545,7 +8820,7 @@ func (x *SpacedPingGuestRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SpacedPingGuestRequest.ProtoReflect.Descriptor instead.
 func (*SpacedPingGuestRequest) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{86}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{91}
 }
 
 func (x *SpacedPingGuestRequest) GetSandboxId() string {
@@ -7563,7 +8838,7 @@ type SpacedPingGuestResponse struct {
 
 func (x *SpacedPingGuestResponse) Reset() {
 	*x = SpacedPingGuestResponse{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[87]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[92]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7575,7 +8850,7 @@ func (x *SpacedPingGuestResponse) String() string {
 func (*SpacedPingGuestResponse) ProtoMessage() {}
 
 func (x *SpacedPingGuestResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[87]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[92]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7588,7 +8863,7 @@ func (x *SpacedPingGuestResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SpacedPingGuestResponse.ProtoReflect.Descriptor instead.
 func (*SpacedPingGuestResponse) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{87}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{92}
 }
 
 type SpacedGetStatusRequest struct {
@@ -7600,7 +8875,7 @@ type SpacedGetStatusRequest struct {
 
 func (x *SpacedGetStatusRequest) Reset() {
 	*x = SpacedGetStatusRequest{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[88]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[93]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7612,7 +8887,7 @@ func (x *SpacedGetStatusRequest) String() string {
 func (*SpacedGetStatusRequest) ProtoMessage() {}
 
 func (x *SpacedGetStatusRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[88]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[93]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7625,7 +8900,7 @@ func (x *SpacedGetStatusRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SpacedGetStatusRequest.ProtoReflect.Descriptor instead.
 func (*SpacedGetStatusRequest) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{88}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{93}
 }
 
 func (x *SpacedGetStatusRequest) GetSandboxId() string {
@@ -7647,7 +8922,7 @@ type SpacedGetStatusResponse struct {
 
 func (x *SpacedGetStatusResponse) Reset() {
 	*x = SpacedGetStatusResponse{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[89]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[94]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7659,7 +8934,7 @@ func (x *SpacedGetStatusResponse) String() string {
 func (*SpacedGetStatusResponse) ProtoMessage() {}
 
 func (x *SpacedGetStatusResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[89]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[94]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7672,7 +8947,7 @@ func (x *SpacedGetStatusResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SpacedGetStatusResponse.ProtoReflect.Descriptor instead.
 func (*SpacedGetStatusResponse) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{89}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{94}
 }
 
 func (x *SpacedGetStatusResponse) GetReady() bool {
@@ -7713,7 +8988,7 @@ type SpacedVersionInfo struct {
 
 func (x *SpacedVersionInfo) Reset() {
 	*x = SpacedVersionInfo{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[90]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[95]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7725,7 +9000,7 @@ func (x *SpacedVersionInfo) String() string {
 func (*SpacedVersionInfo) ProtoMessage() {}
 
 func (x *SpacedVersionInfo) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[90]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[95]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7738,7 +9013,7 @@ func (x *SpacedVersionInfo) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SpacedVersionInfo.ProtoReflect.Descriptor instead.
 func (*SpacedVersionInfo) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{90}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{95}
 }
 
 func (x *SpacedVersionInfo) GetVersion() string {
@@ -7765,7 +9040,7 @@ type SpacedWaitReadyRequest struct {
 
 func (x *SpacedWaitReadyRequest) Reset() {
 	*x = SpacedWaitReadyRequest{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[91]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[96]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7777,7 +9052,7 @@ func (x *SpacedWaitReadyRequest) String() string {
 func (*SpacedWaitReadyRequest) ProtoMessage() {}
 
 func (x *SpacedWaitReadyRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[91]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[96]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7790,7 +9065,7 @@ func (x *SpacedWaitReadyRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SpacedWaitReadyRequest.ProtoReflect.Descriptor instead.
 func (*SpacedWaitReadyRequest) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{91}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{96}
 }
 
 func (x *SpacedWaitReadyRequest) GetSandboxId() string {
@@ -7816,7 +9091,7 @@ type SpacedWaitReadyResponse struct {
 
 func (x *SpacedWaitReadyResponse) Reset() {
 	*x = SpacedWaitReadyResponse{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[92]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[97]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7828,7 +9103,7 @@ func (x *SpacedWaitReadyResponse) String() string {
 func (*SpacedWaitReadyResponse) ProtoMessage() {}
 
 func (x *SpacedWaitReadyResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[92]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[97]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7841,7 +9116,7 @@ func (x *SpacedWaitReadyResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SpacedWaitReadyResponse.ProtoReflect.Descriptor instead.
 func (*SpacedWaitReadyResponse) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{92}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{97}
 }
 
 func (x *SpacedWaitReadyResponse) GetGuestUptime() *durationpb.Duration {
@@ -7854,14 +9129,14 @@ func (x *SpacedWaitReadyResponse) GetGuestUptime() *durationpb.Duration {
 type SpacedStatRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	SandboxId     string                 `protobuf:"bytes,1,opt,name=sandbox_id,json=sandboxId,proto3" json:"sandbox_id,omitempty"`
-	Operation     *v13.StatRequest       `protobuf:"bytes,2,opt,name=operation,proto3" json:"operation,omitempty"`
+	Operation     *v14.StatRequest       `protobuf:"bytes,2,opt,name=operation,proto3" json:"operation,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *SpacedStatRequest) Reset() {
 	*x = SpacedStatRequest{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[93]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[98]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7873,7 +9148,7 @@ func (x *SpacedStatRequest) String() string {
 func (*SpacedStatRequest) ProtoMessage() {}
 
 func (x *SpacedStatRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[93]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[98]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7886,7 +9161,7 @@ func (x *SpacedStatRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SpacedStatRequest.ProtoReflect.Descriptor instead.
 func (*SpacedStatRequest) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{93}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{98}
 }
 
 func (x *SpacedStatRequest) GetSandboxId() string {
@@ -7896,7 +9171,7 @@ func (x *SpacedStatRequest) GetSandboxId() string {
 	return ""
 }
 
-func (x *SpacedStatRequest) GetOperation() *v13.StatRequest {
+func (x *SpacedStatRequest) GetOperation() *v14.StatRequest {
 	if x != nil {
 		return x.Operation
 	}
@@ -7906,14 +9181,14 @@ func (x *SpacedStatRequest) GetOperation() *v13.StatRequest {
 type SpacedListRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	SandboxId     string                 `protobuf:"bytes,1,opt,name=sandbox_id,json=sandboxId,proto3" json:"sandbox_id,omitempty"`
-	Operation     *v13.ListRequest       `protobuf:"bytes,2,opt,name=operation,proto3" json:"operation,omitempty"`
+	Operation     *v14.ListRequest       `protobuf:"bytes,2,opt,name=operation,proto3" json:"operation,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *SpacedListRequest) Reset() {
 	*x = SpacedListRequest{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[94]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[99]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7925,7 +9200,7 @@ func (x *SpacedListRequest) String() string {
 func (*SpacedListRequest) ProtoMessage() {}
 
 func (x *SpacedListRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[94]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[99]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7938,7 +9213,7 @@ func (x *SpacedListRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SpacedListRequest.ProtoReflect.Descriptor instead.
 func (*SpacedListRequest) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{94}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{99}
 }
 
 func (x *SpacedListRequest) GetSandboxId() string {
@@ -7948,7 +9223,7 @@ func (x *SpacedListRequest) GetSandboxId() string {
 	return ""
 }
 
-func (x *SpacedListRequest) GetOperation() *v13.ListRequest {
+func (x *SpacedListRequest) GetOperation() *v14.ListRequest {
 	if x != nil {
 		return x.Operation
 	}
@@ -7958,14 +9233,14 @@ func (x *SpacedListRequest) GetOperation() *v13.ListRequest {
 type SpacedReadRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	SandboxId     string                 `protobuf:"bytes,1,opt,name=sandbox_id,json=sandboxId,proto3" json:"sandbox_id,omitempty"`
-	Operation     *v13.ReadRequest       `protobuf:"bytes,2,opt,name=operation,proto3" json:"operation,omitempty"`
+	Operation     *v14.ReadRequest       `protobuf:"bytes,2,opt,name=operation,proto3" json:"operation,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *SpacedReadRequest) Reset() {
 	*x = SpacedReadRequest{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[95]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[100]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7977,7 +9252,7 @@ func (x *SpacedReadRequest) String() string {
 func (*SpacedReadRequest) ProtoMessage() {}
 
 func (x *SpacedReadRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[95]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[100]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7990,7 +9265,7 @@ func (x *SpacedReadRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SpacedReadRequest.ProtoReflect.Descriptor instead.
 func (*SpacedReadRequest) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{95}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{100}
 }
 
 func (x *SpacedReadRequest) GetSandboxId() string {
@@ -8000,7 +9275,7 @@ func (x *SpacedReadRequest) GetSandboxId() string {
 	return ""
 }
 
-func (x *SpacedReadRequest) GetOperation() *v13.ReadRequest {
+func (x *SpacedReadRequest) GetOperation() *v14.ReadRequest {
 	if x != nil {
 		return x.Operation
 	}
@@ -8010,14 +9285,14 @@ func (x *SpacedReadRequest) GetOperation() *v13.ReadRequest {
 type SpacedWriteRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	SandboxId     string                 `protobuf:"bytes,1,opt,name=sandbox_id,json=sandboxId,proto3" json:"sandbox_id,omitempty"`
-	Operation     *v13.WriteRequest      `protobuf:"bytes,2,opt,name=operation,proto3" json:"operation,omitempty"`
+	Operation     *v14.WriteRequest      `protobuf:"bytes,2,opt,name=operation,proto3" json:"operation,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *SpacedWriteRequest) Reset() {
 	*x = SpacedWriteRequest{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[96]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[101]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8029,7 +9304,7 @@ func (x *SpacedWriteRequest) String() string {
 func (*SpacedWriteRequest) ProtoMessage() {}
 
 func (x *SpacedWriteRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[96]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[101]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8042,7 +9317,7 @@ func (x *SpacedWriteRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SpacedWriteRequest.ProtoReflect.Descriptor instead.
 func (*SpacedWriteRequest) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{96}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{101}
 }
 
 func (x *SpacedWriteRequest) GetSandboxId() string {
@@ -8052,7 +9327,7 @@ func (x *SpacedWriteRequest) GetSandboxId() string {
 	return ""
 }
 
-func (x *SpacedWriteRequest) GetOperation() *v13.WriteRequest {
+func (x *SpacedWriteRequest) GetOperation() *v14.WriteRequest {
 	if x != nil {
 		return x.Operation
 	}
@@ -8062,14 +9337,14 @@ func (x *SpacedWriteRequest) GetOperation() *v13.WriteRequest {
 type SpacedWriteBatchRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	SandboxId     string                 `protobuf:"bytes,1,opt,name=sandbox_id,json=sandboxId,proto3" json:"sandbox_id,omitempty"`
-	Operation     *v13.WriteBatchRequest `protobuf:"bytes,2,opt,name=operation,proto3" json:"operation,omitempty"`
+	Operation     *v14.WriteBatchRequest `protobuf:"bytes,2,opt,name=operation,proto3" json:"operation,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *SpacedWriteBatchRequest) Reset() {
 	*x = SpacedWriteBatchRequest{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[97]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[102]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8081,7 +9356,7 @@ func (x *SpacedWriteBatchRequest) String() string {
 func (*SpacedWriteBatchRequest) ProtoMessage() {}
 
 func (x *SpacedWriteBatchRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[97]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[102]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8094,7 +9369,7 @@ func (x *SpacedWriteBatchRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SpacedWriteBatchRequest.ProtoReflect.Descriptor instead.
 func (*SpacedWriteBatchRequest) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{97}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{102}
 }
 
 func (x *SpacedWriteBatchRequest) GetSandboxId() string {
@@ -8104,7 +9379,7 @@ func (x *SpacedWriteBatchRequest) GetSandboxId() string {
 	return ""
 }
 
-func (x *SpacedWriteBatchRequest) GetOperation() *v13.WriteBatchRequest {
+func (x *SpacedWriteBatchRequest) GetOperation() *v14.WriteBatchRequest {
 	if x != nil {
 		return x.Operation
 	}
@@ -8114,14 +9389,14 @@ func (x *SpacedWriteBatchRequest) GetOperation() *v13.WriteBatchRequest {
 type SpacedMkdirRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	SandboxId     string                 `protobuf:"bytes,1,opt,name=sandbox_id,json=sandboxId,proto3" json:"sandbox_id,omitempty"`
-	Operation     *v13.MkdirRequest      `protobuf:"bytes,2,opt,name=operation,proto3" json:"operation,omitempty"`
+	Operation     *v14.MkdirRequest      `protobuf:"bytes,2,opt,name=operation,proto3" json:"operation,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *SpacedMkdirRequest) Reset() {
 	*x = SpacedMkdirRequest{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[98]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[103]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8133,7 +9408,7 @@ func (x *SpacedMkdirRequest) String() string {
 func (*SpacedMkdirRequest) ProtoMessage() {}
 
 func (x *SpacedMkdirRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[98]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[103]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8146,7 +9421,7 @@ func (x *SpacedMkdirRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SpacedMkdirRequest.ProtoReflect.Descriptor instead.
 func (*SpacedMkdirRequest) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{98}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{103}
 }
 
 func (x *SpacedMkdirRequest) GetSandboxId() string {
@@ -8156,7 +9431,7 @@ func (x *SpacedMkdirRequest) GetSandboxId() string {
 	return ""
 }
 
-func (x *SpacedMkdirRequest) GetOperation() *v13.MkdirRequest {
+func (x *SpacedMkdirRequest) GetOperation() *v14.MkdirRequest {
 	if x != nil {
 		return x.Operation
 	}
@@ -8166,14 +9441,14 @@ func (x *SpacedMkdirRequest) GetOperation() *v13.MkdirRequest {
 type SpacedRemoveRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	SandboxId     string                 `protobuf:"bytes,1,opt,name=sandbox_id,json=sandboxId,proto3" json:"sandbox_id,omitempty"`
-	Operation     *v13.RemoveRequest     `protobuf:"bytes,2,opt,name=operation,proto3" json:"operation,omitempty"`
+	Operation     *v14.RemoveRequest     `protobuf:"bytes,2,opt,name=operation,proto3" json:"operation,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *SpacedRemoveRequest) Reset() {
 	*x = SpacedRemoveRequest{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[99]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[104]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8185,7 +9460,7 @@ func (x *SpacedRemoveRequest) String() string {
 func (*SpacedRemoveRequest) ProtoMessage() {}
 
 func (x *SpacedRemoveRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[99]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[104]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8198,7 +9473,7 @@ func (x *SpacedRemoveRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SpacedRemoveRequest.ProtoReflect.Descriptor instead.
 func (*SpacedRemoveRequest) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{99}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{104}
 }
 
 func (x *SpacedRemoveRequest) GetSandboxId() string {
@@ -8208,7 +9483,7 @@ func (x *SpacedRemoveRequest) GetSandboxId() string {
 	return ""
 }
 
-func (x *SpacedRemoveRequest) GetOperation() *v13.RemoveRequest {
+func (x *SpacedRemoveRequest) GetOperation() *v14.RemoveRequest {
 	if x != nil {
 		return x.Operation
 	}
@@ -8218,14 +9493,14 @@ func (x *SpacedRemoveRequest) GetOperation() *v13.RemoveRequest {
 type SpacedRenameRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	SandboxId     string                 `protobuf:"bytes,1,opt,name=sandbox_id,json=sandboxId,proto3" json:"sandbox_id,omitempty"`
-	Operation     *v13.RenameRequest     `protobuf:"bytes,2,opt,name=operation,proto3" json:"operation,omitempty"`
+	Operation     *v14.RenameRequest     `protobuf:"bytes,2,opt,name=operation,proto3" json:"operation,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *SpacedRenameRequest) Reset() {
 	*x = SpacedRenameRequest{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[100]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[105]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8237,7 +9512,7 @@ func (x *SpacedRenameRequest) String() string {
 func (*SpacedRenameRequest) ProtoMessage() {}
 
 func (x *SpacedRenameRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[100]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[105]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8250,7 +9525,7 @@ func (x *SpacedRenameRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SpacedRenameRequest.ProtoReflect.Descriptor instead.
 func (*SpacedRenameRequest) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{100}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{105}
 }
 
 func (x *SpacedRenameRequest) GetSandboxId() string {
@@ -8260,7 +9535,7 @@ func (x *SpacedRenameRequest) GetSandboxId() string {
 	return ""
 }
 
-func (x *SpacedRenameRequest) GetOperation() *v13.RenameRequest {
+func (x *SpacedRenameRequest) GetOperation() *v14.RenameRequest {
 	if x != nil {
 		return x.Operation
 	}
@@ -8270,14 +9545,14 @@ func (x *SpacedRenameRequest) GetOperation() *v13.RenameRequest {
 type SpacedNormalizeWatchRootRequest struct {
 	state         protoimpl.MessageState         `protogen:"open.v1"`
 	SandboxId     string                         `protobuf:"bytes,1,opt,name=sandbox_id,json=sandboxId,proto3" json:"sandbox_id,omitempty"`
-	Operation     *v13.NormalizeWatchRootRequest `protobuf:"bytes,2,opt,name=operation,proto3" json:"operation,omitempty"`
+	Operation     *v14.NormalizeWatchRootRequest `protobuf:"bytes,2,opt,name=operation,proto3" json:"operation,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *SpacedNormalizeWatchRootRequest) Reset() {
 	*x = SpacedNormalizeWatchRootRequest{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[101]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[106]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8289,7 +9564,7 @@ func (x *SpacedNormalizeWatchRootRequest) String() string {
 func (*SpacedNormalizeWatchRootRequest) ProtoMessage() {}
 
 func (x *SpacedNormalizeWatchRootRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[101]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[106]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8302,7 +9577,7 @@ func (x *SpacedNormalizeWatchRootRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SpacedNormalizeWatchRootRequest.ProtoReflect.Descriptor instead.
 func (*SpacedNormalizeWatchRootRequest) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{101}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{106}
 }
 
 func (x *SpacedNormalizeWatchRootRequest) GetSandboxId() string {
@@ -8312,7 +9587,7 @@ func (x *SpacedNormalizeWatchRootRequest) GetSandboxId() string {
 	return ""
 }
 
-func (x *SpacedNormalizeWatchRootRequest) GetOperation() *v13.NormalizeWatchRootRequest {
+func (x *SpacedNormalizeWatchRootRequest) GetOperation() *v14.NormalizeWatchRootRequest {
 	if x != nil {
 		return x.Operation
 	}
@@ -8322,14 +9597,14 @@ func (x *SpacedNormalizeWatchRootRequest) GetOperation() *v13.NormalizeWatchRoot
 type SpacedWatchRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	SandboxId     string                 `protobuf:"bytes,1,opt,name=sandbox_id,json=sandboxId,proto3" json:"sandbox_id,omitempty"`
-	Operation     *v13.WatchRequest      `protobuf:"bytes,2,opt,name=operation,proto3" json:"operation,omitempty"`
+	Operation     *v14.WatchRequest      `protobuf:"bytes,2,opt,name=operation,proto3" json:"operation,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *SpacedWatchRequest) Reset() {
 	*x = SpacedWatchRequest{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[102]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[107]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8341,7 +9616,7 @@ func (x *SpacedWatchRequest) String() string {
 func (*SpacedWatchRequest) ProtoMessage() {}
 
 func (x *SpacedWatchRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[102]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[107]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8354,7 +9629,7 @@ func (x *SpacedWatchRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SpacedWatchRequest.ProtoReflect.Descriptor instead.
 func (*SpacedWatchRequest) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{102}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{107}
 }
 
 func (x *SpacedWatchRequest) GetSandboxId() string {
@@ -8364,7 +9639,7 @@ func (x *SpacedWatchRequest) GetSandboxId() string {
 	return ""
 }
 
-func (x *SpacedWatchRequest) GetOperation() *v13.WatchRequest {
+func (x *SpacedWatchRequest) GetOperation() *v14.WatchRequest {
 	if x != nil {
 		return x.Operation
 	}
@@ -8374,14 +9649,14 @@ func (x *SpacedWatchRequest) GetOperation() *v13.WatchRequest {
 type SpacedCreateWatcherRequest struct {
 	state         protoimpl.MessageState    `protogen:"open.v1"`
 	SandboxId     string                    `protobuf:"bytes,1,opt,name=sandbox_id,json=sandboxId,proto3" json:"sandbox_id,omitempty"`
-	Operation     *v13.CreateWatcherRequest `protobuf:"bytes,2,opt,name=operation,proto3" json:"operation,omitempty"`
+	Operation     *v14.CreateWatcherRequest `protobuf:"bytes,2,opt,name=operation,proto3" json:"operation,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *SpacedCreateWatcherRequest) Reset() {
 	*x = SpacedCreateWatcherRequest{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[103]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[108]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8393,7 +9668,7 @@ func (x *SpacedCreateWatcherRequest) String() string {
 func (*SpacedCreateWatcherRequest) ProtoMessage() {}
 
 func (x *SpacedCreateWatcherRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[103]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[108]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8406,7 +9681,7 @@ func (x *SpacedCreateWatcherRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SpacedCreateWatcherRequest.ProtoReflect.Descriptor instead.
 func (*SpacedCreateWatcherRequest) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{103}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{108}
 }
 
 func (x *SpacedCreateWatcherRequest) GetSandboxId() string {
@@ -8416,7 +9691,7 @@ func (x *SpacedCreateWatcherRequest) GetSandboxId() string {
 	return ""
 }
 
-func (x *SpacedCreateWatcherRequest) GetOperation() *v13.CreateWatcherRequest {
+func (x *SpacedCreateWatcherRequest) GetOperation() *v14.CreateWatcherRequest {
 	if x != nil {
 		return x.Operation
 	}
@@ -8426,14 +9701,14 @@ func (x *SpacedCreateWatcherRequest) GetOperation() *v13.CreateWatcherRequest {
 type SpacedGetWatcherEventsRequest struct {
 	state         protoimpl.MessageState       `protogen:"open.v1"`
 	SandboxId     string                       `protobuf:"bytes,1,opt,name=sandbox_id,json=sandboxId,proto3" json:"sandbox_id,omitempty"`
-	Operation     *v13.GetWatcherEventsRequest `protobuf:"bytes,2,opt,name=operation,proto3" json:"operation,omitempty"`
+	Operation     *v14.GetWatcherEventsRequest `protobuf:"bytes,2,opt,name=operation,proto3" json:"operation,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *SpacedGetWatcherEventsRequest) Reset() {
 	*x = SpacedGetWatcherEventsRequest{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[104]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[109]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8445,7 +9720,7 @@ func (x *SpacedGetWatcherEventsRequest) String() string {
 func (*SpacedGetWatcherEventsRequest) ProtoMessage() {}
 
 func (x *SpacedGetWatcherEventsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[104]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[109]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8458,7 +9733,7 @@ func (x *SpacedGetWatcherEventsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SpacedGetWatcherEventsRequest.ProtoReflect.Descriptor instead.
 func (*SpacedGetWatcherEventsRequest) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{104}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{109}
 }
 
 func (x *SpacedGetWatcherEventsRequest) GetSandboxId() string {
@@ -8468,7 +9743,7 @@ func (x *SpacedGetWatcherEventsRequest) GetSandboxId() string {
 	return ""
 }
 
-func (x *SpacedGetWatcherEventsRequest) GetOperation() *v13.GetWatcherEventsRequest {
+func (x *SpacedGetWatcherEventsRequest) GetOperation() *v14.GetWatcherEventsRequest {
 	if x != nil {
 		return x.Operation
 	}
@@ -8478,14 +9753,14 @@ func (x *SpacedGetWatcherEventsRequest) GetOperation() *v13.GetWatcherEventsRequ
 type SpacedRemoveWatcherRequest struct {
 	state         protoimpl.MessageState    `protogen:"open.v1"`
 	SandboxId     string                    `protobuf:"bytes,1,opt,name=sandbox_id,json=sandboxId,proto3" json:"sandbox_id,omitempty"`
-	Operation     *v13.RemoveWatcherRequest `protobuf:"bytes,2,opt,name=operation,proto3" json:"operation,omitempty"`
+	Operation     *v14.RemoveWatcherRequest `protobuf:"bytes,2,opt,name=operation,proto3" json:"operation,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *SpacedRemoveWatcherRequest) Reset() {
 	*x = SpacedRemoveWatcherRequest{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[105]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[110]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8497,7 +9772,7 @@ func (x *SpacedRemoveWatcherRequest) String() string {
 func (*SpacedRemoveWatcherRequest) ProtoMessage() {}
 
 func (x *SpacedRemoveWatcherRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[105]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[110]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8510,7 +9785,7 @@ func (x *SpacedRemoveWatcherRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SpacedRemoveWatcherRequest.ProtoReflect.Descriptor instead.
 func (*SpacedRemoveWatcherRequest) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{105}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{110}
 }
 
 func (x *SpacedRemoveWatcherRequest) GetSandboxId() string {
@@ -8520,7 +9795,7 @@ func (x *SpacedRemoveWatcherRequest) GetSandboxId() string {
 	return ""
 }
 
-func (x *SpacedRemoveWatcherRequest) GetOperation() *v13.RemoveWatcherRequest {
+func (x *SpacedRemoveWatcherRequest) GetOperation() *v14.RemoveWatcherRequest {
 	if x != nil {
 		return x.Operation
 	}
@@ -8530,14 +9805,14 @@ func (x *SpacedRemoveWatcherRequest) GetOperation() *v13.RemoveWatcherRequest {
 type SpacedEnableFileChangesRequest struct {
 	state         protoimpl.MessageState        `protogen:"open.v1"`
 	SandboxId     string                        `protobuf:"bytes,1,opt,name=sandbox_id,json=sandboxId,proto3" json:"sandbox_id,omitempty"`
-	Operation     *v13.EnableFileChangesRequest `protobuf:"bytes,2,opt,name=operation,proto3" json:"operation,omitempty"`
+	Operation     *v14.EnableFileChangesRequest `protobuf:"bytes,2,opt,name=operation,proto3" json:"operation,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *SpacedEnableFileChangesRequest) Reset() {
 	*x = SpacedEnableFileChangesRequest{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[106]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[111]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8549,7 +9824,7 @@ func (x *SpacedEnableFileChangesRequest) String() string {
 func (*SpacedEnableFileChangesRequest) ProtoMessage() {}
 
 func (x *SpacedEnableFileChangesRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[106]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[111]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8562,7 +9837,7 @@ func (x *SpacedEnableFileChangesRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SpacedEnableFileChangesRequest.ProtoReflect.Descriptor instead.
 func (*SpacedEnableFileChangesRequest) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{106}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{111}
 }
 
 func (x *SpacedEnableFileChangesRequest) GetSandboxId() string {
@@ -8572,7 +9847,7 @@ func (x *SpacedEnableFileChangesRequest) GetSandboxId() string {
 	return ""
 }
 
-func (x *SpacedEnableFileChangesRequest) GetOperation() *v13.EnableFileChangesRequest {
+func (x *SpacedEnableFileChangesRequest) GetOperation() *v14.EnableFileChangesRequest {
 	if x != nil {
 		return x.Operation
 	}
@@ -8582,14 +9857,14 @@ func (x *SpacedEnableFileChangesRequest) GetOperation() *v13.EnableFileChangesRe
 type SpacedDisableFileChangesRequest struct {
 	state         protoimpl.MessageState         `protogen:"open.v1"`
 	SandboxId     string                         `protobuf:"bytes,1,opt,name=sandbox_id,json=sandboxId,proto3" json:"sandbox_id,omitempty"`
-	Operation     *v13.DisableFileChangesRequest `protobuf:"bytes,2,opt,name=operation,proto3" json:"operation,omitempty"`
+	Operation     *v14.DisableFileChangesRequest `protobuf:"bytes,2,opt,name=operation,proto3" json:"operation,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *SpacedDisableFileChangesRequest) Reset() {
 	*x = SpacedDisableFileChangesRequest{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[107]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[112]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8601,7 +9876,7 @@ func (x *SpacedDisableFileChangesRequest) String() string {
 func (*SpacedDisableFileChangesRequest) ProtoMessage() {}
 
 func (x *SpacedDisableFileChangesRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[107]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[112]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8614,7 +9889,7 @@ func (x *SpacedDisableFileChangesRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SpacedDisableFileChangesRequest.ProtoReflect.Descriptor instead.
 func (*SpacedDisableFileChangesRequest) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{107}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{112}
 }
 
 func (x *SpacedDisableFileChangesRequest) GetSandboxId() string {
@@ -8624,7 +9899,7 @@ func (x *SpacedDisableFileChangesRequest) GetSandboxId() string {
 	return ""
 }
 
-func (x *SpacedDisableFileChangesRequest) GetOperation() *v13.DisableFileChangesRequest {
+func (x *SpacedDisableFileChangesRequest) GetOperation() *v14.DisableFileChangesRequest {
 	if x != nil {
 		return x.Operation
 	}
@@ -8634,14 +9909,14 @@ func (x *SpacedDisableFileChangesRequest) GetOperation() *v13.DisableFileChanges
 type SpacedGetModifiedFilesRequest struct {
 	state         protoimpl.MessageState       `protogen:"open.v1"`
 	SandboxId     string                       `protobuf:"bytes,1,opt,name=sandbox_id,json=sandboxId,proto3" json:"sandbox_id,omitempty"`
-	Operation     *v13.GetModifiedFilesRequest `protobuf:"bytes,2,opt,name=operation,proto3" json:"operation,omitempty"`
+	Operation     *v14.GetModifiedFilesRequest `protobuf:"bytes,2,opt,name=operation,proto3" json:"operation,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *SpacedGetModifiedFilesRequest) Reset() {
 	*x = SpacedGetModifiedFilesRequest{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[108]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[113]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8653,7 +9928,7 @@ func (x *SpacedGetModifiedFilesRequest) String() string {
 func (*SpacedGetModifiedFilesRequest) ProtoMessage() {}
 
 func (x *SpacedGetModifiedFilesRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[108]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[113]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8666,7 +9941,7 @@ func (x *SpacedGetModifiedFilesRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SpacedGetModifiedFilesRequest.ProtoReflect.Descriptor instead.
 func (*SpacedGetModifiedFilesRequest) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{108}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{113}
 }
 
 func (x *SpacedGetModifiedFilesRequest) GetSandboxId() string {
@@ -8676,7 +9951,7 @@ func (x *SpacedGetModifiedFilesRequest) GetSandboxId() string {
 	return ""
 }
 
-func (x *SpacedGetModifiedFilesRequest) GetOperation() *v13.GetModifiedFilesRequest {
+func (x *SpacedGetModifiedFilesRequest) GetOperation() *v14.GetModifiedFilesRequest {
 	if x != nil {
 		return x.Operation
 	}
@@ -8686,14 +9961,14 @@ func (x *SpacedGetModifiedFilesRequest) GetOperation() *v13.GetModifiedFilesRequ
 type SpacedStartProcessRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	SandboxId     string                 `protobuf:"bytes,1,opt,name=sandbox_id,json=sandboxId,proto3" json:"sandbox_id,omitempty"`
-	Operation     *v13.StartRequest      `protobuf:"bytes,2,opt,name=operation,proto3" json:"operation,omitempty"`
+	Operation     *v14.StartRequest      `protobuf:"bytes,2,opt,name=operation,proto3" json:"operation,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *SpacedStartProcessRequest) Reset() {
 	*x = SpacedStartProcessRequest{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[109]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[114]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8705,7 +9980,7 @@ func (x *SpacedStartProcessRequest) String() string {
 func (*SpacedStartProcessRequest) ProtoMessage() {}
 
 func (x *SpacedStartProcessRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[109]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[114]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8718,7 +9993,7 @@ func (x *SpacedStartProcessRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SpacedStartProcessRequest.ProtoReflect.Descriptor instead.
 func (*SpacedStartProcessRequest) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{109}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{114}
 }
 
 func (x *SpacedStartProcessRequest) GetSandboxId() string {
@@ -8728,7 +10003,7 @@ func (x *SpacedStartProcessRequest) GetSandboxId() string {
 	return ""
 }
 
-func (x *SpacedStartProcessRequest) GetOperation() *v13.StartRequest {
+func (x *SpacedStartProcessRequest) GetOperation() *v14.StartRequest {
 	if x != nil {
 		return x.Operation
 	}
@@ -8738,14 +10013,14 @@ func (x *SpacedStartProcessRequest) GetOperation() *v13.StartRequest {
 type SpacedConnectProcessRequest struct {
 	state         protoimpl.MessageState     `protogen:"open.v1"`
 	SandboxId     string                     `protobuf:"bytes,1,opt,name=sandbox_id,json=sandboxId,proto3" json:"sandbox_id,omitempty"`
-	Operation     *v13.ConnectProcessRequest `protobuf:"bytes,2,opt,name=operation,proto3" json:"operation,omitempty"`
+	Operation     *v14.ConnectProcessRequest `protobuf:"bytes,2,opt,name=operation,proto3" json:"operation,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *SpacedConnectProcessRequest) Reset() {
 	*x = SpacedConnectProcessRequest{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[110]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[115]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8757,7 +10032,7 @@ func (x *SpacedConnectProcessRequest) String() string {
 func (*SpacedConnectProcessRequest) ProtoMessage() {}
 
 func (x *SpacedConnectProcessRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[110]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[115]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8770,7 +10045,7 @@ func (x *SpacedConnectProcessRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SpacedConnectProcessRequest.ProtoReflect.Descriptor instead.
 func (*SpacedConnectProcessRequest) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{110}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{115}
 }
 
 func (x *SpacedConnectProcessRequest) GetSandboxId() string {
@@ -8780,7 +10055,7 @@ func (x *SpacedConnectProcessRequest) GetSandboxId() string {
 	return ""
 }
 
-func (x *SpacedConnectProcessRequest) GetOperation() *v13.ConnectProcessRequest {
+func (x *SpacedConnectProcessRequest) GetOperation() *v14.ConnectProcessRequest {
 	if x != nil {
 		return x.Operation
 	}
@@ -8790,14 +10065,14 @@ func (x *SpacedConnectProcessRequest) GetOperation() *v13.ConnectProcessRequest 
 type SpacedListProcessesRequest struct {
 	state         protoimpl.MessageState    `protogen:"open.v1"`
 	SandboxId     string                    `protobuf:"bytes,1,opt,name=sandbox_id,json=sandboxId,proto3" json:"sandbox_id,omitempty"`
-	Operation     *v13.ListProcessesRequest `protobuf:"bytes,2,opt,name=operation,proto3" json:"operation,omitempty"`
+	Operation     *v14.ListProcessesRequest `protobuf:"bytes,2,opt,name=operation,proto3" json:"operation,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *SpacedListProcessesRequest) Reset() {
 	*x = SpacedListProcessesRequest{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[111]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[116]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8809,7 +10084,7 @@ func (x *SpacedListProcessesRequest) String() string {
 func (*SpacedListProcessesRequest) ProtoMessage() {}
 
 func (x *SpacedListProcessesRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[111]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[116]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8822,7 +10097,7 @@ func (x *SpacedListProcessesRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SpacedListProcessesRequest.ProtoReflect.Descriptor instead.
 func (*SpacedListProcessesRequest) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{111}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{116}
 }
 
 func (x *SpacedListProcessesRequest) GetSandboxId() string {
@@ -8832,7 +10107,7 @@ func (x *SpacedListProcessesRequest) GetSandboxId() string {
 	return ""
 }
 
-func (x *SpacedListProcessesRequest) GetOperation() *v13.ListProcessesRequest {
+func (x *SpacedListProcessesRequest) GetOperation() *v14.ListProcessesRequest {
 	if x != nil {
 		return x.Operation
 	}
@@ -8841,14 +10116,14 @@ func (x *SpacedListProcessesRequest) GetOperation() *v13.ListProcessesRequest {
 
 type SpacedListProcessesResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
-	Processes     []*v13.ProcessInfo     `protobuf:"bytes,1,rep,name=processes,proto3" json:"processes,omitempty"`
+	Processes     []*v14.ProcessInfo     `protobuf:"bytes,1,rep,name=processes,proto3" json:"processes,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *SpacedListProcessesResponse) Reset() {
 	*x = SpacedListProcessesResponse{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[112]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[117]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8860,7 +10135,7 @@ func (x *SpacedListProcessesResponse) String() string {
 func (*SpacedListProcessesResponse) ProtoMessage() {}
 
 func (x *SpacedListProcessesResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[112]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[117]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8873,10 +10148,10 @@ func (x *SpacedListProcessesResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SpacedListProcessesResponse.ProtoReflect.Descriptor instead.
 func (*SpacedListProcessesResponse) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{112}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{117}
 }
 
-func (x *SpacedListProcessesResponse) GetProcesses() []*v13.ProcessInfo {
+func (x *SpacedListProcessesResponse) GetProcesses() []*v14.ProcessInfo {
 	if x != nil {
 		return x.Processes
 	}
@@ -8886,14 +10161,14 @@ func (x *SpacedListProcessesResponse) GetProcesses() []*v13.ProcessInfo {
 type SpacedSendSignalRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	SandboxId     string                 `protobuf:"bytes,1,opt,name=sandbox_id,json=sandboxId,proto3" json:"sandbox_id,omitempty"`
-	Operation     *v13.SendSignalRequest `protobuf:"bytes,2,opt,name=operation,proto3" json:"operation,omitempty"`
+	Operation     *v14.SendSignalRequest `protobuf:"bytes,2,opt,name=operation,proto3" json:"operation,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *SpacedSendSignalRequest) Reset() {
 	*x = SpacedSendSignalRequest{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[113]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[118]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8905,7 +10180,7 @@ func (x *SpacedSendSignalRequest) String() string {
 func (*SpacedSendSignalRequest) ProtoMessage() {}
 
 func (x *SpacedSendSignalRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[113]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[118]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8918,7 +10193,7 @@ func (x *SpacedSendSignalRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SpacedSendSignalRequest.ProtoReflect.Descriptor instead.
 func (*SpacedSendSignalRequest) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{113}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{118}
 }
 
 func (x *SpacedSendSignalRequest) GetSandboxId() string {
@@ -8928,7 +10203,7 @@ func (x *SpacedSendSignalRequest) GetSandboxId() string {
 	return ""
 }
 
-func (x *SpacedSendSignalRequest) GetOperation() *v13.SendSignalRequest {
+func (x *SpacedSendSignalRequest) GetOperation() *v14.SendSignalRequest {
 	if x != nil {
 		return x.Operation
 	}
@@ -8938,14 +10213,14 @@ func (x *SpacedSendSignalRequest) GetOperation() *v13.SendSignalRequest {
 type SpacedSendInputRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	SandboxId     string                 `protobuf:"bytes,1,opt,name=sandbox_id,json=sandboxId,proto3" json:"sandbox_id,omitempty"`
-	Operation     *v13.SendInputRequest  `protobuf:"bytes,2,opt,name=operation,proto3" json:"operation,omitempty"`
+	Operation     *v14.SendInputRequest  `protobuf:"bytes,2,opt,name=operation,proto3" json:"operation,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *SpacedSendInputRequest) Reset() {
 	*x = SpacedSendInputRequest{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[114]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[119]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8957,7 +10232,7 @@ func (x *SpacedSendInputRequest) String() string {
 func (*SpacedSendInputRequest) ProtoMessage() {}
 
 func (x *SpacedSendInputRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[114]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[119]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8970,7 +10245,7 @@ func (x *SpacedSendInputRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SpacedSendInputRequest.ProtoReflect.Descriptor instead.
 func (*SpacedSendInputRequest) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{114}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{119}
 }
 
 func (x *SpacedSendInputRequest) GetSandboxId() string {
@@ -8980,7 +10255,7 @@ func (x *SpacedSendInputRequest) GetSandboxId() string {
 	return ""
 }
 
-func (x *SpacedSendInputRequest) GetOperation() *v13.SendInputRequest {
+func (x *SpacedSendInputRequest) GetOperation() *v14.SendInputRequest {
 	if x != nil {
 		return x.Operation
 	}
@@ -8990,14 +10265,14 @@ func (x *SpacedSendInputRequest) GetOperation() *v13.SendInputRequest {
 type SpacedCloseStdinRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	SandboxId     string                 `protobuf:"bytes,1,opt,name=sandbox_id,json=sandboxId,proto3" json:"sandbox_id,omitempty"`
-	Operation     *v13.CloseStdinRequest `protobuf:"bytes,2,opt,name=operation,proto3" json:"operation,omitempty"`
+	Operation     *v14.CloseStdinRequest `protobuf:"bytes,2,opt,name=operation,proto3" json:"operation,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *SpacedCloseStdinRequest) Reset() {
 	*x = SpacedCloseStdinRequest{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[115]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[120]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -9009,7 +10284,7 @@ func (x *SpacedCloseStdinRequest) String() string {
 func (*SpacedCloseStdinRequest) ProtoMessage() {}
 
 func (x *SpacedCloseStdinRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[115]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[120]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -9022,7 +10297,7 @@ func (x *SpacedCloseStdinRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SpacedCloseStdinRequest.ProtoReflect.Descriptor instead.
 func (*SpacedCloseStdinRequest) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{115}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{120}
 }
 
 func (x *SpacedCloseStdinRequest) GetSandboxId() string {
@@ -9032,7 +10307,7 @@ func (x *SpacedCloseStdinRequest) GetSandboxId() string {
 	return ""
 }
 
-func (x *SpacedCloseStdinRequest) GetOperation() *v13.CloseStdinRequest {
+func (x *SpacedCloseStdinRequest) GetOperation() *v14.CloseStdinRequest {
 	if x != nil {
 		return x.Operation
 	}
@@ -9042,14 +10317,14 @@ func (x *SpacedCloseStdinRequest) GetOperation() *v13.CloseStdinRequest {
 type SpacedResizePtyRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	SandboxId     string                 `protobuf:"bytes,1,opt,name=sandbox_id,json=sandboxId,proto3" json:"sandbox_id,omitempty"`
-	Operation     *v13.ResizePtyRequest  `protobuf:"bytes,2,opt,name=operation,proto3" json:"operation,omitempty"`
+	Operation     *v14.ResizePtyRequest  `protobuf:"bytes,2,opt,name=operation,proto3" json:"operation,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *SpacedResizePtyRequest) Reset() {
 	*x = SpacedResizePtyRequest{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[116]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[121]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -9061,7 +10336,7 @@ func (x *SpacedResizePtyRequest) String() string {
 func (*SpacedResizePtyRequest) ProtoMessage() {}
 
 func (x *SpacedResizePtyRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[116]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[121]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -9074,7 +10349,7 @@ func (x *SpacedResizePtyRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SpacedResizePtyRequest.ProtoReflect.Descriptor instead.
 func (*SpacedResizePtyRequest) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{116}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{121}
 }
 
 func (x *SpacedResizePtyRequest) GetSandboxId() string {
@@ -9084,7 +10359,7 @@ func (x *SpacedResizePtyRequest) GetSandboxId() string {
 	return ""
 }
 
-func (x *SpacedResizePtyRequest) GetOperation() *v13.ResizePtyRequest {
+func (x *SpacedResizePtyRequest) GetOperation() *v14.ResizePtyRequest {
 	if x != nil {
 		return x.Operation
 	}
@@ -9094,14 +10369,14 @@ func (x *SpacedResizePtyRequest) GetOperation() *v13.ResizePtyRequest {
 type SpacedKillProcessRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	SandboxId     string                 `protobuf:"bytes,1,opt,name=sandbox_id,json=sandboxId,proto3" json:"sandbox_id,omitempty"`
-	Operation     *v13.KillRequest       `protobuf:"bytes,2,opt,name=operation,proto3" json:"operation,omitempty"`
+	Operation     *v14.KillRequest       `protobuf:"bytes,2,opt,name=operation,proto3" json:"operation,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *SpacedKillProcessRequest) Reset() {
 	*x = SpacedKillProcessRequest{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[117]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[122]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -9113,7 +10388,7 @@ func (x *SpacedKillProcessRequest) String() string {
 func (*SpacedKillProcessRequest) ProtoMessage() {}
 
 func (x *SpacedKillProcessRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[117]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[122]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -9126,7 +10401,7 @@ func (x *SpacedKillProcessRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SpacedKillProcessRequest.ProtoReflect.Descriptor instead.
 func (*SpacedKillProcessRequest) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{117}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{122}
 }
 
 func (x *SpacedKillProcessRequest) GetSandboxId() string {
@@ -9136,7 +10411,7 @@ func (x *SpacedKillProcessRequest) GetSandboxId() string {
 	return ""
 }
 
-func (x *SpacedKillProcessRequest) GetOperation() *v13.KillRequest {
+func (x *SpacedKillProcessRequest) GetOperation() *v14.KillRequest {
 	if x != nil {
 		return x.Operation
 	}
@@ -9147,14 +10422,14 @@ type SetAutoLifecyclePolicyRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	SandboxId     string                 `protobuf:"bytes,1,opt,name=sandbox_id,json=sandboxId,proto3" json:"sandbox_id,omitempty"`
 	Policy        *AutoLifecyclePolicy   `protobuf:"bytes,2,opt,name=policy,proto3" json:"policy,omitempty"`
-	Authority     v1.PolicyAuthority     `protobuf:"varint,3,opt,name=authority,proto3,enum=space.net.policy.v1.PolicyAuthority" json:"authority,omitempty"`
+	Authority     v11.PolicyAuthority    `protobuf:"varint,3,opt,name=authority,proto3,enum=space.net.policy.v1.PolicyAuthority" json:"authority,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *SetAutoLifecyclePolicyRequest) Reset() {
 	*x = SetAutoLifecyclePolicyRequest{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[118]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[123]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -9166,7 +10441,7 @@ func (x *SetAutoLifecyclePolicyRequest) String() string {
 func (*SetAutoLifecyclePolicyRequest) ProtoMessage() {}
 
 func (x *SetAutoLifecyclePolicyRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[118]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[123]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -9179,7 +10454,7 @@ func (x *SetAutoLifecyclePolicyRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SetAutoLifecyclePolicyRequest.ProtoReflect.Descriptor instead.
 func (*SetAutoLifecyclePolicyRequest) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{118}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{123}
 }
 
 func (x *SetAutoLifecyclePolicyRequest) GetSandboxId() string {
@@ -9196,24 +10471,24 @@ func (x *SetAutoLifecyclePolicyRequest) GetPolicy() *AutoLifecyclePolicy {
 	return nil
 }
 
-func (x *SetAutoLifecyclePolicyRequest) GetAuthority() v1.PolicyAuthority {
+func (x *SetAutoLifecyclePolicyRequest) GetAuthority() v11.PolicyAuthority {
 	if x != nil {
 		return x.Authority
 	}
-	return v1.PolicyAuthority(0)
+	return v11.PolicyAuthority(0)
 }
 
 type SetAutoLifecyclePolicyResponse struct {
 	state           protoimpl.MessageState `protogen:"open.v1"`
 	EffectivePolicy *AutoLifecyclePolicy   `protobuf:"bytes,1,opt,name=effective_policy,json=effectivePolicy,proto3" json:"effective_policy,omitempty"`
-	Authority       v1.PolicyAuthority     `protobuf:"varint,2,opt,name=authority,proto3,enum=space.net.policy.v1.PolicyAuthority" json:"authority,omitempty"`
+	Authority       v11.PolicyAuthority    `protobuf:"varint,2,opt,name=authority,proto3,enum=space.net.policy.v1.PolicyAuthority" json:"authority,omitempty"`
 	unknownFields   protoimpl.UnknownFields
 	sizeCache       protoimpl.SizeCache
 }
 
 func (x *SetAutoLifecyclePolicyResponse) Reset() {
 	*x = SetAutoLifecyclePolicyResponse{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[119]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[124]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -9225,7 +10500,7 @@ func (x *SetAutoLifecyclePolicyResponse) String() string {
 func (*SetAutoLifecyclePolicyResponse) ProtoMessage() {}
 
 func (x *SetAutoLifecyclePolicyResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[119]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[124]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -9238,7 +10513,7 @@ func (x *SetAutoLifecyclePolicyResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SetAutoLifecyclePolicyResponse.ProtoReflect.Descriptor instead.
 func (*SetAutoLifecyclePolicyResponse) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{119}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{124}
 }
 
 func (x *SetAutoLifecyclePolicyResponse) GetEffectivePolicy() *AutoLifecyclePolicy {
@@ -9248,11 +10523,11 @@ func (x *SetAutoLifecyclePolicyResponse) GetEffectivePolicy() *AutoLifecyclePoli
 	return nil
 }
 
-func (x *SetAutoLifecyclePolicyResponse) GetAuthority() v1.PolicyAuthority {
+func (x *SetAutoLifecyclePolicyResponse) GetAuthority() v11.PolicyAuthority {
 	if x != nil {
 		return x.Authority
 	}
-	return v1.PolicyAuthority(0)
+	return v11.PolicyAuthority(0)
 }
 
 type TouchAutoLifecycleRequest struct {
@@ -9268,7 +10543,7 @@ type TouchAutoLifecycleRequest struct {
 
 func (x *TouchAutoLifecycleRequest) Reset() {
 	*x = TouchAutoLifecycleRequest{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[120]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[125]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -9280,7 +10555,7 @@ func (x *TouchAutoLifecycleRequest) String() string {
 func (*TouchAutoLifecycleRequest) ProtoMessage() {}
 
 func (x *TouchAutoLifecycleRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[120]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[125]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -9293,7 +10568,7 @@ func (x *TouchAutoLifecycleRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TouchAutoLifecycleRequest.ProtoReflect.Descriptor instead.
 func (*TouchAutoLifecycleRequest) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{120}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{125}
 }
 
 func (x *TouchAutoLifecycleRequest) GetSandboxId() string {
@@ -9339,7 +10614,7 @@ type AccessIdleUpdate struct {
 
 func (x *AccessIdleUpdate) Reset() {
 	*x = AccessIdleUpdate{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[121]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[126]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -9351,7 +10626,7 @@ func (x *AccessIdleUpdate) String() string {
 func (*AccessIdleUpdate) ProtoMessage() {}
 
 func (x *AccessIdleUpdate) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[121]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[126]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -9364,7 +10639,7 @@ func (x *AccessIdleUpdate) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AccessIdleUpdate.ProtoReflect.Descriptor instead.
 func (*AccessIdleUpdate) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{121}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{126}
 }
 
 func (x *AccessIdleUpdate) GetExecutionGeneration() int64 {
@@ -9431,7 +10706,7 @@ type TouchAutoLifecycleResponse struct {
 
 func (x *TouchAutoLifecycleResponse) Reset() {
 	*x = TouchAutoLifecycleResponse{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[122]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[127]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -9443,7 +10718,7 @@ func (x *TouchAutoLifecycleResponse) String() string {
 func (*TouchAutoLifecycleResponse) ProtoMessage() {}
 
 func (x *TouchAutoLifecycleResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[122]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[127]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -9456,7 +10731,7 @@ func (x *TouchAutoLifecycleResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TouchAutoLifecycleResponse.ProtoReflect.Descriptor instead.
 func (*TouchAutoLifecycleResponse) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{122}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{127}
 }
 
 func (x *TouchAutoLifecycleResponse) GetResult() AutoLifecycleTouchResult {
@@ -9475,7 +10750,7 @@ type GetNetworkPolicyRequest struct {
 
 func (x *GetNetworkPolicyRequest) Reset() {
 	*x = GetNetworkPolicyRequest{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[123]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[128]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -9487,7 +10762,7 @@ func (x *GetNetworkPolicyRequest) String() string {
 func (*GetNetworkPolicyRequest) ProtoMessage() {}
 
 func (x *GetNetworkPolicyRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[123]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[128]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -9500,7 +10775,7 @@ func (x *GetNetworkPolicyRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetNetworkPolicyRequest.ProtoReflect.Descriptor instead.
 func (*GetNetworkPolicyRequest) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{123}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{128}
 }
 
 func (x *GetNetworkPolicyRequest) GetSandboxIds() []string {
@@ -9519,7 +10794,7 @@ type GetNetworkPolicyResponse struct {
 
 func (x *GetNetworkPolicyResponse) Reset() {
 	*x = GetNetworkPolicyResponse{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[124]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[129]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -9531,7 +10806,7 @@ func (x *GetNetworkPolicyResponse) String() string {
 func (*GetNetworkPolicyResponse) ProtoMessage() {}
 
 func (x *GetNetworkPolicyResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[124]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[129]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -9544,7 +10819,7 @@ func (x *GetNetworkPolicyResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetNetworkPolicyResponse.ProtoReflect.Descriptor instead.
 func (*GetNetworkPolicyResponse) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{124}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{129}
 }
 
 func (x *GetNetworkPolicyResponse) GetPolicies() []*NetworkPolicyDetail {
@@ -9557,10 +10832,10 @@ func (x *GetNetworkPolicyResponse) GetPolicies() []*NetworkPolicyDetail {
 type SetNetworkPolicyRequest struct {
 	state            protoimpl.MessageState `protogen:"open.v1"`
 	SandboxId        string                 `protobuf:"bytes,1,opt,name=sandbox_id,json=sandboxId,proto3" json:"sandbox_id,omitempty"`
-	Policy           *v1.NetworkPolicyV1    `protobuf:"bytes,2,opt,name=policy,proto3,oneof" json:"policy,omitempty"`
+	Policy           *v11.NetworkPolicyV1   `protobuf:"bytes,2,opt,name=policy,proto3,oneof" json:"policy,omitempty"`
 	InheritTemplate  bool                   `protobuf:"varint,3,opt,name=inherit_template,json=inheritTemplate,proto3" json:"inherit_template,omitempty"`
 	PolicyGeneration uint64                 `protobuf:"varint,4,opt,name=policy_generation,json=policyGeneration,proto3" json:"policy_generation,omitempty"`
-	Authority        v1.PolicyAuthority     `protobuf:"varint,5,opt,name=authority,proto3,enum=space.net.policy.v1.PolicyAuthority" json:"authority,omitempty"`
+	Authority        v11.PolicyAuthority    `protobuf:"varint,5,opt,name=authority,proto3,enum=space.net.policy.v1.PolicyAuthority" json:"authority,omitempty"`
 	// When true, block until the live net-gateway confirms the policy rather
 	// than enqueuing the background reconciler. Callers that need the policy
 	// enforced before the sandbox is woken should set this.
@@ -9571,7 +10846,7 @@ type SetNetworkPolicyRequest struct {
 
 func (x *SetNetworkPolicyRequest) Reset() {
 	*x = SetNetworkPolicyRequest{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[125]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[130]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -9583,7 +10858,7 @@ func (x *SetNetworkPolicyRequest) String() string {
 func (*SetNetworkPolicyRequest) ProtoMessage() {}
 
 func (x *SetNetworkPolicyRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[125]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[130]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -9596,7 +10871,7 @@ func (x *SetNetworkPolicyRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SetNetworkPolicyRequest.ProtoReflect.Descriptor instead.
 func (*SetNetworkPolicyRequest) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{125}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{130}
 }
 
 func (x *SetNetworkPolicyRequest) GetSandboxId() string {
@@ -9606,7 +10881,7 @@ func (x *SetNetworkPolicyRequest) GetSandboxId() string {
 	return ""
 }
 
-func (x *SetNetworkPolicyRequest) GetPolicy() *v1.NetworkPolicyV1 {
+func (x *SetNetworkPolicyRequest) GetPolicy() *v11.NetworkPolicyV1 {
 	if x != nil {
 		return x.Policy
 	}
@@ -9627,11 +10902,11 @@ func (x *SetNetworkPolicyRequest) GetPolicyGeneration() uint64 {
 	return 0
 }
 
-func (x *SetNetworkPolicyRequest) GetAuthority() v1.PolicyAuthority {
+func (x *SetNetworkPolicyRequest) GetAuthority() v11.PolicyAuthority {
 	if x != nil {
 		return x.Authority
 	}
-	return v1.PolicyAuthority(0)
+	return v11.PolicyAuthority(0)
 }
 
 func (x *SetNetworkPolicyRequest) GetSyncToGateway() bool {
@@ -9643,28 +10918,22 @@ func (x *SetNetworkPolicyRequest) GetSyncToGateway() bool {
 
 type SetNetworkPolicyResponse struct {
 	state           protoimpl.MessageState `protogen:"open.v1"`
-	EffectivePolicy *v1.NetworkPolicyV1    `protobuf:"bytes,1,opt,name=effective_policy,json=effectivePolicy,proto3" json:"effective_policy,omitempty"`
+	EffectivePolicy *v11.NetworkPolicyV1   `protobuf:"bytes,1,opt,name=effective_policy,json=effectivePolicy,proto3" json:"effective_policy,omitempty"`
 	Inherited       bool                   `protobuf:"varint,2,opt,name=inherited,proto3" json:"inherited,omitempty"`
 	// Non-empty when inherited=true; names the template that supplied the policy.
-	SourceTemplate      string                        `protobuf:"bytes,3,opt,name=source_template,json=sourceTemplate,proto3" json:"source_template,omitempty"`
-	EffectiveGeneration uint64                        `protobuf:"varint,4,opt,name=effective_generation,json=effectiveGeneration,proto3" json:"effective_generation,omitempty"`
-	AppliedGeneration   uint64                        `protobuf:"varint,5,opt,name=applied_generation,json=appliedGeneration,proto3" json:"applied_generation,omitempty"`
-	AppliedSource       v1.NetworkPolicySource        `protobuf:"varint,6,opt,name=applied_source,json=appliedSource,proto3,enum=space.net.policy.v1.NetworkPolicySource" json:"applied_source,omitempty"`
-	ApplyDecision       v1.NetworkPolicyApplyDecision `protobuf:"varint,7,opt,name=apply_decision,json=applyDecision,proto3,enum=space.net.policy.v1.NetworkPolicyApplyDecision" json:"apply_decision,omitempty"`
-	Authority           v1.PolicyAuthority            `protobuf:"varint,8,opt,name=authority,proto3,enum=space.net.policy.v1.PolicyAuthority" json:"authority,omitempty"`
-	// True when sync_to_gateway was requested and the live net-gateway confirmed
-	// the effective policy before this response. Only pre-0.8 API servers read
-	// it; current callers rely on the call failing when sync does not complete.
-	//
-	// Deprecated: Marked as deprecated in sandbox/manager/v1/manager.proto.
-	AppliedSynchronously bool `protobuf:"varint,9,opt,name=applied_synchronously,json=appliedSynchronously,proto3" json:"applied_synchronously,omitempty"`
-	unknownFields        protoimpl.UnknownFields
-	sizeCache            protoimpl.SizeCache
+	SourceTemplate      string                         `protobuf:"bytes,3,opt,name=source_template,json=sourceTemplate,proto3" json:"source_template,omitempty"`
+	EffectiveGeneration uint64                         `protobuf:"varint,4,opt,name=effective_generation,json=effectiveGeneration,proto3" json:"effective_generation,omitempty"`
+	AppliedGeneration   uint64                         `protobuf:"varint,5,opt,name=applied_generation,json=appliedGeneration,proto3" json:"applied_generation,omitempty"`
+	AppliedSource       v11.NetworkPolicySource        `protobuf:"varint,6,opt,name=applied_source,json=appliedSource,proto3,enum=space.net.policy.v1.NetworkPolicySource" json:"applied_source,omitempty"`
+	ApplyDecision       v11.NetworkPolicyApplyDecision `protobuf:"varint,7,opt,name=apply_decision,json=applyDecision,proto3,enum=space.net.policy.v1.NetworkPolicyApplyDecision" json:"apply_decision,omitempty"`
+	Authority           v11.PolicyAuthority            `protobuf:"varint,8,opt,name=authority,proto3,enum=space.net.policy.v1.PolicyAuthority" json:"authority,omitempty"`
+	unknownFields       protoimpl.UnknownFields
+	sizeCache           protoimpl.SizeCache
 }
 
 func (x *SetNetworkPolicyResponse) Reset() {
 	*x = SetNetworkPolicyResponse{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[126]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[131]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -9676,7 +10945,7 @@ func (x *SetNetworkPolicyResponse) String() string {
 func (*SetNetworkPolicyResponse) ProtoMessage() {}
 
 func (x *SetNetworkPolicyResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[126]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[131]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -9689,10 +10958,10 @@ func (x *SetNetworkPolicyResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SetNetworkPolicyResponse.ProtoReflect.Descriptor instead.
 func (*SetNetworkPolicyResponse) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{126}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{131}
 }
 
-func (x *SetNetworkPolicyResponse) GetEffectivePolicy() *v1.NetworkPolicyV1 {
+func (x *SetNetworkPolicyResponse) GetEffectivePolicy() *v11.NetworkPolicyV1 {
 	if x != nil {
 		return x.EffectivePolicy
 	}
@@ -9727,48 +10996,40 @@ func (x *SetNetworkPolicyResponse) GetAppliedGeneration() uint64 {
 	return 0
 }
 
-func (x *SetNetworkPolicyResponse) GetAppliedSource() v1.NetworkPolicySource {
+func (x *SetNetworkPolicyResponse) GetAppliedSource() v11.NetworkPolicySource {
 	if x != nil {
 		return x.AppliedSource
 	}
-	return v1.NetworkPolicySource(0)
+	return v11.NetworkPolicySource(0)
 }
 
-func (x *SetNetworkPolicyResponse) GetApplyDecision() v1.NetworkPolicyApplyDecision {
+func (x *SetNetworkPolicyResponse) GetApplyDecision() v11.NetworkPolicyApplyDecision {
 	if x != nil {
 		return x.ApplyDecision
 	}
-	return v1.NetworkPolicyApplyDecision(0)
+	return v11.NetworkPolicyApplyDecision(0)
 }
 
-func (x *SetNetworkPolicyResponse) GetAuthority() v1.PolicyAuthority {
+func (x *SetNetworkPolicyResponse) GetAuthority() v11.PolicyAuthority {
 	if x != nil {
 		return x.Authority
 	}
-	return v1.PolicyAuthority(0)
-}
-
-// Deprecated: Marked as deprecated in sandbox/manager/v1/manager.proto.
-func (x *SetNetworkPolicyResponse) GetAppliedSynchronously() bool {
-	if x != nil {
-		return x.AppliedSynchronously
-	}
-	return false
+	return v11.PolicyAuthority(0)
 }
 
 type TemplateNetworkPolicyUpdatedRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Template      string                 `protobuf:"bytes,1,opt,name=template,proto3" json:"template,omitempty"`
-	Policy        *v1.NetworkPolicyV1    `protobuf:"bytes,2,opt,name=policy,proto3" json:"policy,omitempty"`
+	Policy        *v11.NetworkPolicyV1   `protobuf:"bytes,2,opt,name=policy,proto3" json:"policy,omitempty"`
 	Generation    uint64                 `protobuf:"varint,3,opt,name=generation,proto3" json:"generation,omitempty"`
-	Authority     v1.PolicyAuthority     `protobuf:"varint,4,opt,name=authority,proto3,enum=space.net.policy.v1.PolicyAuthority" json:"authority,omitempty"`
+	Authority     v11.PolicyAuthority    `protobuf:"varint,4,opt,name=authority,proto3,enum=space.net.policy.v1.PolicyAuthority" json:"authority,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *TemplateNetworkPolicyUpdatedRequest) Reset() {
 	*x = TemplateNetworkPolicyUpdatedRequest{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[127]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[132]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -9780,7 +11041,7 @@ func (x *TemplateNetworkPolicyUpdatedRequest) String() string {
 func (*TemplateNetworkPolicyUpdatedRequest) ProtoMessage() {}
 
 func (x *TemplateNetworkPolicyUpdatedRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[127]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[132]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -9793,7 +11054,7 @@ func (x *TemplateNetworkPolicyUpdatedRequest) ProtoReflect() protoreflect.Messag
 
 // Deprecated: Use TemplateNetworkPolicyUpdatedRequest.ProtoReflect.Descriptor instead.
 func (*TemplateNetworkPolicyUpdatedRequest) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{127}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{132}
 }
 
 func (x *TemplateNetworkPolicyUpdatedRequest) GetTemplate() string {
@@ -9803,7 +11064,7 @@ func (x *TemplateNetworkPolicyUpdatedRequest) GetTemplate() string {
 	return ""
 }
 
-func (x *TemplateNetworkPolicyUpdatedRequest) GetPolicy() *v1.NetworkPolicyV1 {
+func (x *TemplateNetworkPolicyUpdatedRequest) GetPolicy() *v11.NetworkPolicyV1 {
 	if x != nil {
 		return x.Policy
 	}
@@ -9817,25 +11078,25 @@ func (x *TemplateNetworkPolicyUpdatedRequest) GetGeneration() uint64 {
 	return 0
 }
 
-func (x *TemplateNetworkPolicyUpdatedRequest) GetAuthority() v1.PolicyAuthority {
+func (x *TemplateNetworkPolicyUpdatedRequest) GetAuthority() v11.PolicyAuthority {
 	if x != nil {
 		return x.Authority
 	}
-	return v1.PolicyAuthority(0)
+	return v11.PolicyAuthority(0)
 }
 
 type TemplateNetworkPolicyUpdatedResponse struct {
-	state            protoimpl.MessageState        `protogen:"open.v1"`
-	MatchedSandboxes uint32                        `protobuf:"varint,1,opt,name=matched_sandboxes,json=matchedSandboxes,proto3" json:"matched_sandboxes,omitempty"`
-	NotifiedGateways uint32                        `protobuf:"varint,2,opt,name=notified_gateways,json=notifiedGateways,proto3" json:"notified_gateways,omitempty"`
-	ApplyDecision    v1.NetworkPolicyApplyDecision `protobuf:"varint,3,opt,name=apply_decision,json=applyDecision,proto3,enum=space.net.policy.v1.NetworkPolicyApplyDecision" json:"apply_decision,omitempty"`
+	state            protoimpl.MessageState         `protogen:"open.v1"`
+	MatchedSandboxes uint32                         `protobuf:"varint,1,opt,name=matched_sandboxes,json=matchedSandboxes,proto3" json:"matched_sandboxes,omitempty"`
+	NotifiedGateways uint32                         `protobuf:"varint,2,opt,name=notified_gateways,json=notifiedGateways,proto3" json:"notified_gateways,omitempty"`
+	ApplyDecision    v11.NetworkPolicyApplyDecision `protobuf:"varint,3,opt,name=apply_decision,json=applyDecision,proto3,enum=space.net.policy.v1.NetworkPolicyApplyDecision" json:"apply_decision,omitempty"`
 	unknownFields    protoimpl.UnknownFields
 	sizeCache        protoimpl.SizeCache
 }
 
 func (x *TemplateNetworkPolicyUpdatedResponse) Reset() {
 	*x = TemplateNetworkPolicyUpdatedResponse{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[128]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[133]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -9847,7 +11108,7 @@ func (x *TemplateNetworkPolicyUpdatedResponse) String() string {
 func (*TemplateNetworkPolicyUpdatedResponse) ProtoMessage() {}
 
 func (x *TemplateNetworkPolicyUpdatedResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[128]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[133]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -9860,7 +11121,7 @@ func (x *TemplateNetworkPolicyUpdatedResponse) ProtoReflect() protoreflect.Messa
 
 // Deprecated: Use TemplateNetworkPolicyUpdatedResponse.ProtoReflect.Descriptor instead.
 func (*TemplateNetworkPolicyUpdatedResponse) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{128}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{133}
 }
 
 func (x *TemplateNetworkPolicyUpdatedResponse) GetMatchedSandboxes() uint32 {
@@ -9877,23 +11138,29 @@ func (x *TemplateNetworkPolicyUpdatedResponse) GetNotifiedGateways() uint32 {
 	return 0
 }
 
-func (x *TemplateNetworkPolicyUpdatedResponse) GetApplyDecision() v1.NetworkPolicyApplyDecision {
+func (x *TemplateNetworkPolicyUpdatedResponse) GetApplyDecision() v11.NetworkPolicyApplyDecision {
 	if x != nil {
 		return x.ApplyDecision
 	}
-	return v1.NetworkPolicyApplyDecision(0)
+	return v11.NetworkPolicyApplyDecision(0)
 }
 
 type CycleNetGatewayRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	SandboxId     string                 `protobuf:"bytes,1,opt,name=sandbox_id,json=sandboxId,proto3" json:"sandbox_id,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state     protoimpl.MessageState `protogen:"open.v1"`
+	SandboxId string                 `protobuf:"bytes,1,opt,name=sandbox_id,json=sandboxId,proto3" json:"sandbox_id,omitempty"`
+	// Hand the old gateway's listening sockets to its replacement, so guest
+	// traffic sent during the cycle waits for the new gateway instead of being
+	// dropped. Off unless set. When node-manager or its runtime supervisor
+	// predates the handover, the cycle stops and relaunches the gateway as it
+	// does without this field.
+	HandOverSockets bool `protobuf:"varint,2,opt,name=hand_over_sockets,json=handOverSockets,proto3" json:"hand_over_sockets,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
 }
 
 func (x *CycleNetGatewayRequest) Reset() {
 	*x = CycleNetGatewayRequest{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[129]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[134]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -9905,7 +11172,7 @@ func (x *CycleNetGatewayRequest) String() string {
 func (*CycleNetGatewayRequest) ProtoMessage() {}
 
 func (x *CycleNetGatewayRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[129]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[134]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -9918,7 +11185,7 @@ func (x *CycleNetGatewayRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CycleNetGatewayRequest.ProtoReflect.Descriptor instead.
 func (*CycleNetGatewayRequest) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{129}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{134}
 }
 
 func (x *CycleNetGatewayRequest) GetSandboxId() string {
@@ -9926,6 +11193,13 @@ func (x *CycleNetGatewayRequest) GetSandboxId() string {
 		return x.SandboxId
 	}
 	return ""
+}
+
+func (x *CycleNetGatewayRequest) GetHandOverSockets() bool {
+	if x != nil {
+		return x.HandOverSockets
+	}
+	return false
 }
 
 type CycleNetGatewayResponse struct {
@@ -9937,13 +11211,16 @@ type CycleNetGatewayResponse struct {
 	// Build sha the old gateway last reported via stats probes, empty when it
 	// never reported one (pre-reporting binary or no successful probe).
 	OldBuildGitSha string `protobuf:"bytes,3,opt,name=old_build_git_sha,json=oldBuildGitSha,proto3" json:"old_build_git_sha,omitempty"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	// Listening sockets the new gateway took over from the old one; zero when
+	// it bound fresh ones.
+	InheritedSockets uint32 `protobuf:"varint,4,opt,name=inherited_sockets,json=inheritedSockets,proto3" json:"inherited_sockets,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *CycleNetGatewayResponse) Reset() {
 	*x = CycleNetGatewayResponse{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[130]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[135]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -9955,7 +11232,7 @@ func (x *CycleNetGatewayResponse) String() string {
 func (*CycleNetGatewayResponse) ProtoMessage() {}
 
 func (x *CycleNetGatewayResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[130]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[135]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -9968,7 +11245,7 @@ func (x *CycleNetGatewayResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CycleNetGatewayResponse.ProtoReflect.Descriptor instead.
 func (*CycleNetGatewayResponse) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{130}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{135}
 }
 
 func (x *CycleNetGatewayResponse) GetOldPid() uint32 {
@@ -9992,29 +11269,36 @@ func (x *CycleNetGatewayResponse) GetOldBuildGitSha() string {
 	return ""
 }
 
+func (x *CycleNetGatewayResponse) GetInheritedSockets() uint32 {
+	if x != nil {
+		return x.InheritedSockets
+	}
+	return 0
+}
+
 type AdoptPoolSandboxRequest struct {
 	state                           protoimpl.MessageState `protogen:"open.v1"`
 	Template                        string                 `protobuf:"bytes,1,opt,name=template,proto3" json:"template,omitempty"`
 	Owner                           string                 `protobuf:"bytes,2,opt,name=owner,proto3" json:"owner,omitempty"`
 	Env                             map[string]string      `protobuf:"bytes,3,rep,name=env,proto3" json:"env,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
 	AutoLifecycle                   *AutoLifecyclePolicy   `protobuf:"bytes,4,opt,name=auto_lifecycle,json=autoLifecycle,proto3,oneof" json:"auto_lifecycle,omitempty"`
-	NetworkPolicy                   *v1.NetworkPolicyV1    `protobuf:"bytes,5,opt,name=network_policy,json=networkPolicy,proto3,oneof" json:"network_policy,omitempty"`
+	NetworkPolicy                   *v11.NetworkPolicyV1   `protobuf:"bytes,5,opt,name=network_policy,json=networkPolicy,proto3,oneof" json:"network_policy,omitempty"`
 	NetworkPolicyGeneration         uint64                 `protobuf:"varint,6,opt,name=network_policy_generation,json=networkPolicyGeneration,proto3" json:"network_policy_generation,omitempty"`
-	NetworkPolicyAuthority          v1.PolicyAuthority     `protobuf:"varint,7,opt,name=network_policy_authority,json=networkPolicyAuthority,proto3,enum=space.net.policy.v1.PolicyAuthority" json:"network_policy_authority,omitempty"`
+	NetworkPolicyAuthority          v11.PolicyAuthority    `protobuf:"varint,7,opt,name=network_policy_authority,json=networkPolicyAuthority,proto3,enum=space.net.policy.v1.PolicyAuthority" json:"network_policy_authority,omitempty"`
 	ContentHash                     *string                `protobuf:"bytes,8,opt,name=content_hash,json=contentHash,proto3,oneof" json:"content_hash,omitempty"`
-	TemplateNetworkPolicy           *v1.NetworkPolicyV1    `protobuf:"bytes,9,opt,name=template_network_policy,json=templateNetworkPolicy,proto3,oneof" json:"template_network_policy,omitempty"`
+	TemplateNetworkPolicy           *v11.NetworkPolicyV1   `protobuf:"bytes,9,opt,name=template_network_policy,json=templateNetworkPolicy,proto3,oneof" json:"template_network_policy,omitempty"`
 	TemplateNetworkPolicyGeneration uint64                 `protobuf:"varint,10,opt,name=template_network_policy_generation,json=templateNetworkPolicyGeneration,proto3" json:"template_network_policy_generation,omitempty"`
-	TemplateNetworkPolicyAuthority  v1.PolicyAuthority     `protobuf:"varint,11,opt,name=template_network_policy_authority,json=templateNetworkPolicyAuthority,proto3,enum=space.net.policy.v1.PolicyAuthority" json:"template_network_policy_authority,omitempty"`
-	AutoLifecycleAuthority          v1.PolicyAuthority     `protobuf:"varint,12,opt,name=auto_lifecycle_authority,json=autoLifecycleAuthority,proto3,enum=space.net.policy.v1.PolicyAuthority" json:"auto_lifecycle_authority,omitempty"`
+	TemplateNetworkPolicyAuthority  v11.PolicyAuthority    `protobuf:"varint,11,opt,name=template_network_policy_authority,json=templateNetworkPolicyAuthority,proto3,enum=space.net.policy.v1.PolicyAuthority" json:"template_network_policy_authority,omitempty"`
+	AutoLifecycleAuthority          v11.PolicyAuthority    `protobuf:"varint,12,opt,name=auto_lifecycle_authority,json=autoLifecycleAuthority,proto3,enum=space.net.policy.v1.PolicyAuthority" json:"auto_lifecycle_authority,omitempty"`
 	// Identity assigned to the claimed sandbox; idle pool donors have none.
-	RouteIdentity *v11.SpaceApiRouteIdentity `protobuf:"bytes,14,opt,name=route_identity,json=routeIdentity,proto3,oneof" json:"route_identity,omitempty"`
+	RouteIdentity *v12.SpaceApiRouteIdentity `protobuf:"bytes,14,opt,name=route_identity,json=routeIdentity,proto3,oneof" json:"route_identity,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *AdoptPoolSandboxRequest) Reset() {
 	*x = AdoptPoolSandboxRequest{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[131]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[136]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -10026,7 +11310,7 @@ func (x *AdoptPoolSandboxRequest) String() string {
 func (*AdoptPoolSandboxRequest) ProtoMessage() {}
 
 func (x *AdoptPoolSandboxRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[131]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[136]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -10039,7 +11323,7 @@ func (x *AdoptPoolSandboxRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AdoptPoolSandboxRequest.ProtoReflect.Descriptor instead.
 func (*AdoptPoolSandboxRequest) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{131}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{136}
 }
 
 func (x *AdoptPoolSandboxRequest) GetTemplate() string {
@@ -10070,7 +11354,7 @@ func (x *AdoptPoolSandboxRequest) GetAutoLifecycle() *AutoLifecyclePolicy {
 	return nil
 }
 
-func (x *AdoptPoolSandboxRequest) GetNetworkPolicy() *v1.NetworkPolicyV1 {
+func (x *AdoptPoolSandboxRequest) GetNetworkPolicy() *v11.NetworkPolicyV1 {
 	if x != nil {
 		return x.NetworkPolicy
 	}
@@ -10084,11 +11368,11 @@ func (x *AdoptPoolSandboxRequest) GetNetworkPolicyGeneration() uint64 {
 	return 0
 }
 
-func (x *AdoptPoolSandboxRequest) GetNetworkPolicyAuthority() v1.PolicyAuthority {
+func (x *AdoptPoolSandboxRequest) GetNetworkPolicyAuthority() v11.PolicyAuthority {
 	if x != nil {
 		return x.NetworkPolicyAuthority
 	}
-	return v1.PolicyAuthority(0)
+	return v11.PolicyAuthority(0)
 }
 
 func (x *AdoptPoolSandboxRequest) GetContentHash() string {
@@ -10098,7 +11382,7 @@ func (x *AdoptPoolSandboxRequest) GetContentHash() string {
 	return ""
 }
 
-func (x *AdoptPoolSandboxRequest) GetTemplateNetworkPolicy() *v1.NetworkPolicyV1 {
+func (x *AdoptPoolSandboxRequest) GetTemplateNetworkPolicy() *v11.NetworkPolicyV1 {
 	if x != nil {
 		return x.TemplateNetworkPolicy
 	}
@@ -10112,21 +11396,21 @@ func (x *AdoptPoolSandboxRequest) GetTemplateNetworkPolicyGeneration() uint64 {
 	return 0
 }
 
-func (x *AdoptPoolSandboxRequest) GetTemplateNetworkPolicyAuthority() v1.PolicyAuthority {
+func (x *AdoptPoolSandboxRequest) GetTemplateNetworkPolicyAuthority() v11.PolicyAuthority {
 	if x != nil {
 		return x.TemplateNetworkPolicyAuthority
 	}
-	return v1.PolicyAuthority(0)
+	return v11.PolicyAuthority(0)
 }
 
-func (x *AdoptPoolSandboxRequest) GetAutoLifecycleAuthority() v1.PolicyAuthority {
+func (x *AdoptPoolSandboxRequest) GetAutoLifecycleAuthority() v11.PolicyAuthority {
 	if x != nil {
 		return x.AutoLifecycleAuthority
 	}
-	return v1.PolicyAuthority(0)
+	return v11.PolicyAuthority(0)
 }
 
-func (x *AdoptPoolSandboxRequest) GetRouteIdentity() *v11.SpaceApiRouteIdentity {
+func (x *AdoptPoolSandboxRequest) GetRouteIdentity() *v12.SpaceApiRouteIdentity {
 	if x != nil {
 		return x.RouteIdentity
 	}
@@ -10137,14 +11421,14 @@ type AdoptPoolSandboxResponse struct {
 	state     protoimpl.MessageState `protogen:"open.v1"`
 	SandboxId string                 `protobuf:"bytes,1,opt,name=sandbox_id,json=sandboxId,proto3" json:"sandbox_id,omitempty"`
 	// Authoritative identity installed while claiming the donor.
-	RouteIdentity *v11.SpaceApiRouteIdentity `protobuf:"bytes,2,opt,name=route_identity,json=routeIdentity,proto3,oneof" json:"route_identity,omitempty"`
+	RouteIdentity *v12.SpaceApiRouteIdentity `protobuf:"bytes,2,opt,name=route_identity,json=routeIdentity,proto3,oneof" json:"route_identity,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *AdoptPoolSandboxResponse) Reset() {
 	*x = AdoptPoolSandboxResponse{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[132]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[137]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -10156,7 +11440,7 @@ func (x *AdoptPoolSandboxResponse) String() string {
 func (*AdoptPoolSandboxResponse) ProtoMessage() {}
 
 func (x *AdoptPoolSandboxResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[132]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[137]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -10169,7 +11453,7 @@ func (x *AdoptPoolSandboxResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AdoptPoolSandboxResponse.ProtoReflect.Descriptor instead.
 func (*AdoptPoolSandboxResponse) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{132}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{137}
 }
 
 func (x *AdoptPoolSandboxResponse) GetSandboxId() string {
@@ -10179,115 +11463,11 @@ func (x *AdoptPoolSandboxResponse) GetSandboxId() string {
 	return ""
 }
 
-func (x *AdoptPoolSandboxResponse) GetRouteIdentity() *v11.SpaceApiRouteIdentity {
+func (x *AdoptPoolSandboxResponse) GetRouteIdentity() *v12.SpaceApiRouteIdentity {
 	if x != nil {
 		return x.RouteIdentity
 	}
 	return nil
-}
-
-type WaitRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	SandboxId     string                 `protobuf:"bytes,1,opt,name=sandbox_id,json=sandboxId,proto3" json:"sandbox_id,omitempty"`
-	TimeoutSecs   *uint32                `protobuf:"varint,2,opt,name=timeout_secs,json=timeoutSecs,proto3,oneof" json:"timeout_secs,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *WaitRequest) Reset() {
-	*x = WaitRequest{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[133]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *WaitRequest) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*WaitRequest) ProtoMessage() {}
-
-func (x *WaitRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[133]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use WaitRequest.ProtoReflect.Descriptor instead.
-func (*WaitRequest) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{133}
-}
-
-func (x *WaitRequest) GetSandboxId() string {
-	if x != nil {
-		return x.SandboxId
-	}
-	return ""
-}
-
-func (x *WaitRequest) GetTimeoutSecs() uint32 {
-	if x != nil && x.TimeoutSecs != nil {
-		return *x.TimeoutSecs
-	}
-	return 0
-}
-
-type WaitResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	SandboxId     string                 `protobuf:"bytes,1,opt,name=sandbox_id,json=sandboxId,proto3" json:"sandbox_id,omitempty"`
-	Lifecycle     *SandboxLifecycleState `protobuf:"varint,3,opt,name=lifecycle,proto3,enum=space.sandbox.manager.v1.SandboxLifecycleState,oneof" json:"lifecycle,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *WaitResponse) Reset() {
-	*x = WaitResponse{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[134]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *WaitResponse) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*WaitResponse) ProtoMessage() {}
-
-func (x *WaitResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[134]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use WaitResponse.ProtoReflect.Descriptor instead.
-func (*WaitResponse) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{134}
-}
-
-func (x *WaitResponse) GetSandboxId() string {
-	if x != nil {
-		return x.SandboxId
-	}
-	return ""
-}
-
-func (x *WaitResponse) GetLifecycle() SandboxLifecycleState {
-	if x != nil && x.Lifecycle != nil {
-		return *x.Lifecycle
-	}
-	return SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_UNSPECIFIED
 }
 
 type CloneFromDonorRequest struct {
@@ -10302,7 +11482,7 @@ type CloneFromDonorRequest struct {
 
 func (x *CloneFromDonorRequest) Reset() {
 	*x = CloneFromDonorRequest{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[135]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[138]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -10314,7 +11494,7 @@ func (x *CloneFromDonorRequest) String() string {
 func (*CloneFromDonorRequest) ProtoMessage() {}
 
 func (x *CloneFromDonorRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[135]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[138]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -10327,7 +11507,7 @@ func (x *CloneFromDonorRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CloneFromDonorRequest.ProtoReflect.Descriptor instead.
 func (*CloneFromDonorRequest) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{135}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{138}
 }
 
 func (x *CloneFromDonorRequest) GetDonorSandboxId() string {
@@ -10367,7 +11547,7 @@ type CloneFromDonorResponse struct {
 
 func (x *CloneFromDonorResponse) Reset() {
 	*x = CloneFromDonorResponse{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[136]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[139]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -10379,7 +11559,7 @@ func (x *CloneFromDonorResponse) String() string {
 func (*CloneFromDonorResponse) ProtoMessage() {}
 
 func (x *CloneFromDonorResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[136]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[139]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -10392,7 +11572,7 @@ func (x *CloneFromDonorResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CloneFromDonorResponse.ProtoReflect.Descriptor instead.
 func (*CloneFromDonorResponse) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{136}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{139}
 }
 
 func (x *CloneFromDonorResponse) GetSandboxId() string {
@@ -10402,1432 +11582,17 @@ func (x *CloneFromDonorResponse) GetSandboxId() string {
 	return ""
 }
 
-type ExportSnapshotRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	SandboxId     string                 `protobuf:"bytes,1,opt,name=sandbox_id,json=sandboxId,proto3" json:"sandbox_id,omitempty"`
-	SnapshotName  string                 `protobuf:"bytes,2,opt,name=snapshot_name,json=snapshotName,proto3" json:"snapshot_name,omitempty"`     // required snapshot name
-	IncludeRootfs bool                   `protobuf:"varint,3,opt,name=include_rootfs,json=includeRootfs,proto3" json:"include_rootfs,omitempty"` // include rootfs (large) or just memory + vmstate
-	UseDelta      bool                   `protobuf:"varint,4,opt,name=use_delta,json=useDelta,proto3" json:"use_delta,omitempty"`                // if include_rootfs, compute page-level diff against template
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *ExportSnapshotRequest) Reset() {
-	*x = ExportSnapshotRequest{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[137]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *ExportSnapshotRequest) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*ExportSnapshotRequest) ProtoMessage() {}
-
-func (x *ExportSnapshotRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[137]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use ExportSnapshotRequest.ProtoReflect.Descriptor instead.
-func (*ExportSnapshotRequest) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{137}
-}
-
-func (x *ExportSnapshotRequest) GetSandboxId() string {
-	if x != nil {
-		return x.SandboxId
-	}
-	return ""
-}
-
-func (x *ExportSnapshotRequest) GetSnapshotName() string {
-	if x != nil {
-		return x.SnapshotName
-	}
-	return ""
-}
-
-func (x *ExportSnapshotRequest) GetIncludeRootfs() bool {
-	if x != nil {
-		return x.IncludeRootfs
-	}
-	return false
-}
-
-func (x *ExportSnapshotRequest) GetUseDelta() bool {
-	if x != nil {
-		return x.UseDelta
-	}
-	return false
-}
-
-type ExportSnapshotChunk struct {
-	state protoimpl.MessageState `protogen:"open.v1"`
-	// Types that are valid to be assigned to Payload:
-	//
-	//	*ExportSnapshotChunk_Header
-	//	*ExportSnapshotChunk_Chunk
-	Payload       isExportSnapshotChunk_Payload `protobuf_oneof:"payload"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *ExportSnapshotChunk) Reset() {
-	*x = ExportSnapshotChunk{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[138]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *ExportSnapshotChunk) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*ExportSnapshotChunk) ProtoMessage() {}
-
-func (x *ExportSnapshotChunk) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[138]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use ExportSnapshotChunk.ProtoReflect.Descriptor instead.
-func (*ExportSnapshotChunk) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{138}
-}
-
-func (x *ExportSnapshotChunk) GetPayload() isExportSnapshotChunk_Payload {
-	if x != nil {
-		return x.Payload
-	}
-	return nil
-}
-
-func (x *ExportSnapshotChunk) GetHeader() *ExportSnapshotHeader {
-	if x != nil {
-		if x, ok := x.Payload.(*ExportSnapshotChunk_Header); ok {
-			return x.Header
-		}
-	}
-	return nil
-}
-
-func (x *ExportSnapshotChunk) GetChunk() *ExportSnapshotFileChunk {
-	if x != nil {
-		if x, ok := x.Payload.(*ExportSnapshotChunk_Chunk); ok {
-			return x.Chunk
-		}
-	}
-	return nil
-}
-
-type isExportSnapshotChunk_Payload interface {
-	isExportSnapshotChunk_Payload()
-}
-
-type ExportSnapshotChunk_Header struct {
-	Header *ExportSnapshotHeader `protobuf:"bytes,1,opt,name=header,proto3,oneof"`
-}
-
-type ExportSnapshotChunk_Chunk struct {
-	Chunk *ExportSnapshotFileChunk `protobuf:"bytes,2,opt,name=chunk,proto3,oneof"`
-}
-
-func (*ExportSnapshotChunk_Header) isExportSnapshotChunk_Payload() {}
-
-func (*ExportSnapshotChunk_Chunk) isExportSnapshotChunk_Payload() {}
-
-type ExportSnapshotHeader struct {
-	state            protoimpl.MessageState `protogen:"open.v1"`
-	SandboxId        string                 `protobuf:"bytes,1,opt,name=sandbox_id,json=sandboxId,proto3" json:"sandbox_id,omitempty"`
-	TemplateId       string                 `protobuf:"bytes,2,opt,name=template_id,json=templateId,proto3" json:"template_id,omitempty"` // which template this sandbox was created from
-	ContentHash      string                 `protobuf:"bytes,3,opt,name=content_hash,json=contentHash,proto3" json:"content_hash,omitempty"`
-	SnapshotMetadata []byte                 `protobuf:"bytes,4,opt,name=snapshot_metadata,json=snapshotMetadata,proto3" json:"snapshot_metadata,omitempty"`                                 // cgroup config, network config, vcpu/mem, arch
-	SnapshotType     SnapshotType           `protobuf:"varint,5,opt,name=snapshot_type,json=snapshotType,proto3,enum=space.sandbox.manager.v1.SnapshotType" json:"snapshot_type,omitempty"` // disk or full — so importer knows the artifact shape
-	unknownFields    protoimpl.UnknownFields
-	sizeCache        protoimpl.SizeCache
-}
-
-func (x *ExportSnapshotHeader) Reset() {
-	*x = ExportSnapshotHeader{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[139]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *ExportSnapshotHeader) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*ExportSnapshotHeader) ProtoMessage() {}
-
-func (x *ExportSnapshotHeader) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[139]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use ExportSnapshotHeader.ProtoReflect.Descriptor instead.
-func (*ExportSnapshotHeader) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{139}
-}
-
-func (x *ExportSnapshotHeader) GetSandboxId() string {
-	if x != nil {
-		return x.SandboxId
-	}
-	return ""
-}
-
-func (x *ExportSnapshotHeader) GetTemplateId() string {
-	if x != nil {
-		return x.TemplateId
-	}
-	return ""
-}
-
-func (x *ExportSnapshotHeader) GetContentHash() string {
-	if x != nil {
-		return x.ContentHash
-	}
-	return ""
-}
-
-func (x *ExportSnapshotHeader) GetSnapshotMetadata() []byte {
-	if x != nil {
-		return x.SnapshotMetadata
-	}
-	return nil
-}
-
-func (x *ExportSnapshotHeader) GetSnapshotType() SnapshotType {
-	if x != nil {
-		return x.SnapshotType
-	}
-	return SnapshotType_SNAPSHOT_TYPE_UNSPECIFIED
-}
-
-// Separate from template FileChunk to avoid cross-package dependency.
-type ExportSnapshotFileChunk struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	FileName      string                 `protobuf:"bytes,1,opt,name=file_name,json=fileName,proto3" json:"file_name,omitempty"`
-	Data          []byte                 `protobuf:"bytes,2,opt,name=data,proto3" json:"data,omitempty"`
-	Offset        uint64                 `protobuf:"varint,3,opt,name=offset,proto3" json:"offset,omitempty"`
-	Eof           bool                   `protobuf:"varint,4,opt,name=eof,proto3" json:"eof,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *ExportSnapshotFileChunk) Reset() {
-	*x = ExportSnapshotFileChunk{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[140]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *ExportSnapshotFileChunk) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*ExportSnapshotFileChunk) ProtoMessage() {}
-
-func (x *ExportSnapshotFileChunk) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[140]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use ExportSnapshotFileChunk.ProtoReflect.Descriptor instead.
-func (*ExportSnapshotFileChunk) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{140}
-}
-
-func (x *ExportSnapshotFileChunk) GetFileName() string {
-	if x != nil {
-		return x.FileName
-	}
-	return ""
-}
-
-func (x *ExportSnapshotFileChunk) GetData() []byte {
-	if x != nil {
-		return x.Data
-	}
-	return nil
-}
-
-func (x *ExportSnapshotFileChunk) GetOffset() uint64 {
-	if x != nil {
-		return x.Offset
-	}
-	return 0
-}
-
-func (x *ExportSnapshotFileChunk) GetEof() bool {
-	if x != nil {
-		return x.Eof
-	}
-	return false
-}
-
-type ImportSnapshotRequest struct {
-	state protoimpl.MessageState `protogen:"open.v1"`
-	// Types that are valid to be assigned to Payload:
-	//
-	//	*ImportSnapshotRequest_Header
-	//	*ImportSnapshotRequest_Chunk
-	Payload       isImportSnapshotRequest_Payload `protobuf_oneof:"payload"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *ImportSnapshotRequest) Reset() {
-	*x = ImportSnapshotRequest{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[141]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *ImportSnapshotRequest) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*ImportSnapshotRequest) ProtoMessage() {}
-
-func (x *ImportSnapshotRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[141]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use ImportSnapshotRequest.ProtoReflect.Descriptor instead.
-func (*ImportSnapshotRequest) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{141}
-}
-
-func (x *ImportSnapshotRequest) GetPayload() isImportSnapshotRequest_Payload {
-	if x != nil {
-		return x.Payload
-	}
-	return nil
-}
-
-func (x *ImportSnapshotRequest) GetHeader() *ImportSnapshotHeader {
-	if x != nil {
-		if x, ok := x.Payload.(*ImportSnapshotRequest_Header); ok {
-			return x.Header
-		}
-	}
-	return nil
-}
-
-func (x *ImportSnapshotRequest) GetChunk() *ImportSnapshotFileChunk {
-	if x != nil {
-		if x, ok := x.Payload.(*ImportSnapshotRequest_Chunk); ok {
-			return x.Chunk
-		}
-	}
-	return nil
-}
-
-type isImportSnapshotRequest_Payload interface {
-	isImportSnapshotRequest_Payload()
-}
-
-type ImportSnapshotRequest_Header struct {
-	Header *ImportSnapshotHeader `protobuf:"bytes,1,opt,name=header,proto3,oneof"`
-}
-
-type ImportSnapshotRequest_Chunk struct {
-	Chunk *ImportSnapshotFileChunk `protobuf:"bytes,2,opt,name=chunk,proto3,oneof"`
-}
-
-func (*ImportSnapshotRequest_Header) isImportSnapshotRequest_Payload() {}
-
-func (*ImportSnapshotRequest_Chunk) isImportSnapshotRequest_Payload() {}
-
-type ImportSnapshotHeader struct {
-	state            protoimpl.MessageState `protogen:"open.v1"`
-	SandboxId        string                 `protobuf:"bytes,1,opt,name=sandbox_id,json=sandboxId,proto3" json:"sandbox_id,omitempty"`
-	TemplateId       string                 `protobuf:"bytes,2,opt,name=template_id,json=templateId,proto3" json:"template_id,omitempty"`
-	ContentHash      string                 `protobuf:"bytes,3,opt,name=content_hash,json=contentHash,proto3" json:"content_hash,omitempty"`
-	SnapshotMetadata []byte                 `protobuf:"bytes,4,opt,name=snapshot_metadata,json=snapshotMetadata,proto3" json:"snapshot_metadata,omitempty"`
-	SnapshotType     SnapshotType           `protobuf:"varint,5,opt,name=snapshot_type,json=snapshotType,proto3,enum=space.sandbox.manager.v1.SnapshotType" json:"snapshot_type,omitempty"` // disk or full — determines directory naming and classification
-	TargetName       *string                `protobuf:"bytes,6,opt,name=target_name,json=targetName,proto3,oneof" json:"target_name,omitempty"`                                             // use this name instead of generating f-imported-{ts}-{id}
-	unknownFields    protoimpl.UnknownFields
-	sizeCache        protoimpl.SizeCache
-}
-
-func (x *ImportSnapshotHeader) Reset() {
-	*x = ImportSnapshotHeader{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[142]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *ImportSnapshotHeader) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*ImportSnapshotHeader) ProtoMessage() {}
-
-func (x *ImportSnapshotHeader) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[142]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use ImportSnapshotHeader.ProtoReflect.Descriptor instead.
-func (*ImportSnapshotHeader) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{142}
-}
-
-func (x *ImportSnapshotHeader) GetSandboxId() string {
-	if x != nil {
-		return x.SandboxId
-	}
-	return ""
-}
-
-func (x *ImportSnapshotHeader) GetTemplateId() string {
-	if x != nil {
-		return x.TemplateId
-	}
-	return ""
-}
-
-func (x *ImportSnapshotHeader) GetContentHash() string {
-	if x != nil {
-		return x.ContentHash
-	}
-	return ""
-}
-
-func (x *ImportSnapshotHeader) GetSnapshotMetadata() []byte {
-	if x != nil {
-		return x.SnapshotMetadata
-	}
-	return nil
-}
-
-func (x *ImportSnapshotHeader) GetSnapshotType() SnapshotType {
-	if x != nil {
-		return x.SnapshotType
-	}
-	return SnapshotType_SNAPSHOT_TYPE_UNSPECIFIED
-}
-
-func (x *ImportSnapshotHeader) GetTargetName() string {
-	if x != nil && x.TargetName != nil {
-		return *x.TargetName
-	}
-	return ""
-}
-
-type ImportSnapshotFileChunk struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	FileName      string                 `protobuf:"bytes,1,opt,name=file_name,json=fileName,proto3" json:"file_name,omitempty"`
-	Data          []byte                 `protobuf:"bytes,2,opt,name=data,proto3" json:"data,omitempty"`
-	Offset        uint64                 `protobuf:"varint,3,opt,name=offset,proto3" json:"offset,omitempty"`
-	Eof           bool                   `protobuf:"varint,4,opt,name=eof,proto3" json:"eof,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *ImportSnapshotFileChunk) Reset() {
-	*x = ImportSnapshotFileChunk{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[143]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *ImportSnapshotFileChunk) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*ImportSnapshotFileChunk) ProtoMessage() {}
-
-func (x *ImportSnapshotFileChunk) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[143]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use ImportSnapshotFileChunk.ProtoReflect.Descriptor instead.
-func (*ImportSnapshotFileChunk) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{143}
-}
-
-func (x *ImportSnapshotFileChunk) GetFileName() string {
-	if x != nil {
-		return x.FileName
-	}
-	return ""
-}
-
-func (x *ImportSnapshotFileChunk) GetData() []byte {
-	if x != nil {
-		return x.Data
-	}
-	return nil
-}
-
-func (x *ImportSnapshotFileChunk) GetOffset() uint64 {
-	if x != nil {
-		return x.Offset
-	}
-	return 0
-}
-
-func (x *ImportSnapshotFileChunk) GetEof() bool {
-	if x != nil {
-		return x.Eof
-	}
-	return false
-}
-
-type ImportSnapshotResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	SandboxId     string                 `protobuf:"bytes,1,opt,name=sandbox_id,json=sandboxId,proto3" json:"sandbox_id,omitempty"`
-	ContentHash   string                 `protobuf:"bytes,2,opt,name=content_hash,json=contentHash,proto3" json:"content_hash,omitempty"`
-	LocalPath     string                 `protobuf:"bytes,3,opt,name=local_path,json=localPath,proto3" json:"local_path,omitempty"`  // where the snapshot was written on this node
-	SizeBytes     uint64                 `protobuf:"varint,4,opt,name=size_bytes,json=sizeBytes,proto3" json:"size_bytes,omitempty"` // total bytes written
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *ImportSnapshotResponse) Reset() {
-	*x = ImportSnapshotResponse{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[144]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *ImportSnapshotResponse) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*ImportSnapshotResponse) ProtoMessage() {}
-
-func (x *ImportSnapshotResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[144]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use ImportSnapshotResponse.ProtoReflect.Descriptor instead.
-func (*ImportSnapshotResponse) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{144}
-}
-
-func (x *ImportSnapshotResponse) GetSandboxId() string {
-	if x != nil {
-		return x.SandboxId
-	}
-	return ""
-}
-
-func (x *ImportSnapshotResponse) GetContentHash() string {
-	if x != nil {
-		return x.ContentHash
-	}
-	return ""
-}
-
-func (x *ImportSnapshotResponse) GetLocalPath() string {
-	if x != nil {
-		return x.LocalPath
-	}
-	return ""
-}
-
-func (x *ImportSnapshotResponse) GetSizeBytes() uint64 {
-	if x != nil {
-		return x.SizeBytes
-	}
-	return 0
-}
-
-type ExportSandboxRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	SandboxId     string                 `protobuf:"bytes,1,opt,name=sandbox_id,json=sandboxId,proto3" json:"sandbox_id,omitempty"`
-	UseDelta      bool                   `protobuf:"varint,2,opt,name=use_delta,json=useDelta,proto3" json:"use_delta,omitempty"` // true = compute and stream page-level diff against template rootfs
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *ExportSandboxRequest) Reset() {
-	*x = ExportSandboxRequest{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[145]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *ExportSandboxRequest) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*ExportSandboxRequest) ProtoMessage() {}
-
-func (x *ExportSandboxRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[145]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use ExportSandboxRequest.ProtoReflect.Descriptor instead.
-func (*ExportSandboxRequest) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{145}
-}
-
-func (x *ExportSandboxRequest) GetSandboxId() string {
-	if x != nil {
-		return x.SandboxId
-	}
-	return ""
-}
-
-func (x *ExportSandboxRequest) GetUseDelta() bool {
-	if x != nil {
-		return x.UseDelta
-	}
-	return false
-}
-
-type ExportSandboxChunk struct {
-	state protoimpl.MessageState `protogen:"open.v1"`
-	// Types that are valid to be assigned to Payload:
-	//
-	//	*ExportSandboxChunk_Header
-	//	*ExportSandboxChunk_Chunk
-	Payload       isExportSandboxChunk_Payload `protobuf_oneof:"payload"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *ExportSandboxChunk) Reset() {
-	*x = ExportSandboxChunk{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[146]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *ExportSandboxChunk) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*ExportSandboxChunk) ProtoMessage() {}
-
-func (x *ExportSandboxChunk) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[146]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use ExportSandboxChunk.ProtoReflect.Descriptor instead.
-func (*ExportSandboxChunk) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{146}
-}
-
-func (x *ExportSandboxChunk) GetPayload() isExportSandboxChunk_Payload {
-	if x != nil {
-		return x.Payload
-	}
-	return nil
-}
-
-func (x *ExportSandboxChunk) GetHeader() *ExportSandboxHeader {
-	if x != nil {
-		if x, ok := x.Payload.(*ExportSandboxChunk_Header); ok {
-			return x.Header
-		}
-	}
-	return nil
-}
-
-func (x *ExportSandboxChunk) GetChunk() *ExportSandboxFileChunk {
-	if x != nil {
-		if x, ok := x.Payload.(*ExportSandboxChunk_Chunk); ok {
-			return x.Chunk
-		}
-	}
-	return nil
-}
-
-type isExportSandboxChunk_Payload interface {
-	isExportSandboxChunk_Payload()
-}
-
-type ExportSandboxChunk_Header struct {
-	Header *ExportSandboxHeader `protobuf:"bytes,1,opt,name=header,proto3,oneof"`
-}
-
-type ExportSandboxChunk_Chunk struct {
-	Chunk *ExportSandboxFileChunk `protobuf:"bytes,2,opt,name=chunk,proto3,oneof"`
-}
-
-func (*ExportSandboxChunk_Header) isExportSandboxChunk_Payload() {}
-
-func (*ExportSandboxChunk_Chunk) isExportSandboxChunk_Payload() {}
-
-type ExportSandboxHeader struct {
-	state                   protoimpl.MessageState `protogen:"open.v1"`
-	SandboxId               string                 `protobuf:"bytes,1,opt,name=sandbox_id,json=sandboxId,proto3" json:"sandbox_id,omitempty"`
-	TemplateId              string                 `protobuf:"bytes,2,opt,name=template_id,json=templateId,proto3" json:"template_id,omitempty"`
-	ContentHash             string                 `protobuf:"bytes,3,opt,name=content_hash,json=contentHash,proto3" json:"content_hash,omitempty"`
-	TotalSizeBytes          uint64                 `protobuf:"varint,4,opt,name=total_size_bytes,json=totalSizeBytes,proto3" json:"total_size_bytes,omitempty"`
-	Runtime                 string                 `protobuf:"bytes,5,opt,name=runtime,proto3" json:"runtime,omitempty"`                                                                    // "fc", "gvisor", etc.
-	Owner                   string                 `protobuf:"bytes,6,opt,name=owner,proto3" json:"owner,omitempty"`                                                                        // sandbox owner
-	SnapshotsEnabled        bool                   `protobuf:"varint,7,opt,name=snapshots_enabled,json=snapshotsEnabled,proto3" json:"snapshots_enabled,omitempty"`                         // whether rolling snapshots were enabled on the source
-	CreatedAt               string                 `protobuf:"bytes,8,opt,name=created_at,json=createdAt,proto3" json:"created_at,omitempty"`                                               // original creation timestamp (preserved across migrations)
-	GuestUptimeSecs         *uint64                `protobuf:"varint,9,opt,name=guest_uptime_secs,json=guestUptimeSecs,proto3,oneof" json:"guest_uptime_secs,omitempty"`                    // cumulative guest uptime
-	IsDelta                 bool                   `protobuf:"varint,10,opt,name=is_delta,json=isDelta,proto3" json:"is_delta,omitempty"`                                                   // true = rootfs.ext4 is a SPACE file delta against template, not full file
-	Env                     map[string]string      `protobuf:"bytes,11,rep,name=env,proto3" json:"env,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"` // sandbox env projected into SPACE-controlled entrypoints
-	AutoLifecycle           *AutoLifecyclePolicy   `protobuf:"bytes,12,opt,name=auto_lifecycle,json=autoLifecycle,proto3,oneof" json:"auto_lifecycle,omitempty"`
-	RootfsSizeMb            *uint32                `protobuf:"varint,13,opt,name=rootfs_size_mb,json=rootfsSizeMb,proto3,oneof" json:"rootfs_size_mb,omitempty"` // explicit sandbox rootfs size override, if any
-	NetworkPolicy           *v1.NetworkPolicyV1    `protobuf:"bytes,14,opt,name=network_policy,json=networkPolicy,proto3,oneof" json:"network_policy,omitempty"`
-	NetworkPolicyGeneration uint64                 `protobuf:"varint,15,opt,name=network_policy_generation,json=networkPolicyGeneration,proto3" json:"network_policy_generation,omitempty"`
-	NetworkPolicyAuthority  v1.PolicyAuthority     `protobuf:"varint,16,opt,name=network_policy_authority,json=networkPolicyAuthority,proto3,enum=space.net.policy.v1.PolicyAuthority" json:"network_policy_authority,omitempty"`
-	AutoLifecycleAuthority  v1.PolicyAuthority     `protobuf:"varint,17,opt,name=auto_lifecycle_authority,json=autoLifecycleAuthority,proto3,enum=space.net.policy.v1.PolicyAuthority" json:"auto_lifecycle_authority,omitempty"`
-	Execution               *v12.ExecutionMetadata `protobuf:"bytes,18,opt,name=execution,proto3,oneof" json:"execution,omitempty"`
-	// BYOK: source sandbox runs on dm-crypt encrypted volumes. Export of
-	// encrypted sandboxes is rejected (the stream carries a plaintext rootfs),
-	// so this is false today; carried for wire-shape completeness so import
-	// preserves the immutable flag if a future exporter supports it.
-	VolumeEncryption            bool    `protobuf:"varint,19,opt,name=volume_encryption,json=volumeEncryption,proto3" json:"volume_encryption,omitempty"`
-	DiskIoMaxOperationsPerSec   *uint64 `protobuf:"varint,21,opt,name=disk_io_max_operations_per_sec,json=diskIoMaxOperationsPerSec,proto3,oneof" json:"disk_io_max_operations_per_sec,omitempty"`
-	DiskIoMaxBandwidthMibPerSec *uint64 `protobuf:"varint,22,opt,name=disk_io_max_bandwidth_mib_per_sec,json=diskIoMaxBandwidthMibPerSec,proto3,oneof" json:"disk_io_max_bandwidth_mib_per_sec,omitempty"`
-	unknownFields               protoimpl.UnknownFields
-	sizeCache                   protoimpl.SizeCache
-}
-
-func (x *ExportSandboxHeader) Reset() {
-	*x = ExportSandboxHeader{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[147]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *ExportSandboxHeader) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*ExportSandboxHeader) ProtoMessage() {}
-
-func (x *ExportSandboxHeader) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[147]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use ExportSandboxHeader.ProtoReflect.Descriptor instead.
-func (*ExportSandboxHeader) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{147}
-}
-
-func (x *ExportSandboxHeader) GetSandboxId() string {
-	if x != nil {
-		return x.SandboxId
-	}
-	return ""
-}
-
-func (x *ExportSandboxHeader) GetTemplateId() string {
-	if x != nil {
-		return x.TemplateId
-	}
-	return ""
-}
-
-func (x *ExportSandboxHeader) GetContentHash() string {
-	if x != nil {
-		return x.ContentHash
-	}
-	return ""
-}
-
-func (x *ExportSandboxHeader) GetTotalSizeBytes() uint64 {
-	if x != nil {
-		return x.TotalSizeBytes
-	}
-	return 0
-}
-
-func (x *ExportSandboxHeader) GetRuntime() string {
-	if x != nil {
-		return x.Runtime
-	}
-	return ""
-}
-
-func (x *ExportSandboxHeader) GetOwner() string {
-	if x != nil {
-		return x.Owner
-	}
-	return ""
-}
-
-func (x *ExportSandboxHeader) GetSnapshotsEnabled() bool {
-	if x != nil {
-		return x.SnapshotsEnabled
-	}
-	return false
-}
-
-func (x *ExportSandboxHeader) GetCreatedAt() string {
-	if x != nil {
-		return x.CreatedAt
-	}
-	return ""
-}
-
-func (x *ExportSandboxHeader) GetGuestUptimeSecs() uint64 {
-	if x != nil && x.GuestUptimeSecs != nil {
-		return *x.GuestUptimeSecs
-	}
-	return 0
-}
-
-func (x *ExportSandboxHeader) GetIsDelta() bool {
-	if x != nil {
-		return x.IsDelta
-	}
-	return false
-}
-
-func (x *ExportSandboxHeader) GetEnv() map[string]string {
-	if x != nil {
-		return x.Env
-	}
-	return nil
-}
-
-func (x *ExportSandboxHeader) GetAutoLifecycle() *AutoLifecyclePolicy {
-	if x != nil {
-		return x.AutoLifecycle
-	}
-	return nil
-}
-
-func (x *ExportSandboxHeader) GetRootfsSizeMb() uint32 {
-	if x != nil && x.RootfsSizeMb != nil {
-		return *x.RootfsSizeMb
-	}
-	return 0
-}
-
-func (x *ExportSandboxHeader) GetNetworkPolicy() *v1.NetworkPolicyV1 {
-	if x != nil {
-		return x.NetworkPolicy
-	}
-	return nil
-}
-
-func (x *ExportSandboxHeader) GetNetworkPolicyGeneration() uint64 {
-	if x != nil {
-		return x.NetworkPolicyGeneration
-	}
-	return 0
-}
-
-func (x *ExportSandboxHeader) GetNetworkPolicyAuthority() v1.PolicyAuthority {
-	if x != nil {
-		return x.NetworkPolicyAuthority
-	}
-	return v1.PolicyAuthority(0)
-}
-
-func (x *ExportSandboxHeader) GetAutoLifecycleAuthority() v1.PolicyAuthority {
-	if x != nil {
-		return x.AutoLifecycleAuthority
-	}
-	return v1.PolicyAuthority(0)
-}
-
-func (x *ExportSandboxHeader) GetExecution() *v12.ExecutionMetadata {
-	if x != nil {
-		return x.Execution
-	}
-	return nil
-}
-
-func (x *ExportSandboxHeader) GetVolumeEncryption() bool {
-	if x != nil {
-		return x.VolumeEncryption
-	}
-	return false
-}
-
-func (x *ExportSandboxHeader) GetDiskIoMaxOperationsPerSec() uint64 {
-	if x != nil && x.DiskIoMaxOperationsPerSec != nil {
-		return *x.DiskIoMaxOperationsPerSec
-	}
-	return 0
-}
-
-func (x *ExportSandboxHeader) GetDiskIoMaxBandwidthMibPerSec() uint64 {
-	if x != nil && x.DiskIoMaxBandwidthMibPerSec != nil {
-		return *x.DiskIoMaxBandwidthMibPerSec
-	}
-	return 0
-}
-
-type ExportSandboxFileChunk struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	FileName      string                 `protobuf:"bytes,1,opt,name=file_name,json=fileName,proto3" json:"file_name,omitempty"`
-	Data          []byte                 `protobuf:"bytes,2,opt,name=data,proto3" json:"data,omitempty"`
-	Offset        uint64                 `protobuf:"varint,3,opt,name=offset,proto3" json:"offset,omitempty"`
-	Eof           bool                   `protobuf:"varint,4,opt,name=eof,proto3" json:"eof,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *ExportSandboxFileChunk) Reset() {
-	*x = ExportSandboxFileChunk{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[148]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *ExportSandboxFileChunk) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*ExportSandboxFileChunk) ProtoMessage() {}
-
-func (x *ExportSandboxFileChunk) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[148]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use ExportSandboxFileChunk.ProtoReflect.Descriptor instead.
-func (*ExportSandboxFileChunk) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{148}
-}
-
-func (x *ExportSandboxFileChunk) GetFileName() string {
-	if x != nil {
-		return x.FileName
-	}
-	return ""
-}
-
-func (x *ExportSandboxFileChunk) GetData() []byte {
-	if x != nil {
-		return x.Data
-	}
-	return nil
-}
-
-func (x *ExportSandboxFileChunk) GetOffset() uint64 {
-	if x != nil {
-		return x.Offset
-	}
-	return 0
-}
-
-func (x *ExportSandboxFileChunk) GetEof() bool {
-	if x != nil {
-		return x.Eof
-	}
-	return false
-}
-
-type ImportSandboxRequest struct {
-	state protoimpl.MessageState `protogen:"open.v1"`
-	// Types that are valid to be assigned to Payload:
-	//
-	//	*ImportSandboxRequest_Header
-	//	*ImportSandboxRequest_Chunk
-	Payload       isImportSandboxRequest_Payload `protobuf_oneof:"payload"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *ImportSandboxRequest) Reset() {
-	*x = ImportSandboxRequest{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[149]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *ImportSandboxRequest) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*ImportSandboxRequest) ProtoMessage() {}
-
-func (x *ImportSandboxRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[149]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use ImportSandboxRequest.ProtoReflect.Descriptor instead.
-func (*ImportSandboxRequest) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{149}
-}
-
-func (x *ImportSandboxRequest) GetPayload() isImportSandboxRequest_Payload {
-	if x != nil {
-		return x.Payload
-	}
-	return nil
-}
-
-func (x *ImportSandboxRequest) GetHeader() *ImportSandboxHeader {
-	if x != nil {
-		if x, ok := x.Payload.(*ImportSandboxRequest_Header); ok {
-			return x.Header
-		}
-	}
-	return nil
-}
-
-func (x *ImportSandboxRequest) GetChunk() *ImportSandboxFileChunk {
-	if x != nil {
-		if x, ok := x.Payload.(*ImportSandboxRequest_Chunk); ok {
-			return x.Chunk
-		}
-	}
-	return nil
-}
-
-type isImportSandboxRequest_Payload interface {
-	isImportSandboxRequest_Payload()
-}
-
-type ImportSandboxRequest_Header struct {
-	Header *ImportSandboxHeader `protobuf:"bytes,1,opt,name=header,proto3,oneof"`
-}
-
-type ImportSandboxRequest_Chunk struct {
-	Chunk *ImportSandboxFileChunk `protobuf:"bytes,2,opt,name=chunk,proto3,oneof"`
-}
-
-func (*ImportSandboxRequest_Header) isImportSandboxRequest_Payload() {}
-
-func (*ImportSandboxRequest_Chunk) isImportSandboxRequest_Payload() {}
-
-type ImportSandboxHeader struct {
-	state                   protoimpl.MessageState `protogen:"open.v1"`
-	SandboxId               string                 `protobuf:"bytes,1,opt,name=sandbox_id,json=sandboxId,proto3" json:"sandbox_id,omitempty"`
-	TemplateId              string                 `protobuf:"bytes,2,opt,name=template_id,json=templateId,proto3" json:"template_id,omitempty"`
-	ContentHash             string                 `protobuf:"bytes,3,opt,name=content_hash,json=contentHash,proto3" json:"content_hash,omitempty"`
-	Runtime                 string                 `protobuf:"bytes,4,opt,name=runtime,proto3" json:"runtime,omitempty"`
-	Owner                   string                 `protobuf:"bytes,5,opt,name=owner,proto3" json:"owner,omitempty"`
-	SnapshotsEnabled        bool                   `protobuf:"varint,6,opt,name=snapshots_enabled,json=snapshotsEnabled,proto3" json:"snapshots_enabled,omitempty"`
-	CreatedAt               string                 `protobuf:"bytes,7,opt,name=created_at,json=createdAt,proto3" json:"created_at,omitempty"`                                               // original creation timestamp
-	GuestUptimeSecs         *uint64                `protobuf:"varint,8,opt,name=guest_uptime_secs,json=guestUptimeSecs,proto3,oneof" json:"guest_uptime_secs,omitempty"`                    // cumulative guest uptime
-	IsDelta                 bool                   `protobuf:"varint,9,opt,name=is_delta,json=isDelta,proto3" json:"is_delta,omitempty"`                                                    // true = rootfs is a SPACE file delta, apply against template
-	Env                     map[string]string      `protobuf:"bytes,10,rep,name=env,proto3" json:"env,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"` // sandbox env projected into SPACE-controlled entrypoints
-	AutoLifecycle           *AutoLifecyclePolicy   `protobuf:"bytes,11,opt,name=auto_lifecycle,json=autoLifecycle,proto3,oneof" json:"auto_lifecycle,omitempty"`
-	RootfsSizeMb            *uint32                `protobuf:"varint,12,opt,name=rootfs_size_mb,json=rootfsSizeMb,proto3,oneof" json:"rootfs_size_mb,omitempty"` // explicit sandbox rootfs size override, if any
-	NetworkPolicy           *v1.NetworkPolicyV1    `protobuf:"bytes,13,opt,name=network_policy,json=networkPolicy,proto3,oneof" json:"network_policy,omitempty"`
-	NetworkPolicyGeneration uint64                 `protobuf:"varint,14,opt,name=network_policy_generation,json=networkPolicyGeneration,proto3" json:"network_policy_generation,omitempty"`
-	NetworkPolicyAuthority  v1.PolicyAuthority     `protobuf:"varint,15,opt,name=network_policy_authority,json=networkPolicyAuthority,proto3,enum=space.net.policy.v1.PolicyAuthority" json:"network_policy_authority,omitempty"`
-	AutoLifecycleAuthority  v1.PolicyAuthority     `protobuf:"varint,16,opt,name=auto_lifecycle_authority,json=autoLifecycleAuthority,proto3,enum=space.net.policy.v1.PolicyAuthority" json:"auto_lifecycle_authority,omitempty"`
-	Execution               *v12.ExecutionMetadata `protobuf:"bytes,17,opt,name=execution,proto3,oneof" json:"execution,omitempty"`
-	// BYOK: the sandbox's immutable encrypted-volumes flag, preserved across
-	// the transfer.
-	VolumeEncryption            bool    `protobuf:"varint,18,opt,name=volume_encryption,json=volumeEncryption,proto3" json:"volume_encryption,omitempty"`
-	DiskIoMaxOperationsPerSec   *uint64 `protobuf:"varint,20,opt,name=disk_io_max_operations_per_sec,json=diskIoMaxOperationsPerSec,proto3,oneof" json:"disk_io_max_operations_per_sec,omitempty"`
-	DiskIoMaxBandwidthMibPerSec *uint64 `protobuf:"varint,21,opt,name=disk_io_max_bandwidth_mib_per_sec,json=diskIoMaxBandwidthMibPerSec,proto3,oneof" json:"disk_io_max_bandwidth_mib_per_sec,omitempty"`
-	unknownFields               protoimpl.UnknownFields
-	sizeCache                   protoimpl.SizeCache
-}
-
-func (x *ImportSandboxHeader) Reset() {
-	*x = ImportSandboxHeader{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[150]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *ImportSandboxHeader) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*ImportSandboxHeader) ProtoMessage() {}
-
-func (x *ImportSandboxHeader) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[150]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use ImportSandboxHeader.ProtoReflect.Descriptor instead.
-func (*ImportSandboxHeader) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{150}
-}
-
-func (x *ImportSandboxHeader) GetSandboxId() string {
-	if x != nil {
-		return x.SandboxId
-	}
-	return ""
-}
-
-func (x *ImportSandboxHeader) GetTemplateId() string {
-	if x != nil {
-		return x.TemplateId
-	}
-	return ""
-}
-
-func (x *ImportSandboxHeader) GetContentHash() string {
-	if x != nil {
-		return x.ContentHash
-	}
-	return ""
-}
-
-func (x *ImportSandboxHeader) GetRuntime() string {
-	if x != nil {
-		return x.Runtime
-	}
-	return ""
-}
-
-func (x *ImportSandboxHeader) GetOwner() string {
-	if x != nil {
-		return x.Owner
-	}
-	return ""
-}
-
-func (x *ImportSandboxHeader) GetSnapshotsEnabled() bool {
-	if x != nil {
-		return x.SnapshotsEnabled
-	}
-	return false
-}
-
-func (x *ImportSandboxHeader) GetCreatedAt() string {
-	if x != nil {
-		return x.CreatedAt
-	}
-	return ""
-}
-
-func (x *ImportSandboxHeader) GetGuestUptimeSecs() uint64 {
-	if x != nil && x.GuestUptimeSecs != nil {
-		return *x.GuestUptimeSecs
-	}
-	return 0
-}
-
-func (x *ImportSandboxHeader) GetIsDelta() bool {
-	if x != nil {
-		return x.IsDelta
-	}
-	return false
-}
-
-func (x *ImportSandboxHeader) GetEnv() map[string]string {
-	if x != nil {
-		return x.Env
-	}
-	return nil
-}
-
-func (x *ImportSandboxHeader) GetAutoLifecycle() *AutoLifecyclePolicy {
-	if x != nil {
-		return x.AutoLifecycle
-	}
-	return nil
-}
-
-func (x *ImportSandboxHeader) GetRootfsSizeMb() uint32 {
-	if x != nil && x.RootfsSizeMb != nil {
-		return *x.RootfsSizeMb
-	}
-	return 0
-}
-
-func (x *ImportSandboxHeader) GetNetworkPolicy() *v1.NetworkPolicyV1 {
-	if x != nil {
-		return x.NetworkPolicy
-	}
-	return nil
-}
-
-func (x *ImportSandboxHeader) GetNetworkPolicyGeneration() uint64 {
-	if x != nil {
-		return x.NetworkPolicyGeneration
-	}
-	return 0
-}
-
-func (x *ImportSandboxHeader) GetNetworkPolicyAuthority() v1.PolicyAuthority {
-	if x != nil {
-		return x.NetworkPolicyAuthority
-	}
-	return v1.PolicyAuthority(0)
-}
-
-func (x *ImportSandboxHeader) GetAutoLifecycleAuthority() v1.PolicyAuthority {
-	if x != nil {
-		return x.AutoLifecycleAuthority
-	}
-	return v1.PolicyAuthority(0)
-}
-
-func (x *ImportSandboxHeader) GetExecution() *v12.ExecutionMetadata {
-	if x != nil {
-		return x.Execution
-	}
-	return nil
-}
-
-func (x *ImportSandboxHeader) GetVolumeEncryption() bool {
-	if x != nil {
-		return x.VolumeEncryption
-	}
-	return false
-}
-
-func (x *ImportSandboxHeader) GetDiskIoMaxOperationsPerSec() uint64 {
-	if x != nil && x.DiskIoMaxOperationsPerSec != nil {
-		return *x.DiskIoMaxOperationsPerSec
-	}
-	return 0
-}
-
-func (x *ImportSandboxHeader) GetDiskIoMaxBandwidthMibPerSec() uint64 {
-	if x != nil && x.DiskIoMaxBandwidthMibPerSec != nil {
-		return *x.DiskIoMaxBandwidthMibPerSec
-	}
-	return 0
-}
-
-type ImportSandboxFileChunk struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	FileName      string                 `protobuf:"bytes,1,opt,name=file_name,json=fileName,proto3" json:"file_name,omitempty"`
-	Data          []byte                 `protobuf:"bytes,2,opt,name=data,proto3" json:"data,omitempty"`
-	Offset        uint64                 `protobuf:"varint,3,opt,name=offset,proto3" json:"offset,omitempty"`
-	Eof           bool                   `protobuf:"varint,4,opt,name=eof,proto3" json:"eof,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *ImportSandboxFileChunk) Reset() {
-	*x = ImportSandboxFileChunk{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[151]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *ImportSandboxFileChunk) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*ImportSandboxFileChunk) ProtoMessage() {}
-
-func (x *ImportSandboxFileChunk) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[151]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use ImportSandboxFileChunk.ProtoReflect.Descriptor instead.
-func (*ImportSandboxFileChunk) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{151}
-}
-
-func (x *ImportSandboxFileChunk) GetFileName() string {
-	if x != nil {
-		return x.FileName
-	}
-	return ""
-}
-
-func (x *ImportSandboxFileChunk) GetData() []byte {
-	if x != nil {
-		return x.Data
-	}
-	return nil
-}
-
-func (x *ImportSandboxFileChunk) GetOffset() uint64 {
-	if x != nil {
-		return x.Offset
-	}
-	return 0
-}
-
-func (x *ImportSandboxFileChunk) GetEof() bool {
-	if x != nil {
-		return x.Eof
-	}
-	return false
-}
-
-type ImportSandboxResponse struct {
-	state               protoimpl.MessageState `protogen:"open.v1"`
-	SandboxId           string                 `protobuf:"bytes,1,opt,name=sandbox_id,json=sandboxId,proto3" json:"sandbox_id,omitempty"`
-	AutoLifecycle       *AutoLifecyclePolicy   `protobuf:"bytes,2,opt,name=auto_lifecycle,json=autoLifecycle,proto3,oneof" json:"auto_lifecycle,omitempty"`
-	AutoLifecycleStatus *AutoLifecycleStatus   `protobuf:"bytes,3,opt,name=auto_lifecycle_status,json=autoLifecycleStatus,proto3,oneof" json:"auto_lifecycle_status,omitempty"`
-	unknownFields       protoimpl.UnknownFields
-	sizeCache           protoimpl.SizeCache
-}
-
-func (x *ImportSandboxResponse) Reset() {
-	*x = ImportSandboxResponse{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[152]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *ImportSandboxResponse) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*ImportSandboxResponse) ProtoMessage() {}
-
-func (x *ImportSandboxResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[152]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use ImportSandboxResponse.ProtoReflect.Descriptor instead.
-func (*ImportSandboxResponse) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{152}
-}
-
-func (x *ImportSandboxResponse) GetSandboxId() string {
-	if x != nil {
-		return x.SandboxId
-	}
-	return ""
-}
-
-func (x *ImportSandboxResponse) GetAutoLifecycle() *AutoLifecyclePolicy {
-	if x != nil {
-		return x.AutoLifecycle
-	}
-	return nil
-}
-
-func (x *ImportSandboxResponse) GetAutoLifecycleStatus() *AutoLifecycleStatus {
-	if x != nil {
-		return x.AutoLifecycleStatus
-	}
-	return nil
-}
-
 type SpacedOpenLoopbackBridgeRequest struct {
 	state         protoimpl.MessageState         `protogen:"open.v1"`
 	SandboxId     string                         `protobuf:"bytes,1,opt,name=sandbox_id,json=sandboxId,proto3" json:"sandbox_id,omitempty"`
-	Operation     *v13.OpenLoopbackBridgeRequest `protobuf:"bytes,2,opt,name=operation,proto3" json:"operation,omitempty"`
+	Operation     *v14.OpenLoopbackBridgeRequest `protobuf:"bytes,2,opt,name=operation,proto3" json:"operation,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *SpacedOpenLoopbackBridgeRequest) Reset() {
 	*x = SpacedOpenLoopbackBridgeRequest{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[153]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[140]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -11839,7 +11604,7 @@ func (x *SpacedOpenLoopbackBridgeRequest) String() string {
 func (*SpacedOpenLoopbackBridgeRequest) ProtoMessage() {}
 
 func (x *SpacedOpenLoopbackBridgeRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[153]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[140]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -11852,7 +11617,7 @@ func (x *SpacedOpenLoopbackBridgeRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SpacedOpenLoopbackBridgeRequest.ProtoReflect.Descriptor instead.
 func (*SpacedOpenLoopbackBridgeRequest) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{153}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{140}
 }
 
 func (x *SpacedOpenLoopbackBridgeRequest) GetSandboxId() string {
@@ -11862,7 +11627,7 @@ func (x *SpacedOpenLoopbackBridgeRequest) GetSandboxId() string {
 	return ""
 }
 
-func (x *SpacedOpenLoopbackBridgeRequest) GetOperation() *v13.OpenLoopbackBridgeRequest {
+func (x *SpacedOpenLoopbackBridgeRequest) GetOperation() *v14.OpenLoopbackBridgeRequest {
 	if x != nil {
 		return x.Operation
 	}
@@ -11872,14 +11637,14 @@ func (x *SpacedOpenLoopbackBridgeRequest) GetOperation() *v13.OpenLoopbackBridge
 type SpacedCloseLoopbackBridgeRequest struct {
 	state         protoimpl.MessageState          `protogen:"open.v1"`
 	SandboxId     string                          `protobuf:"bytes,1,opt,name=sandbox_id,json=sandboxId,proto3" json:"sandbox_id,omitempty"`
-	Operation     *v13.CloseLoopbackBridgeRequest `protobuf:"bytes,2,opt,name=operation,proto3" json:"operation,omitempty"`
+	Operation     *v14.CloseLoopbackBridgeRequest `protobuf:"bytes,2,opt,name=operation,proto3" json:"operation,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *SpacedCloseLoopbackBridgeRequest) Reset() {
 	*x = SpacedCloseLoopbackBridgeRequest{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[154]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[141]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -11891,7 +11656,7 @@ func (x *SpacedCloseLoopbackBridgeRequest) String() string {
 func (*SpacedCloseLoopbackBridgeRequest) ProtoMessage() {}
 
 func (x *SpacedCloseLoopbackBridgeRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[154]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[141]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -11904,7 +11669,7 @@ func (x *SpacedCloseLoopbackBridgeRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SpacedCloseLoopbackBridgeRequest.ProtoReflect.Descriptor instead.
 func (*SpacedCloseLoopbackBridgeRequest) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{154}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{141}
 }
 
 func (x *SpacedCloseLoopbackBridgeRequest) GetSandboxId() string {
@@ -11914,7 +11679,7 @@ func (x *SpacedCloseLoopbackBridgeRequest) GetSandboxId() string {
 	return ""
 }
 
-func (x *SpacedCloseLoopbackBridgeRequest) GetOperation() *v13.CloseLoopbackBridgeRequest {
+func (x *SpacedCloseLoopbackBridgeRequest) GetOperation() *v14.CloseLoopbackBridgeRequest {
 	if x != nil {
 		return x.Operation
 	}
@@ -11930,7 +11695,7 @@ type ResolveSandboxMemoryRequest struct {
 
 func (x *ResolveSandboxMemoryRequest) Reset() {
 	*x = ResolveSandboxMemoryRequest{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[155]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[142]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -11942,7 +11707,7 @@ func (x *ResolveSandboxMemoryRequest) String() string {
 func (*ResolveSandboxMemoryRequest) ProtoMessage() {}
 
 func (x *ResolveSandboxMemoryRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[155]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[142]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -11955,7 +11720,7 @@ func (x *ResolveSandboxMemoryRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ResolveSandboxMemoryRequest.ProtoReflect.Descriptor instead.
 func (*ResolveSandboxMemoryRequest) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{155}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{142}
 }
 
 func (x *ResolveSandboxMemoryRequest) GetRequestedMemoryMib() uint32 {
@@ -11979,7 +11744,7 @@ type ResolveSandboxMemoryResponse struct {
 
 func (x *ResolveSandboxMemoryResponse) Reset() {
 	*x = ResolveSandboxMemoryResponse{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[156]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[143]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -11991,7 +11756,7 @@ func (x *ResolveSandboxMemoryResponse) String() string {
 func (*ResolveSandboxMemoryResponse) ProtoMessage() {}
 
 func (x *ResolveSandboxMemoryResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[156]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[143]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -12004,7 +11769,7 @@ func (x *ResolveSandboxMemoryResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ResolveSandboxMemoryResponse.ProtoReflect.Descriptor instead.
 func (*ResolveSandboxMemoryResponse) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{156}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{143}
 }
 
 func (x *ResolveSandboxMemoryResponse) GetRequestedMemoryMib() uint32 {
@@ -12052,21 +11817,21 @@ func (x *ResolveSandboxMemoryResponse) GetMemoryHeadroomMib() uint64 {
 type NetworkPolicyDetail struct {
 	state           protoimpl.MessageState `protogen:"open.v1"`
 	SandboxId       string                 `protobuf:"bytes,1,opt,name=sandbox_id,json=sandboxId,proto3" json:"sandbox_id,omitempty"`
-	EffectivePolicy *v1.NetworkPolicyV1    `protobuf:"bytes,2,opt,name=effective_policy,json=effectivePolicy,proto3" json:"effective_policy,omitempty"`
+	EffectivePolicy *v11.NetworkPolicyV1   `protobuf:"bytes,2,opt,name=effective_policy,json=effectivePolicy,proto3" json:"effective_policy,omitempty"`
 	Inherited       bool                   `protobuf:"varint,3,opt,name=inherited,proto3" json:"inherited,omitempty"`
 	// Non-empty when inherited=true; names the template that supplied the policy.
-	SourceTemplate      string                 `protobuf:"bytes,4,opt,name=source_template,json=sourceTemplate,proto3" json:"source_template,omitempty"`
-	EffectiveGeneration uint64                 `protobuf:"varint,5,opt,name=effective_generation,json=effectiveGeneration,proto3" json:"effective_generation,omitempty"`
-	AppliedGeneration   uint64                 `protobuf:"varint,6,opt,name=applied_generation,json=appliedGeneration,proto3" json:"applied_generation,omitempty"`
-	AppliedSource       v1.NetworkPolicySource `protobuf:"varint,7,opt,name=applied_source,json=appliedSource,proto3,enum=space.net.policy.v1.NetworkPolicySource" json:"applied_source,omitempty"`
-	Authority           v1.PolicyAuthority     `protobuf:"varint,8,opt,name=authority,proto3,enum=space.net.policy.v1.PolicyAuthority" json:"authority,omitempty"`
+	SourceTemplate      string                  `protobuf:"bytes,4,opt,name=source_template,json=sourceTemplate,proto3" json:"source_template,omitempty"`
+	EffectiveGeneration uint64                  `protobuf:"varint,5,opt,name=effective_generation,json=effectiveGeneration,proto3" json:"effective_generation,omitempty"`
+	AppliedGeneration   uint64                  `protobuf:"varint,6,opt,name=applied_generation,json=appliedGeneration,proto3" json:"applied_generation,omitempty"`
+	AppliedSource       v11.NetworkPolicySource `protobuf:"varint,7,opt,name=applied_source,json=appliedSource,proto3,enum=space.net.policy.v1.NetworkPolicySource" json:"applied_source,omitempty"`
+	Authority           v11.PolicyAuthority     `protobuf:"varint,8,opt,name=authority,proto3,enum=space.net.policy.v1.PolicyAuthority" json:"authority,omitempty"`
 	unknownFields       protoimpl.UnknownFields
 	sizeCache           protoimpl.SizeCache
 }
 
 func (x *NetworkPolicyDetail) Reset() {
 	*x = NetworkPolicyDetail{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[157]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[144]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -12078,7 +11843,7 @@ func (x *NetworkPolicyDetail) String() string {
 func (*NetworkPolicyDetail) ProtoMessage() {}
 
 func (x *NetworkPolicyDetail) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[157]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[144]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -12091,7 +11856,7 @@ func (x *NetworkPolicyDetail) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use NetworkPolicyDetail.ProtoReflect.Descriptor instead.
 func (*NetworkPolicyDetail) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{157}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{144}
 }
 
 func (x *NetworkPolicyDetail) GetSandboxId() string {
@@ -12101,7 +11866,7 @@ func (x *NetworkPolicyDetail) GetSandboxId() string {
 	return ""
 }
 
-func (x *NetworkPolicyDetail) GetEffectivePolicy() *v1.NetworkPolicyV1 {
+func (x *NetworkPolicyDetail) GetEffectivePolicy() *v11.NetworkPolicyV1 {
 	if x != nil {
 		return x.EffectivePolicy
 	}
@@ -12136,18 +11901,18 @@ func (x *NetworkPolicyDetail) GetAppliedGeneration() uint64 {
 	return 0
 }
 
-func (x *NetworkPolicyDetail) GetAppliedSource() v1.NetworkPolicySource {
+func (x *NetworkPolicyDetail) GetAppliedSource() v11.NetworkPolicySource {
 	if x != nil {
 		return x.AppliedSource
 	}
-	return v1.NetworkPolicySource(0)
+	return v11.NetworkPolicySource(0)
 }
 
-func (x *NetworkPolicyDetail) GetAuthority() v1.PolicyAuthority {
+func (x *NetworkPolicyDetail) GetAuthority() v11.PolicyAuthority {
 	if x != nil {
 		return x.Authority
 	}
-	return v1.PolicyAuthority(0)
+	return v11.PolicyAuthority(0)
 }
 
 type PrepareTeardownSuspendRequest struct {
@@ -12163,7 +11928,7 @@ type PrepareTeardownSuspendRequest struct {
 
 func (x *PrepareTeardownSuspendRequest) Reset() {
 	*x = PrepareTeardownSuspendRequest{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[158]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[145]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -12175,7 +11940,7 @@ func (x *PrepareTeardownSuspendRequest) String() string {
 func (*PrepareTeardownSuspendRequest) ProtoMessage() {}
 
 func (x *PrepareTeardownSuspendRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[158]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[145]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -12188,7 +11953,7 @@ func (x *PrepareTeardownSuspendRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PrepareTeardownSuspendRequest.ProtoReflect.Descriptor instead.
 func (*PrepareTeardownSuspendRequest) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{158}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{145}
 }
 
 func (x *PrepareTeardownSuspendRequest) GetSandboxId() string {
@@ -12225,7 +11990,7 @@ type PrepareTeardownSuspendResponse struct {
 
 func (x *PrepareTeardownSuspendResponse) Reset() {
 	*x = PrepareTeardownSuspendResponse{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[159]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[146]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -12237,7 +12002,7 @@ func (x *PrepareTeardownSuspendResponse) String() string {
 func (*PrepareTeardownSuspendResponse) ProtoMessage() {}
 
 func (x *PrepareTeardownSuspendResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[159]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[146]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -12250,7 +12015,7 @@ func (x *PrepareTeardownSuspendResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PrepareTeardownSuspendResponse.ProtoReflect.Descriptor instead.
 func (*PrepareTeardownSuspendResponse) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{159}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{146}
 }
 
 func (x *PrepareTeardownSuspendResponse) GetOutcome() TeardownSuspendOutcome {
@@ -12295,7 +12060,7 @@ type RestoreArtifactAsNewContext struct {
 
 func (x *RestoreArtifactAsNewContext) Reset() {
 	*x = RestoreArtifactAsNewContext{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[160]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[147]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -12307,7 +12072,7 @@ func (x *RestoreArtifactAsNewContext) String() string {
 func (*RestoreArtifactAsNewContext) ProtoMessage() {}
 
 func (x *RestoreArtifactAsNewContext) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[160]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[147]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -12320,7 +12085,7 @@ func (x *RestoreArtifactAsNewContext) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RestoreArtifactAsNewContext.ProtoReflect.Descriptor instead.
 func (*RestoreArtifactAsNewContext) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{160}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{147}
 }
 
 func (x *RestoreArtifactAsNewContext) GetSourceSandboxId() string {
@@ -12385,7 +12150,7 @@ type AutoLifecycleDeleteReceipt struct {
 
 func (x *AutoLifecycleDeleteReceipt) Reset() {
 	*x = AutoLifecycleDeleteReceipt{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[161]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[148]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -12397,7 +12162,7 @@ func (x *AutoLifecycleDeleteReceipt) String() string {
 func (*AutoLifecycleDeleteReceipt) ProtoMessage() {}
 
 func (x *AutoLifecycleDeleteReceipt) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[161]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[148]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -12410,7 +12175,7 @@ func (x *AutoLifecycleDeleteReceipt) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AutoLifecycleDeleteReceipt.ProtoReflect.Descriptor instead.
 func (*AutoLifecycleDeleteReceipt) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{161}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{148}
 }
 
 func (x *AutoLifecycleDeleteReceipt) GetReceiptId() string {
@@ -12456,7 +12221,7 @@ type ListAutoLifecycleDeleteReceiptsRequest struct {
 
 func (x *ListAutoLifecycleDeleteReceiptsRequest) Reset() {
 	*x = ListAutoLifecycleDeleteReceiptsRequest{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[162]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[149]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -12468,7 +12233,7 @@ func (x *ListAutoLifecycleDeleteReceiptsRequest) String() string {
 func (*ListAutoLifecycleDeleteReceiptsRequest) ProtoMessage() {}
 
 func (x *ListAutoLifecycleDeleteReceiptsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[162]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[149]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -12481,7 +12246,7 @@ func (x *ListAutoLifecycleDeleteReceiptsRequest) ProtoReflect() protoreflect.Mes
 
 // Deprecated: Use ListAutoLifecycleDeleteReceiptsRequest.ProtoReflect.Descriptor instead.
 func (*ListAutoLifecycleDeleteReceiptsRequest) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{162}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{149}
 }
 
 type ListAutoLifecycleDeleteReceiptsResponse struct {
@@ -12493,7 +12258,7 @@ type ListAutoLifecycleDeleteReceiptsResponse struct {
 
 func (x *ListAutoLifecycleDeleteReceiptsResponse) Reset() {
 	*x = ListAutoLifecycleDeleteReceiptsResponse{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[163]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[150]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -12505,7 +12270,7 @@ func (x *ListAutoLifecycleDeleteReceiptsResponse) String() string {
 func (*ListAutoLifecycleDeleteReceiptsResponse) ProtoMessage() {}
 
 func (x *ListAutoLifecycleDeleteReceiptsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[163]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[150]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -12518,7 +12283,7 @@ func (x *ListAutoLifecycleDeleteReceiptsResponse) ProtoReflect() protoreflect.Me
 
 // Deprecated: Use ListAutoLifecycleDeleteReceiptsResponse.ProtoReflect.Descriptor instead.
 func (*ListAutoLifecycleDeleteReceiptsResponse) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{163}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{150}
 }
 
 func (x *ListAutoLifecycleDeleteReceiptsResponse) GetReceipts() []*AutoLifecycleDeleteReceipt {
@@ -12537,7 +12302,7 @@ type AcknowledgeAutoLifecycleDeleteReceiptsRequest struct {
 
 func (x *AcknowledgeAutoLifecycleDeleteReceiptsRequest) Reset() {
 	*x = AcknowledgeAutoLifecycleDeleteReceiptsRequest{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[164]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[151]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -12549,7 +12314,7 @@ func (x *AcknowledgeAutoLifecycleDeleteReceiptsRequest) String() string {
 func (*AcknowledgeAutoLifecycleDeleteReceiptsRequest) ProtoMessage() {}
 
 func (x *AcknowledgeAutoLifecycleDeleteReceiptsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[164]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[151]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -12562,7 +12327,7 @@ func (x *AcknowledgeAutoLifecycleDeleteReceiptsRequest) ProtoReflect() protorefl
 
 // Deprecated: Use AcknowledgeAutoLifecycleDeleteReceiptsRequest.ProtoReflect.Descriptor instead.
 func (*AcknowledgeAutoLifecycleDeleteReceiptsRequest) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{164}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{151}
 }
 
 func (x *AcknowledgeAutoLifecycleDeleteReceiptsRequest) GetReceiptIds() []string {
@@ -12581,7 +12346,7 @@ type AcknowledgeAutoLifecycleDeleteReceiptsResponse struct {
 
 func (x *AcknowledgeAutoLifecycleDeleteReceiptsResponse) Reset() {
 	*x = AcknowledgeAutoLifecycleDeleteReceiptsResponse{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[165]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[152]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -12593,7 +12358,7 @@ func (x *AcknowledgeAutoLifecycleDeleteReceiptsResponse) String() string {
 func (*AcknowledgeAutoLifecycleDeleteReceiptsResponse) ProtoMessage() {}
 
 func (x *AcknowledgeAutoLifecycleDeleteReceiptsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[165]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[152]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -12606,7 +12371,7 @@ func (x *AcknowledgeAutoLifecycleDeleteReceiptsResponse) ProtoReflect() protoref
 
 // Deprecated: Use AcknowledgeAutoLifecycleDeleteReceiptsResponse.ProtoReflect.Descriptor instead.
 func (*AcknowledgeAutoLifecycleDeleteReceiptsResponse) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{165}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{152}
 }
 
 func (x *AcknowledgeAutoLifecycleDeleteReceiptsResponse) GetAcknowledgedReceiptIds() []string {
@@ -12637,7 +12402,7 @@ type PendingLocalBackup struct {
 
 func (x *PendingLocalBackup) Reset() {
 	*x = PendingLocalBackup{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[166]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[153]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -12649,7 +12414,7 @@ func (x *PendingLocalBackup) String() string {
 func (*PendingLocalBackup) ProtoMessage() {}
 
 func (x *PendingLocalBackup) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[166]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[153]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -12662,7 +12427,7 @@ func (x *PendingLocalBackup) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PendingLocalBackup.ProtoReflect.Descriptor instead.
 func (*PendingLocalBackup) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{166}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{153}
 }
 
 func (x *PendingLocalBackup) GetSandboxId() string {
@@ -12694,7 +12459,7 @@ type ListPendingLocalBackupsRequest struct {
 
 func (x *ListPendingLocalBackupsRequest) Reset() {
 	*x = ListPendingLocalBackupsRequest{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[167]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[154]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -12706,7 +12471,7 @@ func (x *ListPendingLocalBackupsRequest) String() string {
 func (*ListPendingLocalBackupsRequest) ProtoMessage() {}
 
 func (x *ListPendingLocalBackupsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[167]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[154]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -12719,7 +12484,7 @@ func (x *ListPendingLocalBackupsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListPendingLocalBackupsRequest.ProtoReflect.Descriptor instead.
 func (*ListPendingLocalBackupsRequest) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{167}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{154}
 }
 
 type ListPendingLocalBackupsResponse struct {
@@ -12731,7 +12496,7 @@ type ListPendingLocalBackupsResponse struct {
 
 func (x *ListPendingLocalBackupsResponse) Reset() {
 	*x = ListPendingLocalBackupsResponse{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[168]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[155]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -12743,7 +12508,7 @@ func (x *ListPendingLocalBackupsResponse) String() string {
 func (*ListPendingLocalBackupsResponse) ProtoMessage() {}
 
 func (x *ListPendingLocalBackupsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[168]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[155]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -12756,7 +12521,7 @@ func (x *ListPendingLocalBackupsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListPendingLocalBackupsResponse.ProtoReflect.Descriptor instead.
 func (*ListPendingLocalBackupsResponse) Descriptor() ([]byte, []int) {
-	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{168}
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{155}
 }
 
 func (x *ListPendingLocalBackupsResponse) GetPending() []*PendingLocalBackup {
@@ -12764,6 +12529,841 @@ func (x *ListPendingLocalBackupsResponse) GetPending() []*PendingLocalBackup {
 		return x.Pending
 	}
 	return nil
+}
+
+type DrainNodeRequest struct {
+	state      protoimpl.MessageState `protogen:"open.v1"`
+	Generation uint64                 `protobuf:"varint,1,opt,name=generation,proto3" json:"generation,omitempty"` // one drain of this node: opaque, strictly increasing per node
+	// Types that are valid to be assigned to Op:
+	//
+	//	*DrainNodeRequest_Drain_
+	//	*DrainNodeRequest_Cancel_
+	Op            isDrainNodeRequest_Op `protobuf_oneof:"op"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *DrainNodeRequest) Reset() {
+	*x = DrainNodeRequest{}
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[156]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *DrainNodeRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*DrainNodeRequest) ProtoMessage() {}
+
+func (x *DrainNodeRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[156]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use DrainNodeRequest.ProtoReflect.Descriptor instead.
+func (*DrainNodeRequest) Descriptor() ([]byte, []int) {
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{156}
+}
+
+func (x *DrainNodeRequest) GetGeneration() uint64 {
+	if x != nil {
+		return x.Generation
+	}
+	return 0
+}
+
+func (x *DrainNodeRequest) GetOp() isDrainNodeRequest_Op {
+	if x != nil {
+		return x.Op
+	}
+	return nil
+}
+
+func (x *DrainNodeRequest) GetDrain() *DrainNodeRequest_Drain {
+	if x != nil {
+		if x, ok := x.Op.(*DrainNodeRequest_Drain_); ok {
+			return x.Drain
+		}
+	}
+	return nil
+}
+
+func (x *DrainNodeRequest) GetCancel() *DrainNodeRequest_Cancel {
+	if x != nil {
+		if x, ok := x.Op.(*DrainNodeRequest_Cancel_); ok {
+			return x.Cancel
+		}
+	}
+	return nil
+}
+
+type isDrainNodeRequest_Op interface {
+	isDrainNodeRequest_Op()
+}
+
+type DrainNodeRequest_Drain_ struct {
+	Drain *DrainNodeRequest_Drain `protobuf:"bytes,2,opt,name=drain,proto3,oneof"`
+}
+
+type DrainNodeRequest_Cancel_ struct {
+	Cancel *DrainNodeRequest_Cancel `protobuf:"bytes,3,opt,name=cancel,proto3,oneof"`
+}
+
+func (*DrainNodeRequest_Drain_) isDrainNodeRequest_Op() {}
+
+func (*DrainNodeRequest_Cancel_) isDrainNodeRequest_Op() {}
+
+type DrainNodeResponse struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Drain: the generation the node is sealed under (the request's). Cancel: the generation
+	// at or below which it now refuses seals.
+	Generation uint64 `protobuf:"varint,1,opt,name=generation,proto3" json:"generation,omitempty"`
+	// Types that are valid to be assigned to Result:
+	//
+	//	*DrainNodeResponse_Drain
+	//	*DrainNodeResponse_Cancel
+	Result        isDrainNodeResponse_Result `protobuf_oneof:"result"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *DrainNodeResponse) Reset() {
+	*x = DrainNodeResponse{}
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[157]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *DrainNodeResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*DrainNodeResponse) ProtoMessage() {}
+
+func (x *DrainNodeResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[157]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use DrainNodeResponse.ProtoReflect.Descriptor instead.
+func (*DrainNodeResponse) Descriptor() ([]byte, []int) {
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{157}
+}
+
+func (x *DrainNodeResponse) GetGeneration() uint64 {
+	if x != nil {
+		return x.Generation
+	}
+	return 0
+}
+
+func (x *DrainNodeResponse) GetResult() isDrainNodeResponse_Result {
+	if x != nil {
+		return x.Result
+	}
+	return nil
+}
+
+func (x *DrainNodeResponse) GetDrain() *DrainReport {
+	if x != nil {
+		if x, ok := x.Result.(*DrainNodeResponse_Drain); ok {
+			return x.Drain
+		}
+	}
+	return nil
+}
+
+func (x *DrainNodeResponse) GetCancel() *CancelResult {
+	if x != nil {
+		if x, ok := x.Result.(*DrainNodeResponse_Cancel); ok {
+			return x.Cancel
+		}
+	}
+	return nil
+}
+
+type isDrainNodeResponse_Result interface {
+	isDrainNodeResponse_Result()
+}
+
+type DrainNodeResponse_Drain struct {
+	Drain *DrainReport `protobuf:"bytes,2,opt,name=drain,proto3,oneof"`
+}
+
+type DrainNodeResponse_Cancel struct {
+	Cancel *CancelResult `protobuf:"bytes,3,opt,name=cancel,proto3,oneof"`
+}
+
+func (*DrainNodeResponse_Drain) isDrainNodeResponse_Result() {}
+
+func (*DrainNodeResponse_Cancel) isDrainNodeResponse_Result() {}
+
+// Rebuilt from the node's rows on every call. Invariant: every reason the node isn't finished
+// is an entry; the drain is finished exactly when `pending` and `blocked` are both empty.
+type DrainReport struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Evacuated     []*DrainEvacuated      `protobuf:"bytes,1,rep,name=evacuated,proto3" json:"evacuated,omitempty"`
+	Pending       []*DrainPending        `protobuf:"bytes,2,rep,name=pending,proto3" json:"pending,omitempty"`
+	Blocked       []*DrainBlocked        `protobuf:"bytes,3,rep,name=blocked,proto3" json:"blocked,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *DrainReport) Reset() {
+	*x = DrainReport{}
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[158]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *DrainReport) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*DrainReport) ProtoMessage() {}
+
+func (x *DrainReport) ProtoReflect() protoreflect.Message {
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[158]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use DrainReport.ProtoReflect.Descriptor instead.
+func (*DrainReport) Descriptor() ([]byte, []int) {
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{158}
+}
+
+func (x *DrainReport) GetEvacuated() []*DrainEvacuated {
+	if x != nil {
+		return x.Evacuated
+	}
+	return nil
+}
+
+func (x *DrainReport) GetPending() []*DrainPending {
+	if x != nil {
+		return x.Pending
+	}
+	return nil
+}
+
+func (x *DrainReport) GetBlocked() []*DrainBlocked {
+	if x != nil {
+		return x.Blocked
+	}
+	return nil
+}
+
+type CancelResult struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *CancelResult) Reset() {
+	*x = CancelResult{}
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[159]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *CancelResult) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*CancelResult) ProtoMessage() {}
+
+func (x *CancelResult) ProtoReflect() protoreflect.Message {
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[159]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use CancelResult.ProtoReflect.Descriptor instead.
+func (*CancelResult) Descriptor() ([]byte, []int) {
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{159}
+}
+
+type DrainEvacuated struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	SandboxId     string                 `protobuf:"bytes,1,opt,name=sandbox_id,json=sandboxId,proto3" json:"sandbox_id,omitempty"`
+	ArtifactKind  ArtifactKind           `protobuf:"varint,2,opt,name=artifact_kind,json=artifactKind,proto3,enum=space.sandbox.manager.v1.ArtifactKind" json:"artifact_kind,omitempty"` // FULL: suspended snapshot; DISK: stopped disk
+	ArtifactId    string                 `protobuf:"bytes,3,opt,name=artifact_id,json=artifactId,proto3" json:"artifact_id,omitempty"`                                                   // the stopped row's release fences on it
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *DrainEvacuated) Reset() {
+	*x = DrainEvacuated{}
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[160]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *DrainEvacuated) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*DrainEvacuated) ProtoMessage() {}
+
+func (x *DrainEvacuated) ProtoReflect() protoreflect.Message {
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[160]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use DrainEvacuated.ProtoReflect.Descriptor instead.
+func (*DrainEvacuated) Descriptor() ([]byte, []int) {
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{160}
+}
+
+func (x *DrainEvacuated) GetSandboxId() string {
+	if x != nil {
+		return x.SandboxId
+	}
+	return ""
+}
+
+func (x *DrainEvacuated) GetArtifactKind() ArtifactKind {
+	if x != nil {
+		return x.ArtifactKind
+	}
+	return ArtifactKind_ARTIFACT_KIND_UNSPECIFIED
+}
+
+func (x *DrainEvacuated) GetArtifactId() string {
+	if x != nil {
+		return x.ArtifactId
+	}
+	return ""
+}
+
+type DrainPending struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	SandboxId     string                 `protobuf:"bytes,1,opt,name=sandbox_id,json=sandboxId,proto3" json:"sandbox_id,omitempty"`
+	Wait          DrainWait              `protobuf:"varint,2,opt,name=wait,proto3,enum=space.sandbox.manager.v1.DrainWait" json:"wait,omitempty"`
+	Running       bool                   `protobuf:"varint,3,opt,name=running,proto3" json:"running,omitempty"`                         // a started VM at the pass's planning read (paused: false)
+	Reason        string                 `protobuf:"bytes,4,opt,name=reason,proto3" json:"reason,omitempty"`                            // human text: displayed, never parsed or asserted on
+	Since         *timestamppb.Timestamp `protobuf:"bytes,5,opt,name=since,proto3" json:"since,omitempty"`                              // when the row entered its state; display only
+	PoolMember    bool                   `protobuf:"varint,6,opt,name=pool_member,json=poolMember,proto3" json:"pool_member,omitempty"` // a warm-pool member, not a user's sandbox
+	ReasonCode    DrainPendingReason     `protobuf:"varint,7,opt,name=reason_code,json=reasonCode,proto3,enum=space.sandbox.manager.v1.DrainPendingReason" json:"reason_code,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *DrainPending) Reset() {
+	*x = DrainPending{}
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[161]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *DrainPending) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*DrainPending) ProtoMessage() {}
+
+func (x *DrainPending) ProtoReflect() protoreflect.Message {
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[161]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use DrainPending.ProtoReflect.Descriptor instead.
+func (*DrainPending) Descriptor() ([]byte, []int) {
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{161}
+}
+
+func (x *DrainPending) GetSandboxId() string {
+	if x != nil {
+		return x.SandboxId
+	}
+	return ""
+}
+
+func (x *DrainPending) GetWait() DrainWait {
+	if x != nil {
+		return x.Wait
+	}
+	return DrainWait_DRAIN_WAIT_UNSPECIFIED
+}
+
+func (x *DrainPending) GetRunning() bool {
+	if x != nil {
+		return x.Running
+	}
+	return false
+}
+
+func (x *DrainPending) GetReason() string {
+	if x != nil {
+		return x.Reason
+	}
+	return ""
+}
+
+func (x *DrainPending) GetSince() *timestamppb.Timestamp {
+	if x != nil {
+		return x.Since
+	}
+	return nil
+}
+
+func (x *DrainPending) GetPoolMember() bool {
+	if x != nil {
+		return x.PoolMember
+	}
+	return false
+}
+
+func (x *DrainPending) GetReasonCode() DrainPendingReason {
+	if x != nil {
+		return x.ReasonCode
+	}
+	return DrainPendingReason_DRAIN_PENDING_REASON_UNSPECIFIED
+}
+
+type DrainBlocked struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Reason        string                 `protobuf:"bytes,1,opt,name=reason,proto3" json:"reason,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *DrainBlocked) Reset() {
+	*x = DrainBlocked{}
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[162]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *DrainBlocked) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*DrainBlocked) ProtoMessage() {}
+
+func (x *DrainBlocked) ProtoReflect() protoreflect.Message {
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[162]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use DrainBlocked.ProtoReflect.Descriptor instead.
+func (*DrainBlocked) Descriptor() ([]byte, []int) {
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{162}
+}
+
+func (x *DrainBlocked) GetReason() string {
+	if x != nil {
+		return x.Reason
+	}
+	return ""
+}
+
+type PreviewDrainNodeRequest struct {
+	state                  protoimpl.MessageState `protogen:"open.v1"`
+	IncludeOrphanInventory bool                   `protobuf:"varint,1,opt,name=include_orphan_inventory,json=includeOrphanInventory,proto3" json:"include_orphan_inventory,omitempty"`
+	unknownFields          protoimpl.UnknownFields
+	sizeCache              protoimpl.SizeCache
+}
+
+func (x *PreviewDrainNodeRequest) Reset() {
+	*x = PreviewDrainNodeRequest{}
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[163]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *PreviewDrainNodeRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*PreviewDrainNodeRequest) ProtoMessage() {}
+
+func (x *PreviewDrainNodeRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[163]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use PreviewDrainNodeRequest.ProtoReflect.Descriptor instead.
+func (*PreviewDrainNodeRequest) Descriptor() ([]byte, []int) {
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{163}
+}
+
+func (x *PreviewDrainNodeRequest) GetIncludeOrphanInventory() bool {
+	if x != nil {
+		return x.IncludeOrphanInventory
+	}
+	return false
+}
+
+// An evacuating drain's read-only view of an unsealed node. Cheap requests omit
+// full_evidence. Flagged requests return a presence-bearing receipt only after
+// strict planner reads, a complete diagnostic orphan walk and stable confirmation.
+// An empty present receipt is valid. Older servers omit it; callers must not
+// interpret absence as complete evidence. Sealed nodes refuse with
+// FailedPrecondition. One cheap and one full preview per node at a time; another
+// of the same kind fails with Aborted.
+type PreviewDrainNodeResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Report        *DrainReport           `protobuf:"bytes,1,opt,name=report,proto3" json:"report,omitempty"`
+	FullEvidence  *DrainPreviewEvidence  `protobuf:"bytes,2,opt,name=full_evidence,json=fullEvidence,proto3" json:"full_evidence,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *PreviewDrainNodeResponse) Reset() {
+	*x = PreviewDrainNodeResponse{}
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[164]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *PreviewDrainNodeResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*PreviewDrainNodeResponse) ProtoMessage() {}
+
+func (x *PreviewDrainNodeResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[164]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use PreviewDrainNodeResponse.ProtoReflect.Descriptor instead.
+func (*PreviewDrainNodeResponse) Descriptor() ([]byte, []int) {
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{164}
+}
+
+func (x *PreviewDrainNodeResponse) GetReport() *DrainReport {
+	if x != nil {
+		return x.Report
+	}
+	return nil
+}
+
+func (x *PreviewDrainNodeResponse) GetFullEvidence() *DrainPreviewEvidence {
+	if x != nil {
+		return x.FullEvidence
+	}
+	return nil
+}
+
+type DrainPreviewEvidence struct {
+	state    protoimpl.MessageState `protogen:"open.v1"`
+	Rows     []*DrainPreviewRow     `protobuf:"bytes,1,rep,name=rows,proto3" json:"rows,omitempty"`
+	Findings []*DrainFinding        `protobuf:"bytes,2,rep,name=findings,proto3" json:"findings,omitempty"`
+	// Required for a new full preview; old peers may omit this evidence.
+	OrphanInventoryCoverage *DrainOrphanInventoryCoverage `protobuf:"bytes,3,opt,name=orphan_inventory_coverage,json=orphanInventoryCoverage,proto3" json:"orphan_inventory_coverage,omitempty"`
+	unknownFields           protoimpl.UnknownFields
+	sizeCache               protoimpl.SizeCache
+}
+
+func (x *DrainPreviewEvidence) Reset() {
+	*x = DrainPreviewEvidence{}
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[165]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *DrainPreviewEvidence) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*DrainPreviewEvidence) ProtoMessage() {}
+
+func (x *DrainPreviewEvidence) ProtoReflect() protoreflect.Message {
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[165]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use DrainPreviewEvidence.ProtoReflect.Descriptor instead.
+func (*DrainPreviewEvidence) Descriptor() ([]byte, []int) {
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{165}
+}
+
+func (x *DrainPreviewEvidence) GetRows() []*DrainPreviewRow {
+	if x != nil {
+		return x.Rows
+	}
+	return nil
+}
+
+func (x *DrainPreviewEvidence) GetFindings() []*DrainFinding {
+	if x != nil {
+		return x.Findings
+	}
+	return nil
+}
+
+func (x *DrainPreviewEvidence) GetOrphanInventoryCoverage() *DrainOrphanInventoryCoverage {
+	if x != nil {
+		return x.OrphanInventoryCoverage
+	}
+	return nil
+}
+
+// Whether the diagnostic walk reached each container: walked (ENUMERATED) or
+// proven absent (ABSENT). Coverage is not an inventory of a container's
+// contents, and ENUMERATED does not mean clean. The receipt carries no findings
+// for some of what node-manager scans: the gateway run directories and the root
+// network namespace's forward-chain rules covered here, and the network
+// namespaces and cgroups it also walks. Findings for those would need new
+// DrainFindingCode values, so a consumer must treat a code it doesn't know as
+// invalid evidence, and must not infer clean contents from coverage.
+type DrainOrphanInventoryCoverage struct {
+	state            protoimpl.MessageState   `protogen:"open.v1"`
+	GatewayRunDirs   DrainOrphanResourceState `protobuf:"varint,1,opt,name=gateway_run_dirs,json=gatewayRunDirs,proto3,enum=space.sandbox.manager.v1.DrainOrphanResourceState" json:"gateway_run_dirs,omitempty"`
+	RootForwardChain DrainOrphanResourceState `protobuf:"varint,2,opt,name=root_forward_chain,json=rootForwardChain,proto3,enum=space.sandbox.manager.v1.DrainOrphanResourceState" json:"root_forward_chain,omitempty"` // root network namespace only
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
+}
+
+func (x *DrainOrphanInventoryCoverage) Reset() {
+	*x = DrainOrphanInventoryCoverage{}
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[166]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *DrainOrphanInventoryCoverage) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*DrainOrphanInventoryCoverage) ProtoMessage() {}
+
+func (x *DrainOrphanInventoryCoverage) ProtoReflect() protoreflect.Message {
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[166]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use DrainOrphanInventoryCoverage.ProtoReflect.Descriptor instead.
+func (*DrainOrphanInventoryCoverage) Descriptor() ([]byte, []int) {
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{166}
+}
+
+func (x *DrainOrphanInventoryCoverage) GetGatewayRunDirs() DrainOrphanResourceState {
+	if x != nil {
+		return x.GatewayRunDirs
+	}
+	return DrainOrphanResourceState_DRAIN_ORPHAN_RESOURCE_STATE_UNSPECIFIED
+}
+
+func (x *DrainOrphanInventoryCoverage) GetRootForwardChain() DrainOrphanResourceState {
+	if x != nil {
+		return x.RootForwardChain
+	}
+	return DrainOrphanResourceState_DRAIN_ORPHAN_RESOURCE_STATE_UNSPECIFIED
+}
+
+type DrainPreviewRow struct {
+	state     protoimpl.MessageState `protogen:"open.v1"`
+	SandboxId string                 `protobuf:"bytes,1,opt,name=sandbox_id,json=sandboxId,proto3" json:"sandbox_id,omitempty"`
+	Lifecycle SandboxLifecycleState  `protobuf:"varint,2,opt,name=lifecycle,proto3,enum=space.sandbox.manager.v1.SandboxLifecycleState" json:"lifecycle,omitempty"`
+	// Node-local pool_template presence only; no control-plane membership inference.
+	PoolMember bool `protobuf:"varint,3,opt,name=pool_member,json=poolMember,proto3" json:"pool_member,omitempty"`
+	// The cleanup that owns the row, as in `SandboxCleanup.state`:
+	// SANDBOX_CLEANUP_STATE_UNSPECIFIED means no cleanup owns it; an unknown value
+	// is unsupported evidence. The field has no presence on the wire, so a row
+	// that omits it reads exactly like one no cleanup owns. That is sound only
+	// because every sandbox-manager that sends rows fills it: an older one sends
+	// no receipt at all.
+	Cleanup       SandboxCleanupState `protobuf:"varint,4,opt,name=cleanup,proto3,enum=space.sandbox.manager.v1.SandboxCleanupState" json:"cleanup,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *DrainPreviewRow) Reset() {
+	*x = DrainPreviewRow{}
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[167]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *DrainPreviewRow) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*DrainPreviewRow) ProtoMessage() {}
+
+func (x *DrainPreviewRow) ProtoReflect() protoreflect.Message {
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[167]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use DrainPreviewRow.ProtoReflect.Descriptor instead.
+func (*DrainPreviewRow) Descriptor() ([]byte, []int) {
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{167}
+}
+
+func (x *DrainPreviewRow) GetSandboxId() string {
+	if x != nil {
+		return x.SandboxId
+	}
+	return ""
+}
+
+func (x *DrainPreviewRow) GetLifecycle() SandboxLifecycleState {
+	if x != nil {
+		return x.Lifecycle
+	}
+	return SandboxLifecycleState_SANDBOX_LIFECYCLE_STATE_UNSPECIFIED
+}
+
+func (x *DrainPreviewRow) GetPoolMember() bool {
+	if x != nil {
+		return x.PoolMember
+	}
+	return false
+}
+
+func (x *DrainPreviewRow) GetCleanup() SandboxCleanupState {
+	if x != nil {
+		return x.Cleanup
+	}
+	return SandboxCleanupState_SANDBOX_CLEANUP_STATE_UNSPECIFIED
+}
+
+type DrainFinding struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Code          DrainFindingCode       `protobuf:"varint,1,opt,name=code,proto3,enum=space.sandbox.manager.v1.DrainFindingCode" json:"code,omitempty"`
+	SandboxId     *string                `protobuf:"bytes,2,opt,name=sandbox_id,json=sandboxId,proto3,oneof" json:"sandbox_id,omitempty"`
+	Detail        string                 `protobuf:"bytes,3,opt,name=detail,proto3" json:"detail,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *DrainFinding) Reset() {
+	*x = DrainFinding{}
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[168]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *DrainFinding) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*DrainFinding) ProtoMessage() {}
+
+func (x *DrainFinding) ProtoReflect() protoreflect.Message {
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[168]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use DrainFinding.ProtoReflect.Descriptor instead.
+func (*DrainFinding) Descriptor() ([]byte, []int) {
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{168}
+}
+
+func (x *DrainFinding) GetCode() DrainFindingCode {
+	if x != nil {
+		return x.Code
+	}
+	return DrainFindingCode_DRAIN_FINDING_CODE_UNSPECIFIED
+}
+
+func (x *DrainFinding) GetSandboxId() string {
+	if x != nil && x.SandboxId != nil {
+		return *x.SandboxId
+	}
+	return ""
+}
+
+func (x *DrainFinding) GetDetail() string {
+	if x != nil {
+		return x.Detail
+	}
+	return ""
 }
 
 type QuarantineRecoveryObservation struct {
@@ -13078,11 +13678,127 @@ func (x *EnvironmentCreateInput) GetTemplate() string {
 	return ""
 }
 
+type DrainNodeRequest_Drain struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// false: hold (running sandboxes keep running; everything else is made durable).
+	// true: evacuate (suspend running sandboxes too, starting in this call). Once true under
+	// a generation, the node keeps evacuating for it (in memory; after a restart it holds
+	// until the next call).
+	Evacuate      bool `protobuf:"varint,1,opt,name=evacuate,proto3" json:"evacuate,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *DrainNodeRequest_Drain) Reset() {
+	*x = DrainNodeRequest_Drain{}
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[180]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *DrainNodeRequest_Drain) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*DrainNodeRequest_Drain) ProtoMessage() {}
+
+func (x *DrainNodeRequest_Drain) ProtoReflect() protoreflect.Message {
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[180]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use DrainNodeRequest_Drain.ProtoReflect.Descriptor instead.
+func (*DrainNodeRequest_Drain) Descriptor() ([]byte, []int) {
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{156, 0}
+}
+
+func (x *DrainNodeRequest_Drain) GetEvacuate() bool {
+	if x != nil {
+		return x.Evacuate
+	}
+	return false
+}
+
+type DrainNodeRequest_Cancel struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *DrainNodeRequest_Cancel) Reset() {
+	*x = DrainNodeRequest_Cancel{}
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[181]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *DrainNodeRequest_Cancel) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*DrainNodeRequest_Cancel) ProtoMessage() {}
+
+func (x *DrainNodeRequest_Cancel) ProtoReflect() protoreflect.Message {
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[181]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use DrainNodeRequest_Cancel.ProtoReflect.Descriptor instead.
+func (*DrainNodeRequest_Cancel) Descriptor() ([]byte, []int) {
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{156, 1}
+}
+
 var File_sandbox_manager_v1_manager_proto protoreflect.FileDescriptor
 
 const file_sandbox_manager_v1_manager_proto_rawDesc = "" +
 	"\n" +
-	" sandbox/manager/v1/manager.proto\x12\x18space.sandbox.manager.v1\x1a\x1egoogle/protobuf/duration.proto\x1a\x1fgoogle/protobuf/timestamp.proto\x1a\x1cexecution/v1/execution.proto\x1a\x1cnet/gateway/v1/gateway.proto\x1a\x1anet/policy/v1/policy.proto\x1a%spaced/operations/v1/operations.proto\"\\\n" +
+	" sandbox/manager/v1/manager.proto\x12\x18space.sandbox.manager.v1\x1a\x1egoogle/protobuf/duration.proto\x1a\x1fgoogle/protobuf/timestamp.proto\x1a\x1cexecution/v1/execution.proto\x1a\x1cnet/gateway/v1/gateway.proto\x1a\x1anet/policy/v1/policy.proto\x1a%spaced/operations/v1/operations.proto\x1a\x1dspaced/update/v1/update.proto\"r\n" +
+	"\x18GuestUpdateStatusRequest\x12\x1d\n" +
+	"\n" +
+	"sandbox_id\x18\x01 \x01(\tR\tsandboxId\x12&\n" +
+	"\foperation_id\x18\x02 \x01(\tH\x00R\voperationId\x88\x01\x01B\x0f\n" +
+	"\r_operation_id\"\xe6\x01\n" +
+	"\x17ApplyGuestUpdateRequest\x12\x1d\n" +
+	"\n" +
+	"sandbox_id\x18\x01 \x01(\tR\tsandboxId\x12!\n" +
+	"\foperation_id\x18\x02 \x01(\tR\voperationId\x122\n" +
+	"\x15expected_execution_id\x18\x03 \x01(\tR\x13expectedExecutionId\x12?\n" +
+	"\tpromotion\x18\x04 \x01(\v2!.space.spaced.update.v1.PromotionR\tpromotion\x12\x14\n" +
+	"\x05force\x18\x05 \x01(\bR\x05force\"\xa1\x01\n" +
+	"\x13RestartGuestRequest\x12\x1d\n" +
+	"\n" +
+	"sandbox_id\x18\x01 \x01(\tR\tsandboxId\x12!\n" +
+	"\foperation_id\x18\x02 \x01(\tR\voperationId\x122\n" +
+	"\x15expected_execution_id\x18\x03 \x01(\tR\x13expectedExecutionId\x12\x14\n" +
+	"\x05force\x18\x04 \x01(\bR\x05force\"\x97\x03\n" +
+	"\x14GuestUpdateOperation\x12\x1d\n" +
+	"\n" +
+	"sandbox_id\x18\x01 \x01(\tR\tsandboxId\x12!\n" +
+	"\fexecution_id\x18\x02 \x01(\tR\vexecutionId\x12&\n" +
+	"\foperation_id\x18\x03 \x01(\tH\x00R\voperationId\x88\x01\x01\x12I\n" +
+	"\x05phase\x18\x04 \x01(\x0e23.space.sandbox.manager.v1.GuestUpdateOperationPhaseR\x05phase\x12\x1d\n" +
+	"\aoutcome\x18\x05 \x01(\tH\x01R\aoutcome\x88\x01\x01\x129\n" +
+	"\x05guest\x18\x06 \x01(\v2\x1e.space.spaced.update.v1.StatusH\x02R\x05guest\x88\x01\x01\x122\n" +
+	"\x12automatic_deferral\x18\a \x01(\tH\x03R\x11automaticDeferral\x88\x01\x01B\x0f\n" +
+	"\r_operation_idB\n" +
+	"\n" +
+	"\b_outcomeB\b\n" +
+	"\x06_guestB\x15\n" +
+	"\x13_automatic_deferral\"\\\n" +
 	"\x17AutoLifecycleWakePolicy\x12A\n" +
 	"\x02on\x18\x01 \x03(\x0e21.space.sandbox.manager.v1.AutoLifecycleWakeSourceR\x02on\"\x9b\x03\n" +
 	"\x19AutoLifecycleConditionSet\x12E\n" +
@@ -13123,7 +13839,7 @@ const file_sandbox_manager_v1_manager_proto_rawDesc = "" +
 	"\x18_last_auto_transition_atB\x12\n" +
 	"\x10_last_auto_errorB\x11\n" +
 	"\x0f_last_access_atB\x12\n" +
-	"\x10_last_command_at\"\xbc\x0e\n" +
+	"\x10_last_command_at\"\x8d\x0f\n" +
 	"\rCreateRequest\x12R\n" +
 	"\venvironment\x18\x1e \x01(\v20.space.sandbox.manager.v1.EnvironmentCreateInputR\venvironment\x12\x1a\n" +
 	"\btemplate\x18\x01 \x01(\tR\btemplate\x12\x14\n" +
@@ -13151,7 +13867,9 @@ const file_sandbox_manager_v1_manager_proto_rawDesc = "" +
 	"\x11volume_encryption\x18\x16 \x01(\bR\x10volumeEncryption\x12W\n" +
 	"\x0eroute_identity\x18\x1a \x01(\v2+.space.net.gateway.v1.SpaceApiRouteIdentityH\aR\rrouteIdentity\x88\x01\x01\x12F\n" +
 	"\x1edisk_io_max_operations_per_sec\x18\x1c \x01(\x04H\bR\x19diskIoMaxOperationsPerSec\x88\x01\x01\x12K\n" +
-	"!disk_io_max_bandwidth_mib_per_sec\x18\x1d \x01(\x04H\tR\x1bdiskIoMaxBandwidthMibPerSec\x88\x01\x01\x1a6\n" +
+	"!disk_io_max_bandwidth_mib_per_sec\x18\x1d \x01(\x04H\tR\x1bdiskIoMaxBandwidthMibPerSec\x88\x01\x01\x126\n" +
+	"\x14required_environment\x18\x1f \x01(\tH\n" +
+	"R\x13requiredEnvironment\x88\x01\x01\x1a6\n" +
 	"\bEnvEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01B\x10\n" +
@@ -13164,7 +13882,8 @@ const file_sandbox_manager_v1_manager_proto_rawDesc = "" +
 	"\x18_template_network_policyB\x11\n" +
 	"\x0f_route_identityB!\n" +
 	"\x1f_disk_io_max_operations_per_secB$\n" +
-	"\"_disk_io_max_bandwidth_mib_per_sec\"\xad\x04\n" +
+	"\"_disk_io_max_bandwidth_mib_per_secB\x17\n" +
+	"\x15_required_environment\"\xad\x04\n" +
 	"\x0eCreateResponse\x12%\n" +
 	"\venvironment\x18\n" +
 	" \x01(\tH\x00R\venvironment\x88\x01\x01\x12\x1d\n" +
@@ -13248,13 +13967,15 @@ const file_sandbox_manager_v1_manager_proto_rawDesc = "" +
 	"sandbox_id\x18\x01 \x01(\tR\tsandboxId\x12\x16\n" +
 	"\x06signal\x18\x02 \x01(\rR\x06signal\x12\x1a\n" +
 	"\bblocking\x18\x03 \x01(\bR\bblocking\"\x0e\n" +
-	"\fKillResponse\"\x8c\x01\n" +
+	"\fKillResponse\"\x85\x02\n" +
 	"\rDeleteRequest\x12\x1d\n" +
 	"\n" +
 	"sandbox_id\x18\x01 \x01(\tR\tsandboxId\x12,\n" +
 	"\x0ftemplate_filter\x18\x02 \x01(\tH\x00R\x0etemplateFilter\x88\x01\x01\x12\x1a\n" +
-	"\bblocking\x18\x03 \x01(\bR\bblockingB\x12\n" +
-	"\x10_template_filter\"1\n" +
+	"\bblocking\x18\x03 \x01(\bR\bblocking\x12P\n" +
+	"\"discard_retained_filesystem_reason\x18\x04 \x01(\tH\x01R\x1fdiscardRetainedFilesystemReason\x88\x01\x01B\x12\n" +
+	"\x10_template_filterB%\n" +
+	"#_discard_retained_filesystem_reason\"1\n" +
 	"\x0eDeleteResponse\x12\x1f\n" +
 	"\vdeleted_ids\x18\x01 \x03(\tR\n" +
 	"deletedIds\"/\n" +
@@ -13286,7 +14007,7 @@ const file_sandbox_manager_v1_manager_proto_rawDesc = "" +
 	"\x0emetadata_valid\x18\x04 \x01(\bR\rmetadataValidB\v\n" +
 	"\t_template\"b\n" +
 	"\x12CleanupTargetBatch\x12L\n" +
-	"\atargets\x18\x01 \x03(\v22.space.sandbox.manager.v1.CleanupTargetObservationR\atargets\"\x85\x1f\n" +
+	"\atargets\x18\x01 \x03(\v22.space.sandbox.manager.v1.CleanupTargetObservationR\atargets\"\x9f \n" +
 	"\vSandboxInfo\x12\x1d\n" +
 	"\n" +
 	"sandbox_id\x18\x01 \x01(\tR\tsandboxId\x12\x1f\n" +
@@ -13344,7 +14065,9 @@ const file_sandbox_manager_v1_manager_proto_rawDesc = "" +
 	"\x13quarantine_recovery\x187 \x01(\v27.space.sandbox.manager.v1.QuarantineRecoveryObservationH\"R\x12quarantineRecovery\x88\x01\x01\x127\n" +
 	"\x15activation_attempt_id\x188 \x01(\tH#R\x13activationAttemptId\x88\x01\x01\x12R\n" +
 	"\tlifecycle\x189 \x01(\x0e2/.space.sandbox.manager.v1.SandboxLifecycleStateH$R\tlifecycle\x88\x01\x01\x12i\n" +
-	"!current_local_artifact_created_at\x18: \x01(\v2\x1a.google.protobuf.TimestampH%R\x1dcurrentLocalArtifactCreatedAt\x88\x01\x01B\v\n" +
+	"!current_local_artifact_created_at\x18: \x01(\v2\x1a.google.protobuf.TimestampH%R\x1dcurrentLocalArtifactCreatedAt\x88\x01\x01\x12G\n" +
+	"\acleanup\x18; \x01(\v2(.space.sandbox.manager.v1.SandboxCleanupH&R\acleanup\x88\x01\x01\x12.\n" +
+	"\x10external_address\x18< \x01(\tH'R\x0fexternalAddress\x88\x01\x01B\v\n" +
 	"\t_templateB\x06\n" +
 	"\x04_pidB\f\n" +
 	"\n" +
@@ -13388,7 +14111,15 @@ const file_sandbox_manager_v1_manager_proto_rawDesc = "" +
 	"\x16_activation_attempt_idB\f\n" +
 	"\n" +
 	"_lifecycleB$\n" +
-	"\"_current_local_artifact_created_at\"\xe5\x01\n" +
+	"\"_current_local_artifact_created_atB\n" +
+	"\n" +
+	"\b_cleanupB\x13\n" +
+	"\x11_external_address\"\xa9\x01\n" +
+	"\x0eSandboxCleanup\x12R\n" +
+	"\n" +
+	"completion\x18\x01 \x01(\x0e22.space.sandbox.manager.v1.SandboxCleanupCompletionR\n" +
+	"completion\x12C\n" +
+	"\x05state\x18\x02 \x01(\x0e2-.space.sandbox.manager.v1.SandboxCleanupStateR\x05state\"\xe5\x01\n" +
 	"\x18SandboxHealthObservation\x12;\n" +
 	"\vobserved_at\x18\x01 \x01(\v2\x1a.google.protobuf.TimestampR\n" +
 	"observedAt\x12%\n" +
@@ -13419,7 +14150,7 @@ const file_sandbox_manager_v1_manager_proto_rawDesc = "" +
 	"\vreason_code\x18\x05 \x01(\tR\n" +
 	"reasonCode\x127\n" +
 	"\x15activation_attempt_id\x18\x06 \x01(\tH\x00R\x13activationAttemptId\x88\x01\x01B\x18\n" +
-	"\x16_activation_attempt_id\"\xb5\x03\n" +
+	"\x16_activation_attempt_id\"\x8a\x04\n" +
 	"\x12SandboxListElement\x12\x1d\n" +
 	"\n" +
 	"sandbox_id\x18\x01 \x01(\tR\tsandboxId\x12\x1f\n" +
@@ -13431,7 +14162,9 @@ const file_sandbox_manager_v1_manager_proto_rawDesc = "" +
 	"\n" +
 	"created_at\x18\a \x01(\tH\x04R\tcreatedAt\x88\x01\x01\x12\x19\n" +
 	"\x05owner\x18\b \x01(\tH\x05R\x05owner\x88\x01\x01\x12R\n" +
-	"\tlifecycle\x18\t \x01(\x0e2/.space.sandbox.manager.v1.SandboxLifecycleStateH\x06R\tlifecycle\x88\x01\x01B\v\n" +
+	"\tlifecycle\x18\t \x01(\x0e2/.space.sandbox.manager.v1.SandboxLifecycleStateH\x06R\tlifecycle\x88\x01\x01\x12G\n" +
+	"\acleanup\x18\n" +
+	" \x01(\v2(.space.sandbox.manager.v1.SandboxCleanupH\aR\acleanup\x88\x01\x01B\v\n" +
 	"\t_templateB\r\n" +
 	"\v_image_hashB\x10\n" +
 	"\x0e_pool_templateB\n" +
@@ -13440,7 +14173,9 @@ const file_sandbox_manager_v1_manager_proto_rawDesc = "" +
 	"\v_created_atB\b\n" +
 	"\x06_ownerB\f\n" +
 	"\n" +
-	"_lifecycle\"\x82\x01\n" +
+	"_lifecycleB\n" +
+	"\n" +
+	"\b_cleanup\"\x82\x01\n" +
 	"\fListResponse\x12J\n" +
 	"\tsandboxes\x18\x01 \x03(\v2,.space.sandbox.manager.v1.SandboxListElementR\tsandboxes\x12&\n" +
 	"\x0fnext_page_token\x18\x02 \x01(\tR\rnextPageToken\"&\n" +
@@ -13460,24 +14195,7 @@ const file_sandbox_manager_v1_manager_proto_rawDesc = "" +
 	"missingIds\x1a=\n" +
 	"\x0fUsageBytesEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\x04R\x05value:\x028\x01\"\x10\n" +
-	"\x0eCleanupRequest\"2\n" +
-	"\x0fCleanupResponse\x12\x1f\n" +
-	"\vcleaned_ids\x18\x01 \x03(\tR\n" +
-	"cleanedIds\"\x16\n" +
-	"\x14ListTemplatesRequest\"\x8d\x02\n" +
-	"\fTemplateInfo\x12\x0e\n" +
-	"\x02id\x18\x01 \x01(\tR\x02id\x12 \n" +
-	"\vdescription\x18\x02 \x01(\tR\vdescription\x12\x12\n" +
-	"\x04base\x18\x03 \x01(\tR\x04base\x12\x19\n" +
-	"\bbuilt_at\x18\x04 \x01(\tR\abuiltAt\x12\x1d\n" +
-	"\n" +
-	"size_bytes\x18\x05 \x01(\x04R\tsizeBytes\x12\x16\n" +
-	"\x06sha256\x18\x06 \x01(\tR\x06sha256\x12%\n" +
-	"\x0espaced_version\x18\a \x01(\tR\rspacedVersion\x12>\n" +
-	"\x1bspaced_compatibility_family\x18\b \x01(\tR\x19spacedCompatibilityFamily\"]\n" +
-	"\x15ListTemplatesResponse\x12D\n" +
-	"\ttemplates\x18\x01 \x03(\v2&.space.sandbox.manager.v1.TemplateInfoR\ttemplates\"-\n" +
+	"\x05value\x18\x02 \x01(\x04R\x05value:\x028\x01\"-\n" +
 	"\fPauseRequest\x12\x1d\n" +
 	"\n" +
 	"sandbox_id\x18\x01 \x01(\tR\tsandboxId\"\x0f\n" +
@@ -13565,26 +14283,28 @@ const file_sandbox_manager_v1_manager_proto_rawDesc = "" +
 	"request_id\x18\x01 \x01(\tR\trequestId\"\xa2\x01\n" +
 	"\x1cCurrentSandboxSnapshotSource\x121\n" +
 	"\x14execution_generation\x18\x01 \x01(\x03R\x13executionGeneration\x12O\n" +
-	"\tlifecycle\x18\x02 \x01(\x0e21.space.sandbox.manager.v1.SnapshotSourceLifecycleR\tlifecycle\"\xe9\x01\n" +
+	"\tlifecycle\x18\x02 \x01(\x0e21.space.sandbox.manager.v1.SnapshotSourceLifecycleR\tlifecycle\"\x89\x02\n" +
 	"\x14CreateSnapshotSource\x12a\n" +
 	"\x0fcurrent_sandbox\x18\x01 \x01(\v26.space.sandbox.manager.v1.CurrentSandboxSnapshotSourceH\x00R\x0ecurrentSandbox\x12d\n" +
 	"\x10durable_artifact\x18\x02 \x01(\v27.space.sandbox.manager.v1.DurableArtifactSnapshotSourceH\x00R\x0fdurableArtifactB\b\n" +
-	"\x06source\"\x94\x02\n" +
+	"\x06sourceJ\x04\b\x03\x10\x04R\x18classed_durable_artifact\"\x94\x02\n" +
 	"\x1dDurableArtifactSnapshotSource\x12,\n" +
 	"\x12source_storage_uri\x18\x01 \x01(\tR\x10sourceStorageUri\x126\n" +
 	"\x17destination_storage_uri\x18\x02 \x01(\tR\x15destinationStorageUri\x124\n" +
 	"\x16destination_sandbox_id\x18\x03 \x01(\tR\x14destinationSandboxId\x12W\n" +
-	"\x12destination_origin\x18\x04 \x01(\x0e2(.space.sandbox.manager.v1.ArtifactOriginR\x11destinationOrigin\"d\n" +
+	"\x12destination_origin\x18\x04 \x01(\x0e2(.space.sandbox.manager.v1.ArtifactOriginR\x11destinationOrigin\"\x87\x01\n" +
 	"\x18PublishedDurableArtifact\x12\x1f\n" +
 	"\vstorage_uri\x18\x01 \x01(\tR\n" +
 	"storageUri\x12'\n" +
-	"\x0fbytes_published\x18\x02 \x01(\x04R\x0ebytesPublished\"u\n" +
+	"\x0fbytes_published\x18\x02 \x01(\x04R\x0ebytesPublishedJ\x04\b\x03\x10\x04R\x1bverified_disk_storage_class\"\xb7\x01\n" +
 	"!CreateTemplateBaseSnapshotRequest\x12\x1d\n" +
 	"\n" +
 	"sandbox_id\x18\x01 \x01(\tR\tsandboxId\x12\x12\n" +
 	"\x04vcpu\x18\x02 \x01(\rR\x04vcpu\x12\x1d\n" +
 	"\n" +
-	"memory_mib\x18\x03 \x01(\rR\tmemoryMib\"h\n" +
+	"memory_mib\x18\x03 \x01(\rR\tmemoryMib\x12,\n" +
+	"\x0fcache_partition\x18\x04 \x01(\tH\x00R\x0ecachePartition\x88\x01\x01B\x12\n" +
+	"\x10_cache_partition\"h\n" +
 	"\"CreateTemplateBaseSnapshotResponse\x12#\n" +
 	"\rsnapshot_hash\x18\x01 \x01(\tR\fsnapshotHash\x12\x1d\n" +
 	"\n" +
@@ -13624,7 +14344,7 @@ const file_sandbox_manager_v1_manager_proto_rawDesc = "" +
 	"\x10authorization_id\x18\x01 \x01(\tR\x0fauthorizationId\x12\x16\n" +
 	"\x06reason\x18\x02 \x01(\tR\x06reason\x12\x1f\n" +
 	"\vmemory_loss\x18\x03 \x01(\bR\n" +
-	"memoryLoss\"\xf1\x02\n" +
+	"memoryLoss\"\xf1\x04\n" +
 	"\x15UpgradeRuntimeRequest\x12\x1d\n" +
 	"\n" +
 	"sandbox_id\x18\x01 \x01(\tR\tsandboxId\x12!\n" +
@@ -13632,11 +14352,53 @@ const file_sandbox_manager_v1_manager_proto_rawDesc = "" +
 	"\x12target_environment\x18\x03 \x01(\tR\x11targetEnvironment\x12[\n" +
 	"\rauthorization\x18\x04 \x01(\v25.space.sandbox.manager.v1.RuntimeUpgradeAuthorizationR\rauthorization\x12<\n" +
 	"\x05start\x18\x05 \x01(\v2&.space.sandbox.manager.v1.StartRequestR\x05start\x12L\n" +
-	"\ftarget_state\x18\x06 \x01(\x0e2).space.sandbox.manager.v1.WakeTargetStateR\vtargetState\"\xb1\x01\n" +
+	"\ftarget_state\x18\x06 \x01(\x0e2).space.sandbox.manager.v1.WakeTargetStateR\vtargetState\x12U\n" +
+	"\n" +
+	"stage_from\x18\a \x01(\v21.space.sandbox.manager.v1.RuntimeUpgradeStageFromH\x00R\tstageFrom\x88\x01\x01\x12D\n" +
+	"\x1ccheckpoint_local_artifact_id\x18\b \x01(\tH\x01R\x19checkpointLocalArtifactId\x88\x01\x01\x12\"\n" +
+	"\n" +
+	"attempt_id\x18\t \x01(\tH\x02R\tattemptId\x88\x01\x01B\r\n" +
+	"\v_stage_fromB\x1f\n" +
+	"\x1d_checkpoint_local_artifact_idB\r\n" +
+	"\v_attempt_id\"\xbc\x01\n" +
+	"\x17RuntimeUpgradeStageFrom\x12=\n" +
+	"\x1bsuspend_restore_storage_uri\x18\x01 \x01(\tR\x18suspendRestoreStorageUri\x12B\n" +
+	"\x1bsuspend_restore_source_node\x18\x02 \x01(\tH\x00R\x18suspendRestoreSourceNode\x88\x01\x01B\x1e\n" +
+	"\x1c_suspend_restore_source_node\"\xe4\x01\n" +
 	"\x16UpgradeRuntimeResponse\x12I\n" +
 	"\aoutcome\x18\x01 \x01(\x0e2/.space.sandbox.manager.v1.RuntimeUpgradeOutcomeR\aoutcome\x12B\n" +
-	"\x05start\x18\x02 \x01(\v2'.space.sandbox.manager.v1.StartResponseH\x00R\x05start\x88\x01\x01B\b\n" +
-	"\x06_start\"7\n" +
+	"\x05start\x18\x02 \x01(\v2'.space.sandbox.manager.v1.StartResponseH\x00R\x05start\x88\x01\x01\x12\"\n" +
+	"\n" +
+	"attempt_id\x18\x03 \x01(\tH\x01R\tattemptId\x88\x01\x01B\b\n" +
+	"\x06_startB\r\n" +
+	"\v_attempt_id\"\x8f\x01\n" +
+	"\x18GetRuntimeUpgradeRequest\x12\x1d\n" +
+	"\n" +
+	"sandbox_id\x18\x01 \x01(\tR\tsandboxId\x12!\n" +
+	"\foperation_id\x18\x02 \x01(\tR\voperationId\x12\"\n" +
+	"\n" +
+	"attempt_id\x18\x03 \x01(\tH\x00R\tattemptId\x88\x01\x01B\r\n" +
+	"\v_attempt_id\"`\n" +
+	"\x1cAbandonRuntimeUpgradeRequest\x12\x1d\n" +
+	"\n" +
+	"sandbox_id\x18\x01 \x01(\tR\tsandboxId\x12!\n" +
+	"\foperation_id\x18\x02 \x01(\tR\voperationId\"\x1f\n" +
+	"\x1dAbandonRuntimeUpgradeResponse\"\xf6\x03\n" +
+	"\x19GetRuntimeUpgradeResponse\x12F\n" +
+	"\x06status\x18\x01 \x01(\x0e2..space.sandbox.manager.v1.RuntimeUpgradeStatusR\x06status\x12C\n" +
+	"\x05phase\x18\x02 \x01(\x0e2-.space.sandbox.manager.v1.RuntimeUpgradePhaseR\x05phase\x12\x1d\n" +
+	"\afailure\x18\x03 \x01(\tH\x00R\afailure\x88\x01\x01\x12-\n" +
+	"\x12activation_claimed\x18\x04 \x01(\bR\x11activationClaimed\x12\"\n" +
+	"\n" +
+	"attempt_id\x18\x05 \x01(\tH\x01R\tattemptId\x88\x01\x01\x121\n" +
+	"\x12refused_attempt_id\x18\x06 \x01(\tH\x02R\x10refusedAttemptId\x88\x01\x01\x12;\n" +
+	"\x17refused_attempt_failure\x18\a \x01(\tH\x03R\x15refusedAttemptFailure\x88\x01\x01\x12\x1c\n" +
+	"\tabandoned\x18\b \x01(\bR\tabandonedB\n" +
+	"\n" +
+	"\b_failureB\r\n" +
+	"\v_attempt_idB\x15\n" +
+	"\x13_refused_attempt_idB\x1a\n" +
+	"\x18_refused_attempt_failure\"7\n" +
 	"\x16EnableSnapshotsRequest\x12\x1d\n" +
 	"\n" +
 	"sandbox_id\x18\x01 \x01(\tR\tsandboxId\"\x19\n" +
@@ -13920,7 +14682,7 @@ const file_sandbox_manager_v1_manager_proto_rawDesc = "" +
 	"\x11policy_generation\x18\x04 \x01(\x04R\x10policyGeneration\x12B\n" +
 	"\tauthority\x18\x05 \x01(\x0e2$.space.net.policy.v1.PolicyAuthorityR\tauthority\x12&\n" +
 	"\x0fsync_to_gateway\x18\x06 \x01(\bR\rsyncToGatewayB\t\n" +
-	"\a_policy\"\xba\x04\n" +
+	"\a_policy\"\x9e\x04\n" +
 	"\x18SetNetworkPolicyResponse\x12O\n" +
 	"\x10effective_policy\x18\x01 \x01(\v2$.space.net.policy.v1.NetworkPolicyV1R\x0feffectivePolicy\x12\x1c\n" +
 	"\tinherited\x18\x02 \x01(\bR\tinherited\x12'\n" +
@@ -13929,8 +14691,8 @@ const file_sandbox_manager_v1_manager_proto_rawDesc = "" +
 	"\x12applied_generation\x18\x05 \x01(\x04R\x11appliedGeneration\x12O\n" +
 	"\x0eapplied_source\x18\x06 \x01(\x0e2(.space.net.policy.v1.NetworkPolicySourceR\rappliedSource\x12V\n" +
 	"\x0eapply_decision\x18\a \x01(\x0e2/.space.net.policy.v1.NetworkPolicyApplyDecisionR\rapplyDecision\x12B\n" +
-	"\tauthority\x18\b \x01(\x0e2$.space.net.policy.v1.PolicyAuthorityR\tauthority\x127\n" +
-	"\x15applied_synchronously\x18\t \x01(\bB\x02\x18\x01R\x14appliedSynchronously\"\xe3\x01\n" +
+	"\tauthority\x18\b \x01(\x0e2$.space.net.policy.v1.PolicyAuthorityR\tauthorityJ\x04\b\t\x10\n" +
+	"R\x15applied_synchronously\"\xe3\x01\n" +
 	"#TemplateNetworkPolicyUpdatedRequest\x12\x1a\n" +
 	"\btemplate\x18\x01 \x01(\tR\btemplate\x12<\n" +
 	"\x06policy\x18\x02 \x01(\v2$.space.net.policy.v1.NetworkPolicyV1R\x06policy\x12\x1e\n" +
@@ -13941,14 +14703,16 @@ const file_sandbox_manager_v1_manager_proto_rawDesc = "" +
 	"$TemplateNetworkPolicyUpdatedResponse\x12+\n" +
 	"\x11matched_sandboxes\x18\x01 \x01(\rR\x10matchedSandboxes\x12+\n" +
 	"\x11notified_gateways\x18\x02 \x01(\rR\x10notifiedGateways\x12V\n" +
-	"\x0eapply_decision\x18\x03 \x01(\x0e2/.space.net.policy.v1.NetworkPolicyApplyDecisionR\rapplyDecision\"7\n" +
+	"\x0eapply_decision\x18\x03 \x01(\x0e2/.space.net.policy.v1.NetworkPolicyApplyDecisionR\rapplyDecision\"c\n" +
 	"\x16CycleNetGatewayRequest\x12\x1d\n" +
 	"\n" +
-	"sandbox_id\x18\x01 \x01(\tR\tsandboxId\"v\n" +
+	"sandbox_id\x18\x01 \x01(\tR\tsandboxId\x12*\n" +
+	"\x11hand_over_sockets\x18\x02 \x01(\bR\x0fhandOverSockets\"\xa3\x01\n" +
 	"\x17CycleNetGatewayResponse\x12\x17\n" +
 	"\aold_pid\x18\x01 \x01(\rR\x06oldPid\x12\x17\n" +
 	"\anew_pid\x18\x02 \x01(\rR\x06newPid\x12)\n" +
-	"\x11old_build_git_sha\x18\x03 \x01(\tR\x0eoldBuildGitSha\"\x82\t\n" +
+	"\x11old_build_git_sha\x18\x03 \x01(\tR\x0eoldBuildGitSha\x12+\n" +
+	"\x11inherited_sockets\x18\x04 \x01(\rR\x10inheritedSockets\"\x82\t\n" +
 	"\x17AdoptPoolSandboxRequest\x12\x1a\n" +
 	"\btemplate\x18\x01 \x01(\tR\btemplate\x12\x14\n" +
 	"\x05owner\x18\x02 \x01(\tR\x05owner\x12L\n" +
@@ -13976,18 +14740,7 @@ const file_sandbox_manager_v1_manager_proto_rawDesc = "" +
 	"\n" +
 	"sandbox_id\x18\x01 \x01(\tR\tsandboxId\x12W\n" +
 	"\x0eroute_identity\x18\x02 \x01(\v2+.space.net.gateway.v1.SpaceApiRouteIdentityH\x00R\rrouteIdentity\x88\x01\x01B\x11\n" +
-	"\x0f_route_identity\"e\n" +
-	"\vWaitRequest\x12\x1d\n" +
-	"\n" +
-	"sandbox_id\x18\x01 \x01(\tR\tsandboxId\x12&\n" +
-	"\ftimeout_secs\x18\x02 \x01(\rH\x00R\vtimeoutSecs\x88\x01\x01B\x0f\n" +
-	"\r_timeout_secs\"\x8f\x01\n" +
-	"\fWaitResponse\x12\x1d\n" +
-	"\n" +
-	"sandbox_id\x18\x01 \x01(\tR\tsandboxId\x12R\n" +
-	"\tlifecycle\x18\x03 \x01(\x0e2/.space.sandbox.manager.v1.SandboxLifecycleStateH\x00R\tlifecycle\x88\x01\x01B\f\n" +
-	"\n" +
-	"_lifecycle\"\xaf\x01\n" +
+	"\x0f_route_identity\"\xaf\x01\n" +
 	"\x15CloneFromDonorRequest\x12(\n" +
 	"\x10donor_sandbox_id\x18\x01 \x01(\tR\x0edonorSandboxId\x12\x1a\n" +
 	"\btemplate\x18\x02 \x01(\tR\btemplate\x12\x14\n" +
@@ -13996,162 +14749,7 @@ const file_sandbox_manager_v1_manager_proto_rawDesc = "" +
 	"\x0e_pool_template\"7\n" +
 	"\x16CloneFromDonorResponse\x12\x1d\n" +
 	"\n" +
-	"sandbox_id\x18\x01 \x01(\tR\tsandboxId\"\x9f\x01\n" +
-	"\x15ExportSnapshotRequest\x12\x1d\n" +
-	"\n" +
-	"sandbox_id\x18\x01 \x01(\tR\tsandboxId\x12#\n" +
-	"\rsnapshot_name\x18\x02 \x01(\tR\fsnapshotName\x12%\n" +
-	"\x0einclude_rootfs\x18\x03 \x01(\bR\rincludeRootfs\x12\x1b\n" +
-	"\tuse_delta\x18\x04 \x01(\bR\buseDelta\"\xb5\x01\n" +
-	"\x13ExportSnapshotChunk\x12H\n" +
-	"\x06header\x18\x01 \x01(\v2..space.sandbox.manager.v1.ExportSnapshotHeaderH\x00R\x06header\x12I\n" +
-	"\x05chunk\x18\x02 \x01(\v21.space.sandbox.manager.v1.ExportSnapshotFileChunkH\x00R\x05chunkB\t\n" +
-	"\apayload\"\xf3\x01\n" +
-	"\x14ExportSnapshotHeader\x12\x1d\n" +
-	"\n" +
-	"sandbox_id\x18\x01 \x01(\tR\tsandboxId\x12\x1f\n" +
-	"\vtemplate_id\x18\x02 \x01(\tR\n" +
-	"templateId\x12!\n" +
-	"\fcontent_hash\x18\x03 \x01(\tR\vcontentHash\x12+\n" +
-	"\x11snapshot_metadata\x18\x04 \x01(\fR\x10snapshotMetadata\x12K\n" +
-	"\rsnapshot_type\x18\x05 \x01(\x0e2&.space.sandbox.manager.v1.SnapshotTypeR\fsnapshotType\"t\n" +
-	"\x17ExportSnapshotFileChunk\x12\x1b\n" +
-	"\tfile_name\x18\x01 \x01(\tR\bfileName\x12\x12\n" +
-	"\x04data\x18\x02 \x01(\fR\x04data\x12\x16\n" +
-	"\x06offset\x18\x03 \x01(\x04R\x06offset\x12\x10\n" +
-	"\x03eof\x18\x04 \x01(\bR\x03eof\"\xb7\x01\n" +
-	"\x15ImportSnapshotRequest\x12H\n" +
-	"\x06header\x18\x01 \x01(\v2..space.sandbox.manager.v1.ImportSnapshotHeaderH\x00R\x06header\x12I\n" +
-	"\x05chunk\x18\x02 \x01(\v21.space.sandbox.manager.v1.ImportSnapshotFileChunkH\x00R\x05chunkB\t\n" +
-	"\apayload\"\xa9\x02\n" +
-	"\x14ImportSnapshotHeader\x12\x1d\n" +
-	"\n" +
-	"sandbox_id\x18\x01 \x01(\tR\tsandboxId\x12\x1f\n" +
-	"\vtemplate_id\x18\x02 \x01(\tR\n" +
-	"templateId\x12!\n" +
-	"\fcontent_hash\x18\x03 \x01(\tR\vcontentHash\x12+\n" +
-	"\x11snapshot_metadata\x18\x04 \x01(\fR\x10snapshotMetadata\x12K\n" +
-	"\rsnapshot_type\x18\x05 \x01(\x0e2&.space.sandbox.manager.v1.SnapshotTypeR\fsnapshotType\x12$\n" +
-	"\vtarget_name\x18\x06 \x01(\tH\x00R\n" +
-	"targetName\x88\x01\x01B\x0e\n" +
-	"\f_target_name\"t\n" +
-	"\x17ImportSnapshotFileChunk\x12\x1b\n" +
-	"\tfile_name\x18\x01 \x01(\tR\bfileName\x12\x12\n" +
-	"\x04data\x18\x02 \x01(\fR\x04data\x12\x16\n" +
-	"\x06offset\x18\x03 \x01(\x04R\x06offset\x12\x10\n" +
-	"\x03eof\x18\x04 \x01(\bR\x03eof\"\x98\x01\n" +
-	"\x16ImportSnapshotResponse\x12\x1d\n" +
-	"\n" +
-	"sandbox_id\x18\x01 \x01(\tR\tsandboxId\x12!\n" +
-	"\fcontent_hash\x18\x02 \x01(\tR\vcontentHash\x12\x1d\n" +
-	"\n" +
-	"local_path\x18\x03 \x01(\tR\tlocalPath\x12\x1d\n" +
-	"\n" +
-	"size_bytes\x18\x04 \x01(\x04R\tsizeBytes\"R\n" +
-	"\x14ExportSandboxRequest\x12\x1d\n" +
-	"\n" +
-	"sandbox_id\x18\x01 \x01(\tR\tsandboxId\x12\x1b\n" +
-	"\tuse_delta\x18\x02 \x01(\bR\buseDelta\"\xb2\x01\n" +
-	"\x12ExportSandboxChunk\x12G\n" +
-	"\x06header\x18\x01 \x01(\v2-.space.sandbox.manager.v1.ExportSandboxHeaderH\x00R\x06header\x12H\n" +
-	"\x05chunk\x18\x02 \x01(\v20.space.sandbox.manager.v1.ExportSandboxFileChunkH\x00R\x05chunkB\t\n" +
-	"\apayload\"\xf2\n" +
-	"\n" +
-	"\x13ExportSandboxHeader\x12\x1d\n" +
-	"\n" +
-	"sandbox_id\x18\x01 \x01(\tR\tsandboxId\x12\x1f\n" +
-	"\vtemplate_id\x18\x02 \x01(\tR\n" +
-	"templateId\x12!\n" +
-	"\fcontent_hash\x18\x03 \x01(\tR\vcontentHash\x12(\n" +
-	"\x10total_size_bytes\x18\x04 \x01(\x04R\x0etotalSizeBytes\x12\x18\n" +
-	"\aruntime\x18\x05 \x01(\tR\aruntime\x12\x14\n" +
-	"\x05owner\x18\x06 \x01(\tR\x05owner\x12+\n" +
-	"\x11snapshots_enabled\x18\a \x01(\bR\x10snapshotsEnabled\x12\x1d\n" +
-	"\n" +
-	"created_at\x18\b \x01(\tR\tcreatedAt\x12/\n" +
-	"\x11guest_uptime_secs\x18\t \x01(\x04H\x00R\x0fguestUptimeSecs\x88\x01\x01\x12\x19\n" +
-	"\bis_delta\x18\n" +
-	" \x01(\bR\aisDelta\x12H\n" +
-	"\x03env\x18\v \x03(\v26.space.sandbox.manager.v1.ExportSandboxHeader.EnvEntryR\x03env\x12Y\n" +
-	"\x0eauto_lifecycle\x18\f \x01(\v2-.space.sandbox.manager.v1.AutoLifecyclePolicyH\x01R\rautoLifecycle\x88\x01\x01\x12)\n" +
-	"\x0erootfs_size_mb\x18\r \x01(\rH\x02R\frootfsSizeMb\x88\x01\x01\x12P\n" +
-	"\x0enetwork_policy\x18\x0e \x01(\v2$.space.net.policy.v1.NetworkPolicyV1H\x03R\rnetworkPolicy\x88\x01\x01\x12:\n" +
-	"\x19network_policy_generation\x18\x0f \x01(\x04R\x17networkPolicyGeneration\x12^\n" +
-	"\x18network_policy_authority\x18\x10 \x01(\x0e2$.space.net.policy.v1.PolicyAuthorityR\x16networkPolicyAuthority\x12^\n" +
-	"\x18auto_lifecycle_authority\x18\x11 \x01(\x0e2$.space.net.policy.v1.PolicyAuthorityR\x16autoLifecycleAuthority\x12H\n" +
-	"\texecution\x18\x12 \x01(\v2%.space.execution.v1.ExecutionMetadataH\x04R\texecution\x88\x01\x01\x12+\n" +
-	"\x11volume_encryption\x18\x13 \x01(\bR\x10volumeEncryption\x12F\n" +
-	"\x1edisk_io_max_operations_per_sec\x18\x15 \x01(\x04H\x05R\x19diskIoMaxOperationsPerSec\x88\x01\x01\x12K\n" +
-	"!disk_io_max_bandwidth_mib_per_sec\x18\x16 \x01(\x04H\x06R\x1bdiskIoMaxBandwidthMibPerSec\x88\x01\x01\x1a6\n" +
-	"\bEnvEntry\x12\x10\n" +
-	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01B\x14\n" +
-	"\x12_guest_uptime_secsB\x11\n" +
-	"\x0f_auto_lifecycleB\x11\n" +
-	"\x0f_rootfs_size_mbB\x11\n" +
-	"\x0f_network_policyB\f\n" +
-	"\n" +
-	"_executionB!\n" +
-	"\x1f_disk_io_max_operations_per_secB$\n" +
-	"\"_disk_io_max_bandwidth_mib_per_sec\"s\n" +
-	"\x16ExportSandboxFileChunk\x12\x1b\n" +
-	"\tfile_name\x18\x01 \x01(\tR\bfileName\x12\x12\n" +
-	"\x04data\x18\x02 \x01(\fR\x04data\x12\x16\n" +
-	"\x06offset\x18\x03 \x01(\x04R\x06offset\x12\x10\n" +
-	"\x03eof\x18\x04 \x01(\bR\x03eof\"\xb4\x01\n" +
-	"\x14ImportSandboxRequest\x12G\n" +
-	"\x06header\x18\x01 \x01(\v2-.space.sandbox.manager.v1.ImportSandboxHeaderH\x00R\x06header\x12H\n" +
-	"\x05chunk\x18\x02 \x01(\v20.space.sandbox.manager.v1.ImportSandboxFileChunkH\x00R\x05chunkB\t\n" +
-	"\apayload\"\xc8\n" +
-	"\n" +
-	"\x13ImportSandboxHeader\x12\x1d\n" +
-	"\n" +
-	"sandbox_id\x18\x01 \x01(\tR\tsandboxId\x12\x1f\n" +
-	"\vtemplate_id\x18\x02 \x01(\tR\n" +
-	"templateId\x12!\n" +
-	"\fcontent_hash\x18\x03 \x01(\tR\vcontentHash\x12\x18\n" +
-	"\aruntime\x18\x04 \x01(\tR\aruntime\x12\x14\n" +
-	"\x05owner\x18\x05 \x01(\tR\x05owner\x12+\n" +
-	"\x11snapshots_enabled\x18\x06 \x01(\bR\x10snapshotsEnabled\x12\x1d\n" +
-	"\n" +
-	"created_at\x18\a \x01(\tR\tcreatedAt\x12/\n" +
-	"\x11guest_uptime_secs\x18\b \x01(\x04H\x00R\x0fguestUptimeSecs\x88\x01\x01\x12\x19\n" +
-	"\bis_delta\x18\t \x01(\bR\aisDelta\x12H\n" +
-	"\x03env\x18\n" +
-	" \x03(\v26.space.sandbox.manager.v1.ImportSandboxHeader.EnvEntryR\x03env\x12Y\n" +
-	"\x0eauto_lifecycle\x18\v \x01(\v2-.space.sandbox.manager.v1.AutoLifecyclePolicyH\x01R\rautoLifecycle\x88\x01\x01\x12)\n" +
-	"\x0erootfs_size_mb\x18\f \x01(\rH\x02R\frootfsSizeMb\x88\x01\x01\x12P\n" +
-	"\x0enetwork_policy\x18\r \x01(\v2$.space.net.policy.v1.NetworkPolicyV1H\x03R\rnetworkPolicy\x88\x01\x01\x12:\n" +
-	"\x19network_policy_generation\x18\x0e \x01(\x04R\x17networkPolicyGeneration\x12^\n" +
-	"\x18network_policy_authority\x18\x0f \x01(\x0e2$.space.net.policy.v1.PolicyAuthorityR\x16networkPolicyAuthority\x12^\n" +
-	"\x18auto_lifecycle_authority\x18\x10 \x01(\x0e2$.space.net.policy.v1.PolicyAuthorityR\x16autoLifecycleAuthority\x12H\n" +
-	"\texecution\x18\x11 \x01(\v2%.space.execution.v1.ExecutionMetadataH\x04R\texecution\x88\x01\x01\x12+\n" +
-	"\x11volume_encryption\x18\x12 \x01(\bR\x10volumeEncryption\x12F\n" +
-	"\x1edisk_io_max_operations_per_sec\x18\x14 \x01(\x04H\x05R\x19diskIoMaxOperationsPerSec\x88\x01\x01\x12K\n" +
-	"!disk_io_max_bandwidth_mib_per_sec\x18\x15 \x01(\x04H\x06R\x1bdiskIoMaxBandwidthMibPerSec\x88\x01\x01\x1a6\n" +
-	"\bEnvEntry\x12\x10\n" +
-	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01B\x14\n" +
-	"\x12_guest_uptime_secsB\x11\n" +
-	"\x0f_auto_lifecycleB\x11\n" +
-	"\x0f_rootfs_size_mbB\x11\n" +
-	"\x0f_network_policyB\f\n" +
-	"\n" +
-	"_executionB!\n" +
-	"\x1f_disk_io_max_operations_per_secB$\n" +
-	"\"_disk_io_max_bandwidth_mib_per_sec\"s\n" +
-	"\x16ImportSandboxFileChunk\x12\x1b\n" +
-	"\tfile_name\x18\x01 \x01(\tR\bfileName\x12\x12\n" +
-	"\x04data\x18\x02 \x01(\fR\x04data\x12\x16\n" +
-	"\x06offset\x18\x03 \x01(\x04R\x06offset\x12\x10\n" +
-	"\x03eof\x18\x04 \x01(\bR\x03eof\"\xa6\x02\n" +
-	"\x15ImportSandboxResponse\x12\x1d\n" +
-	"\n" +
-	"sandbox_id\x18\x01 \x01(\tR\tsandboxId\x12Y\n" +
-	"\x0eauto_lifecycle\x18\x02 \x01(\v2-.space.sandbox.manager.v1.AutoLifecyclePolicyH\x00R\rautoLifecycle\x88\x01\x01\x12f\n" +
-	"\x15auto_lifecycle_status\x18\x03 \x01(\v2-.space.sandbox.manager.v1.AutoLifecycleStatusH\x01R\x13autoLifecycleStatus\x88\x01\x01B\x11\n" +
-	"\x0f_auto_lifecycleB\x18\n" +
-	"\x16_auto_lifecycle_status\"\x95\x01\n" +
+	"sandbox_id\x18\x01 \x01(\tR\tsandboxId\"\x95\x01\n" +
 	"\x1fSpacedOpenLoopbackBridgeRequest\x12\x1d\n" +
 	"\n" +
 	"sandbox_id\x18\x01 \x01(\tR\tsandboxId\x12S\n" +
@@ -14223,7 +14821,73 @@ const file_sandbox_manager_v1_manager_proto_rawDesc = "" +
 	"\rartifact_kind\x18\x03 \x01(\x0e2&.space.sandbox.manager.v1.ArtifactKindR\fartifactKind\" \n" +
 	"\x1eListPendingLocalBackupsRequest\"i\n" +
 	"\x1fListPendingLocalBackupsResponse\x12F\n" +
-	"\apending\x18\x01 \x03(\v2,.space.sandbox.manager.v1.PendingLocalBackupR\apending\"\xf6\x02\n" +
+	"\apending\x18\x01 \x03(\v2,.space.sandbox.manager.v1.PendingLocalBackupR\apending\"\xfe\x01\n" +
+	"\x10DrainNodeRequest\x12\x1e\n" +
+	"\n" +
+	"generation\x18\x01 \x01(\x04R\n" +
+	"generation\x12H\n" +
+	"\x05drain\x18\x02 \x01(\v20.space.sandbox.manager.v1.DrainNodeRequest.DrainH\x00R\x05drain\x12K\n" +
+	"\x06cancel\x18\x03 \x01(\v21.space.sandbox.manager.v1.DrainNodeRequest.CancelH\x00R\x06cancel\x1a#\n" +
+	"\x05Drain\x12\x1a\n" +
+	"\bevacuate\x18\x01 \x01(\bR\bevacuate\x1a\b\n" +
+	"\x06CancelB\x04\n" +
+	"\x02op\"\xbe\x01\n" +
+	"\x11DrainNodeResponse\x12\x1e\n" +
+	"\n" +
+	"generation\x18\x01 \x01(\x04R\n" +
+	"generation\x12=\n" +
+	"\x05drain\x18\x02 \x01(\v2%.space.sandbox.manager.v1.DrainReportH\x00R\x05drain\x12@\n" +
+	"\x06cancel\x18\x03 \x01(\v2&.space.sandbox.manager.v1.CancelResultH\x00R\x06cancelB\b\n" +
+	"\x06result\"\xd9\x01\n" +
+	"\vDrainReport\x12F\n" +
+	"\tevacuated\x18\x01 \x03(\v2(.space.sandbox.manager.v1.DrainEvacuatedR\tevacuated\x12@\n" +
+	"\apending\x18\x02 \x03(\v2&.space.sandbox.manager.v1.DrainPendingR\apending\x12@\n" +
+	"\ablocked\x18\x03 \x03(\v2&.space.sandbox.manager.v1.DrainBlockedR\ablocked\"\x0e\n" +
+	"\fCancelResult\"\x9d\x01\n" +
+	"\x0eDrainEvacuated\x12\x1d\n" +
+	"\n" +
+	"sandbox_id\x18\x01 \x01(\tR\tsandboxId\x12K\n" +
+	"\rartifact_kind\x18\x02 \x01(\x0e2&.space.sandbox.manager.v1.ArtifactKindR\fartifactKind\x12\x1f\n" +
+	"\vartifact_id\x18\x03 \x01(\tR\n" +
+	"artifactId\"\xba\x02\n" +
+	"\fDrainPending\x12\x1d\n" +
+	"\n" +
+	"sandbox_id\x18\x01 \x01(\tR\tsandboxId\x127\n" +
+	"\x04wait\x18\x02 \x01(\x0e2#.space.sandbox.manager.v1.DrainWaitR\x04wait\x12\x18\n" +
+	"\arunning\x18\x03 \x01(\bR\arunning\x12\x16\n" +
+	"\x06reason\x18\x04 \x01(\tR\x06reason\x120\n" +
+	"\x05since\x18\x05 \x01(\v2\x1a.google.protobuf.TimestampR\x05since\x12\x1f\n" +
+	"\vpool_member\x18\x06 \x01(\bR\n" +
+	"poolMember\x12M\n" +
+	"\vreason_code\x18\a \x01(\x0e2,.space.sandbox.manager.v1.DrainPendingReasonR\n" +
+	"reasonCode\"&\n" +
+	"\fDrainBlocked\x12\x16\n" +
+	"\x06reason\x18\x01 \x01(\tR\x06reason\"S\n" +
+	"\x17PreviewDrainNodeRequest\x128\n" +
+	"\x18include_orphan_inventory\x18\x01 \x01(\bR\x16includeOrphanInventory\"\xae\x01\n" +
+	"\x18PreviewDrainNodeResponse\x12=\n" +
+	"\x06report\x18\x01 \x01(\v2%.space.sandbox.manager.v1.DrainReportR\x06report\x12S\n" +
+	"\rfull_evidence\x18\x02 \x01(\v2..space.sandbox.manager.v1.DrainPreviewEvidenceR\ffullEvidence\"\x8d\x02\n" +
+	"\x14DrainPreviewEvidence\x12=\n" +
+	"\x04rows\x18\x01 \x03(\v2).space.sandbox.manager.v1.DrainPreviewRowR\x04rows\x12B\n" +
+	"\bfindings\x18\x02 \x03(\v2&.space.sandbox.manager.v1.DrainFindingR\bfindings\x12r\n" +
+	"\x19orphan_inventory_coverage\x18\x03 \x01(\v26.space.sandbox.manager.v1.DrainOrphanInventoryCoverageR\x17orphanInventoryCoverage\"\xde\x01\n" +
+	"\x1cDrainOrphanInventoryCoverage\x12\\\n" +
+	"\x10gateway_run_dirs\x18\x01 \x01(\x0e22.space.sandbox.manager.v1.DrainOrphanResourceStateR\x0egatewayRunDirs\x12`\n" +
+	"\x12root_forward_chain\x18\x02 \x01(\x0e22.space.sandbox.manager.v1.DrainOrphanResourceStateR\x10rootForwardChain\"\xe9\x01\n" +
+	"\x0fDrainPreviewRow\x12\x1d\n" +
+	"\n" +
+	"sandbox_id\x18\x01 \x01(\tR\tsandboxId\x12M\n" +
+	"\tlifecycle\x18\x02 \x01(\x0e2/.space.sandbox.manager.v1.SandboxLifecycleStateR\tlifecycle\x12\x1f\n" +
+	"\vpool_member\x18\x03 \x01(\bR\n" +
+	"poolMember\x12G\n" +
+	"\acleanup\x18\x04 \x01(\x0e2-.space.sandbox.manager.v1.SandboxCleanupStateR\acleanup\"\x99\x01\n" +
+	"\fDrainFinding\x12>\n" +
+	"\x04code\x18\x01 \x01(\x0e2*.space.sandbox.manager.v1.DrainFindingCodeR\x04code\x12\"\n" +
+	"\n" +
+	"sandbox_id\x18\x02 \x01(\tH\x00R\tsandboxId\x88\x01\x01\x12\x16\n" +
+	"\x06detail\x18\x03 \x01(\tR\x06detailB\r\n" +
+	"\v_sandbox_id\"\xf6\x02\n" +
 	"\x1dQuarantineRecoveryObservation\x12%\n" +
 	"\x0eschema_version\x18\x01 \x01(\rR\rschemaVersion\x12.\n" +
 	"\x13local_quarantine_id\x18\x02 \x01(\tR\x11localQuarantineId\x12`\n" +
@@ -14242,7 +14906,14 @@ const file_sandbox_manager_v1_manager_proto_rawDesc = "" +
 	"\x15environment_selection\x18\x01 \x01(\bR\x14environmentSelection\"R\n" +
 	"\x16EnvironmentCreateInput\x12\x1c\n" +
 	"\treference\x18\x01 \x01(\tR\treference\x12\x1a\n" +
-	"\btemplate\x18\x02 \x01(\tR\btemplate*j\n" +
+	"\btemplate\x18\x02 \x01(\tR\btemplate*\x9f\x02\n" +
+	"\x19GuestUpdateOperationPhase\x12,\n" +
+	"(GUEST_UPDATE_OPERATION_PHASE_UNSPECIFIED\x10\x00\x12(\n" +
+	"$GUEST_UPDATE_OPERATION_PHASE_PENDING\x10\x01\x12'\n" +
+	"#GUEST_UPDATE_OPERATION_PHASE_STAGED\x10\x02\x12+\n" +
+	"'GUEST_UPDATE_OPERATION_PHASE_ACTIVATING\x10\x03\x12)\n" +
+	"%GUEST_UPDATE_OPERATION_PHASE_SETTLING\x10\x04\x12)\n" +
+	"%GUEST_UPDATE_OPERATION_PHASE_COMPLETE\x10\x05*j\n" +
 	"\bBootMode\x12\x19\n" +
 	"\x15BOOT_MODE_UNSPECIFIED\x10\x00\x12\x12\n" +
 	"\x0eBOOT_MODE_COLD\x10\x01\x12\x1b\n" +
@@ -14291,7 +14962,7 @@ const file_sandbox_manager_v1_manager_proto_rawDesc = "" +
 	"\x16WAKE_TRANSITION_RESUME\x10\x02\x12\x1b\n" +
 	"\x17WAKE_TRANSITION_RESTORE\x10\x03\x12\x19\n" +
 	"\x15WAKE_TRANSITION_START\x10\x04\x12\x18\n" +
-	"\x14WAKE_TRANSITION_WAIT\x10\x05*\xfe\x05\n" +
+	"\x14WAKE_TRANSITION_WAIT\x10\x05*\x82\x06\n" +
 	"\x15SandboxLifecycleState\x12'\n" +
 	"#SANDBOX_LIFECYCLE_STATE_UNSPECIFIED\x10\x00\x12$\n" +
 	" SANDBOX_LIFECYCLE_STATE_CREATING\x10\x01\x12#\n" +
@@ -14308,11 +14979,21 @@ const file_sandbox_manager_v1_manager_proto_rawDesc = "" +
 	"%SANDBOX_LIFECYCLE_STATE_CHECKPOINTING\x10\v\x12&\n" +
 	"\"SANDBOX_LIFECYCLE_STATE_SUSPENDING\x10\f\x12%\n" +
 	"!SANDBOX_LIFECYCLE_STATE_SUSPENDED\x10\r\x12%\n" +
-	"!SANDBOX_LIFECYCLE_STATE_RESTORING\x10\x0e\x12,\n" +
-	"(SANDBOX_LIFECYCLE_STATE_CLEANUP_REQUIRED\x10\x0f\x12*\n" +
-	"&SANDBOX_LIFECYCLE_STATE_CLEANUP_FAILED\x10\x10\x12'\n" +
+	"!SANDBOX_LIFECYCLE_STATE_RESTORING\x10\x0e\x12'\n" +
 	"#SANDBOX_LIFECYCLE_STATE_QUARANTINED\x10\x11\x12\"\n" +
-	"\x1eSANDBOX_LIFECYCLE_STATE_FAILED\x10\x12*\xab\x01\n" +
+	"\x1eSANDBOX_LIFECYCLE_STATE_FAILED\x10\x12\"\x04\b\x0f\x10\x0f\"\x04\b\x10\x10\x10*(SANDBOX_LIFECYCLE_STATE_CLEANUP_REQUIRED*&SANDBOX_LIFECYCLE_STATE_CLEANUP_FAILED*\xd7\x02\n" +
+	"\x18SandboxCleanupCompletion\x12*\n" +
+	"&SANDBOX_CLEANUP_COMPLETION_UNSPECIFIED\x10\x00\x12+\n" +
+	"'SANDBOX_CLEANUP_COMPLETION_MARK_CREATED\x10\x01\x12+\n" +
+	"'SANDBOX_CLEANUP_COMPLETION_MARK_STOPPED\x10\x02\x12-\n" +
+	")SANDBOX_CLEANUP_COMPLETION_MARK_SUSPENDED\x10\x03\x12)\n" +
+	"%SANDBOX_CLEANUP_COMPLETION_QUARANTINE\x10\x04\x12)\n" +
+	"%SANDBOX_CLEANUP_COMPLETION_DELETE_ROW\x10\x05\x120\n" +
+	",SANDBOX_CLEANUP_COMPLETION_DELETE_POOL_CLONE\x10\x06*\x82\x01\n" +
+	"\x13SandboxCleanupState\x12%\n" +
+	"!SANDBOX_CLEANUP_STATE_UNSPECIFIED\x10\x00\x12\"\n" +
+	"\x1eSANDBOX_CLEANUP_STATE_REQUIRED\x10\x01\x12 \n" +
+	"\x1cSANDBOX_CLEANUP_STATE_FAILED\x10\x02*\xab\x01\n" +
 	"\x13SandboxHealthStatus\x12%\n" +
 	"!SANDBOX_HEALTH_STATUS_UNSPECIFIED\x10\x00\x12&\n" +
 	"\"SANDBOX_HEALTH_STATUS_INITIALIZING\x10\x01\x12!\n" +
@@ -14365,7 +15046,21 @@ const file_sandbox_manager_v1_manager_proto_rawDesc = "" +
 	"\x15RuntimeUpgradeOutcome\x12'\n" +
 	"#RUNTIME_UPGRADE_OUTCOME_UNSPECIFIED\x10\x00\x12$\n" +
 	" RUNTIME_UPGRADE_OUTCOME_UPGRADED\x10\x01\x12-\n" +
-	")RUNTIME_UPGRADE_OUTCOME_ALREADY_ON_TARGET\x10\x02*\x95\x01\n" +
+	")RUNTIME_UPGRADE_OUTCOME_ALREADY_ON_TARGET\x10\x02*\xa8\x02\n" +
+	"\x14RuntimeUpgradeStatus\x12&\n" +
+	"\"RUNTIME_UPGRADE_STATUS_UNSPECIFIED\x10\x00\x12!\n" +
+	"\x1dRUNTIME_UPGRADE_STATUS_ABSENT\x10\x01\x12&\n" +
+	"\"RUNTIME_UPGRADE_STATUS_IN_PROGRESS\x10\x02\x12#\n" +
+	"\x1fRUNTIME_UPGRADE_STATUS_UPGRADED\x10\x03\x12&\n" +
+	"\"RUNTIME_UPGRADE_STATUS_ROLLED_BACK\x10\x04\x12,\n" +
+	"(RUNTIME_UPGRADE_STATUS_ALREADY_ON_TARGET\x10\x05\x12\"\n" +
+	"\x1eRUNTIME_UPGRADE_STATUS_REFUSED\x10\x06*\xca\x01\n" +
+	"\x13RuntimeUpgradePhase\x12%\n" +
+	"!RUNTIME_UPGRADE_PHASE_UNSPECIFIED\x10\x00\x12 \n" +
+	"\x1cRUNTIME_UPGRADE_PHASE_FENCED\x10\x01\x12#\n" +
+	"\x1fRUNTIME_UPGRADE_PHASE_PRESERVED\x10\x02\x12!\n" +
+	"\x1dRUNTIME_UPGRADE_PHASE_BOOTING\x10\x03\x12\"\n" +
+	"\x1eRUNTIME_UPGRADE_PHASE_VERIFIED\x10\x04*\x95\x01\n" +
 	"\x15TeardownSuspendAction\x12'\n" +
 	"#TEARDOWN_SUSPEND_ACTION_UNSPECIFIED\x10\x00\x12)\n" +
 	"%TEARDOWN_SUSPEND_ACTION_BEGIN_OR_JOIN\x10\x01\x12(\n" +
@@ -14375,11 +15070,46 @@ const file_sandbox_manager_v1_manager_proto_rawDesc = "" +
 	" TEARDOWN_SUSPEND_OUTCOME_PENDING\x10\x01\x12$\n" +
 	" TEARDOWN_SUSPEND_OUTCOME_DURABLE\x10\x02\x12'\n" +
 	"#TEARDOWN_SUSPEND_OUTCOME_SUPERSEDED\x10\x03\x12$\n" +
-	" TEARDOWN_SUSPEND_OUTCOME_DELETED\x10\x04*\x8d\x01\n" +
+	" TEARDOWN_SUSPEND_OUTCOME_DELETED\x10\x04*l\n" +
+	"\tDrainWait\x12\x1a\n" +
+	"\x16DRAIN_WAIT_UNSPECIFIED\x10\x00\x12\x13\n" +
+	"\x0fDRAIN_WAIT_HOLD\x10\x01\x12\x15\n" +
+	"\x11DRAIN_WAIT_MOVING\x10\x02\x12\x17\n" +
+	"\x13DRAIN_WAIT_EXTERNAL\x10\x03*\x9b\x01\n" +
+	"\x18DrainOrphanResourceState\x12+\n" +
+	"'DRAIN_ORPHAN_RESOURCE_STATE_UNSPECIFIED\x10\x00\x12*\n" +
+	"&DRAIN_ORPHAN_RESOURCE_STATE_ENUMERATED\x10\x01\x12&\n" +
+	"\"DRAIN_ORPHAN_RESOURCE_STATE_ABSENT\x10\x02*\xd6\x01\n" +
+	"\x10DrainFindingCode\x12\"\n" +
+	"\x1eDRAIN_FINDING_CODE_UNSPECIFIED\x10\x00\x12'\n" +
+	"#DRAIN_FINDING_CODE_ROWLESS_ARTIFACT\x10\x01\x12%\n" +
+	"!DRAIN_FINDING_CODE_ORPHAN_PROCESS\x10\x02\x12'\n" +
+	"#DRAIN_FINDING_CODE_ORPHAN_CACHE_DIR\x10\x03\x12%\n" +
+	"!DRAIN_FINDING_CODE_ORPHAN_RUN_DIR\x10\x04*\xf5\x04\n" +
+	"\x12DrainPendingReason\x12$\n" +
+	" DRAIN_PENDING_REASON_UNSPECIFIED\x10\x00\x12#\n" +
+	"\x1fDRAIN_PENDING_REASON_DRAIN_WORK\x10\x01\x12$\n" +
+	" DRAIN_PENDING_REASON_WINDOW_SLOT\x10\x02\x12#\n" +
+	"\x1fDRAIN_PENDING_REASON_DISK_SPACE\x10\x03\x12(\n" +
+	"$DRAIN_PENDING_REASON_SUSPEND_REFUSED\x10\x04\x12-\n" +
+	")DRAIN_PENDING_REASON_ACTIVATION_IN_FLIGHT\x10\x05\x12)\n" +
+	"%DRAIN_PENDING_REASON_RECHECK_REQUIRED\x10\x06\x12+\n" +
+	"'DRAIN_PENDING_REASON_ARTIFACT_IN_FLIGHT\x10\a\x12+\n" +
+	"'DRAIN_PENDING_REASON_WARM_POOL_EVICTION\x10\b\x12+\n" +
+	"'DRAIN_PENDING_REASON_LIFECYCLE_SETTLING\x10\t\x12 \n" +
+	"\x1cDRAIN_PENDING_REASON_STOPPED\x10\n" +
+	"\x12\x1d\n" +
+	"\x19DRAIN_PENDING_REASON_HOLD\x10\v\x12$\n" +
+	" DRAIN_PENDING_REASON_QUARANTINED\x10\f\x12'\n" +
+	"#DRAIN_PENDING_REASON_CLEANUP_FAILED\x10\r\x12.\n" +
+	"*DRAIN_PENDING_REASON_INVALID_SUSPENDED_PIN\x10\x0e*\x8d\x01\n" +
 	"\x1fQuarantineRecoveryObservedOwner\x122\n" +
 	".QUARANTINE_RECOVERY_OBSERVED_OWNER_UNSPECIFIED\x10\x00\x126\n" +
-	"2QUARANTINE_RECOVERY_OBSERVED_OWNER_LEGACY_RECOVERY\x10\x012\xceJ\n" +
-	"\x0eSandboxManager\x12\x91\x01\n" +
+	"2QUARANTINE_RECOVERY_OBSERVED_OWNER_LEGACY_RECOVERY\x10\x012\x9eK\n" +
+	"\x0eSandboxManager\x12w\n" +
+	"\x11GuestUpdateStatus\x122.space.sandbox.manager.v1.GuestUpdateStatusRequest\x1a..space.sandbox.manager.v1.GuestUpdateOperation\x12u\n" +
+	"\x10ApplyGuestUpdate\x121.space.sandbox.manager.v1.ApplyGuestUpdateRequest\x1a..space.sandbox.manager.v1.GuestUpdateOperation\x12m\n" +
+	"\fRestartGuest\x12-.space.sandbox.manager.v1.RestartGuestRequest\x1a..space.sandbox.manager.v1.GuestUpdateOperation\x12\x91\x01\n" +
 	"\x18GetExecutionCapabilities\x129.space.sandbox.manager.v1.GetExecutionCapabilitiesRequest\x1a:.space.sandbox.manager.v1.GetExecutionCapabilitiesResponse\x12[\n" +
 	"\x06Create\x12'.space.sandbox.manager.v1.CreateRequest\x1a(.space.sandbox.manager.v1.CreateResponse\x12X\n" +
 	"\x05Start\x12&.space.sandbox.manager.v1.StartRequest\x1a'.space.sandbox.manager.v1.StartResponse\x12U\n" +
@@ -14392,9 +15122,7 @@ const file_sandbox_manager_v1_manager_proto_rawDesc = "" +
 	"\x04List\x12%.space.sandbox.manager.v1.ListRequest\x1a&.space.sandbox.manager.v1.ListResponse\x12y\n" +
 	"\x12ScanCleanupTargets\x123.space.sandbox.manager.v1.ScanCleanupTargetsRequest\x1a,.space.sandbox.manager.v1.CleanupTargetBatch0\x01\x12\xa0\x01\n" +
 	"\x1dListBuildReferencingSandboxes\x12>.space.sandbox.manager.v1.ListBuildReferencingSandboxesRequest\x1a?.space.sandbox.manager.v1.ListBuildReferencingSandboxesResponse\x12m\n" +
-	"\fGetDiskUsage\x12-.space.sandbox.manager.v1.GetDiskUsageRequest\x1a..space.sandbox.manager.v1.GetDiskUsageResponse\x12^\n" +
-	"\aCleanup\x12(.space.sandbox.manager.v1.CleanupRequest\x1a).space.sandbox.manager.v1.CleanupResponse\x12p\n" +
-	"\rListTemplates\x12..space.sandbox.manager.v1.ListTemplatesRequest\x1a/.space.sandbox.manager.v1.ListTemplatesResponse\x12X\n" +
+	"\fGetDiskUsage\x12-.space.sandbox.manager.v1.GetDiskUsageRequest\x1a..space.sandbox.manager.v1.GetDiskUsageResponse\x12X\n" +
 	"\x05Pause\x12&.space.sandbox.manager.v1.PauseRequest\x1a'.space.sandbox.manager.v1.PauseResponse\x12[\n" +
 	"\x06Resume\x12'.space.sandbox.manager.v1.ResumeRequest\x1a(.space.sandbox.manager.v1.ResumeResponse\x12U\n" +
 	"\x04Wake\x12%.space.sandbox.manager.v1.WakeRequest\x1a&.space.sandbox.manager.v1.WakeResponse\x12s\n" +
@@ -14405,7 +15133,9 @@ const file_sandbox_manager_v1_manager_proto_rawDesc = "" +
 	"\x16PrepareTeardownSuspend\x127.space.sandbox.manager.v1.PrepareTeardownSuspendRequest\x1a8.space.sandbox.manager.v1.PrepareTeardownSuspendResponse\x12\x88\x01\n" +
 	"\x15EnqueueArtifactBackup\x126.space.sandbox.manager.v1.EnqueueArtifactBackupRequest\x1a7.space.sandbox.manager.v1.EnqueueArtifactBackupResponse\x12\x97\x01\n" +
 	"\x1aEvictClusterDeletedSandbox\x12;.space.sandbox.manager.v1.EvictClusterDeletedSandboxRequest\x1a<.space.sandbox.manager.v1.EvictClusterDeletedSandboxResponse\x12s\n" +
-	"\x0eUpgradeRuntime\x12/.space.sandbox.manager.v1.UpgradeRuntimeRequest\x1a0.space.sandbox.manager.v1.UpgradeRuntimeResponse\x12v\n" +
+	"\x0eUpgradeRuntime\x12/.space.sandbox.manager.v1.UpgradeRuntimeRequest\x1a0.space.sandbox.manager.v1.UpgradeRuntimeResponse\x12|\n" +
+	"\x11GetRuntimeUpgrade\x122.space.sandbox.manager.v1.GetRuntimeUpgradeRequest\x1a3.space.sandbox.manager.v1.GetRuntimeUpgradeResponse\x12\x88\x01\n" +
+	"\x15AbandonRuntimeUpgrade\x126.space.sandbox.manager.v1.AbandonRuntimeUpgradeRequest\x1a7.space.sandbox.manager.v1.AbandonRuntimeUpgradeResponse\x12v\n" +
 	"\x0fEnableSnapshots\x120.space.sandbox.manager.v1.EnableSnapshotsRequest\x1a1.space.sandbox.manager.v1.EnableSnapshotsResponse\x12y\n" +
 	"\x10DisableSnapshots\x121.space.sandbox.manager.v1.DisableSnapshotsRequest\x1a2.space.sandbox.manager.v1.DisableSnapshotsResponse\x12p\n" +
 	"\rListSnapshots\x12..space.sandbox.manager.v1.ListSnapshotsRequest\x1a/.space.sandbox.manager.v1.ListSnapshotsResponse\x12v\n" +
@@ -14417,7 +15147,9 @@ const file_sandbox_manager_v1_manager_proto_rawDesc = "" +
 	"\x12TouchAutoLifecycle\x123.space.sandbox.manager.v1.TouchAutoLifecycleRequest\x1a4.space.sandbox.manager.v1.TouchAutoLifecycleResponse\x12\xa6\x01\n" +
 	"\x1fListAutoLifecycleDeleteReceipts\x12@.space.sandbox.manager.v1.ListAutoLifecycleDeleteReceiptsRequest\x1aA.space.sandbox.manager.v1.ListAutoLifecycleDeleteReceiptsResponse\x12\xbb\x01\n" +
 	"&AcknowledgeAutoLifecycleDeleteReceipts\x12G.space.sandbox.manager.v1.AcknowledgeAutoLifecycleDeleteReceiptsRequest\x1aH.space.sandbox.manager.v1.AcknowledgeAutoLifecycleDeleteReceiptsResponse\x12\x8e\x01\n" +
-	"\x17ListPendingLocalBackups\x128.space.sandbox.manager.v1.ListPendingLocalBackupsRequest\x1a9.space.sandbox.manager.v1.ListPendingLocalBackupsResponse\x12y\n" +
+	"\x17ListPendingLocalBackups\x128.space.sandbox.manager.v1.ListPendingLocalBackupsRequest\x1a9.space.sandbox.manager.v1.ListPendingLocalBackupsResponse\x12d\n" +
+	"\tDrainNode\x12*.space.sandbox.manager.v1.DrainNodeRequest\x1a+.space.sandbox.manager.v1.DrainNodeResponse\x12y\n" +
+	"\x10PreviewDrainNode\x121.space.sandbox.manager.v1.PreviewDrainNodeRequest\x1a2.space.sandbox.manager.v1.PreviewDrainNodeResponse\x12y\n" +
 	"\x10GetNetworkPolicy\x121.space.sandbox.manager.v1.GetNetworkPolicyRequest\x1a2.space.sandbox.manager.v1.GetNetworkPolicyResponse\x12y\n" +
 	"\x10SetNetworkPolicy\x121.space.sandbox.manager.v1.SetNetworkPolicyRequest\x1a2.space.sandbox.manager.v1.SetNetworkPolicyResponse\x12\x9d\x01\n" +
 	"\x1cTemplateNetworkPolicyUpdated\x12=.space.sandbox.manager.v1.TemplateNetworkPolicyUpdatedRequest\x1a>.space.sandbox.manager.v1.TemplateNetworkPolicyUpdatedResponse\x12v\n" +
@@ -14455,13 +15187,8 @@ const file_sandbox_manager_v1_manager_proto_rawDesc = "" +
 	"\x18SpacedOpenLoopbackBridge\x129.space.sandbox.manager.v1.SpacedOpenLoopbackBridgeRequest\x1a6.space.spaced.operations.v1.OpenLoopbackBridgeResponse\x12\x90\x01\n" +
 	"\x19SpacedCloseLoopbackBridge\x12:.space.sandbox.manager.v1.SpacedCloseLoopbackBridgeRequest\x1a7.space.spaced.operations.v1.CloseLoopbackBridgeResponse\x12v\n" +
 	"\x12ServicePortIngress\x12-.space.net.gateway.v1.ServicePortIngressFrame\x1a-.space.net.gateway.v1.ServicePortIngressFrame(\x010\x01\x12y\n" +
-	"\x10AdoptPoolSandbox\x121.space.sandbox.manager.v1.AdoptPoolSandboxRequest\x1a2.space.sandbox.manager.v1.AdoptPoolSandboxResponse\x12U\n" +
-	"\x04Wait\x12%.space.sandbox.manager.v1.WaitRequest\x1a&.space.sandbox.manager.v1.WaitResponse\x12s\n" +
-	"\x0eCloneFromDonor\x12/.space.sandbox.manager.v1.CloneFromDonorRequest\x1a0.space.sandbox.manager.v1.CloneFromDonorResponse\x12r\n" +
-	"\x0eExportSnapshot\x12/.space.sandbox.manager.v1.ExportSnapshotRequest\x1a-.space.sandbox.manager.v1.ExportSnapshotChunk0\x01\x12u\n" +
-	"\x0eImportSnapshot\x12/.space.sandbox.manager.v1.ImportSnapshotRequest\x1a0.space.sandbox.manager.v1.ImportSnapshotResponse(\x01\x12o\n" +
-	"\rExportSandbox\x12..space.sandbox.manager.v1.ExportSandboxRequest\x1a,.space.sandbox.manager.v1.ExportSandboxChunk0\x01\x12r\n" +
-	"\rImportSandbox\x12..space.sandbox.manager.v1.ImportSandboxRequest\x1a/.space.sandbox.manager.v1.ImportSandboxResponse(\x01\x12\x85\x01\n" +
+	"\x10AdoptPoolSandbox\x121.space.sandbox.manager.v1.AdoptPoolSandboxRequest\x1a2.space.sandbox.manager.v1.AdoptPoolSandboxResponse\x12s\n" +
+	"\x0eCloneFromDonor\x12/.space.sandbox.manager.v1.CloneFromDonorRequest\x1a0.space.sandbox.manager.v1.CloneFromDonorResponse\x12\x85\x01\n" +
 	"\x14ResolveSandboxMemory\x125.space.sandbox.manager.v1.ResolveSandboxMemoryRequest\x1a6.space.sandbox.manager.v1.ResolveSandboxMemoryResponseb\x06proto3"
 
 var (
@@ -14476,654 +15203,670 @@ func file_sandbox_manager_v1_manager_proto_rawDescGZIP() []byte {
 	return file_sandbox_manager_v1_manager_proto_rawDescData
 }
 
-var file_sandbox_manager_v1_manager_proto_enumTypes = make([]protoimpl.EnumInfo, 24)
+var file_sandbox_manager_v1_manager_proto_enumTypes = make([]protoimpl.EnumInfo, 33)
 var file_sandbox_manager_v1_manager_proto_msgTypes = make([]protoimpl.MessageInfo, 182)
 var file_sandbox_manager_v1_manager_proto_goTypes = []any{
-	(BootMode)(0),                                          // 0: space.sandbox.manager.v1.BootMode
-	(AutoLifecycleIdleAction)(0),                           // 1: space.sandbox.manager.v1.AutoLifecycleIdleAction
-	(AutoLifecycleWakeSource)(0),                           // 2: space.sandbox.manager.v1.AutoLifecycleWakeSource
-	(AutoLifecycleConditionKind)(0),                        // 3: space.sandbox.manager.v1.AutoLifecycleConditionKind
-	(AutoLifecycleActivitySource)(0),                       // 4: space.sandbox.manager.v1.AutoLifecycleActivitySource
-	(AutoLifecycleTouchResult)(0),                          // 5: space.sandbox.manager.v1.AutoLifecycleTouchResult
-	(AutoLifecycleConditionSetId)(0),                       // 6: space.sandbox.manager.v1.AutoLifecycleConditionSetId
-	(AutoLifecycleTransition)(0),                           // 7: space.sandbox.manager.v1.AutoLifecycleTransition
-	(WakeTransition)(0),                                    // 8: space.sandbox.manager.v1.WakeTransition
-	(SandboxLifecycleState)(0),                             // 9: space.sandbox.manager.v1.SandboxLifecycleState
-	(SandboxHealthStatus)(0),                               // 10: space.sandbox.manager.v1.SandboxHealthStatus
-	(SandboxHealthComponent)(0),                            // 11: space.sandbox.manager.v1.SandboxHealthComponent
-	(SandboxHealthProbeOutcome)(0),                         // 12: space.sandbox.manager.v1.SandboxHealthProbeOutcome
-	(MissingDiskUsageReason)(0),                            // 13: space.sandbox.manager.v1.MissingDiskUsageReason
-	(WakeTargetState)(0),                                   // 14: space.sandbox.manager.v1.WakeTargetState
-	(SnapshotType)(0),                                      // 15: space.sandbox.manager.v1.SnapshotType
-	(SnapshotSourceLifecycle)(0),                           // 16: space.sandbox.manager.v1.SnapshotSourceLifecycle
-	(SuspendSnapshotFormat)(0),                             // 17: space.sandbox.manager.v1.SuspendSnapshotFormat
-	(ArtifactKind)(0),                                      // 18: space.sandbox.manager.v1.ArtifactKind
-	(ArtifactOrigin)(0),                                    // 19: space.sandbox.manager.v1.ArtifactOrigin
-	(RuntimeUpgradeOutcome)(0),                             // 20: space.sandbox.manager.v1.RuntimeUpgradeOutcome
-	(TeardownSuspendAction)(0),                             // 21: space.sandbox.manager.v1.TeardownSuspendAction
-	(TeardownSuspendOutcome)(0),                            // 22: space.sandbox.manager.v1.TeardownSuspendOutcome
-	(QuarantineRecoveryObservedOwner)(0),                   // 23: space.sandbox.manager.v1.QuarantineRecoveryObservedOwner
-	(*AutoLifecycleWakePolicy)(nil),                        // 24: space.sandbox.manager.v1.AutoLifecycleWakePolicy
-	(*AutoLifecycleConditionSet)(nil),                      // 25: space.sandbox.manager.v1.AutoLifecycleConditionSet
-	(*AutoLifecycleStage)(nil),                             // 26: space.sandbox.manager.v1.AutoLifecycleStage
-	(*AutoLifecyclePolicy)(nil),                            // 27: space.sandbox.manager.v1.AutoLifecyclePolicy
-	(*AutoLifecycleConditionStatus)(nil),                   // 28: space.sandbox.manager.v1.AutoLifecycleConditionStatus
-	(*AutoLifecycleStatus)(nil),                            // 29: space.sandbox.manager.v1.AutoLifecycleStatus
-	(*CreateRequest)(nil),                                  // 30: space.sandbox.manager.v1.CreateRequest
-	(*CreateResponse)(nil),                                 // 31: space.sandbox.manager.v1.CreateResponse
-	(*StartRequest)(nil),                                   // 32: space.sandbox.manager.v1.StartRequest
-	(*StartResponse)(nil),                                  // 33: space.sandbox.manager.v1.StartResponse
-	(*StopRequest)(nil),                                    // 34: space.sandbox.manager.v1.StopRequest
-	(*StopResponse)(nil),                                   // 35: space.sandbox.manager.v1.StopResponse
-	(*KillRequest)(nil),                                    // 36: space.sandbox.manager.v1.KillRequest
-	(*KillResponse)(nil),                                   // 37: space.sandbox.manager.v1.KillResponse
-	(*DeleteRequest)(nil),                                  // 38: space.sandbox.manager.v1.DeleteRequest
-	(*DeleteResponse)(nil),                                 // 39: space.sandbox.manager.v1.DeleteResponse
-	(*StateRequest)(nil),                                   // 40: space.sandbox.manager.v1.StateRequest
-	(*StateResponse)(nil),                                  // 41: space.sandbox.manager.v1.StateResponse
-	(*GetEnvRequest)(nil),                                  // 42: space.sandbox.manager.v1.GetEnvRequest
-	(*GetEnvResponse)(nil),                                 // 43: space.sandbox.manager.v1.GetEnvResponse
-	(*ListRequest)(nil),                                    // 44: space.sandbox.manager.v1.ListRequest
-	(*ScanCleanupTargetsRequest)(nil),                      // 45: space.sandbox.manager.v1.ScanCleanupTargetsRequest
-	(*CleanupTargetObservation)(nil),                       // 46: space.sandbox.manager.v1.CleanupTargetObservation
-	(*CleanupTargetBatch)(nil),                             // 47: space.sandbox.manager.v1.CleanupTargetBatch
-	(*SandboxInfo)(nil),                                    // 48: space.sandbox.manager.v1.SandboxInfo
-	(*SandboxHealthObservation)(nil),                       // 49: space.sandbox.manager.v1.SandboxHealthObservation
-	(*SandboxComponentHealth)(nil),                         // 50: space.sandbox.manager.v1.SandboxComponentHealth
-	(*GetSandboxHealthRequest)(nil),                        // 51: space.sandbox.manager.v1.GetSandboxHealthRequest
-	(*GetSandboxHealthResponse)(nil),                       // 52: space.sandbox.manager.v1.GetSandboxHealthResponse
-	(*TransitionReceipt)(nil),                              // 53: space.sandbox.manager.v1.TransitionReceipt
-	(*SandboxListElement)(nil),                             // 54: space.sandbox.manager.v1.SandboxListElement
-	(*ListResponse)(nil),                                   // 55: space.sandbox.manager.v1.ListResponse
-	(*ListBuildReferencingSandboxesRequest)(nil),           // 56: space.sandbox.manager.v1.ListBuildReferencingSandboxesRequest
-	(*ListBuildReferencingSandboxesResponse)(nil),          // 57: space.sandbox.manager.v1.ListBuildReferencingSandboxesResponse
-	(*GetDiskUsageRequest)(nil),                            // 58: space.sandbox.manager.v1.GetDiskUsageRequest
-	(*MissingDiskUsageId)(nil),                             // 59: space.sandbox.manager.v1.MissingDiskUsageId
-	(*GetDiskUsageResponse)(nil),                           // 60: space.sandbox.manager.v1.GetDiskUsageResponse
-	(*CleanupRequest)(nil),                                 // 61: space.sandbox.manager.v1.CleanupRequest
-	(*CleanupResponse)(nil),                                // 62: space.sandbox.manager.v1.CleanupResponse
-	(*ListTemplatesRequest)(nil),                           // 63: space.sandbox.manager.v1.ListTemplatesRequest
-	(*TemplateInfo)(nil),                                   // 64: space.sandbox.manager.v1.TemplateInfo
-	(*ListTemplatesResponse)(nil),                          // 65: space.sandbox.manager.v1.ListTemplatesResponse
-	(*PauseRequest)(nil),                                   // 66: space.sandbox.manager.v1.PauseRequest
-	(*PauseResponse)(nil),                                  // 67: space.sandbox.manager.v1.PauseResponse
-	(*ResumeRequest)(nil),                                  // 68: space.sandbox.manager.v1.ResumeRequest
-	(*ResumeResponse)(nil),                                 // 69: space.sandbox.manager.v1.ResumeResponse
-	(*WakeRequest)(nil),                                    // 70: space.sandbox.manager.v1.WakeRequest
-	(*WakeRuntimeUpgrade)(nil),                             // 71: space.sandbox.manager.v1.WakeRuntimeUpgrade
-	(*WakeStartContext)(nil),                               // 72: space.sandbox.manager.v1.WakeStartContext
-	(*WakeResponse)(nil),                                   // 73: space.sandbox.manager.v1.WakeResponse
-	(*CreateSnapshotRequest)(nil),                          // 74: space.sandbox.manager.v1.CreateSnapshotRequest
-	(*CreateSnapshotResponse)(nil),                         // 75: space.sandbox.manager.v1.CreateSnapshotResponse
-	(*SnapshotCreationIdentity)(nil),                       // 76: space.sandbox.manager.v1.SnapshotCreationIdentity
-	(*CurrentSandboxSnapshotSource)(nil),                   // 77: space.sandbox.manager.v1.CurrentSandboxSnapshotSource
-	(*CreateSnapshotSource)(nil),                           // 78: space.sandbox.manager.v1.CreateSnapshotSource
-	(*DurableArtifactSnapshotSource)(nil),                  // 79: space.sandbox.manager.v1.DurableArtifactSnapshotSource
-	(*PublishedDurableArtifact)(nil),                       // 80: space.sandbox.manager.v1.PublishedDurableArtifact
-	(*CreateTemplateBaseSnapshotRequest)(nil),              // 81: space.sandbox.manager.v1.CreateTemplateBaseSnapshotRequest
-	(*CreateTemplateBaseSnapshotResponse)(nil),             // 82: space.sandbox.manager.v1.CreateTemplateBaseSnapshotResponse
-	(*SuspendRequest)(nil),                                 // 83: space.sandbox.manager.v1.SuspendRequest
-	(*PublishedArtifact)(nil),                              // 84: space.sandbox.manager.v1.PublishedArtifact
-	(*SuspendResponse)(nil),                                // 85: space.sandbox.manager.v1.SuspendResponse
-	(*CurrentInstanceSource)(nil),                          // 86: space.sandbox.manager.v1.CurrentInstanceSource
-	(*EnqueueArtifactBackupRequest)(nil),                   // 87: space.sandbox.manager.v1.EnqueueArtifactBackupRequest
-	(*EnqueueArtifactBackupResponse)(nil),                  // 88: space.sandbox.manager.v1.EnqueueArtifactBackupResponse
-	(*EvictClusterDeletedSandboxRequest)(nil),              // 89: space.sandbox.manager.v1.EvictClusterDeletedSandboxRequest
-	(*EvictClusterDeletedSandboxResponse)(nil),             // 90: space.sandbox.manager.v1.EvictClusterDeletedSandboxResponse
-	(*RuntimeUpgradeAuthorization)(nil),                    // 91: space.sandbox.manager.v1.RuntimeUpgradeAuthorization
-	(*UpgradeRuntimeRequest)(nil),                          // 92: space.sandbox.manager.v1.UpgradeRuntimeRequest
-	(*UpgradeRuntimeResponse)(nil),                         // 93: space.sandbox.manager.v1.UpgradeRuntimeResponse
-	(*EnableSnapshotsRequest)(nil),                         // 94: space.sandbox.manager.v1.EnableSnapshotsRequest
-	(*EnableSnapshotsResponse)(nil),                        // 95: space.sandbox.manager.v1.EnableSnapshotsResponse
-	(*DisableSnapshotsRequest)(nil),                        // 96: space.sandbox.manager.v1.DisableSnapshotsRequest
-	(*DisableSnapshotsResponse)(nil),                       // 97: space.sandbox.manager.v1.DisableSnapshotsResponse
-	(*ListSnapshotsRequest)(nil),                           // 98: space.sandbox.manager.v1.ListSnapshotsRequest
-	(*ListSnapshotsResponse)(nil),                          // 99: space.sandbox.manager.v1.ListSnapshotsResponse
-	(*SnapshotDetail)(nil),                                 // 100: space.sandbox.manager.v1.SnapshotDetail
-	(*SnapshotLocation)(nil),                               // 101: space.sandbox.manager.v1.SnapshotLocation
-	(*DeleteSnapshotsRequest)(nil),                         // 102: space.sandbox.manager.v1.DeleteSnapshotsRequest
-	(*DeleteSnapshotsResponse)(nil),                        // 103: space.sandbox.manager.v1.DeleteSnapshotsResponse
-	(*RollbackRequest)(nil),                                // 104: space.sandbox.manager.v1.RollbackRequest
-	(*RollbackResponse)(nil),                               // 105: space.sandbox.manager.v1.RollbackResponse
-	(*StatsRequest)(nil),                                   // 106: space.sandbox.manager.v1.StatsRequest
-	(*StatsResponse)(nil),                                  // 107: space.sandbox.manager.v1.StatsResponse
-	(*UpdateRequest)(nil),                                  // 108: space.sandbox.manager.v1.UpdateRequest
-	(*UpdateResponse)(nil),                                 // 109: space.sandbox.manager.v1.UpdateResponse
-	(*SpacedPingGuestRequest)(nil),                         // 110: space.sandbox.manager.v1.SpacedPingGuestRequest
-	(*SpacedPingGuestResponse)(nil),                        // 111: space.sandbox.manager.v1.SpacedPingGuestResponse
-	(*SpacedGetStatusRequest)(nil),                         // 112: space.sandbox.manager.v1.SpacedGetStatusRequest
-	(*SpacedGetStatusResponse)(nil),                        // 113: space.sandbox.manager.v1.SpacedGetStatusResponse
-	(*SpacedVersionInfo)(nil),                              // 114: space.sandbox.manager.v1.SpacedVersionInfo
-	(*SpacedWaitReadyRequest)(nil),                         // 115: space.sandbox.manager.v1.SpacedWaitReadyRequest
-	(*SpacedWaitReadyResponse)(nil),                        // 116: space.sandbox.manager.v1.SpacedWaitReadyResponse
-	(*SpacedStatRequest)(nil),                              // 117: space.sandbox.manager.v1.SpacedStatRequest
-	(*SpacedListRequest)(nil),                              // 118: space.sandbox.manager.v1.SpacedListRequest
-	(*SpacedReadRequest)(nil),                              // 119: space.sandbox.manager.v1.SpacedReadRequest
-	(*SpacedWriteRequest)(nil),                             // 120: space.sandbox.manager.v1.SpacedWriteRequest
-	(*SpacedWriteBatchRequest)(nil),                        // 121: space.sandbox.manager.v1.SpacedWriteBatchRequest
-	(*SpacedMkdirRequest)(nil),                             // 122: space.sandbox.manager.v1.SpacedMkdirRequest
-	(*SpacedRemoveRequest)(nil),                            // 123: space.sandbox.manager.v1.SpacedRemoveRequest
-	(*SpacedRenameRequest)(nil),                            // 124: space.sandbox.manager.v1.SpacedRenameRequest
-	(*SpacedNormalizeWatchRootRequest)(nil),                // 125: space.sandbox.manager.v1.SpacedNormalizeWatchRootRequest
-	(*SpacedWatchRequest)(nil),                             // 126: space.sandbox.manager.v1.SpacedWatchRequest
-	(*SpacedCreateWatcherRequest)(nil),                     // 127: space.sandbox.manager.v1.SpacedCreateWatcherRequest
-	(*SpacedGetWatcherEventsRequest)(nil),                  // 128: space.sandbox.manager.v1.SpacedGetWatcherEventsRequest
-	(*SpacedRemoveWatcherRequest)(nil),                     // 129: space.sandbox.manager.v1.SpacedRemoveWatcherRequest
-	(*SpacedEnableFileChangesRequest)(nil),                 // 130: space.sandbox.manager.v1.SpacedEnableFileChangesRequest
-	(*SpacedDisableFileChangesRequest)(nil),                // 131: space.sandbox.manager.v1.SpacedDisableFileChangesRequest
-	(*SpacedGetModifiedFilesRequest)(nil),                  // 132: space.sandbox.manager.v1.SpacedGetModifiedFilesRequest
-	(*SpacedStartProcessRequest)(nil),                      // 133: space.sandbox.manager.v1.SpacedStartProcessRequest
-	(*SpacedConnectProcessRequest)(nil),                    // 134: space.sandbox.manager.v1.SpacedConnectProcessRequest
-	(*SpacedListProcessesRequest)(nil),                     // 135: space.sandbox.manager.v1.SpacedListProcessesRequest
-	(*SpacedListProcessesResponse)(nil),                    // 136: space.sandbox.manager.v1.SpacedListProcessesResponse
-	(*SpacedSendSignalRequest)(nil),                        // 137: space.sandbox.manager.v1.SpacedSendSignalRequest
-	(*SpacedSendInputRequest)(nil),                         // 138: space.sandbox.manager.v1.SpacedSendInputRequest
-	(*SpacedCloseStdinRequest)(nil),                        // 139: space.sandbox.manager.v1.SpacedCloseStdinRequest
-	(*SpacedResizePtyRequest)(nil),                         // 140: space.sandbox.manager.v1.SpacedResizePtyRequest
-	(*SpacedKillProcessRequest)(nil),                       // 141: space.sandbox.manager.v1.SpacedKillProcessRequest
-	(*SetAutoLifecyclePolicyRequest)(nil),                  // 142: space.sandbox.manager.v1.SetAutoLifecyclePolicyRequest
-	(*SetAutoLifecyclePolicyResponse)(nil),                 // 143: space.sandbox.manager.v1.SetAutoLifecyclePolicyResponse
-	(*TouchAutoLifecycleRequest)(nil),                      // 144: space.sandbox.manager.v1.TouchAutoLifecycleRequest
-	(*AccessIdleUpdate)(nil),                               // 145: space.sandbox.manager.v1.AccessIdleUpdate
-	(*TouchAutoLifecycleResponse)(nil),                     // 146: space.sandbox.manager.v1.TouchAutoLifecycleResponse
-	(*GetNetworkPolicyRequest)(nil),                        // 147: space.sandbox.manager.v1.GetNetworkPolicyRequest
-	(*GetNetworkPolicyResponse)(nil),                       // 148: space.sandbox.manager.v1.GetNetworkPolicyResponse
-	(*SetNetworkPolicyRequest)(nil),                        // 149: space.sandbox.manager.v1.SetNetworkPolicyRequest
-	(*SetNetworkPolicyResponse)(nil),                       // 150: space.sandbox.manager.v1.SetNetworkPolicyResponse
-	(*TemplateNetworkPolicyUpdatedRequest)(nil),            // 151: space.sandbox.manager.v1.TemplateNetworkPolicyUpdatedRequest
-	(*TemplateNetworkPolicyUpdatedResponse)(nil),           // 152: space.sandbox.manager.v1.TemplateNetworkPolicyUpdatedResponse
-	(*CycleNetGatewayRequest)(nil),                         // 153: space.sandbox.manager.v1.CycleNetGatewayRequest
-	(*CycleNetGatewayResponse)(nil),                        // 154: space.sandbox.manager.v1.CycleNetGatewayResponse
-	(*AdoptPoolSandboxRequest)(nil),                        // 155: space.sandbox.manager.v1.AdoptPoolSandboxRequest
-	(*AdoptPoolSandboxResponse)(nil),                       // 156: space.sandbox.manager.v1.AdoptPoolSandboxResponse
-	(*WaitRequest)(nil),                                    // 157: space.sandbox.manager.v1.WaitRequest
-	(*WaitResponse)(nil),                                   // 158: space.sandbox.manager.v1.WaitResponse
-	(*CloneFromDonorRequest)(nil),                          // 159: space.sandbox.manager.v1.CloneFromDonorRequest
-	(*CloneFromDonorResponse)(nil),                         // 160: space.sandbox.manager.v1.CloneFromDonorResponse
-	(*ExportSnapshotRequest)(nil),                          // 161: space.sandbox.manager.v1.ExportSnapshotRequest
-	(*ExportSnapshotChunk)(nil),                            // 162: space.sandbox.manager.v1.ExportSnapshotChunk
-	(*ExportSnapshotHeader)(nil),                           // 163: space.sandbox.manager.v1.ExportSnapshotHeader
-	(*ExportSnapshotFileChunk)(nil),                        // 164: space.sandbox.manager.v1.ExportSnapshotFileChunk
-	(*ImportSnapshotRequest)(nil),                          // 165: space.sandbox.manager.v1.ImportSnapshotRequest
-	(*ImportSnapshotHeader)(nil),                           // 166: space.sandbox.manager.v1.ImportSnapshotHeader
-	(*ImportSnapshotFileChunk)(nil),                        // 167: space.sandbox.manager.v1.ImportSnapshotFileChunk
-	(*ImportSnapshotResponse)(nil),                         // 168: space.sandbox.manager.v1.ImportSnapshotResponse
-	(*ExportSandboxRequest)(nil),                           // 169: space.sandbox.manager.v1.ExportSandboxRequest
-	(*ExportSandboxChunk)(nil),                             // 170: space.sandbox.manager.v1.ExportSandboxChunk
-	(*ExportSandboxHeader)(nil),                            // 171: space.sandbox.manager.v1.ExportSandboxHeader
-	(*ExportSandboxFileChunk)(nil),                         // 172: space.sandbox.manager.v1.ExportSandboxFileChunk
-	(*ImportSandboxRequest)(nil),                           // 173: space.sandbox.manager.v1.ImportSandboxRequest
-	(*ImportSandboxHeader)(nil),                            // 174: space.sandbox.manager.v1.ImportSandboxHeader
-	(*ImportSandboxFileChunk)(nil),                         // 175: space.sandbox.manager.v1.ImportSandboxFileChunk
-	(*ImportSandboxResponse)(nil),                          // 176: space.sandbox.manager.v1.ImportSandboxResponse
-	(*SpacedOpenLoopbackBridgeRequest)(nil),                // 177: space.sandbox.manager.v1.SpacedOpenLoopbackBridgeRequest
-	(*SpacedCloseLoopbackBridgeRequest)(nil),               // 178: space.sandbox.manager.v1.SpacedCloseLoopbackBridgeRequest
-	(*ResolveSandboxMemoryRequest)(nil),                    // 179: space.sandbox.manager.v1.ResolveSandboxMemoryRequest
-	(*ResolveSandboxMemoryResponse)(nil),                   // 180: space.sandbox.manager.v1.ResolveSandboxMemoryResponse
-	(*NetworkPolicyDetail)(nil),                            // 181: space.sandbox.manager.v1.NetworkPolicyDetail
-	(*PrepareTeardownSuspendRequest)(nil),                  // 182: space.sandbox.manager.v1.PrepareTeardownSuspendRequest
-	(*PrepareTeardownSuspendResponse)(nil),                 // 183: space.sandbox.manager.v1.PrepareTeardownSuspendResponse
-	(*RestoreArtifactAsNewContext)(nil),                    // 184: space.sandbox.manager.v1.RestoreArtifactAsNewContext
-	(*AutoLifecycleDeleteReceipt)(nil),                     // 185: space.sandbox.manager.v1.AutoLifecycleDeleteReceipt
-	(*ListAutoLifecycleDeleteReceiptsRequest)(nil),         // 186: space.sandbox.manager.v1.ListAutoLifecycleDeleteReceiptsRequest
-	(*ListAutoLifecycleDeleteReceiptsResponse)(nil),        // 187: space.sandbox.manager.v1.ListAutoLifecycleDeleteReceiptsResponse
-	(*AcknowledgeAutoLifecycleDeleteReceiptsRequest)(nil),  // 188: space.sandbox.manager.v1.AcknowledgeAutoLifecycleDeleteReceiptsRequest
-	(*AcknowledgeAutoLifecycleDeleteReceiptsResponse)(nil), // 189: space.sandbox.manager.v1.AcknowledgeAutoLifecycleDeleteReceiptsResponse
-	(*PendingLocalBackup)(nil),                             // 190: space.sandbox.manager.v1.PendingLocalBackup
-	(*ListPendingLocalBackupsRequest)(nil),                 // 191: space.sandbox.manager.v1.ListPendingLocalBackupsRequest
-	(*ListPendingLocalBackupsResponse)(nil),                // 192: space.sandbox.manager.v1.ListPendingLocalBackupsResponse
-	(*QuarantineRecoveryObservation)(nil),                  // 193: space.sandbox.manager.v1.QuarantineRecoveryObservation
-	(*WaitTemplateAppsRequest)(nil),                        // 194: space.sandbox.manager.v1.WaitTemplateAppsRequest
-	(*WaitTemplateAppsResponse)(nil),                       // 195: space.sandbox.manager.v1.WaitTemplateAppsResponse
-	(*GetExecutionCapabilitiesRequest)(nil),                // 196: space.sandbox.manager.v1.GetExecutionCapabilitiesRequest
-	(*GetExecutionCapabilitiesResponse)(nil),               // 197: space.sandbox.manager.v1.GetExecutionCapabilitiesResponse
-	(*EnvironmentCreateInput)(nil),                         // 198: space.sandbox.manager.v1.EnvironmentCreateInput
-	nil,                                                    // 199: space.sandbox.manager.v1.CreateRequest.EnvEntry
-	nil,                                                    // 200: space.sandbox.manager.v1.GetEnvResponse.EnvEntry
-	nil,                                                    // 201: space.sandbox.manager.v1.GetDiskUsageResponse.UsageBytesEntry
-	nil,                                                    // 202: space.sandbox.manager.v1.UpdateRequest.ProcessEnvEntry
-	nil,                                                    // 203: space.sandbox.manager.v1.AdoptPoolSandboxRequest.EnvEntry
-	nil,                                                    // 204: space.sandbox.manager.v1.ExportSandboxHeader.EnvEntry
-	nil,                                                    // 205: space.sandbox.manager.v1.ImportSandboxHeader.EnvEntry
-	(*durationpb.Duration)(nil),                            // 206: google.protobuf.Duration
-	(*timestamppb.Timestamp)(nil),                          // 207: google.protobuf.Timestamp
-	(*v1.NetworkPolicyV1)(nil),                             // 208: space.net.policy.v1.NetworkPolicyV1
-	(v1.PolicyAuthority)(0),                                // 209: space.net.policy.v1.PolicyAuthority
-	(*v11.SpaceApiRouteIdentity)(nil),                      // 210: space.net.gateway.v1.SpaceApiRouteIdentity
-	(v1.NetworkPolicySource)(0),                            // 211: space.net.policy.v1.NetworkPolicySource
-	(*v12.ExecutionMetadata)(nil),                          // 212: space.execution.v1.ExecutionMetadata
-	(v11.SandboxSubstrateKind)(0),                          // 213: space.net.gateway.v1.SandboxSubstrateKind
-	(*v13.StatRequest)(nil),                                // 214: space.spaced.operations.v1.StatRequest
-	(*v13.ListRequest)(nil),                                // 215: space.spaced.operations.v1.ListRequest
-	(*v13.ReadRequest)(nil),                                // 216: space.spaced.operations.v1.ReadRequest
-	(*v13.WriteRequest)(nil),                               // 217: space.spaced.operations.v1.WriteRequest
-	(*v13.WriteBatchRequest)(nil),                          // 218: space.spaced.operations.v1.WriteBatchRequest
-	(*v13.MkdirRequest)(nil),                               // 219: space.spaced.operations.v1.MkdirRequest
-	(*v13.RemoveRequest)(nil),                              // 220: space.spaced.operations.v1.RemoveRequest
-	(*v13.RenameRequest)(nil),                              // 221: space.spaced.operations.v1.RenameRequest
-	(*v13.NormalizeWatchRootRequest)(nil),                  // 222: space.spaced.operations.v1.NormalizeWatchRootRequest
-	(*v13.WatchRequest)(nil),                               // 223: space.spaced.operations.v1.WatchRequest
-	(*v13.CreateWatcherRequest)(nil),                       // 224: space.spaced.operations.v1.CreateWatcherRequest
-	(*v13.GetWatcherEventsRequest)(nil),                    // 225: space.spaced.operations.v1.GetWatcherEventsRequest
-	(*v13.RemoveWatcherRequest)(nil),                       // 226: space.spaced.operations.v1.RemoveWatcherRequest
-	(*v13.EnableFileChangesRequest)(nil),                   // 227: space.spaced.operations.v1.EnableFileChangesRequest
-	(*v13.DisableFileChangesRequest)(nil),                  // 228: space.spaced.operations.v1.DisableFileChangesRequest
-	(*v13.GetModifiedFilesRequest)(nil),                    // 229: space.spaced.operations.v1.GetModifiedFilesRequest
-	(*v13.StartRequest)(nil),                               // 230: space.spaced.operations.v1.StartRequest
-	(*v13.ConnectProcessRequest)(nil),                      // 231: space.spaced.operations.v1.ConnectProcessRequest
-	(*v13.ListProcessesRequest)(nil),                       // 232: space.spaced.operations.v1.ListProcessesRequest
-	(*v13.ProcessInfo)(nil),                                // 233: space.spaced.operations.v1.ProcessInfo
-	(*v13.SendSignalRequest)(nil),                          // 234: space.spaced.operations.v1.SendSignalRequest
-	(*v13.SendInputRequest)(nil),                           // 235: space.spaced.operations.v1.SendInputRequest
-	(*v13.CloseStdinRequest)(nil),                          // 236: space.spaced.operations.v1.CloseStdinRequest
-	(*v13.ResizePtyRequest)(nil),                           // 237: space.spaced.operations.v1.ResizePtyRequest
-	(*v13.KillRequest)(nil),                                // 238: space.spaced.operations.v1.KillRequest
-	(v1.NetworkPolicyApplyDecision)(0),                     // 239: space.net.policy.v1.NetworkPolicyApplyDecision
-	(*v13.OpenLoopbackBridgeRequest)(nil),                  // 240: space.spaced.operations.v1.OpenLoopbackBridgeRequest
-	(*v13.CloseLoopbackBridgeRequest)(nil),                 // 241: space.spaced.operations.v1.CloseLoopbackBridgeRequest
-	(*v11.ServicePortIngressFrame)(nil),                    // 242: space.net.gateway.v1.ServicePortIngressFrame
-	(*v13.StatResponse)(nil),                               // 243: space.spaced.operations.v1.StatResponse
-	(*v13.FileInfo)(nil),                                   // 244: space.spaced.operations.v1.FileInfo
-	(*v13.FileChunk)(nil),                                  // 245: space.spaced.operations.v1.FileChunk
-	(*v13.WriteResponse)(nil),                              // 246: space.spaced.operations.v1.WriteResponse
-	(*v13.WriteBatchResponse)(nil),                         // 247: space.spaced.operations.v1.WriteBatchResponse
-	(*v13.MkdirResponse)(nil),                              // 248: space.spaced.operations.v1.MkdirResponse
-	(*v13.RemoveResponse)(nil),                             // 249: space.spaced.operations.v1.RemoveResponse
-	(*v13.RenameResponse)(nil),                             // 250: space.spaced.operations.v1.RenameResponse
-	(*v13.NormalizeWatchRootResponse)(nil),                 // 251: space.spaced.operations.v1.NormalizeWatchRootResponse
-	(*v13.FileEvent)(nil),                                  // 252: space.spaced.operations.v1.FileEvent
-	(*v13.CreateWatcherResponse)(nil),                      // 253: space.spaced.operations.v1.CreateWatcherResponse
-	(*v13.GetWatcherEventsResponse)(nil),                   // 254: space.spaced.operations.v1.GetWatcherEventsResponse
-	(*v13.RemoveWatcherResponse)(nil),                      // 255: space.spaced.operations.v1.RemoveWatcherResponse
-	(*v13.EnableFileChangesResponse)(nil),                  // 256: space.spaced.operations.v1.EnableFileChangesResponse
-	(*v13.DisableFileChangesResponse)(nil),                 // 257: space.spaced.operations.v1.DisableFileChangesResponse
-	(*v13.GetModifiedFilesResponse)(nil),                   // 258: space.spaced.operations.v1.GetModifiedFilesResponse
-	(*v13.ProcessEvent)(nil),                               // 259: space.spaced.operations.v1.ProcessEvent
-	(*v13.SendSignalResponse)(nil),                         // 260: space.spaced.operations.v1.SendSignalResponse
-	(*v13.SendInputResponse)(nil),                          // 261: space.spaced.operations.v1.SendInputResponse
-	(*v13.CloseStdinResponse)(nil),                         // 262: space.spaced.operations.v1.CloseStdinResponse
-	(*v13.ResizePtyResponse)(nil),                          // 263: space.spaced.operations.v1.ResizePtyResponse
-	(*v13.KillResponse)(nil),                               // 264: space.spaced.operations.v1.KillResponse
-	(*v13.OpenLoopbackBridgeResponse)(nil),                 // 265: space.spaced.operations.v1.OpenLoopbackBridgeResponse
-	(*v13.CloseLoopbackBridgeResponse)(nil),                // 266: space.spaced.operations.v1.CloseLoopbackBridgeResponse
+	(GuestUpdateOperationPhase)(0),                         // 0: space.sandbox.manager.v1.GuestUpdateOperationPhase
+	(BootMode)(0),                                          // 1: space.sandbox.manager.v1.BootMode
+	(AutoLifecycleIdleAction)(0),                           // 2: space.sandbox.manager.v1.AutoLifecycleIdleAction
+	(AutoLifecycleWakeSource)(0),                           // 3: space.sandbox.manager.v1.AutoLifecycleWakeSource
+	(AutoLifecycleConditionKind)(0),                        // 4: space.sandbox.manager.v1.AutoLifecycleConditionKind
+	(AutoLifecycleActivitySource)(0),                       // 5: space.sandbox.manager.v1.AutoLifecycleActivitySource
+	(AutoLifecycleTouchResult)(0),                          // 6: space.sandbox.manager.v1.AutoLifecycleTouchResult
+	(AutoLifecycleConditionSetId)(0),                       // 7: space.sandbox.manager.v1.AutoLifecycleConditionSetId
+	(AutoLifecycleTransition)(0),                           // 8: space.sandbox.manager.v1.AutoLifecycleTransition
+	(WakeTransition)(0),                                    // 9: space.sandbox.manager.v1.WakeTransition
+	(SandboxLifecycleState)(0),                             // 10: space.sandbox.manager.v1.SandboxLifecycleState
+	(SandboxCleanupCompletion)(0),                          // 11: space.sandbox.manager.v1.SandboxCleanupCompletion
+	(SandboxCleanupState)(0),                               // 12: space.sandbox.manager.v1.SandboxCleanupState
+	(SandboxHealthStatus)(0),                               // 13: space.sandbox.manager.v1.SandboxHealthStatus
+	(SandboxHealthComponent)(0),                            // 14: space.sandbox.manager.v1.SandboxHealthComponent
+	(SandboxHealthProbeOutcome)(0),                         // 15: space.sandbox.manager.v1.SandboxHealthProbeOutcome
+	(MissingDiskUsageReason)(0),                            // 16: space.sandbox.manager.v1.MissingDiskUsageReason
+	(WakeTargetState)(0),                                   // 17: space.sandbox.manager.v1.WakeTargetState
+	(SnapshotType)(0),                                      // 18: space.sandbox.manager.v1.SnapshotType
+	(SnapshotSourceLifecycle)(0),                           // 19: space.sandbox.manager.v1.SnapshotSourceLifecycle
+	(SuspendSnapshotFormat)(0),                             // 20: space.sandbox.manager.v1.SuspendSnapshotFormat
+	(ArtifactKind)(0),                                      // 21: space.sandbox.manager.v1.ArtifactKind
+	(ArtifactOrigin)(0),                                    // 22: space.sandbox.manager.v1.ArtifactOrigin
+	(RuntimeUpgradeOutcome)(0),                             // 23: space.sandbox.manager.v1.RuntimeUpgradeOutcome
+	(RuntimeUpgradeStatus)(0),                              // 24: space.sandbox.manager.v1.RuntimeUpgradeStatus
+	(RuntimeUpgradePhase)(0),                               // 25: space.sandbox.manager.v1.RuntimeUpgradePhase
+	(TeardownSuspendAction)(0),                             // 26: space.sandbox.manager.v1.TeardownSuspendAction
+	(TeardownSuspendOutcome)(0),                            // 27: space.sandbox.manager.v1.TeardownSuspendOutcome
+	(DrainWait)(0),                                         // 28: space.sandbox.manager.v1.DrainWait
+	(DrainOrphanResourceState)(0),                          // 29: space.sandbox.manager.v1.DrainOrphanResourceState
+	(DrainFindingCode)(0),                                  // 30: space.sandbox.manager.v1.DrainFindingCode
+	(DrainPendingReason)(0),                                // 31: space.sandbox.manager.v1.DrainPendingReason
+	(QuarantineRecoveryObservedOwner)(0),                   // 32: space.sandbox.manager.v1.QuarantineRecoveryObservedOwner
+	(*GuestUpdateStatusRequest)(nil),                       // 33: space.sandbox.manager.v1.GuestUpdateStatusRequest
+	(*ApplyGuestUpdateRequest)(nil),                        // 34: space.sandbox.manager.v1.ApplyGuestUpdateRequest
+	(*RestartGuestRequest)(nil),                            // 35: space.sandbox.manager.v1.RestartGuestRequest
+	(*GuestUpdateOperation)(nil),                           // 36: space.sandbox.manager.v1.GuestUpdateOperation
+	(*AutoLifecycleWakePolicy)(nil),                        // 37: space.sandbox.manager.v1.AutoLifecycleWakePolicy
+	(*AutoLifecycleConditionSet)(nil),                      // 38: space.sandbox.manager.v1.AutoLifecycleConditionSet
+	(*AutoLifecycleStage)(nil),                             // 39: space.sandbox.manager.v1.AutoLifecycleStage
+	(*AutoLifecyclePolicy)(nil),                            // 40: space.sandbox.manager.v1.AutoLifecyclePolicy
+	(*AutoLifecycleConditionStatus)(nil),                   // 41: space.sandbox.manager.v1.AutoLifecycleConditionStatus
+	(*AutoLifecycleStatus)(nil),                            // 42: space.sandbox.manager.v1.AutoLifecycleStatus
+	(*CreateRequest)(nil),                                  // 43: space.sandbox.manager.v1.CreateRequest
+	(*CreateResponse)(nil),                                 // 44: space.sandbox.manager.v1.CreateResponse
+	(*StartRequest)(nil),                                   // 45: space.sandbox.manager.v1.StartRequest
+	(*StartResponse)(nil),                                  // 46: space.sandbox.manager.v1.StartResponse
+	(*StopRequest)(nil),                                    // 47: space.sandbox.manager.v1.StopRequest
+	(*StopResponse)(nil),                                   // 48: space.sandbox.manager.v1.StopResponse
+	(*KillRequest)(nil),                                    // 49: space.sandbox.manager.v1.KillRequest
+	(*KillResponse)(nil),                                   // 50: space.sandbox.manager.v1.KillResponse
+	(*DeleteRequest)(nil),                                  // 51: space.sandbox.manager.v1.DeleteRequest
+	(*DeleteResponse)(nil),                                 // 52: space.sandbox.manager.v1.DeleteResponse
+	(*StateRequest)(nil),                                   // 53: space.sandbox.manager.v1.StateRequest
+	(*StateResponse)(nil),                                  // 54: space.sandbox.manager.v1.StateResponse
+	(*GetEnvRequest)(nil),                                  // 55: space.sandbox.manager.v1.GetEnvRequest
+	(*GetEnvResponse)(nil),                                 // 56: space.sandbox.manager.v1.GetEnvResponse
+	(*ListRequest)(nil),                                    // 57: space.sandbox.manager.v1.ListRequest
+	(*ScanCleanupTargetsRequest)(nil),                      // 58: space.sandbox.manager.v1.ScanCleanupTargetsRequest
+	(*CleanupTargetObservation)(nil),                       // 59: space.sandbox.manager.v1.CleanupTargetObservation
+	(*CleanupTargetBatch)(nil),                             // 60: space.sandbox.manager.v1.CleanupTargetBatch
+	(*SandboxInfo)(nil),                                    // 61: space.sandbox.manager.v1.SandboxInfo
+	(*SandboxCleanup)(nil),                                 // 62: space.sandbox.manager.v1.SandboxCleanup
+	(*SandboxHealthObservation)(nil),                       // 63: space.sandbox.manager.v1.SandboxHealthObservation
+	(*SandboxComponentHealth)(nil),                         // 64: space.sandbox.manager.v1.SandboxComponentHealth
+	(*GetSandboxHealthRequest)(nil),                        // 65: space.sandbox.manager.v1.GetSandboxHealthRequest
+	(*GetSandboxHealthResponse)(nil),                       // 66: space.sandbox.manager.v1.GetSandboxHealthResponse
+	(*TransitionReceipt)(nil),                              // 67: space.sandbox.manager.v1.TransitionReceipt
+	(*SandboxListElement)(nil),                             // 68: space.sandbox.manager.v1.SandboxListElement
+	(*ListResponse)(nil),                                   // 69: space.sandbox.manager.v1.ListResponse
+	(*ListBuildReferencingSandboxesRequest)(nil),           // 70: space.sandbox.manager.v1.ListBuildReferencingSandboxesRequest
+	(*ListBuildReferencingSandboxesResponse)(nil),          // 71: space.sandbox.manager.v1.ListBuildReferencingSandboxesResponse
+	(*GetDiskUsageRequest)(nil),                            // 72: space.sandbox.manager.v1.GetDiskUsageRequest
+	(*MissingDiskUsageId)(nil),                             // 73: space.sandbox.manager.v1.MissingDiskUsageId
+	(*GetDiskUsageResponse)(nil),                           // 74: space.sandbox.manager.v1.GetDiskUsageResponse
+	(*PauseRequest)(nil),                                   // 75: space.sandbox.manager.v1.PauseRequest
+	(*PauseResponse)(nil),                                  // 76: space.sandbox.manager.v1.PauseResponse
+	(*ResumeRequest)(nil),                                  // 77: space.sandbox.manager.v1.ResumeRequest
+	(*ResumeResponse)(nil),                                 // 78: space.sandbox.manager.v1.ResumeResponse
+	(*WakeRequest)(nil),                                    // 79: space.sandbox.manager.v1.WakeRequest
+	(*WakeRuntimeUpgrade)(nil),                             // 80: space.sandbox.manager.v1.WakeRuntimeUpgrade
+	(*WakeStartContext)(nil),                               // 81: space.sandbox.manager.v1.WakeStartContext
+	(*WakeResponse)(nil),                                   // 82: space.sandbox.manager.v1.WakeResponse
+	(*CreateSnapshotRequest)(nil),                          // 83: space.sandbox.manager.v1.CreateSnapshotRequest
+	(*CreateSnapshotResponse)(nil),                         // 84: space.sandbox.manager.v1.CreateSnapshotResponse
+	(*SnapshotCreationIdentity)(nil),                       // 85: space.sandbox.manager.v1.SnapshotCreationIdentity
+	(*CurrentSandboxSnapshotSource)(nil),                   // 86: space.sandbox.manager.v1.CurrentSandboxSnapshotSource
+	(*CreateSnapshotSource)(nil),                           // 87: space.sandbox.manager.v1.CreateSnapshotSource
+	(*DurableArtifactSnapshotSource)(nil),                  // 88: space.sandbox.manager.v1.DurableArtifactSnapshotSource
+	(*PublishedDurableArtifact)(nil),                       // 89: space.sandbox.manager.v1.PublishedDurableArtifact
+	(*CreateTemplateBaseSnapshotRequest)(nil),              // 90: space.sandbox.manager.v1.CreateTemplateBaseSnapshotRequest
+	(*CreateTemplateBaseSnapshotResponse)(nil),             // 91: space.sandbox.manager.v1.CreateTemplateBaseSnapshotResponse
+	(*SuspendRequest)(nil),                                 // 92: space.sandbox.manager.v1.SuspendRequest
+	(*PublishedArtifact)(nil),                              // 93: space.sandbox.manager.v1.PublishedArtifact
+	(*SuspendResponse)(nil),                                // 94: space.sandbox.manager.v1.SuspendResponse
+	(*CurrentInstanceSource)(nil),                          // 95: space.sandbox.manager.v1.CurrentInstanceSource
+	(*EnqueueArtifactBackupRequest)(nil),                   // 96: space.sandbox.manager.v1.EnqueueArtifactBackupRequest
+	(*EnqueueArtifactBackupResponse)(nil),                  // 97: space.sandbox.manager.v1.EnqueueArtifactBackupResponse
+	(*EvictClusterDeletedSandboxRequest)(nil),              // 98: space.sandbox.manager.v1.EvictClusterDeletedSandboxRequest
+	(*EvictClusterDeletedSandboxResponse)(nil),             // 99: space.sandbox.manager.v1.EvictClusterDeletedSandboxResponse
+	(*RuntimeUpgradeAuthorization)(nil),                    // 100: space.sandbox.manager.v1.RuntimeUpgradeAuthorization
+	(*UpgradeRuntimeRequest)(nil),                          // 101: space.sandbox.manager.v1.UpgradeRuntimeRequest
+	(*RuntimeUpgradeStageFrom)(nil),                        // 102: space.sandbox.manager.v1.RuntimeUpgradeStageFrom
+	(*UpgradeRuntimeResponse)(nil),                         // 103: space.sandbox.manager.v1.UpgradeRuntimeResponse
+	(*GetRuntimeUpgradeRequest)(nil),                       // 104: space.sandbox.manager.v1.GetRuntimeUpgradeRequest
+	(*AbandonRuntimeUpgradeRequest)(nil),                   // 105: space.sandbox.manager.v1.AbandonRuntimeUpgradeRequest
+	(*AbandonRuntimeUpgradeResponse)(nil),                  // 106: space.sandbox.manager.v1.AbandonRuntimeUpgradeResponse
+	(*GetRuntimeUpgradeResponse)(nil),                      // 107: space.sandbox.manager.v1.GetRuntimeUpgradeResponse
+	(*EnableSnapshotsRequest)(nil),                         // 108: space.sandbox.manager.v1.EnableSnapshotsRequest
+	(*EnableSnapshotsResponse)(nil),                        // 109: space.sandbox.manager.v1.EnableSnapshotsResponse
+	(*DisableSnapshotsRequest)(nil),                        // 110: space.sandbox.manager.v1.DisableSnapshotsRequest
+	(*DisableSnapshotsResponse)(nil),                       // 111: space.sandbox.manager.v1.DisableSnapshotsResponse
+	(*ListSnapshotsRequest)(nil),                           // 112: space.sandbox.manager.v1.ListSnapshotsRequest
+	(*ListSnapshotsResponse)(nil),                          // 113: space.sandbox.manager.v1.ListSnapshotsResponse
+	(*SnapshotDetail)(nil),                                 // 114: space.sandbox.manager.v1.SnapshotDetail
+	(*SnapshotLocation)(nil),                               // 115: space.sandbox.manager.v1.SnapshotLocation
+	(*DeleteSnapshotsRequest)(nil),                         // 116: space.sandbox.manager.v1.DeleteSnapshotsRequest
+	(*DeleteSnapshotsResponse)(nil),                        // 117: space.sandbox.manager.v1.DeleteSnapshotsResponse
+	(*RollbackRequest)(nil),                                // 118: space.sandbox.manager.v1.RollbackRequest
+	(*RollbackResponse)(nil),                               // 119: space.sandbox.manager.v1.RollbackResponse
+	(*StatsRequest)(nil),                                   // 120: space.sandbox.manager.v1.StatsRequest
+	(*StatsResponse)(nil),                                  // 121: space.sandbox.manager.v1.StatsResponse
+	(*UpdateRequest)(nil),                                  // 122: space.sandbox.manager.v1.UpdateRequest
+	(*UpdateResponse)(nil),                                 // 123: space.sandbox.manager.v1.UpdateResponse
+	(*SpacedPingGuestRequest)(nil),                         // 124: space.sandbox.manager.v1.SpacedPingGuestRequest
+	(*SpacedPingGuestResponse)(nil),                        // 125: space.sandbox.manager.v1.SpacedPingGuestResponse
+	(*SpacedGetStatusRequest)(nil),                         // 126: space.sandbox.manager.v1.SpacedGetStatusRequest
+	(*SpacedGetStatusResponse)(nil),                        // 127: space.sandbox.manager.v1.SpacedGetStatusResponse
+	(*SpacedVersionInfo)(nil),                              // 128: space.sandbox.manager.v1.SpacedVersionInfo
+	(*SpacedWaitReadyRequest)(nil),                         // 129: space.sandbox.manager.v1.SpacedWaitReadyRequest
+	(*SpacedWaitReadyResponse)(nil),                        // 130: space.sandbox.manager.v1.SpacedWaitReadyResponse
+	(*SpacedStatRequest)(nil),                              // 131: space.sandbox.manager.v1.SpacedStatRequest
+	(*SpacedListRequest)(nil),                              // 132: space.sandbox.manager.v1.SpacedListRequest
+	(*SpacedReadRequest)(nil),                              // 133: space.sandbox.manager.v1.SpacedReadRequest
+	(*SpacedWriteRequest)(nil),                             // 134: space.sandbox.manager.v1.SpacedWriteRequest
+	(*SpacedWriteBatchRequest)(nil),                        // 135: space.sandbox.manager.v1.SpacedWriteBatchRequest
+	(*SpacedMkdirRequest)(nil),                             // 136: space.sandbox.manager.v1.SpacedMkdirRequest
+	(*SpacedRemoveRequest)(nil),                            // 137: space.sandbox.manager.v1.SpacedRemoveRequest
+	(*SpacedRenameRequest)(nil),                            // 138: space.sandbox.manager.v1.SpacedRenameRequest
+	(*SpacedNormalizeWatchRootRequest)(nil),                // 139: space.sandbox.manager.v1.SpacedNormalizeWatchRootRequest
+	(*SpacedWatchRequest)(nil),                             // 140: space.sandbox.manager.v1.SpacedWatchRequest
+	(*SpacedCreateWatcherRequest)(nil),                     // 141: space.sandbox.manager.v1.SpacedCreateWatcherRequest
+	(*SpacedGetWatcherEventsRequest)(nil),                  // 142: space.sandbox.manager.v1.SpacedGetWatcherEventsRequest
+	(*SpacedRemoveWatcherRequest)(nil),                     // 143: space.sandbox.manager.v1.SpacedRemoveWatcherRequest
+	(*SpacedEnableFileChangesRequest)(nil),                 // 144: space.sandbox.manager.v1.SpacedEnableFileChangesRequest
+	(*SpacedDisableFileChangesRequest)(nil),                // 145: space.sandbox.manager.v1.SpacedDisableFileChangesRequest
+	(*SpacedGetModifiedFilesRequest)(nil),                  // 146: space.sandbox.manager.v1.SpacedGetModifiedFilesRequest
+	(*SpacedStartProcessRequest)(nil),                      // 147: space.sandbox.manager.v1.SpacedStartProcessRequest
+	(*SpacedConnectProcessRequest)(nil),                    // 148: space.sandbox.manager.v1.SpacedConnectProcessRequest
+	(*SpacedListProcessesRequest)(nil),                     // 149: space.sandbox.manager.v1.SpacedListProcessesRequest
+	(*SpacedListProcessesResponse)(nil),                    // 150: space.sandbox.manager.v1.SpacedListProcessesResponse
+	(*SpacedSendSignalRequest)(nil),                        // 151: space.sandbox.manager.v1.SpacedSendSignalRequest
+	(*SpacedSendInputRequest)(nil),                         // 152: space.sandbox.manager.v1.SpacedSendInputRequest
+	(*SpacedCloseStdinRequest)(nil),                        // 153: space.sandbox.manager.v1.SpacedCloseStdinRequest
+	(*SpacedResizePtyRequest)(nil),                         // 154: space.sandbox.manager.v1.SpacedResizePtyRequest
+	(*SpacedKillProcessRequest)(nil),                       // 155: space.sandbox.manager.v1.SpacedKillProcessRequest
+	(*SetAutoLifecyclePolicyRequest)(nil),                  // 156: space.sandbox.manager.v1.SetAutoLifecyclePolicyRequest
+	(*SetAutoLifecyclePolicyResponse)(nil),                 // 157: space.sandbox.manager.v1.SetAutoLifecyclePolicyResponse
+	(*TouchAutoLifecycleRequest)(nil),                      // 158: space.sandbox.manager.v1.TouchAutoLifecycleRequest
+	(*AccessIdleUpdate)(nil),                               // 159: space.sandbox.manager.v1.AccessIdleUpdate
+	(*TouchAutoLifecycleResponse)(nil),                     // 160: space.sandbox.manager.v1.TouchAutoLifecycleResponse
+	(*GetNetworkPolicyRequest)(nil),                        // 161: space.sandbox.manager.v1.GetNetworkPolicyRequest
+	(*GetNetworkPolicyResponse)(nil),                       // 162: space.sandbox.manager.v1.GetNetworkPolicyResponse
+	(*SetNetworkPolicyRequest)(nil),                        // 163: space.sandbox.manager.v1.SetNetworkPolicyRequest
+	(*SetNetworkPolicyResponse)(nil),                       // 164: space.sandbox.manager.v1.SetNetworkPolicyResponse
+	(*TemplateNetworkPolicyUpdatedRequest)(nil),            // 165: space.sandbox.manager.v1.TemplateNetworkPolicyUpdatedRequest
+	(*TemplateNetworkPolicyUpdatedResponse)(nil),           // 166: space.sandbox.manager.v1.TemplateNetworkPolicyUpdatedResponse
+	(*CycleNetGatewayRequest)(nil),                         // 167: space.sandbox.manager.v1.CycleNetGatewayRequest
+	(*CycleNetGatewayResponse)(nil),                        // 168: space.sandbox.manager.v1.CycleNetGatewayResponse
+	(*AdoptPoolSandboxRequest)(nil),                        // 169: space.sandbox.manager.v1.AdoptPoolSandboxRequest
+	(*AdoptPoolSandboxResponse)(nil),                       // 170: space.sandbox.manager.v1.AdoptPoolSandboxResponse
+	(*CloneFromDonorRequest)(nil),                          // 171: space.sandbox.manager.v1.CloneFromDonorRequest
+	(*CloneFromDonorResponse)(nil),                         // 172: space.sandbox.manager.v1.CloneFromDonorResponse
+	(*SpacedOpenLoopbackBridgeRequest)(nil),                // 173: space.sandbox.manager.v1.SpacedOpenLoopbackBridgeRequest
+	(*SpacedCloseLoopbackBridgeRequest)(nil),               // 174: space.sandbox.manager.v1.SpacedCloseLoopbackBridgeRequest
+	(*ResolveSandboxMemoryRequest)(nil),                    // 175: space.sandbox.manager.v1.ResolveSandboxMemoryRequest
+	(*ResolveSandboxMemoryResponse)(nil),                   // 176: space.sandbox.manager.v1.ResolveSandboxMemoryResponse
+	(*NetworkPolicyDetail)(nil),                            // 177: space.sandbox.manager.v1.NetworkPolicyDetail
+	(*PrepareTeardownSuspendRequest)(nil),                  // 178: space.sandbox.manager.v1.PrepareTeardownSuspendRequest
+	(*PrepareTeardownSuspendResponse)(nil),                 // 179: space.sandbox.manager.v1.PrepareTeardownSuspendResponse
+	(*RestoreArtifactAsNewContext)(nil),                    // 180: space.sandbox.manager.v1.RestoreArtifactAsNewContext
+	(*AutoLifecycleDeleteReceipt)(nil),                     // 181: space.sandbox.manager.v1.AutoLifecycleDeleteReceipt
+	(*ListAutoLifecycleDeleteReceiptsRequest)(nil),         // 182: space.sandbox.manager.v1.ListAutoLifecycleDeleteReceiptsRequest
+	(*ListAutoLifecycleDeleteReceiptsResponse)(nil),        // 183: space.sandbox.manager.v1.ListAutoLifecycleDeleteReceiptsResponse
+	(*AcknowledgeAutoLifecycleDeleteReceiptsRequest)(nil),  // 184: space.sandbox.manager.v1.AcknowledgeAutoLifecycleDeleteReceiptsRequest
+	(*AcknowledgeAutoLifecycleDeleteReceiptsResponse)(nil), // 185: space.sandbox.manager.v1.AcknowledgeAutoLifecycleDeleteReceiptsResponse
+	(*PendingLocalBackup)(nil),                             // 186: space.sandbox.manager.v1.PendingLocalBackup
+	(*ListPendingLocalBackupsRequest)(nil),                 // 187: space.sandbox.manager.v1.ListPendingLocalBackupsRequest
+	(*ListPendingLocalBackupsResponse)(nil),                // 188: space.sandbox.manager.v1.ListPendingLocalBackupsResponse
+	(*DrainNodeRequest)(nil),                               // 189: space.sandbox.manager.v1.DrainNodeRequest
+	(*DrainNodeResponse)(nil),                              // 190: space.sandbox.manager.v1.DrainNodeResponse
+	(*DrainReport)(nil),                                    // 191: space.sandbox.manager.v1.DrainReport
+	(*CancelResult)(nil),                                   // 192: space.sandbox.manager.v1.CancelResult
+	(*DrainEvacuated)(nil),                                 // 193: space.sandbox.manager.v1.DrainEvacuated
+	(*DrainPending)(nil),                                   // 194: space.sandbox.manager.v1.DrainPending
+	(*DrainBlocked)(nil),                                   // 195: space.sandbox.manager.v1.DrainBlocked
+	(*PreviewDrainNodeRequest)(nil),                        // 196: space.sandbox.manager.v1.PreviewDrainNodeRequest
+	(*PreviewDrainNodeResponse)(nil),                       // 197: space.sandbox.manager.v1.PreviewDrainNodeResponse
+	(*DrainPreviewEvidence)(nil),                           // 198: space.sandbox.manager.v1.DrainPreviewEvidence
+	(*DrainOrphanInventoryCoverage)(nil),                   // 199: space.sandbox.manager.v1.DrainOrphanInventoryCoverage
+	(*DrainPreviewRow)(nil),                                // 200: space.sandbox.manager.v1.DrainPreviewRow
+	(*DrainFinding)(nil),                                   // 201: space.sandbox.manager.v1.DrainFinding
+	(*QuarantineRecoveryObservation)(nil),                  // 202: space.sandbox.manager.v1.QuarantineRecoveryObservation
+	(*WaitTemplateAppsRequest)(nil),                        // 203: space.sandbox.manager.v1.WaitTemplateAppsRequest
+	(*WaitTemplateAppsResponse)(nil),                       // 204: space.sandbox.manager.v1.WaitTemplateAppsResponse
+	(*GetExecutionCapabilitiesRequest)(nil),                // 205: space.sandbox.manager.v1.GetExecutionCapabilitiesRequest
+	(*GetExecutionCapabilitiesResponse)(nil),               // 206: space.sandbox.manager.v1.GetExecutionCapabilitiesResponse
+	(*EnvironmentCreateInput)(nil),                         // 207: space.sandbox.manager.v1.EnvironmentCreateInput
+	nil,                                                    // 208: space.sandbox.manager.v1.CreateRequest.EnvEntry
+	nil,                                                    // 209: space.sandbox.manager.v1.GetEnvResponse.EnvEntry
+	nil,                                                    // 210: space.sandbox.manager.v1.GetDiskUsageResponse.UsageBytesEntry
+	nil,                                                    // 211: space.sandbox.manager.v1.UpdateRequest.ProcessEnvEntry
+	nil,                                                    // 212: space.sandbox.manager.v1.AdoptPoolSandboxRequest.EnvEntry
+	(*DrainNodeRequest_Drain)(nil),                         // 213: space.sandbox.manager.v1.DrainNodeRequest.Drain
+	(*DrainNodeRequest_Cancel)(nil),                        // 214: space.sandbox.manager.v1.DrainNodeRequest.Cancel
+	(*v1.Promotion)(nil),                                   // 215: space.spaced.update.v1.Promotion
+	(*v1.Status)(nil),                                      // 216: space.spaced.update.v1.Status
+	(*durationpb.Duration)(nil),                            // 217: google.protobuf.Duration
+	(*timestamppb.Timestamp)(nil),                          // 218: google.protobuf.Timestamp
+	(*v11.NetworkPolicyV1)(nil),                            // 219: space.net.policy.v1.NetworkPolicyV1
+	(v11.PolicyAuthority)(0),                               // 220: space.net.policy.v1.PolicyAuthority
+	(*v12.SpaceApiRouteIdentity)(nil),                      // 221: space.net.gateway.v1.SpaceApiRouteIdentity
+	(v11.NetworkPolicySource)(0),                           // 222: space.net.policy.v1.NetworkPolicySource
+	(*v13.ExecutionMetadata)(nil),                          // 223: space.execution.v1.ExecutionMetadata
+	(v12.SandboxSubstrateKind)(0),                          // 224: space.net.gateway.v1.SandboxSubstrateKind
+	(*v14.StatRequest)(nil),                                // 225: space.spaced.operations.v1.StatRequest
+	(*v14.ListRequest)(nil),                                // 226: space.spaced.operations.v1.ListRequest
+	(*v14.ReadRequest)(nil),                                // 227: space.spaced.operations.v1.ReadRequest
+	(*v14.WriteRequest)(nil),                               // 228: space.spaced.operations.v1.WriteRequest
+	(*v14.WriteBatchRequest)(nil),                          // 229: space.spaced.operations.v1.WriteBatchRequest
+	(*v14.MkdirRequest)(nil),                               // 230: space.spaced.operations.v1.MkdirRequest
+	(*v14.RemoveRequest)(nil),                              // 231: space.spaced.operations.v1.RemoveRequest
+	(*v14.RenameRequest)(nil),                              // 232: space.spaced.operations.v1.RenameRequest
+	(*v14.NormalizeWatchRootRequest)(nil),                  // 233: space.spaced.operations.v1.NormalizeWatchRootRequest
+	(*v14.WatchRequest)(nil),                               // 234: space.spaced.operations.v1.WatchRequest
+	(*v14.CreateWatcherRequest)(nil),                       // 235: space.spaced.operations.v1.CreateWatcherRequest
+	(*v14.GetWatcherEventsRequest)(nil),                    // 236: space.spaced.operations.v1.GetWatcherEventsRequest
+	(*v14.RemoveWatcherRequest)(nil),                       // 237: space.spaced.operations.v1.RemoveWatcherRequest
+	(*v14.EnableFileChangesRequest)(nil),                   // 238: space.spaced.operations.v1.EnableFileChangesRequest
+	(*v14.DisableFileChangesRequest)(nil),                  // 239: space.spaced.operations.v1.DisableFileChangesRequest
+	(*v14.GetModifiedFilesRequest)(nil),                    // 240: space.spaced.operations.v1.GetModifiedFilesRequest
+	(*v14.StartRequest)(nil),                               // 241: space.spaced.operations.v1.StartRequest
+	(*v14.ConnectProcessRequest)(nil),                      // 242: space.spaced.operations.v1.ConnectProcessRequest
+	(*v14.ListProcessesRequest)(nil),                       // 243: space.spaced.operations.v1.ListProcessesRequest
+	(*v14.ProcessInfo)(nil),                                // 244: space.spaced.operations.v1.ProcessInfo
+	(*v14.SendSignalRequest)(nil),                          // 245: space.spaced.operations.v1.SendSignalRequest
+	(*v14.SendInputRequest)(nil),                           // 246: space.spaced.operations.v1.SendInputRequest
+	(*v14.CloseStdinRequest)(nil),                          // 247: space.spaced.operations.v1.CloseStdinRequest
+	(*v14.ResizePtyRequest)(nil),                           // 248: space.spaced.operations.v1.ResizePtyRequest
+	(*v14.KillRequest)(nil),                                // 249: space.spaced.operations.v1.KillRequest
+	(v11.NetworkPolicyApplyDecision)(0),                    // 250: space.net.policy.v1.NetworkPolicyApplyDecision
+	(*v14.OpenLoopbackBridgeRequest)(nil),                  // 251: space.spaced.operations.v1.OpenLoopbackBridgeRequest
+	(*v14.CloseLoopbackBridgeRequest)(nil),                 // 252: space.spaced.operations.v1.CloseLoopbackBridgeRequest
+	(*v12.ServicePortIngressFrame)(nil),                    // 253: space.net.gateway.v1.ServicePortIngressFrame
+	(*v14.StatResponse)(nil),                               // 254: space.spaced.operations.v1.StatResponse
+	(*v14.FileInfo)(nil),                                   // 255: space.spaced.operations.v1.FileInfo
+	(*v14.FileChunk)(nil),                                  // 256: space.spaced.operations.v1.FileChunk
+	(*v14.WriteResponse)(nil),                              // 257: space.spaced.operations.v1.WriteResponse
+	(*v14.WriteBatchResponse)(nil),                         // 258: space.spaced.operations.v1.WriteBatchResponse
+	(*v14.MkdirResponse)(nil),                              // 259: space.spaced.operations.v1.MkdirResponse
+	(*v14.RemoveResponse)(nil),                             // 260: space.spaced.operations.v1.RemoveResponse
+	(*v14.RenameResponse)(nil),                             // 261: space.spaced.operations.v1.RenameResponse
+	(*v14.NormalizeWatchRootResponse)(nil),                 // 262: space.spaced.operations.v1.NormalizeWatchRootResponse
+	(*v14.FileEvent)(nil),                                  // 263: space.spaced.operations.v1.FileEvent
+	(*v14.CreateWatcherResponse)(nil),                      // 264: space.spaced.operations.v1.CreateWatcherResponse
+	(*v14.GetWatcherEventsResponse)(nil),                   // 265: space.spaced.operations.v1.GetWatcherEventsResponse
+	(*v14.RemoveWatcherResponse)(nil),                      // 266: space.spaced.operations.v1.RemoveWatcherResponse
+	(*v14.EnableFileChangesResponse)(nil),                  // 267: space.spaced.operations.v1.EnableFileChangesResponse
+	(*v14.DisableFileChangesResponse)(nil),                 // 268: space.spaced.operations.v1.DisableFileChangesResponse
+	(*v14.GetModifiedFilesResponse)(nil),                   // 269: space.spaced.operations.v1.GetModifiedFilesResponse
+	(*v14.ProcessEvent)(nil),                               // 270: space.spaced.operations.v1.ProcessEvent
+	(*v14.SendSignalResponse)(nil),                         // 271: space.spaced.operations.v1.SendSignalResponse
+	(*v14.SendInputResponse)(nil),                          // 272: space.spaced.operations.v1.SendInputResponse
+	(*v14.CloseStdinResponse)(nil),                         // 273: space.spaced.operations.v1.CloseStdinResponse
+	(*v14.ResizePtyResponse)(nil),                          // 274: space.spaced.operations.v1.ResizePtyResponse
+	(*v14.KillResponse)(nil),                               // 275: space.spaced.operations.v1.KillResponse
+	(*v14.OpenLoopbackBridgeResponse)(nil),                 // 276: space.spaced.operations.v1.OpenLoopbackBridgeResponse
+	(*v14.CloseLoopbackBridgeResponse)(nil),                // 277: space.spaced.operations.v1.CloseLoopbackBridgeResponse
 }
 var file_sandbox_manager_v1_manager_proto_depIdxs = []int32{
-	2,   // 0: space.sandbox.manager.v1.AutoLifecycleWakePolicy.on:type_name -> space.sandbox.manager.v1.AutoLifecycleWakeSource
-	6,   // 1: space.sandbox.manager.v1.AutoLifecycleConditionSet.id:type_name -> space.sandbox.manager.v1.AutoLifecycleConditionSetId
-	3,   // 2: space.sandbox.manager.v1.AutoLifecycleConditionSet.kind:type_name -> space.sandbox.manager.v1.AutoLifecycleConditionKind
-	4,   // 3: space.sandbox.manager.v1.AutoLifecycleConditionSet.activity_source:type_name -> space.sandbox.manager.v1.AutoLifecycleActivitySource
-	206, // 4: space.sandbox.manager.v1.AutoLifecycleConditionSet.max_guest_idle_extension:type_name -> google.protobuf.Duration
-	6,   // 5: space.sandbox.manager.v1.AutoLifecycleStage.condition_set:type_name -> space.sandbox.manager.v1.AutoLifecycleConditionSetId
-	206, // 6: space.sandbox.manager.v1.AutoLifecycleStage.at:type_name -> google.protobuf.Duration
-	1,   // 7: space.sandbox.manager.v1.AutoLifecycleStage.action:type_name -> space.sandbox.manager.v1.AutoLifecycleIdleAction
-	24,  // 8: space.sandbox.manager.v1.AutoLifecyclePolicy.wake:type_name -> space.sandbox.manager.v1.AutoLifecycleWakePolicy
-	25,  // 9: space.sandbox.manager.v1.AutoLifecyclePolicy.condition_sets:type_name -> space.sandbox.manager.v1.AutoLifecycleConditionSet
-	26,  // 10: space.sandbox.manager.v1.AutoLifecyclePolicy.stages:type_name -> space.sandbox.manager.v1.AutoLifecycleStage
-	6,   // 11: space.sandbox.manager.v1.AutoLifecycleConditionStatus.condition_set:type_name -> space.sandbox.manager.v1.AutoLifecycleConditionSetId
-	207, // 12: space.sandbox.manager.v1.AutoLifecycleConditionStatus.epoch_at:type_name -> google.protobuf.Timestamp
-	207, // 13: space.sandbox.manager.v1.AutoLifecycleConditionStatus.last_touched_at:type_name -> google.protobuf.Timestamp
-	28,  // 14: space.sandbox.manager.v1.AutoLifecycleStatus.conditions:type_name -> space.sandbox.manager.v1.AutoLifecycleConditionStatus
-	207, // 15: space.sandbox.manager.v1.AutoLifecycleStatus.next_auto_event_at:type_name -> google.protobuf.Timestamp
-	7,   // 16: space.sandbox.manager.v1.AutoLifecycleStatus.last_auto_transition:type_name -> space.sandbox.manager.v1.AutoLifecycleTransition
-	207, // 17: space.sandbox.manager.v1.AutoLifecycleStatus.last_auto_transition_at:type_name -> google.protobuf.Timestamp
-	207, // 18: space.sandbox.manager.v1.AutoLifecycleStatus.last_access_at:type_name -> google.protobuf.Timestamp
-	207, // 19: space.sandbox.manager.v1.AutoLifecycleStatus.last_command_at:type_name -> google.protobuf.Timestamp
-	198, // 20: space.sandbox.manager.v1.CreateRequest.environment:type_name -> space.sandbox.manager.v1.EnvironmentCreateInput
-	0,   // 21: space.sandbox.manager.v1.CreateRequest.boot_mode:type_name -> space.sandbox.manager.v1.BootMode
-	199, // 22: space.sandbox.manager.v1.CreateRequest.env:type_name -> space.sandbox.manager.v1.CreateRequest.EnvEntry
-	27,  // 23: space.sandbox.manager.v1.CreateRequest.auto_lifecycle:type_name -> space.sandbox.manager.v1.AutoLifecyclePolicy
-	208, // 24: space.sandbox.manager.v1.CreateRequest.network_policy:type_name -> space.net.policy.v1.NetworkPolicyV1
-	209, // 25: space.sandbox.manager.v1.CreateRequest.network_policy_authority:type_name -> space.net.policy.v1.PolicyAuthority
-	209, // 26: space.sandbox.manager.v1.CreateRequest.auto_lifecycle_authority:type_name -> space.net.policy.v1.PolicyAuthority
-	208, // 27: space.sandbox.manager.v1.CreateRequest.template_network_policy:type_name -> space.net.policy.v1.NetworkPolicyV1
-	209, // 28: space.sandbox.manager.v1.CreateRequest.template_network_policy_authority:type_name -> space.net.policy.v1.PolicyAuthority
-	210, // 29: space.sandbox.manager.v1.CreateRequest.route_identity:type_name -> space.net.gateway.v1.SpaceApiRouteIdentity
-	0,   // 30: space.sandbox.manager.v1.CreateResponse.boot_mode_used:type_name -> space.sandbox.manager.v1.BootMode
-	210, // 31: space.sandbox.manager.v1.CreateResponse.route_identity:type_name -> space.net.gateway.v1.SpaceApiRouteIdentity
-	14,  // 32: space.sandbox.manager.v1.StartRequest.target_state:type_name -> space.sandbox.manager.v1.WakeTargetState
-	210, // 33: space.sandbox.manager.v1.StartRequest.route_identity:type_name -> space.net.gateway.v1.SpaceApiRouteIdentity
-	184, // 34: space.sandbox.manager.v1.StartRequest.restore_artifact_as_new:type_name -> space.sandbox.manager.v1.RestoreArtifactAsNewContext
-	27,  // 35: space.sandbox.manager.v1.StartRequest.activation_auto_lifecycle:type_name -> space.sandbox.manager.v1.AutoLifecyclePolicy
-	210, // 36: space.sandbox.manager.v1.StartResponse.route_identity:type_name -> space.net.gateway.v1.SpaceApiRouteIdentity
-	48,  // 37: space.sandbox.manager.v1.StateResponse.sandboxes:type_name -> space.sandbox.manager.v1.SandboxInfo
-	200, // 38: space.sandbox.manager.v1.GetEnvResponse.env:type_name -> space.sandbox.manager.v1.GetEnvResponse.EnvEntry
-	46,  // 39: space.sandbox.manager.v1.CleanupTargetBatch.targets:type_name -> space.sandbox.manager.v1.CleanupTargetObservation
-	27,  // 40: space.sandbox.manager.v1.SandboxInfo.auto_lifecycle:type_name -> space.sandbox.manager.v1.AutoLifecyclePolicy
-	29,  // 41: space.sandbox.manager.v1.SandboxInfo.auto_lifecycle_status:type_name -> space.sandbox.manager.v1.AutoLifecycleStatus
-	207, // 42: space.sandbox.manager.v1.SandboxInfo.last_guest_ready_at:type_name -> google.protobuf.Timestamp
-	207, // 43: space.sandbox.manager.v1.SandboxInfo.last_guest_heartbeat_at:type_name -> google.protobuf.Timestamp
-	211, // 44: space.sandbox.manager.v1.SandboxInfo.applied_network_policy_source:type_name -> space.net.policy.v1.NetworkPolicySource
-	209, // 45: space.sandbox.manager.v1.SandboxInfo.network_policy_authority:type_name -> space.net.policy.v1.PolicyAuthority
-	209, // 46: space.sandbox.manager.v1.SandboxInfo.auto_lifecycle_authority:type_name -> space.net.policy.v1.PolicyAuthority
-	18,  // 47: space.sandbox.manager.v1.SandboxInfo.current_local_artifact_kind:type_name -> space.sandbox.manager.v1.ArtifactKind
-	19,  // 48: space.sandbox.manager.v1.SandboxInfo.current_local_artifact_origin:type_name -> space.sandbox.manager.v1.ArtifactOrigin
-	212, // 49: space.sandbox.manager.v1.SandboxInfo.execution:type_name -> space.execution.v1.ExecutionMetadata
-	53,  // 50: space.sandbox.manager.v1.SandboxInfo.transition_receipt:type_name -> space.sandbox.manager.v1.TransitionReceipt
-	10,  // 51: space.sandbox.manager.v1.SandboxInfo.health_status:type_name -> space.sandbox.manager.v1.SandboxHealthStatus
-	207, // 52: space.sandbox.manager.v1.SandboxInfo.health_observed_at:type_name -> google.protobuf.Timestamp
-	213, // 53: space.sandbox.manager.v1.SandboxInfo.route_provenance_substrate_kind:type_name -> space.net.gateway.v1.SandboxSubstrateKind
-	207, // 54: space.sandbox.manager.v1.SandboxInfo.state_changed_at:type_name -> google.protobuf.Timestamp
-	193, // 55: space.sandbox.manager.v1.SandboxInfo.quarantine_recovery:type_name -> space.sandbox.manager.v1.QuarantineRecoveryObservation
-	9,   // 56: space.sandbox.manager.v1.SandboxInfo.lifecycle:type_name -> space.sandbox.manager.v1.SandboxLifecycleState
-	207, // 57: space.sandbox.manager.v1.SandboxInfo.current_local_artifact_created_at:type_name -> google.protobuf.Timestamp
-	207, // 58: space.sandbox.manager.v1.SandboxHealthObservation.observed_at:type_name -> google.protobuf.Timestamp
-	12,  // 59: space.sandbox.manager.v1.SandboxHealthObservation.outcome:type_name -> space.sandbox.manager.v1.SandboxHealthProbeOutcome
-	11,  // 60: space.sandbox.manager.v1.SandboxComponentHealth.component:type_name -> space.sandbox.manager.v1.SandboxHealthComponent
-	49,  // 61: space.sandbox.manager.v1.SandboxComponentHealth.observations:type_name -> space.sandbox.manager.v1.SandboxHealthObservation
-	10,  // 62: space.sandbox.manager.v1.GetSandboxHealthResponse.status:type_name -> space.sandbox.manager.v1.SandboxHealthStatus
-	207, // 63: space.sandbox.manager.v1.GetSandboxHealthResponse.evaluated_at:type_name -> google.protobuf.Timestamp
-	11,  // 64: space.sandbox.manager.v1.GetSandboxHealthResponse.degraded_components:type_name -> space.sandbox.manager.v1.SandboxHealthComponent
-	50,  // 65: space.sandbox.manager.v1.GetSandboxHealthResponse.components:type_name -> space.sandbox.manager.v1.SandboxComponentHealth
-	9,   // 66: space.sandbox.manager.v1.SandboxListElement.lifecycle:type_name -> space.sandbox.manager.v1.SandboxLifecycleState
-	54,  // 67: space.sandbox.manager.v1.ListResponse.sandboxes:type_name -> space.sandbox.manager.v1.SandboxListElement
-	54,  // 68: space.sandbox.manager.v1.ListBuildReferencingSandboxesResponse.sandboxes:type_name -> space.sandbox.manager.v1.SandboxListElement
-	13,  // 69: space.sandbox.manager.v1.MissingDiskUsageId.reason:type_name -> space.sandbox.manager.v1.MissingDiskUsageReason
-	201, // 70: space.sandbox.manager.v1.GetDiskUsageResponse.usage_bytes:type_name -> space.sandbox.manager.v1.GetDiskUsageResponse.UsageBytesEntry
-	59,  // 71: space.sandbox.manager.v1.GetDiskUsageResponse.missing_ids:type_name -> space.sandbox.manager.v1.MissingDiskUsageId
-	64,  // 72: space.sandbox.manager.v1.ListTemplatesResponse.templates:type_name -> space.sandbox.manager.v1.TemplateInfo
-	27,  // 73: space.sandbox.manager.v1.ResumeRequest.activation_auto_lifecycle:type_name -> space.sandbox.manager.v1.AutoLifecyclePolicy
-	210, // 74: space.sandbox.manager.v1.ResumeResponse.route_identity:type_name -> space.net.gateway.v1.SpaceApiRouteIdentity
-	72,  // 75: space.sandbox.manager.v1.WakeRequest.start_context:type_name -> space.sandbox.manager.v1.WakeStartContext
-	14,  // 76: space.sandbox.manager.v1.WakeRequest.target_state:type_name -> space.sandbox.manager.v1.WakeTargetState
-	2,   // 77: space.sandbox.manager.v1.WakeRequest.implicit_wake_source:type_name -> space.sandbox.manager.v1.AutoLifecycleWakeSource
-	71,  // 78: space.sandbox.manager.v1.WakeRequest.runtime_upgrade:type_name -> space.sandbox.manager.v1.WakeRuntimeUpgrade
-	91,  // 79: space.sandbox.manager.v1.WakeRuntimeUpgrade.authorization:type_name -> space.sandbox.manager.v1.RuntimeUpgradeAuthorization
-	210, // 80: space.sandbox.manager.v1.WakeStartContext.route_identity:type_name -> space.net.gateway.v1.SpaceApiRouteIdentity
-	27,  // 81: space.sandbox.manager.v1.WakeStartContext.activation_auto_lifecycle:type_name -> space.sandbox.manager.v1.AutoLifecyclePolicy
-	8,   // 82: space.sandbox.manager.v1.WakeResponse.transition:type_name -> space.sandbox.manager.v1.WakeTransition
-	210, // 83: space.sandbox.manager.v1.WakeResponse.route_identity:type_name -> space.net.gateway.v1.SpaceApiRouteIdentity
-	15,  // 84: space.sandbox.manager.v1.CreateSnapshotRequest.type:type_name -> space.sandbox.manager.v1.SnapshotType
-	76,  // 85: space.sandbox.manager.v1.CreateSnapshotRequest.creation_identity:type_name -> space.sandbox.manager.v1.SnapshotCreationIdentity
-	78,  // 86: space.sandbox.manager.v1.CreateSnapshotRequest.source:type_name -> space.sandbox.manager.v1.CreateSnapshotSource
-	15,  // 87: space.sandbox.manager.v1.CreateSnapshotResponse.type:type_name -> space.sandbox.manager.v1.SnapshotType
-	84,  // 88: space.sandbox.manager.v1.CreateSnapshotResponse.published_artifact:type_name -> space.sandbox.manager.v1.PublishedArtifact
-	80,  // 89: space.sandbox.manager.v1.CreateSnapshotResponse.published_durable_artifact:type_name -> space.sandbox.manager.v1.PublishedDurableArtifact
-	16,  // 90: space.sandbox.manager.v1.CurrentSandboxSnapshotSource.lifecycle:type_name -> space.sandbox.manager.v1.SnapshotSourceLifecycle
-	77,  // 91: space.sandbox.manager.v1.CreateSnapshotSource.current_sandbox:type_name -> space.sandbox.manager.v1.CurrentSandboxSnapshotSource
-	79,  // 92: space.sandbox.manager.v1.CreateSnapshotSource.durable_artifact:type_name -> space.sandbox.manager.v1.DurableArtifactSnapshotSource
-	19,  // 93: space.sandbox.manager.v1.DurableArtifactSnapshotSource.destination_origin:type_name -> space.sandbox.manager.v1.ArtifactOrigin
-	17,  // 94: space.sandbox.manager.v1.SuspendRequest.format:type_name -> space.sandbox.manager.v1.SuspendSnapshotFormat
-	18,  // 95: space.sandbox.manager.v1.PublishedArtifact.artifact_kind:type_name -> space.sandbox.manager.v1.ArtifactKind
-	19,  // 96: space.sandbox.manager.v1.PublishedArtifact.origin:type_name -> space.sandbox.manager.v1.ArtifactOrigin
-	84,  // 97: space.sandbox.manager.v1.SuspendResponse.published_artifact:type_name -> space.sandbox.manager.v1.PublishedArtifact
-	18,  // 98: space.sandbox.manager.v1.EnqueueArtifactBackupRequest.expected_artifact_kind:type_name -> space.sandbox.manager.v1.ArtifactKind
-	86,  // 99: space.sandbox.manager.v1.EnqueueArtifactBackupRequest.current_instance:type_name -> space.sandbox.manager.v1.CurrentInstanceSource
-	18,  // 100: space.sandbox.manager.v1.EnqueueArtifactBackupResponse.artifact_kind:type_name -> space.sandbox.manager.v1.ArtifactKind
-	91,  // 101: space.sandbox.manager.v1.UpgradeRuntimeRequest.authorization:type_name -> space.sandbox.manager.v1.RuntimeUpgradeAuthorization
-	32,  // 102: space.sandbox.manager.v1.UpgradeRuntimeRequest.start:type_name -> space.sandbox.manager.v1.StartRequest
-	14,  // 103: space.sandbox.manager.v1.UpgradeRuntimeRequest.target_state:type_name -> space.sandbox.manager.v1.WakeTargetState
-	20,  // 104: space.sandbox.manager.v1.UpgradeRuntimeResponse.outcome:type_name -> space.sandbox.manager.v1.RuntimeUpgradeOutcome
-	33,  // 105: space.sandbox.manager.v1.UpgradeRuntimeResponse.start:type_name -> space.sandbox.manager.v1.StartResponse
-	100, // 106: space.sandbox.manager.v1.ListSnapshotsResponse.snapshots:type_name -> space.sandbox.manager.v1.SnapshotDetail
-	15,  // 107: space.sandbox.manager.v1.SnapshotDetail.type:type_name -> space.sandbox.manager.v1.SnapshotType
-	101, // 108: space.sandbox.manager.v1.SnapshotDetail.locations:type_name -> space.sandbox.manager.v1.SnapshotLocation
-	210, // 109: space.sandbox.manager.v1.RollbackRequest.route_identity:type_name -> space.net.gateway.v1.SpaceApiRouteIdentity
-	210, // 110: space.sandbox.manager.v1.RollbackResponse.route_identity:type_name -> space.net.gateway.v1.SpaceApiRouteIdentity
-	202, // 111: space.sandbox.manager.v1.UpdateRequest.process_env:type_name -> space.sandbox.manager.v1.UpdateRequest.ProcessEnvEntry
-	206, // 112: space.sandbox.manager.v1.SpacedGetStatusResponse.guest_uptime:type_name -> google.protobuf.Duration
-	114, // 113: space.sandbox.manager.v1.SpacedGetStatusResponse.host_version:type_name -> space.sandbox.manager.v1.SpacedVersionInfo
-	114, // 114: space.sandbox.manager.v1.SpacedGetStatusResponse.guest_version:type_name -> space.sandbox.manager.v1.SpacedVersionInfo
-	206, // 115: space.sandbox.manager.v1.SpacedWaitReadyRequest.timeout:type_name -> google.protobuf.Duration
-	206, // 116: space.sandbox.manager.v1.SpacedWaitReadyResponse.guest_uptime:type_name -> google.protobuf.Duration
-	214, // 117: space.sandbox.manager.v1.SpacedStatRequest.operation:type_name -> space.spaced.operations.v1.StatRequest
-	215, // 118: space.sandbox.manager.v1.SpacedListRequest.operation:type_name -> space.spaced.operations.v1.ListRequest
-	216, // 119: space.sandbox.manager.v1.SpacedReadRequest.operation:type_name -> space.spaced.operations.v1.ReadRequest
-	217, // 120: space.sandbox.manager.v1.SpacedWriteRequest.operation:type_name -> space.spaced.operations.v1.WriteRequest
-	218, // 121: space.sandbox.manager.v1.SpacedWriteBatchRequest.operation:type_name -> space.spaced.operations.v1.WriteBatchRequest
-	219, // 122: space.sandbox.manager.v1.SpacedMkdirRequest.operation:type_name -> space.spaced.operations.v1.MkdirRequest
-	220, // 123: space.sandbox.manager.v1.SpacedRemoveRequest.operation:type_name -> space.spaced.operations.v1.RemoveRequest
-	221, // 124: space.sandbox.manager.v1.SpacedRenameRequest.operation:type_name -> space.spaced.operations.v1.RenameRequest
-	222, // 125: space.sandbox.manager.v1.SpacedNormalizeWatchRootRequest.operation:type_name -> space.spaced.operations.v1.NormalizeWatchRootRequest
-	223, // 126: space.sandbox.manager.v1.SpacedWatchRequest.operation:type_name -> space.spaced.operations.v1.WatchRequest
-	224, // 127: space.sandbox.manager.v1.SpacedCreateWatcherRequest.operation:type_name -> space.spaced.operations.v1.CreateWatcherRequest
-	225, // 128: space.sandbox.manager.v1.SpacedGetWatcherEventsRequest.operation:type_name -> space.spaced.operations.v1.GetWatcherEventsRequest
-	226, // 129: space.sandbox.manager.v1.SpacedRemoveWatcherRequest.operation:type_name -> space.spaced.operations.v1.RemoveWatcherRequest
-	227, // 130: space.sandbox.manager.v1.SpacedEnableFileChangesRequest.operation:type_name -> space.spaced.operations.v1.EnableFileChangesRequest
-	228, // 131: space.sandbox.manager.v1.SpacedDisableFileChangesRequest.operation:type_name -> space.spaced.operations.v1.DisableFileChangesRequest
-	229, // 132: space.sandbox.manager.v1.SpacedGetModifiedFilesRequest.operation:type_name -> space.spaced.operations.v1.GetModifiedFilesRequest
-	230, // 133: space.sandbox.manager.v1.SpacedStartProcessRequest.operation:type_name -> space.spaced.operations.v1.StartRequest
-	231, // 134: space.sandbox.manager.v1.SpacedConnectProcessRequest.operation:type_name -> space.spaced.operations.v1.ConnectProcessRequest
-	232, // 135: space.sandbox.manager.v1.SpacedListProcessesRequest.operation:type_name -> space.spaced.operations.v1.ListProcessesRequest
-	233, // 136: space.sandbox.manager.v1.SpacedListProcessesResponse.processes:type_name -> space.spaced.operations.v1.ProcessInfo
-	234, // 137: space.sandbox.manager.v1.SpacedSendSignalRequest.operation:type_name -> space.spaced.operations.v1.SendSignalRequest
-	235, // 138: space.sandbox.manager.v1.SpacedSendInputRequest.operation:type_name -> space.spaced.operations.v1.SendInputRequest
-	236, // 139: space.sandbox.manager.v1.SpacedCloseStdinRequest.operation:type_name -> space.spaced.operations.v1.CloseStdinRequest
-	237, // 140: space.sandbox.manager.v1.SpacedResizePtyRequest.operation:type_name -> space.spaced.operations.v1.ResizePtyRequest
-	238, // 141: space.sandbox.manager.v1.SpacedKillProcessRequest.operation:type_name -> space.spaced.operations.v1.KillRequest
-	27,  // 142: space.sandbox.manager.v1.SetAutoLifecyclePolicyRequest.policy:type_name -> space.sandbox.manager.v1.AutoLifecyclePolicy
-	209, // 143: space.sandbox.manager.v1.SetAutoLifecyclePolicyRequest.authority:type_name -> space.net.policy.v1.PolicyAuthority
-	27,  // 144: space.sandbox.manager.v1.SetAutoLifecyclePolicyResponse.effective_policy:type_name -> space.sandbox.manager.v1.AutoLifecyclePolicy
-	209, // 145: space.sandbox.manager.v1.SetAutoLifecyclePolicyResponse.authority:type_name -> space.net.policy.v1.PolicyAuthority
-	4,   // 146: space.sandbox.manager.v1.TouchAutoLifecycleRequest.source:type_name -> space.sandbox.manager.v1.AutoLifecycleActivitySource
-	207, // 147: space.sandbox.manager.v1.TouchAutoLifecycleRequest.observed_at:type_name -> google.protobuf.Timestamp
-	145, // 148: space.sandbox.manager.v1.TouchAutoLifecycleRequest.access_idle_update:type_name -> space.sandbox.manager.v1.AccessIdleUpdate
-	207, // 149: space.sandbox.manager.v1.AccessIdleUpdate.expires_at:type_name -> google.protobuf.Timestamp
-	207, // 150: space.sandbox.manager.v1.AccessIdleUpdate.extend_until:type_name -> google.protobuf.Timestamp
-	27,  // 151: space.sandbox.manager.v1.AccessIdleUpdate.reset_policy:type_name -> space.sandbox.manager.v1.AutoLifecyclePolicy
-	5,   // 152: space.sandbox.manager.v1.TouchAutoLifecycleResponse.result:type_name -> space.sandbox.manager.v1.AutoLifecycleTouchResult
-	181, // 153: space.sandbox.manager.v1.GetNetworkPolicyResponse.policies:type_name -> space.sandbox.manager.v1.NetworkPolicyDetail
-	208, // 154: space.sandbox.manager.v1.SetNetworkPolicyRequest.policy:type_name -> space.net.policy.v1.NetworkPolicyV1
-	209, // 155: space.sandbox.manager.v1.SetNetworkPolicyRequest.authority:type_name -> space.net.policy.v1.PolicyAuthority
-	208, // 156: space.sandbox.manager.v1.SetNetworkPolicyResponse.effective_policy:type_name -> space.net.policy.v1.NetworkPolicyV1
-	211, // 157: space.sandbox.manager.v1.SetNetworkPolicyResponse.applied_source:type_name -> space.net.policy.v1.NetworkPolicySource
-	239, // 158: space.sandbox.manager.v1.SetNetworkPolicyResponse.apply_decision:type_name -> space.net.policy.v1.NetworkPolicyApplyDecision
-	209, // 159: space.sandbox.manager.v1.SetNetworkPolicyResponse.authority:type_name -> space.net.policy.v1.PolicyAuthority
-	208, // 160: space.sandbox.manager.v1.TemplateNetworkPolicyUpdatedRequest.policy:type_name -> space.net.policy.v1.NetworkPolicyV1
-	209, // 161: space.sandbox.manager.v1.TemplateNetworkPolicyUpdatedRequest.authority:type_name -> space.net.policy.v1.PolicyAuthority
-	239, // 162: space.sandbox.manager.v1.TemplateNetworkPolicyUpdatedResponse.apply_decision:type_name -> space.net.policy.v1.NetworkPolicyApplyDecision
-	203, // 163: space.sandbox.manager.v1.AdoptPoolSandboxRequest.env:type_name -> space.sandbox.manager.v1.AdoptPoolSandboxRequest.EnvEntry
-	27,  // 164: space.sandbox.manager.v1.AdoptPoolSandboxRequest.auto_lifecycle:type_name -> space.sandbox.manager.v1.AutoLifecyclePolicy
-	208, // 165: space.sandbox.manager.v1.AdoptPoolSandboxRequest.network_policy:type_name -> space.net.policy.v1.NetworkPolicyV1
-	209, // 166: space.sandbox.manager.v1.AdoptPoolSandboxRequest.network_policy_authority:type_name -> space.net.policy.v1.PolicyAuthority
-	208, // 167: space.sandbox.manager.v1.AdoptPoolSandboxRequest.template_network_policy:type_name -> space.net.policy.v1.NetworkPolicyV1
-	209, // 168: space.sandbox.manager.v1.AdoptPoolSandboxRequest.template_network_policy_authority:type_name -> space.net.policy.v1.PolicyAuthority
-	209, // 169: space.sandbox.manager.v1.AdoptPoolSandboxRequest.auto_lifecycle_authority:type_name -> space.net.policy.v1.PolicyAuthority
-	210, // 170: space.sandbox.manager.v1.AdoptPoolSandboxRequest.route_identity:type_name -> space.net.gateway.v1.SpaceApiRouteIdentity
-	210, // 171: space.sandbox.manager.v1.AdoptPoolSandboxResponse.route_identity:type_name -> space.net.gateway.v1.SpaceApiRouteIdentity
-	9,   // 172: space.sandbox.manager.v1.WaitResponse.lifecycle:type_name -> space.sandbox.manager.v1.SandboxLifecycleState
-	163, // 173: space.sandbox.manager.v1.ExportSnapshotChunk.header:type_name -> space.sandbox.manager.v1.ExportSnapshotHeader
-	164, // 174: space.sandbox.manager.v1.ExportSnapshotChunk.chunk:type_name -> space.sandbox.manager.v1.ExportSnapshotFileChunk
-	15,  // 175: space.sandbox.manager.v1.ExportSnapshotHeader.snapshot_type:type_name -> space.sandbox.manager.v1.SnapshotType
-	166, // 176: space.sandbox.manager.v1.ImportSnapshotRequest.header:type_name -> space.sandbox.manager.v1.ImportSnapshotHeader
-	167, // 177: space.sandbox.manager.v1.ImportSnapshotRequest.chunk:type_name -> space.sandbox.manager.v1.ImportSnapshotFileChunk
-	15,  // 178: space.sandbox.manager.v1.ImportSnapshotHeader.snapshot_type:type_name -> space.sandbox.manager.v1.SnapshotType
-	171, // 179: space.sandbox.manager.v1.ExportSandboxChunk.header:type_name -> space.sandbox.manager.v1.ExportSandboxHeader
-	172, // 180: space.sandbox.manager.v1.ExportSandboxChunk.chunk:type_name -> space.sandbox.manager.v1.ExportSandboxFileChunk
-	204, // 181: space.sandbox.manager.v1.ExportSandboxHeader.env:type_name -> space.sandbox.manager.v1.ExportSandboxHeader.EnvEntry
-	27,  // 182: space.sandbox.manager.v1.ExportSandboxHeader.auto_lifecycle:type_name -> space.sandbox.manager.v1.AutoLifecyclePolicy
-	208, // 183: space.sandbox.manager.v1.ExportSandboxHeader.network_policy:type_name -> space.net.policy.v1.NetworkPolicyV1
-	209, // 184: space.sandbox.manager.v1.ExportSandboxHeader.network_policy_authority:type_name -> space.net.policy.v1.PolicyAuthority
-	209, // 185: space.sandbox.manager.v1.ExportSandboxHeader.auto_lifecycle_authority:type_name -> space.net.policy.v1.PolicyAuthority
-	212, // 186: space.sandbox.manager.v1.ExportSandboxHeader.execution:type_name -> space.execution.v1.ExecutionMetadata
-	174, // 187: space.sandbox.manager.v1.ImportSandboxRequest.header:type_name -> space.sandbox.manager.v1.ImportSandboxHeader
-	175, // 188: space.sandbox.manager.v1.ImportSandboxRequest.chunk:type_name -> space.sandbox.manager.v1.ImportSandboxFileChunk
-	205, // 189: space.sandbox.manager.v1.ImportSandboxHeader.env:type_name -> space.sandbox.manager.v1.ImportSandboxHeader.EnvEntry
-	27,  // 190: space.sandbox.manager.v1.ImportSandboxHeader.auto_lifecycle:type_name -> space.sandbox.manager.v1.AutoLifecyclePolicy
-	208, // 191: space.sandbox.manager.v1.ImportSandboxHeader.network_policy:type_name -> space.net.policy.v1.NetworkPolicyV1
-	209, // 192: space.sandbox.manager.v1.ImportSandboxHeader.network_policy_authority:type_name -> space.net.policy.v1.PolicyAuthority
-	209, // 193: space.sandbox.manager.v1.ImportSandboxHeader.auto_lifecycle_authority:type_name -> space.net.policy.v1.PolicyAuthority
-	212, // 194: space.sandbox.manager.v1.ImportSandboxHeader.execution:type_name -> space.execution.v1.ExecutionMetadata
-	27,  // 195: space.sandbox.manager.v1.ImportSandboxResponse.auto_lifecycle:type_name -> space.sandbox.manager.v1.AutoLifecyclePolicy
-	29,  // 196: space.sandbox.manager.v1.ImportSandboxResponse.auto_lifecycle_status:type_name -> space.sandbox.manager.v1.AutoLifecycleStatus
-	240, // 197: space.sandbox.manager.v1.SpacedOpenLoopbackBridgeRequest.operation:type_name -> space.spaced.operations.v1.OpenLoopbackBridgeRequest
-	241, // 198: space.sandbox.manager.v1.SpacedCloseLoopbackBridgeRequest.operation:type_name -> space.spaced.operations.v1.CloseLoopbackBridgeRequest
-	208, // 199: space.sandbox.manager.v1.NetworkPolicyDetail.effective_policy:type_name -> space.net.policy.v1.NetworkPolicyV1
-	211, // 200: space.sandbox.manager.v1.NetworkPolicyDetail.applied_source:type_name -> space.net.policy.v1.NetworkPolicySource
-	209, // 201: space.sandbox.manager.v1.NetworkPolicyDetail.authority:type_name -> space.net.policy.v1.PolicyAuthority
-	21,  // 202: space.sandbox.manager.v1.PrepareTeardownSuspendRequest.action:type_name -> space.sandbox.manager.v1.TeardownSuspendAction
-	22,  // 203: space.sandbox.manager.v1.PrepareTeardownSuspendResponse.outcome:type_name -> space.sandbox.manager.v1.TeardownSuspendOutcome
-	84,  // 204: space.sandbox.manager.v1.PrepareTeardownSuspendResponse.published_artifact:type_name -> space.sandbox.manager.v1.PublishedArtifact
-	18,  // 205: space.sandbox.manager.v1.RestoreArtifactAsNewContext.artifact_kind:type_name -> space.sandbox.manager.v1.ArtifactKind
-	185, // 206: space.sandbox.manager.v1.ListAutoLifecycleDeleteReceiptsResponse.receipts:type_name -> space.sandbox.manager.v1.AutoLifecycleDeleteReceipt
-	18,  // 207: space.sandbox.manager.v1.PendingLocalBackup.artifact_kind:type_name -> space.sandbox.manager.v1.ArtifactKind
-	190, // 208: space.sandbox.manager.v1.ListPendingLocalBackupsResponse.pending:type_name -> space.sandbox.manager.v1.PendingLocalBackup
-	23,  // 209: space.sandbox.manager.v1.QuarantineRecoveryObservation.observed_owner:type_name -> space.sandbox.manager.v1.QuarantineRecoveryObservedOwner
-	207, // 210: space.sandbox.manager.v1.QuarantineRecoveryObservation.next_attempt_at:type_name -> google.protobuf.Timestamp
-	196, // 211: space.sandbox.manager.v1.SandboxManager.GetExecutionCapabilities:input_type -> space.sandbox.manager.v1.GetExecutionCapabilitiesRequest
-	30,  // 212: space.sandbox.manager.v1.SandboxManager.Create:input_type -> space.sandbox.manager.v1.CreateRequest
-	32,  // 213: space.sandbox.manager.v1.SandboxManager.Start:input_type -> space.sandbox.manager.v1.StartRequest
-	34,  // 214: space.sandbox.manager.v1.SandboxManager.Stop:input_type -> space.sandbox.manager.v1.StopRequest
-	36,  // 215: space.sandbox.manager.v1.SandboxManager.Kill:input_type -> space.sandbox.manager.v1.KillRequest
-	38,  // 216: space.sandbox.manager.v1.SandboxManager.Delete:input_type -> space.sandbox.manager.v1.DeleteRequest
-	40,  // 217: space.sandbox.manager.v1.SandboxManager.State:input_type -> space.sandbox.manager.v1.StateRequest
-	51,  // 218: space.sandbox.manager.v1.SandboxManager.GetSandboxHealth:input_type -> space.sandbox.manager.v1.GetSandboxHealthRequest
-	42,  // 219: space.sandbox.manager.v1.SandboxManager.GetEnv:input_type -> space.sandbox.manager.v1.GetEnvRequest
-	44,  // 220: space.sandbox.manager.v1.SandboxManager.List:input_type -> space.sandbox.manager.v1.ListRequest
-	45,  // 221: space.sandbox.manager.v1.SandboxManager.ScanCleanupTargets:input_type -> space.sandbox.manager.v1.ScanCleanupTargetsRequest
-	56,  // 222: space.sandbox.manager.v1.SandboxManager.ListBuildReferencingSandboxes:input_type -> space.sandbox.manager.v1.ListBuildReferencingSandboxesRequest
-	58,  // 223: space.sandbox.manager.v1.SandboxManager.GetDiskUsage:input_type -> space.sandbox.manager.v1.GetDiskUsageRequest
-	61,  // 224: space.sandbox.manager.v1.SandboxManager.Cleanup:input_type -> space.sandbox.manager.v1.CleanupRequest
-	63,  // 225: space.sandbox.manager.v1.SandboxManager.ListTemplates:input_type -> space.sandbox.manager.v1.ListTemplatesRequest
-	66,  // 226: space.sandbox.manager.v1.SandboxManager.Pause:input_type -> space.sandbox.manager.v1.PauseRequest
-	68,  // 227: space.sandbox.manager.v1.SandboxManager.Resume:input_type -> space.sandbox.manager.v1.ResumeRequest
-	70,  // 228: space.sandbox.manager.v1.SandboxManager.Wake:input_type -> space.sandbox.manager.v1.WakeRequest
-	74,  // 229: space.sandbox.manager.v1.SandboxManager.CreateSnapshot:input_type -> space.sandbox.manager.v1.CreateSnapshotRequest
-	194, // 230: space.sandbox.manager.v1.SandboxManager.WaitTemplateApps:input_type -> space.sandbox.manager.v1.WaitTemplateAppsRequest
-	81,  // 231: space.sandbox.manager.v1.SandboxManager.CreateTemplateBaseSnapshot:input_type -> space.sandbox.manager.v1.CreateTemplateBaseSnapshotRequest
-	83,  // 232: space.sandbox.manager.v1.SandboxManager.Suspend:input_type -> space.sandbox.manager.v1.SuspendRequest
-	182, // 233: space.sandbox.manager.v1.SandboxManager.PrepareTeardownSuspend:input_type -> space.sandbox.manager.v1.PrepareTeardownSuspendRequest
-	87,  // 234: space.sandbox.manager.v1.SandboxManager.EnqueueArtifactBackup:input_type -> space.sandbox.manager.v1.EnqueueArtifactBackupRequest
-	89,  // 235: space.sandbox.manager.v1.SandboxManager.EvictClusterDeletedSandbox:input_type -> space.sandbox.manager.v1.EvictClusterDeletedSandboxRequest
-	92,  // 236: space.sandbox.manager.v1.SandboxManager.UpgradeRuntime:input_type -> space.sandbox.manager.v1.UpgradeRuntimeRequest
-	94,  // 237: space.sandbox.manager.v1.SandboxManager.EnableSnapshots:input_type -> space.sandbox.manager.v1.EnableSnapshotsRequest
-	96,  // 238: space.sandbox.manager.v1.SandboxManager.DisableSnapshots:input_type -> space.sandbox.manager.v1.DisableSnapshotsRequest
-	98,  // 239: space.sandbox.manager.v1.SandboxManager.ListSnapshots:input_type -> space.sandbox.manager.v1.ListSnapshotsRequest
-	102, // 240: space.sandbox.manager.v1.SandboxManager.DeleteSnapshots:input_type -> space.sandbox.manager.v1.DeleteSnapshotsRequest
-	104, // 241: space.sandbox.manager.v1.SandboxManager.Rollback:input_type -> space.sandbox.manager.v1.RollbackRequest
-	106, // 242: space.sandbox.manager.v1.SandboxManager.Stats:input_type -> space.sandbox.manager.v1.StatsRequest
-	108, // 243: space.sandbox.manager.v1.SandboxManager.Update:input_type -> space.sandbox.manager.v1.UpdateRequest
-	142, // 244: space.sandbox.manager.v1.SandboxManager.SetAutoLifecyclePolicy:input_type -> space.sandbox.manager.v1.SetAutoLifecyclePolicyRequest
-	144, // 245: space.sandbox.manager.v1.SandboxManager.TouchAutoLifecycle:input_type -> space.sandbox.manager.v1.TouchAutoLifecycleRequest
-	186, // 246: space.sandbox.manager.v1.SandboxManager.ListAutoLifecycleDeleteReceipts:input_type -> space.sandbox.manager.v1.ListAutoLifecycleDeleteReceiptsRequest
-	188, // 247: space.sandbox.manager.v1.SandboxManager.AcknowledgeAutoLifecycleDeleteReceipts:input_type -> space.sandbox.manager.v1.AcknowledgeAutoLifecycleDeleteReceiptsRequest
-	191, // 248: space.sandbox.manager.v1.SandboxManager.ListPendingLocalBackups:input_type -> space.sandbox.manager.v1.ListPendingLocalBackupsRequest
-	147, // 249: space.sandbox.manager.v1.SandboxManager.GetNetworkPolicy:input_type -> space.sandbox.manager.v1.GetNetworkPolicyRequest
-	149, // 250: space.sandbox.manager.v1.SandboxManager.SetNetworkPolicy:input_type -> space.sandbox.manager.v1.SetNetworkPolicyRequest
-	151, // 251: space.sandbox.manager.v1.SandboxManager.TemplateNetworkPolicyUpdated:input_type -> space.sandbox.manager.v1.TemplateNetworkPolicyUpdatedRequest
-	153, // 252: space.sandbox.manager.v1.SandboxManager.CycleNetGateway:input_type -> space.sandbox.manager.v1.CycleNetGatewayRequest
-	110, // 253: space.sandbox.manager.v1.SandboxManager.SpacedPingGuest:input_type -> space.sandbox.manager.v1.SpacedPingGuestRequest
-	112, // 254: space.sandbox.manager.v1.SandboxManager.SpacedGetStatus:input_type -> space.sandbox.manager.v1.SpacedGetStatusRequest
-	115, // 255: space.sandbox.manager.v1.SandboxManager.SpacedWaitReady:input_type -> space.sandbox.manager.v1.SpacedWaitReadyRequest
-	117, // 256: space.sandbox.manager.v1.SandboxManager.SpacedStat:input_type -> space.sandbox.manager.v1.SpacedStatRequest
-	118, // 257: space.sandbox.manager.v1.SandboxManager.SpacedList:input_type -> space.sandbox.manager.v1.SpacedListRequest
-	119, // 258: space.sandbox.manager.v1.SandboxManager.SpacedRead:input_type -> space.sandbox.manager.v1.SpacedReadRequest
-	120, // 259: space.sandbox.manager.v1.SandboxManager.SpacedWrite:input_type -> space.sandbox.manager.v1.SpacedWriteRequest
-	121, // 260: space.sandbox.manager.v1.SandboxManager.SpacedWriteBatch:input_type -> space.sandbox.manager.v1.SpacedWriteBatchRequest
-	122, // 261: space.sandbox.manager.v1.SandboxManager.SpacedMkdir:input_type -> space.sandbox.manager.v1.SpacedMkdirRequest
-	123, // 262: space.sandbox.manager.v1.SandboxManager.SpacedRemove:input_type -> space.sandbox.manager.v1.SpacedRemoveRequest
-	124, // 263: space.sandbox.manager.v1.SandboxManager.SpacedRename:input_type -> space.sandbox.manager.v1.SpacedRenameRequest
-	125, // 264: space.sandbox.manager.v1.SandboxManager.SpacedNormalizeWatchRoot:input_type -> space.sandbox.manager.v1.SpacedNormalizeWatchRootRequest
-	126, // 265: space.sandbox.manager.v1.SandboxManager.SpacedWatch:input_type -> space.sandbox.manager.v1.SpacedWatchRequest
-	127, // 266: space.sandbox.manager.v1.SandboxManager.SpacedCreateWatcher:input_type -> space.sandbox.manager.v1.SpacedCreateWatcherRequest
-	128, // 267: space.sandbox.manager.v1.SandboxManager.SpacedGetWatcherEvents:input_type -> space.sandbox.manager.v1.SpacedGetWatcherEventsRequest
-	129, // 268: space.sandbox.manager.v1.SandboxManager.SpacedRemoveWatcher:input_type -> space.sandbox.manager.v1.SpacedRemoveWatcherRequest
-	130, // 269: space.sandbox.manager.v1.SandboxManager.SpacedEnableFileChanges:input_type -> space.sandbox.manager.v1.SpacedEnableFileChangesRequest
-	131, // 270: space.sandbox.manager.v1.SandboxManager.SpacedDisableFileChanges:input_type -> space.sandbox.manager.v1.SpacedDisableFileChangesRequest
-	132, // 271: space.sandbox.manager.v1.SandboxManager.SpacedGetModifiedFiles:input_type -> space.sandbox.manager.v1.SpacedGetModifiedFilesRequest
-	133, // 272: space.sandbox.manager.v1.SandboxManager.SpacedStartProcess:input_type -> space.sandbox.manager.v1.SpacedStartProcessRequest
-	134, // 273: space.sandbox.manager.v1.SandboxManager.SpacedConnectProcess:input_type -> space.sandbox.manager.v1.SpacedConnectProcessRequest
-	135, // 274: space.sandbox.manager.v1.SandboxManager.SpacedListProcesses:input_type -> space.sandbox.manager.v1.SpacedListProcessesRequest
-	137, // 275: space.sandbox.manager.v1.SandboxManager.SpacedSendSignal:input_type -> space.sandbox.manager.v1.SpacedSendSignalRequest
-	138, // 276: space.sandbox.manager.v1.SandboxManager.SpacedSendInput:input_type -> space.sandbox.manager.v1.SpacedSendInputRequest
-	139, // 277: space.sandbox.manager.v1.SandboxManager.SpacedCloseStdin:input_type -> space.sandbox.manager.v1.SpacedCloseStdinRequest
-	140, // 278: space.sandbox.manager.v1.SandboxManager.SpacedResizePty:input_type -> space.sandbox.manager.v1.SpacedResizePtyRequest
-	141, // 279: space.sandbox.manager.v1.SandboxManager.SpacedKillProcess:input_type -> space.sandbox.manager.v1.SpacedKillProcessRequest
-	177, // 280: space.sandbox.manager.v1.SandboxManager.SpacedOpenLoopbackBridge:input_type -> space.sandbox.manager.v1.SpacedOpenLoopbackBridgeRequest
-	178, // 281: space.sandbox.manager.v1.SandboxManager.SpacedCloseLoopbackBridge:input_type -> space.sandbox.manager.v1.SpacedCloseLoopbackBridgeRequest
-	242, // 282: space.sandbox.manager.v1.SandboxManager.ServicePortIngress:input_type -> space.net.gateway.v1.ServicePortIngressFrame
-	155, // 283: space.sandbox.manager.v1.SandboxManager.AdoptPoolSandbox:input_type -> space.sandbox.manager.v1.AdoptPoolSandboxRequest
-	157, // 284: space.sandbox.manager.v1.SandboxManager.Wait:input_type -> space.sandbox.manager.v1.WaitRequest
-	159, // 285: space.sandbox.manager.v1.SandboxManager.CloneFromDonor:input_type -> space.sandbox.manager.v1.CloneFromDonorRequest
-	161, // 286: space.sandbox.manager.v1.SandboxManager.ExportSnapshot:input_type -> space.sandbox.manager.v1.ExportSnapshotRequest
-	165, // 287: space.sandbox.manager.v1.SandboxManager.ImportSnapshot:input_type -> space.sandbox.manager.v1.ImportSnapshotRequest
-	169, // 288: space.sandbox.manager.v1.SandboxManager.ExportSandbox:input_type -> space.sandbox.manager.v1.ExportSandboxRequest
-	173, // 289: space.sandbox.manager.v1.SandboxManager.ImportSandbox:input_type -> space.sandbox.manager.v1.ImportSandboxRequest
-	179, // 290: space.sandbox.manager.v1.SandboxManager.ResolveSandboxMemory:input_type -> space.sandbox.manager.v1.ResolveSandboxMemoryRequest
-	197, // 291: space.sandbox.manager.v1.SandboxManager.GetExecutionCapabilities:output_type -> space.sandbox.manager.v1.GetExecutionCapabilitiesResponse
-	31,  // 292: space.sandbox.manager.v1.SandboxManager.Create:output_type -> space.sandbox.manager.v1.CreateResponse
-	33,  // 293: space.sandbox.manager.v1.SandboxManager.Start:output_type -> space.sandbox.manager.v1.StartResponse
-	35,  // 294: space.sandbox.manager.v1.SandboxManager.Stop:output_type -> space.sandbox.manager.v1.StopResponse
-	37,  // 295: space.sandbox.manager.v1.SandboxManager.Kill:output_type -> space.sandbox.manager.v1.KillResponse
-	39,  // 296: space.sandbox.manager.v1.SandboxManager.Delete:output_type -> space.sandbox.manager.v1.DeleteResponse
-	41,  // 297: space.sandbox.manager.v1.SandboxManager.State:output_type -> space.sandbox.manager.v1.StateResponse
-	52,  // 298: space.sandbox.manager.v1.SandboxManager.GetSandboxHealth:output_type -> space.sandbox.manager.v1.GetSandboxHealthResponse
-	43,  // 299: space.sandbox.manager.v1.SandboxManager.GetEnv:output_type -> space.sandbox.manager.v1.GetEnvResponse
-	55,  // 300: space.sandbox.manager.v1.SandboxManager.List:output_type -> space.sandbox.manager.v1.ListResponse
-	47,  // 301: space.sandbox.manager.v1.SandboxManager.ScanCleanupTargets:output_type -> space.sandbox.manager.v1.CleanupTargetBatch
-	57,  // 302: space.sandbox.manager.v1.SandboxManager.ListBuildReferencingSandboxes:output_type -> space.sandbox.manager.v1.ListBuildReferencingSandboxesResponse
-	60,  // 303: space.sandbox.manager.v1.SandboxManager.GetDiskUsage:output_type -> space.sandbox.manager.v1.GetDiskUsageResponse
-	62,  // 304: space.sandbox.manager.v1.SandboxManager.Cleanup:output_type -> space.sandbox.manager.v1.CleanupResponse
-	65,  // 305: space.sandbox.manager.v1.SandboxManager.ListTemplates:output_type -> space.sandbox.manager.v1.ListTemplatesResponse
-	67,  // 306: space.sandbox.manager.v1.SandboxManager.Pause:output_type -> space.sandbox.manager.v1.PauseResponse
-	69,  // 307: space.sandbox.manager.v1.SandboxManager.Resume:output_type -> space.sandbox.manager.v1.ResumeResponse
-	73,  // 308: space.sandbox.manager.v1.SandboxManager.Wake:output_type -> space.sandbox.manager.v1.WakeResponse
-	75,  // 309: space.sandbox.manager.v1.SandboxManager.CreateSnapshot:output_type -> space.sandbox.manager.v1.CreateSnapshotResponse
-	195, // 310: space.sandbox.manager.v1.SandboxManager.WaitTemplateApps:output_type -> space.sandbox.manager.v1.WaitTemplateAppsResponse
-	82,  // 311: space.sandbox.manager.v1.SandboxManager.CreateTemplateBaseSnapshot:output_type -> space.sandbox.manager.v1.CreateTemplateBaseSnapshotResponse
-	85,  // 312: space.sandbox.manager.v1.SandboxManager.Suspend:output_type -> space.sandbox.manager.v1.SuspendResponse
-	183, // 313: space.sandbox.manager.v1.SandboxManager.PrepareTeardownSuspend:output_type -> space.sandbox.manager.v1.PrepareTeardownSuspendResponse
-	88,  // 314: space.sandbox.manager.v1.SandboxManager.EnqueueArtifactBackup:output_type -> space.sandbox.manager.v1.EnqueueArtifactBackupResponse
-	90,  // 315: space.sandbox.manager.v1.SandboxManager.EvictClusterDeletedSandbox:output_type -> space.sandbox.manager.v1.EvictClusterDeletedSandboxResponse
-	93,  // 316: space.sandbox.manager.v1.SandboxManager.UpgradeRuntime:output_type -> space.sandbox.manager.v1.UpgradeRuntimeResponse
-	95,  // 317: space.sandbox.manager.v1.SandboxManager.EnableSnapshots:output_type -> space.sandbox.manager.v1.EnableSnapshotsResponse
-	97,  // 318: space.sandbox.manager.v1.SandboxManager.DisableSnapshots:output_type -> space.sandbox.manager.v1.DisableSnapshotsResponse
-	99,  // 319: space.sandbox.manager.v1.SandboxManager.ListSnapshots:output_type -> space.sandbox.manager.v1.ListSnapshotsResponse
-	103, // 320: space.sandbox.manager.v1.SandboxManager.DeleteSnapshots:output_type -> space.sandbox.manager.v1.DeleteSnapshotsResponse
-	105, // 321: space.sandbox.manager.v1.SandboxManager.Rollback:output_type -> space.sandbox.manager.v1.RollbackResponse
-	107, // 322: space.sandbox.manager.v1.SandboxManager.Stats:output_type -> space.sandbox.manager.v1.StatsResponse
-	109, // 323: space.sandbox.manager.v1.SandboxManager.Update:output_type -> space.sandbox.manager.v1.UpdateResponse
-	143, // 324: space.sandbox.manager.v1.SandboxManager.SetAutoLifecyclePolicy:output_type -> space.sandbox.manager.v1.SetAutoLifecyclePolicyResponse
-	146, // 325: space.sandbox.manager.v1.SandboxManager.TouchAutoLifecycle:output_type -> space.sandbox.manager.v1.TouchAutoLifecycleResponse
-	187, // 326: space.sandbox.manager.v1.SandboxManager.ListAutoLifecycleDeleteReceipts:output_type -> space.sandbox.manager.v1.ListAutoLifecycleDeleteReceiptsResponse
-	189, // 327: space.sandbox.manager.v1.SandboxManager.AcknowledgeAutoLifecycleDeleteReceipts:output_type -> space.sandbox.manager.v1.AcknowledgeAutoLifecycleDeleteReceiptsResponse
-	192, // 328: space.sandbox.manager.v1.SandboxManager.ListPendingLocalBackups:output_type -> space.sandbox.manager.v1.ListPendingLocalBackupsResponse
-	148, // 329: space.sandbox.manager.v1.SandboxManager.GetNetworkPolicy:output_type -> space.sandbox.manager.v1.GetNetworkPolicyResponse
-	150, // 330: space.sandbox.manager.v1.SandboxManager.SetNetworkPolicy:output_type -> space.sandbox.manager.v1.SetNetworkPolicyResponse
-	152, // 331: space.sandbox.manager.v1.SandboxManager.TemplateNetworkPolicyUpdated:output_type -> space.sandbox.manager.v1.TemplateNetworkPolicyUpdatedResponse
-	154, // 332: space.sandbox.manager.v1.SandboxManager.CycleNetGateway:output_type -> space.sandbox.manager.v1.CycleNetGatewayResponse
-	111, // 333: space.sandbox.manager.v1.SandboxManager.SpacedPingGuest:output_type -> space.sandbox.manager.v1.SpacedPingGuestResponse
-	113, // 334: space.sandbox.manager.v1.SandboxManager.SpacedGetStatus:output_type -> space.sandbox.manager.v1.SpacedGetStatusResponse
-	116, // 335: space.sandbox.manager.v1.SandboxManager.SpacedWaitReady:output_type -> space.sandbox.manager.v1.SpacedWaitReadyResponse
-	243, // 336: space.sandbox.manager.v1.SandboxManager.SpacedStat:output_type -> space.spaced.operations.v1.StatResponse
-	244, // 337: space.sandbox.manager.v1.SandboxManager.SpacedList:output_type -> space.spaced.operations.v1.FileInfo
-	245, // 338: space.sandbox.manager.v1.SandboxManager.SpacedRead:output_type -> space.spaced.operations.v1.FileChunk
-	246, // 339: space.sandbox.manager.v1.SandboxManager.SpacedWrite:output_type -> space.spaced.operations.v1.WriteResponse
-	247, // 340: space.sandbox.manager.v1.SandboxManager.SpacedWriteBatch:output_type -> space.spaced.operations.v1.WriteBatchResponse
-	248, // 341: space.sandbox.manager.v1.SandboxManager.SpacedMkdir:output_type -> space.spaced.operations.v1.MkdirResponse
-	249, // 342: space.sandbox.manager.v1.SandboxManager.SpacedRemove:output_type -> space.spaced.operations.v1.RemoveResponse
-	250, // 343: space.sandbox.manager.v1.SandboxManager.SpacedRename:output_type -> space.spaced.operations.v1.RenameResponse
-	251, // 344: space.sandbox.manager.v1.SandboxManager.SpacedNormalizeWatchRoot:output_type -> space.spaced.operations.v1.NormalizeWatchRootResponse
-	252, // 345: space.sandbox.manager.v1.SandboxManager.SpacedWatch:output_type -> space.spaced.operations.v1.FileEvent
-	253, // 346: space.sandbox.manager.v1.SandboxManager.SpacedCreateWatcher:output_type -> space.spaced.operations.v1.CreateWatcherResponse
-	254, // 347: space.sandbox.manager.v1.SandboxManager.SpacedGetWatcherEvents:output_type -> space.spaced.operations.v1.GetWatcherEventsResponse
-	255, // 348: space.sandbox.manager.v1.SandboxManager.SpacedRemoveWatcher:output_type -> space.spaced.operations.v1.RemoveWatcherResponse
-	256, // 349: space.sandbox.manager.v1.SandboxManager.SpacedEnableFileChanges:output_type -> space.spaced.operations.v1.EnableFileChangesResponse
-	257, // 350: space.sandbox.manager.v1.SandboxManager.SpacedDisableFileChanges:output_type -> space.spaced.operations.v1.DisableFileChangesResponse
-	258, // 351: space.sandbox.manager.v1.SandboxManager.SpacedGetModifiedFiles:output_type -> space.spaced.operations.v1.GetModifiedFilesResponse
-	259, // 352: space.sandbox.manager.v1.SandboxManager.SpacedStartProcess:output_type -> space.spaced.operations.v1.ProcessEvent
-	259, // 353: space.sandbox.manager.v1.SandboxManager.SpacedConnectProcess:output_type -> space.spaced.operations.v1.ProcessEvent
-	136, // 354: space.sandbox.manager.v1.SandboxManager.SpacedListProcesses:output_type -> space.sandbox.manager.v1.SpacedListProcessesResponse
-	260, // 355: space.sandbox.manager.v1.SandboxManager.SpacedSendSignal:output_type -> space.spaced.operations.v1.SendSignalResponse
-	261, // 356: space.sandbox.manager.v1.SandboxManager.SpacedSendInput:output_type -> space.spaced.operations.v1.SendInputResponse
-	262, // 357: space.sandbox.manager.v1.SandboxManager.SpacedCloseStdin:output_type -> space.spaced.operations.v1.CloseStdinResponse
-	263, // 358: space.sandbox.manager.v1.SandboxManager.SpacedResizePty:output_type -> space.spaced.operations.v1.ResizePtyResponse
-	264, // 359: space.sandbox.manager.v1.SandboxManager.SpacedKillProcess:output_type -> space.spaced.operations.v1.KillResponse
-	265, // 360: space.sandbox.manager.v1.SandboxManager.SpacedOpenLoopbackBridge:output_type -> space.spaced.operations.v1.OpenLoopbackBridgeResponse
-	266, // 361: space.sandbox.manager.v1.SandboxManager.SpacedCloseLoopbackBridge:output_type -> space.spaced.operations.v1.CloseLoopbackBridgeResponse
-	242, // 362: space.sandbox.manager.v1.SandboxManager.ServicePortIngress:output_type -> space.net.gateway.v1.ServicePortIngressFrame
-	156, // 363: space.sandbox.manager.v1.SandboxManager.AdoptPoolSandbox:output_type -> space.sandbox.manager.v1.AdoptPoolSandboxResponse
-	158, // 364: space.sandbox.manager.v1.SandboxManager.Wait:output_type -> space.sandbox.manager.v1.WaitResponse
-	160, // 365: space.sandbox.manager.v1.SandboxManager.CloneFromDonor:output_type -> space.sandbox.manager.v1.CloneFromDonorResponse
-	162, // 366: space.sandbox.manager.v1.SandboxManager.ExportSnapshot:output_type -> space.sandbox.manager.v1.ExportSnapshotChunk
-	168, // 367: space.sandbox.manager.v1.SandboxManager.ImportSnapshot:output_type -> space.sandbox.manager.v1.ImportSnapshotResponse
-	170, // 368: space.sandbox.manager.v1.SandboxManager.ExportSandbox:output_type -> space.sandbox.manager.v1.ExportSandboxChunk
-	176, // 369: space.sandbox.manager.v1.SandboxManager.ImportSandbox:output_type -> space.sandbox.manager.v1.ImportSandboxResponse
-	180, // 370: space.sandbox.manager.v1.SandboxManager.ResolveSandboxMemory:output_type -> space.sandbox.manager.v1.ResolveSandboxMemoryResponse
-	291, // [291:371] is the sub-list for method output_type
-	211, // [211:291] is the sub-list for method input_type
-	211, // [211:211] is the sub-list for extension type_name
-	211, // [211:211] is the sub-list for extension extendee
-	0,   // [0:211] is the sub-list for field type_name
+	215, // 0: space.sandbox.manager.v1.ApplyGuestUpdateRequest.promotion:type_name -> space.spaced.update.v1.Promotion
+	0,   // 1: space.sandbox.manager.v1.GuestUpdateOperation.phase:type_name -> space.sandbox.manager.v1.GuestUpdateOperationPhase
+	216, // 2: space.sandbox.manager.v1.GuestUpdateOperation.guest:type_name -> space.spaced.update.v1.Status
+	3,   // 3: space.sandbox.manager.v1.AutoLifecycleWakePolicy.on:type_name -> space.sandbox.manager.v1.AutoLifecycleWakeSource
+	7,   // 4: space.sandbox.manager.v1.AutoLifecycleConditionSet.id:type_name -> space.sandbox.manager.v1.AutoLifecycleConditionSetId
+	4,   // 5: space.sandbox.manager.v1.AutoLifecycleConditionSet.kind:type_name -> space.sandbox.manager.v1.AutoLifecycleConditionKind
+	5,   // 6: space.sandbox.manager.v1.AutoLifecycleConditionSet.activity_source:type_name -> space.sandbox.manager.v1.AutoLifecycleActivitySource
+	217, // 7: space.sandbox.manager.v1.AutoLifecycleConditionSet.max_guest_idle_extension:type_name -> google.protobuf.Duration
+	7,   // 8: space.sandbox.manager.v1.AutoLifecycleStage.condition_set:type_name -> space.sandbox.manager.v1.AutoLifecycleConditionSetId
+	217, // 9: space.sandbox.manager.v1.AutoLifecycleStage.at:type_name -> google.protobuf.Duration
+	2,   // 10: space.sandbox.manager.v1.AutoLifecycleStage.action:type_name -> space.sandbox.manager.v1.AutoLifecycleIdleAction
+	37,  // 11: space.sandbox.manager.v1.AutoLifecyclePolicy.wake:type_name -> space.sandbox.manager.v1.AutoLifecycleWakePolicy
+	38,  // 12: space.sandbox.manager.v1.AutoLifecyclePolicy.condition_sets:type_name -> space.sandbox.manager.v1.AutoLifecycleConditionSet
+	39,  // 13: space.sandbox.manager.v1.AutoLifecyclePolicy.stages:type_name -> space.sandbox.manager.v1.AutoLifecycleStage
+	7,   // 14: space.sandbox.manager.v1.AutoLifecycleConditionStatus.condition_set:type_name -> space.sandbox.manager.v1.AutoLifecycleConditionSetId
+	218, // 15: space.sandbox.manager.v1.AutoLifecycleConditionStatus.epoch_at:type_name -> google.protobuf.Timestamp
+	218, // 16: space.sandbox.manager.v1.AutoLifecycleConditionStatus.last_touched_at:type_name -> google.protobuf.Timestamp
+	41,  // 17: space.sandbox.manager.v1.AutoLifecycleStatus.conditions:type_name -> space.sandbox.manager.v1.AutoLifecycleConditionStatus
+	218, // 18: space.sandbox.manager.v1.AutoLifecycleStatus.next_auto_event_at:type_name -> google.protobuf.Timestamp
+	8,   // 19: space.sandbox.manager.v1.AutoLifecycleStatus.last_auto_transition:type_name -> space.sandbox.manager.v1.AutoLifecycleTransition
+	218, // 20: space.sandbox.manager.v1.AutoLifecycleStatus.last_auto_transition_at:type_name -> google.protobuf.Timestamp
+	218, // 21: space.sandbox.manager.v1.AutoLifecycleStatus.last_access_at:type_name -> google.protobuf.Timestamp
+	218, // 22: space.sandbox.manager.v1.AutoLifecycleStatus.last_command_at:type_name -> google.protobuf.Timestamp
+	207, // 23: space.sandbox.manager.v1.CreateRequest.environment:type_name -> space.sandbox.manager.v1.EnvironmentCreateInput
+	1,   // 24: space.sandbox.manager.v1.CreateRequest.boot_mode:type_name -> space.sandbox.manager.v1.BootMode
+	208, // 25: space.sandbox.manager.v1.CreateRequest.env:type_name -> space.sandbox.manager.v1.CreateRequest.EnvEntry
+	40,  // 26: space.sandbox.manager.v1.CreateRequest.auto_lifecycle:type_name -> space.sandbox.manager.v1.AutoLifecyclePolicy
+	219, // 27: space.sandbox.manager.v1.CreateRequest.network_policy:type_name -> space.net.policy.v1.NetworkPolicyV1
+	220, // 28: space.sandbox.manager.v1.CreateRequest.network_policy_authority:type_name -> space.net.policy.v1.PolicyAuthority
+	220, // 29: space.sandbox.manager.v1.CreateRequest.auto_lifecycle_authority:type_name -> space.net.policy.v1.PolicyAuthority
+	219, // 30: space.sandbox.manager.v1.CreateRequest.template_network_policy:type_name -> space.net.policy.v1.NetworkPolicyV1
+	220, // 31: space.sandbox.manager.v1.CreateRequest.template_network_policy_authority:type_name -> space.net.policy.v1.PolicyAuthority
+	221, // 32: space.sandbox.manager.v1.CreateRequest.route_identity:type_name -> space.net.gateway.v1.SpaceApiRouteIdentity
+	1,   // 33: space.sandbox.manager.v1.CreateResponse.boot_mode_used:type_name -> space.sandbox.manager.v1.BootMode
+	221, // 34: space.sandbox.manager.v1.CreateResponse.route_identity:type_name -> space.net.gateway.v1.SpaceApiRouteIdentity
+	17,  // 35: space.sandbox.manager.v1.StartRequest.target_state:type_name -> space.sandbox.manager.v1.WakeTargetState
+	221, // 36: space.sandbox.manager.v1.StartRequest.route_identity:type_name -> space.net.gateway.v1.SpaceApiRouteIdentity
+	180, // 37: space.sandbox.manager.v1.StartRequest.restore_artifact_as_new:type_name -> space.sandbox.manager.v1.RestoreArtifactAsNewContext
+	40,  // 38: space.sandbox.manager.v1.StartRequest.activation_auto_lifecycle:type_name -> space.sandbox.manager.v1.AutoLifecyclePolicy
+	221, // 39: space.sandbox.manager.v1.StartResponse.route_identity:type_name -> space.net.gateway.v1.SpaceApiRouteIdentity
+	61,  // 40: space.sandbox.manager.v1.StateResponse.sandboxes:type_name -> space.sandbox.manager.v1.SandboxInfo
+	209, // 41: space.sandbox.manager.v1.GetEnvResponse.env:type_name -> space.sandbox.manager.v1.GetEnvResponse.EnvEntry
+	59,  // 42: space.sandbox.manager.v1.CleanupTargetBatch.targets:type_name -> space.sandbox.manager.v1.CleanupTargetObservation
+	40,  // 43: space.sandbox.manager.v1.SandboxInfo.auto_lifecycle:type_name -> space.sandbox.manager.v1.AutoLifecyclePolicy
+	42,  // 44: space.sandbox.manager.v1.SandboxInfo.auto_lifecycle_status:type_name -> space.sandbox.manager.v1.AutoLifecycleStatus
+	218, // 45: space.sandbox.manager.v1.SandboxInfo.last_guest_ready_at:type_name -> google.protobuf.Timestamp
+	218, // 46: space.sandbox.manager.v1.SandboxInfo.last_guest_heartbeat_at:type_name -> google.protobuf.Timestamp
+	222, // 47: space.sandbox.manager.v1.SandboxInfo.applied_network_policy_source:type_name -> space.net.policy.v1.NetworkPolicySource
+	220, // 48: space.sandbox.manager.v1.SandboxInfo.network_policy_authority:type_name -> space.net.policy.v1.PolicyAuthority
+	220, // 49: space.sandbox.manager.v1.SandboxInfo.auto_lifecycle_authority:type_name -> space.net.policy.v1.PolicyAuthority
+	21,  // 50: space.sandbox.manager.v1.SandboxInfo.current_local_artifact_kind:type_name -> space.sandbox.manager.v1.ArtifactKind
+	22,  // 51: space.sandbox.manager.v1.SandboxInfo.current_local_artifact_origin:type_name -> space.sandbox.manager.v1.ArtifactOrigin
+	223, // 52: space.sandbox.manager.v1.SandboxInfo.execution:type_name -> space.execution.v1.ExecutionMetadata
+	67,  // 53: space.sandbox.manager.v1.SandboxInfo.transition_receipt:type_name -> space.sandbox.manager.v1.TransitionReceipt
+	13,  // 54: space.sandbox.manager.v1.SandboxInfo.health_status:type_name -> space.sandbox.manager.v1.SandboxHealthStatus
+	218, // 55: space.sandbox.manager.v1.SandboxInfo.health_observed_at:type_name -> google.protobuf.Timestamp
+	224, // 56: space.sandbox.manager.v1.SandboxInfo.route_provenance_substrate_kind:type_name -> space.net.gateway.v1.SandboxSubstrateKind
+	218, // 57: space.sandbox.manager.v1.SandboxInfo.state_changed_at:type_name -> google.protobuf.Timestamp
+	202, // 58: space.sandbox.manager.v1.SandboxInfo.quarantine_recovery:type_name -> space.sandbox.manager.v1.QuarantineRecoveryObservation
+	10,  // 59: space.sandbox.manager.v1.SandboxInfo.lifecycle:type_name -> space.sandbox.manager.v1.SandboxLifecycleState
+	218, // 60: space.sandbox.manager.v1.SandboxInfo.current_local_artifact_created_at:type_name -> google.protobuf.Timestamp
+	62,  // 61: space.sandbox.manager.v1.SandboxInfo.cleanup:type_name -> space.sandbox.manager.v1.SandboxCleanup
+	11,  // 62: space.sandbox.manager.v1.SandboxCleanup.completion:type_name -> space.sandbox.manager.v1.SandboxCleanupCompletion
+	12,  // 63: space.sandbox.manager.v1.SandboxCleanup.state:type_name -> space.sandbox.manager.v1.SandboxCleanupState
+	218, // 64: space.sandbox.manager.v1.SandboxHealthObservation.observed_at:type_name -> google.protobuf.Timestamp
+	15,  // 65: space.sandbox.manager.v1.SandboxHealthObservation.outcome:type_name -> space.sandbox.manager.v1.SandboxHealthProbeOutcome
+	14,  // 66: space.sandbox.manager.v1.SandboxComponentHealth.component:type_name -> space.sandbox.manager.v1.SandboxHealthComponent
+	63,  // 67: space.sandbox.manager.v1.SandboxComponentHealth.observations:type_name -> space.sandbox.manager.v1.SandboxHealthObservation
+	13,  // 68: space.sandbox.manager.v1.GetSandboxHealthResponse.status:type_name -> space.sandbox.manager.v1.SandboxHealthStatus
+	218, // 69: space.sandbox.manager.v1.GetSandboxHealthResponse.evaluated_at:type_name -> google.protobuf.Timestamp
+	14,  // 70: space.sandbox.manager.v1.GetSandboxHealthResponse.degraded_components:type_name -> space.sandbox.manager.v1.SandboxHealthComponent
+	64,  // 71: space.sandbox.manager.v1.GetSandboxHealthResponse.components:type_name -> space.sandbox.manager.v1.SandboxComponentHealth
+	10,  // 72: space.sandbox.manager.v1.SandboxListElement.lifecycle:type_name -> space.sandbox.manager.v1.SandboxLifecycleState
+	62,  // 73: space.sandbox.manager.v1.SandboxListElement.cleanup:type_name -> space.sandbox.manager.v1.SandboxCleanup
+	68,  // 74: space.sandbox.manager.v1.ListResponse.sandboxes:type_name -> space.sandbox.manager.v1.SandboxListElement
+	68,  // 75: space.sandbox.manager.v1.ListBuildReferencingSandboxesResponse.sandboxes:type_name -> space.sandbox.manager.v1.SandboxListElement
+	16,  // 76: space.sandbox.manager.v1.MissingDiskUsageId.reason:type_name -> space.sandbox.manager.v1.MissingDiskUsageReason
+	210, // 77: space.sandbox.manager.v1.GetDiskUsageResponse.usage_bytes:type_name -> space.sandbox.manager.v1.GetDiskUsageResponse.UsageBytesEntry
+	73,  // 78: space.sandbox.manager.v1.GetDiskUsageResponse.missing_ids:type_name -> space.sandbox.manager.v1.MissingDiskUsageId
+	40,  // 79: space.sandbox.manager.v1.ResumeRequest.activation_auto_lifecycle:type_name -> space.sandbox.manager.v1.AutoLifecyclePolicy
+	221, // 80: space.sandbox.manager.v1.ResumeResponse.route_identity:type_name -> space.net.gateway.v1.SpaceApiRouteIdentity
+	81,  // 81: space.sandbox.manager.v1.WakeRequest.start_context:type_name -> space.sandbox.manager.v1.WakeStartContext
+	17,  // 82: space.sandbox.manager.v1.WakeRequest.target_state:type_name -> space.sandbox.manager.v1.WakeTargetState
+	3,   // 83: space.sandbox.manager.v1.WakeRequest.implicit_wake_source:type_name -> space.sandbox.manager.v1.AutoLifecycleWakeSource
+	80,  // 84: space.sandbox.manager.v1.WakeRequest.runtime_upgrade:type_name -> space.sandbox.manager.v1.WakeRuntimeUpgrade
+	100, // 85: space.sandbox.manager.v1.WakeRuntimeUpgrade.authorization:type_name -> space.sandbox.manager.v1.RuntimeUpgradeAuthorization
+	221, // 86: space.sandbox.manager.v1.WakeStartContext.route_identity:type_name -> space.net.gateway.v1.SpaceApiRouteIdentity
+	40,  // 87: space.sandbox.manager.v1.WakeStartContext.activation_auto_lifecycle:type_name -> space.sandbox.manager.v1.AutoLifecyclePolicy
+	9,   // 88: space.sandbox.manager.v1.WakeResponse.transition:type_name -> space.sandbox.manager.v1.WakeTransition
+	221, // 89: space.sandbox.manager.v1.WakeResponse.route_identity:type_name -> space.net.gateway.v1.SpaceApiRouteIdentity
+	18,  // 90: space.sandbox.manager.v1.CreateSnapshotRequest.type:type_name -> space.sandbox.manager.v1.SnapshotType
+	85,  // 91: space.sandbox.manager.v1.CreateSnapshotRequest.creation_identity:type_name -> space.sandbox.manager.v1.SnapshotCreationIdentity
+	87,  // 92: space.sandbox.manager.v1.CreateSnapshotRequest.source:type_name -> space.sandbox.manager.v1.CreateSnapshotSource
+	18,  // 93: space.sandbox.manager.v1.CreateSnapshotResponse.type:type_name -> space.sandbox.manager.v1.SnapshotType
+	93,  // 94: space.sandbox.manager.v1.CreateSnapshotResponse.published_artifact:type_name -> space.sandbox.manager.v1.PublishedArtifact
+	89,  // 95: space.sandbox.manager.v1.CreateSnapshotResponse.published_durable_artifact:type_name -> space.sandbox.manager.v1.PublishedDurableArtifact
+	19,  // 96: space.sandbox.manager.v1.CurrentSandboxSnapshotSource.lifecycle:type_name -> space.sandbox.manager.v1.SnapshotSourceLifecycle
+	86,  // 97: space.sandbox.manager.v1.CreateSnapshotSource.current_sandbox:type_name -> space.sandbox.manager.v1.CurrentSandboxSnapshotSource
+	88,  // 98: space.sandbox.manager.v1.CreateSnapshotSource.durable_artifact:type_name -> space.sandbox.manager.v1.DurableArtifactSnapshotSource
+	22,  // 99: space.sandbox.manager.v1.DurableArtifactSnapshotSource.destination_origin:type_name -> space.sandbox.manager.v1.ArtifactOrigin
+	20,  // 100: space.sandbox.manager.v1.SuspendRequest.format:type_name -> space.sandbox.manager.v1.SuspendSnapshotFormat
+	21,  // 101: space.sandbox.manager.v1.PublishedArtifact.artifact_kind:type_name -> space.sandbox.manager.v1.ArtifactKind
+	22,  // 102: space.sandbox.manager.v1.PublishedArtifact.origin:type_name -> space.sandbox.manager.v1.ArtifactOrigin
+	93,  // 103: space.sandbox.manager.v1.SuspendResponse.published_artifact:type_name -> space.sandbox.manager.v1.PublishedArtifact
+	21,  // 104: space.sandbox.manager.v1.EnqueueArtifactBackupRequest.expected_artifact_kind:type_name -> space.sandbox.manager.v1.ArtifactKind
+	95,  // 105: space.sandbox.manager.v1.EnqueueArtifactBackupRequest.current_instance:type_name -> space.sandbox.manager.v1.CurrentInstanceSource
+	21,  // 106: space.sandbox.manager.v1.EnqueueArtifactBackupResponse.artifact_kind:type_name -> space.sandbox.manager.v1.ArtifactKind
+	100, // 107: space.sandbox.manager.v1.UpgradeRuntimeRequest.authorization:type_name -> space.sandbox.manager.v1.RuntimeUpgradeAuthorization
+	45,  // 108: space.sandbox.manager.v1.UpgradeRuntimeRequest.start:type_name -> space.sandbox.manager.v1.StartRequest
+	17,  // 109: space.sandbox.manager.v1.UpgradeRuntimeRequest.target_state:type_name -> space.sandbox.manager.v1.WakeTargetState
+	102, // 110: space.sandbox.manager.v1.UpgradeRuntimeRequest.stage_from:type_name -> space.sandbox.manager.v1.RuntimeUpgradeStageFrom
+	23,  // 111: space.sandbox.manager.v1.UpgradeRuntimeResponse.outcome:type_name -> space.sandbox.manager.v1.RuntimeUpgradeOutcome
+	46,  // 112: space.sandbox.manager.v1.UpgradeRuntimeResponse.start:type_name -> space.sandbox.manager.v1.StartResponse
+	24,  // 113: space.sandbox.manager.v1.GetRuntimeUpgradeResponse.status:type_name -> space.sandbox.manager.v1.RuntimeUpgradeStatus
+	25,  // 114: space.sandbox.manager.v1.GetRuntimeUpgradeResponse.phase:type_name -> space.sandbox.manager.v1.RuntimeUpgradePhase
+	114, // 115: space.sandbox.manager.v1.ListSnapshotsResponse.snapshots:type_name -> space.sandbox.manager.v1.SnapshotDetail
+	18,  // 116: space.sandbox.manager.v1.SnapshotDetail.type:type_name -> space.sandbox.manager.v1.SnapshotType
+	115, // 117: space.sandbox.manager.v1.SnapshotDetail.locations:type_name -> space.sandbox.manager.v1.SnapshotLocation
+	221, // 118: space.sandbox.manager.v1.RollbackRequest.route_identity:type_name -> space.net.gateway.v1.SpaceApiRouteIdentity
+	221, // 119: space.sandbox.manager.v1.RollbackResponse.route_identity:type_name -> space.net.gateway.v1.SpaceApiRouteIdentity
+	211, // 120: space.sandbox.manager.v1.UpdateRequest.process_env:type_name -> space.sandbox.manager.v1.UpdateRequest.ProcessEnvEntry
+	217, // 121: space.sandbox.manager.v1.SpacedGetStatusResponse.guest_uptime:type_name -> google.protobuf.Duration
+	128, // 122: space.sandbox.manager.v1.SpacedGetStatusResponse.host_version:type_name -> space.sandbox.manager.v1.SpacedVersionInfo
+	128, // 123: space.sandbox.manager.v1.SpacedGetStatusResponse.guest_version:type_name -> space.sandbox.manager.v1.SpacedVersionInfo
+	217, // 124: space.sandbox.manager.v1.SpacedWaitReadyRequest.timeout:type_name -> google.protobuf.Duration
+	217, // 125: space.sandbox.manager.v1.SpacedWaitReadyResponse.guest_uptime:type_name -> google.protobuf.Duration
+	225, // 126: space.sandbox.manager.v1.SpacedStatRequest.operation:type_name -> space.spaced.operations.v1.StatRequest
+	226, // 127: space.sandbox.manager.v1.SpacedListRequest.operation:type_name -> space.spaced.operations.v1.ListRequest
+	227, // 128: space.sandbox.manager.v1.SpacedReadRequest.operation:type_name -> space.spaced.operations.v1.ReadRequest
+	228, // 129: space.sandbox.manager.v1.SpacedWriteRequest.operation:type_name -> space.spaced.operations.v1.WriteRequest
+	229, // 130: space.sandbox.manager.v1.SpacedWriteBatchRequest.operation:type_name -> space.spaced.operations.v1.WriteBatchRequest
+	230, // 131: space.sandbox.manager.v1.SpacedMkdirRequest.operation:type_name -> space.spaced.operations.v1.MkdirRequest
+	231, // 132: space.sandbox.manager.v1.SpacedRemoveRequest.operation:type_name -> space.spaced.operations.v1.RemoveRequest
+	232, // 133: space.sandbox.manager.v1.SpacedRenameRequest.operation:type_name -> space.spaced.operations.v1.RenameRequest
+	233, // 134: space.sandbox.manager.v1.SpacedNormalizeWatchRootRequest.operation:type_name -> space.spaced.operations.v1.NormalizeWatchRootRequest
+	234, // 135: space.sandbox.manager.v1.SpacedWatchRequest.operation:type_name -> space.spaced.operations.v1.WatchRequest
+	235, // 136: space.sandbox.manager.v1.SpacedCreateWatcherRequest.operation:type_name -> space.spaced.operations.v1.CreateWatcherRequest
+	236, // 137: space.sandbox.manager.v1.SpacedGetWatcherEventsRequest.operation:type_name -> space.spaced.operations.v1.GetWatcherEventsRequest
+	237, // 138: space.sandbox.manager.v1.SpacedRemoveWatcherRequest.operation:type_name -> space.spaced.operations.v1.RemoveWatcherRequest
+	238, // 139: space.sandbox.manager.v1.SpacedEnableFileChangesRequest.operation:type_name -> space.spaced.operations.v1.EnableFileChangesRequest
+	239, // 140: space.sandbox.manager.v1.SpacedDisableFileChangesRequest.operation:type_name -> space.spaced.operations.v1.DisableFileChangesRequest
+	240, // 141: space.sandbox.manager.v1.SpacedGetModifiedFilesRequest.operation:type_name -> space.spaced.operations.v1.GetModifiedFilesRequest
+	241, // 142: space.sandbox.manager.v1.SpacedStartProcessRequest.operation:type_name -> space.spaced.operations.v1.StartRequest
+	242, // 143: space.sandbox.manager.v1.SpacedConnectProcessRequest.operation:type_name -> space.spaced.operations.v1.ConnectProcessRequest
+	243, // 144: space.sandbox.manager.v1.SpacedListProcessesRequest.operation:type_name -> space.spaced.operations.v1.ListProcessesRequest
+	244, // 145: space.sandbox.manager.v1.SpacedListProcessesResponse.processes:type_name -> space.spaced.operations.v1.ProcessInfo
+	245, // 146: space.sandbox.manager.v1.SpacedSendSignalRequest.operation:type_name -> space.spaced.operations.v1.SendSignalRequest
+	246, // 147: space.sandbox.manager.v1.SpacedSendInputRequest.operation:type_name -> space.spaced.operations.v1.SendInputRequest
+	247, // 148: space.sandbox.manager.v1.SpacedCloseStdinRequest.operation:type_name -> space.spaced.operations.v1.CloseStdinRequest
+	248, // 149: space.sandbox.manager.v1.SpacedResizePtyRequest.operation:type_name -> space.spaced.operations.v1.ResizePtyRequest
+	249, // 150: space.sandbox.manager.v1.SpacedKillProcessRequest.operation:type_name -> space.spaced.operations.v1.KillRequest
+	40,  // 151: space.sandbox.manager.v1.SetAutoLifecyclePolicyRequest.policy:type_name -> space.sandbox.manager.v1.AutoLifecyclePolicy
+	220, // 152: space.sandbox.manager.v1.SetAutoLifecyclePolicyRequest.authority:type_name -> space.net.policy.v1.PolicyAuthority
+	40,  // 153: space.sandbox.manager.v1.SetAutoLifecyclePolicyResponse.effective_policy:type_name -> space.sandbox.manager.v1.AutoLifecyclePolicy
+	220, // 154: space.sandbox.manager.v1.SetAutoLifecyclePolicyResponse.authority:type_name -> space.net.policy.v1.PolicyAuthority
+	5,   // 155: space.sandbox.manager.v1.TouchAutoLifecycleRequest.source:type_name -> space.sandbox.manager.v1.AutoLifecycleActivitySource
+	218, // 156: space.sandbox.manager.v1.TouchAutoLifecycleRequest.observed_at:type_name -> google.protobuf.Timestamp
+	159, // 157: space.sandbox.manager.v1.TouchAutoLifecycleRequest.access_idle_update:type_name -> space.sandbox.manager.v1.AccessIdleUpdate
+	218, // 158: space.sandbox.manager.v1.AccessIdleUpdate.expires_at:type_name -> google.protobuf.Timestamp
+	218, // 159: space.sandbox.manager.v1.AccessIdleUpdate.extend_until:type_name -> google.protobuf.Timestamp
+	40,  // 160: space.sandbox.manager.v1.AccessIdleUpdate.reset_policy:type_name -> space.sandbox.manager.v1.AutoLifecyclePolicy
+	6,   // 161: space.sandbox.manager.v1.TouchAutoLifecycleResponse.result:type_name -> space.sandbox.manager.v1.AutoLifecycleTouchResult
+	177, // 162: space.sandbox.manager.v1.GetNetworkPolicyResponse.policies:type_name -> space.sandbox.manager.v1.NetworkPolicyDetail
+	219, // 163: space.sandbox.manager.v1.SetNetworkPolicyRequest.policy:type_name -> space.net.policy.v1.NetworkPolicyV1
+	220, // 164: space.sandbox.manager.v1.SetNetworkPolicyRequest.authority:type_name -> space.net.policy.v1.PolicyAuthority
+	219, // 165: space.sandbox.manager.v1.SetNetworkPolicyResponse.effective_policy:type_name -> space.net.policy.v1.NetworkPolicyV1
+	222, // 166: space.sandbox.manager.v1.SetNetworkPolicyResponse.applied_source:type_name -> space.net.policy.v1.NetworkPolicySource
+	250, // 167: space.sandbox.manager.v1.SetNetworkPolicyResponse.apply_decision:type_name -> space.net.policy.v1.NetworkPolicyApplyDecision
+	220, // 168: space.sandbox.manager.v1.SetNetworkPolicyResponse.authority:type_name -> space.net.policy.v1.PolicyAuthority
+	219, // 169: space.sandbox.manager.v1.TemplateNetworkPolicyUpdatedRequest.policy:type_name -> space.net.policy.v1.NetworkPolicyV1
+	220, // 170: space.sandbox.manager.v1.TemplateNetworkPolicyUpdatedRequest.authority:type_name -> space.net.policy.v1.PolicyAuthority
+	250, // 171: space.sandbox.manager.v1.TemplateNetworkPolicyUpdatedResponse.apply_decision:type_name -> space.net.policy.v1.NetworkPolicyApplyDecision
+	212, // 172: space.sandbox.manager.v1.AdoptPoolSandboxRequest.env:type_name -> space.sandbox.manager.v1.AdoptPoolSandboxRequest.EnvEntry
+	40,  // 173: space.sandbox.manager.v1.AdoptPoolSandboxRequest.auto_lifecycle:type_name -> space.sandbox.manager.v1.AutoLifecyclePolicy
+	219, // 174: space.sandbox.manager.v1.AdoptPoolSandboxRequest.network_policy:type_name -> space.net.policy.v1.NetworkPolicyV1
+	220, // 175: space.sandbox.manager.v1.AdoptPoolSandboxRequest.network_policy_authority:type_name -> space.net.policy.v1.PolicyAuthority
+	219, // 176: space.sandbox.manager.v1.AdoptPoolSandboxRequest.template_network_policy:type_name -> space.net.policy.v1.NetworkPolicyV1
+	220, // 177: space.sandbox.manager.v1.AdoptPoolSandboxRequest.template_network_policy_authority:type_name -> space.net.policy.v1.PolicyAuthority
+	220, // 178: space.sandbox.manager.v1.AdoptPoolSandboxRequest.auto_lifecycle_authority:type_name -> space.net.policy.v1.PolicyAuthority
+	221, // 179: space.sandbox.manager.v1.AdoptPoolSandboxRequest.route_identity:type_name -> space.net.gateway.v1.SpaceApiRouteIdentity
+	221, // 180: space.sandbox.manager.v1.AdoptPoolSandboxResponse.route_identity:type_name -> space.net.gateway.v1.SpaceApiRouteIdentity
+	251, // 181: space.sandbox.manager.v1.SpacedOpenLoopbackBridgeRequest.operation:type_name -> space.spaced.operations.v1.OpenLoopbackBridgeRequest
+	252, // 182: space.sandbox.manager.v1.SpacedCloseLoopbackBridgeRequest.operation:type_name -> space.spaced.operations.v1.CloseLoopbackBridgeRequest
+	219, // 183: space.sandbox.manager.v1.NetworkPolicyDetail.effective_policy:type_name -> space.net.policy.v1.NetworkPolicyV1
+	222, // 184: space.sandbox.manager.v1.NetworkPolicyDetail.applied_source:type_name -> space.net.policy.v1.NetworkPolicySource
+	220, // 185: space.sandbox.manager.v1.NetworkPolicyDetail.authority:type_name -> space.net.policy.v1.PolicyAuthority
+	26,  // 186: space.sandbox.manager.v1.PrepareTeardownSuspendRequest.action:type_name -> space.sandbox.manager.v1.TeardownSuspendAction
+	27,  // 187: space.sandbox.manager.v1.PrepareTeardownSuspendResponse.outcome:type_name -> space.sandbox.manager.v1.TeardownSuspendOutcome
+	93,  // 188: space.sandbox.manager.v1.PrepareTeardownSuspendResponse.published_artifact:type_name -> space.sandbox.manager.v1.PublishedArtifact
+	21,  // 189: space.sandbox.manager.v1.RestoreArtifactAsNewContext.artifact_kind:type_name -> space.sandbox.manager.v1.ArtifactKind
+	181, // 190: space.sandbox.manager.v1.ListAutoLifecycleDeleteReceiptsResponse.receipts:type_name -> space.sandbox.manager.v1.AutoLifecycleDeleteReceipt
+	21,  // 191: space.sandbox.manager.v1.PendingLocalBackup.artifact_kind:type_name -> space.sandbox.manager.v1.ArtifactKind
+	186, // 192: space.sandbox.manager.v1.ListPendingLocalBackupsResponse.pending:type_name -> space.sandbox.manager.v1.PendingLocalBackup
+	213, // 193: space.sandbox.manager.v1.DrainNodeRequest.drain:type_name -> space.sandbox.manager.v1.DrainNodeRequest.Drain
+	214, // 194: space.sandbox.manager.v1.DrainNodeRequest.cancel:type_name -> space.sandbox.manager.v1.DrainNodeRequest.Cancel
+	191, // 195: space.sandbox.manager.v1.DrainNodeResponse.drain:type_name -> space.sandbox.manager.v1.DrainReport
+	192, // 196: space.sandbox.manager.v1.DrainNodeResponse.cancel:type_name -> space.sandbox.manager.v1.CancelResult
+	193, // 197: space.sandbox.manager.v1.DrainReport.evacuated:type_name -> space.sandbox.manager.v1.DrainEvacuated
+	194, // 198: space.sandbox.manager.v1.DrainReport.pending:type_name -> space.sandbox.manager.v1.DrainPending
+	195, // 199: space.sandbox.manager.v1.DrainReport.blocked:type_name -> space.sandbox.manager.v1.DrainBlocked
+	21,  // 200: space.sandbox.manager.v1.DrainEvacuated.artifact_kind:type_name -> space.sandbox.manager.v1.ArtifactKind
+	28,  // 201: space.sandbox.manager.v1.DrainPending.wait:type_name -> space.sandbox.manager.v1.DrainWait
+	218, // 202: space.sandbox.manager.v1.DrainPending.since:type_name -> google.protobuf.Timestamp
+	31,  // 203: space.sandbox.manager.v1.DrainPending.reason_code:type_name -> space.sandbox.manager.v1.DrainPendingReason
+	191, // 204: space.sandbox.manager.v1.PreviewDrainNodeResponse.report:type_name -> space.sandbox.manager.v1.DrainReport
+	198, // 205: space.sandbox.manager.v1.PreviewDrainNodeResponse.full_evidence:type_name -> space.sandbox.manager.v1.DrainPreviewEvidence
+	200, // 206: space.sandbox.manager.v1.DrainPreviewEvidence.rows:type_name -> space.sandbox.manager.v1.DrainPreviewRow
+	201, // 207: space.sandbox.manager.v1.DrainPreviewEvidence.findings:type_name -> space.sandbox.manager.v1.DrainFinding
+	199, // 208: space.sandbox.manager.v1.DrainPreviewEvidence.orphan_inventory_coverage:type_name -> space.sandbox.manager.v1.DrainOrphanInventoryCoverage
+	29,  // 209: space.sandbox.manager.v1.DrainOrphanInventoryCoverage.gateway_run_dirs:type_name -> space.sandbox.manager.v1.DrainOrphanResourceState
+	29,  // 210: space.sandbox.manager.v1.DrainOrphanInventoryCoverage.root_forward_chain:type_name -> space.sandbox.manager.v1.DrainOrphanResourceState
+	10,  // 211: space.sandbox.manager.v1.DrainPreviewRow.lifecycle:type_name -> space.sandbox.manager.v1.SandboxLifecycleState
+	12,  // 212: space.sandbox.manager.v1.DrainPreviewRow.cleanup:type_name -> space.sandbox.manager.v1.SandboxCleanupState
+	30,  // 213: space.sandbox.manager.v1.DrainFinding.code:type_name -> space.sandbox.manager.v1.DrainFindingCode
+	32,  // 214: space.sandbox.manager.v1.QuarantineRecoveryObservation.observed_owner:type_name -> space.sandbox.manager.v1.QuarantineRecoveryObservedOwner
+	218, // 215: space.sandbox.manager.v1.QuarantineRecoveryObservation.next_attempt_at:type_name -> google.protobuf.Timestamp
+	33,  // 216: space.sandbox.manager.v1.SandboxManager.GuestUpdateStatus:input_type -> space.sandbox.manager.v1.GuestUpdateStatusRequest
+	34,  // 217: space.sandbox.manager.v1.SandboxManager.ApplyGuestUpdate:input_type -> space.sandbox.manager.v1.ApplyGuestUpdateRequest
+	35,  // 218: space.sandbox.manager.v1.SandboxManager.RestartGuest:input_type -> space.sandbox.manager.v1.RestartGuestRequest
+	205, // 219: space.sandbox.manager.v1.SandboxManager.GetExecutionCapabilities:input_type -> space.sandbox.manager.v1.GetExecutionCapabilitiesRequest
+	43,  // 220: space.sandbox.manager.v1.SandboxManager.Create:input_type -> space.sandbox.manager.v1.CreateRequest
+	45,  // 221: space.sandbox.manager.v1.SandboxManager.Start:input_type -> space.sandbox.manager.v1.StartRequest
+	47,  // 222: space.sandbox.manager.v1.SandboxManager.Stop:input_type -> space.sandbox.manager.v1.StopRequest
+	49,  // 223: space.sandbox.manager.v1.SandboxManager.Kill:input_type -> space.sandbox.manager.v1.KillRequest
+	51,  // 224: space.sandbox.manager.v1.SandboxManager.Delete:input_type -> space.sandbox.manager.v1.DeleteRequest
+	53,  // 225: space.sandbox.manager.v1.SandboxManager.State:input_type -> space.sandbox.manager.v1.StateRequest
+	65,  // 226: space.sandbox.manager.v1.SandboxManager.GetSandboxHealth:input_type -> space.sandbox.manager.v1.GetSandboxHealthRequest
+	55,  // 227: space.sandbox.manager.v1.SandboxManager.GetEnv:input_type -> space.sandbox.manager.v1.GetEnvRequest
+	57,  // 228: space.sandbox.manager.v1.SandboxManager.List:input_type -> space.sandbox.manager.v1.ListRequest
+	58,  // 229: space.sandbox.manager.v1.SandboxManager.ScanCleanupTargets:input_type -> space.sandbox.manager.v1.ScanCleanupTargetsRequest
+	70,  // 230: space.sandbox.manager.v1.SandboxManager.ListBuildReferencingSandboxes:input_type -> space.sandbox.manager.v1.ListBuildReferencingSandboxesRequest
+	72,  // 231: space.sandbox.manager.v1.SandboxManager.GetDiskUsage:input_type -> space.sandbox.manager.v1.GetDiskUsageRequest
+	75,  // 232: space.sandbox.manager.v1.SandboxManager.Pause:input_type -> space.sandbox.manager.v1.PauseRequest
+	77,  // 233: space.sandbox.manager.v1.SandboxManager.Resume:input_type -> space.sandbox.manager.v1.ResumeRequest
+	79,  // 234: space.sandbox.manager.v1.SandboxManager.Wake:input_type -> space.sandbox.manager.v1.WakeRequest
+	83,  // 235: space.sandbox.manager.v1.SandboxManager.CreateSnapshot:input_type -> space.sandbox.manager.v1.CreateSnapshotRequest
+	203, // 236: space.sandbox.manager.v1.SandboxManager.WaitTemplateApps:input_type -> space.sandbox.manager.v1.WaitTemplateAppsRequest
+	90,  // 237: space.sandbox.manager.v1.SandboxManager.CreateTemplateBaseSnapshot:input_type -> space.sandbox.manager.v1.CreateTemplateBaseSnapshotRequest
+	92,  // 238: space.sandbox.manager.v1.SandboxManager.Suspend:input_type -> space.sandbox.manager.v1.SuspendRequest
+	178, // 239: space.sandbox.manager.v1.SandboxManager.PrepareTeardownSuspend:input_type -> space.sandbox.manager.v1.PrepareTeardownSuspendRequest
+	96,  // 240: space.sandbox.manager.v1.SandboxManager.EnqueueArtifactBackup:input_type -> space.sandbox.manager.v1.EnqueueArtifactBackupRequest
+	98,  // 241: space.sandbox.manager.v1.SandboxManager.EvictClusterDeletedSandbox:input_type -> space.sandbox.manager.v1.EvictClusterDeletedSandboxRequest
+	101, // 242: space.sandbox.manager.v1.SandboxManager.UpgradeRuntime:input_type -> space.sandbox.manager.v1.UpgradeRuntimeRequest
+	104, // 243: space.sandbox.manager.v1.SandboxManager.GetRuntimeUpgrade:input_type -> space.sandbox.manager.v1.GetRuntimeUpgradeRequest
+	105, // 244: space.sandbox.manager.v1.SandboxManager.AbandonRuntimeUpgrade:input_type -> space.sandbox.manager.v1.AbandonRuntimeUpgradeRequest
+	108, // 245: space.sandbox.manager.v1.SandboxManager.EnableSnapshots:input_type -> space.sandbox.manager.v1.EnableSnapshotsRequest
+	110, // 246: space.sandbox.manager.v1.SandboxManager.DisableSnapshots:input_type -> space.sandbox.manager.v1.DisableSnapshotsRequest
+	112, // 247: space.sandbox.manager.v1.SandboxManager.ListSnapshots:input_type -> space.sandbox.manager.v1.ListSnapshotsRequest
+	116, // 248: space.sandbox.manager.v1.SandboxManager.DeleteSnapshots:input_type -> space.sandbox.manager.v1.DeleteSnapshotsRequest
+	118, // 249: space.sandbox.manager.v1.SandboxManager.Rollback:input_type -> space.sandbox.manager.v1.RollbackRequest
+	120, // 250: space.sandbox.manager.v1.SandboxManager.Stats:input_type -> space.sandbox.manager.v1.StatsRequest
+	122, // 251: space.sandbox.manager.v1.SandboxManager.Update:input_type -> space.sandbox.manager.v1.UpdateRequest
+	156, // 252: space.sandbox.manager.v1.SandboxManager.SetAutoLifecyclePolicy:input_type -> space.sandbox.manager.v1.SetAutoLifecyclePolicyRequest
+	158, // 253: space.sandbox.manager.v1.SandboxManager.TouchAutoLifecycle:input_type -> space.sandbox.manager.v1.TouchAutoLifecycleRequest
+	182, // 254: space.sandbox.manager.v1.SandboxManager.ListAutoLifecycleDeleteReceipts:input_type -> space.sandbox.manager.v1.ListAutoLifecycleDeleteReceiptsRequest
+	184, // 255: space.sandbox.manager.v1.SandboxManager.AcknowledgeAutoLifecycleDeleteReceipts:input_type -> space.sandbox.manager.v1.AcknowledgeAutoLifecycleDeleteReceiptsRequest
+	187, // 256: space.sandbox.manager.v1.SandboxManager.ListPendingLocalBackups:input_type -> space.sandbox.manager.v1.ListPendingLocalBackupsRequest
+	189, // 257: space.sandbox.manager.v1.SandboxManager.DrainNode:input_type -> space.sandbox.manager.v1.DrainNodeRequest
+	196, // 258: space.sandbox.manager.v1.SandboxManager.PreviewDrainNode:input_type -> space.sandbox.manager.v1.PreviewDrainNodeRequest
+	161, // 259: space.sandbox.manager.v1.SandboxManager.GetNetworkPolicy:input_type -> space.sandbox.manager.v1.GetNetworkPolicyRequest
+	163, // 260: space.sandbox.manager.v1.SandboxManager.SetNetworkPolicy:input_type -> space.sandbox.manager.v1.SetNetworkPolicyRequest
+	165, // 261: space.sandbox.manager.v1.SandboxManager.TemplateNetworkPolicyUpdated:input_type -> space.sandbox.manager.v1.TemplateNetworkPolicyUpdatedRequest
+	167, // 262: space.sandbox.manager.v1.SandboxManager.CycleNetGateway:input_type -> space.sandbox.manager.v1.CycleNetGatewayRequest
+	124, // 263: space.sandbox.manager.v1.SandboxManager.SpacedPingGuest:input_type -> space.sandbox.manager.v1.SpacedPingGuestRequest
+	126, // 264: space.sandbox.manager.v1.SandboxManager.SpacedGetStatus:input_type -> space.sandbox.manager.v1.SpacedGetStatusRequest
+	129, // 265: space.sandbox.manager.v1.SandboxManager.SpacedWaitReady:input_type -> space.sandbox.manager.v1.SpacedWaitReadyRequest
+	131, // 266: space.sandbox.manager.v1.SandboxManager.SpacedStat:input_type -> space.sandbox.manager.v1.SpacedStatRequest
+	132, // 267: space.sandbox.manager.v1.SandboxManager.SpacedList:input_type -> space.sandbox.manager.v1.SpacedListRequest
+	133, // 268: space.sandbox.manager.v1.SandboxManager.SpacedRead:input_type -> space.sandbox.manager.v1.SpacedReadRequest
+	134, // 269: space.sandbox.manager.v1.SandboxManager.SpacedWrite:input_type -> space.sandbox.manager.v1.SpacedWriteRequest
+	135, // 270: space.sandbox.manager.v1.SandboxManager.SpacedWriteBatch:input_type -> space.sandbox.manager.v1.SpacedWriteBatchRequest
+	136, // 271: space.sandbox.manager.v1.SandboxManager.SpacedMkdir:input_type -> space.sandbox.manager.v1.SpacedMkdirRequest
+	137, // 272: space.sandbox.manager.v1.SandboxManager.SpacedRemove:input_type -> space.sandbox.manager.v1.SpacedRemoveRequest
+	138, // 273: space.sandbox.manager.v1.SandboxManager.SpacedRename:input_type -> space.sandbox.manager.v1.SpacedRenameRequest
+	139, // 274: space.sandbox.manager.v1.SandboxManager.SpacedNormalizeWatchRoot:input_type -> space.sandbox.manager.v1.SpacedNormalizeWatchRootRequest
+	140, // 275: space.sandbox.manager.v1.SandboxManager.SpacedWatch:input_type -> space.sandbox.manager.v1.SpacedWatchRequest
+	141, // 276: space.sandbox.manager.v1.SandboxManager.SpacedCreateWatcher:input_type -> space.sandbox.manager.v1.SpacedCreateWatcherRequest
+	142, // 277: space.sandbox.manager.v1.SandboxManager.SpacedGetWatcherEvents:input_type -> space.sandbox.manager.v1.SpacedGetWatcherEventsRequest
+	143, // 278: space.sandbox.manager.v1.SandboxManager.SpacedRemoveWatcher:input_type -> space.sandbox.manager.v1.SpacedRemoveWatcherRequest
+	144, // 279: space.sandbox.manager.v1.SandboxManager.SpacedEnableFileChanges:input_type -> space.sandbox.manager.v1.SpacedEnableFileChangesRequest
+	145, // 280: space.sandbox.manager.v1.SandboxManager.SpacedDisableFileChanges:input_type -> space.sandbox.manager.v1.SpacedDisableFileChangesRequest
+	146, // 281: space.sandbox.manager.v1.SandboxManager.SpacedGetModifiedFiles:input_type -> space.sandbox.manager.v1.SpacedGetModifiedFilesRequest
+	147, // 282: space.sandbox.manager.v1.SandboxManager.SpacedStartProcess:input_type -> space.sandbox.manager.v1.SpacedStartProcessRequest
+	148, // 283: space.sandbox.manager.v1.SandboxManager.SpacedConnectProcess:input_type -> space.sandbox.manager.v1.SpacedConnectProcessRequest
+	149, // 284: space.sandbox.manager.v1.SandboxManager.SpacedListProcesses:input_type -> space.sandbox.manager.v1.SpacedListProcessesRequest
+	151, // 285: space.sandbox.manager.v1.SandboxManager.SpacedSendSignal:input_type -> space.sandbox.manager.v1.SpacedSendSignalRequest
+	152, // 286: space.sandbox.manager.v1.SandboxManager.SpacedSendInput:input_type -> space.sandbox.manager.v1.SpacedSendInputRequest
+	153, // 287: space.sandbox.manager.v1.SandboxManager.SpacedCloseStdin:input_type -> space.sandbox.manager.v1.SpacedCloseStdinRequest
+	154, // 288: space.sandbox.manager.v1.SandboxManager.SpacedResizePty:input_type -> space.sandbox.manager.v1.SpacedResizePtyRequest
+	155, // 289: space.sandbox.manager.v1.SandboxManager.SpacedKillProcess:input_type -> space.sandbox.manager.v1.SpacedKillProcessRequest
+	173, // 290: space.sandbox.manager.v1.SandboxManager.SpacedOpenLoopbackBridge:input_type -> space.sandbox.manager.v1.SpacedOpenLoopbackBridgeRequest
+	174, // 291: space.sandbox.manager.v1.SandboxManager.SpacedCloseLoopbackBridge:input_type -> space.sandbox.manager.v1.SpacedCloseLoopbackBridgeRequest
+	253, // 292: space.sandbox.manager.v1.SandboxManager.ServicePortIngress:input_type -> space.net.gateway.v1.ServicePortIngressFrame
+	169, // 293: space.sandbox.manager.v1.SandboxManager.AdoptPoolSandbox:input_type -> space.sandbox.manager.v1.AdoptPoolSandboxRequest
+	171, // 294: space.sandbox.manager.v1.SandboxManager.CloneFromDonor:input_type -> space.sandbox.manager.v1.CloneFromDonorRequest
+	175, // 295: space.sandbox.manager.v1.SandboxManager.ResolveSandboxMemory:input_type -> space.sandbox.manager.v1.ResolveSandboxMemoryRequest
+	36,  // 296: space.sandbox.manager.v1.SandboxManager.GuestUpdateStatus:output_type -> space.sandbox.manager.v1.GuestUpdateOperation
+	36,  // 297: space.sandbox.manager.v1.SandboxManager.ApplyGuestUpdate:output_type -> space.sandbox.manager.v1.GuestUpdateOperation
+	36,  // 298: space.sandbox.manager.v1.SandboxManager.RestartGuest:output_type -> space.sandbox.manager.v1.GuestUpdateOperation
+	206, // 299: space.sandbox.manager.v1.SandboxManager.GetExecutionCapabilities:output_type -> space.sandbox.manager.v1.GetExecutionCapabilitiesResponse
+	44,  // 300: space.sandbox.manager.v1.SandboxManager.Create:output_type -> space.sandbox.manager.v1.CreateResponse
+	46,  // 301: space.sandbox.manager.v1.SandboxManager.Start:output_type -> space.sandbox.manager.v1.StartResponse
+	48,  // 302: space.sandbox.manager.v1.SandboxManager.Stop:output_type -> space.sandbox.manager.v1.StopResponse
+	50,  // 303: space.sandbox.manager.v1.SandboxManager.Kill:output_type -> space.sandbox.manager.v1.KillResponse
+	52,  // 304: space.sandbox.manager.v1.SandboxManager.Delete:output_type -> space.sandbox.manager.v1.DeleteResponse
+	54,  // 305: space.sandbox.manager.v1.SandboxManager.State:output_type -> space.sandbox.manager.v1.StateResponse
+	66,  // 306: space.sandbox.manager.v1.SandboxManager.GetSandboxHealth:output_type -> space.sandbox.manager.v1.GetSandboxHealthResponse
+	56,  // 307: space.sandbox.manager.v1.SandboxManager.GetEnv:output_type -> space.sandbox.manager.v1.GetEnvResponse
+	69,  // 308: space.sandbox.manager.v1.SandboxManager.List:output_type -> space.sandbox.manager.v1.ListResponse
+	60,  // 309: space.sandbox.manager.v1.SandboxManager.ScanCleanupTargets:output_type -> space.sandbox.manager.v1.CleanupTargetBatch
+	71,  // 310: space.sandbox.manager.v1.SandboxManager.ListBuildReferencingSandboxes:output_type -> space.sandbox.manager.v1.ListBuildReferencingSandboxesResponse
+	74,  // 311: space.sandbox.manager.v1.SandboxManager.GetDiskUsage:output_type -> space.sandbox.manager.v1.GetDiskUsageResponse
+	76,  // 312: space.sandbox.manager.v1.SandboxManager.Pause:output_type -> space.sandbox.manager.v1.PauseResponse
+	78,  // 313: space.sandbox.manager.v1.SandboxManager.Resume:output_type -> space.sandbox.manager.v1.ResumeResponse
+	82,  // 314: space.sandbox.manager.v1.SandboxManager.Wake:output_type -> space.sandbox.manager.v1.WakeResponse
+	84,  // 315: space.sandbox.manager.v1.SandboxManager.CreateSnapshot:output_type -> space.sandbox.manager.v1.CreateSnapshotResponse
+	204, // 316: space.sandbox.manager.v1.SandboxManager.WaitTemplateApps:output_type -> space.sandbox.manager.v1.WaitTemplateAppsResponse
+	91,  // 317: space.sandbox.manager.v1.SandboxManager.CreateTemplateBaseSnapshot:output_type -> space.sandbox.manager.v1.CreateTemplateBaseSnapshotResponse
+	94,  // 318: space.sandbox.manager.v1.SandboxManager.Suspend:output_type -> space.sandbox.manager.v1.SuspendResponse
+	179, // 319: space.sandbox.manager.v1.SandboxManager.PrepareTeardownSuspend:output_type -> space.sandbox.manager.v1.PrepareTeardownSuspendResponse
+	97,  // 320: space.sandbox.manager.v1.SandboxManager.EnqueueArtifactBackup:output_type -> space.sandbox.manager.v1.EnqueueArtifactBackupResponse
+	99,  // 321: space.sandbox.manager.v1.SandboxManager.EvictClusterDeletedSandbox:output_type -> space.sandbox.manager.v1.EvictClusterDeletedSandboxResponse
+	103, // 322: space.sandbox.manager.v1.SandboxManager.UpgradeRuntime:output_type -> space.sandbox.manager.v1.UpgradeRuntimeResponse
+	107, // 323: space.sandbox.manager.v1.SandboxManager.GetRuntimeUpgrade:output_type -> space.sandbox.manager.v1.GetRuntimeUpgradeResponse
+	106, // 324: space.sandbox.manager.v1.SandboxManager.AbandonRuntimeUpgrade:output_type -> space.sandbox.manager.v1.AbandonRuntimeUpgradeResponse
+	109, // 325: space.sandbox.manager.v1.SandboxManager.EnableSnapshots:output_type -> space.sandbox.manager.v1.EnableSnapshotsResponse
+	111, // 326: space.sandbox.manager.v1.SandboxManager.DisableSnapshots:output_type -> space.sandbox.manager.v1.DisableSnapshotsResponse
+	113, // 327: space.sandbox.manager.v1.SandboxManager.ListSnapshots:output_type -> space.sandbox.manager.v1.ListSnapshotsResponse
+	117, // 328: space.sandbox.manager.v1.SandboxManager.DeleteSnapshots:output_type -> space.sandbox.manager.v1.DeleteSnapshotsResponse
+	119, // 329: space.sandbox.manager.v1.SandboxManager.Rollback:output_type -> space.sandbox.manager.v1.RollbackResponse
+	121, // 330: space.sandbox.manager.v1.SandboxManager.Stats:output_type -> space.sandbox.manager.v1.StatsResponse
+	123, // 331: space.sandbox.manager.v1.SandboxManager.Update:output_type -> space.sandbox.manager.v1.UpdateResponse
+	157, // 332: space.sandbox.manager.v1.SandboxManager.SetAutoLifecyclePolicy:output_type -> space.sandbox.manager.v1.SetAutoLifecyclePolicyResponse
+	160, // 333: space.sandbox.manager.v1.SandboxManager.TouchAutoLifecycle:output_type -> space.sandbox.manager.v1.TouchAutoLifecycleResponse
+	183, // 334: space.sandbox.manager.v1.SandboxManager.ListAutoLifecycleDeleteReceipts:output_type -> space.sandbox.manager.v1.ListAutoLifecycleDeleteReceiptsResponse
+	185, // 335: space.sandbox.manager.v1.SandboxManager.AcknowledgeAutoLifecycleDeleteReceipts:output_type -> space.sandbox.manager.v1.AcknowledgeAutoLifecycleDeleteReceiptsResponse
+	188, // 336: space.sandbox.manager.v1.SandboxManager.ListPendingLocalBackups:output_type -> space.sandbox.manager.v1.ListPendingLocalBackupsResponse
+	190, // 337: space.sandbox.manager.v1.SandboxManager.DrainNode:output_type -> space.sandbox.manager.v1.DrainNodeResponse
+	197, // 338: space.sandbox.manager.v1.SandboxManager.PreviewDrainNode:output_type -> space.sandbox.manager.v1.PreviewDrainNodeResponse
+	162, // 339: space.sandbox.manager.v1.SandboxManager.GetNetworkPolicy:output_type -> space.sandbox.manager.v1.GetNetworkPolicyResponse
+	164, // 340: space.sandbox.manager.v1.SandboxManager.SetNetworkPolicy:output_type -> space.sandbox.manager.v1.SetNetworkPolicyResponse
+	166, // 341: space.sandbox.manager.v1.SandboxManager.TemplateNetworkPolicyUpdated:output_type -> space.sandbox.manager.v1.TemplateNetworkPolicyUpdatedResponse
+	168, // 342: space.sandbox.manager.v1.SandboxManager.CycleNetGateway:output_type -> space.sandbox.manager.v1.CycleNetGatewayResponse
+	125, // 343: space.sandbox.manager.v1.SandboxManager.SpacedPingGuest:output_type -> space.sandbox.manager.v1.SpacedPingGuestResponse
+	127, // 344: space.sandbox.manager.v1.SandboxManager.SpacedGetStatus:output_type -> space.sandbox.manager.v1.SpacedGetStatusResponse
+	130, // 345: space.sandbox.manager.v1.SandboxManager.SpacedWaitReady:output_type -> space.sandbox.manager.v1.SpacedWaitReadyResponse
+	254, // 346: space.sandbox.manager.v1.SandboxManager.SpacedStat:output_type -> space.spaced.operations.v1.StatResponse
+	255, // 347: space.sandbox.manager.v1.SandboxManager.SpacedList:output_type -> space.spaced.operations.v1.FileInfo
+	256, // 348: space.sandbox.manager.v1.SandboxManager.SpacedRead:output_type -> space.spaced.operations.v1.FileChunk
+	257, // 349: space.sandbox.manager.v1.SandboxManager.SpacedWrite:output_type -> space.spaced.operations.v1.WriteResponse
+	258, // 350: space.sandbox.manager.v1.SandboxManager.SpacedWriteBatch:output_type -> space.spaced.operations.v1.WriteBatchResponse
+	259, // 351: space.sandbox.manager.v1.SandboxManager.SpacedMkdir:output_type -> space.spaced.operations.v1.MkdirResponse
+	260, // 352: space.sandbox.manager.v1.SandboxManager.SpacedRemove:output_type -> space.spaced.operations.v1.RemoveResponse
+	261, // 353: space.sandbox.manager.v1.SandboxManager.SpacedRename:output_type -> space.spaced.operations.v1.RenameResponse
+	262, // 354: space.sandbox.manager.v1.SandboxManager.SpacedNormalizeWatchRoot:output_type -> space.spaced.operations.v1.NormalizeWatchRootResponse
+	263, // 355: space.sandbox.manager.v1.SandboxManager.SpacedWatch:output_type -> space.spaced.operations.v1.FileEvent
+	264, // 356: space.sandbox.manager.v1.SandboxManager.SpacedCreateWatcher:output_type -> space.spaced.operations.v1.CreateWatcherResponse
+	265, // 357: space.sandbox.manager.v1.SandboxManager.SpacedGetWatcherEvents:output_type -> space.spaced.operations.v1.GetWatcherEventsResponse
+	266, // 358: space.sandbox.manager.v1.SandboxManager.SpacedRemoveWatcher:output_type -> space.spaced.operations.v1.RemoveWatcherResponse
+	267, // 359: space.sandbox.manager.v1.SandboxManager.SpacedEnableFileChanges:output_type -> space.spaced.operations.v1.EnableFileChangesResponse
+	268, // 360: space.sandbox.manager.v1.SandboxManager.SpacedDisableFileChanges:output_type -> space.spaced.operations.v1.DisableFileChangesResponse
+	269, // 361: space.sandbox.manager.v1.SandboxManager.SpacedGetModifiedFiles:output_type -> space.spaced.operations.v1.GetModifiedFilesResponse
+	270, // 362: space.sandbox.manager.v1.SandboxManager.SpacedStartProcess:output_type -> space.spaced.operations.v1.ProcessEvent
+	270, // 363: space.sandbox.manager.v1.SandboxManager.SpacedConnectProcess:output_type -> space.spaced.operations.v1.ProcessEvent
+	150, // 364: space.sandbox.manager.v1.SandboxManager.SpacedListProcesses:output_type -> space.sandbox.manager.v1.SpacedListProcessesResponse
+	271, // 365: space.sandbox.manager.v1.SandboxManager.SpacedSendSignal:output_type -> space.spaced.operations.v1.SendSignalResponse
+	272, // 366: space.sandbox.manager.v1.SandboxManager.SpacedSendInput:output_type -> space.spaced.operations.v1.SendInputResponse
+	273, // 367: space.sandbox.manager.v1.SandboxManager.SpacedCloseStdin:output_type -> space.spaced.operations.v1.CloseStdinResponse
+	274, // 368: space.sandbox.manager.v1.SandboxManager.SpacedResizePty:output_type -> space.spaced.operations.v1.ResizePtyResponse
+	275, // 369: space.sandbox.manager.v1.SandboxManager.SpacedKillProcess:output_type -> space.spaced.operations.v1.KillResponse
+	276, // 370: space.sandbox.manager.v1.SandboxManager.SpacedOpenLoopbackBridge:output_type -> space.spaced.operations.v1.OpenLoopbackBridgeResponse
+	277, // 371: space.sandbox.manager.v1.SandboxManager.SpacedCloseLoopbackBridge:output_type -> space.spaced.operations.v1.CloseLoopbackBridgeResponse
+	253, // 372: space.sandbox.manager.v1.SandboxManager.ServicePortIngress:output_type -> space.net.gateway.v1.ServicePortIngressFrame
+	170, // 373: space.sandbox.manager.v1.SandboxManager.AdoptPoolSandbox:output_type -> space.sandbox.manager.v1.AdoptPoolSandboxResponse
+	172, // 374: space.sandbox.manager.v1.SandboxManager.CloneFromDonor:output_type -> space.sandbox.manager.v1.CloneFromDonorResponse
+	176, // 375: space.sandbox.manager.v1.SandboxManager.ResolveSandboxMemory:output_type -> space.sandbox.manager.v1.ResolveSandboxMemoryResponse
+	296, // [296:376] is the sub-list for method output_type
+	216, // [216:296] is the sub-list for method input_type
+	216, // [216:216] is the sub-list for extension type_name
+	216, // [216:216] is the sub-list for extension extendee
+	0,   // [0:216] is the sub-list for field type_name
 }
 
 func init() { file_sandbox_manager_v1_manager_proto_init() }
@@ -15131,20 +15874,22 @@ func file_sandbox_manager_v1_manager_proto_init() {
 	if File_sandbox_manager_v1_manager_proto != nil {
 		return
 	}
-	file_sandbox_manager_v1_manager_proto_msgTypes[1].OneofWrappers = []any{}
-	file_sandbox_manager_v1_manager_proto_msgTypes[4].OneofWrappers = []any{}
+	file_sandbox_manager_v1_manager_proto_msgTypes[0].OneofWrappers = []any{}
+	file_sandbox_manager_v1_manager_proto_msgTypes[3].OneofWrappers = []any{}
 	file_sandbox_manager_v1_manager_proto_msgTypes[5].OneofWrappers = []any{}
-	file_sandbox_manager_v1_manager_proto_msgTypes[6].OneofWrappers = []any{}
-	file_sandbox_manager_v1_manager_proto_msgTypes[7].OneofWrappers = []any{}
 	file_sandbox_manager_v1_manager_proto_msgTypes[8].OneofWrappers = []any{}
 	file_sandbox_manager_v1_manager_proto_msgTypes[9].OneofWrappers = []any{}
 	file_sandbox_manager_v1_manager_proto_msgTypes[10].OneofWrappers = []any{}
+	file_sandbox_manager_v1_manager_proto_msgTypes[11].OneofWrappers = []any{}
+	file_sandbox_manager_v1_manager_proto_msgTypes[12].OneofWrappers = []any{}
+	file_sandbox_manager_v1_manager_proto_msgTypes[13].OneofWrappers = []any{}
 	file_sandbox_manager_v1_manager_proto_msgTypes[14].OneofWrappers = []any{}
-	file_sandbox_manager_v1_manager_proto_msgTypes[22].OneofWrappers = []any{}
-	file_sandbox_manager_v1_manager_proto_msgTypes[24].OneofWrappers = []any{}
+	file_sandbox_manager_v1_manager_proto_msgTypes[18].OneofWrappers = []any{}
+	file_sandbox_manager_v1_manager_proto_msgTypes[26].OneofWrappers = []any{}
 	file_sandbox_manager_v1_manager_proto_msgTypes[28].OneofWrappers = []any{}
-	file_sandbox_manager_v1_manager_proto_msgTypes[29].OneofWrappers = []any{}
-	file_sandbox_manager_v1_manager_proto_msgTypes[30].OneofWrappers = []any{}
+	file_sandbox_manager_v1_manager_proto_msgTypes[33].OneofWrappers = []any{}
+	file_sandbox_manager_v1_manager_proto_msgTypes[34].OneofWrappers = []any{}
+	file_sandbox_manager_v1_manager_proto_msgTypes[35].OneofWrappers = []any{}
 	file_sandbox_manager_v1_manager_proto_msgTypes[44].OneofWrappers = []any{}
 	file_sandbox_manager_v1_manager_proto_msgTypes[45].OneofWrappers = []any{}
 	file_sandbox_manager_v1_manager_proto_msgTypes[46].OneofWrappers = []any{}
@@ -15157,6 +15902,7 @@ func file_sandbox_manager_v1_manager_proto_init() {
 		(*CreateSnapshotSource_CurrentSandbox)(nil),
 		(*CreateSnapshotSource_DurableArtifact)(nil),
 	}
+	file_sandbox_manager_v1_manager_proto_msgTypes[57].OneofWrappers = []any{}
 	file_sandbox_manager_v1_manager_proto_msgTypes[60].OneofWrappers = []any{}
 	file_sandbox_manager_v1_manager_proto_msgTypes[61].OneofWrappers = []any{}
 	file_sandbox_manager_v1_manager_proto_msgTypes[63].OneofWrappers = []any{
@@ -15164,55 +15910,46 @@ func file_sandbox_manager_v1_manager_proto_init() {
 		(*EnqueueArtifactBackupRequest_SnapshotName)(nil),
 		(*EnqueueArtifactBackupRequest_LocalArtifactId)(nil),
 	}
+	file_sandbox_manager_v1_manager_proto_msgTypes[68].OneofWrappers = []any{}
 	file_sandbox_manager_v1_manager_proto_msgTypes[69].OneofWrappers = []any{}
-	file_sandbox_manager_v1_manager_proto_msgTypes[76].OneofWrappers = []any{}
-	file_sandbox_manager_v1_manager_proto_msgTypes[77].OneofWrappers = []any{}
-	file_sandbox_manager_v1_manager_proto_msgTypes[78].OneofWrappers = []any{}
-	file_sandbox_manager_v1_manager_proto_msgTypes[80].OneofWrappers = []any{}
+	file_sandbox_manager_v1_manager_proto_msgTypes[70].OneofWrappers = []any{}
+	file_sandbox_manager_v1_manager_proto_msgTypes[71].OneofWrappers = []any{}
+	file_sandbox_manager_v1_manager_proto_msgTypes[74].OneofWrappers = []any{}
 	file_sandbox_manager_v1_manager_proto_msgTypes[81].OneofWrappers = []any{}
-	file_sandbox_manager_v1_manager_proto_msgTypes[84].OneofWrappers = []any{}
+	file_sandbox_manager_v1_manager_proto_msgTypes[82].OneofWrappers = []any{}
+	file_sandbox_manager_v1_manager_proto_msgTypes[83].OneofWrappers = []any{}
+	file_sandbox_manager_v1_manager_proto_msgTypes[85].OneofWrappers = []any{}
+	file_sandbox_manager_v1_manager_proto_msgTypes[86].OneofWrappers = []any{}
 	file_sandbox_manager_v1_manager_proto_msgTypes[89].OneofWrappers = []any{}
-	file_sandbox_manager_v1_manager_proto_msgTypes[91].OneofWrappers = []any{}
-	file_sandbox_manager_v1_manager_proto_msgTypes[92].OneofWrappers = []any{}
-	file_sandbox_manager_v1_manager_proto_msgTypes[121].OneofWrappers = []any{
+	file_sandbox_manager_v1_manager_proto_msgTypes[94].OneofWrappers = []any{}
+	file_sandbox_manager_v1_manager_proto_msgTypes[96].OneofWrappers = []any{}
+	file_sandbox_manager_v1_manager_proto_msgTypes[97].OneofWrappers = []any{}
+	file_sandbox_manager_v1_manager_proto_msgTypes[126].OneofWrappers = []any{
 		(*AccessIdleUpdate_ExtendUntil)(nil),
 		(*AccessIdleUpdate_ResetPolicy)(nil),
 	}
-	file_sandbox_manager_v1_manager_proto_msgTypes[125].OneofWrappers = []any{}
-	file_sandbox_manager_v1_manager_proto_msgTypes[131].OneofWrappers = []any{}
-	file_sandbox_manager_v1_manager_proto_msgTypes[132].OneofWrappers = []any{}
-	file_sandbox_manager_v1_manager_proto_msgTypes[133].OneofWrappers = []any{}
-	file_sandbox_manager_v1_manager_proto_msgTypes[134].OneofWrappers = []any{}
-	file_sandbox_manager_v1_manager_proto_msgTypes[135].OneofWrappers = []any{}
-	file_sandbox_manager_v1_manager_proto_msgTypes[138].OneofWrappers = []any{
-		(*ExportSnapshotChunk_Header)(nil),
-		(*ExportSnapshotChunk_Chunk)(nil),
-	}
-	file_sandbox_manager_v1_manager_proto_msgTypes[141].OneofWrappers = []any{
-		(*ImportSnapshotRequest_Header)(nil),
-		(*ImportSnapshotRequest_Chunk)(nil),
-	}
-	file_sandbox_manager_v1_manager_proto_msgTypes[142].OneofWrappers = []any{}
-	file_sandbox_manager_v1_manager_proto_msgTypes[146].OneofWrappers = []any{
-		(*ExportSandboxChunk_Header)(nil),
-		(*ExportSandboxChunk_Chunk)(nil),
-	}
+	file_sandbox_manager_v1_manager_proto_msgTypes[130].OneofWrappers = []any{}
+	file_sandbox_manager_v1_manager_proto_msgTypes[136].OneofWrappers = []any{}
+	file_sandbox_manager_v1_manager_proto_msgTypes[137].OneofWrappers = []any{}
+	file_sandbox_manager_v1_manager_proto_msgTypes[138].OneofWrappers = []any{}
+	file_sandbox_manager_v1_manager_proto_msgTypes[146].OneofWrappers = []any{}
 	file_sandbox_manager_v1_manager_proto_msgTypes[147].OneofWrappers = []any{}
-	file_sandbox_manager_v1_manager_proto_msgTypes[149].OneofWrappers = []any{
-		(*ImportSandboxRequest_Header)(nil),
-		(*ImportSandboxRequest_Chunk)(nil),
+	file_sandbox_manager_v1_manager_proto_msgTypes[156].OneofWrappers = []any{
+		(*DrainNodeRequest_Drain_)(nil),
+		(*DrainNodeRequest_Cancel_)(nil),
 	}
-	file_sandbox_manager_v1_manager_proto_msgTypes[150].OneofWrappers = []any{}
-	file_sandbox_manager_v1_manager_proto_msgTypes[152].OneofWrappers = []any{}
-	file_sandbox_manager_v1_manager_proto_msgTypes[159].OneofWrappers = []any{}
-	file_sandbox_manager_v1_manager_proto_msgTypes[160].OneofWrappers = []any{}
+	file_sandbox_manager_v1_manager_proto_msgTypes[157].OneofWrappers = []any{
+		(*DrainNodeResponse_Drain)(nil),
+		(*DrainNodeResponse_Cancel)(nil),
+	}
+	file_sandbox_manager_v1_manager_proto_msgTypes[168].OneofWrappers = []any{}
 	file_sandbox_manager_v1_manager_proto_msgTypes[169].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_sandbox_manager_v1_manager_proto_rawDesc), len(file_sandbox_manager_v1_manager_proto_rawDesc)),
-			NumEnums:      24,
+			NumEnums:      33,
 			NumMessages:   182,
 			NumExtensions: 0,
 			NumServices:   1,

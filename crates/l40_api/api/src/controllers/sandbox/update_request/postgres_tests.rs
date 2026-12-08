@@ -1,0 +1,297 @@
+//! End-to-end coverage for the PATCH update path: an `UpdateSandboxRequest`
+//! through `SandboxController::update`, into the sandbox store's
+//! `update_desired_state`, and back out through the api's read path.
+//!
+//! Scope note: this file exercises only the `metadata` branch. The resources
+//! branch calls `control_runtime_client` and drives the guest before it
+//! persists, so it needs a live runtime or a substrate mock — its column
+//! behaviour is covered at the store verb instead, and its vCPU allocation
+//! across a cold restart in the `kubernetes` submodule, against a simulated
+//! worker. The `auto_lifecycle` and `network_policy` branches are not
+//! exercised here or in the `kubernetes` submodule.
+
+use pplx_space_sandbox_model::SandboxId;
+use pplx_space_sandbox_store::{SandboxMetadata, SandboxMetadataValue};
+use sqlx::PgPool;
+
+use super::*;
+use crate::controllers::sandbox::updates::postgres_tests::{
+    direct_sandbox_controller, insert_actor, update_path_create,
+};
+use crate::models::User;
+use pplx_space_db_test_fixtures::pg_test_db;
+use pplx_space_test_env::TestResult;
+
+/// Insert the update path's Kubernetes sandbox as a warm-pool adoption does,
+/// `paused` and `on_node` with `node` (if any) as its active and target node,
+/// and resume it to `started`.
+async fn seed_started(
+    pool: &PgPool,
+    actor: &User,
+    node: Option<pplx_space_accounts::NodeId>,
+    resources: (i32, i32),
+) -> TestResult<SandboxId> {
+    let id = SandboxId::new();
+    sandbox_store::insert_pooled(
+        &mut *pool.acquire().await?,
+        &update_path_create(
+            id,
+            actor,
+            "k8s",
+            resources,
+            &AutoLifecyclePolicy::disabled(),
+        ),
+        node,
+    )
+    .await?;
+    if !sandbox_store::action_stamp::stamp_action_lifecycle(
+        pool,
+        id,
+        sandbox_store::action_stamp::ActionStamp::Resume,
+    )
+    .await?
+    {
+        return Err("the paused row takes the resume stamp".into());
+    }
+    Ok(id)
+}
+
+/// Seed a `started` Kubernetes sandbox whose pod was torn down, so it is
+/// unplaced, and return it as the controller sees it.
+async fn seed_sandbox(pool: &PgPool, actor: &User) -> TestResult<Sandbox> {
+    let id = seed_started(pool, actor, None, (2, 512)).await?;
+    if !sandbox_store::pod_tracking::unplace_after_pod_teardown(&mut *pool.acquire().await?, id)
+        .await?
+    {
+        return Err("the started row is unplaced after its pod teardown".into());
+    }
+    Ok(fetch_sandbox(pool, id)
+        .await?
+        .expect("seeded sandbox must be readable"))
+}
+
+fn metadata_request(metadata: Option<SandboxMetadata>) -> UpdateSandboxRequest {
+    UpdateSandboxRequest {
+        metadata,
+        vcpu: None,
+        memory_mib: None,
+        pids_max: None,
+        auto_lifecycle: None,
+        network_policy: None,
+    }
+}
+
+#[cfg(feature = "kubernetes")]
+mod kubernetes;
+
+/// The whole path: request in, row written, and the value visible through
+/// the api's own read. Every metadata value variant is exercised, because
+/// the document is an untagged enum and this is the layer where a number or
+/// boolean would silently become a string.
+#[tokio::test(flavor = "current_thread")]
+async fn update_persists_metadata_and_reads_it_back() -> TestResult {
+    let db = pg_test_db().await?;
+    let actor = insert_actor(&db.pool).await?;
+    let sandbox = seed_sandbox(&db.pool, &actor).await?;
+    let controller = direct_sandbox_controller(&db.pool);
+
+    let metadata: SandboxMetadata = [
+        (
+            "team".to_string(),
+            SandboxMetadataValue::String("core".to_string()),
+        ),
+        ("retries".to_string(), SandboxMetadataValue::Number(3)),
+        ("pinned".to_string(), SandboxMetadataValue::Bool(true)),
+    ]
+    .into_iter()
+    .collect();
+
+    let generation = controller
+        .update(
+            &Db::from(db.pool.clone()),
+            &sandbox,
+            sandbox.id,
+            metadata_request(Some(metadata.clone())),
+            None,
+        )
+        .await?;
+    assert!(
+        generation.is_none(),
+        "a metadata-only patch must not touch the network policy generation"
+    );
+
+    let reread = fetch_sandbox(&db.pool, sandbox.id)
+        .await?
+        .expect("sandbox still present");
+    assert_eq!(reread.metadata, metadata);
+    // The patch names metadata only; the seeded resources must not move.
+    assert_eq!(reread.vcpu, Some(2));
+    assert_eq!(reread.memory_mib, Some(512));
+    Ok(())
+}
+
+/// An empty request writes nothing at all — no branch of `update` runs.
+#[tokio::test(flavor = "current_thread")]
+async fn update_with_no_fields_leaves_the_row_alone() -> TestResult {
+    let db = pg_test_db().await?;
+    let actor = insert_actor(&db.pool).await?;
+    let sandbox = seed_sandbox(&db.pool, &actor).await?;
+    let controller = direct_sandbox_controller(&db.pool);
+
+    let before = fetch_sandbox(&db.pool, sandbox.id).await?.expect("present");
+    controller
+        .update(
+            &Db::from(db.pool.clone()),
+            &sandbox,
+            sandbox.id,
+            metadata_request(None),
+            None,
+        )
+        .await?;
+
+    let after = fetch_sandbox(&db.pool, sandbox.id).await?.expect("present");
+    assert_eq!(after.metadata, before.metadata);
+    assert_eq!(after.vcpu, before.vcpu);
+    assert_eq!(after.memory_mib, before.memory_mib);
+    assert_eq!(
+        after.updated_at, before.updated_at,
+        "a request with no fields must not stamp updated_at"
+    );
+    Ok(())
+}
+
+/// The `updated_at` behaviour change, asserted at the layer callers see.
+/// The replaced inline SQL wrote `updated_at = NOW()`, which made
+/// `sandboxes_set_updated_at` return early and stamp the row even when the
+/// document was identical. Leaving the column to the trigger means an
+/// idempotent PATCH no longer moves it, while a real edit still does.
+#[tokio::test(flavor = "current_thread")]
+async fn update_metadata_bumps_updated_at_only_on_a_real_change() -> TestResult {
+    let db = pg_test_db().await?;
+    let actor = insert_actor(&db.pool).await?;
+    let sandbox = seed_sandbox(&db.pool, &actor).await?;
+    let controller = direct_sandbox_controller(&db.pool);
+
+    let metadata: SandboxMetadata = [(
+        "team".to_string(),
+        SandboxMetadataValue::String("core".to_string()),
+    )]
+    .into_iter()
+    .collect();
+
+    controller
+        .update(
+            &Db::from(db.pool.clone()),
+            &sandbox,
+            sandbox.id,
+            metadata_request(Some(metadata.clone())),
+            None,
+        )
+        .await?;
+    let first = fetch_sandbox(&db.pool, sandbox.id).await?.expect("present");
+
+    // Same document again.
+    controller
+        .update(
+            &Db::from(db.pool.clone()),
+            &sandbox,
+            sandbox.id,
+            metadata_request(Some(metadata)),
+            None,
+        )
+        .await?;
+    let repeated = fetch_sandbox(&db.pool, sandbox.id).await?.expect("present");
+    assert_eq!(
+        repeated.updated_at, first.updated_at,
+        "an idempotent PATCH must not bump updated_at"
+    );
+
+    // A genuine edit.
+    let changed: SandboxMetadata = [(
+        "team".to_string(),
+        SandboxMetadataValue::String("platform".to_string()),
+    )]
+    .into_iter()
+    .collect();
+    controller
+        .update(
+            &Db::from(db.pool.clone()),
+            &sandbox,
+            sandbox.id,
+            metadata_request(Some(changed)),
+            None,
+        )
+        .await?;
+    let edited = fetch_sandbox(&db.pool, sandbox.id).await?.expect("present");
+    assert!(
+        edited.updated_at > first.updated_at,
+        "a real change must bump updated_at"
+    );
+    Ok(())
+}
+
+/// Metadata replaces wholesale rather than merging, and an empty document is
+/// a value a caller can actually write.
+#[tokio::test(flavor = "current_thread")]
+async fn update_metadata_replaces_the_whole_document() -> TestResult {
+    let db = pg_test_db().await?;
+    let actor = insert_actor(&db.pool).await?;
+    let sandbox = seed_sandbox(&db.pool, &actor).await?;
+    let controller = direct_sandbox_controller(&db.pool);
+
+    let seeded: SandboxMetadata = [
+        (
+            "team".to_string(),
+            SandboxMetadataValue::String("core".to_string()),
+        ),
+        (
+            "env".to_string(),
+            SandboxMetadataValue::String("prod".to_string()),
+        ),
+    ]
+    .into_iter()
+    .collect();
+    controller
+        .update(
+            &Db::from(db.pool.clone()),
+            &sandbox,
+            sandbox.id,
+            metadata_request(Some(seeded)),
+            None,
+        )
+        .await?;
+
+    let replacement: SandboxMetadata = [(
+        "team".to_string(),
+        SandboxMetadataValue::String("platform".to_string()),
+    )]
+    .into_iter()
+    .collect();
+    controller
+        .update(
+            &Db::from(db.pool.clone()),
+            &sandbox,
+            sandbox.id,
+            metadata_request(Some(replacement.clone())),
+            None,
+        )
+        .await?;
+    let after = fetch_sandbox(&db.pool, sandbox.id).await?.expect("present");
+    assert_eq!(
+        after.metadata, replacement,
+        "the patch replaces the document; `env` must be gone, not merged"
+    );
+
+    controller
+        .update(
+            &Db::from(db.pool.clone()),
+            &sandbox,
+            sandbox.id,
+            metadata_request(Some(SandboxMetadata::new())),
+            None,
+        )
+        .await?;
+    let cleared = fetch_sandbox(&db.pool, sandbox.id).await?.expect("present");
+    assert!(cleared.metadata.is_empty());
+    Ok(())
+}

@@ -19,7 +19,7 @@ template-manager).
 {{/*
 The Rust build the bring-up deploys (`rustBuild`, infra/space/kind/lib/rust-build.sh):
 `test-hooks`, the default, or `release`, whose binaries read no test hook
-(`pplx_space_common_core::env::test_hook`), so no chart renders one for it.
+(`pplx_space_test_hooks::test_hook`), so no chart renders one for it.
 */}}
 {{- define "space-node-service.rustBuild" -}}
 {{- $build := .Values.rustBuild | default "test-hooks" -}}
@@ -56,7 +56,7 @@ app.kubernetes.io/component: {{ .component }}
 `app.kubernetes.io/name` is the node role (space-worker / space-builder) on
 every node-service pod. The API's pod reflector maps that label to a SPACE
 node role but watches only `app.kubernetes.io/component=node-api`
-(crates/l40_api/api/src/controllers/substrate/kubernetes/caches.rs), so only the
+(crates/l40_api/substrate/kubernetes/src/caches.rs), so only the
 node-api pods become node endpoints. `space.pplx.net/node-service` lets the
 harness and diagnostics select every node-service pod at once.
 `space.pplx.net/kind-rust-build`, set when a Kind bring-up names `rustBuild`,
@@ -243,7 +243,7 @@ service by TokenReview. Pair with the credmgr-token volume below.
 Instance-local health socket. Each binary binds it before waiting for its
 service mutex and answers `readiness` (SERVING while passive, NOT_SERVING
 while taking over, then the production socket's verdict) and `liveness`
-(crates/libs/common/svc/src/local_health.rs). It must be on a pod-private
+(crates/l40_api/local/health/src/lib.rs). It must be on a pod-private
 mount, so a surging successor cannot replace its predecessor's socket.
 */}}
 {{- define "space-node-service.healthSocket" -}}
@@ -539,7 +539,7 @@ ad.datadoghq.com/tags: '{"team":"{{ .ctx.Values.node.datadogTeam }}"}'
 {{/*
 Lets the service's ServiceAccount create TokenReviews, which a listener that
 authenticates its callers' projected tokens issues for each one
-(crates/libs/common/svc/src/auth/k8s.rs, auth/build/k8s.rs). Nothing else.
+(crates/l40_api/rpc/auth/src/k8s.rs, build/k8s.rs). Nothing else.
 */}}
 {{- define "space-node-service.tokenReviewRbac" -}}
 apiVersion: rbac.authorization.k8s.io/v1

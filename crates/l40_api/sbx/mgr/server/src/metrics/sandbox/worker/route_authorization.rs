@@ -1,0 +1,193 @@
+//! Route authorization: Space API route tokens, endpoint attestation, route streams and route
+//! identity adoption.
+
+use super::*;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SpaceApiRouteTokenAuthorizationResult {
+    Ok,
+    MissingToken,
+    InvalidToken,
+    Expired,
+    VerifierUnavailable,
+    SandboxMismatch,
+    PurposeMismatch,
+    InvalidSandboxId,
+    LocalIdentityIncomplete,
+    RouteGenerationMismatch,
+    NodeMismatch,
+    SubstrateMismatch,
+    ExecutionGenerationMismatch,
+    ActivationAttemptMismatch,
+    PodUidMismatch,
+    ServicePortMismatch,
+}
+
+impl SpaceApiRouteTokenAuthorizationResult {
+    pub(super) fn as_str(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::MissingToken => "missing_token",
+            Self::InvalidToken => "invalid_token",
+            Self::Expired => "expired",
+            Self::VerifierUnavailable => "verifier_unavailable",
+            Self::SandboxMismatch => "sandbox_mismatch",
+            Self::PurposeMismatch => "purpose_mismatch",
+            Self::InvalidSandboxId => "invalid_sandbox_id",
+            Self::LocalIdentityIncomplete => "local_identity_incomplete",
+            Self::RouteGenerationMismatch => "route_generation_mismatch",
+            Self::NodeMismatch => "node_mismatch",
+            Self::SubstrateMismatch => "substrate_mismatch",
+            Self::ExecutionGenerationMismatch => "execution_generation_mismatch",
+            Self::ActivationAttemptMismatch => "activation_attempt_mismatch",
+            Self::PodUidMismatch => "pod_uid_mismatch",
+            Self::ServicePortMismatch => "service_port_mismatch",
+        }
+    }
+
+    pub(super) const fn disposition(self) -> SpaceApiRouteTokenAuthorizationDisposition {
+        match self {
+            Self::Ok => SpaceApiRouteTokenAuthorizationDisposition::Allowed,
+            Self::RouteGenerationMismatch
+            | Self::NodeMismatch
+            | Self::SubstrateMismatch
+            | Self::ExecutionGenerationMismatch
+            | Self::ActivationAttemptMismatch
+            | Self::PodUidMismatch => {
+                SpaceApiRouteTokenAuthorizationDisposition::RefreshableRejected
+            }
+            Self::MissingToken
+            | Self::InvalidToken
+            | Self::Expired
+            | Self::VerifierUnavailable
+            | Self::SandboxMismatch
+            | Self::PurposeMismatch
+            | Self::InvalidSandboxId
+            | Self::LocalIdentityIncomplete
+            | Self::ServicePortMismatch => {
+                SpaceApiRouteTokenAuthorizationDisposition::TerminalRejected
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum SpaceApiRouteTokenAuthorizationDisposition {
+    Allowed,
+    TerminalRejected,
+    RefreshableRejected,
+}
+
+impl SpaceApiRouteTokenAuthorizationDisposition {
+    pub(super) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Allowed => "allowed",
+            Self::TerminalRejected => "terminal_rejected",
+            Self::RefreshableRejected => "refreshable_rejected",
+        }
+    }
+}
+
+impl fmt::Display for SpaceApiRouteTokenAuthorizationResult {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+pub fn space_api_route_token_authorization(
+    operation: &str,
+    result: SpaceApiRouteTokenAuthorizationResult,
+) {
+    counter(
+        "sandbox.worker.space_api_route_token.authorization",
+        1,
+        &[
+            tag("operation", operation),
+            tag("result", result.as_str()),
+            tag("disposition", result.disposition().as_str()),
+        ],
+    );
+}
+
+metric_vocabulary! {
+    SpacedEndpointAttestationResult {
+        Ok => "ok",
+        DeferredIdentityFreePoolDonor => "deferred_identity_free_pool_donor",
+        LocalBindingRejected => "local_binding_rejected",
+        UdsPeerRejected => "uds_peer_rejected",
+        Unavailable => "unavailable",
+    }
+}
+
+/// One endpoint attestation outcome. `code` is the gRPC code the caller is
+/// answered with (`ok` on success), so a retryable `unavailable` stays
+/// separable from a terminal `internal` within the `unavailable` result.
+pub fn spaced_endpoint_attestation(result: SpacedEndpointAttestationResult, code: &str) {
+    counter(
+        "sandbox.worker.spaced_endpoint.attestation",
+        1,
+        &[tag("result", result.as_str()), tag("code", code)],
+    );
+}
+
+metric_vocabulary! {
+    RouteStreamCloseReason {
+        IdentityChanged => "identity_changed",
+        LifecycleTeardown => "lifecycle_teardown",
+    }
+}
+
+pub fn route_stream_closed(reason: RouteStreamCloseReason) {
+    counter(
+        "sandbox.worker.route_stream.closed",
+        1,
+        &[tag("reason", reason.as_str())],
+    );
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RouteIdentityAdoptionOutcome {
+    Adopted,
+    Inert,
+    Rejected,
+}
+
+metric_vocabulary! {
+    RouteIdentityAdoptionReason {
+        Absent => "absent",
+        Unchanged => "unchanged",
+        Unpublishable => "unpublishable",
+        ProvisionalNotAdopted => "provisional_not_adopted",
+        ControlPlaneMetadata => "control_plane_metadata",
+        ControlPlaneActivation => "control_plane_activation",
+        StaleOrConflict => "stale_or_conflict",
+        PendingReceiptOwnsExecution => "pending_receipt_owns_execution",
+        LifecycleOwnsExecution => "lifecycle_owns_execution",
+        NotFound => "not_found",
+        Internal => "internal",
+    }
+}
+
+impl RouteIdentityAdoptionOutcome {
+    pub(super) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Adopted => "adopted",
+            Self::Inert => "inert",
+            Self::Rejected => "rejected",
+        }
+    }
+}
+
+pub fn route_identity_adoption(
+    outcome: RouteIdentityAdoptionOutcome,
+    reason: RouteIdentityAdoptionReason,
+) {
+    counter(
+        "sandbox.worker.route_identity.adoption",
+        1,
+        &[
+            tag("outcome", outcome.as_str()),
+            tag("reason", reason.as_str()),
+        ],
+    );
+}

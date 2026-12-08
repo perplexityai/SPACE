@@ -8,8 +8,10 @@ pub struct QuarantineRecoveryFence {
     pub execution_generation: ExecutionGeneration,
 }
 
-pub const SUSPEND_PUBLISH_FAILED_NO_ARTIFACT_RUNTIME_GONE: &str =
-    "suspend_publish_failed_no_artifact_runtime_gone";
+pub use pplx_space_sbx_mgr_protocol::{
+    SUSPEND_CAPTURE_UNRESOLVED, SUSPEND_PUBLISH_FAILED_NO_ARTIFACT_RUNTIME_GONE,
+    suspend_evidence_requires_retention,
+};
 
 #[derive(Debug, thiserror::Error)]
 pub enum CompleteCleanupEpisodeError {
@@ -23,8 +25,6 @@ pub enum CompleteCleanupEpisodeError {
     MissingSuspendArtifact,
     #[error("cleanup episode sandbox row disappeared")]
     MissingSandboxRow,
-    #[error("quarantine recovery history insert affected {changed} rows instead of one")]
-    RecoveryHistoryInvariant { changed: usize },
     #[error("quarantine recovery state retirement affected {changed} rows instead of one")]
     RecoveryStateRetirementInvariant { changed: usize },
 }
@@ -37,7 +37,7 @@ pub enum InsertSandboxWithCleanupEpisodeError {
         "sandbox state {sandbox_state} does not match cleanup activation state {activation_state}"
     )]
     ActivationStateMismatch {
-        sandbox_state: SandboxState,
+        sandbox_state: SandboxStatus,
         activation_state: SandboxState,
     },
 }
@@ -157,10 +157,10 @@ pub fn insert_sandbox_with_cleanup_episode_and_route_evidence(
     open_route_activation: Option<&route_activation_claims::OpenRouteActivationClaim>,
     execution: Option<&ExecutionMetadata>,
 ) -> std::result::Result<(), InsertSandboxWithCleanupEpisodeError> {
-    if params.state != episode.activation_state {
+    if params.state != InsertedStatus::Lifecycle(episode.activation_state) {
         return Err(
             InsertSandboxWithCleanupEpisodeError::ActivationStateMismatch {
-                sandbox_state: params.state,
+                sandbox_state: params.state.into(),
                 activation_state: episode.activation_state,
             },
         );
@@ -196,7 +196,7 @@ pub fn charge_prepared_clone_disposal_attempt(
         "UPDATE sandbox_cleanup_episodes SET attempt_count = attempt_count + 1
          WHERE sandbox_id = ?1 AND cleanup_id = ?2 AND completion = 'delete_pool_clone'
            AND phase = 'requested' AND attempt_count < 8
-           AND EXISTS (SELECT 1 FROM sandboxes WHERE id = ?1 AND state IN ('cleanup_required', 'cleanup_failed')
+           AND EXISTS (SELECT 1 FROM sandboxes WHERE id = ?1 AND cleanup_state IS NOT NULL
                AND cleanup_completion = 'delete_pool_clone')",
         params![id, cleanup_id.to_string()],
     )? == 1)
@@ -211,7 +211,7 @@ pub fn rearm_prepared_clone_disposal(
 ) -> Result<bool> {
     let tx = immediate_transaction(conn)?;
     let changed = tx.execute(
-        "UPDATE sandboxes SET state = 'cleanup_required',
+        "UPDATE sandboxes SET state = 'deleting', cleanup_state = 'required',
             cleanup_completion = 'delete_pool_clone', cleanup_keep_filesystem = 0,
             state_changed_at = ?1, updated_at = ?1
          WHERE id = ?2 AND state = 'quarantined' AND EXISTS (
@@ -411,8 +411,9 @@ pub fn retire_stale_armed_cleanup_episode(
     conn: &Connection,
     sandbox_id: &str,
     cleanup_id: SandboxCleanupEpisodeId,
-    observed_state: SandboxState,
+    observed_state: impl Into<SandboxStatus>,
 ) -> Result<bool> {
+    let observed_state = observed_state.into();
     let tx = immediate_transaction(conn)?;
     let Some(episode) = cleanup_episode(&tx, sandbox_id)? else {
         tx.commit()?;
@@ -421,7 +422,7 @@ pub fn retire_stale_armed_cleanup_episode(
     if episode.id != cleanup_id
         || episode.completion == CleanupCompletion::DeletePoolClone
         || episode.requested_at.is_some()
-        || episode.activation_state == observed_state
+        || observed_state.is_unowned(episode.activation_state)
     {
         tx.commit()?;
         return Ok(false);
@@ -435,16 +436,19 @@ pub fn retire_stale_armed_cleanup_episode(
         tx.execute(
             "UPDATE sandboxes
                 SET cleanup_completion = NULL,
-                    cleanup_keep_filesystem = NULL
+                    cleanup_keep_filesystem = NULL,
+                    state = CASE WHEN cleanup_state IS NULL THEN state ELSE 'stopping' END
               WHERE id = ?1
                 AND state = ?2
+                AND cleanup_state IS ?5
                 AND cleanup_completion = ?3
                 AND cleanup_keep_filesystem = ?4",
             params![
                 sandbox_id,
-                observed_state.as_str(),
+                observed_state.lifecycle().as_str(),
                 episode.completion.as_str(),
                 episode.keep_filesystem,
+                observed_state.cleanup().map(CleanupState::as_str),
             ],
         )?;
     }
@@ -481,18 +485,23 @@ pub fn request_cleanup_episode(
     let requested_at = now_epoch_i64()?;
     let changed = tx.execute(
         "UPDATE sandboxes
-            SET state = 'cleanup_required',
+            SET cleanup_state = 'required',
+                state = CASE
+                    WHEN ?4 IN ('delete_row', 'delete_pool_clone') THEN 'deleting'
+                    WHEN ?4 = 'mark_suspended' AND state = 'suspending' THEN 'suspending'
+                    ELSE 'stopping'
+                END,
                 failure_reason = ?1,
                 restore_origin = NULL,
                 restore_phase = NULL,
                 restore_storage_uri = NULL,
                 state_changed_at = CASE
-                    WHEN state != 'cleanup_required' THEN ?2
+                    WHEN cleanup_state IS NOT 'required' THEN ?2
                     ELSE state_changed_at
                 END,
                 updated_at = ?2
           WHERE id = ?3
-            AND state NOT IN ('deleting', 'quarantined')
+            AND unowned_state IS NOT 'deleting' AND state IS NOT 'quarantined'
             AND cleanup_completion = ?4
             AND cleanup_keep_filesystem = ?5",
         params![
@@ -530,16 +539,19 @@ pub fn request_cleanup_episode(
             changed: episode_changed,
         });
     }
+    let requested = current_status(&tx, sandbox_id)?;
     tx.commit()?;
-    emit_sandbox_state_event(
-        sandbox_id,
-        SandboxEventType::CleanupRequested,
-        previous_state.as_ref().map(SandboxState::as_str),
-        reason_code.as_str(),
-        "request_cleanup_episode",
-        SandboxState::CleanupRequired,
-        Some(failure_message),
-    );
+    if let Some(requested) = requested {
+        emit_sandbox_state_event(
+            sandbox_id,
+            SandboxEventType::CleanupRequested,
+            previous_state.map(Ok),
+            reason_code.as_str(),
+            "request_cleanup_episode",
+            requested,
+            Some(failure_message),
+        );
+    }
     Ok(CleanupEpisodeRequestOutcome::Requested)
 }
 
@@ -560,7 +572,7 @@ pub fn record_cleanup_episode_failure(
         params![failure_message, sandbox_id, cleanup_id.to_string()],
     )?;
     let previous_state = if changed == 1 {
-        current_state_label(&tx, sandbox_id)?.and_then(|state| state.parse::<SandboxState>().ok())
+        current_status_if_known(&tx, sandbox_id)?
     } else {
         None
     };
@@ -568,14 +580,14 @@ pub fn record_cleanup_episode_failure(
     if changed == 1 {
         state_changed = tx.execute(
             "UPDATE sandboxes
-                SET state = 'cleanup_failed',
+                SET cleanup_state = 'failed',
                     state_changed_at = CASE
-                        WHEN state != 'cleanup_failed' THEN ?1
+                        WHEN cleanup_state IS NOT 'failed' THEN ?1
                         ELSE state_changed_at
                     END,
                     updated_at = ?1
               WHERE id = ?2
-                AND state IN ('cleanup_required', 'cleanup_failed')
+                AND cleanup_state IS NOT NULL
                 AND cleanup_completion = (
                     SELECT completion FROM sandbox_cleanup_episodes
                      WHERE sandbox_id = ?2 AND cleanup_id = ?3
@@ -584,14 +596,22 @@ pub fn record_cleanup_episode_failure(
         )?;
     }
     tx.commit()?;
-    if state_changed == 1 && previous_state == Some(SandboxState::CleanupRequired) {
+    // The write sets only the cleanup state; the lifecycle under it stays.
+    if state_changed == 1
+        && let Some(
+            previous @ SandboxStatus::Owned {
+                teardown,
+                cleanup: CleanupState::Required,
+            },
+        ) = previous_state
+    {
         emit_sandbox_state_event(
             sandbox_id,
             SandboxEventType::CleanupFailed,
-            Some(SandboxState::CleanupRequired.as_str()),
+            Some(Ok(previous)),
             "activation_cleanup_failed",
             "record_cleanup_episode_failure",
-            SandboxState::CleanupFailed,
+            SandboxStatus::owned(teardown, CleanupState::Failed),
             Some(failure_message),
         );
     }
@@ -612,7 +632,7 @@ db_private_outside_tests! {
               WHERE episode.sandbox_id = ?1
                 AND episode.cleanup_id = ?2
                 AND episode.phase = 'requested'
-                AND sandbox.state IN ('cleanup_required', 'cleanup_failed')
+                AND sandbox.cleanup_state IS NOT NULL
                 AND sandbox.cleanup_completion = episode.completion
                 AND sandbox.cleanup_keep_filesystem = episode.keep_filesystem
          )",
@@ -679,7 +699,7 @@ fn match_quarantine_recovery(
               WHERE qs.sandbox_id = ?1
                 AND qs.source = ?2
                 AND qs.reason_code = ?3
-                AND s.state IN ('cleanup_required', 'cleanup_failed')
+                AND s.cleanup_state IS NOT NULL
                 AND s.current_local_artifact_id = ?4
                 AND s.current_local_artifact_kind = 'full'
                 AND s.current_local_artifact_origin = 'suspend'
@@ -784,6 +804,7 @@ fn apply_cleanup_state(
     let changed = tx.execute(
         "UPDATE sandboxes
             SET state = ?1,
+                cleanup_state = NULL,
                 uid = NULL,
                 slot = NULL,
                 guest_cid = NULL,
@@ -877,7 +898,10 @@ fn apply_cleanup_state(
                     ELSE current_local_artifact_origin
                 END,
                 suspend_predecessor_artifact_id = NULL,
-                state_changed_at = CASE WHEN state IS NOT ?1 THEN ?2 ELSE state_changed_at END,
+                state_changed_at = CASE
+                    WHEN unowned_state IS NOT ?1 THEN ?2
+                    ELSE state_changed_at
+                END,
                 updated_at = ?2
           WHERE id = ?3",
         params![
@@ -915,7 +939,9 @@ fn complete_state_cleanup(
     } else {
         episode.failure_message.as_deref()
     };
-    let previous_state = current_state_label(tx, sandbox_id)?;
+    let previous_state = current_status_or_text(tx, sandbox_id)?
+        .as_ref()
+        .map(episode_status_label);
     let applied = apply_cleanup_state(
         tx,
         sandbox_id,
@@ -948,32 +974,6 @@ fn retire_quarantine_recovery(
     sandbox_id: &str,
     recovery: &QuarantineRecoveryCompletion,
 ) -> std::result::Result<(), CompleteCleanupEpisodeError> {
-    let inserted = tx.execute(
-        "INSERT INTO sandbox_quarantine_history (
-             id, quarantine_id, sandbox_id, occurred_at, source, action,
-             reason_code, message, next_action, evidence_json
-         )
-         SELECT ?1, quarantine_id, sandbox_id, ?2, ?3, ?4,
-                reason_code, 'canonical suspend artifact validated after runtime cleanup',
-                NULL, evidence_json
-           FROM sandbox_quarantine_state
-          WHERE sandbox_id = ?5
-            AND quarantine_id = ?6
-            AND reason_code = ?7",
-        params![
-            recovery.receipt_id.to_string(),
-            now()?,
-            SandboxQuarantineSource::SbxManager.as_str(),
-            SandboxQuarantineHistoryAction::RecoveredToSuspended.as_str(),
-            sandbox_id,
-            recovery.quarantine_id,
-            recovery.reason_code.as_str(),
-        ],
-    )?;
-    if inserted != 1 {
-        return Err(CompleteCleanupEpisodeError::RecoveryHistoryInvariant { changed: inserted });
-    }
-
     let removed = tx.execute(
         "DELETE FROM sandbox_quarantine_state
           WHERE sandbox_id = ?1 AND quarantine_id = ?2",
@@ -1011,7 +1011,7 @@ pub fn complete_cleanup_episode_for_job(
         return Ok(None);
     }
 
-    let previous_state = current_state_label(&tx, sandbox_id)?;
+    let previous_read = current_status_or_text(&tx, sandbox_id)?;
     validate_cleanup_completion_artifact(&tx, sandbox_id, &episode)?;
     let recovery = match match_quarantine_recovery(&tx, sandbox_id, cleanup_id, &episode)? {
         QuarantineRecoveryMatch::NotApplicable => None,
@@ -1026,7 +1026,7 @@ pub fn complete_cleanup_episode_for_job(
         let execution_generation = episode
             .execution_generation
             .or(runtime_execution_generation(&tx, sandbox_id)?);
-        record_execution_delete_receipt(&tx, sandbox_id, execution_generation)?;
+        record_cleanup_execution_delete_receipt(&tx, sandbox_id, execution_generation)?;
         delete_sandbox_child_rows(&tx, sandbox_id)?;
         tx.execute("DELETE FROM sandboxes WHERE id = ?1", params![sandbox_id])
             .map_err(auto_lifecycle_delete_receipts::map_pending_receipt_delete_error)?;
@@ -1056,7 +1056,7 @@ pub fn complete_cleanup_episode_for_job(
     if episode.completion == CleanupCompletion::Quarantine {
         emit_sandbox_quarantined_event(
             sandbox_id,
-            previous_state.as_deref(),
+            previous_read,
             episode
                 .quarantine_reason_code
                 .unwrap_or(SandboxQuarantineReasonCode::RuntimeProbeInconsistent),
@@ -1070,7 +1070,7 @@ pub fn complete_cleanup_episode_for_job(
         emit_sandbox_state_event(
             sandbox_id,
             SandboxEventType::QuarantineRecovered,
-            Some(SandboxState::Quarantined.as_str()),
+            Some(Ok(SandboxState::Quarantined.into())),
             recovery.reason_code.as_str(),
             "complete_cleanup_episode",
             SandboxState::Suspended,
@@ -1096,19 +1096,21 @@ db_private_outside_tests! {
     /// retained rootfs may be the only copy of the sandbox's latest work. The
     /// failure reason is the durable witness for that distinct safety condition.
     fn sandbox_erase_safety(
-        state: SandboxState,
+        state: impl Into<SandboxStatus>,
         cleanup_completion: Option<CleanupCompletion>,
         failure_reason: Option<&str>,
     ) -> SandboxEraseSafety {
-        if state == SandboxState::Suspending
-            || (matches!(
-                state,
-                SandboxState::CleanupRequired | SandboxState::CleanupFailed
-            ) && cleanup_completion == Some(CleanupCompletion::MarkSuspended))
+        let state = state.into();
+        if state.is_unowned(SandboxState::Suspending)
+            || (state.is_cleanup_owned()
+                && cleanup_completion == Some(CleanupCompletion::MarkSuspended))
         {
             SandboxEraseSafety::SuspendPublicationPending
-        } else if matches!(state, SandboxState::Failed | SandboxState::Quarantined)
-            && failure_reason == Some(SUSPEND_PUBLISH_FAILED_NO_ARTIFACT_RUNTIME_GONE)
+        } else if matches!(
+            state.unowned(),
+            Some(SandboxState::Failed | SandboxState::Quarantined)
+        )
+            && suspend_evidence_requires_retention(failure_reason)
         {
             SandboxEraseSafety::RetainedFilesystemOnlyCopy
         } else {
@@ -1317,7 +1319,7 @@ pub fn complete_row_intent_cleanup_for_job(
                 receipt.receipt_id,
             )?;
         }
-        record_execution_delete_receipt(
+        record_cleanup_execution_delete_receipt(
             &tx,
             sandbox_id,
             row.space_api_route_identity.execution_generation,
@@ -1340,7 +1342,7 @@ pub fn complete_row_intent_cleanup_for_job(
     let quarantine_reason = if orphan_cleanup {
         SandboxQuarantineReasonCode::OrphanedSandboxRowMissing
     } else if missing_suspend_artifact
-        || row.failure_reason.as_deref() == Some(SUSPEND_PUBLISH_FAILED_NO_ARTIFACT_RUNTIME_GONE)
+        || suspend_evidence_requires_retention(row.failure_reason.as_deref())
     {
         SandboxQuarantineReasonCode::SuspendSnapshotPublicationFailed
     } else {
@@ -1376,7 +1378,7 @@ pub fn complete_row_intent_cleanup_for_job(
             &tx,
             &QuarantineEpisode {
                 sandbox_id,
-                entered_from_state: Some(row.state.as_str()),
+                entered_from_state: Some(row.state.legacy_label()),
                 source: SandboxQuarantineSource::SbxManager,
                 reason_code: SandboxQuarantineReasonCode::SuspendSnapshotPublicationFailed,
                 reason_message: failure_reason,
@@ -1390,7 +1392,7 @@ pub fn complete_row_intent_cleanup_for_job(
             &tx,
             &QuarantineEpisode {
                 sandbox_id,
-                entered_from_state: Some(row.state.as_str()),
+                entered_from_state: Some(row.state.legacy_label()),
                 source: SandboxQuarantineSource::SbxManager,
                 reason_code: quarantine_reason,
                 reason_message: failure_reason,
@@ -1416,7 +1418,7 @@ pub fn complete_row_intent_cleanup_for_job(
     if missing_suspend_artifact || quarantine_completion {
         emit_sandbox_quarantined_event(
             sandbox_id,
-            Some(row.state.as_str()),
+            Some(Ok(row.state)),
             quarantine_reason,
             "complete_row_intent_cleanup",
             None,
@@ -1453,10 +1455,7 @@ pub fn quarantine_cleanup_episode_for_job(
         tx.commit()?;
         return Ok(false);
     };
-    if !matches!(
-        row.state,
-        SandboxState::CleanupRequired | SandboxState::CleanupFailed
-    ) {
+    if !row.state.is_cleanup_owned() {
         tx.commit()?;
         return Ok(false);
     }
@@ -1469,6 +1468,7 @@ pub fn quarantine_cleanup_episode_for_job(
     let changed = tx.execute(
         "UPDATE sandboxes
             SET state = 'quarantined',
+                cleanup_state = NULL,
                 failure_reason = ?1,
                 cleanup_completion = NULL,
                 cleanup_keep_filesystem = NULL,
@@ -1482,15 +1482,17 @@ pub fn quarantine_cleanup_episode_for_job(
                 updated_at = ?2
           WHERE id = ?3
             AND state = ?4
+            AND cleanup_state IS ?7
             AND cleanup_completion = ?5
             AND cleanup_keep_filesystem = ?6",
         params![
             reason,
             timestamp,
             sandbox_id,
-            row.state.as_str(),
+            row.state.lifecycle().as_str(),
             episode.completion.as_str(),
             episode.keep_filesystem,
+            row.state.cleanup().map(CleanupState::as_str),
         ],
     )?;
     if changed == 1 {
@@ -1499,7 +1501,7 @@ pub fn quarantine_cleanup_episode_for_job(
             &tx,
             &QuarantineEpisode {
                 sandbox_id,
-                entered_from_state: Some(row.state.as_str()),
+                entered_from_state: Some(row.state.legacy_label()),
                 source: SandboxQuarantineSource::SbxManager,
                 reason_code,
                 reason_message: Some(&reason),
@@ -1524,13 +1526,107 @@ pub fn quarantine_cleanup_episode_for_job(
     if changed == 1 {
         emit_sandbox_quarantined_event(
             sandbox_id,
-            Some(row.state.as_str()),
+            Some(Ok(row.state)),
             reason_code,
             "quarantine_cleanup_episode",
             Some(&reason),
         );
     }
     Ok(changed == 1)
+}
+
+/// Retain a terminal or expired suspend handoff as quarantine and finish its
+/// cleanup job atomically. Refused execution/artifact owners change no rows.
+pub fn quarantine_refused_suspend_backup(
+    conn: &Connection,
+    expected: &SandboxRow,
+    artifact: LocalArtifactId,
+    reason: &str,
+    job_id: Option<&JobId>,
+) -> std::result::Result<bool, MarkQuarantinedError> {
+    let tx = immediate_transaction(conn)?;
+    if let Some(id) = job_id {
+        let Some(job) = cleanup_jobs::get_job(&tx, id)? else {
+            return Ok(false);
+        };
+        let work = cleanup_jobs::decode(&job.payload).map_err(Error::to_sql_conversion)?;
+        if job.kind != cleanup_jobs::KIND
+            || job.status != pplx_space_common_jobs::JobStatus::Running.as_str()
+            || work.sandbox_id.to_string() != expected.id
+            || work.uuid8 != expected.uuid8
+            || work.execution_generation != expected.space_api_route_identity.execution_generation
+            || work.cleanup_id.is_some()
+            || work.completion != CleanupCompletion::MarkSuspended
+            || !work.keep_filesystem
+            || work
+                .published_artifact
+                .as_ref()
+                .is_some_and(|(id, _)| *id != artifact)
+        {
+            return Ok(false);
+        }
+    }
+    let timestamp = now()?;
+    let changed = tx.execute(
+        "UPDATE sandboxes
+         SET state = 'quarantined', cleanup_state = NULL, failure_reason = ?1,
+             cleanup_completion = NULL, cleanup_keep_filesystem = NULL,
+             suspend_predecessor_artifact_id = NULL,
+             state_changed_at = ?2, updated_at = ?2
+         WHERE id = ?3 AND state = 'suspending'
+           AND cleanup_state IN ('required', 'failed')
+           AND (suspend_attempt_artifact_id IS NULL OR suspend_attempt_artifact_id = ?7)
+           AND uuid8 = ?4 AND node_execution_id IS ?5
+           AND space_api_route_execution_generation IS ?6
+           AND current_local_artifact_id = ?7
+           AND current_local_artifact_kind = 'full'
+           AND current_local_artifact_origin = 'suspend'
+           AND cleanup_completion = 'mark_suspended'
+           AND cleanup_keep_filesystem = TRUE
+           AND NOT EXISTS (SELECT 1 FROM sandbox_cleanup_episodes WHERE sandbox_id = ?3)",
+        params![
+            reason,
+            timestamp,
+            expected.id,
+            expected.uuid8.as_str(),
+            expected.node_execution_id.map(|id| id.to_string()),
+            expected
+                .space_api_route_identity
+                .execution_generation
+                .map(|g| g.get()),
+            artifact.to_string()
+        ],
+    )?;
+    if changed == 0 {
+        return Ok(false);
+    }
+    route_activation_claims::close_claim(&tx, &expected.id)?;
+    insert_new_quarantine_episode(
+        &tx,
+        &QuarantineEpisode {
+            sandbox_id: &expected.id,
+            entered_from_state: Some(expected.state.legacy_label()),
+            source: SandboxQuarantineSource::SbxManager,
+            reason_code: SandboxQuarantineReasonCode::SuspendSnapshotPublicationFailed,
+            reason_message: Some(reason),
+            next_action: SandboxQuarantineNextAction::RequiresOperatorAttention,
+            timestamp: &timestamp,
+        },
+    )?;
+    cleanup_jobs::finish_in_transaction(
+        &tx,
+        job_id,
+        &cleanup_jobs::CleanupOutcome::Quarantined(reason.to_owned()),
+    )?;
+    tx.commit()?;
+    emit_sandbox_quarantined_event(
+        &expected.id,
+        Some(Ok(expected.state)),
+        SandboxQuarantineReasonCode::SuspendSnapshotPublicationFailed,
+        "quarantine_refused_suspend_backup",
+        Some(reason),
+    );
+    Ok(true)
 }
 
 pub fn mark_cleanup_required(
@@ -1542,11 +1638,8 @@ pub fn mark_cleanup_required(
 ) -> Result<()> {
     let reason = reason.trim();
     let reason = (!reason.is_empty()).then_some(reason);
-    let previous_state = current_state_label(conn, id)?;
-    let previous_state_value = previous_state
-        .as_deref()
-        .and_then(|state| state.parse::<SandboxState>().ok());
-    if generic_writer_transition_blocked(previous_state_value, SandboxState::CleanupRequired) {
+    let previous_state = current_status_if_known(conn, id)?;
+    if quarantine_blocks_cleanup(previous_state) {
         tracing::warn!(
             sandbox_id = %id,
             "ignored mark_cleanup_required because sandbox is quarantined"
@@ -1555,7 +1648,12 @@ pub fn mark_cleanup_required(
     }
     conn.execute(
         "UPDATE sandboxes
-         SET state = 'cleanup_required',
+         SET cleanup_state = 'required',
+             state = CASE
+                 WHEN ?2 IN ('delete_row', 'delete_pool_clone') THEN 'deleting'
+                 WHEN ?2 = 'mark_suspended' AND state = 'suspending' THEN 'suspending'
+                 ELSE 'stopping'
+             END,
              failure_reason = ?1,
              cleanup_completion = ?2,
              cleanup_keep_filesystem = ?3,
@@ -1563,7 +1661,7 @@ pub fn mark_cleanup_required(
              restore_phase = NULL,
              restore_storage_uri = NULL,
              state_changed_at = CASE
-                 WHEN state != 'cleanup_required' THEN ?4
+                 WHEN cleanup_state IS NOT 'required' THEN ?4
                  ELSE state_changed_at
              END,
              updated_at = ?4
@@ -1591,7 +1689,7 @@ pub fn mark_cleanup_required_if_no_intent(
 pub fn mark_cleanup_required_if_no_intent_in_state(
     conn: &Connection,
     id: &str,
-    expected_state: SandboxState,
+    expected_state: impl Into<SandboxStatus>,
     keep_filesystem: bool,
     completion: CleanupCompletion,
     reason: &str,
@@ -1602,7 +1700,7 @@ pub fn mark_cleanup_required_if_no_intent_in_state(
         keep_filesystem,
         completion,
         reason,
-        Some(expected_state),
+        Some(expected_state.into()),
     )
 }
 
@@ -1612,15 +1710,13 @@ fn mark_cleanup_required_if_no_intent_inner(
     keep_filesystem: bool,
     completion: CleanupCompletion,
     reason: &str,
-    expected_state: Option<SandboxState>,
+    expected_state: Option<SandboxStatus>,
 ) -> Result<bool> {
     let reason = reason.trim();
     let reason = (!reason.is_empty()).then_some(reason);
-    let previous_state = current_state_label(conn, id)?;
-    let previous_state_value = previous_state
-        .as_deref()
-        .and_then(|state| state.parse::<SandboxState>().ok());
-    if generic_writer_transition_blocked(previous_state_value, SandboxState::CleanupRequired) {
+    let previous_read = current_status_or_text(conn, id)?;
+    let previous_state = previous_read.clone().and_then(Result::ok);
+    if quarantine_blocks_cleanup(previous_state) {
         tracing::warn!(
             sandbox_id = %id,
             "ignored mark_cleanup_required_if_no_intent because sandbox is quarantined"
@@ -1629,7 +1725,12 @@ fn mark_cleanup_required_if_no_intent_inner(
     }
     let changed = conn.execute(
         "UPDATE sandboxes
-         SET state = 'cleanup_required',
+         SET cleanup_state = 'required',
+             state = CASE
+                 WHEN ?2 IN ('delete_row', 'delete_pool_clone') THEN 'deleting'
+                 WHEN ?2 = 'mark_suspended' AND state = 'suspending' THEN 'suspending'
+                 ELSE 'stopping'
+             END,
              failure_reason = ?1,
              cleanup_completion = ?2,
              cleanup_keep_filesystem = ?3,
@@ -1637,7 +1738,7 @@ fn mark_cleanup_required_if_no_intent_inner(
              restore_phase = NULL,
              restore_storage_uri = NULL,
              state_changed_at = CASE
-                 WHEN state != 'cleanup_required' THEN ?4
+                 WHEN cleanup_state IS NOT 'required' THEN ?4
                  ELSE state_changed_at
              END,
              updated_at = ?4
@@ -1645,24 +1746,29 @@ fn mark_cleanup_required_if_no_intent_inner(
            AND state != 'quarantined'
            AND cleanup_completion IS NULL
            AND cleanup_keep_filesystem IS NULL
-           AND (?6 IS NULL OR state = ?6)",
+           AND (?6 IS NULL OR (state = ?6 AND cleanup_state IS ?7))",
         params![
             reason,
             completion.as_str(),
             keep_filesystem,
             now()?,
             id,
-            expected_state.map(|state| state.as_str()),
+            expected_state.map(|state| state.lifecycle().as_str()),
+            expected_state
+                .and_then(|state| state.cleanup())
+                .map(CleanupState::as_str),
         ],
     )?;
-    if changed == 1 {
+    if changed == 1
+        && let Some(requested) = current_status_if_known(conn, id)?
+    {
         emit_sandbox_state_event(
             id,
             SandboxEventType::CleanupRequested,
-            previous_state.as_deref(),
+            previous_read,
             reason.unwrap_or("cleanup_required"),
             "mark_cleanup_required_if_no_intent",
-            SandboxState::CleanupRequired,
+            requested,
             None,
         );
     }
@@ -1679,6 +1785,12 @@ pub fn set_cleanup_intent(
         "UPDATE sandboxes
          SET cleanup_completion = ?1,
              cleanup_keep_filesystem = ?2,
+             state = CASE
+                 WHEN cleanup_state IS NULL THEN state
+                 WHEN ?1 IN ('delete_row', 'delete_pool_clone') THEN 'deleting'
+                 WHEN ?1 = 'mark_suspended' AND state = 'suspending' THEN 'suspending'
+                 ELSE 'stopping'
+             END,
              updated_at = ?3
          WHERE id = ?4
            AND NOT EXISTS (
@@ -1698,11 +1810,9 @@ pub fn mark_cleanup_failed(
 ) -> Result<bool> {
     let reason = reason.trim();
     let reason = (!reason.is_empty()).then_some(reason);
-    let previous_state = current_state_label(conn, id)?;
-    let previous_state_value = previous_state
-        .as_deref()
-        .and_then(|state| state.parse::<SandboxState>().ok());
-    if generic_writer_transition_blocked(previous_state_value, SandboxState::CleanupFailed) {
+    let previous_read = current_status_or_text(conn, id)?;
+    let previous_state = previous_read.clone().and_then(Result::ok);
+    if quarantine_blocks_cleanup(previous_state) {
         tracing::warn!(
             sandbox_id = %id,
             "ignored mark_cleanup_failed because sandbox is quarantined"
@@ -1711,12 +1821,17 @@ pub fn mark_cleanup_failed(
     }
     let changed = conn.execute(
         "UPDATE sandboxes
-         SET state = 'cleanup_failed',
+         SET cleanup_state = 'failed',
+             state = CASE
+                 WHEN ?2 IN ('delete_row', 'delete_pool_clone') THEN 'deleting'
+                 WHEN ?2 = 'mark_suspended' AND state = 'suspending' THEN 'suspending'
+                 ELSE 'stopping'
+             END,
              failure_reason = ?1,
              cleanup_completion = ?2,
              cleanup_keep_filesystem = ?3,
              state_changed_at = CASE
-                 WHEN state != 'cleanup_failed' THEN ?4
+                 WHEN cleanup_state IS NOT 'failed' THEN ?4
                  ELSE state_changed_at
              END,
              updated_at = ?4
@@ -1724,26 +1839,30 @@ pub fn mark_cleanup_failed(
            AND state != 'quarantined'",
         params![reason, completion.as_str(), keep_filesystem, now()?, id],
     )?;
-    if changed != 0 && previous_state_value != Some(SandboxState::CleanupFailed) {
+    if changed != 0
+        && previous_state.is_none_or(|previous| previous.cleanup() != Some(CleanupState::Failed))
+        && let Some(failed) = current_status_if_known(conn, id)?
+    {
         emit_sandbox_state_event(
             id,
             SandboxEventType::CleanupFailed,
-            previous_state.as_deref(),
+            previous_read,
             "cleanup_failed",
             "mark_cleanup_failed",
-            SandboxState::CleanupFailed,
+            failed,
             reason,
         );
     }
     Ok(changed != 0)
 }
 
-#[cfg(any(test, feature = "test-support"))]
-pub fn clear_cleanup_intent(conn: &Connection, id: &str) -> Result<()> {
+#[cfg(test)]
+pub(crate) fn clear_cleanup_intent(conn: &Connection, id: &str) -> Result<()> {
     conn.execute(
         "UPDATE sandboxes
          SET cleanup_completion = NULL,
              cleanup_keep_filesystem = NULL,
+             state = CASE WHEN cleanup_state IS NULL THEN state ELSE 'stopping' END,
              updated_at = ?1
          WHERE id = ?2",
         params![now()?, id],
@@ -1803,15 +1922,21 @@ db_private_outside_tests! {
     ) -> Result<bool> {
         let intent = conn
             .query_row(
-                sql!("SELECT state, cleanup_completion FROM sandboxes WHERE id = ?1"),
+                sql!("SELECT state, cleanup_completion, cleanup_state FROM sandboxes WHERE id = ?1"),
                 [id],
-                |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                    ))
+                },
             )
             .optional()?;
-        let Some((state, intent)) = intent else {
+        let Some((state, intent, cleanup)) = intent else {
             return Ok(false);
         };
-        let Ok(state) = state.parse::<SandboxState>() else {
+        let Some(state) = SandboxStatus::from_columns(&state, cleanup.as_deref()) else {
             return Ok(false);
         };
         let intent = intent
@@ -1846,9 +1971,10 @@ pub fn list_requested_cleanup_recovery_candidate_ids(conn: &Connection) -> Resul
                          sandbox.cleanup_completion IS NULL
                          AND sandbox.cleanup_keep_filesystem IS NULL
                          AND (
-                              sandbox.state IN ('stopping', 'deleting', 'cleanup_required')
+                              sandbox.unowned_state IN ('stopping', 'deleting')
+                              OR sandbox.cleanup_state = 'required'
                               OR (
-                                   sandbox.state = 'cleanup_failed'
+                                   sandbox.cleanup_state = 'failed'
                                    AND (
                                         sandbox.uid IS NOT NULL
                                         OR sandbox.slot IS NOT NULL
@@ -1935,9 +2061,10 @@ db_private_outside_tests! {
                          sandbox.cleanup_completion IS NULL
                          AND sandbox.cleanup_keep_filesystem IS NULL
                          AND (
-                              sandbox.state IN ('stopping', 'deleting', 'cleanup_required')
+                              sandbox.unowned_state IN ('stopping', 'deleting')
+                              OR sandbox.cleanup_state = 'required'
                               OR (
-                                   sandbox.state = 'cleanup_failed'
+                                   sandbox.cleanup_state = 'failed'
                                    AND (
                                         sandbox.uid IS NOT NULL
                                         OR sandbox.slot IS NOT NULL

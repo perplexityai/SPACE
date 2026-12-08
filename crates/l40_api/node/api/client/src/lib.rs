@@ -1,5 +1,6 @@
 pub mod activation;
 pub mod cluster;
+pub mod connected;
 pub mod node_status_freshness;
 
 pub mod proto {
@@ -28,7 +29,7 @@ use pplx_space_common_grpc::{
 };
 use tonic::transport::{Channel, Endpoint};
 
-pub use pplx_space_common_core::operation_budget::RuntimeOperationBudget as NodeApiOperationBudget;
+pub use pplx_space_rpc_contracts::operation_budget::RuntimeOperationBudget as NodeApiOperationBudget;
 
 type NodeApiConnectFuture = Pin<
     Box<
@@ -56,12 +57,7 @@ pub const NODE_API_DRAINING_MESSAGE: &str = "node-api draining";
 /// Most environments one `RuntimeProvisioningRecipe` may list. node-ctl
 /// refuses a larger recipe whole, installing none of it.
 pub const MAX_RECIPE_ENVIRONMENTS: usize = 32;
-/// HTTP/2 connection window for a node-api connection that carries many
-/// callers' streams at once: 16 default-sized (2 MiB) stream windows, so
-/// concurrent calls share a larger buffer. It bounds the response data one
-/// connection can buffer; each stream's share stays within its stream window.
-/// Callers opt in per connection; others keep the transport default.
-pub const MULTIPLEXED_CONNECTION_WINDOW_BYTES: u32 = 32 * 1024 * 1024;
+pub use pplx_space_common_grpc::MULTIPLEXED_CONNECTION_WINDOW_BYTES;
 
 const LOCAL_ENDPOINT_URI: &str = "http://[::]:50051";
 
@@ -294,6 +290,22 @@ pub fn configure_node_api_endpoint(endpoint: Endpoint, config: NodeApiEndpointCo
     } else {
         endpoint
     }
+}
+
+/// What a node-api connection that is kept and shared needs, on top of
+/// [`configure_node_api_endpoint`]: one connection per runtime endpoint that
+/// carries many callers' calls and outlives each of them.
+///
+/// - It pings while idle too, so a connection whose far end went away without
+///   a FIN, as a deleted pod's whose address a later pod can be given, is
+///   closed within the keep-alive interval and timeout. The next call then
+///   dials the endpoint anew, rather than waiting out the keep-alive timeout
+///   on a connection nothing answers or failing at once on one that is reset.
+/// - Its concurrent streams share [`MULTIPLEXED_CONNECTION_WINDOW_BYTES`].
+pub fn configure_kept_node_api_endpoint(endpoint: Endpoint) -> Endpoint {
+    endpoint
+        .keep_alive_while_idle(true)
+        .initial_connection_window_size(MULTIPLEXED_CONNECTION_WINDOW_BYTES)
 }
 
 fn configure_node_ctl_endpoint(endpoint: Endpoint) -> Endpoint {
@@ -709,15 +721,11 @@ async fn connect_node_ctl_channel() -> Result<Channel, tonic::transport::Error> 
     let endpoint = configure_node_ctl_endpoint(
         Endpoint::try_from(LOCAL_ENDPOINT_URI).expect("static endpoint URI is valid"),
     );
-    endpoint
-        .connect_with_connector(tower::service_fn(|_| async {
-            let stream = tokio::net::UnixStream::connect(
-                pplx_space_common_core::host::linux::paths::NODE_CTL_SOCKET,
-            )
-            .await?;
-            Ok::<_, std::io::Error>(hyper_util::rt::TokioIo::new(stream))
-        }))
-        .await
+    pplx_space_common_grpc::connect_uds_endpoint(
+        std::path::Path::new(pplx_space_host_layout::paths::NODE_CTL_SOCKET),
+        endpoint,
+    )
+    .await
 }
 
 /// Connect to the node-ctl gRPC service over its node-local Unix socket.
@@ -728,7 +736,7 @@ pub async fn connect_node_ctl() -> Result<NodeCtlGrpcClient, pplx_space_common_g
     );
     let channel = pplx_space_common_grpc::connect_uds_channel_with_endpoint_with_retry(
         "node-ctl",
-        std::path::Path::new(pplx_space_common_core::host::linux::paths::NODE_CTL_SOCKET),
+        std::path::Path::new(pplx_space_host_layout::paths::NODE_CTL_SOCKET),
         endpoint,
         pplx_space_common_grpc::DEFAULT_GRPC_CONNECT_RETRY_POLICY,
     )

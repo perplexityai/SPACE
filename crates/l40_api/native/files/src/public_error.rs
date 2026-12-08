@@ -1,6 +1,6 @@
 //! The Native public error each file request failure answers with.
 
-use pplx_space_metrics::response::{ResponseKind, ResponseOrigin};
+use pplx_space_public_api_http::metrics::{ResponseKind, ResponseOrigin};
 use pplx_space_public_api_http::{PublicApiError, with_retry_after_hint};
 
 use crate::{FileCallError, FileCallErrorKind, FileRequestError, FingerprintError};
@@ -25,6 +25,13 @@ impl From<FileCallError> for PublicApiError {
             FileCallErrorKind::PathNotFound(message) => Self::path_not_found(message),
             FileCallErrorKind::NotFound(message) => Self::not_found(message),
             FileCallErrorKind::Conflict(message) => Self::conflict(message),
+            FileCallErrorKind::SandboxNotRunning {
+                sandbox_id,
+                lifecycle,
+            } => Self::sandbox_not_running(
+                pplx_space_public_api::PublicSandboxId::from(sandbox_id),
+                &pplx_space_public_api::SandboxLifecycleState::from(lifecycle),
+            ),
             FileCallErrorKind::FailedPrecondition(message) => Self::failed_precondition(message),
             FileCallErrorKind::RateLimited {
                 message,

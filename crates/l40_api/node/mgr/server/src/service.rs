@@ -5,10 +5,10 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwapOption;
-use pplx_space_common_core::types::SandboxId;
-use pplx_space_common_svc::core::host::linux::identities::{gids, group_names, user_names};
-use pplx_space_common_svc::{LocalRole, UdsPeerAccount, UdsPeerAuthorizer, UdsPeerPrincipal};
+use pplx_space_host_layout::{identities::gids, identities::group_names, identities::user_names};
 use pplx_space_node_runtime_core::runtime_inventory::{RuntimeInventory, RuntimeInventoryError};
+use pplx_space_sandbox_model::SandboxId;
+use pplx_space_uds_peer_auth::{LocalRole, UdsPeerAccount, UdsPeerAuthorizer, UdsPeerPrincipal};
 use tonic::{Request, Response, Status};
 
 use crate::disk_admission::DiskAdmission;
@@ -71,10 +71,10 @@ const FIRECRACKER_API_SOCKET_TIMEOUT: Duration = Duration::from_secs(5);
 const FIRECRACKER_VM_STATE_TIMEOUT: Duration = Duration::from_millis(250);
 const FIRECRACKER_VSOCK_POLL: Duration = Duration::from_millis(50);
 const FIRECRACKER_VSOCK_TIMEOUT: Duration = Duration::from_secs(1);
-const RUN_DIR: &str = pplx_space_common_core::host::linux::paths::SANDBOX_RUN_DIR;
-const CACHE_DIR: &str = pplx_space_common_core::host::linux::paths::SANDBOX_CACHE_DIR;
-const TEMPLATE_DIR: &str = pplx_space_common_core::host::linux::paths::TEMPLATE_DIR;
-const JAIL_DIR: &str = pplx_space_common_core::host::linux::paths::FIRECRACKER_JAIL_DIR;
+const RUN_DIR: &str = pplx_space_host_layout::paths::SANDBOX_RUN_DIR;
+const CACHE_DIR: &str = pplx_space_host_layout::paths::SANDBOX_CACHE_DIR;
+const TEMPLATE_DIR: &str = pplx_space_host_layout::paths::TEMPLATE_DIR;
+const JAIL_DIR: &str = pplx_space_host_layout::paths::FIRECRACKER_JAIL_DIR;
 
 const ALLOW_NODE_STATUS: &[UdsPeerPrincipal] = &[
     UdsPeerPrincipal::Root,
@@ -82,6 +82,16 @@ const ALLOW_NODE_STATUS: &[UdsPeerPrincipal] = &[
     UdsPeerPrincipal::Service(user_names::SPACE_SBXMGR),
     UdsPeerPrincipal::Service(user_names::SPACE_NODEAPI),
     UdsPeerPrincipal::Service(user_names::SPACE_NODECTL),
+];
+/// Node-status readers, plus template-manager, which reads the environments
+/// the node can run to warm and pool their template builds.
+const ALLOW_EXECUTION_INVENTORY: &[UdsPeerPrincipal] = &[
+    UdsPeerPrincipal::Root,
+    UdsPeerPrincipal::Role(LocalRole::Observer),
+    UdsPeerPrincipal::Service(user_names::SPACE_SBXMGR),
+    UdsPeerPrincipal::Service(user_names::SPACE_NODEAPI),
+    UdsPeerPrincipal::Service(user_names::SPACE_NODECTL),
+    UdsPeerPrincipal::Service(user_names::SPACE_TMPLMGR),
 ];
 const ALLOW_NODE_ADMIN: &[UdsPeerPrincipal] = &[
     UdsPeerPrincipal::Root,
@@ -181,7 +191,15 @@ const MAX_BLOCKING_PROBES: usize = 4;
 /// Retained-source inspections keep their slot until a stuck filesystem call
 /// returns, even after the caller's deadline. A separate pool keeps them from
 /// exhausting the diagnostic lane that orphan evidence and size probes use.
-const MAX_SEND_SOURCE_INSPECTIONS: usize = 4;
+///
+/// The bound caps how many blocking-pool threads a stuck filesystem can pin
+/// (64 of Tokio's default 512); it does not pace callers. The lane refuses
+/// rather than waits, and sandbox-manager rolls a suspend back when its
+/// inspection is refused, so the bound must comfortably admit the 20 suspends
+/// that sandbox-manager's drain window and idle auto-suspend scheduler can
+/// have in flight, plus its background recovery and cleanup passes, which
+/// inspect at most 2 sources at a time each.
+const MAX_SEND_SOURCE_INSPECTIONS: usize = 64;
 /// Concurrent cache artifact deletions. Deletion runs as blocking filesystem
 /// work that outlives a cancelled caller, so the bound belongs here, held by
 /// the closure that does the work, not with any one caller's admission.
@@ -205,6 +223,9 @@ pub struct NodeManagerService {
     send_source_locks: SandboxCgroupFamilyLocks,
     send_source_slots: std::sync::Arc<tokio::sync::Semaphore>,
     artifact_work: Option<std::sync::Arc<filesystem_work::ArtifactWork>>,
+    /// Cancels admitted artifact mutations. Shutdown leaves them running and
+    /// cancels them only once the drain budget runs out.
+    artifact_work_cancel: tokio_util::sync::CancellationToken,
     /// Shared drain ownership for detached mutations and lifecycle permits.
     device_op_tasks: tokio_util::task::TaskTracker,
     blocking_probe_slots: std::sync::Arc<tokio::sync::Semaphore>,
@@ -228,6 +249,10 @@ pub struct NodeManagerService {
     cleanup_operations: cleanup_inspect::CleanupOperationRegistry,
     orphan_inventory: orphan_inventory::OrphanInventory,
     snapshot_inventory: snapshot_inventory::SnapshotInventory,
+    #[cfg(test)]
+    encrypted_capture_io: Option<snapshots::EncryptedCaptureTestIo>,
+    #[cfg(target_os = "linux")]
+    firewall_sync: Option<std::sync::Arc<firewall_sync::FirewallSync>>,
 }
 
 type SandboxCgroupGateLock = std::sync::Arc<tokio::sync::RwLock<()>>;
@@ -318,9 +343,9 @@ impl NodeManagerService {
         &self,
         request: Request<GetExecutionInventoryRequest>,
     ) -> Result<Response<pplx_space_execution_common::proto::NodeExecutionInventory>, Status> {
-        self.authorize_peer(&request, "GetExecutionInventory", ALLOW_NODE_STATUS)?;
+        self.authorize_peer(&request, "GetExecutionInventory", ALLOW_EXECUTION_INVENTORY)?;
         // Before discovery, so a node that can't report inventory still reports this.
-        pplx_space_metrics::node_manager::execution_policy_record_unreadable(
+        crate::metrics::node_manager::execution_policy_record_unreadable(
             self.execution_policy().cluster_policy_unreadable(),
         );
         let inventory = self.runtime_inventory().await?;
@@ -359,7 +384,7 @@ impl NodeManagerService {
         settings: crate::config::ServiceSettings,
         task_tracker: tokio_util::task::TaskTracker,
         shutdown_token: tokio_util::sync::CancellationToken,
-        startup_ownership: std::sync::Arc<pplx_space_common_svc::service_mutex::ServiceMutex>,
+        startup_ownership: std::sync::Arc<pplx_space_service_mutex::ServiceMutex>,
     ) -> Result<Self, crate::slot_pool::PoolOpenError> {
         // Compiled pins are immutable for the lifetime of this process. Retain
         // unsupported-host errors for execution and mutation admission as well.
@@ -426,6 +451,7 @@ impl NodeManagerService {
             send_source_locks: Default::default(),
             send_source_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(4)),
             artifact_work: None,
+            artifact_work_cancel: tokio_util::sync::CancellationToken::new(),
             blocking_probe_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(
                 MAX_BLOCKING_PROBES,
             )),
@@ -454,6 +480,10 @@ impl NodeManagerService {
             cleanup_operations: cleanup_inspect::CleanupOperationRegistry::new(task_tracker),
             orphan_inventory: orphan_inventory::OrphanInventory::default(),
             snapshot_inventory: snapshot_inventory::SnapshotInventory::default(),
+            #[cfg(test)]
+            encrypted_capture_io: None,
+            #[cfg(target_os = "linux")]
+            firewall_sync: None,
         })
     }
 
@@ -606,7 +636,9 @@ impl NodeManagerService {
 
     fn adopt_validated_lease(&self, sandbox_id: &str, expected: &SlotInfo) -> Result<(), Status> {
         if self.pool.shutdown_token.is_cancelled() {
-            return Err(Status::unavailable("node-manager is shutting down"));
+            return Err(Status::unavailable(
+                pplx_space_node_mgr_client::SHUTTING_DOWN_MESSAGE,
+            ));
         }
         self.pool
             .adopt_lease(sandbox_id, expected)
@@ -624,7 +656,10 @@ impl NodeManagerService {
         self.pool
             .try_claim_sandbox_mutation(sandbox_id)
             .ok_or_else(|| {
-                Status::unavailable("sandbox host mutation or reset is in progress; retry")
+                Status::unavailable(format!(
+                    "sandbox host mutation or reset {}",
+                    pplx_space_rpc_contracts::artifact_backup_signals::NODE_MANAGER_SANDBOX_BUSY_MARKER
+                ))
             })
     }
 
@@ -725,7 +760,9 @@ impl NodeManagerService {
         self.peer_authorizer
             .authorize_request(request, operation, allowed)?;
         if self.pool.shutdown_token.is_cancelled() {
-            return Err(Status::unavailable("node-manager is shutting down"));
+            return Err(Status::unavailable(
+                pplx_space_node_mgr_client::SHUTTING_DOWN_MESSAGE,
+            ));
         }
         Ok(())
     }
@@ -733,12 +770,14 @@ impl NodeManagerService {
 
 /// Validate sandbox_id is a safe UUID-like string (prevents path traversal).
 mod adapter;
-mod artifact_fs;
+pub(crate) mod artifact_fs;
 pub mod btrfs_balance;
 mod btrfs_delegation;
 mod btrfs_send_source;
-mod btrfs_send_stream;
+use pplx_space_btrfs::send_stream as btrfs_send_stream;
 mod btrfs_send_transport;
+#[cfg(target_os = "linux")]
+pub(crate) mod cgroup_oom;
 pub mod cgroup_reclaim;
 #[cfg(test)]
 mod claim_contention_tests;
@@ -751,12 +790,15 @@ mod encrypted_volumes;
 mod endpoint_attestation;
 mod execution_fence;
 mod execution_policy;
+mod firewall_sync;
 mod gateway_isolation;
 mod launch_prepare;
 mod network_helpers;
 pub mod network_pool_metrics;
 mod node_artifacts;
+pub mod node_cpu_metrics;
 pub mod node_disk_metrics;
+pub mod node_memory_metrics;
 mod orphan_inventory;
 mod permission_tree;
 mod prepared_rootfs;
@@ -770,6 +812,7 @@ pub(crate) mod validation;
 
 pub(crate) use cleanup_helpers::RetainedCacheCleanupError;
 pub(crate) use cleanup_helpers::neutralize_retained_cache_owned_by_uid;
+pub(crate) use firewall_sync::SYNC_ENABLED_ENV as FIREWALL_RULES_SYNC_ENABLED_ENV;
 use network_helpers::*;
 
 use crate::snapshot_request::{StateCapture, StateRestore};

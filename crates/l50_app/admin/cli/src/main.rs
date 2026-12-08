@@ -4,12 +4,16 @@ use pplx_space_common_cli::exit_error;
 mod admin_client;
 mod auth;
 mod cli;
+mod firewall;
 mod runtime;
+mod sandboxes;
 mod templates;
 
 use admin_client::{AdminClient, CliError, WarmPoolConfigRequest};
 use cli::{Cli, Commands, EnvConfig, WarmPoolCommands, WarmPoolConfigArgs, WarmPoolUpdateArgs};
-use pplx_space_common_core::types::{NodeDrainMode, TemplateReference, admin::DrainRequest};
+use pplx_space_admin_protocol::DrainRequest;
+use pplx_space_node_model::NodeDrainMode;
+use pplx_space_template_model::{TemplateName, TemplateReference};
 use std::str::FromStr;
 
 #[tokio::main]
@@ -64,6 +68,13 @@ async fn main() {
                 // This command is how an operator escalates a drain in place,
                 // so it never asks for the start-only precondition.
                 require_undrained: false,
+                // The engine stays the server's choice: one in flight keeps
+                // its own, and a new drain runs on v1 while the server's
+                // SPACE_DRAIN_V2_ENABLED is off; with it on, a new drain that
+                // names no engine is refused.
+                engine: None,
+                // A hold is a v2 drain's, which this command doesn't start.
+                hold_seconds: None,
             };
             client.post_drain(&node, &request).await
         }
@@ -77,6 +88,8 @@ async fn main() {
         } => client.get_node(&node, json, diagnostics).await,
         Commands::Template { command } => client.template_command(command).await,
         Commands::Runtime { command } => client.runtime_command(command).await,
+        Commands::Sandbox { command } => client.sandbox_command(command).await,
+        Commands::Firewall { command } => client.firewall_command(command).await,
         Commands::WarmPool { command } => match command {
             WarmPoolCommands::Create(args) => {
                 let json = args.json;
@@ -93,12 +106,19 @@ async fn main() {
             }
             WarmPoolCommands::List { json } => client.list_warm_pools(json).await,
             WarmPoolCommands::Get { pool, json } => client.get_warm_pool(&pool, json).await,
+            WarmPoolCommands::Disable { pool, json } => client.disable_warm_pool(&pool, json).await,
+            WarmPoolCommands::Retire { pool, json } => client.retire_warm_pool(&pool, json).await,
         },
     };
 
     match result {
         Ok(body) => {
             println!("{body}");
+        }
+        Err(CliError::Preflight { output, summary }) => {
+            println!("{output}");
+            eprintln!("{summary}");
+            std::process::exit(1);
         }
         Err(err) => {
             eprintln!("{err}");
@@ -107,40 +127,69 @@ async fn main() {
     }
 }
 
-fn warm_pool_config_request(args: WarmPoolConfigArgs) -> WarmPoolConfigRequest {
+pub(crate) fn warm_pool_config_request(args: WarmPoolConfigArgs) -> WarmPoolConfigRequest {
     WarmPoolConfigRequest {
         template_name: args.template,
         content_hash: args.content_hash,
+        template_release_id: args.template_release_id,
         vcpu: args.vcpu,
         memory_mib: args.memory_mib,
+        disk_mib: args.disk_mib,
+        reset_disk_to_template_default: args.reset_disk_to_template_default,
         target_ready_slots: args.target_ready_slots,
         refill_per_tick: args.refill_per_tick,
         max_warming_slots: args.max_warming_slots,
+        namespace: args.namespace,
         enabled: !args.disabled,
+        encryptable: args.encryptable,
     }
 }
 
-fn warm_pool_update_request(args: &WarmPoolUpdateArgs) -> Result<WarmPoolConfigRequest, CliError> {
-    let reference = TemplateReference::from_str(&args.template).map_err(|err| {
-        CliError::Argument(format!(
-            "invalid warm-pool update template reference {:?}: {err}",
-            args.template
-        ))
-    })?;
-    let digest = reference.artifact_digest().ok_or_else(|| {
-        CliError::Argument(
-            "warm-pool update requires an exact content-hash template reference like my-template@sha256:..."
-                .to_string(),
+pub(crate) fn warm_pool_update_request(
+    args: &WarmPoolUpdateArgs,
+) -> Result<WarmPoolConfigRequest, CliError> {
+    let (template_name, content_hash) = if args.template_release_id.is_some()
+        && !args.template.contains(':')
+        && !args.template.contains('@')
+    {
+        let name = TemplateName::from_str(&args.template).map_err(|err| {
+            CliError::Argument(format!(
+                "invalid warm-pool update template name {:?}: {err}",
+                args.template
+            ))
+        })?;
+        (name.as_str().to_string(), None)
+    } else {
+        let reference = TemplateReference::from_str(&args.template).map_err(|err| {
+            CliError::Argument(format!(
+                "invalid warm-pool update template reference {:?}: {err}",
+                args.template
+            ))
+        })?;
+        let digest = reference.artifact_digest().ok_or_else(|| {
+            CliError::Argument(
+                "warm-pool update requires an exact content-hash template reference like my-template@sha256:... (or bare my-template with --template-release-id)"
+                    .to_string(),
+            )
+        })?;
+        (
+            reference.name().as_str().to_string(),
+            Some(digest.to_string()),
         )
-    })?;
+    };
     Ok(WarmPoolConfigRequest {
-        template_name: reference.name().as_str().to_string(),
-        content_hash: Some(digest.to_string()),
+        template_name,
+        content_hash,
+        template_release_id: args.template_release_id,
         vcpu: args.vcpu,
         memory_mib: args.memory_mib,
+        disk_mib: args.disk_mib,
+        reset_disk_to_template_default: args.reset_disk_to_template_default,
         target_ready_slots: args.target_ready_slots,
         refill_per_tick: args.refill_per_tick,
         max_warming_slots: args.max_warming_slots,
+        namespace: args.namespace.clone(),
         enabled: !args.disabled,
+        encryptable: args.encryptable,
     })
 }

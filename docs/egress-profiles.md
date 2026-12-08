@@ -58,6 +58,19 @@ against the supplied policy: supply a fresh, uncomposed tenant base. Resubmittin
 the saved effective policy retains old profile allows as tenant allows. Keep
 selected profiles configured while replacing or inheriting policies.
 
+With `SPACE_FORK_EGRESS_PROFILE_ADDITIONS_ENABLED` on, a federated ECW fork
+(`POST /sandboxes/{id}/fork`) may add profiles with
+`X-Space-Egress-Profiles: +sensor`; off, the default, forks ignore the header.
+The target selects the source's names plus the added ones, and only the added
+definitions are composed onto the source's saved policy; defaults are not
+re-applied. A fork cannot remove a profile from the saved policy, so `-name`
+returns HTTP 400, as do malformed, repeated, and unknown tokens and additions to
+a non-federated source. A non-federated fork ignores the header. Added names
+participate in fork idempotency matching; a fork without additions keeps its
+previous fingerprint. Only a new fork checks added names against the
+configuration, so an exact retry still replays its recorded outcome after an
+added profile is removed.
+
 `space.sandbox.egress_profile_admission{profile,outcome,reason}` reports `ok/ready`
 for selected profiles and `failed/invalid_request` or `failed/unconfigured` for
 invalid selections and missing saved definitions. Untrusted names at admission
@@ -65,6 +78,13 @@ use `profile:unknown`; missing saved definitions use the previously admitted nam
 Alert on `failed/unconfigured` for configuration drift.
 
 Upgrade database schemas and queued operation executors before API producers.
+An executor from before fork additions completes a fork without the profiles it
+added, so turn `SPACE_FORK_EGRESS_PROFILE_ADDITIONS_ENABLED` on only after every
+cluster-controller runs a version that applies them. To roll back, turn it off
+on every API replica and let admitted forks finish before downgrading executors.
+While it is off, a retry of a fork that added profiles returns 409, because the
+ignored header no longer matches the recorded request; keep it consistent across
+API replicas.
 Configure every API and cluster-controller replica before callers send selections
 or rely on changed definitions. Different definitions may compose different
 policies; a worker missing a selected name returns 503 and may exhaust retries.

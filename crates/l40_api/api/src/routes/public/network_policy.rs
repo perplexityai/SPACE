@@ -6,9 +6,7 @@
 //! write contract.
 
 use crate::routes::public::error::database_error;
-use pplx_space_common_core::types::OrgId;
-
-use pplx_space_common_core::sql;
+use pplx_space_accounts::OrgId;
 
 use axum::{
     Extension, Json,
@@ -17,8 +15,8 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use pplx_space_net_common::NetworkPolicy;
+use pplx_space_postgres_pool::Db;
 use pplx_space_public_api::PublicSandboxId;
-use sqlx::PgPool;
 
 use crate::middleware::auth::AuthOrg;
 use crate::routes::AppState;
@@ -75,7 +73,7 @@ mod document {
                 // Do not read it as replacing that log.
                 tracing::debug!(
                     %error,
-                    sandbox_id = %pplx_space_common_core::types::SandboxId::from(sandbox_id),
+                    sandbox_id = %pplx_space_sandbox_model::SandboxId::from(sandbox_id),
                     "failed to load sandbox for network policy"
                 );
                 database_error(error)
@@ -85,9 +83,9 @@ mod document {
             sandbox.network_policy.as_ref(),
             sandbox.template_network_policy.as_ref(),
         ) {
-            (Some(policy), _) => (policy.0.clone(), false),
+            (Some(policy), _) => (policy.clone(), false),
             // Template writes are V1-only.
-            (None, Some(template)) => (template.0.clone(), true),
+            (None, Some(template)) => (template.clone(), true),
             // No override and no template policy: no desired document.
             (None, None) => return Ok(None),
         };
@@ -146,16 +144,15 @@ mod document {
 }
 
 async fn ensure_sandbox_owner(
-    pool: &PgPool,
+    db: &Db,
     org_id: OrgId,
     sandbox_id: PublicSandboxId,
 ) -> Result<(), PublicApiError> {
-    let found = sqlx::query_scalar::<_, bool>(sql!(
-        "SELECT EXISTS(SELECT 1 FROM sandboxes WHERE id = $1 AND org_id = $2)"
-    ))
-    .bind(sandbox_id.as_uuid())
-    .bind(org_id)
-    .fetch_one(pool)
+    let found = pplx_space_sandbox_store::row_reads::org_owns(
+        db,
+        pplx_space_sandbox_model::SandboxId::from(sandbox_id),
+        org_id,
+    )
     .await
     .map_err(database_error)?;
     if !found {

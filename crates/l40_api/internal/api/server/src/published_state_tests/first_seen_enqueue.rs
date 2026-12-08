@@ -17,18 +17,18 @@ async fn first_seen_inventory_enqueue_resets_a_claimed_refs_retries_and_saves_th
     let element = sandbox_id.to_string();
     queue_claimed_retrying_ref(&db.pool, node_id, FACET_SANDBOX_DESIRED_STATE, &element).await?;
 
-    let mut conn = db.pool.acquire().await?;
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
     pplx_space_observability::test_trace::in_remote_parent_span(
         CALLER_TRACEPARENT,
         queue_policy_reconcile_refs_for_new_inventory(
-            &mut conn,
+            &mut tx,
             node_id,
             vec![(FACET_SANDBOX_DESIRED_STATE, element.clone())],
             ReconcileReason::NodeSandboxInventoryPublished,
         ),
     )
     .await?;
-    drop(conn);
+    tx.commit().await?;
 
     assert_eq!(
         queued_ref_progress(&db.pool, node_id, FACET_SANDBOX_DESIRED_STATE, &element).await?,

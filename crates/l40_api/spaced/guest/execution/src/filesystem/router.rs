@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures_util::{Stream, StreamExt};
-use pplx_space_common_core::types::GuestUserName;
+use pplx_space_guest_process::GuestUserName;
 use pplx_space_spaced_guest_protocol::invalid_argument_status;
 use pplx_space_spaced_guest_protocol::proto::bridge_guest::filesystem_server::Filesystem;
 use pplx_space_spaced_guest_protocol::proto::bridge_guest::{
@@ -169,6 +169,23 @@ impl std::fmt::Debug for FilesystemHandle {
 }
 
 impl FilesystemHandle {
+    pub(crate) async fn has_update_obligations(&self) -> bool {
+        if self.operations.has_live_records() || !self.tasks.is_empty() {
+            return true;
+        }
+        match &self.backend {
+            // Updates are qualified only for the isolated Linux worker backend.
+            Backend::Direct(_) => true,
+            #[cfg(target_os = "linux")]
+            Backend::Workers(pool) => {
+                self.prune_watcher_routes().await;
+                !self.watcher_routes.lock().await.is_empty()
+                    || !self.ledger_evidence.lock().await.is_empty()
+                    || pool.has_update_obligations().await
+            }
+        }
+    }
+
     pub(crate) fn with_native_upload_idle_timeout(mut self, timeout: std::time::Duration) -> Self {
         self.native_upload_idle_timeout = timeout;
         self
@@ -221,7 +238,7 @@ impl FilesystemHandle {
             pplx_space_common_grpc::QueuedSlots::new(self.payload_slots.clone()),
             filesystem_limits::PAYLOAD_METHODS,
         )
-        .with_observation(pplx_space_metrics::payload::Budget::GuestFilesystem)
+        .with_observation(pplx_space_grpc_metrics::payload::Budget::GuestFilesystem)
     }
 
     pub(crate) async fn drain(&self) {
@@ -330,7 +347,7 @@ impl FilesystemHandle {
     async fn mutate(
         &self,
         user: GuestUserName,
-        key: Option<pplx_space_common_core::types::IdempotencyKey>,
+        key: Option<pplx_space_guest_process::IdempotencyKey>,
         kind: Kind,
         command: Command,
         admission: RequestPermit,
@@ -367,7 +384,7 @@ impl FilesystemHandle {
         let admission = crate::payload::acquire(
             &self.payload_slots,
             1,
-            pplx_space_metrics::payload::Budget::GuestFilesystem,
+            pplx_space_grpc_metrics::payload::Budget::GuestFilesystem,
             request.extensions_mut().remove::<RequestPermit>(),
         )?;
         let incoming = request.into_inner();
@@ -959,7 +976,7 @@ impl FilesystemHandle {
         let task = self.tasks.spawn(async move {
             let _permit = permit;
             let budget =
-                pplx_space_common_core::operation_budget::RuntimeOperationBudget::FilesystemMetadata
+                pplx_space_rpc_contracts::operation_budget::RuntimeOperationBudget::FilesystemMetadata
                     .timeout();
             let result = tokio::select! {
                 biased;
@@ -1192,11 +1209,11 @@ impl Filesystem for FilesystemHandle {
             &mut request,
             &self.payload_slots,
             filesystem_limits::BATCH_REQUEST_WEIGHT,
-            pplx_space_metrics::payload::Budget::GuestFilesystem,
+            pplx_space_grpc_metrics::payload::Budget::GuestFilesystem,
             filesystem_limits::MAX_MESSAGE_BYTES,
         )?;
         let request = request.into_inner();
-        if request.entries.len() > pplx_space_common_core::spaced::MAX_WRITE_BATCH_ENTRIES {
+        if request.entries.len() > pplx_space_guest_process::MAX_WRITE_BATCH_ENTRIES {
             return Err(Status::invalid_argument("too many write_batch entries"));
         }
         let user = self.effective_user(request.user)?;
@@ -1276,7 +1293,7 @@ impl Filesystem for FilesystemHandle {
             &mut request,
             &self.payload_slots,
             1,
-            pplx_space_metrics::payload::Budget::GuestFilesystem,
+            pplx_space_grpc_metrics::payload::Budget::GuestFilesystem,
             filesystem_limits::MAX_MESSAGE_BYTES,
         )?;
         let request = request.into_inner();
