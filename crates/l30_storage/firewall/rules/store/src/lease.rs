@@ -29,9 +29,8 @@
 //! except that a node that returns, its drain cancelled or registered again,
 //! gives its issued target its slot back even past the limit, and first
 //! assignments then wait until enough prove; a due check uses its own. Only a
-//! claim, under the header
-//! lock, takes a slot; rolling issuance shares that lock, so no claim sees a
-//! lease lapse that a committing stamp found live.
+//! claim, under the header lock, takes a slot; rolling issuance shares that
+//! lock, so no claim sees a lease lapse that a committing stamp found live.
 //!
 //! A check lease spends an attempt, so repeated lapses can redrive an issued
 //! canary to failed, as [`fail_target`] can fail it. The pin then holds the
