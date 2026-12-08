@@ -332,6 +332,7 @@ pub struct DirectSubstrate {
     pool: Db,
     worker_channels: std::sync::Arc<crate::worker_channels::WorkerChannels>,
     builder_connect_retry_policy: pplx_space_common_grpc::GrpcRetryPolicy,
+    rollback_delete_timeout: Duration,
     /// Whether placement requires evidence for bound work.
     environment_placement: EnvironmentPlacementGate,
     /// Every refusal shadow recorded, so a test can compare what shadow
@@ -1112,6 +1113,7 @@ impl DirectSubstrate {
             )),
             builder_connect_retry_policy:
                 pplx_space_common_grpc::DEFAULT_TCP_GRPC_CONNECT_RETRY_POLICY,
+            rollback_delete_timeout: DIRECT_NODE_RPC_TIMEOUT,
             environment_placement: EnvironmentPlacementGate::default(),
             #[cfg(test)]
             recorded_refusals: Default::default(),
@@ -1127,6 +1129,12 @@ impl DirectSubstrate {
     /// Place bound work under `gate`.
     pub fn with_environment_placement_gate(mut self, gate: EnvironmentPlacementGate) -> Self {
         self.environment_placement = gate;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_rollback_delete_timeout(mut self, timeout: Duration) -> Self {
+        self.rollback_delete_timeout = timeout;
         self
     }
 
@@ -2434,15 +2442,22 @@ impl DirectSubstrate {
             });
         }
         // Delete must reach sbx-mgr's suspend-publication fence directly.
-        if let Err(err) = client
-            .delete_sandbox(pplx_space_sbx_mgr_client::proto::DeleteRequest {
-                sandbox_id: sandbox_id.to_string(),
-                template_filter: None,
-                blocking: true,
-                discard_retained_filesystem_reason: None,
-            })
-            .await
-        {
+        let mut del_req = tonic::Request::new(pplx_space_sbx_mgr_client::proto::DeleteRequest {
+            sandbox_id: sandbox_id.to_string(),
+            template_filter: None,
+            blocking: true,
+            discard_retained_filesystem_reason: None,
+        });
+        del_req.set_timeout(self.rollback_delete_timeout);
+        let del_res =
+            tokio::time::timeout(self.rollback_delete_timeout, client.delete_sandbox(del_req))
+                .await
+                .unwrap_or_else(|_| {
+                    Err(tonic::Status::deadline_exceeded(
+                        "direct rollback delete timed out",
+                    ))
+                });
+        if let Err(err) = del_res {
             if err.code() == tonic::Code::NotFound {
                 if let Some(slot) = claim_slot {
                     slot.mark_teardown_confirmed();
@@ -2456,17 +2471,20 @@ impl DirectSubstrate {
             } else if let Some(slot) = claim_slot {
                 use pplx_space_sbx_mgr_client::proto::{SandboxLifecycleState, StateRequest};
                 use tonic::Code as TC;
-                let rejected =
+                let worker_refused =
                     pplx_space_sbx_mgr_client::is_retained_filesystem_only_copy_status(&err)
-                        || pplx_space_sbx_mgr_client::is_suspend_publication_pending_status(&err)
-                        || matches!(
-                            err.code(),
-                            TC::InvalidArgument
-                                | TC::Unauthenticated
-                                | TC::PermissionDenied
-                                | TC::Unimplemented
-                        );
-                if rejected {
+                        || pplx_space_sbx_mgr_client::is_suspend_publication_pending_status(&err);
+                let pre_adm = matches!(
+                    err.code(),
+                    TC::InvalidArgument
+                        | TC::Unauthenticated
+                        | TC::PermissionDenied
+                        | TC::Unimplemented
+                );
+                if worker_refused {
+                    slot.clear_unconfirmed_dispatch();
+                    slot.clear_expired_uncertain_dispatch();
+                } else if pre_adm {
                     slot.clear_unconfirmed_dispatch();
                 } else {
                     let req = StateRequest {
@@ -2477,22 +2495,30 @@ impl DirectSubstrate {
                             .await
                             .ok()
                             .and_then(Result::ok);
+                    let id_str = sandbox_id.to_string();
                     match probe.map(|r| {
                         r.into_inner()
                             .sandboxes
                             .into_iter()
-                            .find(|s| s.sandbox_id == sandbox_id.to_string())
+                            .find(|s| s.sandbox_id == id_str)
                     }) {
                         Some(Some(s)) if s.lifecycle() == SandboxLifecycleState::Deleting => {
-                            slot.mark_node_delete_admitted();
-                            return Err(SubstrateError::NodeDeleteNotAdmitted {
-                                message: format!(
-                                    "sandbox {sandbox_id} direct delete admitted: {err}"
-                                ),
-                            });
+                            slot.mark_worker_delete_admitted();
+                            let message =
+                                format!("sandbox {sandbox_id} direct delete admitted: {err}");
+                            return Err(SubstrateError::NodeDeleteNotAdmitted { message });
                         }
-                        Some(Some(_)) => slot.clear_unconfirmed_dispatch(),
-                        Some(None) | None => slot.mark_node_delete_admitted(),
+                        Some(Some(_)) => {
+                            slot.clear_unconfirmed_dispatch();
+                            slot.clear_expired_uncertain_dispatch();
+                        }
+                        Some(None) | None => {
+                            slot.mark_uncertain_dispatch(self.rollback_delete_timeout);
+                            let message = format!(
+                                "sandbox {sandbox_id} direct delete admission uncertain: {err}"
+                            );
+                            return Err(SubstrateError::NodeDeleteNotAdmitted { message });
+                        }
                     }
                 }
             }

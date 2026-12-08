@@ -239,7 +239,7 @@ impl K8sStore {
     ) -> Result<bool, SubstrateError> {
         let (generation, activation_attempt_id, pod_uid, route_activation_id) =
             Self::identity_binds(identity);
-        let mut finished = pplx_space_sandbox_store::k8s_executions::retire::finish_fenced(
+        let finished = pplx_space_sandbox_store::k8s_executions::retire::finish_fenced(
             &mut *tx,
             sandbox_id,
             pplx_space_sandbox_store::k8s_executions::retire::ExecutionFence {
@@ -252,21 +252,6 @@ impl K8sStore {
         )
         .await
         .db_context("failed to finish fenced Kubernetes execution")?;
-        if !finished
-            && activation_attempt_id.is_some()
-            && route_activation_id == activation_attempt_id
-        {
-            use pplx_space_sandbox_store::k8s_executions::retire::{ExecutionFence, finish_fenced};
-            let f = ExecutionFence {
-                generation,
-                activation_attempt_id: None,
-                pod_uid: pod_uid.as_deref(),
-                route_activation_id,
-            };
-            finished = finish_fenced(&mut *tx, sandbox_id, f, state)
-                .await
-                .db_context("failed to finish fenced Kubernetes execution")?;
-        }
         if finished {
             self.invalidate_open_port_exposure_observations_in(tx, sandbox_id)
                 .await?;
@@ -1073,6 +1058,7 @@ impl K8sStore {
         tx: &mut Tx<'_>,
         sandbox_id: SandboxId,
         fence: pplx_space_sandbox_store::create::CreateRollbackFence,
+        allow_released_attempt: bool,
     ) -> Result<Option<Option<ActiveExecutionStatusRow>>, SubstrateError> {
         if let Some(expected) = fence.execution_generation
             && pplx_space_sandbox_store::create::has_k8s_execution_after(
@@ -1097,7 +1083,8 @@ impl K8sStore {
         let execution_owned = active.as_ref().is_none_or(|row| {
             let attempt_matches = fence.activation_attempt_id.is_none_or(|expected| {
                 (row.activation_attempt_id == Some(expected)
-                    || (row.activation_attempt_id.is_none()
+                    || (allow_released_attempt
+                        && row.activation_attempt_id.is_none()
                         && row.route_activation_id == Some(expected)))
                     && row
                         .route_activation_id

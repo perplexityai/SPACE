@@ -1838,6 +1838,13 @@ impl SandboxController {
                 only_failed,
             }
         };
+        let rb_and_release =
+            |f, l| self.rollback_created_and_release_lease(db, outcome_sandbox_uuid, f, l);
+        let complete_lease = |l| {
+            self.lifecycle
+                .substrate
+                .complete_activation_lease(outcome_sandbox_uuid, l)
+        };
 
         if restore_operation_id.is_none()
             && let Some(active_node_id) = outcome.active_node_id
@@ -1883,19 +1890,11 @@ impl SandboxController {
                 ),
             );
             let fence = mk_rollback_fence(execution_generation, activation_attempt_id, false);
-            let removed = self
-                .rollback_created_and_release_lease(
-                    db,
-                    outcome_sandbox_uuid,
-                    fence,
-                    lease_completion,
-                )
-                .await;
+            let removed = rb_and_release(fence, lease_completion).await;
+            let msg = "sandbox create exceeded its readiness budget before file-change tracking could be enabled; retry";
             return Err(on_demand_create_terminal_error(
                 crate::controllers::substrate::SubstrateError::Unavailable {
-                    message: "sandbox create exceeded its readiness budget before file-change \
-                              tracking could be enabled; retry"
-                        .to_string(),
+                    message: msg.into(),
                 },
                 removed,
             ));
@@ -1935,10 +1934,7 @@ impl SandboxController {
                             SandboxEventType::CreateFailed,
                             create_event_details().error(err.to_string()),
                         );
-                        self.lifecycle
-                            .substrate
-                            .complete_activation_lease(outcome_sandbox_uuid, lease_completion)
-                            .await;
+                        complete_lease(lease_completion).await;
                         // The one arm in this block that does *not* roll back, so
                         // the sandbox created above is still there. Every retryable
                         // status or marker must demote so a `create` retry cannot
@@ -1948,10 +1944,7 @@ impl SandboxController {
                     }
                 };
                 if started.lease_completion.is_some() {
-                    self.lifecycle
-                        .substrate
-                        .complete_activation_lease(outcome_sandbox_uuid, lease_completion)
-                        .await;
+                    complete_lease(lease_completion).await;
                     lease_completion = started.lease_completion;
                     activation_attempt_id = lease_completion.map(|lease| lease.attempt_id);
                 }
@@ -1986,14 +1979,7 @@ impl SandboxController {
                         SandboxEventType::CreateFailed,
                         create_event_details().error(err.to_string()),
                     );
-                    let removed = self
-                        .rollback_created_and_release_lease(
-                            db,
-                            outcome_sandbox_uuid,
-                            rollback_fence,
-                            lease_completion,
-                        )
-                        .await;
+                    let removed = rb_and_release(rollback_fence, lease_completion).await;
                     return Err(post_rollback_controller_error(err, removed));
                 }
             };
@@ -2009,13 +1995,7 @@ impl SandboxController {
                     SandboxEventType::CreateFailed,
                     create_event_details().error(err.to_string()),
                 );
-                self.rollback_created_and_release_lease(
-                    db,
-                    outcome_sandbox_uuid,
-                    rollback_fence,
-                    lease_completion,
-                )
-                .await;
+                rb_and_release(rollback_fence, lease_completion).await;
                 return Err(ControllerError::internal(format!(
                     "sandbox file-change tracking could not wait for readiness: {err}"
                 )));
@@ -2039,13 +2019,7 @@ impl SandboxController {
                     SandboxEventType::CreateFailed,
                     create_event_details().error(err.to_string()),
                 );
-                self.rollback_created_and_release_lease(
-                    db,
-                    outcome_sandbox_uuid,
-                    rollback_fence,
-                    lease_completion,
-                )
-                .await;
+                rb_and_release(rollback_fence, lease_completion).await;
                 return Err(ControllerError::internal(format!(
                     "sandbox file-change tracking could not be enabled: {err}"
                 )));
@@ -2094,39 +2068,23 @@ impl SandboxController {
             );
             let lost_cas_fence =
                 mk_rollback_fence(execution_generation, activation_attempt_id, true);
-            let removed =
-                match check_create_rollback_ownership(db, outcome_sandbox_uuid, lost_cas_fence)
-                    .await
-                {
-                    Ok(Some(true)) | Err(_) => {
-                        self.rollback_created_and_release_lease(
-                            db,
-                            outcome_sandbox_uuid,
-                            lost_cas_fence,
-                            lease_completion,
-                        )
-                        .await
-                    }
-                    Ok(None) => {
-                        self.lifecycle
-                            .substrate
-                            .complete_activation_lease(outcome_sandbox_uuid, lease_completion)
-                            .await;
-                        true
-                    }
-                    Ok(Some(false)) => {
-                        self.lifecycle
-                            .substrate
-                            .complete_activation_lease(outcome_sandbox_uuid, lease_completion)
-                            .await;
-                        return Err(ControllerError::conflict("create lost ownership"));
-                    }
-                };
+            let own =
+                check_create_rollback_ownership(db, outcome_sandbox_uuid, lost_cas_fence).await;
+            let removed = match own {
+                Ok(Some(true)) | Err(_) => rb_and_release(lost_cas_fence, lease_completion).await,
+                Ok(None) => {
+                    complete_lease(lease_completion).await;
+                    true
+                }
+                Ok(Some(false)) => {
+                    complete_lease(lease_completion).await;
+                    return Err(ControllerError::conflict("create lost ownership"));
+                }
+            };
+            let msg = "sandbox create was abandoned while in flight (node likely draining); retry";
             return Err(on_demand_create_terminal_error(
                 crate::controllers::substrate::SubstrateError::Unavailable {
-                    message:
-                        "sandbox create was abandoned while in flight (node likely draining); retry"
-                            .to_string(),
+                    message: msg.into(),
                 },
                 removed,
             ));
@@ -2135,10 +2093,7 @@ impl SandboxController {
         // The substrate's readiness return precedes lifecycle publication.
         // Release only this request's completed lease now; otherwise an
         // immediate STOP/START can join CREATE's lease and reuse its dead pod.
-        self.lifecycle
-            .substrate
-            .complete_activation_lease(outcome.sandbox_id, lease_completion)
-            .await;
+        complete_lease(lease_completion).await;
 
         let sandbox = fetch_sandbox(db, outcome_sandbox_uuid)
             .await

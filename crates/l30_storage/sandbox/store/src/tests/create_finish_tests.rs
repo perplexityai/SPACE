@@ -165,7 +165,7 @@ async fn set_restore_lease(
     id: Uuid,
     token: Uuid,
     node: Option<NodeId>,
-) -> Result<(), sqlx::Error> {
+) -> TestResult {
     sqlx::query(sql!(
         "UPDATE sandboxes SET restore_lease_token = $1, active_node_id = $2, placement = CASE WHEN $2 IS NULL THEN 'unplaced' ELSE 'on_node' END, restore_lease_expires_at = NOW() + INTERVAL '5 minutes' WHERE id = $3"
     ))
@@ -184,60 +184,57 @@ async fn fenced_create_placement_finalize_and_unclaimed_delete_guard_concurrent_
         return Ok(());
     };
     let pool = &db.pool;
-
-    let delete_unclaimed = |id: SandboxId, token: Option<Uuid>| async move {
+    let del_uncl = |id: SandboxId, tok: Option<Uuid>| async move {
         let mut tx = pool.begin().await?;
-        let deleted = create::delete_failed_create_if_unclaimed(&mut *tx, id, token).await?;
+        let d = create::delete_failed_create_if_unclaimed(&mut *tx, id, tok).await?;
         tx.commit().await?;
-        TestResult::Ok(deleted)
+        TestResult::Ok(d)
     };
 
     let (claimed_k8s, k8s_id) = seed_sbx(pool, "creating").await?;
     crate::k8s_executions::claim::insert_creating_claim(pool, k8s_id, 1, "sbx-g1", "space").await?;
-    assert!(!delete_unclaimed(k8s_id, None).await? && row_exists(pool, claimed_k8s).await?);
+    assert!(!del_uncl(k8s_id, None).await? && row_exists(pool, claimed_k8s).await?);
     sqlx::query(sql!(
         "UPDATE sandbox_k8s_executions SET active = FALSE WHERE sandbox_id = $1"
     ))
     .bind(claimed_k8s)
     .execute(pool)
     .await?;
-    assert!(delete_unclaimed(k8s_id, None).await? && !row_exists(pool, claimed_k8s).await?);
+    assert!(del_uncl(k8s_id, None).await? && !row_exists(pool, claimed_k8s).await?);
 
     let (placed, placed_id) = seed_sbx(pool, "creating").await?;
     create::record_created_placement(pool, placed_id, NodeId::new()).await?;
-    assert!(!delete_unclaimed(placed_id, None).await? && row_exists(pool, placed).await?);
+    assert!(!del_uncl(placed_id, None).await? && row_exists(pool, placed).await?);
 
-    let (restoring, restoring_id) = seed_sbx(pool, "restoring").await?;
+    let (rest, rest_id) = seed_sbx(pool, "restoring").await?;
     let tok = Uuid::now_v7();
-    set_restore_lease(pool, restoring, tok, Some(NodeId::new())).await?;
-    assert!(!delete_unclaimed(restoring_id, Some(tok)).await?);
-    set_restore_lease(pool, restoring, tok, None).await?;
+    set_restore_lease(pool, rest, tok, Some(NodeId::new())).await?;
+    assert!(!del_uncl(rest_id, Some(tok)).await?);
+    set_restore_lease(pool, rest, tok, None).await?;
     for bad in [None, Some(Uuid::now_v7())] {
-        assert!(!delete_unclaimed(restoring_id, bad).await?);
+        assert!(!del_uncl(rest_id, bad).await?);
     }
-    assert!(
-        delete_unclaimed(restoring_id, Some(tok)).await? && !row_exists(pool, restoring).await?
-    );
-    assert!(delete_unclaimed(SandboxId::new(), None).await?);
+    assert!(del_uncl(rest_id, Some(tok)).await? && !row_exists(pool, rest).await?);
+    assert!(del_uncl(SandboxId::new(), None).await?);
 
-    for (lifecycle, pod_name) in [("started", "sbx-started"), ("suspended", "sbx-suspended")] {
-        let (converged, converged_id) = seed_sbx(pool, lifecycle).await?;
+    for (lc, pod) in [("started", "sbx-started"), ("suspended", "sbx-suspended")] {
+        let (conv, conv_id) = seed_sbx(pool, lc).await?;
         sqlx::query(sql!(
             "INSERT INTO sandbox_k8s_executions (sandbox_id, generation, pod_name, pod_namespace, state, active) VALUES ($1, 1, $2, 'space', 'terminated', FALSE)"
         ))
-        .bind(converged)
-        .bind(pod_name)
+        .bind(conv)
+        .bind(pod)
         .execute(pool)
         .await?;
-        assert!(!delete_unclaimed(converged_id, None).await? && row_exists(pool, converged).await?);
+        assert!(!del_uncl(conv_id, None).await? && row_exists(pool, conv).await?);
     }
 
     let (creating, creating_id) = seed_sbx(pool, "creating").await?;
     let (node_a, node_b) = (NodeId::new(), NodeId::new());
     create::record_created_placement_if_unplaced_creating(pool, creating_id, node_a).await?;
-    let (recorded_node, changed_set, lc, pl, _) = read_placement(pool, creating).await?;
+    let (rn, cs, lc, pl, _) = read_placement(pool, creating).await?;
     assert_eq!(
-        (recorded_node, changed_set, lc.as_str(), pl.as_str()),
+        (rn, cs, lc.as_str(), pl.as_str()),
         (Some(node_a), true, "creating", "unplaced")
     );
 
@@ -245,8 +242,7 @@ async fn fenced_create_placement_finalize_and_unclaimed_delete_guard_concurrent_
         create::finalize_created(pool, id, "started", "on_node", Some(node), true, token)
     };
     sqlx::query(sql!(
-        "UPDATE sandboxes SET active_node_id = $1, placement = 'on_node', \
-         placement_changed_at = NOW(), command_ready_pending = TRUE WHERE id = $2"
+        "UPDATE sandboxes SET active_node_id = $1, placement = 'on_node', placement_changed_at = NOW(), command_ready_pending = TRUE WHERE id = $2"
     ))
     .bind(node_b)
     .bind(creating)
@@ -256,31 +252,23 @@ async fn fenced_create_placement_finalize_and_unclaimed_delete_guard_concurrent_
     assert_eq!(read_placement(pool, creating).await?.0, Some(node_b));
     let unpl = create::finalize_created(pool, creating_id, "started", "unplaced", None, true, None)
         .await?;
-    assert!(
-        !finalize_on_node(creating_id, node_a, None).await?
-            && !unpl
-            && finalize_on_node(creating_id, node_b, None).await?
-    );
+    assert!(!finalize_on_node(creating_id, node_a, None).await? && !unpl);
+    assert!(finalize_on_node(creating_id, node_b, None).await?);
     let (n, ch, lc, pl, pend) = read_placement(pool, creating).await?;
     assert_eq!(
         (n, ch, lc.as_str(), pl.as_str(), pend),
         (Some(node_b), true, "started", "on_node", false)
     );
-    let (fa, fb) = (
-        finalize_on_node(creating_id, node_a, None).await?,
-        finalize_on_node(creating_id, node_b, None).await?,
-    );
-    assert!(!fa && fb);
+    assert!(!finalize_on_node(creating_id, node_a, None).await?);
+    assert!(finalize_on_node(creating_id, node_b, None).await?);
 
-    let (restoring_fin, restoring_fin_id) = seed_sbx(pool, "restoring").await?;
-    let fin_token = Uuid::now_v7();
-    set_restore_lease(pool, restoring_fin, fin_token, Some(node_b)).await?;
-    assert!(
-        !finalize_on_node(restoring_fin_id, node_a, Some(Uuid::now_v7())).await?
-            && finalize_on_node(restoring_fin_id, node_a, Some(fin_token)).await?
-    );
-    assert_eq!(read_placement(pool, restoring_fin).await?.0, Some(node_a));
-    assert!(!finalize_on_node(restoring_fin_id, node_b, Some(Uuid::now_v7())).await?);
+    let (r_fin, r_fin_id) = seed_sbx(pool, "restoring").await?;
+    let fin_tok = Uuid::now_v7();
+    set_restore_lease(pool, r_fin, fin_tok, Some(node_b)).await?;
+    assert!(!finalize_on_node(r_fin_id, node_a, Some(Uuid::now_v7())).await?);
+    assert!(finalize_on_node(r_fin_id, node_a, Some(fin_tok)).await?);
+    assert_eq!(read_placement(pool, r_fin).await?.0, Some(node_a));
+    assert!(!finalize_on_node(r_fin_id, node_b, Some(Uuid::now_v7())).await?);
 
     for lifecycle in ["failed", "quarantined"] {
         let (id, sbx) = seed_sbx(pool, lifecycle).await?;
@@ -299,58 +287,51 @@ async fn create_rollback_claim_and_owned_delete_guard_witnesses_and_aborted_xact
     let pool = &db.pool;
     let (node_a, node_b) = (NodeId::new(), NodeId::new());
 
-    use create::RestoreRollbackClaimOutcome::{
-        DeferredByRunningDelete, Restored, StillClaimed, Superseded,
-    };
     use create::{
         CreateRollbackDeleteClaim as Claim, CreateRollbackFence as Fence,
+        RestoreRollbackClaimOutcome::{
+            DeferredByRunningDelete as Deferred, Restored, StillClaimed, Superseded,
+        },
         claim_failed_create_for_delete as claim_del, create_rollback_row_matches as row_matches,
-        delete_failed_create_if_owned_or_claimed as del_owned_or_claimed,
+        delete_failed_create_if_owned_or_claimed as del_owned,
         restore_failed_create_from_deleting as restore_del,
     };
+    let get_rec =
+        |id: SandboxId| async move { TestResult::Ok(crate::get(pool, id).await?.expect("row")) };
+    let mk_f =
+        |created_at, active_node_id, restore_lease_token, execution_generation, only_failed| {
+            Fence {
+                created_at,
+                active_node_id,
+                restore_lease_token,
+                execution_generation,
+                activation_attempt_id: None,
+                only_failed,
+            }
+        };
     let (owned, owned_id) = seed_sbx(pool, "creating").await?;
     create::record_created_placement(pool, owned_id, node_a).await?;
-    let owned_rec = crate::get(pool, owned_id).await?.expect("creating row");
-    let base_fence = |created_at| Fence {
-        created_at,
-        active_node_id: None,
-        restore_lease_token: None,
-        execution_generation: None,
-        activation_attempt_id: None,
-        only_failed: false,
-    };
-    let matching_fence = Fence {
-        active_node_id: Some(node_a),
-        ..base_fence(owned_rec.created_at)
-    };
+    let owned_rec = get_rec(owned_id).await?;
+    let t0 = owned_rec.created_at;
+    let matching_fence = mk_f(t0, Some(node_a), None, None, false);
     let delete_owned = |id: SandboxId, f: Fence| async move {
         let mut tx = pool.begin().await?;
-        let deleted = del_owned_or_claimed(&mut *tx, id, f, None).await?;
+        let d = del_owned(&mut *tx, id, f, None).await?;
         tx.commit().await?;
-        TestResult::Ok(deleted)
+        TestResult::Ok(d)
     };
     let restore_in_tx = |id: SandboxId, f: Fence, c: Claim| async move {
         let mut tx = pool.begin().await?;
-        let outcome = restore_del(&mut *tx, id, f, c, false, true).await?;
+        let out = restore_del(&mut *tx, id, f, c, false, true).await?;
         tx.commit().await?;
-        TestResult::Ok(outcome)
+        TestResult::Ok(out)
     };
-    let dt = owned_rec.created_at + time::Duration::MICROSECOND;
-    let mismatches = [
-        Fence {
-            created_at: dt,
-            ..matching_fence
-        },
-        Fence {
-            active_node_id: Some(node_b),
-            ..matching_fence
-        },
-        Fence {
-            only_failed: true,
-            ..matching_fence
-        },
-    ];
-    for m in mismatches {
+    let t_off = t0 + time::Duration::MICROSECOND;
+    for m in [
+        mk_f(t_off, Some(node_a), None, None, false),
+        mk_f(t0, Some(node_b), None, None, false),
+        mk_f(t0, Some(node_a), None, None, true),
+    ] {
         assert!(!row_matches(&owned_rec, m) && !delete_owned(owned_id, m).await?);
     }
     assert!(row_matches(&owned_rec, matching_fence));
@@ -363,60 +344,40 @@ async fn create_rollback_claim_and_owned_delete_guard_witnesses_and_aborted_xact
     .bind(owned)
     .execute(pool)
     .await?;
-    let gen1_f = Fence {
-        execution_generation: Some(1),
-        ..matching_fence
-    };
-    assert!(!delete_owned(owned_id, gen1_f).await?);
+    assert!(!delete_owned(owned_id, mk_f(t0, Some(node_a), None, Some(1), false)).await?);
     assert!(delete_owned(owned_id, matching_fence).await? && !row_exists(pool, owned).await?);
 
     let (token, bad_token) = (Uuid::now_v7(), Uuid::now_v7());
     for only_failed in [true, false] {
         let (ruuid, rid) = seed_sbx(pool, "restoring").await?;
         set_restore_lease(pool, ruuid, token, None).await?;
-        let rrec = crate::get(pool, rid).await?.expect("restoring row");
-        let rf = Fence {
-            restore_lease_token: Some(token),
-            only_failed,
-            ..base_fence(rrec.created_at)
-        };
+        let rrec = get_rec(rid).await?;
+        let rf = mk_f(rrec.created_at, None, Some(token), None, only_failed);
         for bl in [None, Some(bad_token)] {
             assert!(!row_matches(
                 &rrec,
-                Fence {
-                    restore_lease_token: bl,
-                    only_failed: false,
-                    ..rf
-                }
+                mk_f(rrec.created_at, None, bl, None, false)
             ));
         }
         if only_failed {
-            sqlx::query(sql!(
-                "UPDATE sandboxes SET lifecycle = 'failed', restore_lease_token = NULL WHERE id = $1"
-            ))
-            .bind(ruuid)
-            .execute(pool)
-            .await?;
-            let frec = crate::get(pool, rid).await?.expect("failed row");
+            sqlx::query(sql!("UPDATE sandboxes SET lifecycle = 'failed', restore_lease_token = NULL WHERE id = $1"))
+                .bind(ruuid)
+                .execute(pool)
+                .await?;
+            let frec = get_rec(rid).await?;
             assert!(row_matches(&frec, rf) && delete_owned(rid, rf).await?);
         } else {
             assert!(row_matches(&rrec, rf));
             let mut tx = pool.begin().await?;
             let c = claim_del(&mut *tx, rid, rf, None).await?.expect("claimed");
-            assert!(del_owned_or_claimed(&mut *tx, rid, rf, Some(c)).await?);
+            assert!(del_owned(&mut *tx, rid, rf, Some(c)).await?);
             tx.commit().await?;
         }
         assert!(!row_exists(pool, ruuid).await?);
     }
 
-    // `pg_xact_status(xid8)` commit attribution rejects aborted claims and keeps committed ones.
     let (race_uuid, race_id) = seed_sbx(pool, "creating").await?;
-    let race_fence = base_fence(
-        crate::get(pool, race_id)
-            .await?
-            .expect("race row")
-            .created_at,
-    );
+    let race_fence = mk_f(get_rec(race_id).await?.created_at, None, None, None, false);
     let mut aborted_tx = pool.begin().await?;
     let aborted_claim = claim_del(&mut *aborted_tx, race_id, race_fence, None)
         .await?
@@ -430,19 +391,13 @@ async fn create_rollback_claim_and_owned_delete_guard_witnesses_and_aborted_xact
     .execute(pool)
     .await?;
 
-    let assert_claim_rejected = |id: SandboxId, f: Fence, stale: Claim, expected| async move {
+    let assert_claim_rejected = |id: SandboxId, f: Fence, stale: Claim, exp| async move {
         let mut tx = pool.begin().await?;
         assert!(claim_del(&mut *tx, id, f, Some(stale)).await?.is_none());
-        assert!(!del_owned_or_claimed(&mut *tx, id, f, Some(stale)).await?);
-        assert_eq!(
-            restore_del(&mut *tx, id, f, stale, false, true).await?,
-            expected
-        );
+        assert!(!del_owned(&mut *tx, id, f, Some(stale)).await?);
+        assert_eq!(restore_del(&mut *tx, id, f, stale, false, true).await?, exp);
         tx.commit().await?;
-        assert_eq!(
-            crate::get(pool, id).await?.expect("row").lifecycle,
-            "deleting"
-        );
+        assert_eq!(get_rec(id).await?.lifecycle, "deleting");
         TestResult::Ok(())
     };
     let slot = create::CreateRollbackClaimSlot::new();
@@ -454,11 +409,8 @@ async fn create_rollback_claim_and_owned_delete_guard_witnesses_and_aborted_xact
 
     let (cid_uuid, cid) = seed_sbx(pool, "creating").await?;
     create::record_created_placement(pool, cid, node_a).await?;
-    let crec = crate::get(pool, cid).await?.expect("row");
-    let cf = Fence {
-        active_node_id: Some(node_a),
-        ..base_fence(crec.created_at)
-    };
+    let crec = get_rec(cid).await?;
+    let cf = mk_f(crec.created_at, Some(node_a), None, None, false);
     let reclaim = || async {
         let mut tx = pool.begin().await?;
         let c = claim_del(&mut *tx, cid, cf, None).await?.expect("claim");
@@ -469,8 +421,7 @@ async fn create_rollback_claim_and_owned_delete_guard_witnesses_and_aborted_xact
 
     let op_id = Uuid::now_v7();
     sqlx::query(sql!(
-        "INSERT INTO public_operations (operation_id, org_id, kind, target_type, target_id, state)
-         VALUES ($1, $2, 'delete_sandbox', 'sandbox', $3, 'queued')"
+        "INSERT INTO public_operations (operation_id, org_id, kind, target_type, target_id, state) VALUES ($1, $2, 'delete_sandbox', 'sandbox', $3, 'queued')"
     ))
     .bind(op_id)
     .bind(crec.org_id)
@@ -490,20 +441,14 @@ async fn create_rollback_claim_and_owned_delete_guard_witnesses_and_aborted_xact
     assert_eq!(rc.lifecycle_changed_at, cc.lifecycle_changed_at);
     retry_tx.rollback().await?;
 
-    let nb_f = Fence {
-        active_node_id: Some(node_b),
-        ..cf
-    };
+    let cf_b = mk_f(crec.created_at, Some(node_b), None, None, false);
     let outs = (
         restore_in_tx(cid, cf, rc).await?,
-        restore_in_tx(cid, nb_f, cc).await?,
+        restore_in_tx(cid, cf_b, cc).await?,
         restore_in_tx(cid, cf, cc).await?,
     );
     assert_eq!(outs, (Superseded, Superseded, Restored));
-    assert_eq!(
-        crate::get(pool, cid).await?.expect("row").lifecycle,
-        "failed"
-    );
+    assert_eq!(get_rec(cid).await?.lifecycle, "failed");
 
     let set_op = |st: &'static str| async move {
         sqlx::query(sql!(
@@ -523,13 +468,10 @@ async fn create_rollback_claim_and_owned_delete_guard_witnesses_and_aborted_xact
     .execute(pool)
     .await?;
     assert_eq!(
-        crate::get(pool, cid)
-            .await?
-            .expect("row")
-            .lifecycle_changed_at,
+        get_rec(cid).await?.lifecycle_changed_at,
         lc.lifecycle_changed_at
     );
-    assert_claim_rejected(cid, cf, lc, DeferredByRunningDelete).await?;
+    assert_claim_rejected(cid, cf, lc, Deferred).await?;
 
     set_op("failed").await?;
     let mut inspect_tx = pool.begin().await?;

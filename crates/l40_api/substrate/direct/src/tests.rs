@@ -4815,9 +4815,14 @@ async fn wake_keeps_generation_observed_during_resident_transition(
 #[tokio::test(flavor = "current_thread")]
 async fn delete_execution_fenced_refuses_replacement_and_blocks_concurrent_activation() -> TestResult
 {
-    use pplx_space_sandbox_store::create::{self as sbx_create, CreateRollbackFence};
-    use pplx_space_sandbox_store::get as get_sbx;
+    use pplx_space_node_api_sim::scripted_worker as sw;
+    use pplx_space_sandbox_store::{
+        create::{self as c, CreateRollbackClaimSlot as Slot, CreateRollbackFence},
+        get as get_sbx,
+    };
+    use pplx_space_sbx_mgr_client::proto::{SandboxInfo, SandboxLifecycleState, StateResponse};
     use pplx_space_substrate::{ActorRef, SandboxResources, TemplateRef};
+    use sw::{ScriptedReply as SR, ScriptedWorkerConfig as SWC};
 
     if !pplx_space_node_api_sim::enter_sim_worker_process() {
         return Ok(());
@@ -4831,7 +4836,12 @@ async fn delete_execution_fenced_refuses_replacement_and_blocks_concurrent_activ
     insert_template_inventory(pool, node_id, "seed", "hash-seed", "9.0.0").await?;
 
     let actor = ActorRef::new(UserId::new(), OrgId::new(), Email::parse("rb@example.com")?);
-    let template = TemplateName::parse("seed")?;
+    let (template, env) = (
+        TemplateName::parse("seed")?,
+        std::collections::BTreeMap::new(),
+    );
+    let (auto_lifecycle, network_policy) =
+        (AutoLifecyclePolicy::disabled(), NetworkPolicyV1::deny_all());
     let template_ref = TemplateRef {
         template: &template,
         content_hash: Some("hash-seed"),
@@ -4843,9 +4853,6 @@ async fn delete_execution_fenced_refuses_replacement_and_blocks_concurrent_activ
         memory_mib: None,
         disk_mib: None,
     };
-    let env = std::collections::BTreeMap::new();
-    let auto_lifecycle = AutoLifecyclePolicy::disabled();
-    let network_policy = NetworkPolicyV1::deny_all();
     let metric_identity =
         pplx_space_substrate::metrics::sandbox::api::SandboxApiMetricIdentity::native("create");
 
@@ -4853,157 +4860,181 @@ async fn delete_execution_fenced_refuses_replacement_and_blocks_concurrent_activ
     let mut fences = Vec::with_capacity(2);
     for (sandbox_id, wait_until_ready) in [(sbx_a, false), (sbx_b, true)] {
         insert_creating_sandbox(pool, sandbox_id, SubstrateKind::Space, None).await?;
-        let outcome = substrate
-            .create_execution(CreateExecutionRequest {
-                metric_identity,
-                sandbox_id,
-                actor: &actor,
-                template_ref: &template_ref,
-                resources: &resources,
-                env: &env,
-                auto_lifecycle: &auto_lifecycle,
-                network_policy_override: None,
-                network_policy_generation: 1,
-                template_network_policy: &network_policy,
-                template_network_policy_generation: 1,
-                disk_io_limits: Default::default(),
-                restore_from: None,
-                wait_until_ready,
-                command_ready_wait: None,
-                volume_encryption: false,
-                node_pool: None,
-                client_id: None,
-            })
-            .await?;
+        let req = CreateExecutionRequest {
+            metric_identity,
+            sandbox_id,
+            actor: &actor,
+            template_ref: &template_ref,
+            resources: &resources,
+            env: &env,
+            auto_lifecycle: &auto_lifecycle,
+            network_policy_override: None,
+            network_policy_generation: 1,
+            template_network_policy: &network_policy,
+            template_network_policy_generation: 1,
+            disk_io_limits: Default::default(),
+            restore_from: None,
+            wait_until_ready,
+            command_ready_wait: None,
+            volume_encryption: false,
+            node_pool: None,
+            client_id: None,
+        };
+        let outcome = substrate.create_execution(req).await?;
         let placed = outcome.active_node_id.expect("node");
         let lease = outcome.lease_completion.expect("lease");
-        assert_eq!(
-            outcome.binding.expect("binding").execution_generation,
-            if wait_until_ready { 1 } else { 2 }
-        );
+        let (p, exp_gen) = (Some(placed), if wait_until_ready { 1 } else { 2 });
+        assert_eq!(outcome.binding.expect("b").execution_generation, exp_gen);
         if wait_until_ready {
             sqlx::query("UPDATE sandboxes SET lifecycle = 'failed' WHERE id = $1")
                 .bind(sandbox_id.as_uuid())
                 .execute(pool)
                 .await?;
         }
-        sbx_create::record_created_placement_if_unplaced_creating(pool, sandbox_id, placed).await?;
-        let p = Some(placed);
+        c::record_created_placement_if_unplaced_creating(pool, sandbox_id, placed).await?;
         let fin =
-            sbx_create::finalize_created(pool, sandbox_id, "started", "on_node", p, true, None)
-                .await?;
+            c::finalize_created(pool, sandbox_id, "started", "on_node", p, true, None).await?;
         let row = get_sbx(pool, sandbox_id).await?.expect("row");
         assert!(fin == !wait_until_ready && row.active_node_id.is_none() == wait_until_ready);
+        let (execution_generation, activation_attempt_id) =
+            (Some(lease.generation), Some(lease.attempt_id));
         fences.push(CreateRollbackFence {
             created_at: row.created_at,
             active_node_id: p,
             restore_lease_token: None,
-            execution_generation: Some(lease.generation),
-            activation_attempt_id: Some(lease.attempt_id),
+            execution_generation,
+            activation_attempt_id,
             only_failed: wait_until_ready,
         });
     }
 
-    let (fa, fb) = (fences[0], fences[1]);
+    let (fa, fb, db, sub) = (fences[0], fences[1], Db::from(pool.clone()), substrate);
     assert!(fa.execution_generation == Some(2) && fa.activation_attempt_id.is_some());
-    let db = Db::from(pool.clone());
 
-    substrate
-        .reserve_direct_activation_route_identity(sbx_a, node_id)
+    sub.reserve_direct_activation_route_identity(sbx_a, node_id)
         .await?;
     let mut tx_a = db.begin().await?;
-    let va = substrate
+    let va = sub
         .verify_create_rollback_execution_in(&mut tx_a, sbx_a, fa)
         .await?;
     assert!(va.is_none());
     tx_a.rollback().await?;
     assert_eq!(state.get(&sbx_a.to_string()).await?.status, "running");
     for (g, cleared, exp_gen) in [(1, false, Some(2)), (2, false, Some(2)), (3, true, None)] {
-        let slot = sbx_create::CreateRollbackClaimSlot::new();
-        let res = substrate
+        let slot = Slot::new();
+        let res = sub
             .delete_created_execution(sbx_a, None, Some(g), Some(&slot))
             .await?;
         assert!(res == cleared && slot.is_teardown_confirmed());
         state.get(&sbx_a.to_string()).await.unwrap_err();
-        let cur = route_identities::get(pool, sbx_a)
+        let rg = route_identities::get(pool, sbx_a)
             .await?
             .map(|r| r.execution_generation);
-        assert_eq!(cur, exp_gen);
+        assert_eq!(rg, exp_gen);
     }
 
     route_identities::delete(pool, sbx_b).await?;
     assert!(route_identities::get(pool, sbx_b).await?.is_none());
     let mut tx_b = db.begin().await?;
-    let claimed_b = sbx_create::claim_failed_create_for_delete(&mut tx_b, sbx_b, fb, None)
+    let cb = c::claim_failed_create_for_delete(&mut tx_b, sbx_b, fb, None)
         .await?
-        .expect("claimed");
-    let vb = substrate
+        .expect("claim");
+    let vb = sub
         .verify_create_rollback_execution_in(&mut tx_b, sbx_b, fb)
         .await?;
     assert!(vb.is_some());
     tx_b.commit().await?;
 
-    let r1 = substrate
+    let r1 = sub
         .reserve_direct_activation_route_identity(sbx_b, node_id)
         .await;
-    let r2 = SubstrateAdapter::delete_execution(substrate, sbx_b).await;
-    assert!(
-        matches!(r1, Err(SubstrateError::Conflict { .. }))
-            && matches!(r2, Err(SubstrateError::Unavailable { .. }))
-    );
-    assert!(
-        substrate
-            .delete_created_execution(sbx_b, fb.active_node_id, fb.execution_generation, None)
-            .await?
-    );
+    let r2 = SubstrateAdapter::delete_execution(sub, sbx_b).await;
+    assert!(matches!(r1, Err(SubstrateError::Conflict { .. })));
+    assert!(matches!(r2, Err(SubstrateError::Unavailable { .. })));
+    let del_b =
+        sub.delete_created_execution(sbx_b, fb.active_node_id, fb.execution_generation, None);
+    assert!(del_b.await? && route_identities::get(pool, sbx_b).await?.is_none());
     state.get(&sbx_b.to_string()).await.unwrap_err();
-    assert!(route_identities::get(pool, sbx_b).await?.is_none());
 
     let mut tx = pool.begin().await?;
-    assert!(
-        sbx_create::delete_failed_create_if_owned_or_claimed(&mut *tx, sbx_b, fb, Some(claimed_b))
-            .await?
-    );
+    assert!(c::delete_failed_create_if_owned_or_claimed(&mut *tx, sbx_b, fb, Some(cb)).await?);
     tx.commit().await?;
     assert!(get_sbx(pool, sbx_b).await?.is_none());
 
-    use pplx_space_node_api_sim::scripted_worker::{
-        ScriptedReply as SR, ScriptedWorkerConfig as SWC, start_scripted_worker,
-    };
-    use pplx_space_sbx_mgr_client::proto::{SandboxInfo, SandboxLifecycleState, StateResponse};
     let sbx_d = SandboxId::new();
-    let started_msg = StateResponse {
-        sandboxes: vec![SandboxInfo {
+    let mk_st = |lc: SandboxLifecycleState| {
+        let info = SandboxInfo {
             sandbox_id: sbx_d.to_string(),
-            lifecycle: Some(SandboxLifecycleState::Started as i32),
+            lifecycle: Some(lc as i32),
             ..Default::default()
-        }],
-        missing_ids: vec![],
+        };
+        StateResponse {
+            sandboxes: vec![info],
+            missing_ids: vec![],
+        }
     };
-    for (st_reply, exp_adm) in [
-        (SR::message(&StateResponse::default()), true),
-        (SR::Status(tonic::Status::unavailable("probe")), true),
-        (SR::message(&started_msg), false),
-    ] {
-        let u = tonic::Status::unavailable("disk");
-        let w = start_scripted_worker(SWC::new([
-            ("WorkerApi/DeleteSandbox", SR::Status(u)),
-            ("WorkerApi/SandboxState", st_reply),
-        ]))
-        .await?;
-        let nid = NodeId::new();
-        let ep = format!("http://127.0.0.1:{}", w.port);
-        insert_ready_worker(pool, nid, &ep, "9.0.0").await?;
-        let slot = sbx_create::CreateRollbackClaimSlot::new();
-        let res = substrate
-            .delete_created_execution(sbx_d, Some(nid), None, Some(&slot))
-            .await;
-        assert!(
-            res.is_err()
-                && slot.is_node_delete_admitted() == exp_adm
-                && !slot.is_teardown_confirmed()
-        );
+    let (st_msg, del_msg) = (
+        mk_st(SandboxLifecycleState::Started),
+        mk_st(SandboxLifecycleState::Deleting),
+    );
+    let fast_sub = sub
+        .clone()
+        .with_rollback_delete_timeout(Duration::from_millis(35));
+    let slow_sub = sub
+        .clone()
+        .with_rollback_delete_timeout(Duration::from_secs(5));
+    let reg_w = |cfg| async move {
+        let (w, nid) = (sw::start_scripted_worker(cfg).await?, NodeId::new());
+        insert_ready_worker(pool, nid, &format!("http://127.0.0.1:{}", w.port), "9.0.0").await?;
+        TestResult::Ok((w, nid))
+    };
+    let unavail = |m| SR::Status(tonic::Status::unavailable(m));
+    macro_rules! del_d {
+        ($s:expr, $n:expr, $sl:expr) => {
+            $s.delete_created_execution(sbx_d, Some($n), None, Some($sl))
+        };
     }
+    let mut probe_nodes = Vec::with_capacity(4);
+    for (st_reply, exp_blk, exp_adm, exp_retry) in [
+        (SR::message(&StateResponse::default()), true, false, true),
+        (unavail("probe"), true, false, true),
+        (SR::message(&del_msg), true, true, true),
+        (SR::message(&st_msg), false, false, false),
+    ] {
+        let cfg = SWC::new([
+            ("WorkerApi/DeleteSandbox", unavail("disk")),
+            ("WorkerApi/SandboxState", st_reply),
+        ]);
+        let (w, nid) = reg_w(cfg).await?;
+        let slot = Slot::new();
+        let res = del_d!(fast_sub, nid, &slot).await;
+        let got = (
+            slot.blocks_claim_release(),
+            slot.is_worker_delete_admitted(),
+            slot.is_teardown_confirmed(),
+        );
+        assert_eq!(
+            matches!(res, Err(SubstrateError::NodeDeleteNotAdmitted { .. })),
+            exp_retry
+        );
+        assert!(res.is_err() && got == (exp_blk, exp_adm, false));
+        probe_nodes.push((w, nid));
+    }
+    let (nid_unc, nid_st) = (probe_nodes[0].1, probe_nodes[3].1);
+    let unauth = SR::Status(tonic::Status::unauthenticated("tok"));
+    let (_w_unauth, nid_unauth) = reg_w(SWC::new([("WorkerApi/DeleteSandbox", unauth)])).await?;
+    let slot_win = Slot::new();
+    del_d!(slow_sub, nid_unc, &slot_win).await.unwrap_err();
+    assert!(del_d!(slow_sub, nid_st, &slot_win).await.is_err() && slot_win.blocks_claim_release());
+    let slot_exp = Slot::new();
+    assert!(del_d!(fast_sub, nid_unc, &slot_exp).await.is_err() && slot_exp.blocks_claim_release());
+    tokio::time::sleep(Duration::from_millis(45)).await;
+    let ua_err = del_d!(fast_sub, nid_unauth, &slot_exp).await.is_err();
+    assert!(ua_err && slot_exp.blocks_claim_release());
+    assert!(del_d!(fast_sub, nid_st, &slot_exp).await.is_err() && !slot_exp.blocks_claim_release());
+    slot_exp.mark_worker_delete_admitted();
+    assert!(del_d!(fast_sub, nid_st, &slot_exp).await.is_err() && slot_exp.blocks_claim_release());
+    assert!(slot_exp.is_worker_delete_admitted());
 
     let sbx_c = SandboxId::new();
     insert_creating_sandbox(pool, sbx_c, SubstrateKind::Space, None).await?;
@@ -5013,20 +5044,15 @@ async fn delete_execution_fenced_refuses_replacement_and_blocks_concurrent_activ
     .bind(sbx_c.as_uuid())
     .execute(pool)
     .await?;
-    let c1 = substrate
+    let c1 = sub
         .reserve_direct_activation_route_identity(sbx_c, node_id)
         .await;
-    let c2 = substrate
-        .advance_direct_activation_route_generation(sbx_c)
-        .await;
+    let c2 = sub.advance_direct_activation_route_generation(sbx_c).await;
     let prov =
         pplx_space_direct_store::route_provenance::last_execution_generation(pool, sbx_c).await?;
-    assert!(
-        matches!(c1, Err(SubstrateError::Conflict { .. }))
-            && matches!(c2, Err(SubstrateError::Conflict { .. }))
-            && prov.is_none()
-    );
-    drop(server);
+    assert!(matches!(c1, Err(SubstrateError::Conflict { .. })));
+    assert!(matches!(c2, Err(SubstrateError::Conflict { .. })) && prov.is_none());
+    drop((probe_nodes, server));
     Ok(())
 }
 

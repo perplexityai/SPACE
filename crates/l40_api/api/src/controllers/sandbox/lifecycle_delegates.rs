@@ -204,29 +204,25 @@ impl SandboxController {
     pub(super) async fn rollback_created_sandbox_fenced(
         &self,
         db: &Db,
-        sandbox_id: SandboxId,
+        id: SandboxId,
         fence: pplx_space_sandbox_store::create::CreateRollbackFence,
     ) -> bool {
-        self.lifecycle
-            .rollback_fenced(db, sandbox_id, Some(fence))
-            .await
+        self.lifecycle.rollback_fenced(db, id, Some(fence)).await
     }
 
     pub(super) async fn rollback_created_and_release_lease(
         &self,
         db: &Db,
-        sandbox_id: SandboxId,
+        id: SandboxId,
         fence: pplx_space_sandbox_store::create::CreateRollbackFence,
         lease: Option<pplx_space_substrate::ActivationLeaseCompletion>,
     ) -> bool {
         use pplx_space_substrate::SubstrateAdapter;
-        let removed = self
-            .rollback_created_sandbox_fenced(db, sandbox_id, fence)
-            .await;
+        let removed = self.rollback_created_sandbox_fenced(db, id, fence).await;
         if !removed {
             self.lifecycle
                 .substrate
-                .complete_activation_lease(sandbox_id, lease)
+                .complete_activation_lease(id, lease)
                 .await;
         }
         removed

@@ -924,29 +924,27 @@ impl super::lifecycle_controller::LifecycleController {
             fence: Option<CreateRollbackFence>,
             claimed: &CreateRollbackClaimSlot,
         ) -> Result<ConfirmedCleanup, CleanupErr> {
-            use crate::controllers::substrate::ConfirmedRollbackPrep;
+            use crate::controllers::substrate::ConfirmedRollbackPrep as P;
+            use c::RestoreRollbackClaimOutcome as R;
             let prep = match fence {
                 Some(f) => {
                     substrate
                         .prepare_confirmed_create_rollback(db, sandbox_id, f, claimed)
                         .await?
                 }
-                None => ConfirmedRollbackPrep::Prepared,
+                None => P::Prepared,
             };
             let claim = claimed.confirmed().or_else(|| claimed.candidates().next());
             let cleanup_refs = sandbox_reconcile_cleanup_refs(sandbox_id);
             let mut tx = db.begin().await?;
-            let mut route_superseded =
-                prep == ConfirmedRollbackPrep::Superseded && claimed.is_teardown_confirmed();
+            let mut route_superseded = prep == P::Superseded && claimed.is_teardown_confirmed();
             let deleted = match (fence, prep) {
-                (_, ConfirmedRollbackPrep::ClaimNotMatched | ConfirmedRollbackPrep::Superseded) => {
-                    false
-                }
-                (None, ConfirmedRollbackPrep::Prepared) => {
+                (_, P::ClaimNotMatched | P::Superseded) => false,
+                (None, P::Prepared) => {
                     c::delete_failed_create(&mut tx, sandbox_id).await?;
                     true
                 }
-                (Some(f), ConfirmedRollbackPrep::Prepared) => {
+                (Some(f), P::Prepared) => {
                     if pplx_space_sandbox_store::row_locks::lock_lifecycle(&mut tx, sandbox_id)
                         .await?
                         .is_none()
@@ -972,28 +970,24 @@ impl super::lifecycle_controller::LifecycleController {
                 tx.commit().await?;
                 return Ok(ConfirmedCleanup::Done(true));
             }
-            if (prep != ConfirmedRollbackPrep::Superseded || route_superseded)
+            if (prep != P::Superseded || route_superseded)
                 && let (Some(f), Some(claim)) = (fence, claim)
             {
-                let allow_restore = !claimed.is_node_delete_admitted() || route_superseded;
+                let allow_restore = !claimed.blocks_claim_release() || route_superseded;
+                let no_exec = prep == P::Prepared || allow_restore;
                 match c::restore_failed_create_from_deleting(
                     &mut tx,
                     sandbox_id,
                     f,
                     claim,
-                    prep == ConfirmedRollbackPrep::Prepared || allow_restore,
+                    no_exec,
                     allow_restore,
                 )
                 .await?
                 {
-                    c::RestoreRollbackClaimOutcome::DeferredByRunningDelete => {
-                        return Ok(ConfirmedCleanup::Deferred);
-                    }
-                    c::RestoreRollbackClaimOutcome::StillClaimed => {
-                        return Ok(ConfirmedCleanup::Retry);
-                    }
-                    c::RestoreRollbackClaimOutcome::Restored
-                    | c::RestoreRollbackClaimOutcome::Superseded => {}
+                    R::DeferredByRunningDelete => return Ok(ConfirmedCleanup::Deferred),
+                    R::StillClaimed => return Ok(ConfirmedCleanup::Retry),
+                    R::Restored | R::Superseded => {}
                 }
             }
             let row_gone = pplx_space_sandbox_store::get(&mut tx, sandbox_id)
@@ -1019,7 +1013,7 @@ impl super::lifecycle_controller::LifecycleController {
         ) {
             let mut delay = std::time::Duration::from_millis(50);
             let mut last_err = None;
-            for _ in 0..8 {
+            for attempt in 0..8 {
                 let res =
                     cleanup_confirmed_rollback(&substrate, &db, sandbox_id, fence, &claimed).await;
                 if let Some((adm, td)) = live_cap.take_if(|_| claimed.is_teardown_confirmed()) {
@@ -1042,7 +1036,15 @@ impl super::lifecycle_controller::LifecycleController {
                     }
                     Err(err) => last_err = Some(err),
                 }
-                tokio::time::sleep(delay).await;
+                let wait = if attempt == 6 {
+                    claimed
+                        .uncertain_dispatch_remaining()
+                        .unwrap_or_default()
+                        .max(delay)
+                } else {
+                    delay
+                };
+                tokio::time::sleep(wait).await;
                 delay = (delay * 2).min(std::time::Duration::from_secs(2));
             }
             tracing::warn!(%sandbox_id, ?last_err, "exhausted confirmed create-rollback cleanup retries");
@@ -1077,14 +1079,12 @@ impl super::lifecycle_controller::LifecycleController {
                     }
                 }
                 if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                    let (s, d, id, fence, c) = (
+                    let (s, d, c) = (
                         self.substrate.clone(),
                         self.db.clone(),
-                        self.id,
-                        self.fence,
                         Arc::clone(&self.claimed),
                     );
-                    let live_cap = self.live_cap.take();
+                    let (id, fence, live_cap) = (self.id, self.fence, self.live_cap.take());
                     handle.spawn(async move {
                         let res = match in_flight.take() {
                             Some(h) => h.await.ok(),
@@ -1093,7 +1093,7 @@ impl super::lifecycle_controller::LifecycleController {
                         if matches!(res, Some(Err(SubstrateError::NotFound { .. }))) {
                             c.mark_teardown_confirmed();
                         }
-                        if c.is_node_delete_admitted() || matches!(res, Some(Ok(true))) {
+                        if c.blocks_claim_release() || matches!(res, Some(Ok(true))) {
                             settle_confirmed_rollback(s, d, id, fence, c, live_cap, None).await;
                             return;
                         }
@@ -1181,7 +1181,7 @@ impl super::lifecycle_controller::LifecycleController {
         let confirmed = matches!(result, Ok(true) | Err(SubstrateError::NotFound { .. }));
         if confirmed {
             claimed.mark_teardown_confirmed();
-        } else if !claimed.is_node_delete_admitted() {
+        } else if !claimed.blocks_claim_release() {
             guard.settled = match fence {
                 Some(f) => release_create_rollback_claim(db, sandbox_id, f, &claimed).await,
                 None => true,
@@ -1191,7 +1191,8 @@ impl super::lifecycle_controller::LifecycleController {
                 .is_ok_and(|r| r.is_none());
             return matches!(result, Ok(false)) && absent;
         }
-        let await_settlement = confirmed || claimed.are_pods_deleted();
+        let await_settlement =
+            confirmed || (claimed.blocks_claim_release() && claimed.are_pods_deleted());
         let (done_tx, done_rx) = tokio::sync::oneshot::channel();
         let live_cap = guard.live_cap.take();
         tokio::spawn(settle_confirmed_rollback(

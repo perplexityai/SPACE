@@ -282,9 +282,15 @@ async fn releasing_or_giving_up_an_attempt_loses_to_another_owner() -> TestResul
         }
     }
 
-    // A finished release clears the lease; a give-up keeps it, cut to the
-    // transaction's start.
-    // Neither looks at the lifecycle.
+    // A finished release clears the lease unless delete owns the sandbox; a
+    // give-up keeps it, cut to the transaction's start.
+    for lc in ["deleting", "deleted"] {
+        let sbx = insert_sandbox(pool, lc).await?;
+        let held = Fence::held(Some(owner.as_uuid()), None);
+        insert_execution(pool, sbx, 1, true, &held).await?;
+        assert_eq!(release_finished_attempt(pool, sbx, 1, owner).await?, 0);
+        assert_eq!(read_fence(pool, sbx, 1).await?, held);
+    }
     let sandbox = insert_sandbox(pool, "starting").await?;
     insert_execution(
         pool,

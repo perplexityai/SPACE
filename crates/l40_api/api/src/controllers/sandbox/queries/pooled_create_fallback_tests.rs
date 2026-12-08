@@ -138,11 +138,10 @@ fn on_demand_create_and_post_rollback_errors_demote_when_sandbox_survives() {
     use crate::controllers::substrate::{ActivationRejectionKind as K, SubstrateError as E};
     use ControllerError as CE;
     use StatusCode as S;
-    use pplx_space_sandbox_model::SandboxActivationAttemptId;
+    use pplx_space_sandbox_model::SandboxActivationAttemptId as AttId;
 
-    let (s503, s429, s500, s412, s409) = (
-        S::SERVICE_UNAVAILABLE,
-        S::TOO_MANY_REQUESTS,
+    let (s503, s429) = (S::SERVICE_UNAVAILABLE, S::TOO_MANY_REQUESTS);
+    let (s500, s412, s409) = (
         S::INTERNAL_SERVER_ERROR,
         S::PRECONDITION_FAILED,
         S::CONFLICT,
@@ -158,22 +157,15 @@ fn on_demand_create_and_post_rollback_errors_demote_when_sandbox_survives() {
         (CE::rate_limited("s").with_retry_after_header(hint), s429),
         (CE::lock_contention(), s503),
     ] {
-        let (rem, ret) = (
-            post_rollback_controller_error(err.clone(), true),
-            post_rollback_controller_error(err, false),
-        );
+        let rem = post_rollback_controller_error(err.clone(), true);
+        let ret = post_rollback_controller_error(err, false);
         assert_eq!((rem.status(), ret.status()), (exp, s500));
         assert!(!ret.is_lock_contention() && no_hints(&rem) && no_hints(&ret));
     }
-    assert_eq!(
-        post_rollback_controller_error(CE::conflict("c"), false).status(),
-        s409
-    );
+    let ce409 = post_rollback_controller_error(CE::conflict("c"), false);
+    assert_eq!(ce409.status(), s409);
 
-    let (att, att2) = (
-        SandboxActivationAttemptId::new(),
-        SandboxActivationAttemptId::new(),
-    );
+    let (att, att2) = (AttId::new(), AttId::new());
     let lc = ActivationLeaseCompletion {
         generation: 2,
         attempt_id: att2,
@@ -193,10 +185,23 @@ fn on_demand_create_and_post_rollback_errors_demote_when_sandbox_survives() {
         live_cap,
     };
     let mk_transient = || {
+        let retry_msg = "abandoned; retry".into();
+        let tout = E::Timeout {
+            message: m(),
+            phase: None,
+        };
+        let rif = E::RestoreInFlight {
+            message: m(),
+            lease_remaining: Some(hint),
+        };
+        let aif = E::ActivationInFlight {
+            message: m(),
+            lease_remaining: hint,
+            same_target: false,
+            owner_attempt_id: att,
+        };
         let u503 = [
-            E::Unavailable {
-                message: "abandoned; retry".into(),
-            },
+            E::Unavailable { message: retry_msg },
             E::KubeApiUnavailable { message: m() },
             E::SandboxNoPod { message: m() },
             E::Unschedulable { message: m() },
@@ -206,10 +211,7 @@ fn on_demand_create_and_post_rollback_errors_demote_when_sandbox_survives() {
             E::NodeDeleteNotAdmitted { message: m() },
             E::Cancelled { message: m() },
             E::LockContention { message: m() },
-            E::Timeout {
-                message: m(),
-                phase: None,
-            },
+            tout,
             E::NodeSealed {
                 message: m(),
                 orphaned: false,
@@ -218,16 +220,8 @@ fn on_demand_create_and_post_rollback_errors_demote_when_sandbox_survives() {
                 message: m(),
                 orphaned: true,
             },
-            E::RestoreInFlight {
-                message: m(),
-                lease_remaining: Some(hint),
-            },
-            E::ActivationInFlight {
-                message: m(),
-                lease_remaining: hint,
-                same_target: false,
-                owner_attempt_id: att,
-            },
+            rif,
+            aif,
             rej(K::NoFreeSlot, false),
             rej(K::UnscheduledPodBacklog, false),
         ];
@@ -236,24 +230,20 @@ fn on_demand_create_and_post_rollback_errors_demote_when_sandbox_survives() {
             rej(K::EmptyCluster, false),
             rej(K::LiveCap, true),
         ];
-        u503.into_iter()
-            .map(|e| (e, s503))
-            .chain(r429.into_iter().map(|e| (e, s429)))
+        let m503 = u503.into_iter().map(|e| (e, s503));
+        m503.chain(r429.into_iter().map(|e| (e, s429)))
             .collect::<Vec<_>>()
     };
 
     for ((e1, exp), (e2, _)) in mk_transient().into_iter().zip(mk_transient()) {
-        let (rem, ret) = (
-            on_demand_create_terminal_error(e1, true),
-            on_demand_create_terminal_error(e2, false),
-        );
+        let rem = on_demand_create_terminal_error(e1, true);
+        let ret = on_demand_create_terminal_error(e2, false);
         assert_eq!((rem.status(), ret.status()), (exp, s500));
         assert!(no_hints(&rem) && no_hints(&ret) && !ret.to_string().ends_with("; retry"));
-        assert!(
-            !(ret.is_lock_contention()
-                || ret.is_cluster_admission_rejection()
-                || ret.is_live_cap_refusal())
-        );
+        let retry_kind = ret.is_lock_contention()
+            || ret.is_cluster_admission_rejection()
+            || ret.is_live_cap_refusal();
+        assert!(!retry_kind);
     }
 
     for (det, exp) in [

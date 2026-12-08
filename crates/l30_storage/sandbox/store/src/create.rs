@@ -42,21 +42,16 @@ pub enum RestoreRollbackClaimOutcome {
     DeferredByRunningDelete,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
-enum ClaimProgress {
-    #[default]
-    Unmutated,
-    DestructiveDispatched,
-    NodeDeleteAdmitted,
-    PodsDeleted,
-    TeardownConfirmed,
-}
-
 #[derive(Clone, Copy, Debug, Default)]
 struct ClaimSlotState {
     confirmed: Option<CreateRollbackDeleteClaim>,
     tentative: Option<CreateRollbackDeleteClaim>,
-    progress: ClaimProgress,
+    dispatched: bool,
+    uncertain_until: Option<std::time::Instant>,
+    worker_admitted: bool,
+    pod_deleted: bool,
+    pods_swept: bool,
+    teardown_confirmed: bool,
     cancelled: bool,
 }
 
@@ -66,13 +61,8 @@ struct ClaimSlotState {
 pub struct CreateRollbackClaimSlot(std::sync::Mutex<ClaimSlotState>);
 
 impl CreateRollbackClaimSlot {
-    pub const fn new() -> Self {
-        Self(std::sync::Mutex::new(ClaimSlotState {
-            confirmed: None,
-            tentative: None,
-            progress: ClaimProgress::Unmutated,
-            cancelled: false,
-        }))
+    pub fn new() -> Self {
+        Self::default()
     }
 
     fn inner(&self) -> std::sync::MutexGuard<'_, ClaimSlotState> {
@@ -92,64 +82,94 @@ impl CreateRollbackClaimSlot {
         self.inner().cancelled
     }
 
+    const fn is_unmutated(s: &ClaimSlotState) -> bool {
+        let mut_flag = s.dispatched || s.worker_admitted || s.pod_deleted || s.pods_swept;
+        !mut_flag && !s.teardown_confirmed && s.uncertain_until.is_none()
+    }
+
     pub fn cancel_if_undispatched(&self) -> bool {
         let mut s = self.inner();
         s.cancelled = true;
-        s.progress == ClaimProgress::Unmutated
+        Self::is_unmutated(&s)
     }
 
     pub fn try_mark_destructive_dispatched(&self) -> bool {
         let mut s = self.inner();
-        if s.progress == ClaimProgress::Unmutated {
+        if Self::is_unmutated(&s) {
             if s.cancelled {
                 return false;
             }
-            s.progress = ClaimProgress::DestructiveDispatched;
+            s.dispatched = true;
         }
         true
     }
 
     pub fn clear_unconfirmed_dispatch(&self) {
-        let mut s = self.inner();
-        if s.progress == ClaimProgress::DestructiveDispatched {
-            s.progress = ClaimProgress::Unmutated;
+        self.inner().dispatched = false;
+    }
+
+    pub fn mark_uncertain_dispatch(&self, window: std::time::Duration) {
+        let (dl, mut s) = (std::time::Instant::now() + window, self.inner());
+        (s.dispatched, s.uncertain_until) =
+            (false, Some(s.uncertain_until.map_or(dl, |d| d.max(dl))));
+    }
+
+    pub fn clear_expired_uncertain_dispatch(&self) {
+        let (now, mut s) = (std::time::Instant::now(), self.inner());
+        if s.uncertain_until.is_some_and(|d| now >= d) {
+            (s.uncertain_until, s.dispatched) = (None, false);
         }
     }
 
-    fn advance(&self, next: ClaimProgress) {
+    pub fn uncertain_dispatch_remaining(&self) -> Option<std::time::Duration> {
+        let (now, u) = (std::time::Instant::now(), self.inner().uncertain_until);
+        u.and_then(|d| d.checked_duration_since(now))
+            .filter(|d| !d.is_zero())
+    }
+
+    pub fn is_worker_delete_admitted(&self) -> bool {
+        let s = *self.inner();
+        s.worker_admitted || s.teardown_confirmed
+    }
+
+    pub fn mark_worker_delete_admitted(&self) {
         let mut s = self.inner();
-        s.progress = s.progress.max(next);
+        (s.worker_admitted, s.uncertain_until, s.dispatched) = (true, None, false);
     }
 
-    pub fn is_node_delete_admitted(&self) -> bool {
-        self.inner().progress >= ClaimProgress::NodeDeleteAdmitted
-    }
-
-    pub fn mark_node_delete_admitted(&self) {
-        self.advance(ClaimProgress::NodeDeleteAdmitted);
+    pub fn mark_pod_deleted(&self) {
+        let mut s = self.inner();
+        (s.pod_deleted, s.dispatched) = (true, false);
     }
 
     pub fn are_pods_deleted(&self) -> bool {
-        self.inner().progress >= ClaimProgress::PodsDeleted
+        let s = *self.inner();
+        s.pods_swept || s.teardown_confirmed
     }
 
     pub fn mark_pods_deleted(&self) {
-        self.advance(ClaimProgress::PodsDeleted);
+        let mut s = self.inner();
+        (s.pods_swept, s.dispatched) = (true, false);
     }
 
     pub fn is_teardown_confirmed(&self) -> bool {
-        self.inner().progress >= ClaimProgress::TeardownConfirmed
+        self.inner().teardown_confirmed
     }
 
     pub fn mark_teardown_confirmed(&self) {
-        self.advance(ClaimProgress::TeardownConfirmed);
+        let mut s = self.inner();
+        (s.teardown_confirmed, s.uncertain_until, s.dispatched) = (true, None, false);
+    }
+
+    pub fn blocks_claim_release(&self) -> bool {
+        let s = *self.inner();
+        s.worker_admitted || s.uncertain_until.is_some() || s.pod_deleted || s.teardown_confirmed
     }
 
     pub fn candidates(&self) -> impl Iterator<Item = CreateRollbackDeleteClaim> {
         let s = *self.inner();
-        s.tentative
-            .into_iter()
-            .chain(s.confirmed.filter(|c| Some(*c) != s.tentative))
+        let (t, c) = (s.tentative, s.confirmed);
+        t.into_iter().chain(c.filter(move |x| Some(*x) != t))
     }
 
     pub fn set_tentative(&self, claim: CreateRollbackDeleteClaim) {
@@ -163,31 +183,26 @@ impl CreateRollbackClaimSlot {
 
     pub fn clear(&self) {
         let mut s = self.inner();
-        *s = ClaimSlotState {
-            cancelled: s.cancelled,
-            ..Default::default()
-        };
+        (s.confirmed, s.tentative) = (None, None);
+        (s.dispatched, s.uncertain_until, s.worker_admitted) = (false, None, false);
+        (s.pod_deleted, s.pods_swept, s.teardown_confirmed) = (false, false, false);
     }
 }
 
 /// Whether `record` still matches `fence` prior to claiming `deleting`.
-pub fn create_rollback_row_matches(record: &SandboxRecord, fence: CreateRollbackFence) -> bool {
-    let tok = record.restore_lease_token;
-    let lifecycle_ok = match record.lifecycle.as_str() {
-        "restoring" => {
-            !fence.only_failed
-                && fence.restore_lease_token.is_some()
-                && tok == fence.restore_lease_token
-        }
+pub fn create_rollback_row_matches(r: &SandboxRecord, f: CreateRollbackFence) -> bool {
+    let (tok, ft) = (r.restore_lease_token, f.restore_lease_token);
+    let lc_ok = match r.lifecycle.as_str() {
+        "restoring" => !f.only_failed && ft.is_some() && tok == ft,
         "failed" => tok.is_none(),
-        "started" => !fence.only_failed && tok.is_none(),
-        "creating" => !fence.only_failed && fence.restore_lease_token.is_none() && tok.is_none(),
+        "started" => !f.only_failed && tok.is_none(),
+        "creating" => !f.only_failed && ft.is_none() && tok.is_none(),
         _ => false,
     };
-    let node_ok = fence
+    let node_ok = f
         .active_node_id
-        .is_none_or(|exp| record.active_node_id.is_none_or(|act| act == exp));
-    record.created_at == fence.created_at && lifecycle_ok && node_ok
+        .is_none_or(|e| r.active_node_id.is_none_or(|a| a == e));
+    r.created_at == f.created_at && lc_ok && node_ok
 }
 
 /// Values shared by cold creation and warm-pool adoption.

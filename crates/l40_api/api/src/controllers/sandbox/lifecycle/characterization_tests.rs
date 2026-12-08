@@ -780,14 +780,9 @@ async fn wake_completion_outcome_maps_to_the_wake_response(
                 );
             }
             ("suspended", Some("deleting")) => {
-                assert_eq!(
-                    result.expect_err("restore refuses deleting").status(),
-                    StatusCode::CONFLICT
-                );
-                assert_eq!(
-                    worker.state().get(&sandbox_id.to_string()).await?.status,
-                    prior
-                );
+                let st = result.expect_err("restore refuses deleting").status();
+                let ws = worker.state().get(&sandbox_id.to_string()).await?.status;
+                assert_eq!((st, ws.as_str()), (StatusCode::CONFLICT, prior));
                 assert_eq!(
                     row(pool, sandbox_id).await?,
                     Some(Row::new("deleting", "on_node"))

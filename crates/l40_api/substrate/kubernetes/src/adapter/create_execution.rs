@@ -559,13 +559,6 @@ impl KubernetesSubstrate {
                          converges and the client's data-plane retry reaches it"
                     );
                     cancel_guard.defuse();
-                    self.store
-                        .release_activation_attempt_best_effort(
-                            sandbox_id,
-                            execution.generation,
-                            activation_attempt_id,
-                        )
-                        .await;
                     return Ok(CreateExecutionOutcome {
                         lease_completion: None,
                         rollback_attempt: Some((execution.generation, activation_attempt_id)),
@@ -707,13 +700,6 @@ impl KubernetesSubstrate {
         }
 
         cancel_guard.defuse();
-        self.store
-            .release_activation_attempt_best_effort(
-                sandbox_id,
-                execution.generation,
-                activation_attempt_id,
-            )
-            .await;
         Ok(CreateExecutionOutcome {
             lease_completion: Some(pplx_space_substrate::ActivationLeaseCompletion {
                 generation: execution.generation,

@@ -63,16 +63,16 @@ pub async fn release_create_rollback_claim(
 ) -> bool {
     use sbx_create::RestoreRollbackClaimOutcome as R;
     let candidates: Vec<_> = claimed.candidates().collect();
-    if claimed.is_node_delete_admitted() || candidates.is_empty() {
+    if claimed.blocks_claim_release() || candidates.is_empty() {
         return true;
     }
     let res: Result<bool, pplx_space_postgres_pool::DbError> = async {
-        let mut tx = db.begin().await?;
-        let mut deferred = false;
+        let (mut tx, mut deferred) = (db.begin().await?, false);
         for c in candidates {
-            match sbx_create::restore_failed_create_from_deleting(&mut tx, id, f, c, false, true)
-                .await?
-            {
+            let out =
+                sbx_create::restore_failed_create_from_deleting(&mut tx, id, f, c, false, true)
+                    .await?;
+            match out {
                 R::Restored => {
                     deferred = false;
                     break;
@@ -86,11 +86,12 @@ pub async fn release_create_rollback_claim(
     }
     .await;
     match res {
-        Ok(true) => {
-            claimed.clear();
-            true
+        Ok(ok) => {
+            if ok {
+                claimed.clear();
+            }
+            ok
         }
-        Ok(false) => false,
         Err(error) => {
             tracing::warn!(sandbox_id = %id, %error, "failed to restore sandbox lifecycle after create rollback release");
             false
@@ -117,17 +118,13 @@ impl<'a> PendingRollbackClaim<'a> {
     ) -> Result<Option<Self>, SubstrateError> {
         let prior = c.confirmed();
         let mut tx = db.begin().await.db_context("failed to begin claim")?;
-        let Some(new_claim) = sbx_create::claim_failed_create_for_delete(&mut tx, id, f, prior)
+        let claim = sbx_create::claim_failed_create_for_delete(&mut tx, id, f, prior)
             .await
-            .db_context("failed to claim sandbox row for create rollback")?
-        else {
-            return Ok(None);
-        };
-        let had_prior = prior.is_some();
-        Ok(Some(Self {
+            .db_context("failed to claim sandbox row for create rollback")?;
+        Ok(claim.map(|new_claim| Self {
             ctx: (db, id, f, c),
             tx,
-            had_prior,
+            had_prior: prior.is_some(),
             new_claim,
         }))
     }
@@ -489,9 +486,8 @@ impl Substrate {
         if p.finish(verified).await?.is_none() {
             return Ok(ConfirmedRollbackPrep::Superseded);
         }
-        let g = f.execution_generation;
         match s
-            .delete_created_execution(id, f.active_node_id, g, Some(c))
+            .delete_created_execution(id, f.active_node_id, f.execution_generation, Some(c))
             .await
         {
             Ok(true) | Err(SubstrateError::NotFound { .. }) => {
@@ -509,7 +505,9 @@ impl Substrate {
                 Ok(ConfirmedRollbackPrep::Prepared)
             }
             Err(error) => {
-                release_create_rollback_claim(db, id, f, c).await;
+                if !c.blocks_claim_release() {
+                    release_create_rollback_claim(db, id, f, c).await;
+                }
                 Err(error)
             }
         }
@@ -532,7 +530,7 @@ impl Substrate {
                 return Ok(ConfirmedRollbackPrep::ClaimNotMatched);
             };
             let verified = s
-                .lock_owned_create_rollback_teardown_in(&mut p.tx, id, f)
+                .lock_owned_create_rollback_teardown_in(&mut p.tx, id, f, p.had_prior)
                 .await?;
             let Some(rf) = p.finish(verified).await? else {
                 return Ok(ConfirmedRollbackPrep::Superseded);
@@ -540,27 +538,38 @@ impl Substrate {
             let outcome = match s.teardown_create_rollback_execution(id, &rf, Some(c)).await {
                 Ok(out) => out,
                 Err(err) => {
-                    if !settle && !c.is_node_delete_admitted() {
+                    if !settle && !c.blocks_claim_release() {
                         release_create_rollback_claim(db, id, f, c).await;
                     }
                     return Err(err);
                 }
             };
+            let retry_unverified = matches!(rf, RetireFence::Pod(_));
             match outcome {
                 RetireExecutionOutcome::Retired => {
                     c.mark_teardown_confirmed();
                     return Ok(ConfirmedRollbackPrep::Prepared);
                 }
-                RetireExecutionOutcome::PodIdentityChanged { mismatch, progress }
-                    if pass == 0
-                        && matches!(
-                            mismatch,
-                            PodFenceMismatch::ActivationAttemptChanged
-                                | PodFenceMismatch::PodIdentityUnverified
-                        )
-                        && (settle
-                            || (matches!(rf, RetireFence::Pod(_))
-                                && progress == TeardownProgress::NothingMutated)) => {}
+                RetireExecutionOutcome::PodIdentityChanged {
+                    mismatch: m,
+                    progress: pr,
+                } if pass == 0
+                    && (m == PodFenceMismatch::ActivationAttemptChanged
+                        || (m == PodFenceMismatch::PodIdentityUnverified
+                            && (settle
+                                || (retry_unverified
+                                    && pr == TeardownProgress::NothingMutated)))) => {}
+                RetireExecutionOutcome::PodIdentityChanged {
+                    mismatch: PodFenceMismatch::PodIdentityUnverified,
+                    ..
+                } => {
+                    if !settle && !c.blocks_claim_release() {
+                        release_create_rollback_claim(db, id, f, c).await;
+                    }
+                    let msg =
+                        format!("sandbox {id} pod identity unverified during create rollback");
+                    return Err(SubstrateError::Failed { message: msg });
+                }
                 RetireExecutionOutcome::PodIdentityChanged { .. } => break,
             }
         }
@@ -573,19 +582,14 @@ impl Substrate {
     pub async fn delete_created_exec(
         &self,
         db: &Db,
-        sandbox_id: SandboxId,
-        fence: CreateRollbackFence,
-        claimed: &CreateRollbackClaimSlot,
+        id: SandboxId,
+        f: CreateRollbackFence,
+        c: &CreateRollbackClaimSlot,
     ) -> Result<bool, SubstrateError> {
         let prep = match &self.inner {
-            Inner::Direct(substrate) => {
-                Self::delete_created_exec_direct(substrate, db, sandbox_id, fence, claimed).await?
-            }
+            Inner::Direct(s) => Self::delete_created_exec_direct(s, db, id, f, c).await?,
             #[cfg(feature = "kubernetes")]
-            Inner::Kubernetes(substrate) => {
-                Self::delete_created_exec_k8s(substrate, db, sandbox_id, fence, claimed, false)
-                    .await?
-            }
+            Inner::Kubernetes(s) => Self::delete_created_exec_k8s(s, db, id, f, c, false).await?,
         };
         Ok(prep == ConfirmedRollbackPrep::Prepared)
     }
@@ -595,21 +599,17 @@ impl Substrate {
     pub async fn prepare_confirmed_create_rollback(
         &self,
         db: &Db,
-        sandbox_id: SandboxId,
-        fence: CreateRollbackFence,
-        claimed: &CreateRollbackClaimSlot,
+        id: SandboxId,
+        f: CreateRollbackFence,
+        c: &CreateRollbackClaimSlot,
     ) -> Result<ConfirmedRollbackPrep, SubstrateError> {
-        if claimed.is_teardown_confirmed() {
+        if c.is_teardown_confirmed() {
             return Ok(ConfirmedRollbackPrep::Prepared);
         }
         match &self.inner {
-            Inner::Direct(substrate) => {
-                Self::delete_created_exec_direct(substrate, db, sandbox_id, fence, claimed).await
-            }
+            Inner::Direct(s) => Self::delete_created_exec_direct(s, db, id, f, c).await,
             #[cfg(feature = "kubernetes")]
-            Inner::Kubernetes(substrate) => {
-                Self::delete_created_exec_k8s(substrate, db, sandbox_id, fence, claimed, true).await
-            }
+            Inner::Kubernetes(s) => Self::delete_created_exec_k8s(s, db, id, f, c, true).await,
         }
     }
 
@@ -618,17 +618,17 @@ impl Substrate {
     pub async fn verify_create_rollback_settlement_in(
         &self,
         tx: &mut pplx_space_postgres_pool::Tx<'_>,
-        sandbox_id: SandboxId,
-        fence: CreateRollbackFence,
+        id: SandboxId,
+        f: CreateRollbackFence,
     ) -> Result<bool, SubstrateError> {
         match &self.inner {
-            Inner::Direct(substrate) => Ok(substrate
-                .verify_create_rollback_execution_in(tx, sandbox_id, fence)
+            Inner::Direct(s) => Ok(s
+                .verify_create_rollback_execution_in(tx, id, f)
                 .await?
                 .is_some()),
             #[cfg(feature = "kubernetes")]
-            Inner::Kubernetes(substrate) => Ok(substrate
-                .lock_owned_create_rollback_teardown_in(tx, sandbox_id, fence)
+            Inner::Kubernetes(s) => Ok(s
+                .lock_owned_create_rollback_teardown_in(tx, id, f, false)
                 .await?
                 .is_some()),
         }

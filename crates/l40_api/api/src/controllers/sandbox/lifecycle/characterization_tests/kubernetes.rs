@@ -1591,7 +1591,9 @@ async fn redrive_completes_only_a_restoring_row() -> TestResult {
     for lifecycle in StoredSandboxLifecycle::all_as_str() {
         for routable in [true, false] {
             let sandbox_id = SandboxId::new();
-            seed_sandbox(pool, sandbox_id, "k8s", lifecycle, Placed::Nowhere).await?;
+            let delete_owned = matches!(lifecycle, "deleting" | "deleted");
+            let init = if delete_owned { "creating" } else { lifecycle };
+            seed_sandbox(pool, sandbox_id, "k8s", init, Placed::Nowhere).await?;
             if routable {
                 insert_live_execution(pool, sandbox_id, RouteIdentity::Published).await?;
             } else {
@@ -1602,6 +1604,9 @@ async fn redrive_completes_only_a_restoring_row() -> TestResult {
                 )
                 .await?
                 .ok_or("the sandbox takes its first execution claim")?;
+            }
+            if delete_owned {
+                land_lifecycle(pool, sandbox_id, NodeId::new(), lifecycle).await?;
             }
             let (client, _) = unavailable_apiserver();
             let substrate = kubernetes(substrate_with_store_and_client(pool.clone(), client));
