@@ -94,6 +94,7 @@ async fn reconcile_serialized(
     if let Some(held) = held_network_slot_capacity(
         memory_clamp,
         status.memory_admittable_sandboxes,
+        status.memory_admission_unreadable,
         applied.as_deref(),
         current_metadata.network_slots_capacity.as_deref(),
     ) {
@@ -152,8 +153,8 @@ async fn reconcile_serialized(
 /// then fails a bound pod it has not yet admitted with
 /// an `OutOf<resource>` reason, as memory admission would have
 /// refused it. `None` means no memory count: `max_slots` here, though the
-/// reconcile holds an already-advertised capacity instead (see
-/// [`held_network_slot_capacity`]).
+/// reconcile holds an already-advertised capacity instead when node-manager
+/// reports memory unreadable (see [`held_network_slot_capacity`]).
 /// While memory is not the binding limit this returns `max_slots`, so the
 /// Node is not re-patched on every memory fluctuation.
 pub(super) fn desired_network_slot_capacity(
@@ -171,6 +172,7 @@ struct LocalNetworkPoolStatus {
     max_slots: u32,
     leased_slots: u32,
     memory_admittable_sandboxes: Option<u32>,
+    memory_admission_unreadable: bool,
 }
 
 async fn local_network_pool_status(
@@ -191,6 +193,7 @@ async fn local_network_pool_status(
         max_slots: response.network_pool_max_slots,
         leased_slots: response.network_slots_leased,
         memory_admittable_sandboxes: response.memory_admittable_sandboxes,
+        memory_admission_unreadable: response.memory_admission_unreadable,
     })
 }
 
@@ -201,21 +204,24 @@ pub(super) type AppliedNetworkSlotCapacity = std::sync::Arc<tokio::sync::Mutex<O
 /// Current when the watched Node shows `desired` and this process's last
 /// apply (if any) was `desired` too: a cache still showing an older value
 /// that happens to equal `desired` must not hide a newer apply.
-/// With the clamp on, node-manager returns no memory-admittable count when it
-/// can't read node memory or its leases, and its allocate path then refuses
-/// new sandboxes. Falling back to `max_slots` would steer pods onto a node
-/// that refuses them, so while the Node shows an advertisement it is held
-/// (logged as this process's last attempt, else the Node's) until a count
-/// arrives. A Node with no advertisement gets `max_slots`, even when this
-/// process attempted one: that attempt was rejected or the Node was
-/// replaced, and holding would leave it without the resource.
+/// With the clamp on, node-manager reports `memory_admission_unreadable` when
+/// it can't read node memory or its leases, and its allocate path then
+/// refuses new sandboxes. Falling back to `max_slots` would steer pods onto a
+/// node that refuses them, so while the Node shows an advertisement it is
+/// held (logged as this process's last attempt, else the Node's) until a
+/// count arrives. A node-manager that returns neither a count nor the signal
+/// doesn't measure, and gets `max_slots` like the clamp off. A Node with no
+/// advertisement gets `max_slots` too, even when this process attempted one:
+/// that attempt was rejected or the Node was replaced, and holding would
+/// leave it without the resource.
 fn held_network_slot_capacity<'a>(
     memory_clamp: bool,
     memory_admittable_sandboxes: Option<u32>,
+    memory_admission_unreadable: bool,
     applied: Option<&'a str>,
     cached: Option<&'a str>,
 ) -> Option<&'a str> {
-    if !memory_clamp || memory_admittable_sandboxes.is_some() {
+    if !memory_clamp || memory_admittable_sandboxes.is_some() || !memory_admission_unreadable {
         return None;
     }
     cached?;

@@ -1010,7 +1010,8 @@ impl NodeManagerService {
         let counts = self.pool.counts().map_err(slot_store_status)?;
         let draining = self.pool.is_draining().map_err(slot_store_status)?;
         let config = self.pool.config();
-        let memory_admittable_sandboxes = if request.get_ref().include_memory_admission {
+        let include_memory_admission = request.get_ref().include_memory_admission;
+        let memory_admittable_sandboxes = if include_memory_admission {
             self.memory_admittable_new_sandboxes(config.max_slots).await
         } else {
             None
@@ -1021,13 +1022,15 @@ impl NodeManagerService {
             &config,
             self.sandbox_cgroup_config,
             memory_admittable_sandboxes,
+            include_memory_admission && memory_admittable_sandboxes.is_none(),
         )))
     }
 
     /// How many more sandboxes memory admission would accept
     /// now (see `MemoryAdmissionConfig::admittable_new_sandboxes`), at most
     /// `max_slots`; `None` when node memory or the lease table can't be read,
-    /// so node-ctl holds the capacity it last advertised.
+    /// reported as `memory_admission_unreadable` so node-ctl holds the
+    /// capacity it last advertised.
     async fn memory_admittable_new_sandboxes(&self, max_slots: u32) -> Option<u32> {
         let active_leases = match self.pool.active_memory_reservations() {
             Ok(leases) => leases,

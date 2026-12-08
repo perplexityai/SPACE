@@ -17,7 +17,7 @@ fn clamped_capacity_is_published_when_the_node_has_no_advertisement() {
     // An attempt this process recorded but the Node never showed (a rejected
     // first patch, or a replaced Node of the same name) is not held.
     assert_eq!(
-        held_network_slot_capacity(true, None, Some("3"), None),
+        held_network_slot_capacity(true, None, true, Some("3"), None),
         None
     );
 }
@@ -87,23 +87,38 @@ fn capacity_never_exceeds_max_slots_or_overflows() {
 
 #[test]
 fn clamped_capacity_is_held_while_memory_is_unreadable() {
-    // Clamp on, no count: keep what was advertised rather than reopen to max_slots.
+    // Clamp on, node-manager reports memory unreadable: keep what was
+    // advertised rather than reopen to max_slots.
     assert_eq!(
-        held_network_slot_capacity(true, None, Some("3"), Some("64")),
+        held_network_slot_capacity(true, None, true, Some("3"), Some("64")),
         Some("3")
     );
     assert_eq!(
-        held_network_slot_capacity(true, None, None, Some("3")),
+        held_network_slot_capacity(true, None, true, None, Some("3")),
         Some("3")
     );
     // Nothing advertised yet, a fresh count, or the clamp off: reconcile normally.
-    assert_eq!(held_network_slot_capacity(true, None, None, None), None);
     assert_eq!(
-        held_network_slot_capacity(true, Some(0), Some("3"), Some("3")),
+        held_network_slot_capacity(true, None, true, None, None),
         None
     );
     assert_eq!(
-        held_network_slot_capacity(false, None, Some("3"), Some("3")),
+        held_network_slot_capacity(true, Some(0), false, Some("3"), Some("3")),
+        None
+    );
+    assert_eq!(
+        held_network_slot_capacity(false, None, true, Some("3"), Some("3")),
+        None
+    );
+}
+
+#[test]
+fn clamped_node_reopens_to_max_slots_under_a_node_manager_that_does_not_measure() {
+    // A node-manager without memory admission answers the request with
+    // neither a count nor the unreadable signal; a Node it left clamped at 3
+    // is republished at max_slots rather than held.
+    assert_eq!(
+        held_network_slot_capacity(true, None, false, Some("3"), Some("3")),
         None
     );
 }
