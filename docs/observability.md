@@ -1628,6 +1628,28 @@ across replicas rather than combining replicas with `max`. For Native
 retry that finds an existing row can record `state:succeeded` before readiness
 is confirmed.
 
+## Firewall rules rollout progress
+
+While `SPACE_FIREWALL_RULES_CONTROLLER_ENABLED` is on, the cluster
+controller's elected leader reads the unfinished firewall rules rollout every
+rollout tick period, apart from the ticks, and emits:
+
+| Metric | Tags | Value |
+| --- | --- | --- |
+| `firewall_rules.rollout.items` | `phase` | Its items in `unissued`, `awaiting_proof`, `in_flight`, `done` or `failed` |
+| `firewall_rules.rollout.progress_age_seconds` | `phase` | Under the rollout's `canary`, `rolling` or `paused`: seconds since it started or changed phase, or any item was issued or reached done or failed; 0 under the other two |
+
+The age is on the database clock. A lease, a wait, a charged attempt or an
+answered round isn't progress until the item it belongs to is done or failed.
+With no unfinished rollout every series reports 0. A failed read logs
+`reading the firewall rules rollout's progress failed` at `warn` and emits
+nothing, and a read that never returns stops the reports; a tick that never
+returns doesn't. No rollout or node is a tag.
+As with the censuses above, combine replicas with `max`; under cumulative
+OTLP export a former leader's last value can linger. A target whose node is
+offline is listed with the `node_offline` blocker
+(`GET /firewall-rollouts/{rollout_id}/items`).
+
 ## Environment placement shadow
 
 While `SPACE_ENVIRONMENT_PLACEMENT_GATE` is `shadow`, each substrate reports

@@ -98,8 +98,9 @@ async fn get(h: &AdminRouterHarness, path: String) -> serde_json::Value {
 /// Catches a field dropped or renamed in a view, awaiting promotion outside
 /// a canary with a done target, adoption not read from the control row or
 /// read as "anything adopted", the unfinished filter or an item filter or
-/// cursor not passed through, two count fields swapped, and a completed
-/// rollout's skipped targets not reported or another phase's counted.
+/// cursor not passed through, two count fields swapped, a completed
+/// rollout's skipped targets not reported or another phase's counted, and an
+/// item's blocker not served by its name.
 #[tokio::test(flavor = "current_thread")]
 async fn each_view_answers_the_stored_progress() -> TestResult {
     let Some(h) = admin_router_harness().await? else {
@@ -293,10 +294,14 @@ async fn each_view_answers_the_stored_progress() -> TestResult {
                     "round_issued_at": evidence.round_issued_at.to_string(),
                     "within_report_window": true,
                 },
+                "blocker": null,
             }],
             "next_after": null,
         })
     );
+    // No node of the canary's other targets is registered.
+    let pending = get(&h, format!("{path}/items?phase=pending")).await;
+    assert_eq!(pending["items"][0]["blocker"], "node_offline");
 
     // A page past PAGE_SIZE, and the cursor taken back.
     sqlx::query(sql!(
